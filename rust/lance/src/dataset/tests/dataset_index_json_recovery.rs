@@ -3862,4 +3862,140 @@ mod zone_coverage_verification {
         assert_eq!(ids, vec![0, 10]);
         assert_noop_optimize(&mut repaired, false).await;
     }
+
+    async fn open_with_maintenance(uri: &str, policy: ZoneMapMaintenance) -> Dataset {
+        DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(
+                Session::default().with_zone_map_maintenance(policy),
+            ))
+            .load()
+            .await
+            .unwrap()
+    }
+
+    /// Repairing a stale claim rebuilds all of it, so maintenance leaves the
+    /// segment alone until the whole claim fits the row budget.
+    #[rstest]
+    #[tokio::test]
+    async fn test_zone_stale_repair_respects_maintenance_budget(
+        #[values(false, true)] automatic: bool,
+    ) {
+        let fx = damaged_zone_fixture(IndexType::ZoneMap, DamageKind::Update).await;
+        // The missing fragment has 2 rows, the whole claim 18.
+        let policy = |max_rows| ZoneMapMaintenance::new(1, 2, max_rows).unwrap();
+        let mut ds = open_with_maintenance(fx.uri.as_str(), policy(17)).await;
+        let stale = ds.load_indices_by_name(fx.name).await.unwrap()[0].uuid;
+        if automatic {
+            ds.append(zone_batch_iter(16..18), None).await.unwrap();
+            ds.checkout_latest().await.unwrap();
+        } else {
+            assert!(!policy(17).run(&mut ds).await.unwrap());
+        }
+
+        // The appended fragment is still indexed, in a segment of its own.
+        let segs = ds.load_indices_by_name(fx.name).await.unwrap();
+        assert_eq!(segs.len(), 1 + usize::from(automatic));
+        assert!(segs.iter().any(|s| s.uuid == stale));
+        assert_eq!(unindexed_bitmap(&ds, fx.name).await, fx.uncovered);
+        assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
+
+        assert!(policy(18).run(&mut ds).await.unwrap());
+        let segs = ds.load_indices_by_name(fx.name).await.unwrap();
+        assert!(segs.iter().all(|s| s.uuid != stale));
+        assert!(unindexed_bitmap(&ds, fx.name).await.is_empty());
+        assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
+    }
+
+    /// A pass that writes a fragment replaces every segment that claims it, and
+    /// counts all that they claim. `rows` is what the smallest such pass scans.
+    #[rstest]
+    #[case::unindexed(&[0], false, true, 22, 1)]
+    #[case::unindexed_and_claimed_twice(&[0, 1], false, false, 22, 1)]
+    #[case::held_by_another_segment(&[0], true, false, 18, 2)]
+    #[tokio::test]
+    async fn test_zone_maintenance_counts_whole_claims(
+        #[case] stale: &[usize],
+        #[case] is_held: bool,
+        #[case] is_after_append: bool,
+        #[case] rows: u64,
+        #[case] segments_left: usize,
+    ) {
+        let uri = TempStrDir::default();
+        let name = "val_idx";
+        // Segments of 16 and 4 rows, and 2 rows moved to a new fragment.
+        let mut ds = write_zone_table(uri.as_str(), 0..16).await;
+        create_zone_index(&mut ds, IndexType::ZoneMap, name).await;
+        let append = OptimizeOptions::append();
+        ds.append(zone_batch_iter(16..20), None).await.unwrap();
+        ds.optimize_indices(&append).await.unwrap();
+        ds = update_val_rows(ds, "id IN (0, 4)", "100").await;
+        let moved = ds.fragments().last().unwrap().id as u32;
+        if is_held {
+            ds.optimize_indices(&append).await.unwrap();
+        }
+        let mut segs = ds.load_indices_by_name(name).await.unwrap();
+        for i in stale {
+            segs[*i].index_version = 0;
+            segs[*i].fragment_bitmap.as_mut().unwrap().insert(moved);
+        }
+        let before = segs.iter().map(|s| s.uuid).collect::<Vec<_>>();
+        replace_named_indices(&mut ds, name, segs).await;
+
+        for (max_rows, is_rebuilt) in [(rows - 1, false), (rows, true)] {
+            // A merge is due. After an append, a refresh is not.
+            let policy = ZoneMapMaintenance::new(8, before.len(), max_rows).unwrap();
+            let mut ds = open_with_maintenance(uri.as_str(), policy).await;
+            if is_after_append {
+                ds.append(zone_batch_iter(20..22), None).await.unwrap();
+            } else {
+                // Any commit drops claims that overlap, so only `run` can meet them.
+                assert_eq!(policy.run(&mut ds).await.unwrap(), is_rebuilt);
+            }
+            let cold = open_cold(uri.as_str()).await;
+            let after = cold.load_indices_by_name(name).await.unwrap();
+            if is_rebuilt {
+                assert_eq!(after.len(), segments_left);
+                assert!(!unindexed_bitmap(&cold, name).await.contains(moved));
+            } else {
+                assert_eq!(after.iter().map(|s| s.uuid).collect::<Vec<_>>(), before);
+            }
+            assert_eq!(scan_ids(&cold, "val = 100", false).await, vec![0, 4]);
+        }
+    }
+
+    /// The segment that claims a pending fragment can also claim one that a
+    /// healthy segment holds. The pass then replaces both, since a commit
+    /// rejects two segments with the same fragment.
+    #[tokio::test]
+    async fn test_zone_repair_replaces_overlapping_segment() {
+        let uri = TempStrDir::default();
+        let name = "val_idx";
+        // Segments of 16, 4 and 22 rows, and 2 rows moved to a new fragment.
+        let mut ds = write_zone_table(uri.as_str(), 0..16).await;
+        create_zone_index(&mut ds, IndexType::ZoneMap, name).await;
+        for range in [16..20, 20..42] {
+            ds.append(zone_batch_iter(range), None).await.unwrap();
+            ds.optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        ds = update_val_rows(ds, "id IN (0, 4)", "100").await;
+        let mut segs = ds.load_indices_by_name(name).await.unwrap();
+        let mut claim =
+            &segs[0].fragment_bitmap.clone().unwrap() | segs[1].fragment_bitmap.as_ref().unwrap();
+        claim.insert(ds.fragments().last().unwrap().id as u32);
+        segs[0].index_version = 0;
+        segs[0].fragment_bitmap = Some(claim);
+        let large = segs[2].uuid;
+        replace_named_indices(&mut ds, name, segs).await;
+
+        let policy = |max_rows| ZoneMapMaintenance::new(1, 8, max_rows).unwrap();
+        assert!(!policy(21).run(&mut ds).await.unwrap());
+        assert!(policy(22).run(&mut ds).await.unwrap());
+        let segs = ds.load_indices_by_name(name).await.unwrap();
+        assert_eq!(segs.len(), 2);
+        assert!(segs.iter().any(|s| s.uuid == large));
+        assert!(unindexed_bitmap(&ds, name).await.is_empty());
+        assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
+    }
 }
