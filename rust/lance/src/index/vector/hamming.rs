@@ -22,6 +22,7 @@ use arrow_array::{Array, BooleanArray, FixedSizeListArray, RecordBatchReader};
 use arrow_schema::DataType;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::prefilter::PreFilter;
 use lance_index::vector::VectorIndex;
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex};
 use lance_index::vector::flat::storage::FLAT_COLUMN;
@@ -32,15 +33,18 @@ use lance_linalg::distance::{
     extract_binary_hashes_from_fixed_list, pairwise_hamming_distance_binary_parallel,
     pairwise_hamming_distance_parallel,
 };
+use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 use rand::rng;
 use rand::seq::index::sample;
 use uuid::Uuid;
 
 use crate::dataset::Dataset;
+use crate::dataset::rowids::RowAddrToRowId;
 use crate::index::vector::vector_segments_row_addr_to_row_id;
 use crate::index::{
-    DatasetIndexExt, loading::DatasetIndexInternalExt, prewarm::filter_index_segments_by_ids,
+    DatasetIndexExt, loading::DatasetIndexInternalExt, prefilter::DatasetPreFilter,
+    prewarm::filter_index_segments_by_ids,
 };
 
 use super::ivf::v2::IVFIndex;
@@ -136,6 +140,22 @@ fn validate_shared_centroids<'a>(
         }
     }
     Ok(())
+}
+
+/// The rows of a row-id segment that are still live in this snapshot, matched
+/// the same way as `find_duplicate_pairs` does.
+async fn live_row_id_mask(dataset: &Dataset, meta: &IndexMetadata) -> Result<Arc<RowAddrMask>> {
+    let dataset = Arc::new(dataset.clone());
+    if dataset.manifest().uses_stable_row_ids() {
+        // Compaction can materialize deletions without rewriting the index, so
+        // require current row-id membership rather than reading deletion files.
+        DatasetPreFilter::do_create_deletion_mask_row_id(dataset, meta.fragment_bitmap.clone())
+            .await
+    } else {
+        let filter = DatasetPreFilter::new(dataset, std::slice::from_ref(meta), None);
+        filter.wait_for_ready().await?;
+        Ok(filter.mask())
+    }
 }
 
 /// Open the physical segments of a logical IVF_FLAT binary index.
@@ -266,9 +286,20 @@ async fn hamming_clustering_for_ivf_partition_impl(
         // resolves -- deleted, or moved by a rewrite this segment has not
         // caught up with -- drops out with its hash, so it is neither
         // clustered nor reported under whatever row now occupies its slot.
-        let to_row_ids =
-            vector_segments_row_addr_to_row_id(dataset, std::slice::from_ref(&segment.metadata))
-                .await?;
+        let to_row_ids: Arc<RowAddrToRowId> = match vector_segments_row_addr_to_row_id(
+            dataset,
+            std::slice::from_ref(&segment.metadata),
+        )
+        .await?
+        {
+            Some(lookup) => lookup,
+            None => {
+                // Deleting rows does not remove them from a row-id segment,
+                // so keep only the stored ids that are still live.
+                let live = live_row_id_mask(dataset, &segment.metadata).await?;
+                Arc::new(move |row_id: u64| live.selected(row_id).then_some(row_id))
+            }
+        };
         let stored_ids = storage.row_ids().copied().collect::<Vec<_>>();
         let mut stored_consumed = 0;
         for batch in storage.to_batches()? {
@@ -291,27 +322,19 @@ async fn hamming_clustering_for_ivf_partition_impl(
                     ))
                 })?;
             stored_consumed += vectors.len();
-            let vectors = match &to_row_ids {
-                None => {
-                    all_row_ids.extend_from_slice(window);
-                    vectors.clone()
-                }
-                Some(lookup) => {
-                    let keep = window
-                        .iter()
-                        .map(|addr| match lookup(*addr) {
-                            Some(row_id) => {
-                                all_row_ids.push(row_id);
-                                true
-                            }
-                            None => false,
-                        })
-                        .collect::<BooleanArray>();
-                    arrow::compute::filter(vectors, &keep)?
-                        .as_fixed_size_list()
-                        .clone()
-                }
-            };
+            let keep = window
+                .iter()
+                .map(|stored| match to_row_ids(*stored) {
+                    Some(row_id) => {
+                        all_row_ids.push(row_id);
+                        true
+                    }
+                    None => false,
+                })
+                .collect::<BooleanArray>();
+            let vectors = arrow::compute::filter(vectors, &keep)?
+                .as_fixed_size_list()
+                .clone();
             if vectors.is_empty() {
                 continue;
             }
@@ -510,12 +533,8 @@ pub async fn hamming_clustering_for_sample(
     })?;
     validate_hash_column(column, &field.data_type())?;
 
-    // Get total row count
-    let total_rows: usize = dataset
-        .get_fragments()
-        .iter()
-        .filter_map(|f| f.metadata().physical_rows)
-        .sum();
+    // take() addresses live rows, so deleted rows must not count here.
+    let total_rows = dataset.count_rows(None).await?;
 
     let use_sampling = sample_size.is_some_and(|s| s < total_rows);
     let effective_sample = sample_size.unwrap_or(total_rows).min(total_rows);
@@ -1426,5 +1445,175 @@ mod tests {
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert!(err.to_string().contains("out of range"), "Error: {}", err);
+    }
+
+    /// Writes rows `id = 0..num_rows` whose 8-byte hash is `id / group`,
+    /// 20 rows per fragment.
+    async fn write_grouped_hashes(
+        uri: &str,
+        num_rows: u64,
+        group: u64,
+        enable_stable_row_ids: bool,
+    ) -> crate::Dataset {
+        use arrow_array::{FixedSizeListArray, RecordBatchIterator, UInt8Array, UInt64Array};
+        use arrow_schema::{Field, Schema};
+        use lance_arrow::FixedSizeListArrayExt;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::UInt64, false),
+            Field::new(
+                "hash",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, true)), 8),
+                false,
+            ),
+        ]));
+        let ids = UInt64Array::from_iter_values(0..num_rows);
+        let hash_bytes = (0..num_rows)
+            .flat_map(|id| (id / group).to_le_bytes())
+            .collect::<Vec<u8>>();
+        let hashes =
+            FixedSizeListArray::try_new_from_values(UInt8Array::from(hash_bytes), 8).unwrap();
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(ids), Arc::new(hashes)],
+        )
+        .unwrap();
+        crate::Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(crate::dataset::WriteParams {
+                max_rows_per_file: 20,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Groups of two or more live rows with equal hashes, as sorted row ids.
+    async fn live_hash_groups(dataset: &crate::Dataset) -> Vec<Vec<u64>> {
+        let batch = dataset
+            .scan()
+            .project(&["hash"])
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let row_ids = batch["_rowid"].as_primitive::<UInt64Type>();
+        let hashes = batch["hash"].as_fixed_size_list();
+        let mut groups = std::collections::BTreeMap::<Vec<u8>, Vec<u64>>::new();
+        for row in 0..batch.num_rows() {
+            let hash = hashes.value(row);
+            let hash = hash.as_primitive::<arrow_array::types::UInt8Type>();
+            groups
+                .entry(hash.values().to_vec())
+                .or_default()
+                .push(row_ids.value(row));
+        }
+        let mut groups = groups
+            .into_values()
+            .filter(|ids| ids.len() > 1)
+            .map(|mut ids| {
+                ids.sort_unstable();
+                ids
+            })
+            .collect::<Vec<_>>();
+        groups.sort();
+        groups
+    }
+
+    fn sorted_clusters(clusters: Vec<(u64, Vec<u64>)>) -> Vec<Vec<u64>> {
+        let mut clusters = clusters
+            .into_iter()
+            .map(|(rep, mut ids)| {
+                ids.push(rep);
+                ids.sort_unstable();
+                ids
+            })
+            .collect::<Vec<_>>();
+        clusters.sort();
+        clusters
+    }
+
+    #[tokio::test]
+    async fn test_hamming_clustering_for_ivf_partition_skips_deleted_rows() {
+        for enable_stable_row_ids in [false, true] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let uri = temp_dir.path().to_str().unwrap();
+            // Rows 2k and 2k + 1 share a hash.
+            let mut dataset = write_grouped_hashes(uri, 100, 2, enable_stable_row_ids).await;
+            let params = crate::index::vector::VectorIndexParams::ivf_flat(
+                2,
+                lance_linalg::distance::MetricType::Hamming,
+            );
+            dataset
+                .create_index(
+                    &["hash"],
+                    crate::index::IndexType::Vector,
+                    Some("hash_idx".to_owned()),
+                    &params,
+                    false,
+                )
+                .await
+                .unwrap();
+            // Break every other pair by deleting one of its rows.
+            dataset.delete("id % 4 = 1").await.unwrap();
+
+            let mut clusters = Vec::new();
+            for partition_id in 0..2 {
+                let reader =
+                    hamming_clustering_for_ivf_partition(&dataset, "hash_idx", partition_id, 0)
+                        .await
+                        .unwrap();
+                clusters.extend(collect_clusters(reader));
+            }
+            let expected = live_hash_groups(&dataset).await;
+            assert_eq!(expected.len(), 25);
+            assert_eq!(
+                sorted_clusters(clusters),
+                expected,
+                "enable_stable_row_ids={enable_stable_row_ids}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_hamming_clustering_for_sample_with_deleted_rows() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let uri = temp_dir.path().to_str().unwrap();
+        // Ten groups of five rows share a hash; one row of each is deleted,
+        // leaving 40 live rows in fragments that still hold 50 physical rows.
+        let mut dataset = write_grouped_hashes(uri, 50, 5, false).await;
+        dataset.delete("id % 5 = 0").await.unwrap();
+        let expected = live_hash_groups(&dataset).await;
+        assert_eq!(expected.len(), 10);
+        let live_ids = expected.iter().flatten().copied().collect::<Vec<_>>();
+
+        // A sample at least as large as the live rows clusters all of them.
+        for sample_size in [None, Some(40), Some(45)] {
+            let reader = hamming_clustering_for_sample(&dataset, "hash", sample_size, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                sorted_clusters(collect_clusters(reader)),
+                expected,
+                "sample_size={sample_size:?}"
+            );
+        }
+
+        // A smaller sample only reads live rows.
+        for _ in 0..10 {
+            let reader = hamming_clustering_for_sample(&dataset, "hash", Some(30), 0)
+                .await
+                .unwrap();
+            for cluster in sorted_clusters(collect_clusters(reader)) {
+                assert!(
+                    cluster.iter().all(|id| live_ids.contains(id)),
+                    "{cluster:?}"
+                );
+            }
+        }
     }
 }
