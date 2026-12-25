@@ -325,6 +325,25 @@ pub fn rabit_ex_code_field(rotated_dim: usize, num_bits: u8) -> Result<Option<Fi
     )))
 }
 
+pub fn rabit_vector_dim(
+    rotated_dim: usize,
+    num_bits: u8,
+    query_estimator: RabitQueryEstimator,
+) -> usize {
+    if query_estimator == RabitQueryEstimator::ResidualQuery && num_bits > 1 {
+        rotated_dim / num_bits as usize
+    } else {
+        rotated_dim
+    }
+}
+
+pub(crate) fn has_rabit_ex_code_columns(schema: &arrow_schema::Schema) -> bool {
+    schema
+        .column_with_name(RABIT_BLOCKED_EX_CODE_COLUMN)
+        .is_some()
+        || schema.column_with_name(RABIT_EX_CODE_COLUMN).is_some()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RabitQuantizationMetadata {
     // this rotate matrix is large, and lance index would store all metadata in schema metadata,
@@ -356,6 +375,14 @@ impl RabitQuantizationMetadata {
                 .map(|rotate_mat| rotate_mat.len())
                 .unwrap_or(0)
         }
+    }
+
+    pub fn is_legacy_expanded_multi_bit(&self) -> bool {
+        self.query_estimator == RabitQueryEstimator::ResidualQuery && self.num_bits > 1
+    }
+
+    pub fn vector_dim(&self) -> usize {
+        rabit_vector_dim(self.rotated_dim(), self.num_bits, self.query_estimator)
     }
 
     pub fn binary_code_bytes(&self) -> usize {
@@ -1383,7 +1410,8 @@ impl<'a> RabitDistCalculator<'a> {
         query_error: f32,
         approx_mode: ApproxMode,
     ) -> Self {
-        let ex_dot = (num_bits > 1).then(|| ex_dot_kernel(num_bits - 1));
+        let ex_dot = (query_estimator == RabitQueryEstimator::RawQuery && num_bits > 1)
+            .then(|| ex_dot_kernel(num_bits - 1));
         Self {
             dim,
             num_bits,
@@ -1408,7 +1436,7 @@ impl<'a> RabitDistCalculator<'a> {
             add_factor_offset: 0.0,
             raw_query: None,
             sign_row_ids: None,
-            sqrt_d: (dim as f32 * num_bits as f32).sqrt(),
+            sqrt_d: (dim as f32).sqrt(),
             sum_q,
             pair: None,
             walk: None,
@@ -1425,7 +1453,8 @@ impl<'a> RabitDistCalculator<'a> {
     /// Switch multi-bit ex-code scoring to the portable non-FMA scalar kernel
     /// for cross-ISA bit-identical pagination (`CanonicalF32x8NoFma`).
     pub fn with_canonical_scalar(mut self) -> Self {
-        self.ex_dot = (self.num_bits > 1).then(|| ex_dot_scalar_kernel(self.num_bits - 1));
+        self.ex_dot = (self.query_estimator == RabitQueryEstimator::RawQuery && self.num_bits > 1)
+            .then(|| ex_dot_scalar_kernel(self.num_bits - 1));
         self
     }
 
@@ -3967,7 +3996,11 @@ impl VectorStore for RabitQuantizationStorage {
         }
 
         let dist_table_len = code_dim * 4;
-        let ex_bits = self.metadata.num_bits - 1;
+        let ex_bits = if self.metadata.query_estimator == RabitQueryEstimator::RawQuery {
+            self.metadata.num_bits - 1
+        } else {
+            0
+        };
         // The kernels read the rotated query in place; a zero-padded copy is
         // only needed when the rotated dim is not block-aligned.
         let ex_query_table_len = if ex_bits == 0 || code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
@@ -4075,7 +4108,11 @@ impl VectorStore for RabitQuantizationStorage {
         }
 
         let dist_table_len = code_dim * 4;
-        let ex_bits = self.metadata.num_bits - 1;
+        let ex_bits = if self.metadata.query_estimator == RabitQueryEstimator::RawQuery {
+            self.metadata.num_bits - 1
+        } else {
+            0
+        };
         let ex_query_table_len = if ex_bits == 0 || code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
             0
         } else {
@@ -4559,7 +4596,14 @@ impl QuantizerStorage for RabitQuantizationStorage {
         let error_factors = batch
             .column_by_name(ERROR_FACTORS_COLUMN)
             .map(|factors| factors.as_primitive::<Float32Type>().clone());
-        let ex_bits = rabit_ex_bits(metadata.num_bits)?;
+        let is_legacy_expanded = metadata.is_legacy_expanded_multi_bit()
+            && rotated_dim.is_multiple_of(metadata.num_bits as usize)
+            && !has_rabit_ex_code_columns(batch.schema_ref());
+        let ex_bits = if is_legacy_expanded {
+            0
+        } else {
+            rabit_ex_bits(metadata.num_bits)?
+        };
         let mut batch = batch;
         let mut ex_codes = None;
         let mut ex_add_factors = None;
@@ -4718,7 +4762,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
             .column_by_name(ERROR_FACTORS_COLUMN)
             .map(|factors| factors.as_primitive::<Float32Type>().clone());
         let ex_bits = rabit_ex_bits(self.metadata.num_bits)?;
-        let (batch, ex_codes) = if ex_bits == 0 {
+        let (batch, ex_codes) = if ex_bits == 0 || self.ex_codes.is_none() {
             (batch, None)
         } else {
             // `self.batch` is already normalized at load, so this is a
@@ -8135,5 +8179,161 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_legacy_rq_batch(codes: FixedSizeListArray) -> RecordBatch {
+        let num_rows = codes.len();
+        RecordBatch::try_from_iter(vec![
+            (
+                ROW_ID,
+                Arc::new(UInt64Array::from_iter_values(0..num_rows as u64)) as ArrayRef,
+            ),
+            (RABIT_CODE_COLUMN, Arc::new(codes) as ArrayRef),
+            (
+                ADD_FACTORS_COLUMN,
+                Arc::new(Float32Array::from_iter_values(
+                    (0..num_rows).map(|v| v as f32 * 0.25 + 0.5),
+                )) as ArrayRef,
+            ),
+            (
+                SCALE_FACTORS_COLUMN,
+                Arc::new(Float32Array::from_iter_values(
+                    (0..num_rows).map(|v| -(v as f32 * 0.1 + 0.5)),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap()
+    }
+
+    #[rstest]
+    #[case::fast_3bit_unaligned_block(RQRotationType::Fast, 24, 3, false)]
+    #[case::fast_8bit(RQRotationType::Fast, 16, 8, false)]
+    #[case::matrix_4bit_missing_code_dim(RQRotationType::Matrix, 8, 4, true)]
+    fn test_legacy_expanded_multi_bit_rq_load_score_and_remap(
+        #[case] rotation_type: RQRotationType,
+        #[case] dim: usize,
+        #[case] num_bits: u8,
+        #[case] clear_code_dim: bool,
+    ) {
+        let code_dim = dim * num_bits as usize;
+        let mut ref_meta =
+            RabitQuantizer::new_with_rotation::<Float32Type>(1, code_dim as i32, rotation_type)
+                .metadata(None);
+        ref_meta.query_estimator = RabitQueryEstimator::ResidualQuery;
+
+        let mut legacy_meta = ref_meta.clone();
+        legacy_meta.num_bits = num_bits;
+        if clear_code_dim {
+            legacy_meta.code_dim = 0;
+        }
+
+        let codes = make_test_codes(50, code_dim as i32);
+        let batch = make_legacy_rq_batch(codes);
+
+        let query_vals: Vec<f32> = (0..dim).map(|i| (i as f32 + 1.0) / dim as f32).collect();
+        let centroid_vals: Vec<f32> = (0..dim).map(|i| (i % 5) as f32 * 0.1).collect();
+        let residual_vals: Vec<f32> = query_vals
+            .iter()
+            .zip(&centroid_vals)
+            .map(|(q, c)| q - c)
+            .collect();
+        let query = Arc::new(Float32Array::from(query_vals)) as ArrayRef;
+        let centroid = Arc::new(Float32Array::from(centroid_vals)) as ArrayRef;
+        let residual = Arc::new(Float32Array::from(residual_vals)) as ArrayRef;
+
+        for distance_type in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
+            let reference = RabitQuantizationStorage::try_from_batch(
+                batch.clone(),
+                &ref_meta,
+                distance_type,
+                None,
+            )
+            .unwrap();
+            let legacy = RabitQuantizationStorage::try_from_batch(
+                batch.clone(),
+                &legacy_meta,
+                distance_type,
+                None,
+            )
+            .unwrap();
+
+            let expected_calc = reference.dist_calculator(residual.clone(), 0.25);
+            let actual_calc = legacy.dist_calculator(residual.clone(), 0.25);
+            assert_eq!(actual_calc.distance_all(0), expected_calc.distance_all(0));
+            assert_eq!(actual_calc.distance(0), expected_calc.distance(0));
+            assert_eq!(actual_calc.distance(49), expected_calc.distance(49));
+
+            let mut expected_scratch = Vec::new();
+            let mut actual_scratch = Vec::new();
+            let expected_with_scratch = reference
+                .dist_calculator_with_scratch(
+                    query.clone(),
+                    0.25,
+                    Some(QueryResidual::Centroid(centroid.as_ref())),
+                    &mut expected_scratch,
+                    DistanceCalculatorOptions::default(),
+                )
+                .distance_all(0);
+            let actual_with_scratch = legacy
+                .dist_calculator_with_scratch(
+                    query.clone(),
+                    0.25,
+                    Some(QueryResidual::Centroid(centroid.as_ref())),
+                    &mut actual_scratch,
+                    DistanceCalculatorOptions::default(),
+                )
+                .distance_all(0);
+            assert_eq!(actual_with_scratch, expected_with_scratch);
+
+            let expected_canon = reference
+                .dist_calculator_canonical_with_scratch(
+                    query.clone(),
+                    0.25,
+                    Some(QueryResidual::Centroid(centroid.as_ref())),
+                    &mut expected_scratch,
+                    DistanceCalculatorOptions::default(),
+                )
+                .distance_all(0);
+            let actual_canon = legacy
+                .dist_calculator_canonical_with_scratch(
+                    query.clone(),
+                    0.25,
+                    Some(QueryResidual::Centroid(centroid.as_ref())),
+                    &mut actual_scratch,
+                    DistanceCalculatorOptions::default(),
+                )
+                .distance_all(0);
+            assert_eq!(actual_canon, expected_canon);
+
+            let mut mapping = HashMap::new();
+            mapping.insert(0, Some(100));
+            mapping.insert(1, None);
+            let remapped = legacy.remap(&RowAddrRemap::direct(mapping)).unwrap();
+            assert_eq!(remapped.len(), 49);
+            assert_eq!(remapped.row_id(0), 100);
+            assert_eq!(
+                remapped.dist_calculator(residual.clone(), 0.25).distance(0),
+                expected_calc.distance(0),
+            );
+        }
+    }
+
+    #[test]
+    fn test_legacy_expanded_multi_bit_rq_still_rejects_damaged_files() {
+        let codes = make_test_codes(10, 64);
+        let batch = make_legacy_rq_batch(codes);
+
+        // rotated_dim (64) not divisible by num_bits (3).
+        let mut indivisible = make_test_metadata(64);
+        indivisible.query_estimator = RabitQueryEstimator::ResidualQuery;
+        indivisible.num_bits = 3;
+        let err =
+            RabitQuantizationStorage::try_from_batch(batch, &indivisible, DistanceType::L2, None)
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires __blocked_ex_codes column"),
+            "{err}"
+        );
     }
 }

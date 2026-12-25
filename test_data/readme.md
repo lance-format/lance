@@ -39,6 +39,15 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
 * `v7.1.0/btree_range.lance`: A range-partitioned BTree written by Lance 7.1.0.
   Two page files share one lookup. The value 2 spans the partition boundary.
 
+* `v7.0.0/ivf_rq8_fast.lance` and `v0.38.0/ivf_rq4_matrix.lance`: Multi-bit
+  IVF_RQ datasets written before split ex-code columns existed (Lance 0.38.0
+  through 7.0.0). Both store 80 normalized vectors across two fragments as
+  1-bit sign codes over `dim * num_bits` rotated dimensions with the residual
+  query estimator and four storage columns (`_rowid`, `_rabit_codes`,
+  `__add_factors`, `__scale_factors`). `v7.0.0` uses fast rotation with
+  `num_bits=8` and `code_dim=128`; `v0.38.0` uses dense matrix rotation with
+  `num_bits=4` and omits `code_dim` from its JSON metadata.
+
 * `v6.0.1/wrapped_bitpacked_levels.lance`: Synthetic nullable half-float lists
   with a dense prefix and a long null run. The legacy writer wraps a mini-block
   structural count at 65,536; its out-of-line bitpacked buffers retain all levels.
