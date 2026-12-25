@@ -324,18 +324,14 @@ pub struct VectorIndexDetails {
     #[prost(map = "string, string", tag = "9")]
     pub runtime_hints:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    /// A 32-byte v1 BLAKE3 fingerprint of the final IVF coarse-routing state:
-    /// - Index distance metric.
-    /// - Centroid scalar type and shape (count and dimension).
-    /// - Centroid values in partition-ID order and coordinate order.
-    ///
-    /// Readers may reuse routing only for identical, well-formed fingerprints.
-    /// This field is reserved for v1; future schemes use a different field.
-    /// Absent when no reliable v1 fingerprint is available.
+    /// Optional v1 identity of the final IVF coarse-routing state. Omit when
+    /// the writer cannot establish the identity for this output segment.
+    /// Readers route independently if absent, malformed, or bound to another
+    /// segment. Future schemes must use a different field.
     /// See "Coarse-routing fingerprint" in
     /// docs/src/format/index/vector/index.md for the canonical encoding.
-    #[prost(bytes = "vec", optional, tag = "10")]
-    pub coarse_quantizer_fingerprint: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(message, optional, tag = "10")]
+    pub coarse_routing_identity: ::core::option::Option<CoarseRoutingIdentity>,
     #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
     pub compression: ::core::option::Option<vector_index_details::Compression>,
 }
@@ -454,6 +450,27 @@ impl ::prost::Name for VectorIndexDetails {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.index.pb.VectorIndexDetails".into()
+    }
+}
+/// A writer's assertion about one physical IVF segment.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CoarseRoutingIdentity {
+    /// The 16 raw bytes of the enclosing IndexMetadata.uuid at write time.
+    #[prost(bytes = "vec", tag = "1")]
+    pub segment_uuid: ::prost::alloc::vec::Vec<u8>,
+    /// The 32 raw BLAKE3 bytes for the final metric and ordered centroids.
+    /// After verifying segment_uuid, compare only this digest across segments.
+    #[prost(bytes = "vec", tag = "2")]
+    pub fingerprint: ::prost::alloc::vec::Vec<u8>,
+}
+impl ::prost::Name for CoarseRoutingIdentity {
+    const NAME: &'static str = "CoarseRoutingIdentity";
+    const PACKAGE: &'static str = "lance.index.pb";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.index.pb.CoarseRoutingIdentity".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.index.pb.CoarseRoutingIdentity".into()
     }
 }
 /// Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.
