@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Shared parent header, logical fragment changes, and pure preparation rules
-//! for fragment-changing transaction operations (`Append`, `Delete`, `Rewrite`).
+//! for fragment-changing transaction operations (`Append`, `Delete`, `Rewrite`,
+//! `Update`).
 //!
 //! Logical preparation consumes only [`ParentHeader`], [`PreparedIndices`],
 //! and scoped parent-existence lookups for touched fragment IDs. It never
@@ -67,14 +68,6 @@ pub struct ParentHeader<'a> {
     pub range_segments_enabled: bool,
 }
 
-impl ParentHeader<'_> {
-    /// Whether the parent snapshot currently contains at least one live
-    /// fragment.
-    pub fn has_fragments(&self) -> bool {
-        self.fragment_count > 0
-    }
-}
-
 /// Narrow per-fragment deletion metadata replacement produced by
 /// [`Transaction::prepare_delete`].
 ///
@@ -94,6 +87,10 @@ pub struct FragmentChanges {
     pub removed: Vec<u64>,
     /// Narrow deletion-file updates applied onto surviving parent fragments.
     pub deletion_updates: Vec<FragmentDeletionUpdate>,
+    /// Replacement post-images for surviving parent fragments (e.g. `Update`),
+    /// already merged with committed overlays/metadata/clustering, normalized,
+    /// carrier-checked, and range-segment re-encoded.
+    pub replaced: Vec<Fragment>,
     /// Newly added fragments after ID assignment, validation, normalization
     /// (sorted by ID, tombstoned files removed, overlays verified
     /// newest-last), row-lineage carrier checks, and range-segment
@@ -102,22 +99,27 @@ pub struct FragmentChanges {
 }
 
 impl FragmentChanges {
-    /// Fragment IDs removed, updated, or added by this commit, derived directly
-    /// from the resolved changes so manifest assembly's
+    /// Fragment IDs removed, updated, replaced, or added by this commit,
+    /// derived directly from the resolved changes so manifest assembly's
     /// `reuse_encoded_fragments` needs no hand-maintained duplicate list.
     pub fn changed_fragment_ids(&self) -> Vec<u64> {
-        let mut ids =
-            Vec::with_capacity(self.removed.len() + self.deletion_updates.len() + self.added.len());
+        let mut ids = Vec::with_capacity(
+            self.removed.len()
+                + self.deletion_updates.len()
+                + self.replaced.len()
+                + self.added.len(),
+        );
         ids.extend(self.removed.iter().copied());
         ids.extend(self.deletion_updates.iter().map(|u| u.fragment_id));
+        ids.extend(self.replaced.iter().map(|f| f.id));
         ids.extend(self.added.iter().map(|f| f.id));
         ids
     }
 }
 
 /// Pure logical commit result shared by fragment-changing operations
-/// ([`Transaction::prepare_append`], [`Transaction::prepare_delete`], and
-/// [`Transaction::prepare_rewrite`]).
+/// ([`Transaction::prepare_append`], [`Transaction::prepare_delete`],
+/// [`Transaction::prepare_rewrite`], and [`Transaction::prepare_update`]).
 ///
 /// Feature-flag derivation and index-policy checks that operate on
 /// `&mut Manifest` remain in manifest assembly (`feature_flags.rs`).
@@ -378,6 +380,7 @@ pub(super) fn finalize_fragment_changes(
             FragmentChanges {
                 removed,
                 deletion_updates,
+                mut replaced,
                 mut added,
             },
         was_auto_ids,
@@ -397,16 +400,22 @@ pub(super) fn finalize_fragment_changes(
     )?;
     drop(original_indices);
 
+    if !replaced.is_empty() {
+        Transaction::normalize_fragments(&mut replaced)?;
+        Transaction::check_row_lineage_carriers(&replaced).map_err(|(_, error)| error)?;
+    }
     Transaction::normalize_fragments(&mut added)?;
     Transaction::check_row_lineage_carriers(&added).map_err(|(_, error)| error)?;
 
-    let any_row_ids = added.iter().any(|f| f.row_id_meta.is_some());
-    let all_row_ids = added.iter().all(|f| f.row_id_meta.is_some());
-    let parent_retains_fragments = if removed.is_empty() {
-        parent.has_fragments()
-    } else {
-        parent.fragment_count > removed.len()
-    };
+    let any_row_ids = replaced
+        .iter()
+        .chain(added.iter())
+        .any(|f| f.row_id_meta.is_some());
+    let all_row_ids = replaced
+        .iter()
+        .chain(added.iter())
+        .all(|f| f.row_id_meta.is_some());
+    let parent_retains_fragments = parent.fragment_count > removed.len() + replaced.len();
     if config.auto_set_feature_flags()
         && (next_row_id.is_some() || any_row_ids)
         && ((!parent.uses_stable_row_ids && parent_retains_fragments) || !all_row_ids)
@@ -414,7 +423,13 @@ pub(super) fn finalize_fragment_changes(
         return Err(Error::invalid_input("All fragments must have row ids"));
     }
 
-    let blob_v2_fields = Transaction::legacy_blobs_written_as_v2(parent.schema, &added)?;
+    let mut blob_v2_fields = Transaction::legacy_blobs_written_as_v2(parent.schema, &added)?;
+    if !replaced.is_empty() {
+        blob_v2_fields.extend(Transaction::legacy_blobs_written_as_v2(
+            parent.schema,
+            &replaced,
+        )?);
+    }
     let promoted_schema = if blob_v2_fields.is_empty() {
         None
     } else {
@@ -429,6 +444,9 @@ pub(super) fn finalize_fragment_changes(
     };
 
     if parent.range_segments_enabled {
+        if !replaced.is_empty() {
+            apply_range_segments_to_fragments(&mut replaced)?;
+        }
         apply_range_segments_to_fragments(&mut added)?;
     }
 
@@ -459,6 +477,7 @@ pub(super) fn finalize_fragment_changes(
         fragments: FragmentChanges {
             removed,
             deletion_updates,
+            replaced,
             added,
         },
         final_indices,
@@ -470,38 +489,16 @@ pub(super) fn finalize_fragment_changes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-    use lance_file::version::ConcreteFileVersion;
 
     #[test]
-    fn parent_header_has_fragments_and_fragment_changes_ids() {
-        let arrow = ArrowSchema::new(vec![ArrowField::new("id", DataType::Int32, false)]);
-        let schema = Schema::try_from(&arrow).unwrap();
-        let storage_format = DataStorageFormat::new(ConcreteFileVersion::V2_0);
-        let mut header = ParentHeader {
-            version: 1,
-            schema: &schema,
-            data_storage_format: &storage_format,
-            fragment_count: 0,
-            max_fragment_id: None,
-            next_row_id: 0,
-            field_high_water: 0,
-            uses_stable_row_ids: false,
-            uses_tagged_frag_reuse: false,
-            clustering: &[],
-            max_clustering_id: 0,
-            range_segments_enabled: false,
-        };
-        assert!(!header.has_fragments());
-        header.fragment_count = 3;
-        assert!(header.has_fragments());
-
+    fn fragment_changes_changed_ids() {
         let empty = FragmentChanges::default();
         assert!(empty.changed_fragment_ids().is_empty());
 
         let append_only = FragmentChanges {
             removed: Vec::new(),
             deletion_updates: Vec::new(),
+            replaced: Vec::new(),
             added: vec![Fragment::new(4), Fragment::new(7)],
         };
         assert_eq!(append_only.changed_fragment_ids(), vec![4, 7]);
@@ -509,6 +506,7 @@ mod tests {
         let rewrite = FragmentChanges {
             removed: vec![1, 2],
             deletion_updates: Vec::new(),
+            replaced: Vec::new(),
             added: vec![Fragment::new(9)],
         };
         assert_eq!(rewrite.changed_fragment_ids(), vec![1, 2, 9]);
@@ -519,8 +517,17 @@ mod tests {
                 fragment_id: 5,
                 deletion_file: None,
             }],
+            replaced: Vec::new(),
             added: Vec::new(),
         };
         assert_eq!(delete.changed_fragment_ids(), vec![3, 5]);
+
+        let update = FragmentChanges {
+            removed: vec![1],
+            deletion_updates: Vec::new(),
+            replaced: vec![Fragment::new(2)],
+            added: vec![Fragment::new(8)],
+        };
+        assert_eq!(update.changed_fragment_ids(), vec![1, 2, 8]);
     }
 }

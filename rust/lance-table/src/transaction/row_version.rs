@@ -324,25 +324,85 @@ pub(super) fn resolve_rewritten_created_at_versions(
 /// `spilled` supplies the row ids and created-at versions of existing
 /// fragments that keep them outside the manifest; see
 /// [`SpilledRowLineage`].
-pub(super) fn resolve_update_version_metadata(
+fn stamp_created_at_from_versions(
+    fragment: &mut Fragment,
+    row_ids: &RowIdSequence,
+    new_version: u64,
+    created_at_by_row_id: &HashMap<u64, u64>,
+) -> Result<()> {
+    let physical_rows = fragment.physical_rows.unwrap_or(0);
+    let created_at_versions: Vec<u64> = row_ids
+        .iter()
+        .map(|rid| {
+            created_at_by_row_id
+                .get(&rid)
+                .copied()
+                .unwrap_or(new_version)
+        })
+        .collect();
+    debug_assert_eq!(created_at_versions.len(), physical_rows);
+
+    let created_at_seq = RowDatasetVersionSequence::from_versions(&created_at_versions);
+    fragment.created_at_version_meta = Some(
+        RowDatasetVersionMeta::from_sequence(&created_at_seq).map_err(|e| {
+            Error::internal(format!(
+                "Failed to create created_at version metadata: {}",
+                e
+            ))
+        })?,
+    );
+    Ok(())
+}
+
+/// Resolve original `created_at` versions for `needed_row_ids` against
+/// `existing_fragments` and any preloaded spilled row lineage.
+///
+/// Returned map contains only row IDs found in `existing_fragments`; absent
+/// IDs represent newly inserted rows (`new_version`).
+pub(super) fn resolve_created_at_versions_from_fragments(
     existing_fragments: &[Fragment],
+    needed_row_ids: &HashSet<u64>,
+    spilled: &SpilledRowLineage,
+) -> Result<HashMap<u64, u64>> {
+    let lookup = build_created_at_lookup(existing_fragments, needed_row_ids, spilled)?;
+    Ok(lookup
+        .row_id_to_source
+        .keys()
+        .map(|&rid| {
+            (
+                rid,
+                resolve_created_at_version(rid, &lookup.row_id_to_source, &lookup.version_cache),
+            )
+        })
+        .collect())
+}
+
+/// For each new fragment produced by an update, set `created_at_version_meta`
+/// (preserved from the original rows) and `last_updated_at_version_meta`.
+///
+/// `resolve_created_at` is invoked ONLY when at least one new fragment carries
+/// inline row IDs without writer-placed lineage (`has_writer_placed_lineage`).
+pub(super) fn resolve_update_version_metadata_with(
     new_fragments: &mut [Fragment],
     new_version: u64,
-    spilled: &SpilledRowLineage,
     next_row_id: &mut u64,
+    resolve_created_at: impl FnOnce(&HashSet<u64>) -> Result<HashMap<u64, u64>>,
 ) -> Result<()> {
     // Collect only the row IDs we actually need to resolve, those appearing in new_fragments
     // with inline metadata. This bounds the lookup map to O(updated rows) instead of O(all dataset rows)
     // A fragment with writer-placed lineage needs no lookup; when every new
-    // fragment has it, the set stays empty and the existing fragments are not
-    // scanned at all.
+    // fragment has it, the set stays empty and `resolve_created_at` is never called.
     let needed_row_ids = collect_needed_row_ids(new_fragments)?;
 
     // Only explicitly carried IDs can have a source. Allocate the fresh
     // suffix afterwards so the lookup cannot mistake inserts for rewrites.
     Transaction::assign_row_ids(next_row_id, new_fragments)?;
 
-    let lookup = build_created_at_lookup(existing_fragments, &needed_row_ids, spilled)?;
+    let created_at_by_row_id = if needed_row_ids.is_empty() {
+        HashMap::new()
+    } else {
+        resolve_created_at(&needed_row_ids)?
+    };
 
     for fragment in new_fragments.iter_mut() {
         let row_ids = match (&fragment.row_id_meta, &fragment.created_at_version_meta) {
@@ -397,7 +457,7 @@ pub(super) fn resolve_update_version_metadata(
         };
 
         if let Some(row_ids) = row_ids {
-            stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &lookup)?;
+            stamp_created_at_from_versions(fragment, &row_ids, new_version, &created_at_by_row_id)?;
             fragment.last_updated_at_version_meta = build_version_meta(fragment, new_version);
         } else {
             let version_meta = build_version_meta(fragment, new_version);
@@ -406,6 +466,19 @@ pub(super) fn resolve_update_version_metadata(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn resolve_update_version_metadata(
+    existing_fragments: &[Fragment],
+    new_fragments: &mut [Fragment],
+    new_version: u64,
+    spilled: &SpilledRowLineage,
+    next_row_id: &mut u64,
+) -> Result<()> {
+    resolve_update_version_metadata_with(new_fragments, new_version, next_row_id, |needed| {
+        resolve_created_at_versions_from_fragments(existing_fragments, needed, spilled)
+    })
 }
 
 impl Transaction {
