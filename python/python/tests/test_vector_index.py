@@ -6872,3 +6872,31 @@ def test_vector_search_query_reads_one_shot_iterables(tmp_path: Path):
     query = VectorSearchQuery("vector", iter([2.0, 3.0]), k=1)
     assert query.inner()["q"].to_pylist() == [2.0, 3.0]
     assert query._inner_for_dataset(ds)["q"].to_pylist() == [2.0, 3.0]
+
+
+@pytest.mark.parametrize("index_type", ["IVF_PQ", "IVF_RQ"])
+def test_create_int8_index_from_trained_centroids(tmp_path, index_type):
+    # Four groups of vectors whose centers are not integers.
+    centers = np.array([-90, -30, 30, 90])[np.arange(256) % 4]
+    noise = np.random.default_rng(7).integers(-20, 21, (256, 16))
+    vectors = (centers[:, None] + noise).astype(np.int8)
+    column = pa.FixedSizeListArray.from_arrays(vectors.reshape(-1), 16)
+    ds = lance.write_dataset(pa.table({"id": range(256), "vector": column}), tmp_path)
+    models = IndicesBuilder(ds, "vector").prepare_global_ivf_pq(
+        4, 4, sample_rate=16, max_iters=2, num_bits=4
+    )
+    kwargs = {"ivf_centroids": models["ivf_centroids"]}
+    if index_type == "IVF_PQ":
+        kwargs.update(pq_codebook=models["pq_codebook"], num_sub_vectors=4, num_bits=4)
+    ds = ds.create_index("vector", index_type, num_partitions=4, **kwargs)
+
+    # The index keeps the centroids as they are, not rounded to int8.
+    stats = ds.stats.index_stats(ds.describe_indices()[0].name)["indices"][0]
+    np.testing.assert_allclose(
+        np.array(stats["centroids"]),
+        np.stack(models["ivf_centroids"].to_numpy(zero_copy_only=False)),
+        rtol=1e-6,
+    )
+    nearest = {"column": "vector", "q": vectors[42], "k": 1}
+    nearest.update(nprobes=4, refine_factor=256)
+    assert ds.to_table(columns=["id"], nearest=nearest)["id"].to_pylist() == [42]
