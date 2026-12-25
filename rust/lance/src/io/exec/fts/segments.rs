@@ -283,7 +283,7 @@ async fn open_fts_segment_with_partitions(
     };
     let (inverted, allowed_rows) = futures::try_join!(open, allowed_rows)?;
     let result = match allowed_rows {
-        Some(allowed_rows) => Arc::new((*inverted).clone().with_allowed_rows(allowed_rows)),
+        Some(allowed_rows) => inverted.with_allowed_rows_shared(allowed_rows),
         None => inverted,
     };
     Ok(result)
@@ -699,17 +699,12 @@ pub async fn open_fts_segment_without_coverage_shared(
     let index =
         open_scalar_index_for_pruning(dataset, column, segment, stored, None, Some(schedulers))
             .await?;
-    let inverted = index
-        .as_any()
-        .downcast_ref::<InvertedIndex>()
-        .cloned()
-        .ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Index for column {} and segment {} is not an inverted index",
-                column, segment.uuid
-            ))
-        })?;
-    Ok(Arc::new(inverted))
+    lance_index::scalar::downcast_scalar_index::<InvertedIndex>(index).map_err(|_| {
+        Error::invalid_input(format!(
+            "Index for column {} and segment {} is not an inverted index",
+            column, segment.uuid
+        ))
+    })
 }
 
 /// The segments whose candidate search the prefilter cannot rule out, in

@@ -662,6 +662,20 @@ impl LanceCache {
         self.namespace
     }
 
+    /// Return whether `self` matches `parent.with_key_prefix(prefix)` in cache
+    /// state and handle metadata without allocating a child handle.
+    pub fn matches_child_handle(&self, parent: &Self, prefix: &str) -> bool {
+        Arc::ptr_eq(&self.state, &parent.state)
+            && self.namespace == parent.namespace.child(prefix)
+            && self.origin == parent.origin
+            && self.owner == parent.owner
+            && match (&self.index_file, &parent.index_file) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
+    }
+
     /// Derive a child namespace for all keys in the returned cache handle.
     ///
     /// Each call adds one framed hierarchy segment. Consequently,
@@ -1878,6 +1892,26 @@ impl WeakLanceCache {
             owner: self.owner,
             index_file: self.index_file.clone(),
         }
+    }
+
+    /// Return whether this weak handle refers to the exact same cache wrapper
+    /// state and handle metadata (namespace, origin, owner, index file) as
+    /// `other`.
+    ///
+    /// Performs no atomic refcount RMW: `Weak::as_ptr` is compared directly
+    /// against `Arc::as_ptr(&other.state)`, which is ABA-safe because `self`
+    /// keeps its `ArcInner` allocation reserved while `other` holds a live
+    /// strong reference to `other.state`.
+    pub fn same_handle(&self, other: &LanceCache) -> bool {
+        std::ptr::eq(self.state.as_ptr(), Arc::as_ptr(&other.state))
+            && self.namespace == other.namespace
+            && self.origin == other.origin
+            && self.owner == other.owner
+            && match (&self.index_file, &other.index_file) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
     }
 
     /// Return whether this weak handle refers to the same cache state or backend

@@ -1501,6 +1501,10 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         INDEX_TYPE_NAME
     }
 
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
+    }
+
     fn provides_exact_answer(&self) -> bool {
         // It cannot serve equality on the list column itself (merge-insert joins).
         false

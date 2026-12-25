@@ -1701,14 +1701,8 @@ async fn load_whole_fts_segment_uncached(
                 .await?
         }
     };
-    let inverted = loaded
-        .as_any()
-        .downcast_ref::<InvertedIndex>()
-        .cloned()
-        .ok_or_else(|| {
-            Error::internal("uncached FTS segment load returned an unexpected index type")
-        })?;
-    Ok(Arc::new(inverted))
+    lance_index::scalar::downcast_scalar_index::<InvertedIndex>(loaded)
+        .map_err(|_| Error::internal("uncached FTS segment load returned an unexpected index type"))
 }
 
 async fn uncached_index_store_for_existing(
