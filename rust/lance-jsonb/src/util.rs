@@ -94,15 +94,16 @@ fn parse_escaped_string<'a>(
                         escape.keep_written(str_buf);
                         return Ok(escape.rest);
                     };
+                    let saved_idx = *idx;
                     *idx += 2;
                     let low = parse_unicode_escape(after, idx)?;
                     let n2 = low.value;
-                    rest = low.rest;
                     if !(0xDC00..=0xDFFF).contains(&n2) {
+                        *idx = saved_idx;
                         escape.keep_written(str_buf);
-                        low.keep_written(str_buf);
-                        return Ok(low.rest);
+                        return Ok(escape.rest);
                     }
+                    rest = low.rest;
 
                     #[allow(clippy::precedence)]
                     let n = (((n1 - 0xD800) << 10) | (n2 - 0xDC00)) + 0x1_0000;
@@ -256,6 +257,12 @@ mod tests {
             // Unicode escapes - Surrogate pairs
             (r#"\uD834\uDD1E"#, "𝄞"),     // G-clef (musical symbol)
             (r#"\u{D834}\u{DD1E}"#, "𝄞"), // Same with braces
+            // Unpaired high surrogates followed by valid escapes
+            (r#"\uD800\u0041"#, r#"\uD800A"#),
+            (r#"\uD800\uD834\uDD1E"#, "\\uD800𝄞"),
+            (r#"\uD800\uD801\uD834\uDD1E"#, "\\uD800\\uD801𝄞"),
+            (r#"\uD800\u{1F600}"#, "\\uD800😀"),
+            (r#"\u{D800}\u{41}"#, r#"\u{D800}A"#),
             // Mixed content
             (r#"Mixed: \u0041\n\t\"test\""#, "Mixed: A\n\t\"test\""),
             (r#"CJK: \u4E2D\u6587"#, "CJK: 中文"),
