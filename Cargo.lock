@@ -5270,6 +5270,7 @@ dependencies = [
  "opendal",
  "opendal-service-goosefs",
  "path_abs",
+ "percent-encoding",
  "pin-project",
  "prost",
  "quick-xml 0.41.0",

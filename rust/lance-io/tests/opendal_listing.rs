@@ -184,6 +184,42 @@ async fn test_delimited_location_reopens_listed_key() {
     assert_eq!(contents.as_ref(), b"1");
 }
 
+#[tokio::test]
+async fn directory_child_token_must_advance_past_same_named_parent() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(query_param("prefix", "run~1/a/"))
+        .and(query_param("delimiter", "/"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>run~1/a/</Key>\
+             <LastModified>2026-07-01T00:00:00Z</LastModified><Size>0</Size></Contents>\
+             <CommonPrefixes><Prefix>run~1/a/a/</Prefix></CommonPrefixes>\
+             <CommonPrefixes><Prefix>run~1/a/b/</Prefix></CommonPrefixes></ListBucketResult>",
+        ))
+        .mount(&server)
+        .await;
+    let (store, root) = opendal_s3(&server).await;
+    let dir = root.join("a");
+    let mut page_token = None;
+    for (name, next) in [("a", Some("a/")), ("b", None)] {
+        let page = store
+            .read_dir_page(
+                dir.clone(),
+                ReadDirOptions {
+                    limit: Some(1),
+                    page_token,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.result.common_prefixes, [dir.clone().join(name)]);
+        assert!(page.result.objects.is_empty());
+        assert_eq!(page.page_token.as_deref(), next);
+        page_token = page.page_token;
+    }
+}
+
 #[rstest]
 #[case::single(&["mount~1/part%23one"], "mount~1/part#one/")]
 #[case::nested(&["mount~1", "part%23one"], "part#one/")]
