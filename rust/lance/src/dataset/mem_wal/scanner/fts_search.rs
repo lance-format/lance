@@ -544,17 +544,12 @@ fn transient_fts_index_store(
         return Ok(None);
     }
 
+    let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref())?;
     let field_ids = columns
         .iter()
         .map(|column| {
-            schema
-                .index_of(column)
-                .map(|field_id| (column.as_str(), field_id as i32))
-                .map_err(|_| {
-                    Error::invalid_input(format!(
-                        "FTS query column '{column}' is not in the MemWAL schema"
-                    ))
-                })
+            resolve_fts_field(&lance_schema, column, document_granularity)
+                .map(|field| (column.as_str(), field.final_field_id))
         })
         .collect::<Result<Vec<_>>>()?;
 
@@ -6691,22 +6686,41 @@ mod tests {
         assert_eq!(search_ids(&planner, q).await, vec![1, 2]);
     }
 
+    #[rstest::rstest]
+    #[case::top_level("text", 1, true)]
+    #[case::nested("meta.b", 4, true)]
+    #[case::nested_not_maintained("meta.b", 4, false)]
     #[tokio::test]
-    async fn stale_active_memtable_index_uses_resolved_params() {
-        let schema = fts_schema();
+    async fn stale_active_memtable_index_uses_resolved_params(
+        #[case] column: &str,
+        #[case] field_id: i32,
+        #[case] maintained: bool,
+    ) {
+        let schema = nested_fts_schema();
+        let batch = |ids: [i32; 2]| {
+            let texts: Arc<dyn Array> = Arc::new(StringArray::from(vec!["Apple", "apple"]));
+            let meta: Vec<Arc<dyn Array>> = vec![
+                Arc::new(arrow_array::Int64Array::from(vec![0, 0])),
+                texts.clone(),
+            ];
+            let meta = arrow_array::StructArray::new(nested_meta_fields(), meta, None);
+            let ids = Arc::new(Int32Array::from(ids.to_vec()));
+            RecordBatch::try_new(schema.clone(), vec![ids, texts, Arc::new(meta)]).unwrap()
+        };
         let tmp = tempfile::tempdir().unwrap();
         let cs = InvertedIndexParams::default().lower_case(false);
-        let b0 = make_batch(&schema, &[1, 2], &["Apple", "apple"]);
-        let base =
-            Arc::new(write_indexed(tmp.path().to_str().unwrap(), b0, &[("text", &cs)]).await);
+        let uri = tmp.path().to_str().unwrap();
+        let base = Arc::new(write_indexed(uri, batch([1, 2]), &[(column, &cs)]).await);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
         indexes.enable_pk_index(&[("id".into(), 0)]);
-        let old = InvertedIndexParams::default().lower_case(true);
-        indexes
-            .add_fts_with_params("text_fts".into(), 1, "text".into(), old)
-            .unwrap();
-        let b1 = make_batch(&schema, &[3, 4], &["Apple", "apple"]);
+        if maintained {
+            let old = InvertedIndexParams::default().lower_case(true);
+            indexes
+                .add_fts_with_params("old_fts".into(), field_id, column.into(), old)
+                .unwrap();
+        }
+        let b1 = batch([3, 4]);
         let (pos, off, _) = batch_store.append(b1.clone()).unwrap();
         indexes
             .insert_with_batch_position(&b1, off, Some(pos))
@@ -6726,7 +6740,7 @@ mod tests {
         );
         let planner = LsmFtsSearchPlanner::new(collector, vec!["id".into()], schema);
         assert_eq!(
-            search_ids(&planner, match_leaf("Apple", "text")).await,
+            search_ids(&planner, match_leaf("Apple", column)).await,
             vec![1, 3]
         );
     }
