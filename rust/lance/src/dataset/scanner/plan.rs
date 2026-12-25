@@ -20,7 +20,6 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaR
 use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
 use datafusion::common::{ScalarValue, exec_datafusion_err};
-use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
     Expr, Operator, lit,
@@ -47,7 +46,6 @@ use futures::{FutureExt, TryFutureExt, TryStreamExt};
 use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
     LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
@@ -70,8 +68,8 @@ use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
-    AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
-    project,
+    AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, optimizer_config,
+    physical_optimizer, project,
 };
 use crate::{Dataset, Error, Result};
 
@@ -1757,13 +1755,9 @@ impl Scanner {
                 plan = self.apply_read_widths(plan).await;
             }
 
-            let optimizer = get_physical_optimizer();
-            let mut options = ConfigOptions::default();
-            options.execution.target_partitions = self
-                .target_parallelism
-                .unwrap_or_else(get_num_compute_intensive_cpus);
-            for rule in optimizer.rules {
-                plan = rule.optimize(plan, &options)?;
+            let options = optimizer_config(self.target_parallelism, true, false);
+            for rule in &physical_optimizer().rules {
+                plan = rule.optimize(plan, options.as_ref())?;
             }
 
             return Ok((plan, ordered_index_decline));
@@ -1852,11 +1846,6 @@ impl Scanner {
         // Done here because resolving them is async and building a node is not.
         plan = self.apply_read_widths(plan).await;
 
-        let optimizer = get_physical_optimizer();
-        let mut options = ConfigOptions::default();
-        options.execution.target_partitions = self
-            .target_parallelism
-            .unwrap_or_else(get_num_compute_intensive_cpus);
         // Rows must come back in plan order unless the caller opted out and
         // nothing ranks them.
         let order_matters = self.ordered
@@ -1877,8 +1866,8 @@ impl Scanner {
         };
         // Round-robin partitions are merged back in order only by an ordering the
         // output declares; otherwise they arrive in whichever order they finish.
-        options.optimizer.enable_round_robin_repartition =
-            !order_matters || visible_order.is_some();
+        let enable_round_robin_repartition = !order_matters || visible_order.is_some();
+        let prefer_existing_sort = visible_order.is_some();
         if let Some(order) = visible_order {
             // `EnforceDistribution` then merges any partitions back in this order
             plan = Arc::new(OutputRequirementExec::new(
@@ -1887,11 +1876,14 @@ impl Scanner {
                 Distribution::SinglePartition,
                 None,
             ));
-            // Otherwise the merge is replaced by a coalesce and a full re-sort
-            options.optimizer.prefer_existing_sort = true;
         }
-        for rule in optimizer.rules {
-            plan = rule.optimize(plan, &options)?;
+        let options = optimizer_config(
+            self.target_parallelism,
+            enable_round_robin_repartition,
+            prefer_existing_sort,
+        );
+        for rule in &physical_optimizer().rules {
+            plan = rule.optimize(plan, options.as_ref())?;
         }
 
         Ok((plan, ordered_index_decline))
@@ -2044,6 +2036,7 @@ mod tests {
     use arrow::datatypes::Int32Type;
     use arrow_array::{RecordBatchIterator, cast::AsArray, types::UInt64Type};
     use arrow_schema::Fields;
+    use datafusion::config::ConfigOptions;
     use datafusion::execution::{TaskContext, context::SessionContext};
     use datafusion::physical_optimizer::{PhysicalOptimizerRule, limit_pushdown::LimitPushdown};
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
