@@ -201,13 +201,14 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
             // Manifests record a relative base as an absolute path, so a
             // reference also matches the path it resolves to. All matches are
             // collected together, so a name cannot hide another base's path.
-            let absolute_ref = absolute_uri(ref_str)?;
+            // A reference that is not a valid location can still be a name.
+            let absolute_ref = absolute_uri(ref_str).ok();
             let mut matching: Vec<(&u32, &BasePath)> = all_bases
                 .iter()
                 .filter(|(_, base)| {
                     base.name.as_deref() == Some(ref_str)
                         || base.path == ref_str
-                        || base.path == absolute_ref
+                        || absolute_ref.as_deref() == Some(base.path.as_str())
                 })
                 .collect();
             match matching.as_slice() {

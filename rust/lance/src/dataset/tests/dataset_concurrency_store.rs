@@ -256,6 +256,35 @@ async fn test_add_bases() {
     );
 }
 
+/// A malformed URI is not a relative local path: registering it must fail,
+/// instead of recording a directory under the working directory that later
+/// writes to the base would silently use.
+#[tokio::test]
+async fn test_add_bases_rejects_a_malformed_uri() {
+    let test_dir = TempStrDir::default();
+    let uri = format!("{}/primary", test_dir.as_str());
+    let data = record_batch!(("id", Int32, [0, 1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        &uri,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let malformed = BasePath::new(0, "s3://[invalid".to_string(), Some("cold".into()), true);
+    let result = Arc::new(dataset).add_bases(vec![malformed], None).await;
+    let Err(error) = result else {
+        let registered = result.unwrap().manifest().base_paths.clone();
+        panic!("expected the malformed URI to be rejected, registered {registered:?}");
+    };
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("Invalid storage URI"), "{error}");
+
+    let reopened = Dataset::open(&uri).await.unwrap();
+    assert!(reopened.manifest().base_paths.is_empty());
+}
+
 /// A base registered through a relative path must stay readable from another
 /// working directory. The child process writes with relative paths; this process
 /// has a different working directory and opens the results by absolute path.
