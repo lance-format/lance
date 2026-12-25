@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod append;
+
 use super::*;
 use crate::feature_flags::{
     FLAG_OBJECT_METADATA, FLAG_ROW_ADDR_INDICES, FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES,
-    FLAG_ZONE_WRITE_SEEDS,
+    FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS,
 };
 use crate::format::overlay::{OverlayCoverage, TOMBSTONE_FIELD_ID};
 use crate::format::pb;

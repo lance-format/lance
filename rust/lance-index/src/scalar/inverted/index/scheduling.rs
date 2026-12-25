@@ -243,6 +243,27 @@ impl SearchGuard<'_> {
             .clamp(1, DEFAULT_FTS_SEARCH_CHUNK);
         (chunk, workers_per_search)
     }
+
+    /// Term chunk size and in-flight task limit for `combined_fields` term
+    /// materialization on `lance-cpu`.
+    ///
+    /// Unlike `chunk_size` (which batches partition I/O+CPU waves), all loaded
+    /// postings are already resident in memory before term materialization
+    /// starts. We therefore do not impose a 16-item ceiling: when
+    /// `workers_per_search == 1` (single worker or saturated concurrency),
+    /// `chunk_size >= terms` keeps all terms in a single `spawn_cpu` hop,
+    /// while multi-worker queries finish materialization in one parallel wave.
+    pub(in crate::scalar::inverted) fn combined_term_scheduling(
+        &self,
+        terms: usize,
+        workers: usize,
+    ) -> (usize, usize) {
+        let workers = workers.max(1);
+        let active = self.0.active.load(Ordering::Relaxed).max(1);
+        let workers_per_search = workers.div_ceil(active).max(1);
+        let chunk = terms.div_ceil(workers_per_search).max(1);
+        (chunk, workers_per_search)
+    }
 }
 
 impl Drop for SearchGuard<'_> {
@@ -720,5 +741,48 @@ mod tests {
         drop(extra_16);
         drop(extra_15);
         assert_eq!(g1.compound_scheduling(4, 32), (1, 32));
+    }
+
+    #[test]
+    fn combined_term_scheduling_adapts_to_concurrency() {
+        let concurrency = SearchConcurrency::default();
+        let g1 = concurrency.enter();
+        // Low concurrency: 1 term per task up to `workers`, 1 wave beyond `workers`.
+        assert_eq!(g1.combined_term_scheduling(0, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(1, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(4, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(20, 32), (1, 32));
+        assert_eq!(g1.combined_term_scheduling(64, 32), (2, 32));
+
+        // Zero / single workers keep everything in one chunk (even >16 terms).
+        assert_eq!(g1.combined_term_scheduling(0, 0), (1, 1));
+        assert_eq!(g1.combined_term_scheduling(4, 0), (4, 1));
+        assert_eq!(g1.combined_term_scheduling(20, 1), (20, 1));
+        assert_eq!(g1.combined_term_scheduling(64, 1), (64, 1));
+
+        // At active = 16 on 32 workers, workers_per_search = 2; on 54 workers,
+        // non-divisible `54.div_ceil(16) = 4`.
+        let extra_15: Vec<_> = (0..15).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.combined_term_scheduling(4, 32), (2, 2));
+        assert_eq!(g1.combined_term_scheduling(5, 32), (3, 2));
+        assert_eq!(g1.combined_term_scheduling(20, 32), (10, 2));
+        assert_eq!(g1.combined_term_scheduling(64, 32), (32, 2));
+        assert_eq!(g1.combined_term_scheduling(20, 54), (5, 4));
+
+        // At active = 32 on 32 workers, workers_per_search = 1: single chunk for all term counts.
+        let extra_16: Vec<_> = (0..16).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.combined_term_scheduling(4, 32), (4, 1));
+        assert_eq!(g1.combined_term_scheduling(20, 32), (20, 1));
+        assert_eq!(g1.combined_term_scheduling(64, 32), (64, 1));
+
+        // Saturated active > workers (C=64 on 32 and 54 workers).
+        let extra_32: Vec<_> = (0..32).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.combined_term_scheduling(20, 32), (20, 1));
+        assert_eq!(g1.combined_term_scheduling(20, 54), (20, 1));
+
+        drop(extra_32);
+        drop(extra_16);
+        drop(extra_15);
+        assert_eq!(g1.combined_term_scheduling(4, 32), (1, 32));
     }
 }
