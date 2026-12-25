@@ -67,6 +67,20 @@ pub fn error_message(error: PyErr) -> String {
     })
 }
 
+/// Call Python code from a Lance task.
+///
+/// The code can call back into Lance, which blocks this thread. Tokio must first
+/// hand the other tasks of this worker to another thread. Only a multi-thread
+/// runtime can do that.
+pub fn attach_callback<R>(f: impl FnOnce(Python<'_>) -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| Python::attach(f))
+        }
+        _ => Python::attach(f),
+    }
+}
+
 /// A wrapper around tokio runtime.
 ///
 /// This is used to spawn tasks in the background and wait synchronously for them
