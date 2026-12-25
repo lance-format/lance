@@ -1056,6 +1056,24 @@ pub(crate) fn transform_fts_document_stream(
     )))
 }
 
+/// Whether `details` is a legacy blank `InvertedIndexDetails` (Lance 0.20-0.34),
+/// possibly with only `posting_format_version` filled in.
+pub(crate) fn is_blank_inverted_details(details: &InvertedIndexDetails) -> bool {
+    *details
+        == InvertedIndexDetails {
+            posting_format_version: details.posting_format_version,
+            ..Default::default()
+        }
+}
+
+/// Whether `details` carries an inverted-index type URL with a blank payload.
+pub(crate) fn has_blank_inverted_details(details: &prost_types::Any) -> bool {
+    is_inverted_details_type(&details.type_url)
+        && (details.value.is_empty()
+            || InvertedIndexDetails::decode(details.value.as_slice())
+                .is_ok_and(|decoded| is_blank_inverted_details(&decoded)))
+}
+
 /// Fill legacy posting-format metadata while leaving protobuf-default row
 /// document granularity untouched.
 ///
@@ -2049,18 +2067,9 @@ pub(in crate::index) async fn try_promote_segment(
     {
         return Ok(None);
     }
-    let details = match segment.index_details.as_ref() {
-        Some(details_any) => {
-            let details =
-                InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
-                    Error::io(format!(
-                        "failed to decode InvertedIndexDetails payload: {error}"
-                    ))
-                })?;
-            normalize_inverted_details(segment, details)?
-        }
-        None => normalize_inverted_details(segment, InvertedIndexDetails::default())?,
-    };
+    let raw_field_path = dataset.schema().field_path(segment.fields[0])?;
+    let details_any = fetch_index_details(dataset, &raw_field_path, segment).await?;
+    let details = InvertedIndexDetails::decode(details_any.value.as_slice())?;
     let field = resolve_fts_field_by_id(
         dataset.schema(),
         segment.fields[0],
