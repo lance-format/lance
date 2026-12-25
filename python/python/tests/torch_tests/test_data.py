@@ -359,6 +359,98 @@ def test_iter_rejects_null_integer_vector_rows(tmp_path, shaped_tensor):
     assert raw[0]["vec"][1].as_py() is None
 
 
+@pytest.mark.parametrize("layout", ["scalar", "list", "tensor"])
+@pytest.mark.parametrize(
+    "dtype,value,exact",
+    [
+        (pa.int64(), 2**53 + 1, False),
+        (pa.int64(), -(2**53 + 1), False),
+        (pa.int64(), 2**63 - 1, False),
+        (pa.uint64(), 2**64 - 1, False),
+        (pa.int64(), 2**54, True),
+        (pa.int64(), -(2**63), True),
+        (pa.uint64(), 2**63, True),
+        (pa.int64(), 2**63 - 1024, True),
+        (pa.uint64(), 2**64 - 2048, True),
+        (pa.int64(), 42, True),
+        (pa.int32(), 2**31 - 1, True),
+        (pa.uint32(), 2**32 - 1, True),
+    ],
+)
+def test_iter_nullable_integer_precision(tmp_path, layout, dtype, value, exact):
+    values = pa.array([value, None, 0, 2], type=dtype)
+    arr = values
+    if layout != "scalar":
+        arr = pa.FixedSizeListArray.from_arrays(values, 2)
+        if layout == "tensor":
+            arr = pa.ExtensionArray.from_storage(
+                pa.fixed_shape_tensor(dtype, [1, 2]), arr
+            )
+    ds = lance.write_dataset(pa.table({"feature": arr}), tmp_path)
+    raw = next(iter(LanceDataset(ds, batch_size=4, to_tensor_fn=None)))
+    assert raw["feature"].equals(arr)
+    loader = LanceDataset(ds, batch_size=4)
+    if exact:
+        actual = next(iter(loader)).flatten()
+        assert actual.dtype == torch.float64
+        assert int(actual[0].item()) == value
+        assert torch.isnan(actual[1])
+        assert actual[2:].tolist() == [0, 2]
+    else:
+        with pytest.raises(ValueError, match="integer.*precision.*to_tensor_fn"):
+            next(iter(loader))
+
+
+@pytest.mark.parametrize("dtype", [pa.int64(), pa.uint64()])
+def test_iter_nullable_integer_precision_inside_exact_bounds(tmp_path, dtype):
+    values = pa.array([2**54, 2**54 + 1, 2**55, None], type=dtype)
+    ds = lance.write_dataset(pa.table({"feature": values}), tmp_path)
+    with pytest.raises(ValueError, match="integer.*precision.*to_tensor_fn"):
+        next(iter(LanceDataset(ds, batch_size=4)))
+
+
+@pytest.mark.parametrize("shaped_tensor", [False, True], ids=["list", "tensor"])
+def test_iter_nullable_integer_precision_respects_slice(tmp_path, shaped_tensor):
+    values = pa.array([2**53 + 1, None, 2**54, None, 2**53 + 1, None])
+    vectors = pa.FixedSizeListArray.from_arrays(values, 2)
+    if shaped_tensor:
+        vectors = pa.ExtensionArray.from_storage(
+            pa.fixed_shape_tensor(pa.int64(), [1, 2]), vectors
+        )
+    batch = pa.record_batch({"feature": vectors})
+    ds = lance.write_dataset(batch, tmp_path)
+
+    def sampler(dataset, **kwargs):
+        yield batch.slice(1, 1)
+        yield batch.slice(2, 1)
+
+    it = iter(LanceDataset(ds, batch_size=1, sampler=sampler))
+    first = next(it).flatten()
+    assert int(first[0].item()) == 2**54
+    assert torch.isnan(first[1])
+    with pytest.raises(ValueError, match="integer.*precision.*to_tensor_fn"):
+        next(it)
+
+
+@pytest.mark.parametrize("layout", ["scalar", "list"])
+def test_iter_integer_precision_without_nulls_and_all_nulls(tmp_path, layout):
+    value = 2**53 + 1
+    values = pa.array([value, value + 2, None, None], type=pa.int64())
+    batch_size = 2
+    arr = values
+    if layout == "list":
+        arr = pa.FixedSizeListArray.from_arrays(values, 2)
+        batch_size = 1
+    ds = lance.write_dataset(
+        pa.table({"feature": arr}), tmp_path, max_rows_per_file=batch_size
+    )
+    first, second = list(LanceDataset(ds, batch_size=batch_size))
+    assert first.dtype == torch.int64
+    assert first.flatten().tolist() == [value, value + 2]
+    assert second.dtype == torch.float64
+    assert torch.isnan(second).all()
+
+
 def iter_over_dataset(tmp_path):
     ds = lance.dataset(tmp_path / "data.lance")
 
@@ -1625,6 +1717,28 @@ def test_loader_shards_only_saved_filter(tmp_path, granularity):
     )
     rows = [row for batch in batches for row in batch.tolist()]
     assert rows == [7, 8, 9, 10, 11]
+
+
+@pytest.mark.filterwarnings("ignore:rank and world_size:DeprecationWarning")
+@pytest.mark.parametrize("granularity", [None, "fragment"])
+def test_loader_shards_saved_window_by_fragment(tmp_path, granularity):
+    uri = tmp_path / "data.lance"
+    lance.write_dataset(pa.table({"id": range(12)}), uri, max_rows_per_file=3)
+    view = lance.dataset(uri, default_scan_options={"offset": 2, "limit": 7})
+    rows = [
+        row
+        for rank in range(2)
+        for batch in LanceDataset(
+            view,
+            batch_size=2,
+            columns=["id"],
+            rank=rank,
+            world_size=2,
+            shard_granularity=granularity,
+        )
+        for row in batch.tolist()
+    ]
+    assert sorted(rows) == list(range(2, 9))
 
 
 @pytest.mark.parametrize("samples", [0, 3, 12])

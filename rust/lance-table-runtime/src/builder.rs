@@ -11,6 +11,7 @@ use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tracing::{DATASET_LOADING_EVENT, TRACE_DATASET_EVENTS};
 use lance_core::{Error, Result};
 use lance_file::reader::FileReaderOptions;
+use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::PayloadReadBudget;
 use lance_io::storage::Path;
 use lance_io::storage::{
@@ -25,7 +26,9 @@ use lance_table::{
         storage_contract::check_manifest_storage_version,
     },
     io::commit::external_manifest::ExternalManifestCommitHandler,
-    io::commit::{CommitHandler, ManifestLocation, commit_handler_from_url_and_store},
+    io::commit::{
+        CommitHandler, ManifestLocation, ManifestNamingScheme, commit_handler_from_url_and_store,
+    },
 };
 use prost::Message;
 use tracing::{info, instrument};
@@ -56,6 +59,9 @@ impl<T> std::future::Future for AdmittedBoxFuture<'_, T> {
 pub struct TableBuilder {
     /// Optional pre-loaded manifest to avoid loading it again.
     manifest: Option<Manifest>,
+    /// Naming scheme of the pre-loaded manifest's file. When set, its location
+    /// is built from the base path instead of asking the commit handler.
+    manifest_naming_scheme: Option<ManifestNamingScheme>,
     session: Option<Arc<TableSession>>,
     commit_handler: Option<Arc<dyn CommitHandler>>,
     options: StorageParams,
@@ -81,6 +87,7 @@ impl std::fmt::Debug for TableBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TableBuilder")
             .field("manifest", &self.manifest.is_some())
+            .field("manifest_naming_scheme", &self.manifest_naming_scheme)
             .field("session", &self.session.is_some())
             .field("commit_handler", &self.commit_handler.is_some())
             .field("version", &self.version)
@@ -110,6 +117,7 @@ impl TableBuilder {
             session: None,
             version: None,
             manifest: None,
+            manifest_naming_scheme: None,
             file_reader_options: None,
             storage_options_override: None,
             base_store_params: HashMap::new(),
@@ -229,6 +237,23 @@ impl TableBuilder {
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         let manifest = Manifest::try_from(lance_table::format::pb::Manifest::decode(manifest)?)?;
         self.manifest = Some(manifest);
+        self.manifest_naming_scheme = None;
+        Ok(self)
+    }
+
+    /// Use a serialized manifest as in [`Self::with_serialized_manifest`], whose
+    /// file is named by `naming_scheme` under the opened base path.
+    ///
+    /// The open sends no request for the manifest file, so its location has no
+    /// size or ETag and nothing checks that the file exists.
+    #[doc(hidden)]
+    pub fn with_serialized_manifest_naming_scheme(
+        mut self,
+        manifest: &[u8],
+        naming_scheme: ManifestNamingScheme,
+    ) -> Result<Self> {
+        self = self.with_serialized_manifest(manifest)?;
+        self.manifest_naming_scheme = Some(naming_scheme);
         Ok(self)
     }
 
@@ -924,9 +949,10 @@ impl TableBuilder {
         } else {
             version_number
         };
-        let table = Self::load_by_uri(
+        let table = Self::load_by_uri_impl(
             session,
             manifest,
+            self.manifest_naming_scheme,
             self.file_reader_options,
             table_uri,
             load_version,
@@ -989,15 +1015,63 @@ impl TableBuilder {
         base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
         allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
+        Self::load_by_uri_impl(
+            session,
+            manifest,
+            None,
+            file_reader_options,
+            table_uri,
+            version_number,
+            storage,
+            base_path,
+            commit_handler,
+            store_params,
+            base_store_params,
+            allow_external_blob_outside_bases,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_by_uri_impl(
+        session: Arc<TableSession>,
+        manifest: Option<Manifest>,
+        manifest_naming_scheme: Option<ManifestNamingScheme>,
+        file_reader_options: Option<FileReaderOptions>,
+        table_uri: String,
+        version_number: Option<u64>,
+        storage: Arc<Storage>,
+        base_path: Path,
+        commit_handler: Arc<dyn CommitHandler>,
+        store_params: Option<StorageParams>,
+        base_store_params: Option<Arc<HashMap<String, StorageParams>>>,
+        allow_external_blob_outside_bases: bool,
+    ) -> Result<Table> {
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let supplied = manifest.is_some();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
             ensure_can_read_manifest(&manifest)?;
             check_manifest_storage_version(&mut manifest)?;
-            let location = commit_handler
-                .resolve_version_location(&base_path, manifest.version, &storage)
-                .await?;
-            if manifest.schema.has_dictionary_types() {
+            let location = match manifest_naming_scheme {
+                Some(naming_scheme) => ManifestLocation {
+                    version: manifest.version,
+                    path: naming_scheme.manifest_path(&base_path, manifest.version),
+                    size: None,
+                    naming_scheme,
+                    e_tag: None,
+                    identity: None,
+                    last_modified: None,
+                },
+                None => {
+                    commit_handler
+                        .resolve_version_location(&base_path, manifest.version, &storage)
+                        .await?
+                }
+            };
+            // Only legacy (V1) storage reads schema dictionaries from the manifest file.
+            if manifest.data_storage_format.version == ConcreteFileVersion::V1
+                && manifest.schema.has_dictionary_types()
+            {
                 let reader = storage.open(&location.path).await?;
                 populate_manifest_schema_dictionaries(&mut manifest, reader.as_ref()).await?;
             }
@@ -1075,9 +1149,9 @@ impl TableBuilder {
         )
         .await?;
         if supplied {
-            // Resolving a transferred version found the current object's ETag.
-            // The sender may have read a previous generation at the same path.
-            // Keep cache reuse local to this handle and its clones.
+            // A transferred manifest's location has no ETag or the current
+            // object's, and the sender may have read a previous generation at
+            // the same path. Keep cache reuse local to this handle and its clones.
             table.state.manifest_source = ManifestSource::Supplied;
         }
         if let Some(indices) = prefetched_indices {

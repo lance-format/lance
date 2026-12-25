@@ -837,7 +837,7 @@ fn eval_single_row_with_budget(
 /// Estimate the hydrated byte size of a single row `row` from a batch taken with
 /// `BlobHandling::AllDescriptions`, paired with the original Lance schema field.
 /// Returns `(known_bytes, has_unknown_external_blob)`.
-fn field_contains_blob(field: &LanceField) -> bool {
+pub(super) fn field_contains_blob(field: &LanceField) -> bool {
     field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
 }
 

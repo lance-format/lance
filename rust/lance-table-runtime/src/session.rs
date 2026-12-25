@@ -51,6 +51,9 @@ pub struct TableSession {
     store_registry: Arc<StorageRegistry>,
     spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
+    // A handle rebound to another backend keeps its URI. Reapply its cache
+    // scope when the caller replaces the session, including after checkout.
+    storage_scope: Option<Arc<str>>,
     unregistered_external_blob_policy: UnregisteredExternalBlobPolicy,
     index_metadata_observer: Option<fn(&Manifest, &[IndexMetadata])>,
     /// Bounds the memory that reads of this session's tables hold.
@@ -81,6 +84,7 @@ impl TableSession {
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
+            storage_scope: None,
             unregistered_external_blob_policy: UnregisteredExternalBlobPolicy::Allow,
             read_budget: None,
             index_metadata_observer: None,
@@ -171,6 +175,21 @@ impl TableSession {
             .insert(version)
         {
             recent.count += 1;
+        }
+    }
+
+    pub(crate) fn with_storage_scope(&self, scope: Arc<str>) -> Arc<Self> {
+        let mut scoped = self.with_cache_identity(Some(&scope));
+        scoped.storage_scope = Some(scope);
+        Arc::new(scoped)
+    }
+
+    pub(crate) fn preserve_storage_scope(&self, session: Arc<Self>) -> Arc<Self> {
+        match &self.storage_scope {
+            Some(scope) if session.storage_scope.as_ref() != Some(scope) => {
+                session.with_storage_scope(scope.clone())
+            }
+            _ => session,
         }
     }
 
@@ -275,6 +294,17 @@ impl TableSession {
         self.spill_store.as_ref()
     }
 
+    /// Share the configured scratch store with a resource-owned operation.
+    ///
+    /// ```
+    /// # fn example(session: &lance_table_runtime::session::TableSession) {
+    /// let scratch = session.shared_spill_store();
+    /// # }
+    /// ```
+    pub fn shared_spill_store(&self) -> Arc<dyn SpillStore> {
+        self.spill_store.clone()
+    }
+
     /// Set the policy for external blob descriptors without a registered base.
     pub fn with_unregistered_external_blob_policy(
         mut self,
@@ -332,9 +362,8 @@ impl Default for TableSession {
                 CacheMetricsKind::Index,
             ),
             LanceCache::with_backend_and_metrics_kind(
-                Arc::new(QuickCacheBackend::with_shard_policy(
+                Arc::new(QuickCacheBackend::with_shared_capacity(
                     DEFAULT_METADATA_CACHE_SIZE,
-                    QuickCacheShardPolicy::Recommended,
                 )),
                 CacheMetricsKind::Metadata,
             ),

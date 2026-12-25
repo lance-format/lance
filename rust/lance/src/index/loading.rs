@@ -31,6 +31,7 @@ use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_index::scalar::ScalarIndex;
 use lance_index::scalar::expression::{
     IndexInformationProvider, MultiQueryParser, ScalarIndexPlanner, ScalarQueryParser,
+    extract_nested_column_path,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{QueryDomain, ScalarIndexPlugin};
@@ -931,10 +932,10 @@ async fn resolve_query_parsers(
                     let Expr::ScalarFunction(call) = expr else {
                         return Ok(false);
                     };
-                    let Some(Expr::Column(column)) = call.args.first() else {
+                    let Some(path) = call.args.first().and_then(extract_nested_column_path) else {
                         return Ok(false);
                     };
-                    Ok(column.name == pending.field_path
+                    Ok(path == pending.field_path
                         && parser
                             .visit_scalar_function(
                                 &pending.field_path,
@@ -1242,22 +1243,15 @@ impl Dataset {
                 return Ok(ScalarIndexInfo::default());
             }
 
-            // Check if this is an FTS index by looking at index details
-            let is_fts_index = if let Some(details) = &index.index_details {
-                IndexDetails(details.clone()).supports_fts()
-            } else {
-                false
-            };
-
-            // Only include indices with non-empty fragment bitmaps, except for FTS indices
-            // which need to be discoverable even when empty
+            // Only include indices with non-empty fragment bitmaps: a search needs a
+            // segment that covers a fragment of the dataset.
             let has_non_empty_bitmap = index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
                 !bitmap.is_empty()
                     && !(bitmap & self.table_state.fragment_bitmap.as_ref()).is_empty()
             });
 
             // Dependencies and carried columns do not add query inputs.
-            if input_fields.is_empty() || !(has_non_empty_bitmap || is_fts_index) {
+            if input_fields.is_empty() || !has_non_empty_bitmap {
                 continue;
             }
             let keyed_columns = input_fields
@@ -1287,8 +1281,13 @@ impl Dataset {
                 .collect::<Fields>();
             let field_path = keys[0].name().clone();
 
-            let mut index_details =
-                IndexDetails(fetch_index_details(self, &field_path, index).await?);
+            let mut index_details = IndexDetails(match index.index_details.as_ref() {
+                Some(d) if scalar::inverted::has_blank_inverted_details(d) => d.clone(),
+                Some(_) => fetch_index_details(self, &field_path, index).await?,
+                None => {
+                    Box::pin(scalar::infer_scalar_index_details(self, &field_path, index)).await?
+                }
+            });
             if index_details.is_vector() {
                 continue;
             }

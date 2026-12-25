@@ -93,6 +93,14 @@ pub mod arrow;
 pub mod blob;
 pub mod datafusion;
 pub mod dataset;
+pub use lance_index::resources::{
+    IndexBuildOptions, IndexBuildResourceStats, IndexBuildResources, IndexBuildStatistics,
+    admission::{
+        IndexBuildAdmissionStats, IndexBuildCoordinatorConfig, IndexBuildProcessStats,
+        configure_index_build_coordinator, index_build_admission_stats, index_build_process_stats,
+    },
+};
+
 pub mod index;
 pub mod io;
 #[cfg(feature = "metrics")]

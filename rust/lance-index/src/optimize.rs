@@ -7,11 +7,16 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::progress::{IndexBuildProgress, noop_progress};
+use crate::resources::IndexBuildOptions;
 
 /// Options for optimizing all indices.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct OptimizeOptions {
+    /// Execution-only memory and scratch limits in bytes for the whole invocation.
+    /// Dataset optimization currently refuses bounded execution.
+    pub index_build_options: IndexBuildOptions,
+
     /// Maximum parallelism of compute-intensive stages during local index optimization.
     ///
     /// Must be greater than zero. `None` preserves the configured defaults.
@@ -35,6 +40,28 @@ pub struct OptimizeOptions {
     /// A common usage pattern will be that, the caller can keep a large snapshot of the index of the base version,
     /// and accumulate a few delta indices, then merge them into the snapshot.
     pub num_indices_to_merge: Option<usize>,
+
+    /// Choose the number of segments to merge by their size, for each index.
+    /// Default: unset.
+    ///
+    /// When set (finite and > 0.0, for example `1.5`), the oldest segments are
+    /// left as they are for as long as each covers more than this many times
+    /// the rows of all newer ones together. The rest is merged; new rows count
+    /// as the newest segment. So a large segment is not written again to absorb
+    /// a small append, while the number of segments stays logarithmic in the
+    /// size of the table. `CompactionOptions::compaction_size_ratio` is the same
+    /// rule for fragments.
+    ///
+    /// Older segments of a vector index that have another model are left as
+    /// they are. With no segments to merge, a vector index may still rebalance
+    /// its partitions, as with an unset `num_indices_to_merge`.
+    ///
+    /// Queries mask the deleted rows of a segment that stays, but a full-text
+    /// index counts them in its BM25 statistics until the segment is merged.
+    ///
+    /// Cannot be combined with `num_indices_to_merge`, `retrain`, a
+    /// consolidation or an upgrade.
+    pub segment_size_ratio: Option<f32>,
 
     /// Allow automatic IVF partition splitting and joining with an explicit merge count.
     /// Default: false.
@@ -131,8 +158,10 @@ pub struct OptimizeOptions {
 impl Default for OptimizeOptions {
     fn default() -> Self {
         Self {
+            index_build_options: IndexBuildOptions::default(),
             num_threads: None,
             num_indices_to_merge: None,
+            segment_size_ratio: None,
             enable_partition_rebalancing: false,
             index_names: None,
             retrain: false,
@@ -148,6 +177,20 @@ impl Default for OptimizeOptions {
 }
 
 impl OptimizeOptions {
+    /// Set limits for the whole invocation, including all segments and merges.
+    ///
+    /// ```
+    /// use lance_index::{optimize::OptimizeOptions, resources::IndexBuildOptions};
+    /// let options = OptimizeOptions::new().with_index_build_options(IndexBuildOptions {
+    ///     memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///     ..Default::default()
+    /// });
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.index_build_options = options;
+        self
+    }
+
     /// Limit compute-stage parallelism for local index optimization.
     ///
     /// See [`Self::num_threads`] for the scope of the limit. Zero is rejected
@@ -268,6 +311,19 @@ impl OptimizeOptions {
 
     pub fn num_indices_to_merge(mut self, num: Option<usize>) -> Self {
         self.num_indices_to_merge = num;
+        self
+    }
+
+    /// Merge the newest segments and leave large older ones as they are; see
+    /// the field [`Self::segment_size_ratio`].
+    ///
+    /// ```
+    /// use lance_index::optimize::OptimizeOptions;
+    /// let options = OptimizeOptions::default().segment_size_ratio(Some(1.5));
+    /// assert_eq!(options.segment_size_ratio, Some(1.5));
+    /// ```
+    pub fn segment_size_ratio(mut self, ratio: Option<f32>) -> Self {
+        self.segment_size_ratio = ratio;
         self
     }
 

@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use datafusion_expr::Expr;
+use arrow_schema::DataType;
+use datafusion::common::{DFSchema, tree_node::TreeNode};
+use datafusion_expr::{Expr, ExprSchemable};
+use lance_datafusion::planner::Planner;
 use lance_index::{
     metrics::NoOpMetricsCollector,
     prefilter::PreFilter,
@@ -44,7 +48,8 @@ pub enum ExactScalarEval {
 /// `scope_fragments` (or the entire snapshot when `None`).
 ///
 /// The returned mask is always in [`MaskDomain::RowAddress`], even on datasets
-/// with stable row IDs enabled.
+/// with stable row IDs enabled. Floating-point comparisons are normalized by
+/// the shared planner before exactness is checked.
 pub async fn evaluate_exact_scalar_filter(
     dataset: &Arc<Dataset>,
     expr: &Expr,
@@ -62,7 +67,8 @@ pub async fn evaluate_exact_scalar_filter(
 }
 
 /// Check index exactness, fragment coverage, and overlay freshness for `expr`
-/// without reading scalar index postings.
+/// without reading scalar index postings, using the same floating-point
+/// normalization as execution.
 pub async fn can_evaluate_exact_scalar_filter(dataset: &Arc<Dataset>, expr: &Expr) -> Result<bool> {
     Ok(plan_exact_scalar_filter(dataset, expr, None, &[], None)
         .await?
@@ -126,8 +132,19 @@ pub async fn evaluate_scoped_exact_scalar_filter(
 /// Evaluate a resolved predicate over assigned segments of one logical scalar index.
 ///
 /// The returned pair contains full-predicate bounds and the fragments for which
-/// evaluation coverage was established. Initially only single-key B-tree is
-/// supported.
+/// evaluation coverage was established. Single-key B-tree, Bitmap, and
+/// LabelList indices are supported when the complete predicate has an exact
+/// native index plan. LabelList requires format version 1 or newer (with
+/// list-null metadata) and supports exact list-membership predicates rather
+/// than whole-list equality. ZoneMap and BloomFilter indices are also
+/// supported with conservative bounds: supported pruning predicates and mixed
+/// conjuncts return `AtMost` live candidates with `evaluated_fragments == scope`
+/// (requiring residual evaluation), while standalone `IS NULL` (and ZoneMap
+/// `IS NOT NULL`) without residual conjuncts stay exact when the index stores
+/// a null bitmap.
+/// Floating-point key and list-item predicates use the shared planner's
+/// normalization before index planning, including comparisons involving signed
+/// zeros and NaNs.
 /// Keep `scope_fragments` as explicit caller context: it is not included in the
 /// native result or its serialized evaluation-coverage column.
 ///
@@ -219,6 +236,17 @@ pub async fn evaluate_assigned_scalar_filter(
     }
 
     let selected = assigned_segments.iter().copied().collect::<HashSet<_>>();
+    // `load_indices()` filters out segments whose format version exceeds this
+    // build's reader limit; inspect raw committed metadata so unsupported
+    // future versions are rejected before empty-scope or assignment shortcuts.
+    for index in crate::index::loading::load_all_indices_by_name(dataset, index_name).await? {
+        if crate::index::segment::unsupported_index_version(&index).is_some() {
+            return Err(Error::not_supported(format!(
+                "Index '{index_name}' segment {} has unsupported format version {}",
+                index.uuid, index.index_version
+            )));
+        }
+    }
     let indices = dataset.load_indices().await?;
     let named = indices
         .iter()
@@ -253,6 +281,8 @@ pub async fn evaluate_assigned_scalar_filter(
         })
         .unwrap_or_else(|| field.name.clone());
     let mut assigned_address_domain = None;
+    let mut index_family: Option<String> = None;
+    let mut allow_conservative = false;
     let committed = named.iter().map(|index| index.uuid).collect::<HashSet<_>>();
     for index in &named {
         if index.keyed_field() != Some(field_id) {
@@ -268,16 +298,44 @@ pub async fn evaluate_assigned_scalar_filter(
             )));
         }
         let plugin = details.get_plugin()?;
-        if !plugin
-            .name()
-            .eq_ignore_ascii_case(BuiltinIndexType::BTree.as_str())
+        if ![
+            BuiltinIndexType::BTree,
+            BuiltinIndexType::Bitmap,
+            BuiltinIndexType::LabelList,
+            BuiltinIndexType::ZoneMap,
+            BuiltinIndexType::BloomFilter,
+        ]
+        .iter()
+        .any(|family| plugin.name().eq_ignore_ascii_case(family.as_str()))
         {
             return Err(Error::not_supported(format!(
-                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree",
+                "Index '{index_name}' uses {}; assigned scalar evaluation currently supports only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter",
                 plugin.name()
             )));
         }
-        if index.index_version < 0 || index.index_version as u32 > plugin.version() {
+        let plugin_name = plugin.name();
+        if let Some(expected_family) = &index_family {
+            if !plugin_name.eq_ignore_ascii_case(expected_family) {
+                return Err(Error::invalid_input(format!(
+                    "Index '{index_name}' segment {} uses incompatible index type {plugin_name} (expected {expected_family})",
+                    index.uuid
+                )));
+            }
+        } else {
+            index_family = Some(plugin_name.to_string());
+        }
+        if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::ZoneMap.as_str())
+            || plugin_name.eq_ignore_ascii_case(BuiltinIndexType::BloomFilter.as_str())
+        {
+            allow_conservative = true;
+        }
+        let min_version = if plugin_name.eq_ignore_ascii_case(BuiltinIndexType::LabelList.as_str())
+        {
+            lance_index::scalar::label_list::LABEL_LIST_NULLS_MIN_VERSION
+        } else {
+            0
+        };
+        if index.index_version < min_version || index.index_version as u32 > plugin.version() {
             return Err(Error::not_supported(format!(
                 "Index '{index_name}' segment {} has unsupported format version {}",
                 index.uuid, index.index_version
@@ -344,19 +402,20 @@ pub async fn evaluate_assigned_scalar_filter(
             .map(|index| index.name.clone()),
     );
     let ignored = ignored.into_iter().collect::<Vec<_>>();
-    let Ok((index_expr, scope)) = plan_exact_scalar_filter(
+    let Ok((index_expr, scope, has_refine_expr)) = plan_assigned_scalar_filter(
         dataset,
         expr,
         Some(scope_fragments),
         &ignored,
         Some(&selected),
+        allow_conservative,
     )
     .await?
     else {
         return Ok(unknown_result());
     };
-    // The existing planner proves complete-predicate, contributor coverage and
-    // overlay freshness. Do not equate native bound exactness with those proofs.
+    // The existing planner proves contributor coverage and overlay freshness.
+    // Do not equate native bound exactness with those proofs.
     let loader = ScopedScalarIndexLoader::for_expr(
         &index_expr,
         dataset,
@@ -376,6 +435,13 @@ pub async fn evaluate_assigned_scalar_filter(
             }
         })
         .await?;
+    // If unindexed conjuncts remain in `refine_expr`, even an exact indexed
+    // leaf (such as ZoneMap IS NULL) is only an upper bound on the full filter.
+    let result = if has_refine_expr {
+        IndexExprResult::at_most(result.upper).with_domain(MaskDomain::RowAddress)
+    } else {
+        result
+    };
     Ok((result, scope))
 }
 
@@ -400,6 +466,26 @@ async fn plan_exact_scalar_filter(
     ignored_scalar_index_names: &[String],
     segment_uuids: Option<&HashSet<Uuid>>,
 ) -> Result<std::result::Result<(ScalarIndexExpr, RoaringBitmap), &'static str>> {
+    Ok(plan_assigned_scalar_filter(
+        dataset,
+        expr,
+        scope_fragments,
+        ignored_scalar_index_names,
+        segment_uuids,
+        false,
+    )
+    .await?
+    .map(|(index_expr, scope, _)| (index_expr, scope)))
+}
+
+async fn plan_assigned_scalar_filter(
+    dataset: &Arc<Dataset>,
+    expr: &Expr,
+    scope_fragments: Option<&RoaringBitmap>,
+    ignored_scalar_index_names: &[String],
+    segment_uuids: Option<&HashSet<Uuid>>,
+    allow_conservative: bool,
+) -> Result<std::result::Result<(ScalarIndexExpr, RoaringBitmap, bool), &'static str>> {
     let mut ignored: HashSet<String> = ignored_scalar_index_names.iter().cloned().collect();
     if let Some(selected) = segment_uuids {
         // An omitted contributor can share a destination fragment after
@@ -416,16 +502,42 @@ async fn plan_exact_scalar_filter(
         }
     }
 
+    // Include system columns such as `_rowid` so preflight and residual
+    // fallback agree instead of failing type resolution before planning.
+    let schema = dataset.filterable_schema(&[])?;
+    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let has_float = expr.exists(|node| {
+        let data_type = node.get_type(&df_schema)?;
+        let mut value_type = &data_type;
+        loop {
+            match value_type {
+                DataType::Dictionary(_, values) => value_type = values.as_ref(),
+                DataType::List(item) | DataType::LargeList(item) => value_type = item.data_type(),
+                _ => break,
+            }
+        }
+        Ok(value_type.is_floating())
+    })?;
+    // Float postings use total-order encodings; the planner restores value
+    // semantics for signed zeros and NaNs. Leave other prepared expressions
+    // intact, including native exact-empty ranges.
+    let expr = if has_float {
+        Cow::Owned(Planner::new(schema).optimize_expr(expr.clone())?)
+    } else {
+        Cow::Borrowed(expr)
+    };
+
     let info = dataset
-        .scalar_index_info_for_filter(expr, None, None, &ignored, true)
+        .scalar_index_info_for_filter(expr.as_ref(), None, None, &ignored, true)
         .await?;
-    let plan = create_filter_plan(expr.clone(), &info, true)?;
-    if !plan.is_exact_index_search() {
+    let plan = create_filter_plan(expr.into_owned(), &info, true)?;
+    if !allow_conservative && !plan.is_exact_index_search() {
         return Ok(Err("predicate needs a residual recheck"));
     }
     let Some(index_expr) = plan.index_query else {
         return Ok(Err("predicate has no scalar index search"));
     };
+    let has_refine_expr = plan.refine_expr.is_some();
 
     let scope = scope_fragments.map_or_else(
         || dataset.table_state.fragment_bitmap.as_ref().clone(),
@@ -455,7 +567,7 @@ async fn plan_exact_scalar_filter(
         return Ok(Err("scalar index contains overlay-stale rows"));
     }
 
-    Ok(Ok((index_expr, scope)))
+    Ok(Ok((index_expr, scope, has_refine_expr)))
 }
 
 async fn has_overlay_stale_scalar_rows(

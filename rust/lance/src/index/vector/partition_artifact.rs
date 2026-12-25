@@ -158,12 +158,18 @@ pub struct PartitionArtifactBuilder {
 impl PartitionArtifactBuilder {
     /// Resolve `uri` with the supplied storage options and stage an artifact for
     /// `num_partitions` IVF centroids and `pq_code_width` encoded bytes per row.
+    ///
+    /// Returns [`Error::NotSupported`] when a process-wide index build policy is
+    /// installed. Successful construction closes the policy installation window.
     pub async fn try_new(
         uri: &str,
         num_partitions: usize,
         pq_code_width: usize,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<Self> {
+        lance_index::resources::admission::check_unscoped_index_build(
+            "IVF partition artifact build",
+        )?;
         let (store, root) =
             resolve_store(Arc::new(StorageRegistry::default()), uri, storage_options).await?;
         Self::try_new_with_store(store, root, num_partitions, pq_code_width)
@@ -172,12 +178,18 @@ impl PartitionArtifactBuilder {
     /// Stage an artifact at `root` using an already-resolved object store.
     /// Partition identifiers range from `0` to `num_partitions - 1`. Both the
     /// partition count and the number of encoded bytes per row must be positive.
+    ///
+    /// Returns [`Error::NotSupported`] when a process-wide index build policy is
+    /// installed. Successful construction closes the policy installation window.
     pub fn try_new_with_store(
         store: Arc<Storage>,
         root: Path,
         num_partitions: usize,
         pq_code_width: usize,
     ) -> Result<Self> {
+        lance_index::resources::admission::check_unscoped_index_build(
+            "IVF partition artifact build",
+        )?;
         if num_partitions == 0 || u32::try_from(num_partitions - 1).is_err() {
             return Err(Error::invalid_input(format!(
                 "partition artifact num_partitions={num_partitions} must be positive with UInt32 partition IDs"

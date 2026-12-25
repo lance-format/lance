@@ -53,7 +53,11 @@ use super::scalar_index::{ScalarIndexExec, prefilter_upper_in_coverage};
 use crate::Dataset;
 use crate::dataset::rowids::DomainMask;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::visibility::IndexVisibility;
 use crate::session::Session;
+
+mod scoped_rows;
+pub(crate) use scoped_rows::ScopedFilteredRowsExec;
 
 /// Open fragments on cancellation-safe tasks while preserving the stream's
 /// ordering and readahead bound.
@@ -274,7 +278,7 @@ impl ExecutionPlan for SharedPreFilterExec {
         _context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         Err(DataFusionError::Internal(
-            "shared prefilter must be materialized by its FTS consumer".to_string(),
+            "shared prefilter must be materialized by its search consumer".to_string(),
         ))
     }
 
@@ -286,13 +290,40 @@ impl ExecutionPlan for SharedPreFilterExec {
 /// The masks a search node was planned with, beside its prefilter source.
 /// Each carries its own domain; [`build_prefilter`] brings them into the
 /// domain the index searches in.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct PreFilterMasks {
     pub overlay_block: Option<DomainMask>,
     pub external_mask: Option<DomainMask>,
 }
 
 impl PreFilterMasks {
+    /// Only the overlay originates as physical addresses. Caller-supplied
+    /// restrictions always enter the scanner as row IDs.
+    pub(crate) async fn from_visibility(
+        stale_rows: &IndexVisibility,
+        overlay_domain: MaskDomain,
+        external_mask: Option<Arc<RowAddrMask>>,
+    ) -> Result<Self> {
+        match overlay_domain {
+            MaskDomain::RowAddress => Ok(Self {
+                overlay_block: stale_rows
+                    .block_mask_by_address()
+                    .map(|block| DomainMask::row_addrs(Arc::new(block))),
+                external_mask: external_mask.map(DomainMask::row_ids),
+            }),
+            MaskDomain::RowId => Ok(Self::row_ids(stale_rows.block_mask().await?, external_mask)),
+        }
+    }
+
+    /// The public reconstruction API only accepts row IDs. Native scans
+    /// can hold an address block that must never be reinterpreted as IDs.
+    pub(crate) fn row_id_overlay_block(&self) -> Option<&RowAddrMask> {
+        self.overlay_block
+            .as_ref()
+            .filter(|block| block.domain == MaskDomain::RowId)
+            .map(|block| block.mask.as_ref())
+    }
+
     /// Masks the planner built in the row-id domain: the overlay block from
     /// `IndexVisibility::block_mask` and the mask a caller passed to
     /// `Scanner::with_row_id_prefilter`.
@@ -305,6 +336,15 @@ impl PreFilterMasks {
             external_mask: external_mask.map(DomainMask::row_ids),
         }
     }
+}
+
+/// Share one query-local materialization even when the planner does not yet
+/// know how many indexed or flat search branches will consume the source.
+pub(crate) fn shared_prefilter_source(source: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    Arc::new(SharedPreFilterExec::new(
+        source,
+        Arc::new(SharedPreFilterMaterialization::new()),
+    ))
 }
 
 impl PreFilterSource {

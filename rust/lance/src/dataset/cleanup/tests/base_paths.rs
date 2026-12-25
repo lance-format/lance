@@ -155,7 +155,7 @@ async fn data_objects(dataset: &Dataset) -> Vec<Path> {
     dataset
         .table_state
         .storage
-        .read_dir_all(&dataset.table_state.base, None)
+        .list(Some(&dataset.table_state.base))
         .map_ok(|meta| meta.location)
         .try_filter(|path| future::ready(dirs.iter().any(|dir| path.prefix_matches(dir))))
         .try_collect()

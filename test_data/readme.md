@@ -67,6 +67,13 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   64-dimensional vectors were divided into 14 sub-vectors. Writers at this
   version silently omitted the final eight dimensions from the PQ codebook.
   Readers should preserve that prefix-only search behavior.
+* `v0.18.2/ivf_hnsw_sq` and `v0.24.1/ivf_flat_single_partition`: v3 vector
+  indices whose `auxiliary.idx` file retains the legacy `__ivf_part_id`
+  column (`_rowid`, `__ivf_part_id`, code/vector). Releases before 0.21.0
+  wrote it for all shuffled partitions; releases 0.23.0 through 0.25.0 wrote
+  it for single-partition indices when shuffling was skipped. Readers drop
+  `__ivf_part_id` on load so search, compaction, and index optimization merge
+  cleanly with newly written 2-column batches.
 * `v0.16.1/legacy_ivf_hnsw_pq`, `v0.18.2/ivf_hnsw_pq` and
   `v0.24.1/ivf_hnsw_pq`: IVF_HNSW_PQ indices from releases before 0.25, whose
   PQ storage metadata names the bit width `num_bits` instead of `nbits` and has
@@ -97,6 +104,11 @@ folder contains a `datagen.py` script that generates one or more lance datasets.
   metadata in the schema metadata in the index file. We switched to storing them
   in a global buffer in https://github.com/lancedb/lance/pull/3829, but still
   need to be able to read the old format.
+* `v0.34.0/fts_blank_details`: A partitioned FTS index (`ws_idx` with
+  `base_tokenizer="whitespace"`, `lower_case=False`, `stem=False`,
+  `with_position=True`) written by Lance 0.34.0. The manifest carries a blank
+  `InvertedIndexDetails` message (pre-#4584), while `metadata.lance` stores the
+  real parameters.
 * `v3.0.1/fts_v1` and `v4.0.1/fts_v2`: These datasets cover the supported FTS
   layouts written by stable Lance releases. Each fixture contains posting lists
   that cross the layout's block boundary and positions used by phrase queries.

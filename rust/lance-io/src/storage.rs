@@ -156,6 +156,28 @@ pub const DEFAULT_CLOUD_IO_PARALLELISM: usize = 64;
 
 const LIST_MAX_RETRIES: usize = 5;
 
+/// Optional bounds for a recursive [`Storage::list_with_options`] listing.
+/// By default all files under the prefix are included.
+#[derive(Clone, Debug, Default)]
+pub struct ListOptions {
+    offset: Option<Path>,
+    unmodified_since: Option<DateTime<Utc>>,
+}
+
+impl ListOptions {
+    /// Start strictly after this full object key, including the listing prefix.
+    pub fn with_offset(mut self, offset: Path) -> Self {
+        self.offset = Some(offset);
+        self
+    }
+
+    /// Include files last modified at or before the cutoff. Pass `None` to clear it.
+    pub fn with_unmodified_since(mut self, cutoff: impl Into<Option<DateTime<Utc>>>) -> Self {
+        self.unmodified_since = cutoff.into();
+        self
+    }
+}
+
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -288,19 +310,11 @@ pub use storage_options::{
 pub trait StorageExt {
     /// Returns true if the file exists.
     async fn exists(&self, path: &Path) -> Result<bool>;
-
-    /// Read all files (start from base directory) recursively
-    ///
-    /// unmodified_since can be specified to only return files that have not been modified since the given time.
-    fn read_dir_all<'a, 'b>(
-        &'a self,
-        dir_path: impl Into<&'b Path> + Send,
-        unmodified_since: Option<DateTime<Utc>>,
-    ) -> BoxStream<'a, Result<ObjectMeta>>;
 }
 
 #[async_trait]
 pub(super) trait LocalDirOperations: std::fmt::Debug + Send + Sync {
+    fn file_to_filesystem(&self, path: &Path) -> LanceResult<PathBuf>;
     fn directory_to_filesystem(&self, path: &Path) -> LanceResult<PathBuf>;
     async fn remove_dir_all(&self, path: &Path) -> LanceResult<()>;
     async fn canonicalize(&self, path: &Path) -> LanceResult<Option<PathBuf>>;
@@ -409,21 +423,6 @@ fn local_storage_error(error: LanceError) -> Error {
 
 #[async_trait]
 impl<B: StorageBackend + ?Sized> StorageExt for B {
-    fn read_dir_all<'a, 'b>(
-        &'a self,
-        dir_path: impl Into<&'b Path> + Send,
-        unmodified_since: Option<DateTime<Utc>>,
-    ) -> BoxStream<'a, Result<ObjectMeta>> {
-        let output = self.list(Some(dir_path.into()));
-        if let Some(unmodified_since_val) = unmodified_since {
-            output
-                .try_filter(move |file| future::ready(file.last_modified <= unmodified_since_val))
-                .boxed()
-        } else {
-            output.boxed()
-        }
-    }
-
     async fn exists(&self, path: &Path) -> Result<bool> {
         match self
             .get_opts(
@@ -2286,6 +2285,32 @@ impl Storage {
         storage.open(&os_path).await
     }
 
+    /// Create charged native output with a separate create-only publication right.
+    #[doc(hidden)]
+    pub async fn create_staged_with_resources(
+        &self,
+        path: &Path,
+        resources: Arc<dyn crate::spill::SpillResources>,
+    ) -> LanceResult<(Box<dyn Writer>, crate::object_writer::StagedLocalOutput)> {
+        if !self.is_local() || self.has_wrapper() {
+            return Err(LanceError::not_supported(format!(
+                "resource-aware file output requires native local storage, got {} for {path}",
+                self.scheme(),
+            )));
+        }
+        let destination = if let Some(operations) = &self.local_dir_operations {
+            operations.file_to_filesystem(path)?
+        } else if self.has_direct_local_paths() {
+            crate::local::path_to_filesystem(path)?
+        } else {
+            return Err(LanceError::not_supported(format!(
+                "no native local mapping for {path}"
+            )));
+        };
+        crate::object_writer::StagedLocalOutput::create(destination, self.local_fsync, resources)
+            .await
+    }
+
     /// Create a new file.
     pub async fn create(&self, path: &Path) -> Result<Box<dyn Writer>> {
         self.create_with_diagnostics(path, &CopyDiagnostics::default())
@@ -2451,13 +2476,37 @@ impl Storage {
         })
     }
 
-    /// List objects with a single backend stream.
-    pub fn list_objects(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        self.inner.list(prefix)
+    /// Read a half-open byte range through the configured reader.
+    ///
+    /// [`Self::open`] selects the local I/O implementation (normally `pread`
+    /// on Unix) or a backend reader with request and download retries.
+    /// Reads use the same I/O accounting as that reader. For repeated reads,
+    /// open once and reuse [`Reader::get_range_u64`].
+    ///
+    /// ```
+    /// # use lance_io::storage::{Path, Storage};
+    /// # async fn example(store: &Storage, path: &Path) -> lance_io::storage::Result<()> {
+    /// let header = store.read_range(path, 0..16).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
+        self.open(path).await?.get_range_u64(range).await
     }
 
-    /// Read one byte range in a single backend request.
-    pub async fn read_range(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
+    /// Issue one backend GET for a half-open byte range and return its response.
+    ///
+    /// Use this when the caller handles backend-specific behavior such as a
+    /// short read at EOF. Backend retries and instrumentation still apply.
+    /// This skips [`Self::open`], including native local I/O, reader-level
+    /// retries and reader-specific accounting.
+    ///
+    /// ```
+    /// # use lance_io::storage::{Path, Storage};
+    /// # async fn example(store: &Storage, path: &Path) -> lance_io::storage::Result<()> {
+    /// let tail = store.read_range_raw(path, 64..128).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn read_range_raw(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
         self.inner.get_range(path, range).await
     }
 
@@ -3268,34 +3317,47 @@ impl Storage {
         Ok(result)
     }
 
-    /// List objects recursively. On unordered stores, a retryable failure after
-    /// the first entry is returned to the caller because resuming by lexical
-    /// offset could silently omit entries.
-    pub fn list(&self, path: Option<Path>) -> BoxStream<'static, Result<ObjectMeta>> {
-        Box::pin(
-            ListRetryStream::new(self.inner.clone(), path, LIST_MAX_RETRIES)
-                .with_lexical_ordering(self.list_is_lexically_ordered),
-        )
+    /// Recursively list files under `prefix`, or the entire store for `None`.
+    ///
+    /// Retries transient failures before the first file. After that, retries
+    /// require offsets that preserve listing order. Unordered stores and OpenDAL
+    /// return the error to avoid skipping unseen keys.
+    /// Use [`Self::list_with_delimiter`] for one level.
+    ///
+    /// ```
+    /// # use lance_io::storage::{Path, Storage};
+    /// # fn example(store: &Storage) {
+    /// let files = store.list(Some(&Path::from("data")));
+    /// # }
+    /// ```
+    pub fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.list_with_options(prefix, ListOptions::default())
     }
 
-    /// List objects recursively starting strictly after `offset`.
-    pub fn list_with_offset(
+    /// Like [`Self::list`], with an exclusive start key and an inclusive modification cutoff.
+    /// When safe, retries resume after the last file scanned, including files newer than the cutoff.
+    ///
+    /// ```
+    /// # use lance_io::storage::{ListOptions, Path, Storage};
+    /// # fn example(store: &Storage, cutoff: chrono::DateTime<chrono::Utc>) {
+    /// let options = ListOptions::default()
+    ///     .with_offset(Path::from("data/a"))
+    ///     .with_unmodified_since(cutoff);
+    /// let files = store.list_with_options(Some(&Path::from("data")), options);
+    /// # }
+    /// ```
+    pub fn list_with_options(
         &self,
         prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'_, Result<ObjectMeta>> {
-        self.inner.list_with_offset(prefix, offset)
-    }
-
-    /// Read all files (start from base directory) recursively
-    ///
-    /// unmodified_since can be specified to only return files that have not been modified since the given time.
-    pub fn read_dir_all<'a, 'b>(
-        &'a self,
-        dir_path: impl Into<&'b Path> + Send,
-        unmodified_since: Option<DateTime<Utc>>,
-    ) -> BoxStream<'a, Result<ObjectMeta>> {
-        self.inner.read_dir_all(dir_path, unmodified_since)
+        options: ListOptions,
+    ) -> BoxStream<'static, Result<ObjectMeta>> {
+        let files = ListRetryStream::new(self, prefix.cloned(), options.offset, LIST_MAX_RETRIES);
+        match options.unmodified_since {
+            Some(cutoff) => files
+                .try_filter(move |file| future::ready(file.last_modified <= cutoff))
+                .boxed(),
+            None => files.boxed(),
+        }
     }
 
     /// Check that the backend can list a directory before a recursive delete.
@@ -3307,7 +3369,7 @@ impl Storage {
         {
             return Ok(());
         }
-        match self.inner.list(Some(path)).try_next().await {
+        match self.list(Some(path)).try_next().await {
             Ok(_) | Err(Error::NotFound { .. }) => Ok(()),
             Err(error) => Err(error),
         }
@@ -3350,7 +3412,7 @@ impl Storage {
                 directories.push(directory);
             }
         }
-        let files = self.inner.list(Some(&path)).map_ok(|entry| entry.location);
+        let files = self.list(Some(&path)).map_ok(|entry| entry.location);
         // Feed one continuous stream so each backend retains its batching and concurrency.
         self.inner
             .delete_stream(files.boxed())
@@ -3509,17 +3571,6 @@ impl Storage {
     pub async fn read_one_all(&self, path: &Path) -> Result<Bytes> {
         let reader = self.open(path).await?;
         reader.get_all().await
-    }
-
-    /// Convenience function open a reader and make a single request
-    ///
-    /// If you will be making multiple requests to the path it is more efficient to call [`Self::open`]
-    /// and then call [`Reader::get_range_u64`] multiple times.
-    pub async fn read_one_range(&self, path: &Path, range: Range<usize>) -> Result<Bytes> {
-        let reader = self.open(path).await?;
-        reader
-            .get_range_u64(range.start as u64..range.end as u64)
-            .await
     }
 }
 
@@ -5662,13 +5713,21 @@ mod tests {
         writer.write_all(b"LOCAL").await.unwrap();
         Writer::shutdown(&mut writer).await.unwrap();
 
-        let file_path_os = Path::parse(file_path.to_str().unwrap()).unwrap();
+        let file_path_os = Path::from_filesystem_path(&file_path).unwrap();
         let obj_store = Storage::local();
         let buf = obj_store.read_one_all(&file_path_os).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
 
-        let buf = obj_store.read_one_range(&file_path_os, 0..5).await.unwrap();
-        assert_eq!(buf.as_ref(), b"LOCAL");
+        let before = obj_store.io_stats_snapshot();
+        let buf = obj_store.read_range(&file_path_os, 1..4).await.unwrap();
+        assert_eq!(buf.as_ref(), b"OCA");
+        let after = obj_store.io_stats_snapshot();
+        assert_eq!(after.read_iops - before.read_iops, 1);
+        assert_eq!(after.read_bytes - before.read_bytes, 3);
+
+        // A backend range can be clipped at EOF, e.g. for a stale manifest size.
+        let tail = obj_store.read_range_raw(&file_path_os, 3..8).await.unwrap();
+        assert_eq!(tail.as_ref(), b"AL");
     }
 
     #[tokio::test]

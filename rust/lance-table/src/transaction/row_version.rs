@@ -520,6 +520,32 @@ impl Transaction {
     }
 }
 
+/// Initialize stable row IDs and per-row version metadata for freshly added
+/// fragments in [`Operation::Append`], [`Operation::Overwrite`], and genuinely
+/// new fragments of [`Operation::Merge`].
+///
+/// Assigns monotonic row IDs via [`Transaction::assign_row_ids`] and
+/// unconditionally stamps both `created_at_version_meta` and
+/// `last_updated_at_version_meta` with `new_version`.
+///
+/// Staged [`WorkingManifest::assign_row_ids_to_new_fragments`] deliberately
+/// differs: it preserves caller-supplied version metadata (`if is_none()`) and
+/// advances `next_row_id` across removed staged slots, so it must not share
+/// this helper.
+pub(super) fn init_fresh_fragment_row_metadata(
+    next_row_id: &mut u64,
+    fragments: &mut [Fragment],
+    new_version: u64,
+) -> Result<()> {
+    Transaction::assign_row_ids(next_row_id, fragments)?;
+    for fragment in fragments.iter_mut() {
+        let version_meta = build_version_meta(fragment, new_version);
+        fragment.last_updated_at_version_meta = version_meta.clone();
+        fragment.created_at_version_meta = version_meta;
+    }
+    Ok(())
+}
+
 /// Where the row id counter stands after handing out `count` ids from
 /// `next_row_id`, or an error once the counter is spent.
 pub(super) fn advance_row_id_counter(next_row_id: u64, count: u64) -> Result<u64> {
@@ -1712,5 +1738,100 @@ mod tests {
 
         // Row 12 → frag A offset 2 → version 2; row 20 → frag B offset 0 → version 8
         assert_eq!(created_at_versions(&result, 10), vec![2, 8]);
+    }
+
+    #[test]
+    fn test_init_fresh_fragment_row_metadata_assigns_ids_and_overwrites_version_meta() {
+        let stale = RowDatasetVersionMeta::from_sequence(
+            &RowDatasetVersionSequence::from_uniform_row_count(3, 999),
+        )
+        .unwrap();
+
+        let mut fresh = Fragment::new(0).with_physical_rows(3);
+        fresh.created_at_version_meta = Some(stale.clone());
+        fresh.last_updated_at_version_meta = Some(stale.clone());
+
+        let mut partial = Fragment::new(1).with_physical_rows(4);
+        partial.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from([50u64, 51].as_slice())).into(),
+        ));
+        partial.created_at_version_meta = Some(stale.clone());
+        partial.last_updated_at_version_meta = Some(stale.clone());
+
+        let mut complete = Fragment::new(2).with_physical_rows(2);
+        complete.row_id_meta = Some(RowIdMeta::Inline(
+            write_row_ids(&RowIdSequence::from([60u64, 61].as_slice())).into(),
+        ));
+        complete.created_at_version_meta = Some(stale.clone());
+        complete.last_updated_at_version_meta = Some(stale);
+
+        let mut spilled = Fragment::new(3).with_physical_rows(2);
+        spilled.row_id_meta = Some(RowIdMeta::Column);
+
+        let mut fragments = vec![fresh, partial, complete, spilled];
+        let mut next_row_id = 100u64;
+        init_fresh_fragment_row_metadata(&mut next_row_id, &mut fragments, 7).unwrap();
+
+        // 3 fresh rows (100..103) + 2 remaining partial rows (103..105) + 0 + 0
+        assert_eq!(next_row_id, 105);
+
+        let row_ids = |frag: &Fragment| match frag.row_id_meta.as_ref().unwrap() {
+            RowIdMeta::Inline(bytes) => read_row_ids(bytes).unwrap().iter().collect::<Vec<_>>(),
+            RowIdMeta::Column => panic!("expected inline row ids"),
+        };
+        assert_eq!(row_ids(&fragments[0]), vec![100, 101, 102]);
+        assert_eq!(row_ids(&fragments[1]), vec![50, 51, 103, 104]);
+        assert_eq!(row_ids(&fragments[2]), vec![60, 61]);
+        assert!(matches!(fragments[3].row_id_meta, Some(RowIdMeta::Column)));
+
+        for (frag, expected_rows) in [
+            (&fragments[0], 3),
+            (&fragments[1], 4),
+            (&fragments[2], 2),
+            (&fragments[3], 2),
+        ] {
+            let created: Vec<u64> = frag
+                .created_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect();
+            let updated: Vec<u64> = frag
+                .last_updated_at_version_meta
+                .as_ref()
+                .unwrap()
+                .load_sequence()
+                .unwrap()
+                .versions()
+                .collect();
+            assert_eq!(created, vec![7; expected_rows]);
+            assert_eq!(updated, vec![7; expected_rows]);
+        }
+    }
+
+    #[test]
+    fn test_init_fresh_fragment_row_metadata_errors_on_overflow_and_missing_rows() {
+        let mut fragments = vec![Fragment::new(0).with_physical_rows(5)];
+        let mut next_row_id = u64::MAX - 2;
+        let err =
+            init_fresh_fragment_row_metadata(&mut next_row_id, &mut fragments, 2).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(
+            err.to_string().contains("row id counter is exhausted"),
+            "{err}"
+        );
+
+        let mut missing_rows = vec![Fragment::new(0)];
+        let mut next_row_id = 0;
+        let err =
+            init_fresh_fragment_row_metadata(&mut next_row_id, &mut missing_rows, 2).unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("Fragment does not have physical rows"),
+            "{err}"
+        );
     }
 }

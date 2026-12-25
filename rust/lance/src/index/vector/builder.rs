@@ -662,7 +662,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     dataset: Option<Dataset>,
     shuffler: Option<Arc<dyn Shuffler>>,
     ivf_params: Option<IvfBuildParams>,
-    quantizer_params: Option<Q::BuildParams>,
+    quantizer_params: Option<Arc<Q::BuildParams>>,
     sub_index_params: Option<S::BuildParams>,
 
     // fields will be set during build
@@ -943,7 +943,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             dataset: Some(dataset),
             shuffler: Some(shuffler.into()),
             ivf_params,
-            quantizer_params,
+            quantizer_params: quantizer_params.map(Arc::new),
             sub_index_params: Some(sub_index_params),
             // fields will be set during build
             ivf: None,
@@ -995,6 +995,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         index_dir: Path,
         index: Arc<dyn VectorIndex>,
     ) -> Result<Self> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         let ivf_index = index
             .as_any()
             .downcast_ref::<IVFIndex<S, Q>>()
@@ -1033,6 +1034,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
     /// Build the index and return the files created by the writer.
     pub async fn build(&mut self) -> Result<VectorIndexBuildSummary> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF builder")?;
         let sources = if self.optimize_options.is_some() {
             self.existing_indices.clone()
         } else {
@@ -1051,7 +1053,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources).await
     }
 
-    fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {
+    fn build_options(&self) -> pipeline::BuildOptions<S, Q> {
         pipeline::BuildOptions {
             dataset: self.dataset.clone(),
             column: self.column.clone(),
@@ -1060,7 +1062,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             distance_type: self.distance_type,
             shuffler: self.shuffler.clone(),
             ivf_params: self.ivf_params.clone(),
-            quantizer_params: self.quantizer_params.as_ref(),
+            quantizer_params: self.quantizer_params.clone(),
             sub_index_params: self.sub_index_params.clone(),
             fragment_filter: self.fragment_filter.clone(),
             format_version: self.format_version,
@@ -1123,6 +1125,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// per-partition tasks are `'static`, so the map is shared through an
     /// owned translator (the same clone this method always made).
     pub async fn remap(&mut self, mapping: &RowAddrRemap) -> Result<Vec<IndexFile>> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         self.remap_with(RowAddrTranslator::sync(mapping.clone()), None)
             .await
     }
@@ -1130,6 +1133,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// Remap through a translator whose payload may need reads, one
     /// partition's addresses at a time.
     pub async fn remap_streaming(&mut self, mapping: &RowAddrTranslator) -> Result<Vec<IndexFile>> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         self.remap_with(mapping.clone(), None).await
     }
 
@@ -1218,6 +1222,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         shared_budget: Option<Arc<SharedDecodedBudget>>,
         #[cfg(test)] subrange_rows_override: Option<usize>,
     ) -> Result<Vec<IndexFile>> {
+        lance_index::resources::admission::check_unscoped_index_build("IVF remap")?;
         if self.existing_indices.is_empty() {
             return Err(Error::invalid_input(
                 "No existing indices available for remapping",
@@ -1648,10 +1653,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
     /// the raw values so a later `build()` can assign them under split centroids.
     /// Input rows must contain `_rowid` and the vector column; `None` selects no
     /// new rows. Fresh and fixed-model builds also accept prepared codes.
+    ///
+    /// With a process-wide index build policy installed, supplying a stream
+    /// returns [`Error::NotSupported`] before polling it or creating scratch.
+    /// [`Self::shuffle_data_input`] defers admission to [`Self::build`].
     pub async fn shuffle_data(
         &mut self,
         data: Option<impl Stream<Item = Result<RecordBatch>> + Unpin + Send + 'static>,
     ) -> Result<&mut Self> {
+        if data.is_some() {
+            lance_index::resources::admission::check_unscoped_index_build("IVF eager shuffle")?;
+        }
         if self.ivf.is_none() {
             return Err(Error::invalid_input("IVF not set before shuffle data"));
         }

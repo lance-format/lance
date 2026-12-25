@@ -1190,7 +1190,7 @@ impl CacheKey for BTreePageKey {
     }
 }
 
-/// UInt64 input positions grouped by page or sorted by value.
+/// Input positions sorted by value or grouped by page for UInt64 lookups.
 struct LookupKeys {
     keys: ArrayRef,
     order: UInt32Array,
@@ -1262,47 +1262,64 @@ impl LookupKeys {
             UInt32Array::from(sorted)
         };
         let order = page.value_order()?;
-        if order.is_empty() || keys.is_empty() {
+        self.match_ordered(
+            page,
+            keys,
+            0..order.len(),
+            move |i| order.value(i) as usize,
+            metrics,
+        )
+    }
+
+    /// Verified pages use their non-null rows directly. For reordered UInt64
+    /// pages, `row_at` maps value order back to the stored row position.
+    fn match_ordered(
+        &self,
+        page: &FlatIndex,
+        keys: UInt32Array,
+        rows: Range<usize>,
+        row_at: impl Fn(usize) -> usize + Clone + Send + 'static,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Box<dyn Iterator<Item = (u32, u64)> + Send>> {
+        if rows.is_empty() || keys.is_empty() {
             return Ok(Box::new(std::iter::empty()));
         }
         let comparator = make_comparator(page.values(), &self.keys, SortOptions::default())?;
         let comparisons = std::cell::Cell::new(0);
-        let compare = |row: u32, key: u32| {
+        let compare = |row: usize, key: u32| {
             comparisons.set(comparisons.get() + 1);
-            comparator(row as usize, key as usize)
+            comparator(row_at(row), key as usize)
         };
         let start = keys
             .values()
-            .partition_point(|&key| compare(order.value(0), key).is_gt());
+            .partition_point(|&key| compare(rows.start, key).is_gt());
         let end = start
-            + keys.values()[start..]
-                .partition_point(|&key| !compare(order.value(order.len() - 1), key).is_lt());
-        let dense = (end - start).saturating_mul(order.len().ilog2() as usize + 1) >= order.len();
+            + keys.values()[start..].partition_point(|&key| !compare(rows.end - 1, key).is_lt());
+        let dense = (end - start).saturating_mul(rows.len().ilog2() as usize + 1) >= rows.len();
         let mut groups = Vec::new();
-        let mut row = 0;
+        let mut row = rows.start;
         let mut key = start;
-        while key < end && row < order.len() {
+        while key < end && row < rows.end {
             if dense {
-                while row < order.len() && compare(order.value(row), keys.value(key)).is_lt() {
+                while row < rows.end && compare(row, keys.value(key)).is_lt() {
                     row += 1;
                 }
             } else {
-                row += order.values()[row..]
-                    .partition_point(|&row| compare(row, keys.value(key)).is_lt());
+                row = partition_point(row, rows.end, |i| compare(i, keys.value(key)).is_lt());
             }
-            if row == order.len() {
+            if row == rows.end {
                 break;
             }
-            if !compare(order.value(row), keys.value(key)).is_eq() {
+            if !compare(row, keys.value(key)).is_eq() {
                 key += 1;
                 continue;
             }
             let mut row_end = row + 1;
-            while row_end < order.len() && compare(order.value(row_end), keys.value(key)).is_eq() {
+            while row_end < rows.end && compare(row_end, keys.value(key)).is_eq() {
                 row_end += 1;
             }
             let key_start = key;
-            while key < end && compare(order.value(row), keys.value(key)).is_eq() {
+            while key < end && compare(row, keys.value(key)).is_eq() {
                 key += 1;
             }
             groups.push((key_start..key, row..row_end));
@@ -1313,19 +1330,29 @@ impl LookupKeys {
         Ok(Box::new(groups.into_iter().flat_map(
             move |(key_range, row_range)| {
                 let keys = keys.clone();
-                let order = order.clone();
+                let row_at = row_at.clone();
                 let addresses = addresses.clone();
                 key_range.flat_map(move |key| {
                     let key = keys.value(key);
-                    let order = order.clone();
+                    let row_at = row_at.clone();
                     let addresses = addresses.clone();
                     row_range
                         .clone()
-                        .map(move |row| (key, addresses.value(order.value(row) as usize)))
+                        .map(move |row| (key, addresses.value(row_at(row))))
                 })
             },
         )))
     }
+}
+
+fn lookup_batches(
+    mut pairs: impl Iterator<Item = (u32, u64)>,
+    results_are_row_addresses: bool,
+) -> impl Iterator<Item = Result<RecordBatch>> {
+    std::iter::from_fn(move || {
+        let (keys, rows): (Vec<_>, Vec<_>) = pairs.by_ref().take(LOOKUP_BATCH_SIZE).unzip();
+        (!keys.is_empty()).then(|| lookup_batch(results_are_row_addresses, keys, rows))
+    })
 }
 
 /// Lookup keys grouped by value, so a page value finds the positions of every
@@ -1672,11 +1699,8 @@ impl BTreeIndex {
         }
 
         let page_matches = self.evaluate_pages_stream(pages, metrics, move |page, query| {
-            let mut pairs = lookup_keys.match_page(page, query.key_range, metrics)?;
-            Ok(std::iter::from_fn(move || {
-                let (keys, rows): (Vec<_>, Vec<_>) = pairs.by_ref().take(LOOKUP_BATCH_SIZE).unzip();
-                (!keys.is_empty()).then(|| lookup_batch(true, keys, rows))
-            }))
+            let pairs = lookup_keys.match_page(page, query.key_range, metrics)?;
+            Ok(lookup_batches(pairs, true))
         });
         Ok(page_matches.map_ok(stream::iter).try_flatten().boxed())
     }
@@ -2930,34 +2954,42 @@ impl ScalarIndex for BTreeIndex {
         }
         let pages = self.page_lookup.candidate_pages_for_values(keys.as_ref())?;
 
-        // FlatIndex re-sorts each loaded page by row id (search builds row
-        // masks from that order), so its values can't be binary searched and
-        // each candidate page is scanned in full.
-        // TODO: benchmark whether value-ordered pages, searched by binary
-        // search, would be worth it here.
-        let keys_by_value = Arc::new(KeysByValue::try_new(keys)?);
+        // A lookup can encounter both value-sorted and row-id-sorted pages.
+        // Prepare each key representation only on its first use.
+        let mut ordered = None;
+        let mut hashed = None;
         let results_are_row_addresses = self.results_are_row_addresses;
-        // Pages are evaluated (and, when cold, read) a chunk at a time, so each
-        // page only records its matched rows; the expansion to one row per
-        // matching key happens as the output is consumed.
-        let page_matches =
-            self.evaluate_pages_stream(pages.into_iter().map(Matches::Some).collect(), metrics, {
-                let keys_by_value = keys_by_value.clone();
-                move |page, _| {
+        let page_matches = self.evaluate_pages_stream(
+            pages.into_iter().map(Matches::Some).collect(),
+            metrics,
+            move |page, _| {
+                if let Some(rows) = page.sorted_rows() {
+                    let ordered = match &mut ordered {
+                        Some(ordered) => ordered,
+                        None => ordered.insert(LookupKeys::try_new(keys.clone())?),
+                    };
+                    let pairs = ordered.match_ordered(
+                        page,
+                        ordered.order.clone(),
+                        rows,
+                        std::convert::identity,
+                        metrics,
+                    )?;
+                    let batches = lookup_batches(pairs, results_are_row_addresses);
+                    Ok(stream::iter(batches).left_stream())
+                } else {
+                    let hashed = match &mut hashed {
+                        Some(hashed) => hashed,
+                        None => hashed.insert(Arc::new(KeysByValue::try_new(keys.clone())?)),
+                    };
                     metrics.record_comparisons(page.values().len());
-                    keys_by_value.match_page(page.values(), page.ids())
+                    let matches = hashed.match_page(page.values(), page.ids())?;
+                    let batches = hashed.clone().expand(matches, results_are_row_addresses);
+                    Ok(stream::iter(batches).right_stream())
                 }
-            });
-        Ok(page_matches
-            .map_ok(move |matches| {
-                stream::iter(
-                    keys_by_value
-                        .clone()
-                        .expand(matches, results_are_row_addresses),
-                )
-            })
-            .try_flatten()
-            .boxed())
+            },
+        );
+        Ok(page_matches.try_flatten().boxed())
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -2973,6 +3005,7 @@ impl ScalarIndex for BTreeIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree remap")?;
         // The page streams are `'static`, so the map is shared through an
         // owned translator (the same clone this method always made).
         self.remap_with(RowAddrTranslator::sync(mapping.clone()), dest_store)
@@ -2984,6 +3017,7 @@ impl ScalarIndex for BTreeIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree remap")?;
         self.remap_with(translator.clone(), dest_store).await
     }
 
@@ -2993,6 +3027,7 @@ impl ScalarIndex for BTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree update")?;
         // Updating is the single-segment case of a segment merge: union this
         // index's data with `new_data`, re-sort on value, and retrain.
         Self::merge_segments(
@@ -3178,6 +3213,7 @@ async fn write_btree_index(
     fragment_ids: Option<Vec<u32>>,
     range_id: Option<u32>,
 ) -> Result<Vec<IndexFile>> {
+    crate::resources::admission::check_unscoped_index_build("btree build")?;
     let batch_size_usize = checked_batch_size(batch_size).map_err(Error::invalid_input)?;
     // Create `partition_id` for distributed index building.
     // This ID serves as a high-level mask (first 32 bits of a u64) to ensure
@@ -4031,6 +4067,7 @@ impl BasicTrainer for BTreeIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("btree trainer")?;
         let request = request
             .as_any()
             .downcast_ref::<BTreeTrainingRequest>()
@@ -4266,7 +4303,7 @@ mod tests {
         sync::Arc,
     };
 
-    use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt64Type};
+    use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt32Type, UInt64Type};
     use arrow_array::{
         Array, ArrayRef, FixedSizeListArray, Float64Array, Int8DictionaryArray, Int32Array,
         Int64Array, StringArray, UInt64Array, cast::AsArray, new_empty_array, new_null_array,
@@ -4828,35 +4865,33 @@ mod tests {
         assert!(lookup_pairs(index.as_ref(), null_keys).await.is_empty());
     }
 
-    #[test]
-    fn test_sparse_lookup_skips_unrequested_page_values() {
-        let batch = record_batch!(
-            ("values", UInt64, (0..4096).collect::<Vec<_>>()),
-            ("ids", UInt64, (0..4096).rev().collect::<Vec<_>>())
-        )
-        .unwrap();
-        let page = FlatIndex::try_new(batch).unwrap();
-        let keys = LookupKeys::try_new(Arc::new(UInt64Array::from(vec![
-            Some(3000),
-            None,
-            Some(17),
-            Some(3000),
-            Some(5000),
-        ])))
-        .unwrap();
-        let metrics = crate::metrics::LocalMetricsCollector::default();
-        let mut matches = keys
-            .match_page(&page, None, &metrics)
-            .unwrap()
-            .collect::<Vec<_>>();
+    #[rstest::rstest]
+    #[case::u64(DataType::UInt64)]
+    #[case::utf8(DataType::Utf8)]
+    #[tokio::test]
+    async fn test_sparse_lookup_skips_unrequested_page_values(#[case] data_type: DataType) {
+        let values = UInt64Array::from_iter_values(0..4096);
+        let values = arrow::compute::cast(&values, &data_type).unwrap();
+        let ids = (0..4096).rev().collect::<Vec<_>>();
+        let (_tmpdir, index) =
+            train_lookup_index(&values, &ids, &LanceCache::no_cache(), true).await;
+        let keys = UInt64Array::from(vec![Some(3000), None, Some(17), Some(3000), Some(5000)]);
+        let keys = arrow::compute::cast(&keys, &data_type).unwrap();
+        let metrics = LocalMetricsCollector::default();
+        let mut batches = index.lookup(keys, &metrics).unwrap();
+        let mut matches = Vec::new();
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            let keys = batch.column(0).as_primitive::<UInt32Type>();
+            let rows = batch.column(1).as_primitive::<UInt64Type>();
+            matches.extend((0..batch.num_rows()).map(|i| (keys.value(i), rows.value(i))));
+        }
         matches.sort_unstable();
         assert_eq!(matches, vec![(0, 1095), (2, 4078), (3, 1095)]);
-        assert!(
-            metrics
-                .comparisons
-                .load(std::sync::atomic::Ordering::Relaxed)
-                < 100
-        );
+        let comparisons = metrics
+            .comparisons
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // Even one full 64-row page scan would exceed this budget.
+        assert!((1..64).contains(&comparisons), "{comparisons} comparisons");
     }
 
     #[rstest::rstest]

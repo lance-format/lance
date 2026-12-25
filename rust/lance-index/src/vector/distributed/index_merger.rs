@@ -8,10 +8,10 @@ use crate::vector::shared::partition_merger::{
     SupportedIvfIndexType, write_unified_ivf_and_index_metadata,
 };
 use crate::vector::shared::partition_writer::{
-    DEFAULT_MERGE_READ_BATCH_ROWS, RQ_PACK_BLOCK_ROWS, SpillPqPartitionTransposer,
-    StreamingRqPartitionWriter, byte_bounded_batch_rows, estimate_schema_row_bytes,
-    merge_chunk_target_bytes, merge_window_byte_budget_for_limit, pq_spill_chunk_bytes,
-    write_pq_batches_in_memory,
+    DEFAULT_MERGE_READ_BATCH_ROWS, PackedRqStreamUnpacker, RQ_PACK_BLOCK_ROWS,
+    SpillPqPartitionTransposer, StreamingRqPartitionWriter, byte_bounded_batch_rows,
+    estimate_schema_row_bytes, merge_chunk_target_bytes, merge_window_byte_budget_for_limit,
+    pq_spill_chunk_bytes, write_pq_batches_in_memory,
 };
 use arrow::datatypes::Float32Type;
 use arrow_array::cast::AsArray;
@@ -49,6 +49,7 @@ use crate::vector::sq::storage::{SQ_METADATA_KEY, ScalarQuantizationMetadata};
 use crate::vector::storage::STORAGE_METADATA_KEY;
 use crate::vector::{DISTANCE_TYPE_KEY, PQ_CODE_COLUMN, SQ_CODE_COLUMN};
 use crate::{INDEX_AUXILIARY_FILE_NAME, INDEX_METADATA_SCHEMA_KEY};
+use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use bytes::Bytes;
 use lance_core::datatypes::Schema as LanceSchema;
@@ -64,6 +65,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::LazyLock;
 
+const ROW_ID_READ_BATCH_SIZE: u32 = 64 * 1024;
 const DEFAULT_PARTITION_WINDOW_SIZE: usize = 512;
 const PARTITION_WINDOW_SIZE_ENV: &str = "LANCE_IVF_PQ_MERGE_PARTITION_WINDOW_SIZE";
 const DEFAULT_PARTITION_PREFETCH_WINDOW_COUNT: usize = 2;
@@ -375,6 +377,738 @@ pub async fn rq_shard_stores_row_major_codes(
         .await?;
     let schema = V2Reader::read_schema(&file).await?;
     Ok(read_rq_shard_metadata(&schema.metadata).is_ok_and(|metadata| !metadata.packed))
+}
+
+/// Open a segment directory's auxiliary file for metadata or column reads.
+async fn open_aux_reader(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<V2Reader> {
+    let sched = ScanScheduler::new(
+        Arc::new(storage.clone()),
+        SchedulerConfig::max_bandwidth(storage),
+    );
+    let aux_path = segment_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+    let fh = sched
+        .open_file(&aux_path, &CachedFileSize::unknown())
+        .await?;
+    V2Reader::try_open(
+        fh,
+        None,
+        Arc::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        V2ReaderOptions::default(),
+    )
+    .await
+}
+
+/// Read a segment's durable IVF centroids, if it stores a tensor model.
+pub async fn read_segment_ivf_centroids(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<Option<FixedSizeListArray>> {
+    let reader = open_segment_index_reader(storage, segment_dir).await?;
+    let Some(ivf) = try_read_ivf_proto(&reader).await? else {
+        return Ok(None);
+    };
+    ivf_centroids_from_proto(&ivf)
+}
+
+#[derive(Clone)]
+enum SegmentQuantizerModel {
+    Rq(RabitQuantizationMetadata),
+    Pq(ProductQuantizationMetadata),
+    Sq(ScalarQuantizationMetadata),
+}
+
+fn parse_quantizer_model(
+    json: &str,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<SegmentQuantizerModel> {
+    if let Ok(rq) = serde_json::from_str::<RabitQuantizationMetadata>(json) {
+        return Ok(SegmentQuantizerModel::Rq(rq));
+    }
+    if let Ok(pq) = serde_json::from_str::<ProductQuantizationMetadata>(json) {
+        return Ok(SegmentQuantizerModel::Pq(pq));
+    }
+    if let Ok(sq) = serde_json::from_str::<ScalarQuantizationMetadata>(json) {
+        return Ok(SegmentQuantizerModel::Sq(sq));
+    }
+    Err(Error::index(format!(
+        "segment {segment_dir} carries an unrecognized quantizer model"
+    )))
+}
+
+fn try_parse_quantizer_model(json: &str) -> Option<SegmentQuantizerModel> {
+    if let Ok(rq) = serde_json::from_str::<RabitQuantizationMetadata>(json) {
+        return Some(SegmentQuantizerModel::Rq(rq));
+    }
+    if let Ok(pq) = serde_json::from_str::<ProductQuantizationMetadata>(json) {
+        return Some(SegmentQuantizerModel::Pq(pq));
+    }
+    serde_json::from_str::<ScalarQuantizationMetadata>(json)
+        .ok()
+        .map(SegmentQuantizerModel::Sq)
+}
+
+/// The single `storage_metadata` entry the query loader consumes.
+///
+/// The loader pops one entry and only asserts the length in debug builds, so a
+/// second entry would silently change release-build query results. Admission
+/// requires the contract the reader assumes.
+fn single_storage_entry<'a>(
+    entries: &'a [String],
+    segment_dir: &lance_io::storage::Path,
+) -> Result<&'a str> {
+    let [entry] = entries else {
+        return Err(Error::index(format!(
+            "segment {segment_dir} stores {} entries in {STORAGE_METADATA_KEY}; \
+             the query loader requires exactly one",
+            entries.len()
+        )));
+    };
+    Ok(entry)
+}
+
+/// Read every durable quantizer model a segment carries.
+///
+/// Writers emit the model both under its format-specific key and inside
+/// `storage_metadata`, and the query loader reads the latter. Admission must
+/// fence all of them: changing only one copy would otherwise pass while
+/// queries decode against the other.
+async fn read_segment_quantizer_models(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<Vec<SegmentQuantizerModel>> {
+    let reader = open_aux_reader(storage, segment_dir).await?;
+    let metadata = &reader.metadata().file_schema.metadata;
+    let mut models = Vec::new();
+    for key in [RABIT_METADATA_KEY, PQ_METADATA_KEY, SQ_METADATA_KEY] {
+        if let Some(json) = metadata.get(key) {
+            models.push(parse_quantizer_model(json, segment_dir)?);
+        }
+    }
+    if let Some(json) = metadata.get(STORAGE_METADATA_KEY) {
+        let entries: Vec<String> = serde_json::from_str(json)
+            .map_err(|err| Error::index(format!("cannot parse storage metadata: {err}")))?;
+        // The query loader pops a single entry and only asserts the length in
+        // debug builds; a second entry with a different layout would pass
+        // admission yet change query results in release builds. Require the
+        // contract the reader assumes.
+        let entry = single_storage_entry(&entries, segment_dir)?;
+        // Flat indexes also write `storage_metadata`; only quantizer entries
+        // participate in the model fence.
+        if let Some(model) = try_parse_quantizer_model(entry) {
+            models.push(model);
+        }
+    }
+    for model in &mut models {
+        match model {
+            SegmentQuantizerModel::Rq(rq) => {
+                if rq.rotation_type == crate::vector::bq::RQRotationType::Matrix
+                    && rq.rotate_mat.is_none()
+                    && let Some(buffer_index) = rq.buffer_index()
+                {
+                    let bytes = reader.read_global_buffer(buffer_index).await?;
+                    rq.parse_buffer(bytes)?;
+                }
+            }
+            SegmentQuantizerModel::Pq(pq) => {
+                // `ProductQuantizationMetadata` skips the codebook in serde; it
+                // lives in a global buffer and must be decoded before comparison.
+                if pq.codebook.is_none() {
+                    let tensor_bytes = reader
+                        .read_global_buffer(pq.codebook_position as u32)
+                        .await?;
+                    let codebook_tensor: crate::pb::Tensor = prost::Message::decode(tensor_bytes)?;
+                    pq.codebook = Some(FixedSizeListArray::try_from(&codebook_tensor)?);
+                }
+            }
+            SegmentQuantizerModel::Sq(_) => {}
+        }
+    }
+    Ok(models)
+}
+
+fn ensure_rq_compatible(
+    first: &RabitQuantizationMetadata,
+    other: &RabitQuantizationMetadata,
+) -> Result<()> {
+    let mismatches = rq_shard_mismatches(first, other);
+    if !mismatches.is_empty() {
+        return Err(Error::index(format!(
+            "RQ quantizer mismatch: {}",
+            mismatches.join(", ")
+        )));
+    }
+    let matrices_match = match (&first.rotate_mat, &other.rotate_mat) {
+        (Some(a), Some(b)) => fixed_size_list_equal(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !matrices_match {
+        return Err(Error::index("RQ rotation matrix mismatch".to_string()));
+    }
+    Ok(())
+}
+
+fn ensure_pq_compatible(
+    first: &ProductQuantizationMetadata,
+    other: &ProductQuantizationMetadata,
+) -> Result<()> {
+    if first.num_sub_vectors != other.num_sub_vectors
+        || first.nbits != other.nbits
+        || first.dimension != other.dimension
+    {
+        return Err(Error::index(format!(
+            "PQ structure mismatch: first(dim={}, m={}, nbits={}), current(dim={}, m={}, nbits={})",
+            first.dimension,
+            first.num_sub_vectors,
+            first.nbits,
+            other.dimension,
+            other.num_sub_vectors,
+            other.nbits
+        )));
+    }
+    match (&first.codebook, &other.codebook) {
+        (Some(a), Some(b)) if !fixed_size_list_equal(a, b) => {
+            Err(Error::index("PQ codebook content mismatch".to_string()))
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            Err(Error::index("PQ codebook missing on one side".to_string()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn ensure_quantizer_models_compatible(
+    reference: &[SegmentQuantizerModel],
+    candidate: &[SegmentQuantizerModel],
+) -> Result<()> {
+    let rq_reference = reference
+        .iter()
+        .filter_map(|model| match model {
+            SegmentQuantizerModel::Rq(rq) => Some(rq),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let rq_candidate = candidate
+        .iter()
+        .filter_map(|model| match model {
+            SegmentQuantizerModel::Rq(rq) => Some(rq),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if rq_reference.is_empty() != rq_candidate.is_empty() {
+        return Err(Error::index("RQ quantizer missing on one side".to_string()));
+    }
+    for first in &rq_reference {
+        for other in &rq_candidate {
+            ensure_rq_compatible(first, other)?;
+        }
+    }
+
+    let pq_reference = reference
+        .iter()
+        .filter_map(|model| match model {
+            SegmentQuantizerModel::Pq(pq) => Some(pq),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let pq_candidate = candidate
+        .iter()
+        .filter_map(|model| match model {
+            SegmentQuantizerModel::Pq(pq) => Some(pq),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if pq_reference.is_empty() != pq_candidate.is_empty() {
+        return Err(Error::index("PQ quantizer missing on one side".to_string()));
+    }
+    for first in &pq_reference {
+        for other in &pq_candidate {
+            ensure_pq_compatible(first, other)?;
+        }
+    }
+
+    let sq_reference = reference
+        .iter()
+        .filter_map(|model| match model {
+            SegmentQuantizerModel::Sq(sq) => Some(sq),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let sq_candidate = candidate
+        .iter()
+        .filter_map(|model| match model {
+            SegmentQuantizerModel::Sq(sq) => Some(sq),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if sq_reference.is_empty() != sq_candidate.is_empty() {
+        return Err(Error::index("SQ quantizer missing on one side".to_string()));
+    }
+    for first in &sq_reference {
+        for other in &sq_candidate {
+            if first != other {
+                return Err(Error::index(
+                    "SQ quantizer metadata mismatch across shards".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Fence a merged output to the complete quantizer model of its sources.
+///
+/// `VectorIndexDetails` names only the family and code shape. The values that
+/// decode the stored codes (RQ rotation signs/matrix, PQ codebook, SQ bounds)
+/// must also match, or the published index silently scores against another
+/// model.
+pub async fn ensure_segment_quantizer_models_match(
+    storage: &lance_io::storage::Storage,
+    reference_dir: &lance_io::storage::Path,
+    candidate_dir: &lance_io::storage::Path,
+) -> Result<()> {
+    let reference = read_segment_quantizer_models(storage, reference_dir).await?;
+    let candidate = read_segment_quantizer_models(storage, candidate_dir).await?;
+    ensure_quantizer_models_compatible(&reference, &candidate)
+}
+
+/// Fence two segments to the same IVF centroid model.
+///
+/// Matching metric and partition counts are not enough: with different
+/// centroids a query routes to partitions the rows were never placed in, so
+/// rows disappear from results even though their payloads are intact.
+pub fn ensure_ivf_centroids_compatible(
+    reference: &FixedSizeListArray,
+    candidate: &FixedSizeListArray,
+) -> Result<()> {
+    ensure_fixed_size_list_compatible("IVF centroids", reference, candidate)
+}
+
+/// Open a segment's top-level `index.idx` reader.
+async fn open_segment_index_reader(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<V2Reader> {
+    let scheduler = ScanScheduler::new(
+        Arc::new(storage.clone()),
+        SchedulerConfig::max_bandwidth(storage),
+    );
+    let index_path = segment_dir.clone().join(crate::INDEX_FILE_NAME);
+    let file = scheduler
+        .open_file(&index_path, &CachedFileSize::unknown())
+        .await?;
+    V2Reader::try_open(
+        file,
+        None,
+        Arc::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        V2ReaderOptions::default(),
+    )
+    .await
+}
+
+/// Order independent multiset digest of a segment's stored row ids.
+///
+/// Two independently prefixed std hash lanes accumulate by wrapping addition,
+/// so the digest ignores read order and batch boundaries, and disjoint
+/// segments combine by [`Self::merge`]. Never persist it: both sides are
+/// computed in one process, which makes the unversioned std hasher safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowIdentityDigest {
+    lanes: [u64; 2],
+}
+
+impl RowIdentityDigest {
+    /// Fold one row id into the digest.
+    pub fn insert(&mut self, row_id: u64) {
+        self.lanes[0] = self.lanes[0].wrapping_add(row_id_lane_hash(0, row_id));
+        self.lanes[1] = self.lanes[1].wrapping_add(row_id_lane_hash(1, row_id));
+    }
+
+    /// Combine with the digest of another segment's row ids.
+    pub fn merge(&mut self, other: &Self) {
+        self.lanes[0] = self.lanes[0].wrapping_add(other.lanes[0]);
+        self.lanes[1] = self.lanes[1].wrapping_add(other.lanes[1]);
+    }
+}
+
+/// Hash one row id into a digest lane, keyed by the lane's prefix.
+fn row_id_lane_hash(lane: u64, row_id: u64) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    lane.hash(&mut hasher);
+    row_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Durable row identity of a segment: its stored row count and a digest of
+/// the row ids it holds.
+#[derive(Debug, Clone, Copy)]
+pub struct SegmentRowIdentity {
+    /// Rows the storage actually holds.
+    pub num_rows: u64,
+    /// Order independent digest of the stored row ids.
+    pub digest: RowIdentityDigest,
+}
+
+/// Read a segment's durable row identity from its auxiliary file.
+///
+/// The stored row ids prove which rows a segment holds. They are digested as
+/// opaque u64 identities, never decoded into fragments, so physical
+/// addresses, stable row ids, and pre remap addresses validate identically.
+pub async fn read_segment_row_ids(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<SegmentRowIdentity> {
+    use lance_core::ROW_ID;
+
+    let reader = open_aux_reader(storage, segment_dir).await?;
+    let file_schema = reader.schema().clone();
+    let column = file_schema
+        .fields
+        .iter()
+        .position(|field| field.name == ROW_ID)
+        .ok_or_else(|| {
+            Error::index(format!(
+                "segment {segment_dir} stores no {ROW_ID} column, so its row provenance \
+                 cannot be proven"
+            ))
+        })?;
+    let projected = file_schema.project(&[ROW_ID])?;
+    let projection = lance_file::reader::ReaderProjection {
+        schema: Arc::new(projected),
+        column_indices: vec![column as u32],
+    };
+    let mut stream = reader
+        .read_stream_projected(
+            lance_io::ReadBatchParams::RangeFull,
+            ROW_ID_READ_BATCH_SIZE,
+            4,
+            projection,
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await?;
+    let mut digest = RowIdentityDigest::default();
+    let mut num_rows = 0u64;
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+        let row_ids = batch
+            .column(0)
+            .as_primitive_opt::<arrow_array::types::UInt64Type>()
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "segment {segment_dir} stores a non u64 {ROW_ID} column ({})",
+                    batch.column(0).data_type()
+                ))
+            })?;
+        num_rows += row_ids.len() as u64;
+        for row_id in row_ids.values() {
+            digest.insert(*row_id);
+        }
+    }
+    Ok(SegmentRowIdentity { num_rows, digest })
+}
+
+/// Rows decoded per content-digest batch.
+const CONTENT_READ_BATCH_SIZE: u32 = 64 * 1024;
+
+/// Order-independent multiset digest of a segment's `(row id, payload)` pairs.
+///
+/// Two BLAKE3-derived 64-bit lanes accumulate by wrapping addition, so the
+/// digest ignores read order and batch boundaries and disjoint segments combine
+/// by [`Self::merge`]. The row payload is hashed, not just its identity, so a
+/// look-alike segment built from different vectors cannot match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SegmentContentDigest {
+    lanes: [u64; 2],
+    /// Number of rows folded into the digest.
+    pub num_rows: u64,
+}
+
+impl SegmentContentDigest {
+    /// Fold one row into the digest.
+    ///
+    /// The IVF partition is part of the identity: a row moved to another
+    /// partition while keeping its payload must not match, because a query that
+    /// probes only a subset of partitions would stop finding it.
+    pub fn insert(&mut self, partition: u32, row_id: u64, payload: &[u8]) {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&partition.to_le_bytes());
+        hasher.update(&row_id.to_le_bytes());
+        hasher.update(payload);
+        let hash = hasher.finalize();
+        let bytes = hash.as_bytes();
+        let mut first = [0u8; 8];
+        first.copy_from_slice(&bytes[0..8]);
+        let mut second = [0u8; 8];
+        second.copy_from_slice(&bytes[8..16]);
+        self.lanes[0] = self.lanes[0].wrapping_add(u64::from_le_bytes(first));
+        self.lanes[1] = self.lanes[1].wrapping_add(u64::from_le_bytes(second));
+        self.num_rows += 1;
+    }
+
+    /// Fold another segment's digest into this one.
+    pub fn merge(&mut self, other: &Self) {
+        for (lane, other_lane) in self.lanes.iter_mut().zip(other.lanes) {
+            *lane = lane.wrapping_add(other_lane);
+        }
+        self.num_rows += other.num_rows;
+    }
+}
+
+/// Layout flags a segment's codes were written with.
+fn segment_layout_flags(reader: &V2Reader) -> Result<(bool, bool)> {
+    let metadata = &reader.metadata().file_schema.metadata;
+    let rq_direct = metadata
+        .get(RABIT_METADATA_KEY)
+        .and_then(|json| serde_json::from_str::<RabitQuantizationMetadata>(json).ok());
+    let pq_direct = metadata
+        .get(PQ_METADATA_KEY)
+        .and_then(|json| serde_json::from_str::<ProductQuantizationMetadata>(json).ok());
+    let storage_model = metadata.get(STORAGE_METADATA_KEY).and_then(|json| {
+        let models: Vec<String> = serde_json::from_str(json).ok()?;
+        try_parse_quantizer_model(models.first()?)
+    });
+    let (rq_storage, pq_storage) = match storage_model.as_ref() {
+        Some(SegmentQuantizerModel::Rq(rq)) => (Some(rq), None),
+        Some(SegmentQuantizerModel::Pq(pq)) => (None, Some(pq)),
+        _ => (None, None),
+    };
+    let unpack_rq = resolve_rq_packed(rq_direct.as_ref(), rq_storage)?;
+    let untranspose_pq = resolve_pq_transposed(pq_direct.as_ref(), pq_storage)?;
+    Ok((unpack_rq, untranspose_pq))
+}
+
+/// Whether a segment's RaBitQ codes were written in the packed layout.
+///
+/// The query loader reads `storage_metadata`, so a disagreement with the
+/// `lance:rabit` copy would make the digest reason about a different layout
+/// than the reader uses. Only the two copies within one file must agree;
+/// separate shards may still use different layouts.
+fn resolve_rq_packed(
+    direct: Option<&RabitQuantizationMetadata>,
+    storage: Option<&RabitQuantizationMetadata>,
+) -> Result<bool> {
+    match (direct, storage) {
+        (Some(direct), Some(storage)) if direct.packed != storage.packed => {
+            Err(Error::index(format!(
+                "segment layout metadata disagrees with itself: {RABIT_METADATA_KEY} says \
+                 packed={} but {STORAGE_METADATA_KEY} says packed={}",
+                direct.packed, storage.packed
+            )))
+        }
+        (Some(direct), _) => Ok(direct.packed),
+        (_, Some(storage)) => Ok(storage.packed),
+        (None, None) => Ok(false),
+    }
+}
+
+/// Whether a segment's PQ codes were written transposed.
+///
+/// The query loader reads `storage_metadata`, so a disagreement with the
+/// `lance:pq` copy would make the digest reason about a different layout than
+/// the reader uses. Only the two copies within one file must agree; separate
+/// shards may still use different layouts.
+fn resolve_pq_transposed(
+    direct: Option<&ProductQuantizationMetadata>,
+    storage: Option<&ProductQuantizationMetadata>,
+) -> Result<bool> {
+    match (direct, storage) {
+        (Some(direct), Some(storage)) if direct.transposed != storage.transposed => {
+            Err(Error::index(format!(
+                "segment layout metadata disagrees with itself: {PQ_METADATA_KEY} says \
+                 transposed={} but {STORAGE_METADATA_KEY} says transposed={}",
+                direct.transposed, storage.transposed
+            )))
+        }
+        (Some(direct), _) => Ok(direct.transposed),
+        (_, Some(storage)) => Ok(storage.transposed),
+        (None, None) => Ok(false),
+    }
+}
+
+/// Digest a segment's row ids together with its logical payload values.
+///
+/// Codes are restored per IVF partition to their row-major representation, so
+/// packed RaBitQ and transposed PQ outputs compare equal to the row-major
+/// sources they were built from. Every auxiliary column except `ROW_ID` is
+/// payload, serialized through Arrow's row format so nested types are covered.
+pub async fn read_segment_content_digest(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+) -> Result<SegmentContentDigest> {
+    read_segment_content_digest_with_filter(storage, segment_dir, None).await
+}
+
+/// Digest a segment's logical payload, optionally dropping rows that a merge
+/// would filter out.
+///
+/// Stable-row-id datasets drop ids deleted after indexing, so the expected
+/// digest of a task's sources must apply the same per-shard filter as
+/// execution or a valid post-deletion merge would be rejected.
+pub async fn read_segment_content_digest_with_filter(
+    storage: &lance_io::storage::Storage,
+    segment_dir: &lance_io::storage::Path,
+    row_filter: Option<&OldIndexDataFilter>,
+) -> Result<SegmentContentDigest> {
+    let reader = open_aux_reader(storage, segment_dir).await?;
+    let file_schema = reader.schema().clone();
+    let row_id_index = file_schema
+        .fields
+        .iter()
+        .position(|field| field.name == ROW_ID)
+        .ok_or_else(|| {
+            Error::index(format!(
+                "segment {segment_dir} stores no {ROW_ID} column, so its content provenance \
+                 cannot be proven"
+            ))
+        })?;
+    let mut payload_indices = (0..file_schema.fields.len())
+        .filter(|&index| index != row_id_index)
+        .collect::<Vec<_>>();
+    // Canonicalize by name so segments that store the same columns in a
+    // different physical order still compare equal.
+    payload_indices.sort_by(|&left, &right| {
+        file_schema.fields[left]
+            .name
+            .cmp(&file_schema.fields[right].name)
+    });
+    if payload_indices.is_empty() {
+        return Err(Error::index(format!(
+            "segment {segment_dir} stores no payload columns next to {ROW_ID}"
+        )));
+    }
+    let payload_fields = payload_indices
+        .iter()
+        .map(|&index| file_schema.fields[index].clone())
+        .collect::<Vec<_>>();
+    let converter = RowConverter::new(
+        payload_fields
+            .iter()
+            .map(|field| SortField::new(field.data_type()))
+            .collect(),
+    )
+    .map_err(|err| Error::index(format!("cannot build payload row converter: {err}")))?;
+
+    let (unpack_rq, untranspose_pq) = segment_layout_flags(&reader)?;
+    let mut lengths = try_read_ivf_proto(&reader)
+        .await?
+        .map(|ivf| ivf.lengths)
+        .unwrap_or_default();
+    // Flattened IVF stores partition lengths in `index.idx`; only quantized
+    // storage repeats them in the auxiliary file.
+    if lengths.is_empty() {
+        let index_reader = open_segment_index_reader(storage, segment_dir).await?;
+        lengths = try_read_ivf_proto(&index_reader)
+            .await?
+            .map(|ivf| ivf.lengths)
+            .unwrap_or_default();
+    }
+    // A single-partition segment may omit lengths entirely, and a remapped
+    // segment can carry zeroed placeholder lengths. Flattened storage has no
+    // per-partition layout to restore, so it can be read as one range then.
+    let read_full_range = lengths.is_empty() || lengths.iter().all(|length| *length == 0);
+    if read_full_range && (unpack_rq || untranspose_pq) {
+        return Err(Error::index(format!(
+            "segment {segment_dir} stores optimized code layouts but no partition \
+             lengths, so its row-major payload cannot be reconstructed"
+        )));
+    }
+    let projection = lance_file::reader::ReaderProjection {
+        schema: file_schema.clone(),
+        column_indices: (0..file_schema.fields.len() as u32).collect(),
+    };
+
+    // Keep the true partition ordinal: empty partitions must not shift the
+    // identity of the non-empty ones that follow.
+    let partition_ranges = if read_full_range {
+        vec![(0u32, 0usize, None)]
+    } else {
+        let mut ranges = Vec::with_capacity(lengths.len());
+        let mut start = 0usize;
+        for (partition, length) in lengths.into_iter().enumerate() {
+            let end = start + length as usize;
+            if length > 0 {
+                ranges.push((partition as u32, start, Some(end)));
+            }
+            start = end;
+        }
+        ranges
+    };
+
+    let mut digest = SegmentContentDigest::default();
+    for (partition, start, end) in partition_ranges {
+        {
+            let params = match end {
+                Some(end) => lance_io::ReadBatchParams::Range(start..end),
+                None => lance_io::ReadBatchParams::RangeFull,
+            };
+            let mut stream = reader
+                .read_stream_projected(
+                    params,
+                    CONTENT_READ_BATCH_SIZE,
+                    4,
+                    projection.clone(),
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await?;
+            // The layout is per partition, so collect this partition's stream
+            // batches before inverting it. Memory stays bounded by one
+            // partition, never by the whole segment.
+            let mut partition_batches = Vec::new();
+            while let Some(batch) = stream.next().await {
+                partition_batches.push(batch?);
+            }
+            let mut per_partition = [partition_batches];
+            if unpack_rq || untranspose_pq {
+                crate::vector::distributed::layout::restore_partition_layout(
+                    &mut per_partition,
+                    |batch| {
+                        let batch = if unpack_rq {
+                            crate::vector::distributed::layout::unpack_rq_partition(batch)?
+                        } else {
+                            batch
+                        };
+                        if untranspose_pq {
+                            crate::vector::distributed::layout::untranspose_pq_partition(batch)
+                        } else {
+                            Ok(batch)
+                        }
+                    },
+                )?;
+            }
+            for batch in per_partition.into_iter().flatten() {
+                let row_ids = batch
+                    .column(row_id_index)
+                    .as_primitive_opt::<UInt64Type>()
+                    .ok_or_else(|| {
+                        Error::index(format!(
+                            "segment {segment_dir} stores a non u64 {ROW_ID} column ({})",
+                            batch.column(row_id_index).data_type()
+                        ))
+                    })?;
+                let payload = batch.project(&payload_indices)?;
+                let rows = converter
+                    .convert_columns(payload.columns())
+                    .map_err(|err| Error::index(format!("cannot serialize payload rows: {err}")))?;
+                let keep = row_filter.map(|filter| filter.filter_row_ids(row_ids));
+                for (index, row_id) in row_ids.values().iter().enumerate() {
+                    if let Some(keep) = &keep
+                        && !keep.value(index)
+                    {
+                        continue;
+                    }
+                    digest.insert(partition, *row_id, rows.row(index).as_ref());
+                }
+            }
+        }
+    }
+    Ok(digest)
 }
 
 /// Initialize schema-level metadata on a writer for a given storage.
@@ -780,6 +1514,8 @@ struct ShardInfo {
     partition_offsets: Vec<usize>,
     total_rows: usize,
     row_filter: Option<Arc<OldIndexDataFilter>>,
+    unpack_rq_codes: bool,
+    untranspose_pq_codes: bool,
 }
 
 // This is the combined decoded payload target across all shard buffers.
@@ -923,6 +1659,8 @@ struct ShardWindowReadJob {
     start_offset: usize,
     end_offset: usize,
     row_filter: Option<Arc<OldIndexDataFilter>>,
+    unpack_rq_codes: bool,
+    untranspose_pq_codes: bool,
 }
 
 #[derive(Debug)]
@@ -1112,6 +1850,8 @@ async fn read_partition_window(
                 start_offset,
                 end_offset,
                 row_filter: shard.row_filter.clone(),
+                unpack_rq_codes: shard.unpack_rq_codes,
+                untranspose_pq_codes: shard.untranspose_pq_codes,
             }
         })
         .collect();
@@ -1207,10 +1947,7 @@ async fn read_shard_window_partitions(
             }
 
             let to_take = std::cmp::min(remaining, rb.num_rows() - consumed);
-            let mut partition_batch = rb.slice(consumed, to_take);
-            if let Some(row_filter) = shard_job.row_filter.as_deref() {
-                partition_batch = filter_batch_to_owned_rows(&partition_batch, row_filter)?;
-            }
+            let partition_batch = rb.slice(consumed, to_take);
             if partition_batch.num_rows() > 0 {
                 per_partition_batches[rel_partition].push(partition_batch);
             }
@@ -1231,6 +1968,38 @@ async fn read_shard_window_partitions(
             "Shard has fewer rows than declared lengths in partition window [{}, {})",
             window_start, window_end
         )));
+    }
+
+    // Restore row-major per shard before the merge stage concatenates
+    // partitions across shards and applies the query-optimized layout once.
+    if shard_job.unpack_rq_codes {
+        super::layout::restore_partition_layout(
+            &mut per_partition_batches,
+            super::layout::unpack_rq_partition,
+        )?;
+    }
+    if shard_job.untranspose_pq_codes {
+        super::layout::restore_partition_layout(
+            &mut per_partition_batches,
+            super::layout::untranspose_pq_partition,
+        )?;
+    }
+
+    // Filter only after the complete partition is back in row-major form:
+    // packed RQ and transposed PQ codes are addressed by physical row, so
+    // filtering shortened bytes first would decode retained rows against the
+    // wrong codes.
+    if let Some(row_filter) = shard_job.row_filter.as_deref() {
+        for batches in per_partition_batches.iter_mut() {
+            let mut kept = Vec::with_capacity(batches.len());
+            for batch in batches.drain(..) {
+                let filtered = filter_batch_to_owned_rows(&batch, row_filter)?;
+                if filtered.num_rows() > 0 {
+                    kept.push(filtered);
+                }
+            }
+            *batches = kept;
+        }
     }
 
     Ok(per_partition_batches)
@@ -1276,6 +2045,7 @@ pub async fn merge_partial_vector_auxiliary_files(
     target_dir: &lance_io::storage::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    crate::resources::admission::check_unscoped_index_build("vector auxiliary merge")?;
     merge_partial_vector_auxiliary_files_inner(
         storage,
         aux_paths,
@@ -1295,6 +2065,7 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    crate::resources::admission::check_unscoped_index_build("filtered vector auxiliary merge")?;
     if aux_paths.len() != row_filters.len() {
         return Err(Error::invalid_input(format!(
             "Expected one row filter per auxiliary file, got {} files and {} filters",
@@ -1544,6 +2315,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
 
         // Preserve the historical fallback while keeping the writer boundary exact.
         let fv = format_version.unwrap_or(ConcreteFileVersion::V2_0);
+        let mut shard_unpack_rq_codes = false;
+        let mut shard_untranspose_pq_codes = false;
 
         match idx_type {
             SupportedIvfIndexType::IvfSq => {
@@ -1627,11 +2400,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     rq_meta_parsed.parse_buffer(rotate_mat_bytes)?;
                 }
                 validate_rq_num_bits(rq_meta_parsed.num_bits)?;
-                if rq_meta_parsed.packed {
-                    return Err(Error::index(format!(
-                        "Distributed RQ merge: source shard {idx} stores packed RQ codes; expected row-major distributed shard"
-                    )));
-                }
+                shard_unpack_rq_codes = rq_meta_parsed.packed;
 
                 let d0 = rq_meta_parsed.rotated_dim();
                 if d0 == 0 {
@@ -1734,11 +2503,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 };
                 let mut pm: ProductQuantizationMetadata = serde_json::from_str(&pm_json)
                     .map_err(|e| Error::index(format!("PQ metadata parse error: {}", e)))?;
-                if pm.transposed {
-                    return Err(Error::index(format!(
-                        "Distributed PQ merge: source shard {idx} stores transposed PQ codes; expected row-major distributed shard"
-                    )));
-                }
+                shard_untranspose_pq_codes = pm.transposed;
                 // Load codebook from global buffer if not present
                 if pm.codebook.is_none() {
                     let tensor_bytes = reader
@@ -1916,11 +2681,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 };
                 let mut pm: ProductQuantizationMetadata = serde_json::from_str(&pm_json)
                     .map_err(|e| Error::index(format!("PQ metadata parse error: {}", e)))?;
-                if pm.transposed {
-                    return Err(Error::index(format!(
-                        "Distributed PQ merge: source shard {idx} stores transposed PQ codes; expected row-major distributed shard"
-                    )));
-                }
+                shard_untranspose_pq_codes = pm.transposed;
                 if pm.codebook.is_none() {
                     let tensor_bytes = reader
                         .read_global_buffer(pm.codebook_position as u32)
@@ -2070,6 +2831,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
             partition_offsets,
             total_rows: running_offset,
             row_filter: row_filters.map(|filters| Arc::new(filters[idx].clone())),
+            unpack_rq_codes: shard_unpack_rq_codes,
+            untranspose_pq_codes: shard_untranspose_pq_codes,
         });
         progress
             .stage_progress("read_shard_metadata", idx as u64 + 1)
@@ -2166,13 +2929,35 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                                     lance_encoding::decoder::FilterExpression::no_filter(),
                                 )
                                 .await?;
-                            while let Some(batch) = stream.next().await {
-                                let mut batch = batch?;
-                                if let Some(filter) = shard.row_filter.as_deref() {
-                                    batch = filter_batch_to_owned_rows(&batch, filter)?;
+                            if shard.untranspose_pq_codes {
+                                // A transposed partition is one column-major
+                                // matrix, so it can only be inverted as a whole.
+                                let mut batches = Vec::new();
+                                while let Some(batch) = stream.next().await {
+                                    batches.push(batch?);
                                 }
-                                if batch.num_rows() > 0 {
-                                    transposer.push_batch(&batch)?;
+                                if let Some(first) = batches.first() {
+                                    let mut batch = arrow::compute::concat_batches(
+                                        first.schema_ref(),
+                                        batches.iter(),
+                                    )?;
+                                    batch = super::layout::untranspose_pq_partition(batch)?;
+                                    if let Some(filter) = shard.row_filter.as_deref() {
+                                        batch = filter_batch_to_owned_rows(&batch, filter)?;
+                                    }
+                                    if batch.num_rows() > 0 {
+                                        transposer.push_batch(&batch)?;
+                                    }
+                                }
+                            } else {
+                                while let Some(batch) = stream.next().await {
+                                    let mut batch = batch?;
+                                    if let Some(filter) = shard.row_filter.as_deref() {
+                                        batch = filter_batch_to_owned_rows(&batch, filter)?;
+                                    }
+                                    if batch.num_rows() > 0 {
+                                        transposer.push_batch(&batch)?;
+                                    }
                                 }
                             }
                         }
@@ -2271,13 +3056,36 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                                         lance_encoding::decoder::FilterExpression::no_filter(),
                                     )
                                     .await?;
-                                while let Some(batch) = stream.next().await {
-                                    let mut batch = batch?;
-                                    if let Some(filter) = shard.row_filter.as_deref() {
-                                        batch = filter_batch_to_owned_rows(&batch, filter)?;
+                                if shard.unpack_rq_codes {
+                                    let mut unpacker =
+                                        PackedRqStreamUnpacker::new(read_batch_rows as usize);
+                                    while let Some(batch) = stream.next().await {
+                                        for mut chunk in unpacker.push_batch(batch?)? {
+                                            if let Some(filter) = shard.row_filter.as_deref() {
+                                                chunk = filter_batch_to_owned_rows(&chunk, filter)?;
+                                            }
+                                            if chunk.num_rows() > 0 {
+                                                rq_writer.push_batch(w, chunk).await?;
+                                            }
+                                        }
                                     }
-                                    if batch.num_rows() > 0 {
-                                        rq_writer.push_batch(w, batch).await?;
+                                    if let Some(mut tail) = unpacker.finish()? {
+                                        if let Some(filter) = shard.row_filter.as_deref() {
+                                            tail = filter_batch_to_owned_rows(&tail, filter)?;
+                                        }
+                                        if tail.num_rows() > 0 {
+                                            rq_writer.push_batch(w, tail).await?;
+                                        }
+                                    }
+                                } else {
+                                    while let Some(batch) = stream.next().await {
+                                        let mut batch = batch?;
+                                        if let Some(filter) = shard.row_filter.as_deref() {
+                                            batch = filter_batch_to_owned_rows(&batch, filter)?;
+                                        }
+                                        if batch.num_rows() > 0 {
+                                            rq_writer.push_batch(w, batch).await?;
+                                        }
                                     }
                                 }
                             }
@@ -2586,6 +3394,71 @@ mod tests {
         v2w.write_batch(&batch).await?;
         v2w.finish().await?;
         Ok(total_rows)
+    }
+
+    /// Packed RQ codes must be restored before a row filter shortens the
+    /// partition, and the same must hold on the oversized streaming path.
+    #[rstest::rstest]
+    #[case::windowed_unfiltered(false, false)]
+    #[case::windowed_filtered(false, true)]
+    #[case::spill_unfiltered(true, false)]
+    #[case::spill_filtered(true, true)]
+    #[tokio::test]
+    async fn test_packed_rq_preserves_content_after_filtering(
+        #[case] force_spill: bool,
+        #[case] filtered: bool,
+    ) {
+        let store = Storage::memory();
+        let source_dir = Path::from("gate/source");
+        let source_aux = source_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let metadata = RabitQuantizationMetadata {
+            rotate_mat: None,
+            rotate_mat_position: None,
+            fast_rotation_signs: Some(vec![0xAA; 2]),
+            rotation_type: RQRotationType::Fast,
+            code_dim: 16,
+            num_bits: 1,
+            packed: true,
+            query_estimator: RabitQueryEstimator::RawQuery,
+        };
+        write_rq_partial_aux(&store, &source_aux, &metadata, &[64], 0, DistanceType::L2)
+            .await
+            .unwrap();
+        let filters = filtered.then(|| {
+            vec![OldIndexDataFilter::RowIds(
+                lance_select::RowAddrTreeMap::from_iter((0u64..64).filter(|id| id % 2 == 0)),
+            )]
+        });
+        let expected = read_segment_content_digest_with_filter(
+            &store,
+            &source_dir,
+            filters.as_ref().map(|f| &f[0]),
+        )
+        .await
+        .unwrap();
+        let mut config = MergeMemoryConfig::for_memory_limit(None, 512, Some(1));
+        if force_spill {
+            config.window_byte_budget = 1;
+        }
+        let output_dir = Path::from("gate/output");
+        merge_partial_vector_auxiliary_files_with_config(
+            &store,
+            &[source_aux],
+            &output_dir,
+            filters.as_deref(),
+            crate::progress::noop_progress(),
+            false,
+            config,
+        )
+        .await
+        .unwrap();
+        let actual = read_segment_content_digest(&store, &output_dir)
+            .await
+            .unwrap();
+        assert_eq!(
+            actual, expected,
+            "merge must preserve each retained row's logical payload"
+        );
     }
 
     #[tokio::test]
@@ -3537,8 +4410,74 @@ mod tests {
         assert!(fixed_size_list_equal(&codebook, &merged_codebook));
     }
 
+    #[test]
+    fn test_pq_layout_disagreement_is_rejected() {
+        let direct = ProductQuantizationMetadata {
+            codebook_position: 0,
+            nbits: 4,
+            num_sub_vectors: 2,
+            dimension: 8,
+            codebook: None,
+            codebook_tensor: Vec::new(),
+            transposed: true,
+        };
+        let mut storage = direct.clone();
+        storage.transposed = false;
+
+        let error = resolve_pq_transposed(Some(&direct), Some(&storage))
+            .expect_err("the two PQ metadata copies must agree");
+        assert!(matches!(error, Error::Index { .. }), "{error}");
+        assert!(
+            error.to_string().contains("disagrees with itself"),
+            "{error}"
+        );
+
+        assert!(resolve_pq_transposed(Some(&direct), Some(&direct)).unwrap());
+        assert!(!resolve_pq_transposed(None, Some(&storage)).unwrap());
+        assert!(!resolve_pq_transposed(None, None).unwrap());
+    }
+
+    #[test]
+    fn test_rq_layout_disagreement_is_rejected() {
+        let direct: RabitQuantizationMetadata =
+            serde_json::from_str(r#"{"num_bits":4,"packed":true}"#).unwrap();
+        let storage: RabitQuantizationMetadata =
+            serde_json::from_str(r#"{"num_bits":4,"packed":false}"#).unwrap();
+
+        let error = resolve_rq_packed(Some(&direct), Some(&storage))
+            .expect_err("the two RQ metadata copies must agree");
+        assert!(matches!(error, Error::Index { .. }), "{error}");
+        assert!(
+            error.to_string().contains("disagrees with itself"),
+            "{error}"
+        );
+
+        assert!(resolve_rq_packed(Some(&direct), Some(&direct)).unwrap());
+        assert!(!resolve_rq_packed(None, Some(&storage)).unwrap());
+        assert!(!resolve_rq_packed(None, None).unwrap());
+    }
+
+    #[test]
+    fn test_storage_metadata_requires_single_entry() {
+        let dir = Path::from("index/uuid");
+        let one = vec!["{}".to_string()];
+        assert_eq!(single_storage_entry(&one, &dir).unwrap(), "{}");
+
+        let two = vec![
+            "{}".to_string(),
+            r#"{"num_bits":4,"packed":true}"#.to_string(),
+        ];
+        let error = single_storage_entry(&two, &dir)
+            .expect_err("the query loader consumes exactly one entry");
+        assert!(matches!(error, Error::Index { .. }), "{error}");
+        assert!(
+            error.to_string().contains("requires exactly one"),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
-    async fn test_merge_ivf_pq_rejects_transposed_source_shard() {
+    async fn test_merge_ivf_pq_accepts_transposed_source_shard() {
         let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_pq_transposed");
 
@@ -3570,31 +4509,21 @@ mod tests {
         .await
         .unwrap();
 
-        let res = merge_partial_vector_auxiliary_files(
+        let expected = read_segment_content_digest(&storage, &partial0)
+            .await
+            .unwrap();
+        merge_partial_vector_auxiliary_files(
             &storage,
             std::slice::from_ref(&aux0),
             &index_dir,
             crate::progress::noop_progress(),
         )
-        .await;
-        match res {
-            Err(Error::Index { message, .. }) => {
-                assert!(
-                    message.contains("source shard 0"),
-                    "unexpected message: {}",
-                    message
-                );
-                assert!(
-                    message.contains("transposed PQ codes"),
-                    "unexpected message: {}",
-                    message
-                );
-            }
-            other => panic!(
-                "expected Error::Index for transposed PQ source shard, got {:?}",
-                other
-            ),
-        }
+        .await
+        .unwrap_or_else(|err| panic!("transposed PQ source shard must merge: {err:?}"));
+        let actual = read_segment_content_digest(&storage, &index_dir)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[tokio::test]
@@ -3727,7 +4656,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_merge_ivf_rq_rejects_packed_source_shard() {
+    async fn test_merge_ivf_rq_accepts_packed_source_shard() {
         let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_rq_packed");
 
@@ -3750,31 +4679,21 @@ mod tests {
             .await
             .unwrap();
 
-        let res = merge_partial_vector_auxiliary_files(
+        let expected = read_segment_content_digest(&storage, &partial0)
+            .await
+            .unwrap();
+        merge_partial_vector_auxiliary_files(
             &storage,
             std::slice::from_ref(&aux0),
             &index_dir,
             crate::progress::noop_progress(),
         )
-        .await;
-        match res {
-            Err(Error::Index { message, .. }) => {
-                assert!(
-                    message.contains("source shard 0"),
-                    "unexpected message: {}",
-                    message
-                );
-                assert!(
-                    message.contains("packed RQ codes"),
-                    "unexpected message: {}",
-                    message
-                );
-            }
-            other => panic!(
-                "expected Error::Index for packed RQ source shard, got {:?}",
-                other
-            ),
-        }
+        .await
+        .unwrap_or_else(|err| panic!("packed RQ source shard must merge: {err:?}"));
+        let actual = read_segment_content_digest(&storage, &index_dir)
+            .await
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 
     fn rq_test_rotation_matrix(offset: f32) -> FixedSizeListArray {

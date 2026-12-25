@@ -121,8 +121,15 @@ impl EncodingsIo for LanceEncodingsIo {
         self.decode_reservation.clone()
     }
 
+    fn reserve_payload_workspace(
+        &self,
+        bytes: u64,
+    ) -> lance_core::Result<Option<Arc<dyn Send + Sync>>> {
+        self.scheduler.reserve_payload_workspace(bytes)
+    }
+
     fn with_decode_budget(&self, bytes: u64) -> lance_core::Result<Option<Arc<dyn EncodingsIo>>> {
-        let reservation = self.scheduler.reserve_payload_workspace(bytes)?;
+        let reservation = self.reserve_payload_workspace(bytes)?;
         Ok(reservation.map(|reservation| {
             // A detached decoder may still hold page metadata after the reader
             // is gone. Keep the file's metadata charge with the decode lease.
@@ -195,17 +202,11 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> lance_encoding::SubmittedIoRequest {
+        if let Err(err) = self.scheduler.validate_ranges(&ranges) {
+            return lance_encoding::SubmittedIoRequest::Ready(Err(err), None);
+        }
         let read_chunk_size = self.effective_read_chunk_size();
         for range in &ranges {
-            if range.start > range.end {
-                return lance_encoding::SubmittedIoRequest::Ready(
-                    Err(lance_core::Error::invalid_input(format!(
-                        "Invalid read range {}..{}: start is after end",
-                        range.start, range.end
-                    ))),
-                    None,
-                );
-            }
             // Empty ranges skip the I/O layer in submit_request (avoiding
             // coalescing across out-of-bounds empty ranges like [99..100, 101..101]),
             // and oversized ranges require chunk splitting + reassembly.
@@ -231,18 +232,15 @@ impl EncodingsIo for LanceEncodingsIo {
         ranges: Vec<std::ops::Range<u64>>,
         priority: u64,
     ) -> BoxFuture<'static, lance_core::Result<Vec<bytes::Bytes>>> {
+        // Splitting below allocates in proportion to the range sizes.
+        if let Err(err) = self.scheduler.validate_ranges(&ranges) {
+            return futures::future::ready(Err(err)).boxed();
+        }
         if self.scheduler.has_payload_read_budget() {
             // Let the scheduler split and reassemble large requests within its
             // reservation. A second reassembly here would copy the leased bytes
             // into an uncharged allocation.
             return self.scheduler.submit_request(ranges, priority).boxed();
-        }
-        if let Some(invalid) = ranges.iter().find(|range| range.start > range.end) {
-            return futures::future::ready(Err(lance_core::Error::invalid_input(format!(
-                "Invalid read range {}..{}: start is after end",
-                invalid.start, invalid.end
-            ))))
-            .boxed();
         }
         let mut split_ranges = Vec::new();
         let mut split_indices = Vec::new(); // Track which original range each split came from
@@ -380,6 +378,43 @@ mod tests {
                 "range {range:?}"
             );
         }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_read_past_end_of_file_is_rejected_before_splitting(
+        #[values(false, true)] sync: bool,
+    ) {
+        let fs = FsFixture::default();
+        fs.storage.put(&fs.tmp_path, &[0; 100]).await.unwrap();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let io = LanceEncodingsIo::new(scheduler).with_read_chunk_size(16);
+
+        // Splitting the second range into 16-byte chunks would exhaust memory.
+        let ranges = vec![0..10, 0..(1 << 62)];
+        let result = if sync {
+            match io.submit_request_or_sync(ranges, 0) {
+                lance_encoding::SubmittedIoRequest::Ready(res, _guard) => res,
+                lance_encoding::SubmittedIoRequest::Pending(fut) => fut.await,
+            }
+        } else {
+            io.submit_request(ranges, 0).await
+        };
+        let error = result.expect_err("a range past the end of the file must be rejected");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "unexpected error: {error:?}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("past the end of the file (100 bytes)"),
+            "unexpected error: {error}"
+        );
     }
 
     // A 32 MiB read (a Lance 2.0 page) is split into 8 MiB chunks, then 16 MiB

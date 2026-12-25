@@ -165,6 +165,15 @@ def _rebase_nested_structs(
     return pa.RecordBatch.from_arrays(columns, schema=batch.schema)
 
 
+def _rebase_reader(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
+    indices = _nested_struct_indices(reader.schema)
+    if not indices:
+        return reader
+    return pa.RecordBatchReader.from_batches(
+        reader.schema, (_rebase_nested_structs(batch, indices) for batch in reader)
+    )
+
+
 @dataclass(frozen=True)
 class _WriteSource:
     """Internal adapter for Python write inputs.
@@ -216,12 +225,7 @@ class _WriteSource:
                     "Write source reader schema does not match the declared schema."
                     f"\nExpected:\n{schema}\nGot:\n{actual}"
                 )
-            indices = _nested_struct_indices(schema)
-            if indices:
-                return pa.RecordBatchReader.from_batches(
-                    schema, (_rebase_nested_structs(batch, indices) for batch in reader)
-                )
-            return reader
+            return _rebase_reader(reader)
 
         object.__setattr__(self, "open_reader", checked_open_reader)
 
@@ -599,6 +603,19 @@ def _same_scalar(value, converted) -> bool:
                 and converted.time() == datetime.time()
                 and converted.date() == value
             )
+        if isinstance(value, datetime.datetime) and isinstance(
+            converted, datetime.datetime
+        ):
+            if value.tzinfo is converted.tzinfo:
+                # Datetime equality ignores the fold when the timezone is shared.
+                return value == converted and (
+                    value.fold == converted.fold
+                    or value.utcoffset() == converted.utcoffset()
+                )
+            if value.utcoffset() is not None and converted.utcoffset() is not None:
+                # Equality across timezones rejects repeated hours even at the same
+                # instant. Subtraction accounts for both UTC offsets.
+                return value - converted == datetime.timedelta(0)
         return isinstance(value, datetime.datetime) and value == converted
     if isinstance(value, (bytes, bytearray, memoryview)):
         return isinstance(converted, bytes) and bytes(value) == converted

@@ -79,7 +79,9 @@ impl Scanner {
             materialization_style: MaterializationStyle::Heuristic,
             filter: LanceFilter::default(),
             full_text_query: None,
+            minimum_should_match: None,
             fts_index_selection: None,
+            flat_fts_params: None,
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
@@ -235,8 +237,10 @@ impl Scanner {
     /// selected segments; appended unindexed fragments are not added.
     ///
     /// Segment selection controls index use, not a flat scan when [`Self::use_index`]
-    /// is false. It is independent of SQL [`Self::prefilter`] and can be set before or
-    /// after [`Self::nearest`] and [`Self::with_fragments`].
+    /// is false. SQL and full-text prefilters restrict candidates within this search
+    /// scope. With explicit segments, indexed search of full-text matches honors the
+    /// same probe budget and approximate distances as an ordinary indexed search.
+    /// Segments can be set before or after [`Self::nearest`] and [`Self::with_fragments`].
     ///
     /// # Errors
     ///
@@ -605,6 +609,41 @@ impl Scanner {
     pub fn full_text_search(&mut self, query: FullTextSearchQuery) -> Result<&mut Self> {
         self.full_text_query = Some(query);
         Ok(self)
+    }
+
+    /// Require at least `minimum` immediate SHOULD clauses of the root
+    /// Boolean full-text query to match before ranking and applying the limit.
+    ///
+    /// Each clause contributes its ordinary score once, regardless of how many
+    /// of its terms match. Nested clauses count as a single clause. MUST and
+    /// MUST_NOT retain their existing meaning. `None` restores the default;
+    /// without MUST clauses, at least one SHOULD clause must match even if
+    /// `minimum` is zero. The threshold cannot exceed the number of SHOULD clauses.
+    ///
+    /// This option uses complete clause results rather than bounded compound
+    /// scoring. It supports ordinary row-level lexical searches, including
+    /// scalar prefilters and unindexed rows. It does not support vector/query
+    /// filters, cursor pagination, or total-hit metadata.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// use lance_index::scalar::FullTextSearchQuery;
+    /// use lance_index::scalar::inverted::query::{BooleanQuery, MatchQuery, Occur};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let query = BooleanQuery::new(["wireless", "headphones", "over ear"]
+    ///     .into_iter().map(|term| (Occur::Should, MatchQuery::new(term.into())
+    ///         .with_column(Some("description".into())).into())));
+    /// let _results = dataset.scan()
+    ///     .full_text_search(FullTextSearchQuery::new_query(query.into()))?
+    ///     .with_minimum_should_match(Some(2))
+    ///     .limit(Some(10), None)?
+    ///     .try_into_batch().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_minimum_should_match(&mut self, minimum: Option<usize>) -> &mut Self {
+        self.minimum_should_match = minimum;
+        self
     }
 
     /// Return the rows of `query.column` most similar to `query.text` under
@@ -1092,6 +1131,13 @@ impl Scanner {
     }
 
     /// Set the distance thresholds for the nearest neighbor search.
+    ///
+    /// Keeps the rows whose distance is at least `lower_bound` and below
+    /// `upper_bound`. Without [`Self::refine`], an RQ index compares and
+    /// returns estimated distances, which can be negative even for L2 and
+    /// cosine, with or without a range. For these metrics a `lower_bound` of
+    /// zero or less excludes no row of an RQ index, not even one whose estimate
+    /// is below it, because no exact distance is.
     pub fn distance_range(
         &mut self,
         lower_bound: Option<f32>,

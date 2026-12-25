@@ -557,7 +557,7 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     let mut pre_entries: Vec<Path> = dataset
         .table_state
         .storage
-        .list(Some(versions_prefix.clone()))
+        .list(Some(&versions_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()
@@ -604,7 +604,7 @@ async fn overlap_merge_never_publishes_on_data_upload_failure(#[case] use_rename
     let mut post_entries: Vec<Path> = reloaded
         .table_state
         .storage
-        .list(Some(versions_prefix))
+        .list(Some(&versions_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()

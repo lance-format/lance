@@ -21,6 +21,7 @@ use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
 use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
     Expr, Operator, lit,
     utils::{conjunction, split_conjunction_owned},
@@ -33,6 +34,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, SendableRecordBatchStream,
     expressions,
@@ -58,8 +60,10 @@ use lance_index::scalar::inverted::{
 };
 use lance_index::vector::DIST_COL;
 use lance_io::stream::RecordBatchStream;
+use lance_select::MaskDomain;
 use tracing::instrument;
 
+use crate::dataset::blob::BlobV2BatchRewritePlan;
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
@@ -72,6 +76,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::pagination_exec::field_contains_blob;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
@@ -123,6 +128,28 @@ fn claim_autoprojection_warning(warned: &AtomicBool) -> bool {
         && warned
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+}
+
+/// Drop the children of `field` that a partial projection left out of the scan.
+fn retain_scanned_children(field: &mut Field, scanned: &ArrowField) {
+    if field.is_blob_v2() {
+        return;
+    }
+    match scanned.data_type() {
+        DataType::Struct(scanned) => field.children.retain_mut(|child| {
+            let scanned = scanned.iter().find(|field| field.name() == &child.name);
+            if let Some(scanned) = scanned {
+                retain_scanned_children(child, scanned);
+            }
+            scanned.is_some()
+        }),
+        DataType::List(item) | DataType::LargeList(item) => {
+            for child in &mut field.children {
+                retain_scanned_children(child, item);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Scanner {
@@ -382,11 +409,7 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            if self.pagination.is_some() {
-                return Err(Error::invalid_input(
-                    "paginated scans require try_into_stream_with_metadata to receive next_page_token",
-                ));
-            }
+            self.reject_pagination()?;
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
@@ -405,6 +428,135 @@ impl Scanner {
             )?))
         }
         .boxed()
+    }
+
+    /// Stream the scan with its blobs as values another dataset can be written from: the
+    /// payload bytes of every blob this dataset stores, at any depth.
+    ///
+    /// The rows and their order are those of the scan itself: the payloads are read for
+    /// the rows that it returns. Blobs that [`Self::blob_handling`] already reads as
+    /// bytes stay as they are. Only whole columns are converted. The result of an
+    /// expression, such as the Blob v2 field `meta.image` of a struct, and of an aggregate
+    /// keeps its descriptors, which another dataset refuses.
+    ///
+    /// The stream fails at an External blob. Storage options such as the endpoint or the
+    /// account also decide which object a URI finds, so the other dataset could link to
+    /// another object. [`Dataset::scan_blobs_as_logical`] returns such links.
+    ///
+    /// The scan starts when the stream is first polled. The payloads that are read for a
+    /// batch are at most 64 MiB, unless one row holds more.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.project(&["id", "image"])?.filter("id < 100")?;
+    /// let images = scan.try_into_logical_blob_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_into_logical_blob_stream(&self) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
+        self.logical_blob_stream(true)
+    }
+
+    /// [`Self::try_into_logical_blob_stream`]. Without `refuse_links`, the caller answers
+    /// for the store that each External blob's URI finds.
+    pub(crate) fn logical_blob_stream(
+        &self,
+        refuse_links: bool,
+    ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
+        const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+        async move {
+            self.reject_pagination()?;
+            let mut scan = self.clone();
+            let mut schema = self.dataset.schema().clone();
+
+            // The blob columns, under the names that the scan gives them.
+            let mut output = self.projection_plan.requested_output_expr.as_slice();
+            if self.aggregate.is_some() {
+                output = &[];
+            }
+            schema.fields = output
+                .iter()
+                .filter_map(|column| {
+                    let Expr::Column(source) = &column.expr else {
+                        return None;
+                    };
+                    let mut field = schema
+                        .fields
+                        .iter()
+                        .find(|field| field.name == source.name && field_contains_blob(field))?
+                        .clone();
+                    field.name.clone_from(&column.name);
+                    Some(field)
+                })
+                .collect();
+            let row_addr = output.iter().find(|column| column.name == ROW_ADDR);
+            if !schema.fields.is_empty() {
+                if let Some(column) = row_addr {
+                    if !matches!(&column.expr, Expr::Column(source) if source.name == ROW_ADDR) {
+                        return Err(Error::invalid_input(format!(
+                            "cannot read blob values when another column is named '{ROW_ADDR}'"
+                        )));
+                    }
+                } else {
+                    scan.with_row_address();
+                }
+            }
+
+            let plan = scan.create_native_plan().await?;
+            let scanned = plan.schema();
+            let options = scan.execution_options();
+            let batches = futures::stream::once(async move {
+                execute_plan(plan, options).map_err(|err| DataFusionError::External(Box::new(err)))
+            })
+            .try_flatten();
+            let batches = DatasetRecordBatchStream::new(Box::pin(RecordBatchStreamAdapter::new(
+                scanned, batches,
+            )));
+            if schema.fields.is_empty() {
+                return Ok(batches);
+            }
+
+            let scanned = batches.schema();
+            for field in &mut schema.fields {
+                retain_scanned_children(field, scanned.field_with_name(&field.name)?);
+            }
+            let plan = Arc::new(BlobV2BatchRewritePlan::try_new_for_copy(
+                &schema,
+                scanned.as_ref(),
+                row_addr.is_some(),
+                refuse_links,
+            )?);
+            let output_schema = plan.output_schema().clone();
+            let split = plan.clone();
+            let dataset = self.dataset.clone();
+            let batches = batches
+                .and_then(move |batch| {
+                    std::future::ready(split.split_by_payload(batch, MAX_PAYLOAD_BYTES))
+                })
+                .map_ok(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, Error>)))
+                .try_flatten()
+                .and_then(move |batch| {
+                    let (plan, dataset) = (plan.clone(), dataset.clone());
+                    async move { plan.transform_batch(&dataset, batch).await }
+                })
+                .map_err(|err| DataFusionError::External(Box::new(err)));
+            Ok(DatasetRecordBatchStream::new(Box::pin(
+                RecordBatchStreamAdapter::new(output_schema, batches),
+            )))
+        }
+        .boxed()
+    }
+
+    fn reject_pagination(&self) -> Result<()> {
+        if self.pagination.is_some() {
+            return Err(Error::invalid_input(
+                "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn try_into_dfstream(
@@ -814,6 +966,30 @@ impl Scanner {
     }
 
     pub(super) fn validate_options(&self) -> Result<()> {
+        if let Some(minimum) = self.minimum_should_match {
+            let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
+                self.full_text_query.as_ref().map(|q| &q.query)
+            else {
+                return Err(Error::invalid_input(
+                    "minimum_should_match requires a root Boolean full-text query",
+                ));
+            };
+            if minimum > query.should.len() {
+                return Err(Error::invalid_input(format!(
+                    "minimum_should_match {minimum} exceeds the {} SHOULD clauses",
+                    query.should.len()
+                )));
+            }
+            if self.pagination.is_some()
+                || self.nearest.is_some()
+                || self.minhash_query.is_some()
+                || self.filter.query_filter.is_some()
+            {
+                return Err(Error::not_supported(
+                    "minimum_should_match does not support cursor pagination or combined search queries",
+                ));
+            }
+        }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
         }
@@ -1350,14 +1526,26 @@ impl Scanner {
         let mut use_limit_node = true;
         let mut is_index_ordered = false;
         let mut prefix_fetch = None;
+        // Exported search plans expose their overlay block as row IDs to codecs.
+        // A local scan can keep the physical addresses from overlay coverage.
+        let overlay_domain = match target {
+            PlanTarget::Native => MaskDomain::RowAddress,
+            PlanTarget::External | PlanTarget::AggregateSplit => MaskDomain::RowId,
+        };
         // Source: either a (K|A)NN search, full text search, or a (full|indexed) scan
         let mut plan: Arc<dyn ExecutionPlan> = match (
             &self.nearest,
             &full_text_query,
             &self.minhash_query,
         ) {
-            (Some(_), None, None) => self.vector_search_source(&mut filter_plan).await?,
-            (None, Some(query), None) => self.fts_search_source(&mut filter_plan, query).await?,
+            (Some(_), None, None) => {
+                self.vector_search_source(&mut filter_plan, overlay_domain)
+                    .await?
+            }
+            (None, Some(query), None) => {
+                self.fts_search_source(&mut filter_plan, query, overlay_domain)
+                    .await?
+            }
             (None, None, Some(query)) => {
                 self.minhash_search_source(&mut filter_plan, query).await?
             }
@@ -1880,9 +2068,58 @@ mod tests {
     };
 
     use crate::index::DatasetIndexExt;
-    use crate::io::exec::PreFilterSource;
     use crate::io::exec::filtered_read::FilteredReadPlan;
+    use crate::io::exec::{ANNIvfSubIndexExec, PreFilterSource};
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_vector_overlay_mask_domain(
+        #[values(MaskDomain::RowId, MaskDomain::RowAddress)] index_domain: MaskDomain,
+    ) -> Result<()> {
+        fn find_ann(plan: &dyn ExecutionPlan) -> Option<&ANNIvfSubIndexExec> {
+            plan.downcast_ref::<ANNIvfSubIndexExec>().or_else(|| {
+                plan.children()
+                    .into_iter()
+                    .find_map(|child| find_ann(child.as_ref()))
+            })
+        }
+
+        let dataset =
+            crate::dataset::tests::create_vector_overlay_dataset(true, index_domain).await;
+        let mut scan = dataset.scan();
+        scan.nearest("vec", &arrow_array::Float32Array::from(vec![1.0; 8]), 3)?
+            .fast_search();
+        let native = scan.create_native_plan().await?;
+        let exported = scan.create_plan().await?;
+        for (plan, is_native) in [(&native, true), (&exported, false)] {
+            let ann = find_ann(plan.as_ref()).expect("indexed vector search");
+            assert_eq!(
+                ann.indices()[0].results_are_row_addrs(),
+                index_domain == MaskDomain::RowAddress
+            );
+            assert!(ann.has_masks());
+            assert!(ann.external_mask().is_none());
+            if is_native && index_domain == MaskDomain::RowAddress {
+                // The reconstruction API only exposes row IDs.
+                assert!(ann.overlay_block().is_none());
+                #[cfg(feature = "substrait")]
+                {
+                    let err = crate::io::exec::ann_proto::ann_ivf_sub_index_exec_to_proto(ann)
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+                    assert!(err.to_string().contains("overlay_block"), "{err}");
+                }
+            } else {
+                let block = ann.overlay_block().unwrap();
+                assert!(!block.selected(35));
+                assert!(!block.selected(40));
+                assert!(block.selected(RowAddress::new_from_parts(1, 3).into()));
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_index_training_sort_uses_original_key_layout() -> Result<()> {
@@ -2351,7 +2588,9 @@ mod tests {
             .await?;
         scan.limit(Some(4), Some(2))?;
         let plan = scan.create_native_plan().await?;
-        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        // The uncovered fragment defers `payload` to a take above the paged index read.
+        let take = find_filtered_read(plan.as_ref()).expect("payload take");
+        let read = find_filtered_read(take.children()[0].as_ref()).expect("native scalar read");
         let selected = read
             .get_or_create_plan(Arc::new(TaskContext::default()))
             .await?;

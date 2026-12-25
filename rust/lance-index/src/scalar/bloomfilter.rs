@@ -724,6 +724,7 @@ impl ScalarIndex for BloomFilterIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("Bloom filter update")?;
         // Re-train bloom filters for the appended data using the shared trainer
         let params = BloomFilterIndexBuilderParams {
             number_of_items: self.number_of_items,
@@ -999,27 +1000,7 @@ pub async fn read_bloomfilter_scan_summary(
 /// }
 /// ```
 pub async fn read_bloomfilter_zone_fragments(store: &dyn IndexStore) -> Result<RoaringBitmap> {
-    let index_file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
-    let zones = index_file
-        .read_range(0..index_file.num_rows(), Some(&["fragment_id"]))
-        .await?;
-    let fragment_ids = zones
-        .column_by_name("fragment_id")
-        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| {
-            Error::invalid_input("BloomFilterIndex: missing UInt64 'fragment_id' column")
-        })?;
-    fragment_ids
-        .values()
-        .iter()
-        .map(|&fragment_id| {
-            u32::try_from(fragment_id).map_err(|_| {
-                Error::invalid_input(format!(
-                    "BloomFilterIndex: zone fragment id {fragment_id} does not fit a fragment id"
-                ))
-            })
-        })
-        .collect()
+    super::zoned::read_zone_file_fragments(store, BLOOMFILTER_FILENAME, "BloomFilterIndex").await
 }
 
 /// Whether `filter` keeps the zone at `bound`: a fragment filter keeps the
@@ -1094,6 +1075,7 @@ async fn merge_bloomfilter_segments(
     new_data: Option<SendableRecordBatchStream>,
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("Bloom filter segment merge")?;
     let first = source_indices
         .iter()
         .find(|(_, fragment_filter)| !fragment_filter.is_empty())
@@ -1526,6 +1508,7 @@ impl BloomFilterIndexBuilder {
     /// contain the value column followed by `_rowaddr`, matching the order emitted by
     /// the scalar index training pipeline.
     pub async fn train(&mut self, batches_source: SendableRecordBatchStream) -> Result<()> {
+        crate::resources::admission::check_unscoped_index_build("bloomfilter build")?;
         let params = self.params.clone();
         let trainer = ParallelZoneTrainer::new(
             move || BloomFilterProcessor::new(params.clone()),
@@ -1586,6 +1569,7 @@ impl BloomFilterIndexBuilder {
         index_store: &dyn IndexStore,
         max_array_length: usize,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("Bloom filter index write")?;
         let mut file_schema = BLOOMFILTER_SCHEMA.as_ref().clone();
         file_schema.metadata.insert(
             BLOOMFILTER_ITEM_META_KEY.to_string(),
@@ -2146,6 +2130,7 @@ impl BasicTrainer for BloomFilterIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("bloomfilter trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<BloomFilterIndexTrainingRequest>()
             .map_err(|_| {

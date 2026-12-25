@@ -115,3 +115,41 @@ assert [index["fragment_ids"] for index in dataset.list_indices()] == [
     {0, 1, 2, 3},
     {4},
 ]
+
+# Releases 0.23.0 through 0.25.0 skipped shuffling for single-partition vector
+# indexes without dropping `__ivf_part_id`, leaving it in `auxiliary.idx`.
+name = "ivf_flat_single_partition"
+num_rows = 128
+dimension = 8
+
+shutil.rmtree(name, ignore_errors=True)
+
+vectors = np.random.default_rng(42).random((num_rows, dimension), dtype=np.float32)
+data = pa.table(
+    {
+        "i": pa.array(np.arange(num_rows, dtype=np.int32)),
+        "vector": pa.FixedSizeListArray.from_arrays(
+            pa.array(vectors.reshape(-1)), dimension
+        ),
+    }
+)
+dataset = lance.write_dataset(data, name, max_rows_per_file=num_rows // 2)
+dataset.create_index(
+    "vector",
+    index_type="IVF_FLAT",
+    metric="l2",
+    num_partitions=1,
+)
+
+dataset = lance.dataset(name)
+assert len(dataset.get_fragments()) == 2
+assert [index["name"] for index in dataset.list_indices()] == ["vector_idx"]
+(aux,) = glob.glob(f"{name}/_indices/*/auxiliary.idx")
+with open(aux, "rb") as f:
+    assert struct.unpack("<HH", f.read()[-8:-4]) == (0, 3)
+reader = LanceFileReader(os.path.abspath(aux))
+assert [field.name for field in reader.metadata().schema] == [
+    "_rowid",
+    "__ivf_part_id",
+    "flat",
+]

@@ -20,7 +20,7 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance::session::Session;
 use lance_datagen::{BatchCount, ByteCount, RowCount, array, gen_batch};
-use lance_io::storage::Path;
+use lance_io::storage::{ListOptions, Path};
 use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 use lance_io_ffi::abi::{FfiProvider, FfiStr};
 use lance_io_ffi::host::ForeignProvider;
@@ -146,7 +146,7 @@ async fn test_reads_cross_the_library_boundary() {
         b"hello world"
     );
     assert_eq!(
-        store.read_one_range(&small, 6..11).await.unwrap().as_ref(),
+        store.read_range(&small, 6..11).await.unwrap().as_ref(),
         b"world"
     );
     assert_eq!(store.size(&small).await.unwrap(), 11);
@@ -250,7 +250,7 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     assert_eq!(stats.read_iops, 2);
     assert_eq!(stats.read_bytes, 5);
     assert_eq!(
-        store.read_one_range(&path, 1..4).await.unwrap().as_ref(),
+        store.read_range(&path, 1..4).await.unwrap().as_ref(),
         b"ell"
     );
     let stats = store.io_stats_snapshot();
@@ -267,7 +267,10 @@ async fn test_registry_instruments_foreign_stores_once(#[values(false, true)] un
     assert_eq!(stats.read_iops, 5);
     assert_eq!(stats.read_bytes, 8);
     let listed: Vec<_> = store
-        .list_with_offset(None, &Path::from("before"))
+        .list_with_options(
+            None,
+            ListOptions::default().with_offset(Path::from("before")),
+        )
         .try_collect()
         .await
         .unwrap();

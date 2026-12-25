@@ -246,15 +246,20 @@ class KMeans:
         float
             The total distance of the current centroids and the input data.
         """
-        total_dist = torch.tensor(0.0, device=self.device)
+        # Half-precision counts can stop increasing, and the epoch distance can
+        # overflow even when every individual distance fits.
+        stats_dtype = torch.promote_types(torch.get_default_dtype(), torch.float32)
+        total_dist = torch.zeros((), device=self.device, dtype=stats_dtype)
 
         # Use float32 to accumulate centroids, esp. if the vectors are
         # float16 / bfloat16 types.
         new_centroids = torch.zeros_like(
             self.centroids, device=self.device, dtype=torch.float32
         )
-        counts_per_part = torch.zeros(self.centroids.shape[0], device=self.device)
-        ones = torch.ones(1024 * 16, device=self.device)
+        counts_per_part = torch.zeros(
+            self.centroids.shape[0], device=self.device, dtype=stats_dtype
+        )
+        ones = counts_per_part.new_ones(1024 * 16)
         self.rebuild_index()
         for idx, chunk in enumerate(data):
             if idx % 50 == 0:
@@ -278,7 +283,11 @@ class KMeans:
             if ones.shape[0] < ids.shape[0]:
                 ones = torch.ones(len(ids), out=ones, device=self.device)
 
-            new_centroids.index_add_(0, ids, chunk.type(torch.float32))
+            chunk = chunk.type(torch.float32)
+            if self.metric == "cosine":
+                # Average unit rows, or long rows pull the centroid towards them.
+                chunk = torch.nn.functional.normalize(chunk)
+            new_centroids.index_add_(0, ids, chunk)
             counts_per_part.index_add_(0, ids, ones[: ids.shape[0]])
             del ids
             del dists

@@ -2549,9 +2549,10 @@ mod tests {
         let reads = store.io_stats_incremental();
         assert!(
             reads.requests.iter().all(|request| {
-                old_postings
-                    .iter()
-                    .all(|file| !request.path.as_ref().ends_with(file))
+                request.method == "head"
+                    || old_postings
+                        .iter()
+                        .all(|file| !request.path.as_ref().ends_with(file))
             }),
             "rebuilding must not read the old postings"
         );

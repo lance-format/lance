@@ -614,7 +614,12 @@ impl Scanner {
 
         let unlimited_params = resolved_fts.params().with_limit(None);
         let mut plan = base_scanner
-            .fts(filter_plan, resolved_fts, unlimited_params)
+            .fts(
+                filter_plan,
+                resolved_fts,
+                unlimited_params,
+                MaskDomain::RowAddress,
+            )
             .await?;
 
         // Optimize the FTS sub-plan (inserts required repartition/coalesce edges
