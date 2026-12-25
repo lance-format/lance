@@ -4795,7 +4795,13 @@ async fn test_struct_zonemap_null_tracking() {
     use arrow_schema::Fields;
 
     let item_field = Arc::new(Field::new("x", DataType::Int32, true));
-    let struct_type = DataType::Struct(Fields::from(vec![item_field.clone()]));
+    let vector = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..3).map(|_| Some([Some(1.0), Some(2.0)])),
+        2,
+    );
+    let vector_field = Arc::new(Field::new("vector", vector.data_type().clone(), false));
+    let struct_type =
+        DataType::Struct(Fields::from(vec![item_field.clone(), vector_field.clone()]));
     let schema = Arc::new(Schema::new(vec![
         Field::new(VALUE_COLUMN_NAME, struct_type.clone(), true),
         Field::new(ROW_ADDR, DataType::UInt64, false),
@@ -4803,7 +4809,10 @@ async fn test_struct_zonemap_null_tracking() {
 
     // 3 non-null struct rows
     let x_values: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![10, 20, 30]));
-    let struct_arr: ArrayRef = Arc::new(StructArray::from(vec![(item_field.clone(), x_values)]));
+    let struct_arr: ArrayRef = Arc::new(StructArray::from(vec![
+        (item_field, x_values),
+        (vector_field, Arc::new(vector)),
+    ]));
     let row_addr: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..3));
     let batch = RecordBatch::try_new(schema.clone(), vec![struct_arr, row_addr]).unwrap();
 
@@ -4836,6 +4845,7 @@ async fn test_struct_zonemap_null_tracking() {
     .await
     .unwrap();
 
+    assert_eq!(index.value_type(), &struct_type);
     assert_eq!(index.zones().len(), 1);
     assert_eq!(index.zones()[0].null_count, 0, "no null struct rows");
     assert_eq!(index.zones()[0].nan_count, 0);

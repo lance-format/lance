@@ -49,7 +49,7 @@ build-backend = "maturin"
 numpy = ["numpy>=1.22"]
 tests = [
     "boto3",
-    "datasets==4.4.0",
+    "datasets==5.0.1",
     "duckdb>=1.5.0,<1.6.0",
     "ml_dtypes",
     "numpy>=1.22",
@@ -74,7 +74,7 @@ geo = [
 [dependency-groups]
 tests = [
     "boto3==1.40.43",
-    "datasets==4.4.0",
+    "datasets==5.0.1",
     "duckdb>=1.5.0,<1.6.0",
     "ml_dtypes==0.5.3",
     "numpy>=1.22",

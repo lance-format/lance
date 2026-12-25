@@ -249,7 +249,7 @@ pub fn ensure_frag_reuse_applies(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -634,7 +634,7 @@ mod tests {
     }
 
     /// Publishes below `write_manifest_file`'s checks, as another writer could.
-    async fn plant(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
+    pub async fn plant(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
         manifest.transaction_file = None;

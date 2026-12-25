@@ -65,9 +65,11 @@ use lance_table_runtime::fragment::{
 
 pub use lance_table::format::ColumnAlteration;
 
+mod blob_copy;
 mod cast;
 pub mod optimize;
 
+use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
 
 /// Field metadata that declares the unenforced primary and clustering keys.
@@ -455,7 +457,7 @@ fn check_field_conflict(
     super::versions::check_field_conflict(*version, left, right)
 }
 
-// All SQL planning passes must see the same descriptor fields as the updater.
+// All SQL planning passes must see the same descriptor fields as the mapper.
 // Unloading also replaces the logical Blob v2 extension metadata, so copying
 // a descriptor with SQL produces an ordinary struct.
 fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
@@ -463,7 +465,7 @@ fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
     for field in &mut schema.fields {
         field.unload_blobs_recursive();
     }
-    Arc::new(ArrowSchema::from(&schema))
+    plain_descriptor_schema(Arc::new(ArrowSchema::from(&schema)))
 }
 
 pub(super) async fn add_columns_to_fragments(
@@ -499,25 +501,26 @@ pub(super) async fn add_columns_to_fragments(
 
     let (output_schema, new_fragments, fragments_to_cleanup) = match transforms {
         NewColumnTransform::BatchUDF(udf) => {
-            check_names(udf.output_schema.as_ref())?;
+            // A caller can take the output schema from a scan, whose descriptors
+            // have the storage metadata. The file and the manifest must agree.
+            let output_schema = plain_descriptor_schema(udf.output_schema);
+            check_names(output_schema.as_ref())?;
             let mapper = udf.mapper;
-            let mapper = move |batch: &RecordBatch| mapper(&convert_lance_json_to_arrow(batch)?);
+            let mapper = move |batch: &RecordBatch| {
+                plain_descriptor_batch(mapper(&convert_lance_json_to_arrow(batch)?)?)
+            };
             let result = add_columns_impl(
                 fragments,
                 read_columns,
                 Box::new(mapper),
                 batch_size,
                 udf.result_checkpoint
-                    .map(|cache| (cache, udf.output_schema.clone())),
+                    .map(|cache| (cache, output_schema.clone())),
                 None,
-                Some(udf.output_schema.as_ref()),
+                Some(output_schema.as_ref()),
             )
             .await?;
-            Result::Ok((
-                udf.output_schema,
-                result.fragments,
-                result.fragments_to_cleanup,
-            ))
+            Result::Ok((output_schema, result.fragments, result.fragments_to_cleanup))
         }
         NewColumnTransform::SqlExpressions(expressions) => {
             // We just transform the SQL expression into a UDF backed by DataFusion
@@ -584,10 +587,11 @@ pub(super) async fn add_columns_to_fragments(
 
             let schema_ref = output_schema.clone();
             let mapper = move |batch: &RecordBatch| {
+                let batch = plain_descriptor_batch(batch.clone())?;
                 let num_rows = batch.num_rows();
                 let columns = exprs
                     .iter()
-                    .map(|(_, expr)| Ok(expr.evaluate(batch)?.into_array(num_rows)?))
+                    .map(|(_, expr)| Ok(expr.evaluate(&batch)?.into_array(num_rows)?))
                     .collect::<Result<Vec<_>>>()?;
 
                 let batch = RecordBatch::try_new(schema_ref.clone(), columns)?;
@@ -1842,6 +1846,15 @@ pub(super) async fn alter_columns(
 
                 cast_fields.push((field_src.clone(), field_dest.clone()));
             }
+        }
+
+        if !cast_fields.is_empty() {
+            cast_fields = cast::expand_container_cast_fields(
+                dataset.schema(),
+                &mut new_schema,
+                cast_fields,
+                &mut next_field_id,
+            )?;
         }
 
         new_schema.validate()?;

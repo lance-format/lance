@@ -298,6 +298,30 @@ impl FragmentReuseIndex {
         &self.live_fragments
     }
 
+    /// Retired transition source fragments recorded with zero live rows.
+    pub(super) fn empty_source_fragments(&self) -> RoaringBitmap {
+        self.ledger
+            .transitions()
+            .iter()
+            .flat_map(|transition| transition.sources())
+            .filter(|source| source.physical_rows <= source.num_deleted_rows)
+            .map(|source| source.id as u32)
+            .collect()
+    }
+
+    /// Project stored fragment IDs forward through lifted legacy v0 compactions,
+    /// whose destination IDs may already appear in a segment's manifest bitmap.
+    pub(super) fn extend_lifted_legacy_destinations(&self, valid: &mut RoaringBitmap) {
+        for t in self.ledger.transitions() {
+            if t.legacy_dataset_version().is_some()
+                && !t.sources().is_empty()
+                && t.sources().iter().all(|s| valid.contains(s.id as u32))
+            {
+                valid.extend(t.destinations().iter().map(|d| d.id as u32));
+            }
+        }
+    }
+
     /// Whether segment metadata could require translation. V1 may have projected
     /// coverage to destinations without changing addresses stored in the index.
     /// Identity requires live-only coverage disjoint from supported lineage.

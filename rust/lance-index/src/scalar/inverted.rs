@@ -1271,6 +1271,10 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         "Inverted"
     }
 
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
+    }
+
     fn provides_exact_answer(&self) -> bool {
         false
     }
@@ -1420,6 +1424,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
                     index_store,
                     index,
                     snapshot,
+                    cache,
                 )),
             )
             .await;
@@ -1479,7 +1484,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
             return Ok(None);
         };
-        if let Some(index) = entry.index_for_store(&index_store) {
+        if let Some(index) = entry.index_for_store(&index_store, cache) {
             return Ok(Some(index));
         }
         let index = entry.index();

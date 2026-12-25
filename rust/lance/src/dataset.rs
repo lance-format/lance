@@ -607,7 +607,9 @@ impl Dataset {
         }
     }
 
-    pub(crate) fn table_view(&self) -> TableView<'_> {
+    /// Borrow the checked-out table for bindings.
+    #[doc(hidden)]
+    pub fn table_view(&self) -> TableView<'_> {
         TableView::new(&self.table_state, &self.manifest, &self.refs)
     }
 
@@ -742,9 +744,22 @@ impl Dataset {
         store_params: Option<StorageParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
+        self.create_branch_from_ref(branch, Some(version.into()), store_params, metadata)
+            .await
+    }
+
+    /// Create a branch from the checkout when the binding omits the selector.
+    #[doc(hidden)]
+    pub async fn create_branch_from_ref(
+        &mut self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        store_params: Option<StorageParams>,
+        metadata: HashMap<String, String>,
+    ) -> Result<Self> {
         let reservation = self
             .table_view()
-            .reserve_branch_with_metadata(branch, version, metadata)
+            .reserve_branch_from_ref(branch, version, metadata)
             .await?;
         self.complete_branch(reservation, store_params).await
     }
@@ -1551,6 +1566,10 @@ impl Dataset {
     ///
     /// Serialize same-path drop and recreation with cleanup and version expiry.
     /// Checking the snapshot cannot fence a replacement during deletion.
+    ///
+    /// Custom commit handlers must keep cleanup resolution read-only; see the
+    /// [object store guide](https://lance.org/guide/object_store/) for handler
+    /// authors.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -4206,6 +4225,14 @@ impl Dataset {
     /// stored lists in every row. If all stored lists or all new lists of a
     /// fragment are null, the others can have items only if the null side has no
     /// required (non-nullable) field in them.
+    ///
+    /// A child can be added to a stored struct as well. In a row where the stored
+    /// struct is null and the new one is not, a required field of the stored struct
+    /// would have no value, so the new struct has to be null there too. The same
+    /// holds the other way round for a required new field, and for a struct in a
+    /// list. Making the required field nullable with [`Self::alter_columns`] before
+    /// the child is added lifts the limit.
+    ///
     /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
@@ -4247,7 +4274,8 @@ impl Dataset {
     /// [cleanup::cleanup_old_versions()] on the dataset.
     ///
     /// A field under a column with an Arrow extension type cannot be renamed,
-    /// because the extension type fixes the column's storage layout.
+    /// because the extension type fixes the column's storage layout. A map
+    /// column's `entries` and `key` fields must stay non-nullable.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
         self.alter_columns_with_transaction_properties(alterations, None)
             .await
@@ -4276,7 +4304,9 @@ impl Dataset {
     ///
     /// A field under a column with an Arrow extension type cannot be dropped
     /// while the column stays, because the extension type fixes the column's
-    /// storage layout. Drop the whole column instead.
+    /// storage layout. Drop the whole column instead. Likewise, dropping a map
+    /// column's `key`, `value`, or the only field of a key or value struct is
+    /// rejected while the map stays; drop the whole map or `entries` instead.
     ///
     /// [`Self::drop_columns`] also checks the MemWAL index before committing.
     /// It refuses to drop primary keys or columns used for sharding.

@@ -11,14 +11,17 @@ use datafusion_execution::SendableRecordBatchStream;
 use futures::future::BoxFuture;
 use lance_core::{
     Result,
-    cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey},
+    cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
     deepsize::{Context, DeepSizeOf},
 };
 use lance_derive::async_trait;
+use lance_file::version::ConcreteFileVersion;
+use lance_io::storage::{Path, Storage};
 
 use crate::progress::IndexBuildProgress;
 use crate::registry::IndexPluginRegistry;
 use crate::scalar::RowIdRemapper;
+use crate::scalar::lance_format::LanceIndexStore;
 use crate::scalar::{
     CreatedIndex, IndexStore, ScalarIndex,
     expression::{ScalarIndexPlanner, ScalarQueryParser},
@@ -481,6 +484,17 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
             .await
     }
 
+    /// Whether this plugin stores its live handle under [`ScalarIndexCacheKey`]
+    /// so callers may probe the warm cache before constructing a new
+    /// [`LanceIndexStore`] when opening without batch remapping.
+    ///
+    /// Plugins that cache under a custom sized state key (such as BTree, Bitmap,
+    /// NGram, LabelList, JSON, FM-Index) or that intentionally rebind per request
+    /// (such as BloomFilter) must keep the default `false`.
+    fn supports_live_cache_reuse(&self) -> bool {
+        false
+    }
+
     /// Look up a previously-opened index in the cache.
     ///
     /// `cache` is already per-index namespaced by the caller, so a plugin's key
@@ -502,7 +516,7 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
             return Ok(None);
         };
-        Ok(entry.index_for_store(&index_store))
+        Ok(entry.index_for_store(&index_store, cache))
     }
 
     /// Store a freshly-opened index in the cache.
@@ -520,7 +534,11 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         cache
             .insert_unsized_with_key(
                 &ScalarIndexCacheKey,
-                Arc::new(StoreBoundScalarIndexCacheEntry::new(index_store, index)),
+                Arc::new(StoreBoundScalarIndexCacheEntry::new(
+                    index_store,
+                    index,
+                    cache,
+                )),
             )
             .await;
         Ok(())
@@ -783,6 +801,7 @@ where
     let loaded_index = Arc::new(OnceLock::new());
     let cache_loaded_index = loaded_index.clone();
     let cache_index_store = index_store.clone();
+    let cache_handle = WeakLanceCache::from(cache);
     let cache_snapshot = &snapshot;
     let entry = cache
         .get_or_insert_unsized_with_key(ScalarIndexCacheKey, move || async move {
@@ -794,11 +813,14 @@ where
             let index = load.await?;
             cache_loaded_index.get_or_init(|| index.clone());
             let snapshot = cache_snapshot(index.as_ref())?;
-            Ok(Arc::new(StoreBoundScalarIndexCacheEntry::with_snapshot(
-                cache_index_store,
-                index,
-                snapshot,
-            )))
+            Ok(Arc::new(
+                StoreBoundScalarIndexCacheEntry::with_snapshot_handle(
+                    cache_index_store,
+                    index,
+                    snapshot,
+                    cache_handle,
+                ),
+            ))
         })
         .await?;
 
@@ -811,6 +833,7 @@ where
 
     let binding = entry.binding.load_full();
     if index_store.is_same_storage_binding(binding.index_store.as_ref())
+        && binding.cache_handle.same_handle(cache)
         && let Some(index) = binding.live_index()
     {
         return Ok(index);
@@ -828,10 +851,12 @@ where
                 index_store.clone(),
                 index.clone(),
                 snapshot,
+                WeakLanceCache::from(cache),
             )),
         );
         if !Arc::ptr_eq(&previous, &binding)
             && index_store.is_same_storage_binding(previous.index_store.as_ref())
+            && previous.cache_handle.same_handle(cache)
             && let Some(index) = previous.live_index()
         {
             return Ok(index);
@@ -842,7 +867,7 @@ where
     // The cache slot stays stable across rotations. Serialize replacements and
     // recheck after locking so same-binding waiters reuse the first reload.
     let _replacement_guard = entry.replacement_guard.lock().await;
-    if let Some(index) = entry.index_for_store(&index_store) {
+    if let Some(index) = entry.index_for_store(&index_store, cache) {
         return Ok(index);
     }
 
@@ -857,6 +882,7 @@ where
             index_store,
             index.clone(),
             snapshot,
+            WeakLanceCache::from(cache),
         )));
     Ok(index)
 }
@@ -879,6 +905,9 @@ struct StoreBoundScalarIndexBinding {
     // With a snapshot, active requests may share a live reader, but the cache
     // must not extend that reader's lifetime. None preserves live-only plugins.
     live_index: Option<Weak<dyn ScalarIndex>>,
+    // The cache wrapper handle used when this binding was constructed so two
+    // live sessions sharing a backend and storage never cross-reuse handles.
+    cache_handle: WeakLanceCache,
 }
 
 impl DeepSizeOf for StoreBoundScalarIndexBinding {
@@ -892,6 +921,7 @@ impl StoreBoundScalarIndexBinding {
         index_store: Arc<dyn IndexStore>,
         index: Arc<dyn ScalarIndex>,
         snapshot: Option<Arc<dyn ScalarIndex>>,
+        cache_handle: WeakLanceCache,
     ) -> Self {
         let (index, live_index) = match snapshot {
             Some(snapshot) => (snapshot, Some(Arc::downgrade(&index))),
@@ -901,6 +931,7 @@ impl StoreBoundScalarIndexBinding {
             index_store,
             index,
             live_index,
+            cache_handle,
         }
     }
 
@@ -925,20 +956,35 @@ impl DeepSizeOf for StoreBoundScalarIndexCacheEntry {
 }
 
 impl StoreBoundScalarIndexCacheEntry {
-    fn new(index_store: Arc<dyn IndexStore>, index: Arc<dyn ScalarIndex>) -> Self {
-        Self::with_snapshot(index_store, index, None)
+    fn new(
+        index_store: Arc<dyn IndexStore>,
+        index: Arc<dyn ScalarIndex>,
+        cache: &LanceCache,
+    ) -> Self {
+        Self::with_snapshot(index_store, index, None, cache)
     }
 
     pub(crate) fn with_snapshot(
         index_store: Arc<dyn IndexStore>,
         index: Arc<dyn ScalarIndex>,
         snapshot: Option<Arc<dyn ScalarIndex>>,
+        cache: &LanceCache,
+    ) -> Self {
+        Self::with_snapshot_handle(index_store, index, snapshot, WeakLanceCache::from(cache))
+    }
+
+    fn with_snapshot_handle(
+        index_store: Arc<dyn IndexStore>,
+        index: Arc<dyn ScalarIndex>,
+        snapshot: Option<Arc<dyn ScalarIndex>>,
+        cache_handle: WeakLanceCache,
     ) -> Self {
         Self {
             binding: ArcSwap::from_pointee(StoreBoundScalarIndexBinding::new(
                 index_store,
                 index,
                 snapshot,
+                cache_handle,
             )),
             replacement_guard: tokio::sync::Mutex::new(()),
         }
@@ -947,12 +993,56 @@ impl StoreBoundScalarIndexCacheEntry {
     pub(crate) fn index_for_store(
         &self,
         index_store: &Arc<dyn IndexStore>,
+        cache: &LanceCache,
     ) -> Option<Arc<dyn ScalarIndex>> {
         let binding = self.binding.load();
-        index_store
-            .is_same_storage_binding(binding.index_store.as_ref())
-            .then(|| binding.live_index())
-            .flatten()
+        (index_store.is_same_storage_binding(binding.index_store.as_ref())
+            && binding.cache_handle.same_handle(cache))
+        .then(|| binding.live_index())
+        .flatten()
+    }
+
+    /// Return whether this cache entry currently holds a live index handle.
+    ///
+    /// Callers can use this cheap check before resolving storage paths so
+    /// snapshot-only entries whose live handle has dropped fall through without
+    /// extra allocations.
+    pub fn has_live_index(&self) -> bool {
+        let binding = self.binding.load();
+        binding
+            .live_index
+            .as_ref()
+            .is_none_or(|weak| weak.strong_count() > 0)
+    }
+
+    /// Reuse the cached live index if it is already bound to a default
+    /// [`LanceIndexStore`] matching `(storage, index_dir, metadata_cache,
+    /// format_version)` and the caller's exact `cache` handle.
+    pub fn live_index_for_lance_store(
+        &self,
+        storage: &Arc<Storage>,
+        index_dir: &Path,
+        metadata_cache: &LanceCache,
+        format_version: ConcreteFileVersion,
+        cache: &LanceCache,
+    ) -> Option<Arc<dyn ScalarIndex>> {
+        let binding = self.binding.load();
+        if !binding.cache_handle.same_handle(cache) {
+            return None;
+        }
+        let cached_store = binding
+            .index_store
+            .as_any()
+            .downcast_ref::<LanceIndexStore>()?;
+        if !cached_store.matches_warm_cache_binding(
+            storage,
+            index_dir,
+            metadata_cache,
+            format_version,
+        ) {
+            return None;
+        }
+        binding.live_index()
     }
 
     /// Return the live index, or its reader-free snapshot after the request ends.
@@ -1175,7 +1265,9 @@ mod tests {
         let [(store_a, index_a), (store_b, index_b)] = empty_index_bindings().await;
         let [(store_c, index_c), _] = empty_index_bindings().await;
         let cache = LanceCache::with_capacity(1024 * 1024);
-        let entry = Arc::new(StoreBoundScalarIndexCacheEntry::new(store_a, index_a));
+        let entry = Arc::new(StoreBoundScalarIndexCacheEntry::new(
+            store_a, index_a, &cache,
+        ));
         cache
             .insert_unsized_with_key(&ScalarIndexCacheKey, entry.clone())
             .await;
@@ -1230,6 +1322,7 @@ mod tests {
         let entry = Arc::new(StoreBoundScalarIndexCacheEntry::new(
             store_a,
             index_a.clone(),
+            &cache,
         ));
         cache
             .insert_unsized_with_key(&ScalarIndexCacheKey, entry.clone())
@@ -1282,5 +1375,166 @@ mod tests {
         .unwrap();
         assert!(Arc::ptr_eq(&reopened, &index_b));
         assert!(Arc::ptr_eq(&entry.index(), &index_b));
+    }
+
+    #[tokio::test]
+    async fn test_downcast_scalar_index_preserves_arc_identity_and_weak_release() {
+        let storage = Arc::new(Storage::memory());
+        let index_dir = Path::from("downcast-identity-test");
+        let metadata_cache = LanceCache::with_capacity(1024 * 1024);
+        let format_version = ConcreteFileVersion::V2_0;
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::with_format_version(
+            storage.clone(),
+            index_dir.clone(),
+            Arc::new(metadata_cache.with_key_prefix(index_dir.as_ref())),
+            format_version,
+        ));
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "params".to_string(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        );
+        metadata.insert("partitions".to_string(), "[]".to_string());
+        metadata.insert(
+            TOKEN_SET_FORMAT_KEY.to_string(),
+            TokenSetFormat::Fst.to_string(),
+        );
+        let schema = Arc::new(Schema::new_with_metadata(Fields::empty(), metadata));
+        let mut writer = store.new_index_file(METADATA_FILE, schema).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let load_store = store.clone();
+        let load_cache = cache.clone();
+        let opened = single_flight_store_bound_open_with_snapshot(
+            store.clone(),
+            &cache,
+            async move {
+                Ok(InvertedIndex::load(load_store, None, &load_cache).await?
+                    as Arc<dyn ScalarIndex>)
+            }
+            .boxed(),
+            |_| async { panic!("same live handle must be reused without rebind") },
+            |index| crate::scalar::inverted::InvertedIndexPlugin.cache_snapshot(index),
+        )
+        .await
+        .unwrap();
+
+        // Wrong concrete type returns Err with the exact original Arc preserved.
+        let wrong_ptr = Arc::as_ptr(&opened) as *const () as usize;
+        let returned =
+            crate::scalar::downcast_scalar_index::<crate::scalar::zonemap::ZoneMapIndex>(opened)
+                .expect_err("InvertedIndex must not downcast to ZoneMapIndex");
+        assert_eq!(Arc::as_ptr(&returned) as *const () as usize, wrong_ptr);
+
+        // Correct concrete type preserves the exact ArcInner allocation so the
+        // cache's Weak<dyn ScalarIndex> stays alive for the query lifetime.
+        let inverted = crate::scalar::downcast_scalar_index::<InvertedIndex>(returned)
+            .expect("InvertedIndex downcast must succeed");
+        assert_eq!(Arc::as_ptr(&inverted) as *const () as usize, wrong_ptr);
+
+        let entry = cache
+            .get_unsized_with_key(&ScalarIndexCacheKey)
+            .await
+            .expect("entry must be cached");
+        let warm = entry
+            .live_index_for_lance_store(
+                &storage,
+                &index_dir,
+                &metadata_cache,
+                format_version,
+                &cache,
+            )
+            .expect(
+                "live_index weak ref must stay alive while downcast Arc<InvertedIndex> is held",
+            );
+        assert_eq!(Arc::as_ptr(&warm) as *const () as usize, wrong_ptr);
+
+        // Dropping all live handles releases the weak reference immediately (#9937).
+        drop(warm);
+        drop(inverted);
+        assert!(
+            entry
+                .live_index_for_lance_store(
+                    &storage,
+                    &index_dir,
+                    &metadata_cache,
+                    format_version,
+                    &cache,
+                )
+                .is_none(),
+            "dropping all live Arc<InvertedIndex> handles must release live_index weak ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_store_bound_entry_cache_handle_isolation() {
+        let storage = Arc::new(Storage::memory());
+        let index_dir = Path::from("two-session-isolation-test");
+        let metadata_cache = LanceCache::with_capacity(1024 * 1024);
+        let format_version = ConcreteFileVersion::V2_0;
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::with_format_version(
+            storage.clone(),
+            index_dir.clone(),
+            Arc::new(metadata_cache.with_key_prefix(index_dir.as_ref())),
+            format_version,
+        ));
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "params".to_string(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        );
+        metadata.insert("partitions".to_string(), "[]".to_string());
+        metadata.insert(
+            TOKEN_SET_FORMAT_KEY.to_string(),
+            TokenSetFormat::Fst.to_string(),
+        );
+        let schema = Arc::new(Schema::new_with_metadata(Fields::empty(), metadata));
+        let mut writer = store.new_index_file(METADATA_FILE, schema).await.unwrap();
+        writer.finish().await.unwrap();
+
+        let shared_backend = Arc::new(MokaCacheBackend::with_capacity(1024 * 1024));
+        let cache_a = LanceCache::with_backend(shared_backend.clone()).with_key_prefix("seg-1");
+        let cache_b = LanceCache::with_backend(shared_backend).with_key_prefix("seg-1");
+
+        let index_a: Arc<dyn ScalarIndex> = InvertedIndex::load(store.clone(), None, &cache_a)
+            .await
+            .unwrap();
+        let entry = Arc::new(StoreBoundScalarIndexCacheEntry::new(
+            store.clone(),
+            index_a.clone(),
+            &cache_a,
+        ));
+        cache_a
+            .insert_unsized_with_key(&ScalarIndexCacheKey, entry.clone())
+            .await;
+
+        assert!(
+            entry
+                .live_index_for_lance_store(
+                    &storage,
+                    &index_dir,
+                    &metadata_cache,
+                    format_version,
+                    &cache_a,
+                )
+                .is_some()
+        );
+        assert!(
+            entry
+                .live_index_for_lance_store(
+                    &storage,
+                    &index_dir,
+                    &metadata_cache,
+                    format_version,
+                    &cache_b,
+                )
+                .is_none(),
+            "a second live LanceCache wrapper sharing the same backend must not reuse Session A's live handle"
+        );
+        assert!(
+            entry.index_for_store(&store, &cache_b).is_none(),
+            "index_for_store must enforce exact cache_handle identity across live sessions"
+        );
     }
 }

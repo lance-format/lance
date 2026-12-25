@@ -60,7 +60,7 @@ use datafusion::{
         runtime_env::RuntimeEnv,
         session_state::SessionStateBuilder,
     },
-    logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
+    logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan},
     optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
@@ -91,7 +91,7 @@ use lance_datafusion::{
         analyze_plan_report_with_error, analyze_plan_with_context, new_session_context,
         new_session_context_with_memory_tracking, provider_to_stream,
     },
-    membership::protect_memberships,
+    planner::Planner,
     spill::materialize_stream,
     utils::{StreamingWriteSource, from_datafusion_stream},
 };
@@ -1356,8 +1356,8 @@ impl MergeInsertJob {
             }
             condition => (condition, None),
         };
-        let (update_condition, deferred_update_if) = split(inputs.update_condition.clone());
-        let (delete_condition, deferred_delete_if) = split(inputs.delete_condition.clone());
+        let (update_condition, mut deferred_update_if) = split(inputs.update_condition.clone());
+        let (delete_condition, mut deferred_delete_if) = split(inputs.delete_condition.clone());
         let delete_unmatched = join_type == JoinType::RightAnti;
         let mut df = if budget.build_side == BuildSide::Source {
             source_df_aliased.join(scan_aliased, join_type, &on_cols_refs, &on_cols_refs, None)?
@@ -1376,31 +1376,39 @@ impl MergeInsertJob {
             df.select_columns(&[ROW_ADDR])?
         } else {
             // The session optimizer below simplifies the conditions folded into
-            // the action. It folds `now()` to this session's start time, so the
-            // lists have to be combined with that value in place too.
+            // the action, without the steps Lance adds to keep a filter exact.
+            // A condition it would change is evaluated after the join instead.
+            // So is one on a struct field, which the optimizer turns into a
+            // column before it simplifies the condition again.
             let (state, plan) = df.into_parts();
-            let schema = plan.schema().clone();
-            let simplifier = ExprSimplifier::new(
-                SimplifyContext::builder()
-                    .with_schema(schema.clone())
-                    .with_config_options(state.config_options().clone())
-                    .with_query_execution_start_time(
-                        state.execution_props().query_execution_start_time,
-                    )
-                    .build(),
-            );
-            let protect = |condition: Option<Expr>| {
-                condition
-                    .map(|condition| {
-                        let condition = simplifier.coerce(condition, &schema)?;
-                        protect_memberships(condition, &schema, &|part| simplifier.simplify(part))
-                    })
-                    .transpose()
-            };
+            let simplify_context = SimplifyContext::builder()
+                .with_schema(plan.schema().clone())
+                .with_config_options(state.config_options().clone())
+                .with_query_execution_start_time(state.execution_props().query_execution_start_time)
+                .build();
+            let simplifier = ExprSimplifier::new(simplify_context.clone());
+            let prepare =
+                |condition: Option<Expr>, deferred: &mut Option<Expr>| -> Result<Option<Expr>> {
+                    let Some(condition) = condition else {
+                        return Ok(None);
+                    };
+                    let optimized = Planner::optimize_expr_with_context(
+                        condition.clone(),
+                        simplify_context.clone(),
+                    )?;
+                    let has_struct_field = optimized.exists(|expr| {
+                        Ok(expr.placement() == ExpressionPlacement::MoveTowardsLeafNodes)
+                    })?;
+                    if !has_struct_field && simplifier.simplify(optimized.clone())? == optimized {
+                        return Ok(Some(optimized));
+                    }
+                    *deferred = Some(condition);
+                    Ok(None)
+                };
             let action = merge_insert_action(
                 &self.params,
-                protect(update_condition)?,
-                protect(delete_condition)?,
+                prepare(update_condition, &mut deferred_update_if)?,
+                prepare(delete_condition, &mut deferred_delete_if)?,
             )?;
             DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
         };

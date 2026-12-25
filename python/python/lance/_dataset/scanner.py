@@ -814,8 +814,9 @@ def scan_partial_state(
 
     - The split does not carry a row ID mask.
     - Filters do not use scalar indices.
-    - Nothing is cached between tasks: the session's caches are neither read
-      nor filled.
+    - Tasks that share a ``session`` cache the metadata of data files, as
+      full opens of the table do. Deletion files, row ID sequences and the
+      partial manifest are not cached.
     - The state is valid only for the same Lance version and is not a stable
       format. The caller must send it to the table it came from.
     - ``_rowoffset`` counts rows in fragments outside the state, so it is
@@ -836,7 +837,8 @@ def scan_partial_state(
     base_store_params : dict of str to dict, optional
         Object store parameters for registered bases, as in :func:`lance.dataset`.
     session : lance.Session, optional
-        Supplies the object store registry. Its caches are not used.
+        Supplies the object store registry and the data file metadata cache
+        shared with other tasks and full opens. Without it, nothing is cached.
     batch_size, batch_readahead, fragment_readahead, io_buffer_size : int, optional
         As in :meth:`LanceDataset.scanner`.
     late_materialization : bool or list of str, optional
@@ -1219,6 +1221,11 @@ def _build_vector_search_query(
         Both bounds are optional. The lower bound is inclusive and the upper
         bound is exclusive, so (0.0, 1.0) keeps distances d where
         0.0 <= d < 1.0, (None, 0.5) keeps d < 0.5, and (0.5, None) keeps d >= 0.5.
+        Without ``refine_factor``, an RQ index (such as IVF_RQ) compares and
+        returns estimated distances, which can be negative even for L2 and
+        cosine, with or without a range. For these metrics a lower bound of zero
+        or less excludes no row of an RQ index, not even one whose estimate is
+        below it, because no exact distance is.
     refine_column, refine_q, refine_metric: optional
         Supply all three to rerank ``k * refine_factor`` coarse candidates
         using another Float32 fixed-size vector column. ``refine_q`` must

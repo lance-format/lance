@@ -1853,6 +1853,7 @@ impl ShardWriter {
         // Reject writes on a fenced writer before mutating the memtable, so a
         // poisoned writer can't drift further from the durable WAL.
         self.wal_flusher.check_poisoned()?;
+        incoming.trim_dictionaries();
 
         // A write lands whole in one memtable, so one larger than the cap fits
         // nowhere — a fresh memtable overflows the same way. Deletes arrive here

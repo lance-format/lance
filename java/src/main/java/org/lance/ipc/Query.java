@@ -303,6 +303,11 @@ public class Query {
      * <p>This can be set independently of {@link #setUpperBound(float)}. A query with lower bound
      * {@code lower} retains results whose distance satisfies {@code distance >= lower}.
      *
+     * <p>Without a refine factor, an RQ index compares and returns estimated distances, which can
+     * be negative even for L2 and cosine, with or without a range. For these metrics a lower bound
+     * of zero or less excludes no result of an RQ index, not even one whose estimate is below it,
+     * because no exact distance is.
+     *
      * @param lowerBound The inclusive lower distance bound.
      * @return The Builder instance for method chaining.
      */

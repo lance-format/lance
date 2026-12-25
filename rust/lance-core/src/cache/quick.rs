@@ -130,6 +130,7 @@ pub struct QuickCacheBackend {
     capacity: AtomicUsize,
     metrics: Arc<BackendCounters>,
     generation: AtomicU64,
+    invalidation_epoch: AtomicU64,
     priority_active: AtomicBool,
     priority: Mutex<PriorityEntries<QuickEntry>>,
     // Scoped admission must reserve and insert without ordinary writes intervening.
@@ -194,6 +195,28 @@ fn recommended_cache_shards_for_parallelism(
     shards.clamp(1, 1024)
 }
 
+/// Minimum initial weight share (256 MiB) per shard for large shared-budget caches.
+const MIN_SHARED_SHARD_BYTES: usize = 256 << 20;
+/// Minimum initial share (8 MiB) for small/medium shared-budget caches,
+/// capped at [`MAX_SMALL_SHARED_SHARDS`] to preserve concurrent lookup scaling
+/// without fragmenting mid-sized caches into 64 tiny stores.
+const SMALL_SHARED_SHARD_BYTES: usize = 8 << 20;
+const MAX_SMALL_SHARED_SHARDS: usize = 8;
+
+fn shared_cache_shards_for_parallelism(capacity: usize, available_parallelism: usize) -> usize {
+    let by_cpu = available_parallelism.min(64);
+    let by_large_capacity = capacity / MIN_SHARED_SHARD_BYTES;
+    let by_small_capacity = (capacity / SMALL_SHARED_SHARD_BYTES).min(MAX_SMALL_SHARED_SHARDS);
+    let by_capacity = by_large_capacity.max(by_small_capacity);
+    let shards = by_cpu.min(by_capacity).max(1);
+    let shards = if shards.is_power_of_two() {
+        shards
+    } else {
+        shards.next_power_of_two() / 2
+    };
+    shards.clamp(1, 64)
+}
+
 /// Assumed average entry size for pre-allocation sizing.
 const ESTIMATED_AVG_ENTRY_BYTES: usize = 64 << 10;
 
@@ -251,8 +274,12 @@ impl QuickCacheBackend {
     }
 
     /// Create a weighted index cache with independent lookup shards and a
-    /// shared admission budget. Large entries can borrow another shard's
-    /// idle share. A fitting working set can use the entire configured budget.
+    /// shared admission budget. Shard count scales with both available
+    /// parallelism and `capacity` so shards retain enough initial budget for
+    /// steady-state working sets while still sharding concurrent lookups.
+    /// Large entries can borrow another shard's idle share, and starved shards
+    /// can reclaim fair share from surplus multi-entry shards. A fitting
+    /// working set can use the entire configured budget.
     ///
     /// ```
     /// use lance_core::cache::QuickCacheBackend;
@@ -260,8 +287,11 @@ impl QuickCacheBackend {
     /// ```
     pub fn with_shared_capacity(capacity: usize) -> Self {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let shards = cpus.min(64).next_power_of_two();
-        Self::build(capacity, shards, true)
+        Self::build(
+            capacity,
+            shared_cache_shards_for_parallelism(capacity, cpus),
+            true,
+        )
     }
 
     fn build(capacity: usize, shards: usize, shared: bool) -> Self {
@@ -281,6 +311,7 @@ impl QuickCacheBackend {
             capacity: AtomicUsize::new(capacity),
             metrics,
             generation: AtomicU64::new(0),
+            invalidation_epoch: AtomicU64::new(0),
             priority_active: AtomicBool::new(false),
             priority: Mutex::new(PriorityEntries::default()),
             admission: RwLock::new(()),
@@ -351,7 +382,6 @@ impl QuickCacheBackend {
             }
             let previous = if guarded {
                 self.cache
-                    .store(&key)
                     .remove_if(&key, |v| v.submission_id == item.submission_id)
             } else {
                 self.cache.remove(&key)
@@ -372,7 +402,6 @@ impl QuickCacheBackend {
                     // snapshot with a new value or single-flight placeholder.
                     if self
                         .cache
-                        .store(&key)
                         .remove_if(&key, |current| current.submission_id == value.submission_id)
                         .is_none()
                     {
@@ -482,7 +511,7 @@ impl QuickCacheBackend {
             index_file: self.registered_index_file(context),
         };
         let priority = codec.map(|c| c.memory_priority()).unwrap_or(0);
-        self.publish(key, item, priority, generation, None);
+        self.publish(key, item, priority, generation, 0, None);
     }
 
     fn publish(
@@ -491,6 +520,7 @@ impl QuickCacheBackend {
         item: QuickEntry,
         priority: u8,
         generation: u64,
+        invalidation_epoch: u64,
         guard: Option<shared::LoadGuard<'_>>,
     ) {
         let guarded = guard.is_some();
@@ -499,6 +529,7 @@ impl QuickCacheBackend {
         let admission = self.admission.read().unwrap_or_else(|e| e.into_inner());
         let lock = self.publication(key);
         let mut displaced = Vec::new();
+        let mut resized = Vec::new();
         let mut removals = None;
         let mut charge_removals = false;
         let mut rejected_as_oversized = false;
@@ -506,7 +537,13 @@ impl QuickCacheBackend {
             (displaced, rejected_as_oversized) =
                 self.admit_priority(*key, item.clone(), priority, generation, false);
         } else {
-            match self.cache.admit(key, item.clone(), guard) {
+            let stale_guard = guarded
+                && (self.generation.load(Ordering::Acquire) != generation
+                    || self.invalidation_epoch.load(Ordering::Acquire) != invalidation_epoch);
+            match self
+                .cache
+                .admit(key, item.clone(), guard, stale_guard, &mut resized)
+            {
                 Ok(summary) => {
                     removals = Some(summary);
                     #[cfg(test)]
@@ -552,7 +589,7 @@ impl QuickCacheBackend {
         if charge_removals && let Some(removals) = removals {
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
-        drop(displaced);
+        drop((resized, displaced));
         // Retain the payload until publication unlocks, even if admission rejects it.
         drop(item);
     }
@@ -582,6 +619,7 @@ impl QuickCacheBackend {
             resume.wait();
         }
         let generation = self.generation.load(Ordering::Acquire);
+        let invalidation_epoch = self.invalidation_epoch.load(Ordering::Acquire);
         let guard = match publication::join(self.cache.store(key), key).await {
             Ok(item) => return Ok((item.entry, true)),
             Err(guard) => guard,
@@ -614,7 +652,14 @@ impl QuickCacheBackend {
             owner: context.owner,
             index_file: self.registered_index_file(context),
         };
-        self.publish(key, item, priority, generation, Some(guard));
+        self.publish(
+            key,
+            item,
+            priority,
+            generation,
+            invalidation_epoch,
+            Some(guard),
+        );
         Ok((entry, false))
     }
 
@@ -667,6 +712,10 @@ impl CacheBackend for QuickCacheBackend {
         codec: Option<CacheCodec>,
     ) -> ImmediateCacheRead {
         ImmediateCacheRead::Ready(self.get_entry(key, codec))
+    }
+
+    fn get_resident_immediate(&self, key: &InternalCacheKey) -> ImmediateCacheRead {
+        ImmediateCacheRead::Ready(self.get_entry(key, None))
     }
 
     fn uses_entry_sizes(&self) -> bool {
@@ -943,6 +992,7 @@ impl CacheBackend for QuickCacheBackend {
             owner: context.owner,
             index_file: self.registered_index_file(context),
         };
+        let mut resized = Vec::new();
         let (displaced, removals) = if use_priority {
             let (displaced, _) = self.admit_priority(
                 *key,
@@ -955,7 +1005,10 @@ impl CacheBackend for QuickCacheBackend {
         } else {
             // The admission guard keeps the free space available through
             // insertion, so a shared store only needs to borrow idle capacity.
-            (Vec::new(), Some(self.cache.admit(key, item, None)))
+            (
+                Vec::new(),
+                Some(self.cache.admit(key, item, None, false, &mut resized)),
+            )
         };
         let resident = self
             .priority
@@ -968,7 +1021,7 @@ impl CacheBackend for QuickCacheBackend {
         if let Some(Ok(removals)) = removals {
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
-        drop((dropped, displaced));
+        drop((dropped, resized, displaced));
         if !resident {
             return Err(crate::Error::invalid_input(format!(
                 "index cache declined a {needed}-byte prewarm entry (cache capacity {capacity} bytes)"
@@ -987,6 +1040,10 @@ impl CacheBackend for QuickCacheBackend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
+        // Bump invalidation_epoch *after* removing the placeholder while still
+        // holding `admission.write()` so any loader whose placeholder was wiped
+        // by `remove()` is guaranteed to observe the newer epoch in `publish()`.
+        self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         drop(admission);
         drop((resident, prioritized));
     }
@@ -999,6 +1056,10 @@ impl CacheBackend for QuickCacheBackend {
             self.generation.fetch_add(1, Ordering::AcqRel);
             let dropped = entries.clear();
             self.cache.clear(&mut resized);
+            // Bump invalidation_epoch after `cache.clear()` as well so loaders
+            // that joined between `generation` increment and `cache.clear()`
+            // still see `stale_guard == true` in `publish()`.
+            self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
             self.cache
                 .set_capacity(self.capacity.load(Ordering::Acquire) as u64, &mut resized);
             self.priority_active.store(false, Ordering::Release);
@@ -2697,5 +2758,140 @@ mod tests {
                 "capacity={capacity}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shared_cache_shards_scale_with_capacity() {
+        assert_eq!(shared_cache_shards_for_parallelism(0, 64), 1);
+        assert_eq!(shared_cache_shards_for_parallelism(0, 0), 1);
+        assert_eq!(shared_cache_shards_for_parallelism(8 << 20, 64), 1);
+        assert_eq!(shared_cache_shards_for_parallelism(16 << 20, 64), 2);
+        assert_eq!(shared_cache_shards_for_parallelism(32 << 20, 64), 4);
+        assert_eq!(shared_cache_shards_for_parallelism(64 << 20, 64), 8);
+        assert_eq!(shared_cache_shards_for_parallelism(256 << 20, 64), 8);
+        assert_eq!(shared_cache_shards_for_parallelism(1 << 30, 64), 8);
+        assert_eq!(shared_cache_shards_for_parallelism(64 << 20, 1), 1);
+        assert_eq!(shared_cache_shards_for_parallelism(1 << 30, 4), 4);
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(shared_cache_shards_for_parallelism(2 << 30, 64), 8);
+            assert_eq!(shared_cache_shards_for_parallelism(4 << 30, 64), 16);
+            assert_eq!(shared_cache_shards_for_parallelism(6 << 30, 64), 16);
+            assert_eq!(shared_cache_shards_for_parallelism(8 << 30, 64), 32);
+            assert_eq!(shared_cache_shards_for_parallelism(16 << 30, 64), 64);
+            assert_eq!(shared_cache_shards_for_parallelism(16 << 30, 48), 32);
+            assert_eq!(shared_cache_shards_for_parallelism(64 << 30, 64), 64);
+            assert_eq!(shared_cache_shards_for_parallelism(64 << 30, 128), 64);
+            assert_eq!(shared_cache_shards_for_parallelism(6 << 30, 8), 8);
+        }
+
+        // Smoke test with_shared_capacity(64 MiB) across multiple keys.
+        let backend = QuickCacheBackend::with_shared_capacity(64 << 20);
+        for i in 0..32_u8 {
+            let key = InternalCacheKey::from_bytes([i; 16]);
+            backend.insert(&key, Arc::new(i), 1 << 20, None).await;
+            assert!(backend.peek_resident(&key).await);
+        }
+        assert!(backend.size_bytes().await <= (64 << 20));
+    }
+
+    #[tokio::test]
+    async fn guarded_priority_handoff_drops_reclaimed_donor_after_unlock() {
+        struct DropCheck {
+            backend: Weak<QuickCacheBackend>,
+            target_key: InternalCacheKey,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropCheck {
+            fn drop(&mut self) {
+                let backend = self.backend.upgrade().unwrap();
+                assert!(backend.cache.try_lock_shares());
+                assert!(backend.admission.try_write().is_ok());
+                let pub_idx =
+                    usize::from(self.target_key.as_bytes()[0]) % backend.publications.len();
+                assert!(backend.publications[pub_idx].try_lock().is_ok());
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let backend = Arc::new(QuickCacheBackend::build(1024, 2, true));
+        let donor_key = InternalCacheKey::from_bytes([1; 16]);
+        let target_key = InternalCacheKey::from_bytes([0; 16]);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = DropCheck {
+            backend: Arc::downgrade(&backend),
+            target_key,
+            dropped: dropped.clone(),
+        };
+        backend.insert(&donor_key, Arc::new(probe), 480, None).await;
+
+        let codec = CacheCodec::new("test.prio", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(2);
+        let (entry, was_cached) = backend
+            .get_or_insert(
+                &target_key,
+                Box::pin(async { Ok((Arc::new(7_u64) as CacheEntry, 900)) }),
+                Some(codec),
+            )
+            .await
+            .unwrap();
+        assert!(!was_cached);
+        assert_eq!(entry.downcast_ref::<u64>(), Some(&7));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(backend.peek_resident(&target_key).await);
+    }
+
+    #[test]
+    fn shared_priority_transition_keeps_cached_occupancy_in_sync() {
+        let mut backend = QuickCacheBackend::build(4096, 4, true);
+        backend.priority_snapshot_pause =
+            Some((std::sync::Barrier::new(2), std::sync::Barrier::new(2)));
+        let k0 = InternalCacheKey::from_bytes([0; 16]);
+        let k1 = InternalCacheKey::from_bytes([1; 16]);
+        let k2 = InternalCacheKey::from_bytes([2; 16]);
+        // Same shard as `k2` (`6 & 3 == 2`).
+        let k2_peer = InternalCacheKey::from_bytes([6; 16]);
+        futures::executor::block_on(async {
+            backend.insert(&k0, Arc::new(1_u64), 128, None).await;
+            backend.insert(&k1, Arc::new(2_u64), 128, None).await;
+        });
+
+        let codec = CacheCodec::new("test.prio", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+            .with_memory_priority(2);
+        std::thread::scope(|scope| {
+            let transition = scope.spawn(|| {
+                // Guarded priority load first admits `k2` into shard 2, then
+                // calls `Stores::remove_if(&k2, ...)` in `admit_priority` before
+                // pausing at `priority_snapshot_pause`.
+                let _ = futures::executor::block_on(backend.get_or_insert(
+                    &k2,
+                    Box::pin(async { Ok((Arc::new(3_u64) as CacheEntry, 128)) }),
+                    Some(codec),
+                ))
+                .unwrap();
+            });
+            let (snapshotted, resume) = backend.priority_snapshot_pause.as_ref().unwrap();
+            snapshotted.wait();
+            // While paused right after `admit_priority`'s `remove_if(&k2, ...)`,
+            // directly admit `k2_peer` into shard 2: if `remove_if` bypassed
+            // `shares` / `budgets.{weights, lens}`, `debug_assert_eq!` in
+            // `Stores::admit` deterministically panics here.
+            let mut resized = Vec::new();
+            let peer_entry = QuickEntry {
+                entry: Arc::new(4_u64),
+                size_bytes: 128,
+                submission_id: 999,
+                type_name: None,
+                owner: None,
+                index_file: None,
+            };
+            let _ = backend
+                .cache
+                .admit(&k2_peer, peer_entry, None, false, &mut resized);
+            drop(resized);
+            resume.wait();
+            transition.join().unwrap();
+        });
+        assert!(futures::executor::block_on(backend.size_bytes()) <= 4096);
     }
 }

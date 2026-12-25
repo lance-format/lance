@@ -29,6 +29,7 @@ use crate::{
     },
 };
 use futures::{FutureExt, future::BoxFuture};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
@@ -49,7 +50,7 @@ use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_datafusion::utils::reader_to_stream;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
@@ -164,8 +165,12 @@ impl<'a> IndexBuildRequest<'a> {
     }
 
     fn with_preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
+        // Arrow panics on a dictionary with more entries than its keys address when a trainer
+        // combines or sorts the rows.
+        let schema = reader.schema();
+        let batches = reader.map(|batch| batch.map(trim_batch_dictionaries));
         self.with_preprocessed_stream(
-            reader_to_stream(reader),
+            reader_to_stream(Box::new(RecordBatchIterator::new(batches, schema))),
             TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
         )
     }

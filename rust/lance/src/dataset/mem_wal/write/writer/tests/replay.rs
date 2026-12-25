@@ -20,13 +20,83 @@ use crate::index::DatasetIndexExt;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int8Type;
 use arrow_array::{
-    DictionaryArray, FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatchIterator,
-    StringArray,
+    DictionaryArray, FixedSizeListArray, Float32Array, Int8Array, Int32Array, ListArray,
+    RecordBatchIterator, StringArray,
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
 use lance_io::storage::StorageRegistry;
 use rstest::rstest;
+
+/// A dictionary can hold more entries than its keys address, and arrow panics when it
+/// rebuilds a list of one, which the filter of an in-memory read does.  A WAL-only writer
+/// logs the caller's batch as it is, so its entry stands for one logged before `put`
+/// dropped such entries.
+#[rstest]
+#[tokio::test]
+async fn test_put_and_replay_take_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values(false, true)] replayed: bool,
+) {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let shard_id = Uuid::new_v4();
+    let tags = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![Some(0), None, Some(127)]),
+        Arc::new(StringArray::from_iter_values(
+            (0..130).map(|i| format!("tag-{i}")),
+        )),
+    )
+    .unwrap();
+    let item = Arc::new(Field::new("item", tags.data_type().clone(), true));
+    let tags = ListArray::new(
+        item,
+        OffsetBuffer::from_lengths([1, 1, 1]),
+        Arc::new(tags),
+        None,
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![
+        create_pk_test_schema().field(0).clone(),
+        Field::new("tags", tags.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2])), Arc::new(tags)],
+    )
+    .unwrap();
+    let open = async |enable_memtable| {
+        let config = ShardWriterConfig {
+            enable_memtable,
+            ..memtable_config_with_pk(shard_id)
+        };
+        let (store, path, uri) = (store.clone(), base_path.clone(), base_uri.clone());
+        ShardWriter::open(store, path, uri, config, schema.clone(), vec![])
+            .await
+            .unwrap()
+    };
+
+    if replayed {
+        let writer = open(false).await;
+        writer.put(vec![batch.clone()]).await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let writer = open(true).await;
+    if !replayed {
+        writer.put(vec![batch]).await.unwrap();
+    }
+
+    let read = writer
+        .scan()
+        .await
+        .unwrap()
+        .filter("id >= 1")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let tags = arrow_cast::cast(read["tags"].as_list::<i32>().values(), &DataType::Utf8).unwrap();
+    let tags = tags.as_string::<i32>().iter().collect::<Vec<_>>();
+    assert_eq!(tags, [None, Some("tag-127")]);
+}
 
 /// Capacity survives WAL replay; rejection is atomic and leaves indices and
 /// deletions in the same row coordinates as the single-fragment flush.

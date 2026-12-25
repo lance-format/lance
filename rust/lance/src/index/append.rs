@@ -814,15 +814,18 @@ pub fn select_segments_to_merge<'a>(
     selected
 }
 
-/// Select the old segments for scalar optimize. With no new fragments, at
-/// least two old segments must be selected. An empty selection with new
-/// fragments is an append-only build.
+/// Select overlay owners for a default refresh, or the requested merge window.
+/// A lone segment with nothing to add, merge or refresh keeps its files.
 pub(super) fn select_scalar_segments_to_optimize<'a>(
     dataset: &Dataset,
     segments: &[&'a IndexMetadata],
     unindexed: &[Fragment],
     options: &OptimizeOptions,
+    refresh: &[&'a IndexMetadata],
 ) -> Option<Vec<&'a IndexMetadata>> {
+    if !refresh.is_empty() {
+        return Some(refresh.to_vec());
+    }
     let selected = select_segments_to_merge(dataset, segments, options);
     (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
 }
@@ -833,6 +836,7 @@ async fn merge_scalar_indices<'a>(
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
     options: &OptimizeOptions,
+    refresh: &[&'a IndexMetadata],
     index_type: IndexType,
     field_path: &str,
     base_unindexed_bitmap: RoaringBitmap,
@@ -858,7 +862,7 @@ async fn merge_scalar_indices<'a>(
     let selected = if upgrade {
         Some(old_indices.to_vec())
     } else {
-        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options)
+        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options, refresh)
     };
     let Some(mut selected_old_indices) = selected else {
         return Ok(None);
@@ -888,10 +892,18 @@ async fn merge_scalar_indices<'a>(
     // such segment into this rebuild, regardless of which ones the
     // trailing-window heuristic already picked, so the named index never
     // ends up straddling both domains.
+    let mut zone_has_stale_claim = false;
     if dataset.manifest.uses_stable_row_ids() {
         for idx in old_indices {
-            if migrated_to_row_addrs(idx)
-                && !idx.results_are_row_addrs()
+            let fold_legacy_domain = migrated_to_row_addrs(idx) && !idx.results_are_row_addrs();
+            let fold_stale_zone = matches!(index_type, IndexType::ZoneMap | IndexType::BloomFilter)
+                && idx.zone_coverage_requires_verification()
+                && idx
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_disjoint(&base_unindexed_bitmap));
+            zone_has_stale_claim |= fold_stale_zone;
+            if (fold_legacy_domain || fold_stale_zone)
                 && !selected_old_indices
                     .iter()
                     .any(|selected| selected.uuid == idx.uuid)
@@ -920,31 +932,14 @@ async fn merge_scalar_indices<'a>(
         let index = dataset
             .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
             .await?;
-        if index
-            .as_any()
-            .downcast_ref::<json::JsonIndex>()
-            .is_some_and(json::JsonIndex::needs_type_inference)
-        {
-            // Include overlaid rows as well as appended fragments: an overlay
-            // can establish the first non-null value of an indexed path.
-            let coverage = tagged_segment_coverage(dataset.as_ref(), old_indices, None).await?;
-            let refresh = RefreshScope::from_segments(
-                &dataset,
-                old_indices,
-                coverage.as_ref(),
-                RoaringBitmap::new(),
-            )?;
-            let rows = refresh.training_rows(&dataset, unindexed);
-            super::scalar::json::needs_type_rebuild(
-                dataset.as_ref(),
-                field_path,
-                index.as_ref(),
-                rows,
-            )
-            .await?
-        } else {
-            false
-        }
+        super::scalar::json::needs_type_rebuild(
+            dataset.as_ref(),
+            field_path,
+            index.as_ref(),
+            unindexed,
+            old_indices,
+        )
+        .await?
     } else {
         false
     };
@@ -1130,7 +1125,7 @@ async fn merge_scalar_indices<'a>(
             fragment_reuse_affects_segments(reuse, selected_old_indices.iter().copied())
         });
 
-    let zonemap_requires_rebuild = if zonemap_has_aliases {
+    let zonemap_requires_rebuild = if zonemap_has_aliases || zone_has_stale_claim {
         true
     } else if index_type == IndexType::ZoneMap
         && let [segment] = selected_old_indices.as_slice()
@@ -1155,9 +1150,10 @@ async fn merge_scalar_indices<'a>(
     };
 
     let bloomfilter_requires_rebuild = index_type == IndexType::BloomFilter
-        && selected_old_indices
-            .iter()
-            .any(|segment| !segment.local_fragment_aliases.is_empty());
+        && (zone_has_stale_claim
+            || selected_old_indices
+                .iter()
+                .any(|segment| !segment.local_fragment_aliases.is_empty()));
 
     // LabelList must rebuild if a nullable source predates list-null support
     // or the sources disagree on their row identifier domain.
@@ -1890,6 +1886,25 @@ async fn merge_indices_impl<'a>(
             )
         };
     let unindexed = unindexed_rows.as_ref();
+    let refresh = if !first_is_vector_index
+        && verified_fts_coverage.is_none()
+        && unindexed.is_empty()
+        && options.num_indices_to_merge.is_none()
+        && super::scalar::merge::has_overlay_files(&dataset)
+        && super::optimize::covered_scalar_without_merge(&dataset, old_indices, options)
+    {
+        let indices = super::loading::load_all_indices(&dataset).await?;
+        if indices
+            .iter()
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
+        {
+            Vec::new()
+        } else {
+            super::scalar::merge::overlay_owners(&dataset, old_indices, None)?
+        }
+    } else {
+        Vec::new()
+    };
     let mut copied_minor_version = None;
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
         if first_is_vector_index {
@@ -2430,6 +2445,7 @@ async fn merge_indices_impl<'a>(
                             old_indices,
                             unindexed,
                             options,
+                            &refresh,
                         )
                     };
                     let Some(mut selected_old_indices) = selected else {
@@ -2645,6 +2661,7 @@ async fn merge_indices_impl<'a>(
                         old_indices,
                         unindexed,
                         options,
+                        &refresh,
                         it,
                         &field_path,
                         base_unindexed_bitmap,
