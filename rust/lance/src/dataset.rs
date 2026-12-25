@@ -2966,7 +2966,7 @@ impl Dataset {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.table_state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Return the highest retained version ID on the current branch whose commit
@@ -3074,7 +3074,7 @@ impl Dataset {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.table_state
+        self.table_view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -3118,7 +3118,7 @@ impl Dataset {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.table_state.count_versions().await
+        self.table_view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -3129,7 +3129,7 @@ impl Dataset {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.table_state.version_refs().await
+        self.table_view().version_refs().await
     }
 
     /// List all detached manifest locations.

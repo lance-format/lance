@@ -881,29 +881,98 @@ async fn test_versions_with_options(
 }
 
 #[tokio::test]
-async fn test_versions_before_rejects_recreated_branch() {
+async fn test_versions_reject_recreated_branch() {
     let mut root = write_versions("memory://", 1, true).await;
     let mut branch = root.create_branch("exp", 1, None).await.unwrap();
+    let table = branch.table_view().to_table();
     branch.append(id_rows(1, 1), None).await.unwrap();
     let first = branch
         .versions_with_options(0, Some(1), true)
         .await
         .unwrap();
     assert_eq!(version_ids(&first), vec![2]);
+    assert_eq!(version_ids(&table.versions().await.unwrap()), vec![1, 2]);
+    assert_eq!(table.count_versions().await.unwrap(), 2);
+
     root.delete_branch("exp").await.unwrap();
+    assert!(branch.version_refs().await.unwrap().is_empty());
+    assert_eq!(table.count_versions().await.unwrap(), 0);
     let new_branch = root.create_branch("exp", 1, None).await.unwrap();
-    let error = branch
-        .versions_before(first[0].version, None)
-        .await
-        .unwrap_err();
+    assert!(
+        branch
+            .versions_with_options(0, Some(0), true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for error in [
+        branch
+            .versions_before(first[0].version, None)
+            .await
+            .unwrap_err(),
+        branch.versions().await.unwrap_err(),
+        branch
+            .versions_with_options(1, Some(1), true)
+            .await
+            .unwrap_err(),
+        branch.version_refs().await.unwrap_err(),
+        branch.count_versions().await.unwrap_err(),
+        table.versions().await.unwrap_err(),
+        table
+            .versions_with_options(0, Some(1), true)
+            .await
+            .unwrap_err(),
+        table.version_refs().await.unwrap_err(),
+        table.count_versions().await.unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+        assert!(
+            error.to_string().contains("deleted and recreated"),
+            "{error}"
+        );
+    }
+    assert_eq!(version_ids(&new_branch.versions().await.unwrap()), vec![1]);
+    assert_eq!(new_branch.version_refs().await.unwrap()[0].version, 1);
+    assert_eq!(new_branch.count_versions().await.unwrap(), 1);
+    assert_eq!(
+        version_ids(&new_branch.versions_before(2, None).await.unwrap()),
+        vec![1]
+    );
+}
+
+#[tokio::test]
+async fn test_versions_reject_branch_replaced_during_read() {
+    let mut root = write_versions("memory://", 1, true).await;
+    let branch = root.create_branch("exp", 1, None).await.unwrap();
+    let gate = Arc::new(ManifestGetGate {
+        path: branch.table_state.manifest_location.path.clone(),
+        ..Default::default()
+    });
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let branch =
+        branch.with_backend_wrappers([probe.clone() as Arc<dyn lance_io::storage::BackendWrapper>]);
+    assert_eq!(branch.count_versions().await.unwrap(), 1);
+    assert_eq!(branch.version_refs().await.unwrap()[0].version, 1);
+    assert_eq!(probe.manifest_gets.load(AtomicOrdering::SeqCst), 0);
+
+    let replace = async {
+        tokio::time::timeout(Duration::from_secs(2), gate.started.notified())
+            .await
+            .expect("the page must read the branch manifest");
+        root.delete_branch("exp").await.unwrap();
+        root.create_branch("exp", 1, None).await.unwrap();
+        gate.resume.notify_one();
+    };
+    let (page, ()) = tokio::join!(branch.versions(), replace);
+    assert!(probe.manifest_gets.load(AtomicOrdering::SeqCst) > 0);
+    let error = page.unwrap_err();
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     assert!(
         error.to_string().contains("deleted and recreated"),
         "{error}"
-    );
-    assert_eq!(
-        version_ids(&new_branch.versions_before(2, None).await.unwrap()),
-        vec![1]
     );
 }
 
@@ -7197,18 +7266,20 @@ async fn test_branch() {
     let (branch1_rows, _) = collect_rows(&updated_branch1).await;
     assert_eq!(branch1_rows, 80); // batch1+batch2
     assert_eq!(updated_branch1.version().version, 2);
-    let _ = updated_branch1
-        .table_state
-        .storage
-        .as_ref()
-        .io_stats_incremental();
+    // Only the branch registration should be read, regardless of history length.
+    let storage = &updated_branch1.table_state.storage;
+    storage.io_stats_incremental();
+    updated_branch1
+        .table_view()
+        .ensure_branch_exists()
+        .await
+        .unwrap();
+    let registration = storage.io_stats_incremental().read_bytes;
+    assert!(registration > 0);
     let branch1_versions = updated_branch1.version_refs().await.unwrap();
-    let io_stats = updated_branch1
-        .table_state
-        .storage
-        .as_ref()
-        .io_stats_incremental();
-    assert_eq!(io_stats.read_bytes, 0);
+    assert_eq!(storage.io_stats_incremental().read_bytes, registration);
+    assert_eq!(updated_branch1.count_versions().await.unwrap(), 2);
+    assert_eq!(storage.io_stats_incremental().read_bytes, registration);
     assert_eq!(
         branch1_versions
             .iter()
