@@ -65,8 +65,8 @@ pub use types::{
 pub use types::{
     blob_v2_layout, blob_v2_shape_error, logical_to_prepared_blob_field,
     logical_to_prepared_blob_schema, prepared_blob_field_with_metadata,
-    prepared_to_descriptor_blob_schema, prepared_to_logical_blob_schema,
-    sidecar_path_for_data_file, validate_prepared_blob_array,
+    prepared_to_descriptor_blob_schema, prepared_to_logical_blob_arrow_schema,
+    prepared_to_logical_blob_schema, sidecar_path_for_data_file, validate_prepared_blob_array,
 };
 pub use write::{BlobPayloadInventory, BlobPreprocessor};
 pub use write_sources::BlobWriteSources;

@@ -61,6 +61,7 @@ use lance_datafusion::exec::{
 use lance_datafusion::spill::{materialize_stream, reserved_batch_stream};
 use lance_datafusion::utils::reader_to_stream;
 use lance_table::format::Fragment;
+use lance_table_runtime::blob::prepared_to_logical_blob_arrow_schema;
 
 use super::Dataset;
 use super::fragment::FileFragment;
@@ -474,6 +475,8 @@ async fn merge_fragments_with_options(
     }
 
     let out_schema = Arc::new(right_schema.project(&keep_indices)?);
+    // Prepared Blob v2 columns are stored under their logical type, as appends store them.
+    let out_schema = Arc::new(prepared_to_logical_blob_arrow_schema(out_schema.as_ref()));
     let mut new_schema: Schema = left_schema.merge(out_schema.as_ref())?;
     new_schema.try_set_field_id(Some(target.dataset().manifest.max_field_id()))?;
     let write_schema = new_schema.project_by_schema(

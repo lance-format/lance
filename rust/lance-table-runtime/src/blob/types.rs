@@ -254,6 +254,54 @@ pub fn prepared_to_descriptor_blob_schema(schema: &ArrowSchema) -> Result<ArrowS
     ))
 }
 
+fn prepared_to_logical_blob_arrow_field(field: &Field) -> Field {
+    if field.is_blob_v2() {
+        if !matches!(blob_v2_layout(field), Some(BlobV2Layout::Prepared)) {
+            // Other layouts are left for the writer to accept or reject.
+            return field.clone();
+        }
+        let mut metadata = field.metadata().clone();
+        metadata.remove(super::managed::ADOPTED_PRIMARY_BASE_META_KEY);
+        return field
+            .clone()
+            .with_data_type(DataType::Struct(BLOB_V2_LOGICAL_MINIMAL_FIELDS.clone()))
+            .with_metadata(metadata);
+    }
+
+    let data_type = match field.data_type() {
+        DataType::Struct(children) => DataType::Struct(
+            children
+                .iter()
+                .map(|child| Arc::new(prepared_to_logical_blob_arrow_field(child)))
+                .collect::<Vec<_>>()
+                .into(),
+        ),
+        DataType::List(child) => {
+            DataType::List(Arc::new(prepared_to_logical_blob_arrow_field(child)))
+        }
+        DataType::LargeList(child) => {
+            DataType::LargeList(Arc::new(prepared_to_logical_blob_arrow_field(child)))
+        }
+        _ => return field.clone(),
+    };
+    field.clone().with_data_type(data_type)
+}
+
+/// The table schema of a batch schema that may carry prepared Blob v2 columns.
+///
+/// Prepared values are written like logical ones, so a column added from them
+/// is stored under the logical Blob v2 type, as appends store it. Field ids are
+/// not assigned yet, so only the data types change.
+#[doc(hidden)]
+pub fn prepared_to_logical_blob_arrow_schema(schema: &ArrowSchema) -> ArrowSchema {
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| Arc::new(prepared_to_logical_blob_arrow_field(field)))
+        .collect::<Vec<_>>();
+    ArrowSchema::new_with_metadata(fields, schema.metadata().clone())
+}
+
 fn logical_blob_lance_children() -> Result<Vec<LanceField>> {
     BLOB_V2_LOGICAL_MINIMAL_FIELDS
         .iter()
