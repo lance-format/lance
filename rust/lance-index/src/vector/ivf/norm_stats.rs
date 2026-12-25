@@ -1188,7 +1188,7 @@ mod tests {
         };
         let promoted_sim = VectorNormStats {
             mean_centroid_sim: Some(1e-13),
-            ..base.clone()
+            ..base
         };
         assert!(!base.has_valid_unit_norm_dot_centroid_sim());
         assert!(promoted_sim.has_valid_unit_norm_dot_centroid_sim());
@@ -1201,12 +1201,12 @@ mod tests {
         let below_min = VectorNormStats {
             min_norm: 1.0 - UNIT_NORM_TOLERANCE - 1e-13,
             mean_centroid_sim: Some(0.9),
-            ..base.clone()
+            ..base
         };
         let at_min = VectorNormStats {
             min_norm: 1.0 - UNIT_NORM_TOLERANCE,
             mean_centroid_sim: Some(0.9),
-            ..base.clone()
+            ..base
         };
         assert!(!below_min.is_unit_norm());
         assert!(at_min.is_unit_norm());
@@ -1218,7 +1218,7 @@ mod tests {
         let above_max = VectorNormStats {
             max_norm: 1.0 + UNIT_NORM_TOLERANCE + 1e-13,
             mean_centroid_sim: Some(0.9),
-            ..base.clone()
+            ..base
         };
         let at_max = VectorNormStats {
             max_norm: 1.0 + UNIT_NORM_TOLERANCE,
