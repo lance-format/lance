@@ -1431,13 +1431,15 @@ async fn replace_norm_stats_json_in_place(
 
 #[tokio::test]
 async fn test_open_rejects_mismatched_physical_count_and_bounds_only_with_sim() {
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let dim = 16;
     let num_rows = 256;
-    let batch = make_f32_batch(num_rows, dim, 1.0, 1.0, 101, 0);
-    let mut ds = write_dataset(uri, vec![batch]).await;
-    let params = VectorIndexParams::ivf_flat(4, MetricType::Dot);
+    let (batch, schema) = make_vectors_batch(num_rows, dim, 101, (1.0, 1.0), 0);
+    let mut ds = Dataset::write(RecordBatchIterator::new(vec![Ok(batch)], schema), uri, None)
+        .await
+        .unwrap();
+    let params = VectorIndexParams::ivf_flat(4, DistanceType::Dot);
     ds.create_index(
         &["vector"],
         IndexType::Vector,
@@ -1450,9 +1452,9 @@ async fn test_open_rejects_mismatched_physical_count_and_bounds_only_with_sim() 
     let indices = ds.load_indices_by_name("vector_idx").await.unwrap();
     let uuid = indices[0].uuid;
 
-    // Baseline: genuine segment opens certified with exact count == 256.
+    // Baseline: genuine IVF_FLAT segment (0-row root IVF) opens certified with exact count == 256.
     let vidx = ds
-        .open_vector_index("vector", &uuid.to_string(), &NoOpMetricsCollector)
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(vidx.is_certified_unit_norm_dot());
@@ -1461,12 +1463,12 @@ async fn test_open_rejects_mismatched_physical_count_and_bounds_only_with_sim() 
         Some(num_rows as u64)
     );
 
-    // 1. Mismatched physical row count (`count = 255` vs `ivf.num_rows() = 256`) must fail closed.
+    // 1. Mismatched physical row count (`count = 255` vs `storage.num_rows() = 256`) must fail closed.
     let bad_count = r#"{"version":1,"min_norm":1.0,"max_norm":1.0,"count":255,"mean_norm":1.0,"m2_norm":0.0,"cv_norm":0.0,"mean_centroid_sim":0.9}"#;
     replace_norm_stats_json_in_place(&ds, &uuid, INDEX_FILE_NAME, bad_count).await;
     let reopened = Dataset::open(uri).await.unwrap();
     let vidx_bad_count = reopened
-        .open_vector_index("vector", &uuid.to_string(), &NoOpMetricsCollector)
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(
@@ -1480,7 +1482,7 @@ async fn test_open_rejects_mismatched_physical_count_and_bounds_only_with_sim() 
     replace_norm_stats_json_in_place(&reopened, &uuid, INDEX_FILE_NAME, bounds_with_sim).await;
     let reopened2 = Dataset::open(uri).await.unwrap();
     let vidx_bounds_sim = reopened2
-        .open_vector_index("vector", &uuid.to_string(), &NoOpMetricsCollector)
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     assert!(

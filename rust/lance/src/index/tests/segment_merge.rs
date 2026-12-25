@@ -2739,3 +2739,148 @@ async fn test_commit_index_merge_results_rejects_forged_unit_norm_stats() {
     let after = dataset.load_indices_by_name("vector_idx").await.unwrap();
     assert_eq!(after.len(), 2, "rejected merge must preserve both sources");
 }
+
+#[tokio::test]
+async fn test_commit_index_merge_results_mixed_empty_and_unit_norm_dot_shards() {
+    use crate::index::loading::DatasetIndexInternalExt;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::vector::ivf::IvfBuildParams;
+
+    let test_dir = tempfile::tempdir().unwrap();
+    let uri = test_dir.path().to_str().unwrap();
+    let dim = 8usize;
+    let rows_per_frag = 64usize;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            true,
+        ),
+    ]));
+
+    // Fragment 0: all-null vectors (produces a 0-vector shard).
+    let null_values = Arc::new(Float32Array::from(vec![0.0f32; rows_per_frag * dim]));
+    let nulls = arrow_buffer::NullBuffer::new_null(rows_per_frag);
+    let null_fsl = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        dim as i32,
+        null_values,
+        Some(nulls),
+    )
+    .unwrap();
+    let b0 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..rows_per_frag as i32)),
+            Arc::new(null_fsl),
+        ],
+    )
+    .unwrap();
+
+    // Fragment 1: unit-norm vectors (norm = 1.0) clustered near centroid (1, 0, ...)
+    // so mean_centroid_sim > 0 and unit-norm Dot certification succeeds.
+    let mut vals = Vec::with_capacity(rows_per_frag * dim);
+    for r in 0..rows_per_frag {
+        let angle = (r as f32 + 1.0) * 0.01;
+        let mut v = vec![0.0f32; dim];
+        v[0] = angle.cos();
+        v[1] = angle.sin();
+        vals.extend_from_slice(&v);
+    }
+    let unit_fsl =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32).unwrap();
+    let b1 = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(
+                rows_per_frag as i32..(2 * rows_per_frag) as i32,
+            )),
+            Arc::new(unit_fsl),
+        ],
+    )
+    .unwrap();
+
+    let reader = RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema);
+    let mut dataset = Dataset::write(
+        reader,
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: rows_per_frag,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut centroid_vals = vec![0.0f32; dim];
+    centroid_vals[0] = 1.0;
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(centroid_vals), dim as i32)
+            .unwrap(),
+    );
+    let ivf_params = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    let dot_params = VectorIndexParams::with_ivf_flat_params(
+        lance_linalg::distance::MetricType::Dot,
+        ivf_params,
+    );
+
+    let seg0 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &dot_params)
+        .name("vector_idx".to_string())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let seg1 = dataset
+        .create_index_builder(&["vector"], IndexType::Vector, &dot_params)
+        .name("vector_idx".to_string())
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let seg1_uuid = seg1.uuid;
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", vec![seg0, seg1])
+        .await
+        .unwrap();
+
+    let seg1_idx = dataset
+        .open_vector_index("vector", &seg1_uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        seg1_idx.is_certified_unit_norm_dot(),
+        "non-empty unit-norm Dot shard must be certified before merge"
+    );
+
+    let plan = dataset
+        .plan_index_segment_merge("vector_idx", 2, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    let merged = dataset.execute_index_merge_task(&plan, 0).await.unwrap();
+    dataset
+        .commit_index_merge_results(&plan, vec![merged])
+        .await
+        .unwrap();
+
+    let after = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(after.len(), 1);
+    let vidx = dataset
+        .open_vector_index("vector", &after[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        vidx.is_certified_unit_norm_dot(),
+        "merging an all-null empty shard with a certified unit-norm Dot shard must preserve certification"
+    );
+    assert_eq!(
+        vidx.vector_norm_stats().and_then(|s| s.count),
+        Some(rows_per_frag as u64)
+    );
+}

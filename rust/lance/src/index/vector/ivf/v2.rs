@@ -2836,6 +2836,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             Self::resolve_norm_stats_and_certification(
                 distance_type,
                 &ivf,
+                storage.num_rows(),
                 &index_reader.schema().metadata,
             );
         Ok(Self {
@@ -3052,6 +3053,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             Self::resolve_norm_stats_and_certification(
                 distance_type,
                 &ivf,
+                storage.num_rows(),
                 &reader.schema().metadata,
             );
         Ok(Self {
@@ -3089,12 +3091,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     fn resolve_norm_stats_and_certification(
         distance_type: DistanceType,
         ivf: &IvfModel,
+        num_vectors: u64,
         metadata: &std::collections::HashMap<String, String>,
     ) -> (Option<VectorNormStats>, bool) {
         let vector_norm_stats = VectorNormStats::try_parse_metadata(metadata)
-            .filter(|stats| stats.count.is_none_or(|c| c == ivf.num_rows()));
+            .filter(|stats| stats.count.is_none_or(|c| c == num_vectors));
         let certified_unit_norm_dot =
-            certify_unit_norm_dot(distance_type, ivf, vector_norm_stats.as_ref());
+            certify_unit_norm_dot(distance_type, ivf, num_vectors, vector_norm_stats.as_ref());
         (vector_norm_stats, certified_unit_norm_dot)
     }
 

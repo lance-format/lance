@@ -3364,6 +3364,41 @@ async fn verify_root_norm_stats_against_sources(
     let mut source_stats: Vec<Option<VectorNormStats>> =
         Vec::with_capacity(source_index_paths.len());
     for partial_index_path in source_index_paths {
+        let partial_aux_path = partial_index_path
+            .parent()
+            .unwrap_or_default()
+            .join(INDEX_AUXILIARY_FILE_NAME);
+        if !storage.exists(&partial_aux_path).await? {
+            return Ok(false);
+        }
+        let aux_fh = scheduler
+            .open_file(&partial_aux_path, &CachedFileSize::unknown())
+            .await?;
+        let partial_aux_reader = V2Reader::try_open(
+            aux_fh,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await?;
+        let Some(aux_ivf_idx) = partial_aux_reader
+            .metadata()
+            .file_schema
+            .metadata
+            .get(IVF_METADATA_KEY)
+        else {
+            return Ok(false);
+        };
+        let aux_ivf_idx: u32 = aux_ivf_idx
+            .parse()
+            .map_err(|_| Error::index("IVF index parse error".to_string()))?;
+        let aux_ivf_bytes = partial_aux_reader.read_global_buffer(aux_ivf_idx).await?;
+        let aux_pb_ivf: lance_index::pb::Ivf = Message::decode(aux_ivf_bytes)?;
+        let shard_rows: u64 = aux_pb_ivf.lengths.iter().map(|&l| u64::from(l)).sum();
+        if shard_rows == 0 {
+            continue;
+        }
         if !storage.exists(partial_index_path).await? {
             return Ok(false);
         }
@@ -3378,9 +3413,20 @@ async fn verify_root_norm_stats_against_sources(
             V2ReaderOptions::default(),
         )
         .await?;
-        let stats =
+        let idx_stats =
             VectorNormStats::try_parse_metadata(&partial_reader.metadata().file_schema.metadata);
-        source_stats.push(stats);
+        let partial_aux_stats = VectorNormStats::try_parse_metadata(
+            &partial_aux_reader.metadata().file_schema.metadata,
+        );
+        let verified = match (idx_stats, partial_aux_stats) {
+            (Some(s_idx), Some(s_aux))
+                if s_idx.approx_eq(&s_aux) && s_idx.count.is_none_or(|c| c == shard_rows) =>
+            {
+                Some(s_idx)
+            }
+            _ => None,
+        };
+        source_stats.push(verified);
     }
     let Some(expected) =
         reconcile_vector_norm_stats(&source_stats, final_rows, aux_stats.count.is_some())

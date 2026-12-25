@@ -418,13 +418,14 @@ pub fn are_centroids_unit_norm(centroids: Option<&FixedSizeListArray>) -> bool {
 pub fn certify_unit_norm_dot(
     distance_type: DistanceType,
     ivf: &IvfModel,
+    num_vectors: u64,
     stats: Option<&VectorNormStats>,
 ) -> bool {
     distance_type == DistanceType::Dot
         && stats.is_some_and(|s| {
             s.is_unit_norm()
                 && s.has_valid_unit_norm_dot_centroid_sim()
-                && s.count.is_some_and(|c| c == ivf.num_rows())
+                && s.count.is_some_and(|c| c == num_vectors)
         })
         && are_centroids_unit_norm(ivf.centroids.as_ref())
 }
@@ -992,22 +993,35 @@ mod tests {
 
         let ivf = IvfModel {
             centroids: Some(centroids),
-            offsets: vec![0, 2, 3],
-            lengths: vec![2, 1],
+            offsets: vec![0, 0, 0],
+            lengths: vec![0, 0],
             loss: None,
         };
-        assert!(certify_unit_norm_dot(DistanceType::Dot, &ivf, Some(&stats)));
+        // Root IVF may report 0 rows (e.g., Flat sub-index) or multi-level counts (HNSW);
+        // certification checks against physical stored vector count (`num_vectors`).
+        assert!(certify_unit_norm_dot(
+            DistanceType::Dot,
+            &ivf,
+            3,
+            Some(&stats)
+        ));
         // Missing / nonpositive / out-of-range mean_centroid_sim fails closed!
         let bounds_only = stats.without_exact_moments();
         assert!(!certify_unit_norm_dot(
             DistanceType::Dot,
             &ivf,
+            3,
             Some(&bounds_only)
         ));
         for bad_sim in [None, Some(0.0), Some(-0.5), Some(1.05)] {
             let bad = VectorNormStats::from_exact_with_centroid_sim(1.0, 1.0, 3, 1.0, 0.0, bad_sim)
                 .unwrap();
-            assert!(!certify_unit_norm_dot(DistanceType::Dot, &ivf, Some(&bad)));
+            assert!(!certify_unit_norm_dot(
+                DistanceType::Dot,
+                &ivf,
+                3,
+                Some(&bad)
+            ));
         }
     }
 
@@ -1097,6 +1111,7 @@ mod tests {
         assert!(!certify_unit_norm_dot(
             DistanceType::Dot,
             &ivf,
+            3,
             Some(&mismatched)
         ));
     }
