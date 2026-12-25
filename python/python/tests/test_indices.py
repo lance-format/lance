@@ -762,6 +762,76 @@ def test_vector_transform_with_precomputed_partitions(
     assert reader.metadata().num_rows == SMALL_NUM_ROWS
 
 
+def _transformed_rows(uri):
+    data = LanceFileReader(uri).read_all().to_table()
+    codes = data["__pq_code"].to_pylist()
+    return {
+        row_id: (part_id, code)
+        for row_id, part_id, code in zip(
+            data["_rowid"].to_pylist(), data["__ivf_part_id"].to_pylist(), codes
+        )
+    }
+
+
+@pytest.mark.parametrize("stable_row_ids", [False, True])
+@pytest.mark.parametrize("change", ["none", "nulls", "drop_fragment", "compact"])
+def test_vector_transform_precomputed_partitions_of_any_layout(
+    tmpdir, stable_row_ids, change
+):
+    # The partitions are keyed by row ID, which is not a storage position after
+    # a fragment is gone or with stable row IDs, and null vectors have none.
+    dim = 16
+    values = np.random.default_rng(42).standard_normal((SMALL_NUM_ROWS, dim))
+    values = values.astype(np.float32)
+    null_mask = pa.array(np.arange(SMALL_NUM_ROWS) % 7 == 0)
+    vectors = pa.FixedSizeListArray.from_arrays(
+        values.reshape(-1), dim, mask=null_mask if change == "nulls" else None
+    )
+    uri = str(tmpdir / "dataset")
+    ds = lance.write_dataset(
+        pa.table({"id": range(SMALL_NUM_ROWS), "vectors": vectors}),
+        uri,
+        max_rows_per_file=SMALL_ROWS_PER_FRAGMENT,
+        enable_stable_row_ids=stable_row_ids,
+    )
+    if change == "drop_fragment":
+        ds.delete(f"id < {SMALL_ROWS_PER_FRAGMENT}")
+    elif change == "compact":
+        ds.optimize.compact_files()
+        assert ds.get_fragments()[0].fragment_id > 0
+
+    # Assign the partitions here, as assign_ivf_partitions needs an accelerator.
+    centroids = values[:4]
+    rows = ds.to_table(filter="vectors is not null", with_row_id=True)
+    row_vectors = values[rows["id"].to_numpy()]
+    distances = ((row_vectors[:, None, :] - centroids[None, :, :]) ** 2).sum(-1)
+    expected = dict(zip(rows["_rowid"].to_pylist(), distances.argmin(1).tolist()))
+    partitions_uri = str(tmpdir / "partitions")
+    lance.write_dataset(
+        pa.table(
+            {
+                "row_id": pa.array(expected.keys(), pa.uint64()),
+                "partition": pa.array(expected.values(), pa.uint32()),
+            }
+        ),
+        partitions_uri,
+    )
+
+    ivf = IvfModel(pa.FixedSizeListArray.from_arrays(centroids.reshape(-1), dim), "l2")
+    codebook = np.random.default_rng(7).standard_normal(dim * 16).astype(np.float32)
+    pq = PqModel(4, pa.FixedSizeListArray.from_arrays(codebook, dim), num_bits=4)
+    builder = IndicesBuilder(ds, "vectors")
+    builder.transform_vectors(
+        ivf, pq, str(tmpdir / "precomputed"), partition_ds_uri=partitions_uri
+    )
+    precomputed = _transformed_rows(str(tmpdir / "precomputed"))
+    assert {row_id: part for row_id, (part, _) in precomputed.items()} == expected
+
+    # The transform that assigns the partitions itself writes the same rows.
+    builder.transform_vectors(ivf, pq, str(tmpdir / "computed"))
+    assert precomputed == _transformed_rows(str(tmpdir / "computed"))
+
+
 def test_shuffle_vectors(tmpdir, small_rand_dataset, small_rand_ivf, small_rand_pq):
     builder = IndicesBuilder(small_rand_dataset, "vectors")
     uri = str(tmpdir / "transformed_shuffle")
