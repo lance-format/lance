@@ -1511,7 +1511,7 @@ enum HistoryEntry<'a> {
     Registered(lance_table::io::commit::RegisteredManifest<'a>),
 }
 
-fn validate_history_manifest(
+pub fn validate_history_manifest(
     expected: &Manifest,
     location: &ManifestLocation,
     manifest: &Manifest,
@@ -1938,8 +1938,8 @@ impl Table {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// On the main branch, the held version uses the in-memory manifest without
-    /// looking up its location. On a named branch, even the held version is
+    /// On the main branch, a stored manifest with a strong ETag can serve
+    /// the held version directly. On a named branch, even the held version is
     /// resolved again. A manifest cached with that location's ETag can be reused.
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
@@ -1948,7 +1948,8 @@ impl Table {
     /// transaction cache.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up) or the handle's branch has been deleted and recreated.
+    /// been cleaned up), its table UUID differs, or the branch was recreated.
+    /// Without table UUIDs, earlier versions lack this replacement check.
     ///
     /// # Example
     ///
