@@ -64,6 +64,28 @@ public final class TagSnapshot implements AutoCloseable {
     }
   }
 
+  /**
+   * Delete this generation on a supported native Unix filesystem. All writers must use Lance's
+   * inode coordination. This consumes the observation even on failure. After an I/O error, inspect
+   * the tag again before retrying.
+   *
+   * <pre>{@code
+   * try (TagSnapshot release = dataset.tags().observe("release")) {
+   *   if (release.getContents().getVersion() == 1) {
+   *     release.delete();
+   *   }
+   * }
+   * }</pre>
+   *
+   * @throws UnsupportedOperationException if the store cannot delete by generation
+   * @throws IllegalStateException if this observation was already consumed or closed
+   * @throws RuntimeException if the tag has changed or disappeared
+   */
+  public synchronized void delete() {
+    Preconditions.checkState(nativeSnapshotHandle != 0, "Tag observation is closed");
+    nativeDelete();
+  }
+
   /** Discard the observation, releasing any native file descriptor. */
   @Override
   public synchronized void close() {
@@ -75,6 +97,8 @@ public final class TagSnapshot implements AutoCloseable {
   private native void nativeUpdate(Ref reference);
 
   private native void nativePublish(Dataset target, Map<String, String> metadata);
+
+  private native void nativeDelete();
 
   private native void nativeClose();
 }
