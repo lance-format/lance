@@ -2968,7 +2968,7 @@ impl<I: Iterator<Item = u16>> UnaryControlWordIterator<I, u8> {
 
 impl<I: Iterator<Item = u16>> UnaryControlWordIterator<I, u16> {
     fn append_next(&mut self, buf: &mut Vec<u8>) -> Option<ControlWordDesc> {
-        let next = self.repdef.next().unwrap() & self.level_mask;
+        let next = self.repdef.next()? & self.level_mask;
         let control_word = next.to_le_bytes();
         buf.push(control_word[0]);
         buf.push(control_word[1]);
@@ -3070,7 +3070,8 @@ pub struct ControlWordDesc {
 impl ControlWordIterator<'_> {
     /// Appends the next control word to the buffer
     ///
-    /// Returns true if this is the start of a new item (i.e. the repetition level is maxed out)
+    /// Returns the appended word's descriptor, or `None` without modifying the buffer
+    /// when the iterator is exhausted.
     pub fn append_next(&mut self, buf: &mut Vec<u8>) -> Option<ControlWordDesc> {
         match self {
             Self::Binary8(iter) => iter.append_next(buf),
@@ -4573,7 +4574,7 @@ mod tests {
                 in_def,
                 max_def,
                 max_def + 1,
-                expected_values.len(),
+                num_vals,
             );
             assert_eq!(iter.bytes_per_word(), expected_bytes_per_word);
             assert_eq!(iter.bits_rep(), expected_bits_rep);
@@ -4581,7 +4582,7 @@ mod tests {
             let mut cw_vec = Vec::with_capacity(num_vals * iter.bytes_per_word());
 
             for _ in 0..num_vals {
-                iter.append_next(&mut cw_vec);
+                assert!(iter.append_next(&mut cw_vec).is_some());
             }
             assert!(iter.append_next(&mut cw_vec).is_none());
 
@@ -4648,6 +4649,11 @@ mod tests {
 
         // Just def
         check(&[], levels, expected, 1, 0, 4);
+
+        // A single level stream needs two bytes per word starting at level 256.
+        let levels = &[256, 0];
+        check(levels, &[], vec![0, 1, 0, 0], 2, 9, 0);
+        check(&[], levels, vec![0, 1, 0, 0], 2, 0, 9);
 
         // No rep, no def, no bytes
         check(&[], &[], Vec::default(), 0, 0, 0);
