@@ -18,6 +18,7 @@ from .dependencies import (
 from .dependencies import pandas as pd
 from .lance import LanceSchema
 from .types import _coerce_reader, _rebase_nested_structs
+from .util import _whole_dataset
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -313,8 +314,6 @@ def normalize_transform(
     read_columns: Optional[List[str]] = None,
     reader_schema: Optional[pa.Schema] = None,
 ):
-    from .vector import _whole_dataset
-
     # A transform runs on every row and column, so infer its schema from the
     # same batches and not through the dataset's default scan options.
     data_source = _whole_dataset(data_source)
