@@ -31,7 +31,16 @@ static HEX: [u8; 256] = {
     ]
 };
 
-pub fn parse_string(mut data: &[u8], len: usize, idx: &mut usize) -> Result<String, Error> {
+pub fn parse_string(data: &[u8], len: usize, idx: &mut usize) -> Result<String, Error> {
+    parse_string_with_mode(data, len, idx, false)
+}
+
+pub fn parse_string_with_mode(
+    mut data: &[u8],
+    len: usize,
+    idx: &mut usize,
+    legacy_unpaired_high_surrogate: bool,
+) -> Result<String, Error> {
     let mut buf = Vec::with_capacity(len);
     let mut str_buf = String::with_capacity(4);
     while !data.is_empty() {
@@ -39,7 +48,7 @@ pub fn parse_string(mut data: &[u8], len: usize, idx: &mut usize) -> Result<Stri
         let byte = data[0];
         if byte == b'\\' {
             data = &data[1..];
-            data = parse_escaped_string(data, idx, &mut str_buf)?;
+            data = parse_escaped_string(data, idx, &mut str_buf, legacy_unpaired_high_surrogate)?;
             buf.extend_from_slice(str_buf.as_bytes());
             str_buf.clear();
         } else {
@@ -54,6 +63,7 @@ fn parse_escaped_string<'a>(
     mut data: &'a [u8],
     idx: &mut usize,
     str_buf: &mut String,
+    legacy_unpaired_high_surrogate: bool,
 ) -> Result<&'a [u8], Error> {
     if data.is_empty() {
         return Err(Error::Syntax(
@@ -99,6 +109,11 @@ fn parse_escaped_string<'a>(
                     let low = parse_unicode_escape(after, idx)?;
                     let n2 = low.value;
                     if !(0xDC00..=0xDFFF).contains(&n2) {
+                        if legacy_unpaired_high_surrogate {
+                            escape.keep_written(str_buf);
+                            low.keep_written(str_buf);
+                            return Ok(low.rest);
+                        }
                         *idx = saved_idx;
                         escape.keep_written(str_buf);
                         return Ok(escape.rest);

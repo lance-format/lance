@@ -40,11 +40,59 @@ use crate::constants::UNICODE_LEN;
 use crate::error::Error;
 use crate::jsonpath::path::*;
 use crate::number::Number;
-use crate::util::parse_string;
+use crate::util::parse_string_with_mode;
 
 thread_local! {
     /// The `&&` and `||` operators folded so far in the path being parsed.
     static LOGICAL_OPERATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether string escapes should emulate pre-fix unpaired high-surrogate consumption.
+    static LEGACY_UNPAIRED_HIGH_SURROGATE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+struct LegacyUnpairedSurrogateGuard;
+
+impl LegacyUnpairedSurrogateGuard {
+    fn enter() -> Self {
+        LEGACY_UNPAIRED_HIGH_SURROGATE.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for LegacyUnpairedSurrogateGuard {
+    fn drop(&mut self) {
+        LEGACY_UNPAIRED_HIGH_SURROGATE.with(|flag| flag.set(false));
+    }
+}
+
+/// Returns whether `input` parses to a different [`JsonPath`] than older
+/// parsers that consumed a non-low-surrogate `\u` escape immediately after an
+/// unpaired high surrogate (`\uD800`..=`\uDBFF`).
+///
+/// See [`parse_json_path`] for the current JSONPath parsing rules.
+///
+/// ```
+/// use lance_jsonb::jsonpath::has_unpaired_surrogate_escape_ambiguity;
+///
+/// assert!(has_unpaired_surrogate_escape_ambiguity(br#"$."\uD800\u0041""#));
+/// assert!(!has_unpaired_surrogate_escape_ambiguity(br#"$."\uD800A""#));
+/// assert!(!has_unpaired_surrogate_escape_ambiguity(br#"$."\uD834\uDD1E""#));
+/// ```
+pub fn has_unpaired_surrogate_escape_ambiguity(input: &[u8]) -> bool {
+    if !input.windows(2).any(|w| w == b"\\u") {
+        return false;
+    }
+    let Ok(current) = parse_json_path(input) else {
+        return false;
+    };
+    let legacy = {
+        let _guard = LegacyUnpairedSurrogateGuard::enter();
+        parse_json_path(input)
+    };
+    match legacy {
+        Ok(legacy) => current != legacy,
+        Err(_) => true,
+    }
 }
 
 /// Parsing the input string to JSON Path.
@@ -159,8 +207,13 @@ pub fn raw_string(input: &[u8]) -> IResult<&[u8], Cow<'_, str>> {
             let data = &input[..i];
             let len = i - escapes;
             let mut idx = 0;
-            let s = parse_string(data, len, &mut idx)
-                .map_err(|_| nom::Err::Error(NomError::new(input, ErrorKind::Char)))?;
+            let s = parse_string_with_mode(
+                data,
+                len,
+                &mut idx,
+                LEGACY_UNPAIRED_HIGH_SURROGATE.with(std::cell::Cell::get),
+            )
+            .map_err(|_| nom::Err::Error(NomError::new(input, ErrorKind::Char)))?;
             return Ok((&input[i..], Cow::Owned(s)));
         }
     }
@@ -203,8 +256,13 @@ pub fn string(input: &[u8]) -> IResult<&[u8], Cow<'_, str>> {
         let data = &input[1..i];
         let len = i - 1 - escapes;
         let mut idx = 1;
-        let s = parse_string(data, len, &mut idx)
-            .map_err(|_| nom::Err::Error(NomError::new(input, ErrorKind::Char)))?;
+        let s = parse_string_with_mode(
+            data,
+            len,
+            &mut idx,
+            LEGACY_UNPAIRED_HIGH_SURROGATE.with(std::cell::Cell::get),
+        )
+        .map_err(|_| nom::Err::Error(NomError::new(input, ErrorKind::Char)))?;
         return Ok((&input[i + 1..], Cow::Owned(s)));
     }
     Err(nom::Err::Error(NomError::new(input, ErrorKind::Char)))
