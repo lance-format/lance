@@ -12,6 +12,7 @@ use lance_table::format::{IndexMetadata, Manifest};
 
 use crate::caches::GlobalMetadataCache;
 use crate::manifest::loads::ManifestLoads;
+use crate::rowids::cache::RowIdFragmentRegistry;
 
 /// Access policy for external blob descriptors that do not name a registered base.
 ///
@@ -48,6 +49,7 @@ pub struct TableSession {
     metadata_cache_is_shared: bool,
     recent_manifest_versions: Arc<Mutex<RecentManifestVersions>>,
     index_cache: LanceCache,
+    row_id_fragment_registry: Arc<RowIdFragmentRegistry>,
     store_registry: Arc<StorageRegistry>,
     spill_store: Arc<dyn SpillStore>,
     pub(crate) require_manifest_etag: bool,
@@ -81,6 +83,7 @@ impl TableSession {
                 ..Default::default()
             })),
             index_cache,
+            row_id_fragment_registry: Default::default(),
             store_registry,
             spill_store: Arc::new(LocalSpillStore::default()),
             require_manifest_etag: false,
@@ -224,6 +227,11 @@ impl TableSession {
             manifest_loads: Default::default(),
             metadata_cache: GlobalMetadataCache(metadata_cache),
             index_cache: scope(&self.index_cache, CacheMetricsKind::Index),
+            row_id_fragment_registry: match identity {
+                Some(_) => self.row_id_fragment_registry.clone(),
+                // Disabled caches start at the root namespace on a fresh backend.
+                None => Default::default(),
+            },
             ..self.clone()
         }
     }
@@ -268,6 +276,12 @@ impl TableSession {
     /// The cache for opaque index metadata and row-id lookups.
     pub fn index_cache(&self) -> &LanceCache {
         &self.index_cache
+    }
+
+    /// Row ID lookups being prepared or used by tables of this session.
+    #[doc(hidden)]
+    pub fn row_id_fragment_registry(&self) -> &RowIdFragmentRegistry {
+        &self.row_id_fragment_registry
     }
 
     /// The registry used to resolve primary and additional object stores.

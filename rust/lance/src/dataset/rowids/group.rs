@@ -26,13 +26,13 @@ use lance_table::rowids::merged_group::{
     GROUP_OVERLAP_THRESHOLD, GroupPlan, MergedSourceGroup, overlap_justifies_group,
 };
 use lance_table::rowids::prepared::{FragmentSpan, RowIdBatch, RowIdMatches};
+use lance_table_runtime::rowids::cache::{
+    deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
+};
 
 use crate::session::index_caches::{MergedRowIdGroupKey, SnapshotRowIdRouteKey};
 use crate::{Dataset, Error, Result};
 
-use super::cache::{
-    deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
-};
 use super::read_row_id_sequence;
 use super::resolve::{INLINE_PREPARE_BYTES, cache_span, resolve_fragments};
 
@@ -97,7 +97,8 @@ pub(super) async fn try_resolve_with_group(
     // large inline sequences when no live group exists and the budget rejects build.
     let live = dataset
         .session
-        .row_id_fragment_registry
+        .table_session
+        .row_id_fragment_registry()
         .live_groups(dataset.index_cache.namespace())?;
     let mut source_keys: Option<Vec<InternalCacheKey>> = None;
     if !live.is_empty() {
@@ -166,7 +167,7 @@ async fn compute_source_keys(
     precompute_inline_digests(fragments.iter(), INLINE_PREPARE_BYTES).await?;
     let mut source_keys = Vec::with_capacity(fragments.len());
     for fragment in fragments {
-        source_keys.push(sequence_identity(dataset, fragment)?);
+        source_keys.push(sequence_identity(dataset.table_view(), fragment)?);
     }
     Ok(source_keys)
 }
@@ -227,7 +228,7 @@ fn build_snapshot_route(
         .enumerate()
     {
         if covered.contains(source) {
-            if let Some(del_key) = deletion_identity(dataset, fragment, true)? {
+            if let Some(del_key) = deletion_identity(dataset.table_view(), fragment, true)? {
                 let frag_id = u32::try_from(fragment.id).map_err(|_| {
                     Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
                 })?;
@@ -296,7 +297,7 @@ async fn maybe_build_group(
         return Ok(None);
     }
     let group_key = group_identity(&sorted_sources);
-    let registry = &dataset.session.row_id_fragment_registry;
+    let registry = dataset.session.table_session.row_id_fragment_registry();
     let namespace = dataset.index_cache.namespace();
     let build_lock = registry.for_group(namespace, group_key)?;
     let mut slot = build_lock.lock().await;
@@ -434,7 +435,8 @@ async fn resolve_with_route(
             .map(|frag_id| {
                 let (frag_idx, del_key) = route.group_deletions[&frag_id];
                 async move {
-                    let dv = load_deletions(dataset, &fragments[frag_idx], del_key).await?;
+                    let dv =
+                        load_deletions(dataset.table_view(), &fragments[frag_idx], del_key).await?;
                     Ok::<_, Error>((frag_id, dv))
                 }
             })
@@ -622,8 +624,8 @@ mod tests {
         let sources = vec![InternalCacheKey::from_bytes([0; 16])];
         let key = group_identity(&sources);
         let group = Arc::new(GroupBuilder::sparse(0).finish(sources).unwrap());
-        let first_registry = &first.row_id_fragment_registry;
-        let second_registry = &second.row_id_fragment_registry;
+        let first_registry = first.table_session.row_id_fragment_registry();
+        let second_registry = second.table_session.row_id_fragment_registry();
         let first_build = first_registry.for_group(first_namespace, key).unwrap();
         let second_build = second_registry.for_group(second_namespace, key).unwrap();
         assert!(!Arc::ptr_eq(&first_build, &second_build));
@@ -660,7 +662,8 @@ mod tests {
         // Confirm a MergedSourceGroup is registered and resident
         let groups_v0 = ds0
             .session()
-            .row_id_fragment_registry
+            .table_session
+            .row_id_fragment_registry()
             .live_groups(ds0.index_cache.namespace())
             .unwrap();
         assert_eq!(groups_v0.len(), 1);
@@ -694,7 +697,8 @@ mod tests {
         // Still only ONE MergedSourceGroup shared across ds0 and ds1!
         let groups_v1 = ds1
             .session()
-            .row_id_fragment_registry
+            .table_session
+            .row_id_fragment_registry()
             .live_groups(ds1.index_cache.namespace())
             .unwrap();
         assert_eq!(groups_v1.len(), 1);
@@ -714,7 +718,8 @@ mod tests {
         assert_eq!(actual, oracle.get_many(&query).unwrap());
         let groups = ds
             .session()
-            .row_id_fragment_registry
+            .table_session
+            .row_id_fragment_registry()
             .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert!(
@@ -734,7 +739,8 @@ mod tests {
         assert_eq!(actual, oracle.get_many(&query).unwrap());
         let groups = ds
             .session()
-            .row_id_fragment_registry
+            .table_session
+            .row_id_fragment_registry()
             .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert!(
@@ -749,7 +755,8 @@ mod tests {
         let _ = resolve_row_ids(&ds, &[0, 42], true).await.unwrap().unwrap();
         let groups = ds
             .session()
-            .row_id_fragment_registry
+            .table_session
+            .row_id_fragment_registry()
             .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert_eq!(groups.len(), 1);
@@ -827,7 +834,8 @@ mod tests {
         );
         let groups = ds
             .session()
-            .row_id_fragment_registry
+            .table_session
+            .row_id_fragment_registry()
             .live_groups(ds.index_cache.namespace())
             .unwrap();
         assert!(
