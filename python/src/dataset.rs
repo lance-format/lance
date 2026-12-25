@@ -78,7 +78,7 @@ use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery, PhraseQuery};
 use lance_index::{
     FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions,
     progress::IndexBuildProgress,
-    scalar::inverted::{DocumentGranularity, InvertedListFormatVersion},
+    scalar::inverted::DocumentGranularity,
     scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
     vector::{
         hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, pq::PQBuildParams,
@@ -97,7 +97,7 @@ use lance_table::transaction::resolve_arrow_field_ids;
 use crate::error::{PythonErrorExt, io_or_commit_conflict};
 use crate::file::storage_from_uri_or_path;
 use crate::fragment::FileFragment;
-use crate::fts::FtsTokenizerOptions;
+use crate::fts::{resolve_fts_config, resolve_fts_params};
 use crate::indices::{
     PyIndexConfig, PyIndexDescription, PyIndexLabelStatistics, PyIndexNGramStatistics,
     PyIndexScanStatistics, PyIndexTermStatistics, extract_index_segments, parse_index_segment_ids,
@@ -3449,9 +3449,13 @@ impl Dataset {
                     ));
                 };
                 let config: PyIndexConfig = config.extract()?;
+                let params = match config.index_type.to_uppercase().as_str() {
+                    "INVERTED" | "FTS" => resolve_fts_config(&config.config, kwargs)?,
+                    _ => config.config.clone(),
+                };
                 Box::new(ScalarIndexParams {
                     index_type: config.index_type.clone(),
-                    params: Some(config.config.clone()),
+                    params: Some(params),
                 })
             }
             "INVERTED" | "FTS" => {
@@ -3495,48 +3499,7 @@ impl Dataset {
                         }
                     }
 
-                    params = FtsTokenizerOptions::from_kwargs(kwargs)?.apply(params)?;
-                    if let Some(columns) = kwargs.get_item("covering_columns")? {
-                        params = params.with_covering_columns(columns.extract()?);
-                    }
-                    if let Some(document_granularity) = kwargs.get_item("document_granularity")? {
-                        let document_granularity: String = document_granularity.extract()?;
-                        params = params.document_granularity(
-                            DocumentGranularity::try_from(document_granularity.as_str())
-                                .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                        );
-                    }
-                    if let Some(with_position) = kwargs.get_item("with_position")? {
-                        params = params.with_position(with_position.extract()?);
-                    }
-                    if let Some(block_size) = kwargs.get_item("block_size")? {
-                        params = params
-                            .block_size(block_size.extract()?)
-                            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-                    }
-                    if let Some(memory_limit) = kwargs.get_item("memory_limit")? {
-                        params = params.memory_limit_mb(memory_limit.extract()?);
-                    }
-                    if let Some(num_workers) = kwargs.get_item("num_workers")? {
-                        params = params.num_workers(num_workers.extract()?);
-                    }
-                    if let Some(format_version) = kwargs.get_item("format_version")?
-                        && !format_version.is_none()
-                    {
-                        let value = if let Ok(value) = format_version.cast::<PyString>() {
-                            value.to_string_lossy().to_string()
-                        } else if let Ok(value) = format_version.extract::<u32>() {
-                            value.to_string()
-                        } else {
-                            return Err(PyValueError::new_err(
-                                "format_version must be 1, 2, 3, 'v1', 'v2', or 'v3'",
-                            ));
-                        };
-                        let format_version = value
-                            .parse::<InvertedListFormatVersion>()
-                            .map_err(|err| PyValueError::new_err(err.to_string()))?;
-                        params = params.format_version(format_version);
-                    }
+                    params = resolve_fts_params(kwargs)?;
                 }
                 Box::new(params)
             }

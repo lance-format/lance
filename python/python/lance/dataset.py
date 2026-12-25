@@ -146,36 +146,6 @@ LANCE_COMMIT_MESSAGE_KEY = "__lance_commit_message"
 # Mirrors Rust's `lance::dataset::DEFAULT_COMMIT_TIMEOUT`; keep the two in sync.
 _DEFAULT_COMMIT_TIMEOUT = timedelta(minutes=30)
 
-# FTS build options that create_scalar_index accepts as keyword arguments. With
-# an IndexConfig they are written into its parameters, which use the same names.
-_FTS_INDEX_OPTIONS = (
-    "analyzer",
-    "document_granularity",
-    "covering_columns",
-    "with_position",
-    "base_tokenizer",
-    "language",
-    "max_token_length",
-    "lower_case",
-    "stem",
-    "remove_stop_words",
-    "custom_stop_words",
-    "ascii_folding",
-    "min_ngram_length",
-    "max_ngram_length",
-    "prefix_only",
-    "block_size",
-    "split_identifiers",
-    "split_on_numerics",
-    "preserve_original",
-    "index_operators",
-    "memory_limit",
-    "num_workers",
-    "format_version",
-)
-# None disables the token length limit and selects the built-in stop words.
-# For the other options, None means the default, so it leaves the config as is.
-_FTS_OPTIONS_WITH_NONE = ("max_token_length", "custom_stop_words")
 # Computed by scans, never stored: `is_system_column` in lance-core.
 _ROW_METADATA_COLUMNS = (
     "_rowid",
@@ -5145,17 +5115,8 @@ class LanceDataset(pa.dataset.Dataset):
             logical_index_type = index_type.index_type.upper()
             if lance_field is None and logical_index_type not in ["INVERTED", "FTS"]:
                 raise KeyError(f"{column} not found in schema")
-            parameters = dict(index_type.parameters)
-            if logical_index_type in ["INVERTED", "FTS"]:
-                # The native call reads only the config, so explicit options
-                # must be written into it to take precedence, as they do with a
-                # string index type.
-                for key in _FTS_INDEX_OPTIONS:
-                    if key in kwargs and (
-                        kwargs[key] is not None or key in _FTS_OPTIONS_WITH_NONE
-                    ):
-                        parameters[key] = kwargs[key]
-            config = json.dumps(parameters)
+            # The native call writes explicit FTS options over these parameters.
+            config = json.dumps(index_type.parameters)
             kwargs["config"] = indices.IndexConfig(index_type.index_type, config)
             return column, "scalar", logical_index_type
         else:
