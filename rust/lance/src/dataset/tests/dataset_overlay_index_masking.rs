@@ -3022,6 +3022,190 @@ async fn substring_index_hits(dataset: &Dataset, pattern: &str) -> u64 {
     scalar_index_hits(dataset, "text", "text_idx", &query).await
 }
 
+#[rstest]
+#[case::one_live_fragment(false, None, false)]
+#[case::multiple_builds(true, None, false)]
+#[case::multiple_outputs(true, Some(2), false)]
+#[case::incremental_sibling(true, None, true)]
+#[tokio::test]
+async fn test_ngram_overlay_refresh_rebuilds_retired_coverage(
+    #[case] keep_middle: bool,
+    #[case] segment_limit: Option<u64>,
+    #[case] sibling: bool,
+    #[values(false, true)] stable: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        ("text", Utf8, ["elm", "oak", "fir", "nut", "fig", "ash"])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+    let groups = if sibling {
+        vec![vec![0, 2], vec![1]]
+    } else {
+        vec![vec![0, 1, 2]]
+    };
+    let mut sources = Vec::new();
+    for fragments in groups {
+        sources.push(
+            dataset
+                .create_index_builder(&["text"], IndexType::NGram, &params)
+                .name("text_idx".into())
+                .fragments(fragments)
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", sources.clone())
+        .await
+        .unwrap();
+    dataset
+        .delete(if keep_middle { "id >= 4" } else { "id >= 2" })
+        .await
+        .unwrap();
+    let mut dataset = commit_overlay(
+        dataset,
+        "text",
+        0,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["yew"]))],
+    )
+    .await;
+    if sibling {
+        dataset = commit_overlay(
+            dataset,
+            "sibling",
+            1,
+            &[1],
+            OverlayCoverage::dense([1].into_iter().collect()),
+            vec![Arc::new(StringArray::from(vec!["yam"]))],
+        )
+        .await;
+    }
+    assert!(
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = dataset.version_id();
+    let options = OptimizeOptions::default()
+        .max_rows_per_task(Some(1))
+        .max_rows_per_segment(segment_limit);
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    if sibling {
+        let partial = plan.merges[0]
+            .execute(&dataset, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial.replaces, [sources[1].uuid]);
+        assert_eq!(
+            partial.segment.fragment_bitmap,
+            Some([1].into_iter().collect())
+        );
+    }
+    let mut built = Vec::new();
+    for task in &plan.tasks {
+        built.extend(task.execute(&dataset).await.unwrap());
+    }
+    let mut results = Vec::new();
+    for merge in &plan.merges {
+        results.extend(merge.execute(&dataset, &built).await.unwrap());
+    }
+    commit_optimize_indices(&mut dataset, results, &options)
+        .await
+        .unwrap();
+
+    let live = if keep_middle { vec![0, 1] } else { vec![0] };
+    let rebuilt = if sibling { &[0][..] } else { &live };
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.fragments.clone())
+            .collect::<Vec<_>>(),
+        rebuilt.iter().map(|id| vec![*id]).collect::<Vec<_>>()
+    );
+    assert!(
+        plan.tasks
+            .iter()
+            .all(|task| task.rebuild && task.old_segments.is_empty())
+    );
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(
+        segments.len(),
+        if segment_limit.is_some() {
+            live.len()
+        } else {
+            1
+        }
+    );
+    let coverage = segments.iter().fold(RoaringBitmap::new(), |acc, segment| {
+        assert!(sources.iter().all(|source| source.uuid != segment.uuid));
+        assert_eq!(segment.dataset_version, snapshot);
+        acc | segment.fragment_bitmap.as_ref().unwrap()
+    });
+    assert_eq!(coverage, live.into_iter().collect());
+    let stats = dataset
+        .index_scan_statistics("text_idx", Default::default())
+        .await
+        .unwrap()
+        .coverage
+        .unwrap();
+    assert_eq!(stats.overlay_stale_row_slots, 0);
+    assert!(stats.uncovered_fragment_ids.is_empty());
+    // Search the files as well: scanner fallback masks stale and retired postings.
+    for (term, expected) in [
+        ("elm", vec![0]),
+        ("yew", vec![1]),
+        ("oak", vec![]),
+        ("fig", vec![]),
+        ("ash", vec![]),
+        ("fir", if keep_middle { vec![2] } else { vec![] }),
+        ("yam", if sibling { vec![3] } else { vec![] }),
+    ] {
+        let mut stored = Vec::new();
+        for segment in &segments {
+            let index = dataset
+                .open_scalar_index("text", &segment.uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let hits = index
+                .search(
+                    &TextQuery::StringContains(term.to_owned()),
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            stored.extend(hits.row_addrs().true_rows().row_addrs().unwrap());
+        }
+        let addresses = expected
+            .iter()
+            .map(|&id| RowAddress::new_from_parts(id as u32 / 2, id as u32 % 2))
+            .collect::<Vec<_>>();
+        assert_eq!(stored, addresses, "{term}");
+        assert_ids_match_oracle(&dataset, &format!("contains(text, '{term}')"), &expected).await;
+    }
+    let refreshed = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+    assert_eq!(dataset.version_id(), refreshed);
+}
+
 /// Incremental substring merges replace stale row matches with post-overlay matches.
 #[rstest]
 #[case::ngram(IndexType::NGram)]

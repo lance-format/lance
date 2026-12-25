@@ -42,8 +42,9 @@
 //!
 //! A default optimize also refreshes covered scalar segments whose indexed
 //! fields have newer overlay rows. A split plan with only such owners can have
-//! merge groups and no build tasks. An explicit delta count keeps its merge
-//! window, and plain stable-row-ID FTS verifies coverage independently.
+//! merge groups and no build tasks. A partly retired NGram owner instead
+//! rebuilds from its live fragments in bounded tasks. An explicit delta count
+//! keeps its merge window, and plain stable-row-ID FTS verifies coverage independently.
 //!
 //! Split ZoneMap optimize merges compatible v1 segments. Selected v0 or
 //! incompatible segments stay in one task so the single-process optimize can
@@ -128,7 +129,7 @@ use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::label_list::{
     LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
 };
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use lance_table::io::commit::CommitConfig;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -1546,14 +1547,27 @@ async fn pack_split_index(
         .min();
     let fragment_groups = pack_next_fit_with_rows(build_inputs, task_limit);
 
-    enum MergeInput {
-        Absorbed(Box<IndexMetadata>),
-        Build(Vec<u32>),
+    enum MergeInput<'a> {
+        Absorbed(&'a IndexMetadata),
+        Build(Vec<u32>, Option<&'a IndexMetadata>),
     }
     let mut merge_inputs = Vec::with_capacity(absorbed.len() + fragment_groups.len());
-    for segment in absorbed {
+    for segment in &absorbed {
+        // The NGram merge reads stored postings and cannot drop retired coverage
+        // without a reuse mapping. Pending remaps have been excluded by absorbable.
+        let rebuild = refresh
+            && segment
+                .index_details
+                .as_deref()
+                .and_then(IndexDetailsType::backing_type)
+                == Some(IndexDetailsType::NGram)
+            && segment
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|coverage| !coverage.is_subset(dataset.fragment_bitmap()));
         let mut rows = 0;
-        if options.max_rows_per_segment.is_some()
+        let mut rebuild_inputs = Vec::new();
+        if (rebuild || options.max_rows_per_segment.is_some())
             && let Some(coverage) = segment.effective_fragment_bitmap(dataset.fragment_bitmap())
         {
             for id in coverage {
@@ -1562,29 +1576,44 @@ async fn pack_split_index(
                         "missing live fragment {id} while packing an optimize merge"
                     ))
                 })?;
-                rows += fragment_row_count(dataset, fragment).await?;
+                let count = fragment_row_count(dataset, fragment).await?;
+                if rebuild {
+                    rebuild_inputs.push((id, count));
+                } else {
+                    rows += count;
+                }
             }
         }
-        merge_inputs.push((MergeInput::Absorbed(Box::new(segment)), rows));
+        if rebuild {
+            for (fragments, rows) in pack_next_fit_with_rows(rebuild_inputs, task_limit) {
+                merge_inputs.push((MergeInput::Build(fragments, Some(segment)), rows));
+            }
+        } else {
+            merge_inputs.push((MergeInput::Absorbed(segment), rows));
+        }
     }
     for (group, rows) in fragment_groups {
-        merge_inputs.push((MergeInput::Build(group), rows));
+        merge_inputs.push((MergeInput::Build(group, None), rows));
     }
     // In fragment order, so an output segment covers a contiguous run too.
     merge_inputs.sort_by_cached_key(|(input, _)| match input {
         MergeInput::Absorbed(segment) => segment
             .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
             .and_then(|bitmap| bitmap.min()),
-        MergeInput::Build(fragments) => fragments.first().copied(),
+        MergeInput::Build(fragments, _) => fragments.first().copied(),
     });
 
     for bin in pack_next_fit(merge_inputs, options.max_rows_per_segment) {
         let mut absorbed = Vec::new();
         let mut builds = Vec::new();
+        let mut rebuilt = BTreeSet::new();
         for input in bin {
             match input {
-                MergeInput::Absorbed(segment) => absorbed.push(*segment),
-                MergeInput::Build(fragments) => builds.push(fragments),
+                MergeInput::Absorbed(segment) => absorbed.push(segment.clone()),
+                MergeInput::Build(fragments, source) => {
+                    rebuilt.extend(source.map(|segment| segment.uuid));
+                    builds.push((fragments, source));
+                }
             }
         }
         // One old segment and nothing to add to it: leave it as it is.
@@ -1596,24 +1625,25 @@ async fn pack_split_index(
         }
         let (plan_id, read_version) = (plan.plan_id, plan.read_version);
         let group = plan.merges.len() as u32;
-        // A single task folds the old segments in itself, in one pass.
-        let (absorbed_by_task, absorbed_by_merge) = if builds.len() == 1 {
+        // A fresh rebuild reads only its assigned rows. Merge any other
+        // live owners with its output through the incremental merge.
+        let (absorbed_by_task, absorbed_by_merge) = if builds.len() == 1 && rebuilt.is_empty() {
             (absorbed, Vec::new())
         } else {
             (Vec::new(), absorbed)
         };
-        for fragments in builds {
+        for (fragments, source) in builds {
             plan.tasks.push(OptimizeIndexTask {
                 plan_id,
                 read_version,
                 group,
                 fragments,
-                reference: reference.clone(),
+                reference: source.unwrap_or(&reference).clone(),
                 num_indices_to_merge: Some(absorbed_by_task.len()),
                 enable_partition_rebalancing: false,
                 old_segments: absorbed_by_task.clone(),
                 retrain: false,
-                rebuild: false,
+                rebuild: source.is_some(),
             });
         }
         plan.merges.push(OptimizeIndexMerge {
@@ -1621,7 +1651,7 @@ async fn pack_split_index(
             read_version,
             group,
             old_segments: absorbed_by_merge,
-            replaces: replaces.clone(),
+            replaces: replaces.iter().copied().chain(rebuilt).collect(),
         });
     }
     Ok(())
@@ -1890,6 +1920,36 @@ impl OptimizeIndexMerge {
                 }
             }
         };
+        // A partial group can return a sibling's output without any build for
+        // a retired NGram owner. Keep that owner available for the next pass.
+        if !self.replaces.is_empty()
+            && (self.replaces.len() > 1 || !self.old_segments.is_empty())
+            && segment
+                .index_details
+                .as_deref()
+                .and_then(IndexDetailsType::backing_type)
+                == Some(IndexDetailsType::NGram)
+            && let Some(written) = &segment.fragment_bitmap
+        {
+            let snapshot = dataset_at_version(dataset, self.read_version).await?;
+            let live = snapshot.fragment_bitmap();
+            let planned: HashSet<_> = self.replaces.iter().collect();
+            let owners = load_all_indices(&snapshot).await?;
+            let missing: HashSet<_> = owners
+                .iter()
+                .filter(|owner| {
+                    owner.name == segment.name
+                        && planned.contains(&owner.uuid)
+                        && owner.fragment_bitmap.as_ref().is_some_and(|stored| {
+                            !stored.is_subset(live)
+                                && !stored.is_disjoint(live)
+                                && stored.is_disjoint(written)
+                        })
+                })
+                .map(|owner| owner.uuid)
+                .collect();
+            replaces.retain(|uuid| !missing.contains(uuid));
+        }
         Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,
             read_version: self.read_version,
