@@ -555,16 +555,9 @@ impl Scanner {
             // A split can restrict the read through physical slices alone. Scope
             // the index and its coverage to the same fragments as the read.
             let fragments_in_scope = read_options.selected_fragments(&self.dataset);
-            let target_fragments = fragments_in_scope
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect::<RoaringBitmap>();
-            let fragment_scope = ScalarIndexExec::fragments_covered_by_index_query(
-                &index_query,
-                self.dataset.as_ref(),
-            )
-            .await?
-                & target_fragments;
+            let fragment_scope = self
+                .covered_fragments_in_scope(&index_query, &fragments_in_scope)
+                .await?;
             if self.scalar_index_policy == ScalarIndexPolicy::RequireFull
                 && fragment_scope.len() != fragments_in_scope.len() as u64
             {
@@ -923,18 +916,22 @@ impl Scanner {
                     ordering.iter().map(|col| &col.column_name),
                     OnMissing::Error,
                 )?;
-            // Compare as the take does: a blob's descriptor children can differ in field ids
-            // while the read already returns everything the take would fetch.
-            let deferred = effective_projection
-                .clone()
-                .subtract_arrow_schema(&eager.to_arrow_schema(), OnMissing::Ignore)?;
-            if deferred.is_empty() {
-                effective_projection
-            } else if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
-                eager
-            } else {
-                eager.with_row_id()
+            self.defer_columns(eager, effective_projection)?
+        } else if self.ordering.is_none() // ordered scans keep the top-k rules above
+            && self.scans_uncovered_fragments(&effective_filter).await?
+        {
+            // The uncovered fragments are filtered after reading, so take the columns the
+            // materialization style defers for the matching rows only.
+            let mut eager = self.calc_eager_projection(&effective_filter, &effective_projection)?;
+            eager.with_row_addr = true;
+            let mut projection = self.defer_columns(eager, effective_projection.clone())?;
+            if projection.field_ids != effective_projection.field_ids {
+                // Take by physical address even when `_rowid` is requested: a stable
+                // `_rowid` key would load every selected fragment's row-id sequence.
+                // The take adds `_rowid` back.
+                projection.with_row_id = false;
             }
+            projection
         } else {
             // If the filter plan only has one step then we just do a filtered read of all the
             // columns that the user asked for.
@@ -1001,6 +998,68 @@ impl Scanner {
     fn top_k_exceeds_take_threshold(&self, limit: i64) -> bool {
         matches!(self.materialization_style, MaterializationStyle::Heuristic)
             && usize::try_from(limit).is_ok_and(|limit| limit > MAX_NON_COVERING_ORDERED_SCAN_LIMIT)
+    }
+
+    /// The fragments of `fragments_in_scope` that every index of `index_query` covers.
+    async fn covered_fragments_in_scope(
+        &self,
+        index_query: &ScalarIndexExpr,
+        fragments_in_scope: &[Fragment],
+    ) -> Result<RoaringBitmap> {
+        let targets = fragments_in_scope
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect::<RoaringBitmap>();
+        Ok(
+            ScalarIndexExec::fragments_covered_by_index_query(index_query, self.dataset.as_ref())
+                .await?
+                & targets,
+        )
+    }
+
+    /// The projection of a read that leaves the columns outside `eager` to a later take,
+    /// or `full` when that would leave nothing out.
+    fn defer_columns(&self, eager: Projection, full: Projection) -> Result<Projection> {
+        // Compare as the take does: a blob's descriptor children can differ in field ids
+        // while the read already returns everything the take would fetch.
+        let deferred = full
+            .clone()
+            .subtract_arrow_schema(&eager.to_arrow_schema(), OnMissing::Ignore)?;
+        Ok(if deferred.is_empty() {
+            full
+        } else if eager.with_row_addr && self.dataset.supports_physical_row_selection() {
+            eager
+        } else {
+            eager.with_row_id()
+        })
+    }
+
+    /// Whether an index query's scan includes fragments the index does not cover, scoped
+    /// to the fragments the read selects. `fast_search` never reads them, deleted rows
+    /// have no identity to take by, and legacy files cannot take by physical address.
+    async fn scans_uncovered_fragments(&self, filter_plan: &ExprFilterPlan) -> Result<bool> {
+        let Some(index_query) = filter_plan.index_query.as_ref() else {
+            return Ok(false);
+        };
+        if self.fast_search
+            || self.include_deleted_rows
+            || filter_plan.full_expr.is_none()
+            || !self.dataset.supports_physical_row_selection()
+        {
+            return Ok(false);
+        }
+        let mut scope = FilteredReadOptions::new(self.dataset.empty_projection());
+        if let Some(fragments) = &self.fragments {
+            scope = scope.with_fragments(Arc::new(fragments.clone()));
+        }
+        if let Some(rows) = &self.physical_row_addr_prefilter {
+            scope = scope.with_physical_row_addr_prefilter(rows.clone());
+        }
+        let fragments_in_scope = scope.selected_fragments(&self.dataset);
+        let covered = self
+            .covered_fragments_in_scope(index_query, &fragments_in_scope)
+            .await?;
+        Ok(covered.len() < fragments_in_scope.len() as u64)
     }
 
     /// Conservatively union stale rows across the scalar expression's selected leaves.

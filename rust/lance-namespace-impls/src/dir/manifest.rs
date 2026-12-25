@@ -6,6 +6,7 @@
 //! This module provides a namespace implementation that uses a manifest table
 //! to track tables and nested namespaces.
 
+use super::DirectoryNamespace;
 use super::manifest_feature_flags::{
     FLAG_ESCAPED_OBJECT_IDS, READER_FEATURE_FLAGS_KEY, WRITER_FEATURE_FLAGS_KEY, ensure_readable,
     ensure_writable, reader_flags, writer_flags,
@@ -14,7 +15,6 @@ use super::snapshot::SnapshotReader;
 use arrow::array::builder::{ListBuilder, StringBuilder};
 use arrow::array::{Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
-use arrow_ipc::reader::StreamReader;
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{
@@ -64,7 +64,6 @@ use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
 use roaring::RoaringBitmap;
-use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -2624,7 +2623,7 @@ impl ManifestNamespace {
         // `_versions/` should only contain manifest files, so probing the first entry is enough
         // to distinguish declared-only tables (empty `_versions/`) from created tables.
         Ok(storage
-            .list(Some(versions_path))
+            .list(Some(&versions_path))
             .try_next()
             .await?
             .is_some())
@@ -3583,41 +3582,9 @@ impl LanceNamespace for ManifestNamespace {
             }
         }
 
-        // Validate that request_data is provided
-        if data.is_empty() {
-            return Err(NamespaceError::InvalidInput {
-                message: "Request data (Arrow IPC stream) is required for create_table".to_string(),
-            }
-            .into());
-        }
-
-        // Write the data using Lance Dataset
-        let cursor = Cursor::new(data.to_vec());
-        let stream_reader = StreamReader::try_new(cursor, None).map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to read IPC stream: {:?}", e),
-            })
-        })?;
-
-        let batches: Vec<RecordBatch> = stream_reader
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to collect batches: {:?}", e),
-            })
-        })?;
-
-        if batches.is_empty() {
-            return Err(NamespaceError::Internal {
-                message: "No data provided for table creation".to_string(),
-            }
-            .into());
-        }
-
-        let schema = batches[0].schema();
-        let batch_results: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> =
-            batches.into_iter().map(Ok).collect();
-        let reader = RecordBatchIterator::new(batch_results, schema);
+        // A stream without batches still has a schema and creates an empty table.
+        let (reader, _num_rows) =
+            DirectoryNamespace::ipc_reader_from_request_data(&data, "create_table")?;
 
         let mut write_storage_options = self.storage_options.clone().unwrap_or_default();
         if let Some(request_storage_options) = request.storage_options.as_ref() {
@@ -3640,7 +3607,7 @@ impl LanceNamespace for ManifestNamespace {
             store_params: Some(store_params),
             ..Default::default()
         };
-        let dataset = Dataset::write(Box::new(reader), &table_uri, Some(write_params))
+        let dataset = Dataset::write(reader, &table_uri, Some(write_params))
             .await
             .map_err(|e| {
                 lance_core::Error::from(NamespaceError::Internal {
@@ -4851,7 +4818,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_DATA_DIR);
-        let mut stream = manifest_ns.storage.read_dir_all(&data_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&data_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());
@@ -4865,7 +4832,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_INDICES_DIR);
-        let mut stream = manifest_ns.storage.read_dir_all(&index_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&index_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());

@@ -57,6 +57,20 @@ Next, each candidate run is split wherever adjacent fragments differ in the set 
 - For example, if fragments `0..=2` are covered by an index `idx_a` and fragment `3` is unindexed, the planner splits the run into `[0, 1, 2]` and `[3]` rather than mixing indexed and unindexed fragments in one rewrite task.
 - **Atomic vector segment replacement**: When `defer_index_remap` is `false`, the table does not use stable row IDs, and the commit remapper supports atomic vector segment replacement, compatible vector segments across a shared candidate window can be grouped so they no longer force a split.
 
+To diagnose an empty or unexpectedly small whole-dataset rewrite plan, enable debug logging for
+`lance_table_runtime::optimize::planning` (for example, set
+`RUST_LOG=lance_table_runtime::optimize::planning=debug` with a Rust logger that reads `RUST_LOG`).
+The `Compaction index coverage` message compares `candidate_runs` with `constrained_bins`
+before size and budget checks. Each entry in `boundaries_preview` gives the adjacent fragment IDs
+and the coverage positions that changed. Look up those positions in `segments_preview`
+to find the index names and segment UUIDs. Compatible vector segments can share a position.
+Each preview lists at most 100 items, including up to 100 changed positions per boundary.
+
+For example, if eight small fragments are split before fragments `2`, `4`, `6`, and `7`,
+one run becomes five bins. Only `6` and `7` count toward `isolated_singletons` because the
+index splits leave them without a neighbor. A fragment that was already alone or needs a
+rewrite on its own does not count.
+
 ### 4. No-op pruning and task splitting
 
 After boundary splitting:
@@ -120,7 +134,7 @@ Page-level binary copy (`can_use_binary_copy`) bypasses decoding and re-encoding
 Rewriting fragments changes physical row addresses (`_rowaddr`), whereas repacking columns does not.
 
 - **Eager vs. deferred remapping**: By default (`defer_index_remap=False`), compaction remaps existing indices before committing. `index_remap_mode` controls how the address map is built (`"compact"` default stores per-fragment rank structures for lower peak memory; `"direct"` materializes per-row mappings). Eager compaction is rejected if the dataset's fragment reuse index still has pending remaps from an earlier deferred run.
-- **Deferred remapping** (`defer_index_remap=True`): Records old-to-new row moves in the fragment reuse index instead of remapping indices inline, so indices can be updated later. On tables with stable row IDs, deferred remapping is supported when every index stores row addresses and supports the fragment reuse index, and the table does not require a tagged history.
+- **Deferred remapping** (`defer_index_remap=True`): Records old-to-new row moves in the fragment reuse index instead of remapping indices inline, so indices can be updated later. On tables with stable row IDs, deferred remapping requires every index to store row addresses and [support the fragment reuse index](performance.md#tables-with-stable-row-ids). JSON, FM and MinHash LSH indices block it even when they store row addresses. The table must also not require a tagged history.
 - **Commit phases**: Completed fragment rewrites first reserve output fragment IDs in a `ReserveFragments` commit (both when row addresses are captured, which deferred rewrites require, and in eager mode without captured addresses so index bitmaps can be updated) and then publish an `Operation::Rewrite`; column repacks publish next as an `Operation::DataReplacement`. A successful run committing both rewrites and repacks therefore publishes three dataset versions (`ReserveFragments`, `Rewrite`, and `DataReplacement`); if the repack commit fails, the rewrite version remains committed and any remaining tasks must be replanned.
 - **Distributed execution**: Callers can serialize a `CompactionPlan`, execute its tasks on workers, and commit results via `commit_compaction`. Committing a subset of completed tasks is valid: remaining tasks whose source fragments are disjoint from already-committed rewrites can still be committed in subsequent batches without replanning. Column repack tasks can also rebase without replanning past deletion-vector-only deletes (as long as the target fragment survives) and past concurrent replacements of disjoint fields on the same fragment; tasks that conflict with intervening commits must be replanned.
 - **Table config defaults**: Manifest config entries prefixed with `lance.compaction.` (such as `lance.compaction.target_rows_per_fragment` or `lance.compaction.max_overlays_per_fragment`) can store dataset-wide compaction defaults. The Python binding loads these keys automatically via `CompactionOptions::from_dataset_config` (explicit call arguments override manifest config, which overrides built-in defaults); Rust's `compact_files` uses the supplied `CompactionOptions` directly (`Default::default()` ignores manifest settings unless the caller explicitly loads them with `CompactionOptions::from_dataset_config`).

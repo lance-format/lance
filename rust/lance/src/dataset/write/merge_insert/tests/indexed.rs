@@ -145,6 +145,13 @@ async fn test_indexed_merge_insert_spills_wide_source() {
             spills >= minimum,
             "{stage} spilled {spills} files, expected at least {minimum}"
         );
+        assert!(
+            plan.execution
+                .operators
+                .iter()
+                .any(|op| op.name == "CoalesceSortInputExec"),
+            "{stage} sorts its input batches without joining small ones"
+        );
     }
     let peak = pool.max_reserved();
     assert!(

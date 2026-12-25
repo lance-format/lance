@@ -47,7 +47,7 @@ use lance_index::scalar::inverted::{
     SCORE_COL, SCORE_FIELD, fts_schema, validate_fts_global_statistics_query,
 };
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_select::{MaskDomain, RowAddrTreeMap};
+use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata};
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -74,6 +74,7 @@ use crate::io::exec::fts::{
     MinimumShouldMatchExec, PhraseQueryExec, SharedFtsScorer, SharedFtsScorerExec,
     build_boolean_query_children_with_schema,
 };
+use crate::io::exec::utils::PreFilterMasks;
 use crate::io::exec::{
     FilterPlan as ExprFilterPlan, LanceFilterExec, PreFilterSource, RowAddrMaskFilterExec,
 };
@@ -82,6 +83,33 @@ use crate::{Error, Result};
 use super::minhash::UncoveredRowIdentity;
 use super::vector::VectorFilter;
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
+
+/// Filter inputs shared by every leaf of a full-text query. Each leaf
+/// supplies its own stale rows and may have a different prefilter source.
+#[derive(Clone, Copy)]
+struct FtsPlanContext<'a> {
+    filter_plan: &'a ExprFilterPlan,
+    overlay_domain: MaskDomain,
+    external_mask: Option<&'a Arc<RowAddrMask>>,
+}
+
+impl FtsPlanContext<'_> {
+    async fn masks(&self, stale_rows: &IndexVisibility) -> Result<PreFilterMasks> {
+        let external_mask = self.external_mask.cloned();
+        match self.overlay_domain {
+            MaskDomain::RowAddress => Ok(PreFilterMasks {
+                overlay_block: stale_rows
+                    .block_mask_by_address()
+                    .map(|block| DomainMask::row_addrs(Arc::new(block))),
+                external_mask: external_mask.map(DomainMask::row_ids),
+            }),
+            MaskDomain::RowId => Ok(PreFilterMasks::row_ids(
+                stale_rows.block_mask().await?,
+                external_mask,
+            )),
+        }
+    }
+}
 
 pub(super) enum FtsOverlayPlan {
     Unchanged(Option<Vec<IndexMetadata>>),
@@ -862,6 +890,7 @@ impl Scanner {
         &self,
         filter_plan: &mut FilterPlan,
         query: &FullTextSearchQuery,
+        overlay_domain: MaskDomain,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         log::trace!("source is an fts search");
         if self.include_deleted_rows {
@@ -881,13 +910,14 @@ impl Scanner {
                             vector_query,
                         )
                         .await?;
-                    self.fts_rerank(vector_plan, query).await?
+                    self.fts_rerank(vector_plan, query, overlay_domain).await?
                 }
                 None => {
                     self.fts(
                         &filter_plan.expr_filter_plan,
                         query,
                         self.fts_page_params(query)?,
+                        overlay_domain,
                     )
                     .await?
                 }
@@ -904,7 +934,8 @@ impl Scanner {
                 self.fts_page_params(query)?
             };
             filter_plan.make_refine_only();
-            self.fts(&ExprFilterPlan::default(), query, params).await
+            self.fts(&ExprFilterPlan::default(), query, params, overlay_domain)
+                .await
         }
     }
 
@@ -1429,9 +1460,15 @@ impl Scanner {
         filter_plan: &ExprFilterPlan,
         query: &FullTextSearchQuery,
         params: FtsSearchParams,
+        overlay_domain: MaskDomain,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let raw_query = &query.query;
         validate_fts_query_contract(raw_query)?;
+        let context = FtsPlanContext {
+            filter_plan,
+            overlay_domain,
+            external_mask: self.external_row_mask.as_ref(),
+        };
 
         // TODO: Could maybe walk the query here to find all the indices that will be
         // involved in the query to calculate a more accuarate required_fragments than
@@ -1464,7 +1501,7 @@ impl Scanner {
                     .plan_boolean_query(
                         boolean,
                         &params,
-                        filter_plan,
+                        context,
                         &prefilter_source,
                         granularity,
                         Some(minimum),
@@ -1500,7 +1537,7 @@ impl Scanner {
         // Data overlay masking blocks stale rows from indexed leaves and re-evaluates only those
         // rows from their current values on the flat-text path.
         let fts_exec = self
-            .plan_fts(query, &params, filter_plan, &prefilter_source)
+            .plan_fts(query, &params, context, &prefilter_source)
             .await?;
         Ok(fts_exec)
     }
@@ -1769,7 +1806,7 @@ impl Scanner {
         &self,
         query: &FtsQuery,
         params: &FtsSearchParams,
-        filter_plan: &ExprFilterPlan,
+        context: FtsPlanContext<'_>,
         prefilter_source: &PreFilterSource,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let document_granularity = self.fts_document_granularity(query)?;
@@ -1779,7 +1816,7 @@ impl Scanner {
                 .plan_compound_scorer(
                     query,
                     params,
-                    filter_plan,
+                    context.filter_plan,
                     prefilter_source,
                     document_granularity,
                 )
@@ -1792,11 +1829,11 @@ impl Scanner {
         // shapes retain the exact DataFusion fallback.
         let plan: Arc<dyn ExecutionPlan> = match query {
             FtsQuery::Match(query) => {
-                self.plan_match_query(query, params, filter_plan, prefilter_source)
+                self.plan_match_query(query, params, context, prefilter_source)
                     .await?
             }
             FtsQuery::Phrase(query) => {
-                self.plan_phrase_query(query, params, filter_plan, prefilter_source)
+                self.plan_phrase_query(query, params, context, prefilter_source)
                     .await?
             }
 
@@ -1811,13 +1848,13 @@ impl Scanner {
                 let positive_exec = Box::pin(self.plan_fts(
                     &query.positive,
                     &unlimited_params,
-                    filter_plan,
+                    context,
                     &prefilter_sources[0],
                 ));
                 let negative_exec = Box::pin(self.plan_fts(
                     &query.negative,
                     &unlimited_params,
-                    filter_plan,
+                    context,
                     &prefilter_sources[1],
                 ));
                 let (positive_exec, negative_exec) =
@@ -1855,7 +1892,7 @@ impl Scanner {
                                         .plan_compound_scorer(
                                             &child_query,
                                             params,
-                                            filter_plan,
+                                            context.filter_plan,
                                             field_prefilter_source,
                                             document_granularity,
                                         )
@@ -1868,7 +1905,7 @@ impl Scanner {
                                 self.plan_match_query(
                                     match_query,
                                     unlimited_params,
-                                    filter_plan,
+                                    context,
                                     field_prefilter_source,
                                 )
                                 .await
@@ -1915,14 +1952,14 @@ impl Scanner {
                 Arc::new(SortExec::new(sort_exprs.into(), fts_node).with_fetch(params.limit))
             }
             FtsQuery::CombinedFields(query) => {
-                self.plan_combined_fields_query(query, params, filter_plan, prefilter_source)
+                self.plan_combined_fields_query(query, params, context, prefilter_source)
                     .await?
             }
             FtsQuery::Boolean(query) => {
                 self.plan_boolean_query(
                     query,
                     params,
-                    filter_plan,
+                    context,
                     prefilter_source,
                     document_granularity,
                     None,
@@ -1938,7 +1975,7 @@ impl Scanner {
         &self,
         query: &BooleanQuery,
         params: &FtsSearchParams,
-        filter_plan: &ExprFilterPlan,
+        context: FtsPlanContext<'_>,
         prefilter_source: &PreFilterSource,
         document_granularity: DocumentGranularity,
         minimum_should_match: Option<usize>,
@@ -1958,37 +1995,22 @@ impl Scanner {
         let mut should = Vec::with_capacity(query.should.len());
         for (subquery, prefilter_source) in query.should.iter().zip(prefilter_sources.by_ref()) {
             should.push(
-                Box::pin(self.plan_fts(
-                    subquery,
-                    &unlimited_params,
-                    filter_plan,
-                    &prefilter_source,
-                ))
-                .await?,
+                Box::pin(self.plan_fts(subquery, &unlimited_params, context, &prefilter_source))
+                    .await?,
             );
         }
         let mut must = Vec::with_capacity(query.must.len());
         for (subquery, prefilter_source) in query.must.iter().zip(prefilter_sources.by_ref()) {
             must.push(
-                Box::pin(self.plan_fts(
-                    subquery,
-                    &unlimited_params,
-                    filter_plan,
-                    &prefilter_source,
-                ))
-                .await?,
+                Box::pin(self.plan_fts(subquery, &unlimited_params, context, &prefilter_source))
+                    .await?,
             );
         }
         let mut must_not = Vec::with_capacity(query.must_not.len());
         for (subquery, prefilter_source) in query.must_not.iter().zip(prefilter_sources) {
             must_not.push(
-                Box::pin(self.plan_fts(
-                    subquery,
-                    &unlimited_params,
-                    filter_plan,
-                    &prefilter_source,
-                ))
-                .await?,
+                Box::pin(self.plan_fts(subquery, &unlimited_params, context, &prefilter_source))
+                    .await?,
             );
         }
 
@@ -2041,9 +2063,10 @@ impl Scanner {
         &self,
         query: &PhraseQuery,
         params: &FtsSearchParams,
-        filter_plan: &ExprFilterPlan,
+        context: FtsPlanContext<'_>,
         prefilter_source: &PreFilterSource,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let filter_plan = context.filter_plan;
         let column = query.column.clone().ok_or(Error::invalid_input(
             "the column must be specified in the query".to_string(),
         ))?;
@@ -2126,7 +2149,6 @@ impl Scanner {
                         return Self::combine_fts_leaf_plans(None, Some(flat_phrase_plan), params);
                     }
                 };
-                let overlay_block = stale_rows.block_mask().await?;
                 let segments = match preset_segments {
                     Some(segments) => segments,
                     None => self
@@ -2159,13 +2181,10 @@ impl Scanner {
                 if let Some(index_name) = self.fts_index_name() {
                     phrase_exec = phrase_exec.with_index_name(index_name)?;
                 }
-                if let Some(overlay_block) = overlay_block {
-                    phrase_exec = phrase_exec.with_overlay_block(overlay_block);
-                }
                 if let Some(shared_scorer) = &shared_scorer {
                     phrase_exec = phrase_exec.with_shared_scorer(shared_scorer.clone());
                 }
-                phrase_exec = phrase_exec.with_external_mask(self.external_row_mask.clone());
+                phrase_exec = phrase_exec.with_masks(context.masks(&stale_rows).await?);
                 let phrase_plan = Some(Arc::new(phrase_exec) as Arc<dyn ExecutionPlan>);
                 let flat_phrase_plan = if has_flat_path {
                     Some(
@@ -2403,9 +2422,10 @@ impl Scanner {
         &self,
         query: &MatchQuery,
         params: &FtsSearchParams,
-        filter_plan: &ExprFilterPlan,
+        context: FtsPlanContext<'_>,
         prefilter_source: &PreFilterSource,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let filter_plan = context.filter_plan;
         let column = query
             .column
             .as_ref()
@@ -2527,7 +2547,6 @@ impl Scanner {
                         return Self::combine_fts_leaf_plans(None, Some(flat_match_plan), params);
                     }
                 };
-                let overlay_block = stale_rows.block_mask().await?;
                 let flat_fragments = if is_fuzzy {
                     all_unindexed
                 } else {
@@ -2558,13 +2577,10 @@ impl Scanner {
                 if let Some(index_name) = self.fts_index_name() {
                     match_exec = match_exec.with_index_name(index_name)?;
                 }
-                if let Some(overlay_block) = overlay_block {
-                    match_exec = match_exec.with_overlay_block(overlay_block);
-                }
                 if let Some(shared_scorer) = &shared_scorer {
                     match_exec = match_exec.with_shared_scorer(shared_scorer.clone());
                 }
-                match_exec = match_exec.with_external_mask(self.external_row_mask.clone());
+                match_exec = match_exec.with_masks(context.masks(&stale_rows).await?);
                 let match_plan = Some(Arc::new(match_exec) as Arc<dyn ExecutionPlan>);
                 let flat_match_plan = if has_flat_path {
                     let flat_filter = if is_fuzzy {
@@ -2915,9 +2931,10 @@ impl Scanner {
         &self,
         query: &CombinedFieldsQuery,
         params: &FtsSearchParams,
-        filter_plan: &ExprFilterPlan,
+        context: FtsPlanContext<'_>,
         prefilter_source: &PreFilterSource,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        let filter_plan = context.filter_plan;
         let target_fragments: &[Fragment] = self
             .fragments
             .as_deref()
@@ -3020,7 +3037,7 @@ impl Scanner {
         // A stale row in a fragment the flat side reads whole is already read there.
         stale_addresses.retain(|fragment_id, _| !uncovered.contains(*fragment_id));
         let stale_rows = IndexVisibility::from_physical_rows(self.dataset.clone(), stale_addresses);
-        let overlay_block = stale_rows.block_mask().await?;
+        let masks = context.masks(&stale_rows).await?;
 
         let uncovered_fragments: Vec<Fragment> = corpus_fragments
             .iter()
@@ -3056,15 +3073,12 @@ impl Scanner {
                 params.clone(),
                 prefilter_source.clone(),
             )
-            .with_external_mask(self.external_row_mask.clone());
+            .with_masks(masks.clone());
             if let Some(index_name) = self.fts_index_name() {
                 exec = exec.with_index_name(index_name)?;
             }
             if let Some(covered) = covered {
                 exec = exec.with_covered_fragments(covered);
-            }
-            if let Some(overlay_block) = overlay_block.clone() {
-                exec = exec.with_overlay_block(overlay_block);
             }
             if let Some(shared_scorer) = shared_scorer {
                 exec = exec.with_shared_scorer(shared_scorer);
@@ -3370,6 +3384,7 @@ impl Scanner {
         &self,
         input: Arc<dyn ExecutionPlan>,
         q: &FullTextSearchQuery,
+        overlay_domain: MaskDomain,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let fts_query = &q.query;
 
@@ -3443,7 +3458,9 @@ impl Scanner {
             }
             _ => {
                 let default_filter = ExprFilterPlan::default();
-                let fts_plan = self.fts(&default_filter, q, q.params()).await?;
+                let fts_plan = self
+                    .fts(&default_filter, q, q.params(), overlay_domain)
+                    .await?;
 
                 // An FTS plan identifies its hits by row address, so the vector
                 // candidates it re-ranks have to carry one to join on. A vector
@@ -3596,6 +3613,7 @@ mod tests {
     use arrow_array::RecordBatchIterator;
     use arrow_array::cast::AsArray;
     use futures::TryStreamExt;
+    use lance_core::utils::address::RowAddress;
     use lance_index::IndexType;
     use lance_index::scalar::InvertedIndexParams;
     use lance_index::scalar::inverted::query::{
@@ -3609,6 +3627,50 @@ mod tests {
     use crate::io::exec::fts::search_after::{
         last_indexed_search_after_stats_for_column, reset_indexed_search_after_stats_for_column,
     };
+
+    #[tokio::test]
+    async fn test_fts_overlay_and_external_mask_domains() {
+        let batch = arrow_array::record_batch!(("text", Utf8, ["a", "b", "c", "d"])).unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let stale = IndexVisibility::from_physical_rows(
+            Arc::new(dataset),
+            HashMap::from([(1, RoaringBitmap::from_iter([0]))]),
+        );
+        let external = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([2])));
+        let native = FtsPlanContext {
+            filter_plan: &ExprFilterPlan::default(),
+            overlay_domain: MaskDomain::RowAddress,
+            external_mask: Some(&external),
+        };
+        let masks = native.masks(&stale).await.unwrap();
+        let block = masks.overlay_block.unwrap();
+        assert_eq!(block.domain, MaskDomain::RowAddress);
+        let address = RowAddress::new_from_parts(1, 0).into();
+        assert!(!block.mask.selected(address));
+        assert!(block.mask.selected(2));
+        let candidates = masks.external_mask.unwrap();
+        assert_eq!(candidates.domain, MaskDomain::RowId);
+        assert!(Arc::ptr_eq(&candidates.mask, &external));
+
+        let exported = FtsPlanContext {
+            overlay_domain: MaskDomain::RowId,
+            ..native
+        };
+        let masks = exported.masks(&stale).await.unwrap();
+        let block = masks.row_id_overlay_block().unwrap();
+        assert!(!block.selected(2));
+        assert!(block.selected(address));
+    }
 
     #[test]
     fn test_page_search_limit_rejects_overflow() {

@@ -521,7 +521,10 @@ async fn test_with_backend_wrappers_wraps_base_store_params() {
     let _ = existing_tracker.incremental_stats();
     let _ = request_tracker.incremental_stats();
 
-    base_store.read_range(&base_location, 0..1).await.unwrap();
+    base_store
+        .read_range_raw(&base_location, 0..1)
+        .await
+        .unwrap();
 
     assert!(existing_tracker.incremental_stats().read_iops > 0);
     assert!(request_tracker.incremental_stats().read_iops > 0);
@@ -582,7 +585,7 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
         .join("data")
         .join("probe.lance");
     base_store.put(&probe, b"hello").await.unwrap();
-    let read = base_store.read_range(&probe, 0..5).await.unwrap();
+    let read = base_store.read_range_raw(&probe, 0..5).await.unwrap();
     assert_eq!(read.as_ref(), b"hello");
 }
 
@@ -2855,7 +2858,7 @@ async fn test_deep_clone(
     let mut copied_bytes = 0;
     for prefix in ["data", "_indices", "_deletions"] {
         let root = dst_root.clone().join(prefix);
-        let mut files = store.read_dir_all(&root, None);
+        let mut files = store.list(Some(&root));
         while let Some(meta) = files.next().await.transpose().unwrap() {
             copied_bytes += meta.size;
         }
@@ -3016,7 +3019,7 @@ async fn test_deep_clone_copies_blob_v2_sidecars(#[values(false, true)] managed_
     let mut copied_bytes = 0;
     for prefix in ["data", "_indices", "_blobs"] {
         let root = cloned.table_state.base.clone().join(prefix);
-        let mut files = cloned.table_state.storage.read_dir_all(&root, None);
+        let mut files = cloned.table_state.storage.list(Some(&root));
         while let Some(meta) = files.next().await.transpose().unwrap() {
             copied_files += 1;
             copied_bytes += meta.size;
@@ -4123,7 +4126,7 @@ async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
 async fn count_files(store: &Storage, root: &Path, prefix: &str) -> usize {
     use futures::StreamExt;
     let dir = root.clone().join(prefix);
-    let mut stream = store.read_dir_all(&dir, None);
+    let mut stream = store.list(Some(&dir));
     let mut count: usize = 0;
     while stream.next().await.transpose().unwrap().is_some() {
         count += 1;

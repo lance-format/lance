@@ -1367,6 +1367,12 @@ pub enum OnMissing {
 /// A trait for something that we can project fields from.
 pub trait Projectable: Debug + Send + Sync {
     fn schema(&self) -> &Schema;
+
+    /// Whether scalar list predicates may automatically read only their needed
+    /// element fields. Sources that merge whole list values must opt out.
+    fn supports_list_element_pruning(&self) -> bool {
+        true
+    }
 }
 
 impl Projectable for Schema {
@@ -1563,6 +1569,11 @@ impl Projection {
     pub fn full(base: Arc<dyn Projectable>) -> Self {
         let schema = base.schema().clone();
         Self::empty(base).union_schema(&schema)
+    }
+
+    /// The source the projection selects from.
+    pub fn base(&self) -> &dyn Projectable {
+        self.base.as_ref()
     }
 
     /// The schema the projection selects from

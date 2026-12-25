@@ -33,7 +33,7 @@ from .lance import (
     _ShardWriter,
 )
 from .query import FullTextQuery
-from .types import _coerce_reader
+from .types import _coerce_reader, _rebase_nested_structs
 
 if TYPE_CHECKING:
     from .dataset import LanceDataset
@@ -114,7 +114,7 @@ def evaluate_sharding_spec(
     if not isinstance(batch, pa.RecordBatch):
         raise TypeError(f"Expected pyarrow.RecordBatch, got {type(batch)!r}")
     return _evaluate_sharding_spec(
-        batch,
+        _rebase_nested_structs(batch),
         _sharding_spec_to_dict(spec),
         schema,
     )
@@ -442,8 +442,7 @@ class LsmScanner:
     its active and frozen MemTables), `LsmScanner.latest` (every flushed SSTable) or
     `LsmScanner.from_snapshots` (the given SSTables).
 
-    The builder methods (`project`, `filter`, `full_text_search`, `order_by`, `limit`)
-    return ``self`` for chaining.
+    The builder methods return ``self`` for chaining.
 
     Examples
     --------
@@ -513,7 +512,7 @@ class LsmScanner:
         choice. Include a unique final key for deterministic ordering of ties.
 
         This replaces any previous ordering. Pass ``None`` or an empty iterable
-        to clear it. Ordering cannot be combined with a full-text search.
+        to clear it. Ordering cannot be combined with vector or full-text search.
 
         Raises
         ------
@@ -530,6 +529,37 @@ class LsmScanner:
             table = page.limit(10, offset=5).to_table()
         """
         self._raw = self._raw.order_by(_normalize_orderings(orderings))
+        return self
+
+    def nearest(
+        self, column: str, q: pa.Array, k: int = 10, *, metric: Optional[str] = None
+    ) -> "LsmScanner":
+        """Find the nearest neighbors across this scanner's LSM sources.
+
+        Results are ordered by ascending ``_distance`` among the visible rows
+        that satisfy the scanner's filter. With an offset, the scanner skips
+        that many neighbors before returning up to ``k`` rows.
+
+        Parameters
+        ----------
+        column : str
+            Name of the fixed-size-list vector column.
+        q : pa.Array
+            One query vector with the column's dimension. Use a flat Float32
+            array, or a Float16 array for a Float16 column.
+        k : int, optional
+            Maximum number of neighbors to return. Must be positive.
+        metric : str, optional
+            Distance metric, such as ``"l2"`` (default), ``"cosine"``, or ``"dot"``.
+
+        Examples
+        --------
+        ::
+
+            query = pa.array([0.0, 1.0], type=pa.float32())
+            hits = writer.lsm_scanner().nearest("vector", query, k=5).to_table()
+        """
+        self._raw = self._raw.nearest(column, q, k, metric=metric)
         return self
 
     def full_text_search(self, query: FullTextQuery) -> "LsmScanner":

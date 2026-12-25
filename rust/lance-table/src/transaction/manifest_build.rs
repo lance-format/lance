@@ -342,6 +342,38 @@ impl Transaction {
         tx_path: &str,
         current_manifest: &Manifest,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        let location = commit_handler
+            .resolve_version_location(base_path, version, storage)
+            .await?;
+        let manifest = read_manifest(storage, &location.path, location.size).await?;
+        ensure_can_read_manifest(&manifest)?;
+        ensure_can_write_manifest(&manifest)?;
+        let indices = read_manifest_indexes(storage, &location, &manifest).await?;
+        Self::restore_loaded_manifest(
+            storage,
+            commit_handler,
+            base_path,
+            (manifest, indices),
+            config,
+            tx_path,
+            current_manifest,
+        )
+        .await
+    }
+
+    /// Restore a manifest and its indices read together by the commit runtime.
+    /// Consume that snapshot directly so a second lookup cannot change the source.
+    #[doc(hidden)]
+    pub async fn restore_loaded_manifest(
+        storage: &Storage,
+        commit_handler: &dyn CommitHandler,
+        base_path: &Path,
+        (mut manifest, indices): (Manifest, Vec<IndexMetadata>),
+        config: &ManifestBuildConfig,
+        tx_path: &str,
+        current_manifest: &Manifest,
+    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        let version = manifest.version;
         // Restore dispatches separately from the prepared build path, and it
         // has no use for a definitions list: ignoring one silently would lose
         // the caller's input.
@@ -350,10 +382,6 @@ impl Transaction {
                 "a complete clustering definitions list can only be committed with UpdateConfig",
             ));
         }
-        let location = commit_handler
-            .resolve_version_location(base_path, version, storage)
-            .await?;
-        let mut manifest = read_manifest(storage, &location.path, location.size).await?;
         // This read bypasses Dataset's feature gates. Refuse unsupported target
         // manifests before apply_feature_flags can clear their unknown bits and
         // republish the referenced files as legacy-compatible.
@@ -369,7 +397,6 @@ impl Transaction {
         }
         manifest.set_timestamp(config.timestamp_nanos().unwrap_or(0));
         manifest.transaction_file = (!tx_path.is_empty()).then(|| tx_path.to_string());
-        let indices = read_manifest_indexes(storage, &location, &manifest).await?;
         validate_flags(&manifest, &indices)?;
         Self::refuse_mem_wal_restore(
             storage,

@@ -857,33 +857,73 @@ state.
 A group with no limits gets one split per nonempty fragment. Omitting
 all four index-specific limits preserves the original split boundaries.
 
-### Scan splits from a partial table state in Rust
+### Scan splits from a partial table state
 
 A worker that opens the dataset reads the full manifest, which grows with
-the number of fragments. The experimental
-`Dataset::serialize_partial_state` encodes only the fragments a split
-names. A worker passes the bytes to `scan_partial_state` with a
-`DatasetBuilder` for the URI and storage options and gets a stream.
+the number of fragments. The experimental `serialize_partial_state`
+encodes only the fragments a split names. A worker passes the bytes to
+`scan_partial_state` with the table URI, its storage options, and the
+columns and filter of the planning scan.
 
-```rust
-use lance::dataset::builder::DatasetBuilder;
-use lance::dataset::scanner::scan_partial_state;
+=== "Python"
 
-// On the coordinator:
-let state: Vec<u8> = ds.serialize_partial_state(&split)?;
+    `lance.scan_partial_state` takes the storage arguments of
+    `lance.dataset` and the read options of `LanceDataset.scanner`, and
+    returns a `pyarrow.RecordBatchReader`.
 
-// On a worker:
-let stream = scan_partial_state(
-    DatasetBuilder::from_uri(uri).with_storage_options(options),
-    &state,
-    &["image"],
-    Some("label = 2"),
-)
-.await?;
-```
+    ```python
+    import lance
 
-The worker sends no request for the manifest file. Any version, branch or
-tag on the builder is replaced by the encoded snapshot. Filters use no
+    # On the coordinator:
+    state: bytes = ds.serialize_partial_state(split)
+
+    # On a worker:
+    reader = lance.scan_partial_state(
+        uri, state, ["image"], "label = 2", storage_options=options, batch_size=1024
+    )
+    ```
+
+=== "Rust"
+
+    `scan_partial_state` takes a `DatasetBuilder` for the URI and storage
+    options and returns a stream. Any version, branch or tag on the builder
+    is replaced by the encoded snapshot.
+
+    ```rust
+    use lance::dataset::builder::DatasetBuilder;
+    use lance::dataset::scanner::scan_partial_state;
+
+    // On the coordinator:
+    let state: Vec<u8> = ds.serialize_partial_state(&split)?;
+
+    // On a worker:
+    let stream = scan_partial_state(
+        DatasetBuilder::from_uri(uri).with_storage_options(options),
+        &state,
+        &["image"],
+        Some("label = 2"),
+    )
+    .await?;
+    ```
+
+    To set read options, pass `PartialScanOptions` to
+    `scan_partial_state_with_options`.
+
+    ```rust
+    use lance::dataset::scanner::{PartialScanOptions, scan_partial_state_with_options};
+
+    let read_options = PartialScanOptions { batch_size: Some(1024), ..Default::default() };
+    let stream = scan_partial_state_with_options(
+        DatasetBuilder::from_uri(uri).with_storage_options(options),
+        &state,
+        &["image"],
+        Some("label = 2"),
+        &read_options,
+    )
+    .await?;
+    ```
+
+The worker sends no request for the manifest file. Filters use no
 scalar indices, the session caches are neither read nor filled, and
 `_rowoffset` is rejected.
 The bytes are not a stable format: use them only with the same Lance
@@ -893,6 +933,11 @@ storage are rejected, and the fragment slice restrictions above apply.
 snapshot. It also rejects a slice that ends past its fragment when the
 manifest has a trusted physical row count for it, which needs a writer
 version; otherwise the worker does.
+
+The batch size, readahead, I/O buffer, late materialization and
+statistics callback are never encoded in the bytes, so workers can read
+the same state with different settings. Late materialization columns are
+named and resolved against the encoded snapshot.
 
 ### Aggregate scan splits in Rust
 
@@ -1398,6 +1443,12 @@ immutable functions, so functions such as `now()` and `random()` are rejected.
 The result follows SQL three-valued logic: NULL for a null list, TRUE if the
 predicate is TRUE on some element, otherwise NULL if it is NULL on some element,
 otherwise FALSE. An empty list is FALSE.
+
+When simple predicates refer directly to scalar fields of a top-level
+list of structs, `any_element` and `count_elements` can read only the required
+children if the scan does not otherwise need the full list. Predicates over
+packed structs, other expressions, and snapshots with data overlays continue
+to read the list value normally.
 
 The same filter can be written as a lambda, which needs no quoting:
 

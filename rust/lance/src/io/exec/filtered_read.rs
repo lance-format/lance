@@ -1750,7 +1750,7 @@ impl FilteredReadStream {
 pub(crate) fn filter_read_columns(filter: &Expr, projection: &Projection) -> Vec<String> {
     let null_checked = null_check_only_columns(filter);
     let schema = projection.base_schema();
-    Planner::column_names_in_expr(filter)
+    Planner::read_columns_in_expr(filter, projection.base())
         .into_iter()
         .map(|column| {
             if !null_checked.contains(&column) {

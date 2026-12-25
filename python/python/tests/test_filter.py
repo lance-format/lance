@@ -659,6 +659,99 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
     assert ds.to_table()["id"].to_pylist() == [12]
 
 
+def _tensor_array(values):
+    storage = pa.array(values, pa.list_(pa.float32(), 2))
+    return pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(pa.float32(), (2,)), storage
+    )
+
+
+# Columns of types that Lance binds as a placeholder, with a null in row 1.
+_PLACEHOLDER_COLUMNS = [
+    pytest.param(
+        pa.array(
+            [[1.0, 2.0], None, [None, None], [3.0, 4.0]], pa.list_(pa.float32(), 2)
+        ),
+        id="fixed_size_list",
+    ),
+    pytest.param(
+        pa.array([["a"], None, [], [None]], pa.large_list(pa.large_string())),
+        id="large_list",
+    ),
+    pytest.param(
+        pa.array([timedelta(1), None, timedelta(0), timedelta(2)], pa.duration("us")),
+        id="duration",
+    ),
+    pytest.param(pa.array([1, None, 0, 2], pa.time64("us")), id="time64_us"),
+    pytest.param(
+        pa.array([Decimal(1), None, Decimal(0), Decimal(2)], pa.decimal256(40, 0)),
+        id="decimal256",
+    ),
+    pytest.param(
+        _tensor_array([[1.0, 2.0], None, [0.0, 0.0], [3.0, 4.0]]), id="tensor"
+    ),
+]
+
+
+@pytest.mark.parametrize("column", _PLACEHOLDER_COLUMNS)
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("col").is_null(), id="is_null"),
+        pytest.param(pc.field("col").is_valid(), id="is_valid"),
+        pytest.param(
+            ~pc.field("col").is_null() & (pc.field("id") > 0), id="two_columns"
+        ),
+        pytest.param(pc.field("s", "col").is_null(), id="struct_field"),
+        pytest.param(pc.field("id") > 1, id="other_column"),
+    ],
+)
+@pytest.mark.parametrize("list_of_struct", [False, True])
+def test_pyarrow_null_check_on_unsupported_substrait_type(
+    tmp_path, column, expr, list_of_struct
+):
+    """A null check does not read the values, so it works on columns whose type
+    cannot round-trip through substrait, such as embeddings and Polars lists."""
+    table = pa.table(
+        {
+            "col": column,
+            "s": pa.StructArray.from_arrays([column, pa.array(range(4))], ["col", "n"]),
+            "id": range(4),
+        }
+    )
+    if list_of_struct:
+        # Lance matches the bound types with the stored ones when PyArrow leaves
+        # out names, as it does below a list.
+        table = table.append_column("items", pa.array([[{"x": 1}], [], None, [None]]))
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < 4
+    assert ds.to_table(filter=expr)["id"].to_pylist() == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+    ds.delete(expr)
+    kept = [i for i in range(4) if i not in expected]
+    assert ds.to_table()["id"].to_pylist() == kept
+
+
+@pytest.mark.parametrize("column", _PLACEHOLDER_COLUMNS)
+def test_pyarrow_filter_rejects_unsupported_substrait_type(tmp_path, column):
+    """Only the nulls of these columns can be checked. Filters that Lance would
+    evaluate differently from PyArrow are rejected with the null check too."""
+    table = pa.table({"col": column, "other": column, "score": [float("nan")] * 4})
+    ds = lance.write_dataset(table, tmp_path)
+    col = pc.field("col")
+    for expr in [
+        col == column[0],
+        col != pc.field("other"),
+        col.is_valid() & (pc.field("score") > 1.0),
+        pc.if_else(pc.field("score") > 1.0, col, pc.field("other")).is_null(),
+    ]:
+        with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+            ds.delete(expr)
+    assert ds.count_rows() == 4
+
+
 _NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)
 
 
@@ -932,6 +1025,9 @@ def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
             "large_raw": pa.array(raw, pa.large_binary()).dictionary_encode(),
             "s": pa.array([{"tag": v} for v in tags], pa.struct([("tag", tag_type)])),
             "score": [None, float("nan"), 1.0, 2.0, None, 3.0],
+            # PyArrow leaves out the names below a list, so Lance has to match the
+            # bound types with the stored ones to complete them.
+            "items": pa.array([[{"x": 1}]] * len(tags)),
         }
     )
     ds = lance.write_dataset(table, tmp_path, max_rows_per_file=4)

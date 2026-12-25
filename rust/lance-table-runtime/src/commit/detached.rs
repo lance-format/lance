@@ -143,14 +143,14 @@ async fn do_commit_detached_transaction(
                 build_config_for_attempt(dataset, transaction, build_config, hooks).await?;
             let (mut manifest, mut indices) = match transaction.operation {
                 Operation::Restore { version } => {
-                    Transaction::restore_old_manifest(
+                    super::transactions::restore_manifest(
+                        dataset,
+                        dataset,
                         storage,
                         commit_handler,
-                        &dataset.state.base,
                         version,
                         &attempt_build_config,
                         &transaction_file,
-                        &dataset.manifest,
                     )
                     .await?
                 }

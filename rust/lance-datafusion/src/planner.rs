@@ -1683,12 +1683,37 @@ impl Planner {
     }
 
     /// Create a [`PhysicalExpr`] using the caller's DataFusion session.
+    ///
+    /// A session behind the DataFusion FFI receives the expression by function
+    /// name, so it cannot plan functions it has not registered, such as the
+    /// ones [`Self::optimize_expr`] adds to compare floats. Such expressions are
+    /// planned here with the session's execution properties and configuration.
     pub fn create_physical_expr_with_session(
         &self,
         expr: &Expr,
         session: &dyn Session,
     ) -> Result<Arc<dyn PhysicalExpr>> {
         let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let functions = session.scalar_functions();
+        let has_unregistered_function = expr.exists(|expr| {
+            Ok(matches!(
+                expr,
+                Expr::ScalarFunction(function) if !functions.contains_key(function.name())
+            ))
+        })?;
+        if has_unregistered_function {
+            // A session behind the FFI returns default execution properties, so
+            // take the configuration (such as the time zone) from the session
+            // itself; the other functions in the filter must see it too.
+            let mut props = session.execution_props().clone();
+            props.config_options = Some(Arc::new(session.config_options().clone()));
+            return Ok(datafusion::physical_expr::create_physical_expr(
+                expr,
+                &df_schema,
+                &props,
+                &PhysicalPlanningContext::default(),
+            )?);
+        }
         Ok(session.create_physical_expr(expr.clone(), &df_schema)?)
     }
 
@@ -1700,6 +1725,15 @@ impl Planner {
     /// as dotted paths (x.y.z)
     pub fn column_names_in_expr(expr: &Expr) -> Vec<String> {
         lance_datafusion_exec::expr::column_names_in_expr(expr)
+    }
+
+    /// Collect the physical read dependencies, narrowing list predicates to
+    /// their required element fields when doing so preserves the expression.
+    pub fn read_columns_in_expr(
+        expr: &Expr,
+        base: &dyn lance_core::datatypes::Projectable,
+    ) -> Vec<String> {
+        crate::udf::read_columns_in_expr(expr, base)
     }
 }
 

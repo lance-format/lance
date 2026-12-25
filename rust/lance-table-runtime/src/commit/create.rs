@@ -61,7 +61,7 @@ async fn mint_mem_wal_dir_id(
         }
         let prefix = base_path.clone().join(mem_wal_dir_name(&dir_id));
         let first = store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .next()
             .await
             .transpose()

@@ -684,6 +684,21 @@ impl Quantization for ProductQuantizer {
     type Metadata = ProductQuantizationMetadata;
     type Storage = ProductQuantizationStorage;
 
+    fn prepare_build(
+        params: Arc<Self::BuildParams>,
+    ) -> Result<impl FnOnce(&dyn Array, DistanceType) -> Result<Self> + Send + 'static> {
+        // Supplied codebooks skip training and its admission check, as in `build`.
+        let context = params
+            .codebook
+            .is_none()
+            .then(builder::PQTrainingContext::new)
+            .transpose()?;
+        Ok(move |data: &dyn Array, distance_type| match context {
+            Some(context) => params.build_prepared(data, distance_type, context),
+            None => Self::build(data, distance_type, &params),
+        })
+    }
+
     fn build(
         data: &dyn Array,
         distance_type: DistanceType,
