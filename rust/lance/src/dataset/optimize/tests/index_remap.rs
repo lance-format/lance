@@ -2153,6 +2153,103 @@ async fn test_concurrent_drop_index_and_compact_files(
     assert_eq!(dataset.count_rows(None).await.unwrap(), 40);
 }
 
+/// A branch or shallow clone reads a legacy IVF_PQ index from the base it
+/// inherited it from. Compaction remaps that index, so it has to read the old
+/// file from the same base instead of the derived dataset's own directory.
+#[rstest]
+#[case::branch(false)]
+#[case::shallow_clone(true)]
+#[tokio::test]
+async fn test_compact_inherited_legacy_ivf_pq_index(#[case] shallow_clone: bool) {
+    async fn knn_ids(dataset: &Dataset, query: &Float32Array, use_index: bool) -> Vec<i32> {
+        let mut scanner = dataset.scan();
+        scanner
+            .nearest("vec", query, 10)
+            .unwrap()
+            .minimum_nprobes(2)
+            .refine(100)
+            .use_index(use_index);
+        scanner.project(&["id"]).unwrap();
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    let test_dir = TempStrDir::default();
+    let source_uri = format!("{}/source", test_dir.as_str());
+    let clone_uri = format!("{}/clone", test_dir.as_str());
+    let mut source = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .col(
+            "vec",
+            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(8)),
+        )
+        .into_dataset(
+            &source_uri,
+            FragmentCount::from(4),
+            // Enough rows to train PQ, so the index is built and not deferred.
+            FragmentRowCount::from(100),
+        )
+        .await
+        .unwrap();
+    let params = VectorIndexParams::with_ivf_pq_params(
+        DistanceType::L2,
+        small_ivf(),
+        PQBuildParams {
+            max_iters: 2,
+            num_sub_vectors: 2,
+            ..Default::default()
+        },
+    )
+    .version(crate::index::vector::IndexFileVersion::Legacy)
+    .clone();
+    source
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    let stats: serde_json::Value =
+        serde_json::from_str(&source.index_statistics("vec_idx").await.unwrap()).unwrap();
+    assert_eq!(stats["num_indexed_rows"], 400);
+
+    let version = source.manifest.version;
+    let mut derived = if shallow_clone {
+        source
+            .shallow_clone(&clone_uri, version, None)
+            .await
+            .unwrap()
+    } else {
+        source.create_branch("dev", version, None).await.unwrap()
+    };
+    derived.delete("id % 2 = 0").await.unwrap();
+    compact_files(&mut derived, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+
+    let reopened = if shallow_clone {
+        Dataset::open(&clone_uri).await.unwrap()
+    } else {
+        let source = Dataset::open(&source_uri).await.unwrap();
+        source.checkout_branch("dev").await.unwrap()
+    };
+    assert_eq!(reopened.count_deleted_rows().await.unwrap(), 0);
+    assert_eq!(reopened.count_rows(None).await.unwrap(), 200);
+    let query = Float32Array::from(vec![0.5; 8]);
+    let expected = knn_ids(&reopened, &query, false).await;
+    assert!(expected.iter().all(|id| id % 2 == 1));
+    assert_eq!(knn_ids(&reopened, &query, true).await, expected);
+    assert_eq!(
+        reopened.unindexed_fragments("vec_idx").await.unwrap().len(),
+        0
+    );
+}
+
 /// A branch or shallow clone cannot verify the coverage it inherits for a
 /// fragment holding rows updated before the index was built, so queries scan
 /// that fragment instead. Compaction must still move the index's postings: once
