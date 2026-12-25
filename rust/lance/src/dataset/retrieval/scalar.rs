@@ -540,8 +540,8 @@ async fn plan_assigned_scalar_filter(
     let has_refine_expr = plan.refine_expr.is_some();
 
     let scope = scope_fragments.map_or_else(
-        || dataset.table_state.fragment_bitmap.as_ref().clone(),
-        |scope| scope & dataset.table_state.fragment_bitmap.as_ref(),
+        || dataset.fragment_bitmap().as_ref().clone(),
+        |scope| scope & dataset.fragment_bitmap().as_ref(),
     );
     let fragments: Vec<Fragment> = dataset
         .fragments()

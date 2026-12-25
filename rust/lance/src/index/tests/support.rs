@@ -765,7 +765,7 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
             unreadable[0].fields = vec![lance_table::format::ROW_ID_FIELD_ID];
         }
     }
-    unreadable[0].fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    unreadable[0].fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {

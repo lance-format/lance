@@ -2772,6 +2772,9 @@ impl Scanner {
         if let Some(index_name) = self.fts_index_name() {
             flat_match_plan = flat_match_plan.with_index_name(index_name)?;
         }
+        if let Some(tokenizer_params) = self.flat_fts_params_for(&column)? {
+            flat_match_plan = flat_match_plan.with_tokenizer_params(tokenizer_params.clone());
+        }
         if let Some(shared_scorer) = shared_scorer {
             flat_match_plan = flat_match_plan.with_shared_scorer(shared_scorer);
         }

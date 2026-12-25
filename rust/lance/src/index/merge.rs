@@ -304,7 +304,7 @@ pub(super) async fn vector_merge_row_filters(
     let mut filters = Vec::with_capacity(segments.len());
     for segment in segments {
         let effective = segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Vector merge: segment {} is missing fragment coverage",
@@ -315,7 +315,7 @@ pub(super) async fn vector_merge_row_filters(
             RoaringBitmap::new()
         } else {
             segment
-                .deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .deleted_fragment_bitmap(dataset.fragment_bitmap())
                 .unwrap_or_default()
         };
         filters.push(

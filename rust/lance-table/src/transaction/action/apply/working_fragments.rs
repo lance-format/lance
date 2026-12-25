@@ -21,6 +21,7 @@ pub(super) struct WorkingFragments {
     base: Arc<Vec<Fragment>>,
     patched: BTreeMap<u64, Option<Arc<Fragment>>>,
     dropped_fields: Arc<BTreeSet<i32>>,
+    was_reset: bool,
 }
 
 impl WorkingFragments {
@@ -29,6 +30,7 @@ impl WorkingFragments {
             base: base_fragments_by_id(manifest)?,
             patched: BTreeMap::new(),
             dropped_fields: Default::default(),
+            was_reset: false,
         })
     }
 
@@ -53,6 +55,15 @@ impl WorkingFragments {
     #[cfg(test)]
     pub(super) fn patched_ids(&self) -> Vec<u64> {
         self.patched.keys().copied().collect()
+    }
+
+    /// Fragment ids touched by actions in this working set, or `None` when a
+    /// table reset or column drop may have affected fragments outside `patched`.
+    pub(super) fn changed_fragment_ids(&self) -> Option<Vec<u64>> {
+        if self.was_reset || !self.dropped_fields.is_empty() {
+            return None;
+        }
+        Some(self.patched.keys().copied().collect())
     }
 
     pub(super) fn contains(&self, fragment_id: u64) -> bool {
@@ -167,6 +178,7 @@ impl WorkingFragments {
         self.base = Arc::default();
         self.patched.clear();
         self.dropped_fields = Arc::default();
+        self.was_reset = true;
     }
 
     pub(super) fn build_fragments(&self, schema: &Schema) -> ApplyResult<Vec<Fragment>> {
@@ -337,9 +349,15 @@ mod tests {
         added_field, any_deletion_file, backed_manifest, frag_reuse,
     };
     use crate::transaction::action::{
-        Action, DropField, FieldRef, Ref, RemoveFragment, SetDeletionFile, UserStep,
+        Action, AddDataFile, AddField, AddFragment, AddFragmentParts, DropField, FieldRef, Ref,
+        RemoveFragment, ResetTable, SetDeletionFile, UserStep,
     };
     use crate::transaction::test_support::{default_build_config, overlay_with_field};
+    use lance_file::format::{MAJOR_VERSION, MINOR_VERSION};
+    use lance_io::storage::{Path, Storage};
+    use lance_io::traits::{WriteExt, Writer};
+    use std::collections::HashMap;
+    use std::num::NonZero;
 
     #[test]
     fn test_a_step_patches_only_the_fragments_it_touches_and_shares_the_rest() {
@@ -561,5 +579,181 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    async fn encode_manifest_bytes(manifest: &mut Manifest) -> Vec<u8> {
+        let store = Storage::memory();
+        let path = Path::from("manifest");
+        let mut writer = store.create(&path).await.unwrap();
+        let pos = crate::io::manifest::write_manifest(writer.as_mut(), manifest, None, None)
+            .await
+            .unwrap();
+        writer
+            .write_magics(pos, MAJOR_VERSION, MINOR_VERSION, crate::format::MAGIC)
+            .await
+            .unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+        store.read_one_all(&path).await.unwrap().to_vec()
+    }
+
+    async fn assert_staged_reuse(
+        mut base: Manifest,
+        steps: Vec<Vec<Action>>,
+        expected_ids: &[u64],
+        expected_cached: Option<&[u64]>,
+    ) {
+        for fragment in Arc::make_mut(&mut base.fragments).iter_mut() {
+            for file in fragment.files.iter_mut() {
+                file.file_size_bytes = lance_io::utils::CachedFileSize::new(1024);
+            }
+        }
+        encode_manifest_bytes(&mut base).await;
+        assert!(base.encoded_fragments().is_some());
+
+        let mut next = apply_steps(&base, steps).unwrap();
+        let ids: Vec<u64> = next.fragments.iter().map(|f| f.id).collect();
+        assert_eq!(ids, expected_ids);
+        let cached: Option<Vec<u64>> = next.encoded_fragments().map(|entries| {
+            next.fragments
+                .iter()
+                .zip(entries.iter())
+                .filter_map(|(f, c)| c.is_some().then_some(f.id))
+                .collect()
+        });
+        assert_eq!(cached.as_deref(), expected_cached);
+
+        let mut uncached = next.clone();
+        uncached.take_encoded_fragments();
+        assert_eq!(
+            encode_manifest_bytes(&mut next).await,
+            encode_manifest_bytes(&mut uncached).await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_staged_commits_reuse_unchanged_encoded_fragments_and_disable_on_drop_or_reset() {
+        let del_step = |upd: u64, rem: u64| {
+            vec![
+                Action::SetDeletionFile(
+                    SetDeletionFile::try_new_unchecked(
+                        Ref::Committed(upd),
+                        any_deletion_file(),
+                        None,
+                        true,
+                    )
+                    .unwrap(),
+                ),
+                Action::RemoveFragment(RemoveFragment::new(Ref::Committed(rem))),
+            ]
+        };
+
+        // 1. Staged append
+        assert_staged_reuse(
+            frag_reuse::table(3, false),
+            vec![whole_fragment(0)],
+            &[0, 1, 2, 3],
+            Some(&[0, 1, 2]),
+        )
+        .await;
+        // 2. Staged delete (partial + whole fragment)
+        assert_staged_reuse(
+            frag_reuse::table(3, false),
+            vec![del_step(1, 2)],
+            &[0, 1],
+            Some(&[0]),
+        )
+        .await;
+        // 3. Multi-step transaction (append + delete)
+        assert_staged_reuse(
+            frag_reuse::table(4, false),
+            vec![whole_fragment(0), del_step(1, 3)],
+            &[0, 1, 2, 4],
+            Some(&[0, 2]),
+        )
+        .await;
+        // 4. Tombstoned parent file cleaned by normalize_fragments invalidates only that fragment
+        let mut with_tombstone = frag_reuse::table(3, false);
+        Arc::make_mut(&mut with_tombstone.fragments)[1].add_file(
+            "dead.lance",
+            vec![TOMBSTONED_FIELD],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            NonZero::new(64),
+        );
+        assert_staged_reuse(
+            with_tombstone,
+            vec![whole_fragment(0)],
+            &[0, 1, 2, 3],
+            Some(&[0, 2]),
+        )
+        .await;
+        // 5. Dropped column disables reuse
+        let mut two_col = backed_manifest();
+        let mut extra = added_field("extra");
+        extra.id = 1;
+        two_col.schema.fields.push(extra);
+        let mk = |id: u64| {
+            let mut f = two_col.fragments[0].clone();
+            f.id = id;
+            f.files = vec![DataFile::new(
+                format!("data/{id}.lance"),
+                vec![0, 1],
+                vec![0, 1],
+                ConcreteFileVersion::V2_0,
+                NonZero::new(1024),
+                None,
+            )];
+            f
+        };
+        two_col.fragments = Arc::new(vec![mk(0), mk(1)]);
+        two_col.update_max_fragment_id();
+        assert_staged_reuse(
+            two_col,
+            vec![vec![Action::DropField(DropField::new(
+                FieldRef::Committed(1),
+            ))]],
+            &[0, 1],
+            None,
+        )
+        .await;
+        // 6. ResetTable (empty and with replacement fragment) disables reuse
+        let reset_prefix = || {
+            vec![
+                Action::ResetTable(ResetTable),
+                Action::AddField(AddField::new(0, added_field("id"))),
+            ]
+        };
+        assert_staged_reuse(frag_reuse::table(3, false), vec![reset_prefix()], &[], None).await;
+        let mut reset_add = reset_prefix();
+        reset_add.push(Action::AddFragment(AddFragment::new_unchecked(
+            AddFragmentParts {
+                id: Ref::Local(0),
+                physical_rows: 1,
+                row_id_meta: None,
+                last_updated_at_version_meta: None,
+                created_at_version_meta: None,
+                clustering_id: None,
+                metadata: Arc::new(HashMap::new()),
+                data_change: true,
+            },
+        )));
+        reset_add.push(Action::AddDataFile(
+            AddDataFile::try_new_unchecked(
+                Ref::Local(0),
+                DataFile::new(
+                    "reset.lance",
+                    vec![],
+                    vec![0],
+                    ConcreteFileVersion::V2_0,
+                    None,
+                    None,
+                ),
+                vec![FieldRef::Local(0)],
+                None,
+                true,
+            )
+            .unwrap(),
+        ));
+        assert_staged_reuse(frag_reuse::table(3, false), vec![reset_add], &[3], None).await;
     }
 }

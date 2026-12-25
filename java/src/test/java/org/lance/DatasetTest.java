@@ -88,6 +88,7 @@ import org.apache.arrow.vector.util.DictionaryUtility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -711,7 +712,40 @@ public class DatasetTest {
           assertEquals(2, published.getVersion());
           assertEquals(Map.of("qa", "passed"), published.getMetadata());
         }
+        try (TagSnapshot release = dataset.tags().observe("release")) {
+          assertThrows(UnsupportedOperationException.class, release::delete);
+          assertThrows(IllegalStateException.class, release::delete);
+          assertEquals(2, dataset.tags().getVersion("release"));
+        }
       }
+    }
+  }
+
+  @Test
+  void testObservedTagDeletion(@TempDir Path tempDir) {
+    String uri = tempDir.resolve("retirement").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = new TestUtils.SimpleTestDataset(allocator, uri).createEmptyDataset()) {
+      dataset.tags().create("release", 1);
+      TagSnapshot old;
+      try {
+        old = dataset.tags().observe("release");
+      } catch (UnsupportedOperationException unsupportedMount) {
+        assertEquals(1, dataset.tags().getVersion("release"));
+        return;
+      }
+      try (old) {
+        dataset.tags().replaceMetadata("release", Map.of("owner", "qa"));
+        RuntimeException error = assertThrows(RuntimeException.class, old::delete);
+        assertTrue(error.getMessage().contains("release changed"));
+        assertThrows(IllegalStateException.class, old::delete);
+      }
+      try (TagSnapshot current = dataset.tags().observe("release")) {
+        assertEquals(Map.of("owner", "qa"), current.getContents().getMetadata());
+        current.delete();
+        assertThrows(IllegalStateException.class, () -> current.update(Ref.ofMain(1)));
+      }
+      assertTrue(dataset.tags().list().isEmpty());
     }
   }
 
@@ -1477,6 +1511,40 @@ public class DatasetTest {
             }
           }
         }
+      }
+    }
+  }
+
+  @Test
+  void testMissingFragmentAndClosedDataset(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("missing_fragment").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        ArrowArrayStream source = ArrowArrayStream.allocateNew(allocator)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      Dataset written = testDataset.write(1, 5);
+      assertEquals(0, written.getFragment(0).getId());
+      for (Executable missing :
+          List.<Executable>of(() -> written.getFragment(7), () -> new Fragment(written, 7))) {
+        assertEquals(
+            "Fragment 7 does not exist",
+            assertThrows(NullPointerException.class, missing).getMessage());
+      }
+
+      written.close();
+      List<String> columns = List.of("id");
+      MergeInsertParams merge = new MergeInsertParams(columns);
+      for (Executable call :
+          List.<Executable>of(
+              () -> written.getFragment(0),
+              () -> written.take(List.of(0L), columns),
+              () -> written.takeRows(List.of(0L), columns),
+              () -> written.sample(1, columns, Optional.empty()),
+              () -> written.mergeInsert(merge, source),
+              () -> written.analyzeMergeInsert(merge, source))) {
+        assertEquals(
+            "Dataset is closed", assertThrows(IllegalArgumentException.class, call).getMessage());
       }
     }
   }

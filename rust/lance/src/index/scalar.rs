@@ -985,6 +985,41 @@ pub(super) async fn build_scalar_index(
     Ok(BuiltScalarIndex::from_created(created_index, &index_store))
 }
 
+async fn infer_inverted_index_details(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    blank: InvertedIndexDetails,
+) -> Result<InvertedIndexDetails> {
+    let key = crate::session::index_caches::ScalarIndexDetailsKey { uuid: &index.uuid };
+    let cached = match dataset
+        .table_state
+        .metadata_cache
+        .get_or_insert_with_key(key, || async {
+            let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+            let params =
+                InvertedIndex::load_inverted_training_params(&store, DocumentGranularity::Row)
+                    .await?;
+            let details = InvertedIndexDetails::try_from(&params)?;
+            Ok(ProstAny(Arc::new(prost_types::Any::from_msg(&details)?)))
+        })
+        .await
+    {
+        Ok(cached) => cached,
+        Err(err)
+            if err.is_not_found()
+                && index.fragment_bitmap.as_ref().is_some_and(|b| b.is_empty()) =>
+        {
+            return Ok(blank);
+        }
+        Err(err) => return Err(err),
+    };
+    let mut details = InvertedIndexDetails::decode(cached.0.value.as_slice())?;
+    details.posting_format_version = blank
+        .posting_format_version
+        .or(details.posting_format_version);
+    Ok(details)
+}
+
 /// Fetches the scalar index plugin for a given index metadata
 ///
 /// The fast path, on newer datasets, is just a plugin lookup by the type URL of the index details.
@@ -998,19 +1033,23 @@ pub async fn fetch_index_details(
 ) -> Result<Arc<prost_types::Any>> {
     let index_details = match index.index_details.as_ref() {
         Some(details) => details.clone(),
-        None => infer_scalar_index_details(dataset, column, index).await?,
+        None => Box::pin(infer_scalar_index_details(dataset, column, index)).await?,
     };
 
     if is_inverted_details_type(&index_details.type_url) {
-        let details =
+        let mut details =
             InvertedIndexDetails::decode(index_details.value.as_slice()).map_err(|err| {
                 Error::io(format!(
                     "failed to decode InvertedIndexDetails payload: {err}"
                 ))
             })?;
-        let had_posting_format_version = details.posting_format_version.is_some();
+        let is_blank = inverted::is_blank_inverted_details(&details);
+        let is_complete = !is_blank && details.posting_format_version.is_some();
+        if is_blank {
+            details = Box::pin(infer_inverted_index_details(dataset, index, details)).await?;
+        }
         let details = inverted::normalize_inverted_details(index, details)?;
-        if had_posting_format_version
+        if is_complete
             && index_details.type_url == <InvertedIndexDetails as prost::Name>::type_url()
         {
             return Ok(index_details);
@@ -2242,20 +2281,11 @@ pub(crate) async fn infer_scalar_index_details(
     };
 
     let index_details = if has_index_file(METADATA_FILE).await? {
-        // Try to infer inverted index details from metadata file to capture with_position and other params
-        // Fall back to defaults if anything goes wrong
-        let default_details = prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap();
-        let parse_params = async || {
-            let index_store = LanceIndexStore::from_dataset_for_existing(dataset, index)
-                .await
-                .ok()?;
-            let reader = index_store.open_index_file(METADATA_FILE).await.ok()?;
-            let params_str = reader.schema().metadata.get("params")?;
-            let params = ::serde_json::from_str::<InvertedIndexParams>(params_str).ok()?;
-            let details = InvertedIndexDetails::try_from(&params).ok()?;
-            Some(prost_types::Any::from_msg(&details).unwrap())
-        };
-        parse_params().await.unwrap_or(default_details)
+        // Fall back to defaults if metadata cannot be read.
+        let details = infer_inverted_index_details(dataset, index, InvertedIndexDetails::default())
+            .await
+            .unwrap_or_default();
+        prost_types::Any::from_msg(&details).unwrap()
     } else if has_index_file(INVERT_LIST_FILE).await? {
         prost_types::Any::from_msg(&InvertedIndexDetails::default()).unwrap()
     } else if let DataType::List(_) | DataType::LargeList(_) = col.data_type() {

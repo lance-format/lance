@@ -143,7 +143,7 @@ fn append_pre_reserved_existing_id_and_legacy_unsorted_or_duplicate_manifests() 
     assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
     assert!(
         err.to_string()
-            .contains("would produce two fragments with id 2"),
+            .contains("already contains two fragments with id 2"),
         "{err}"
     );
 }

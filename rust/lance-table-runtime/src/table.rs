@@ -803,8 +803,17 @@ impl<'a> TableView<'a> {
     }
 
     pub async fn ensure_branch_exists(&self) -> Result<()> {
+        self.check_branch(false).await
+    }
+
+    async fn check_branch(&self, allow_missing: bool) -> Result<()> {
         if let Some(branch) = self.manifest.branch.as_deref() {
-            let current = self.branches().get(branch).await?;
+            let current = match self.branches().get(branch).await {
+                // An empty listing of a deleted branch is valid. An empty page
+                // after skipping entries in a replacement branch is not.
+                Err(Error::RefNotFound { .. }) if allow_missing => return Ok(()),
+                result => result?,
+            };
             if &current.identifier != self.state.branch_identifier.as_ref() {
                 return Err(Error::RefNotFound {
                     message: format!("branch {branch} was deleted and recreated"),
@@ -812,6 +821,49 @@ impl<'a> TableView<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Read a page as in [`Table::versions_with_options`] on the opened branch.
+    ///
+    /// ```
+    /// # async fn history(table: lance_table_runtime::TableView<'_>) -> lance_core::Result<()> {
+    /// let newest = table.versions_with_options(0, Some(1), true).await?;
+    /// let count = table.count_versions().await?;
+    /// let refs = table.version_refs().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_with_options(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<Version>> {
+        let page = self
+            .state
+            .versions_with_options(offset, limit, descending)
+            .await?;
+        // Check after the last read in case the branch changed during enumeration.
+        if limit != Some(0) {
+            self.check_branch(page.is_empty()).await?;
+        }
+        Ok(page)
+    }
+
+    /// Count versions as in [`Table::count_versions`] on the opened branch.
+    /// See [`Self::versions_with_options`] for an example.
+    pub async fn count_versions(&self) -> Result<u64> {
+        let count = self.state.count_versions().await?;
+        self.check_branch(count == 0).await?;
+        Ok(count)
+    }
+
+    /// List references as in [`Table::version_refs`] on the opened branch.
+    /// See [`Self::versions_with_options`] for an example.
+    pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
+        let refs = self.state.version_refs().await?;
+        self.check_branch(refs.is_empty()).await?;
+        Ok(refs)
     }
 
     /// Read one descending page on the branch opened by this handle.
@@ -1019,10 +1071,8 @@ impl<'a> TableView<'a> {
     /// Borrows directly from the loaded manifest without cloning; legacy
     /// manifests with out-of-order or duplicate fragment IDs follow
     /// [`Manifest::find_present_fragment`].
-    pub(crate) async fn load_fragments(
-        &self,
-        ids: &[u64],
-    ) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
+    #[doc(hidden)]
+    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2160,7 +2210,7 @@ impl Table {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Get one page of versions in the current version history.
@@ -2188,7 +2238,7 @@ impl Table {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.state
+        self.view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -2230,7 +2280,7 @@ impl Table {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.state.count_versions().await
+        self.view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -2241,7 +2291,7 @@ impl Table {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.state.version_refs().await
+        self.view().version_refs().await
     }
 
     /// List all detached manifest locations.

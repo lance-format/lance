@@ -125,9 +125,12 @@ pub fn resolve_column_type(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Data
                 break;
             }
             Expr::ScalarFunction(udf) if udf.name() == GetFieldFunc::default().name() => {
-                let name = get_as_string_scalar_opt(&udf.args[1])?;
-                field_path.push(name);
-                current_expr = &udf.args[0];
+                // `get_field(s, 'a', 'b')` names every step in one call.
+                let (base, names) = udf.args.split_first().filter(|(_, n)| !n.is_empty())?;
+                for name in names.iter().rev() {
+                    field_path.push(get_as_string_scalar_opt(name)?);
+                }
+                current_expr = base;
             }
             _ => return None,
         }
@@ -613,10 +616,33 @@ pub fn coerce_expr(expr: &Expr, dtype: &DataType) -> Result<Expr> {
             op: *op,
             right: Box::new(coerce_expr(right, dtype)?),
         })),
+        // As a `Float32`, `1e-50` is zero and `1e39` is infinity, which a column
+        // may hold. DataFusion widens the column to compare it with such a double.
+        Expr::Literal(ScalarValue::Float64(Some(value)), _)
+            if is_float32(dtype) && !fits_float32(*value) =>
+        {
+            Ok(expr.clone())
+        }
         literal_expr @ Expr::Literal(..) => Ok(resolve_value(literal_expr, dtype)?),
         Expr::Cast(_) => Ok(narrow_double_literal(expr, dtype).unwrap_or_else(|| expr.clone())),
         _ => Ok(expr.clone()),
     }
+}
+
+/// Whether a column of type `dtype` holds `Float32` values, plain or in a
+/// dictionary.
+fn is_float32(dtype: &DataType) -> bool {
+    match dtype {
+        DataType::Dictionary(_, value_type) => **value_type == DataType::Float32,
+        _ => *dtype == DataType::Float32,
+    }
+}
+
+/// Whether `value` as a `Float32` is at most rounded. A nonzero value must not
+/// become zero, nor a finite one infinity.
+fn fits_float32(value: f64) -> bool {
+    let narrowed = value as f32;
+    (narrowed == 0.0) == (value == 0.0) && narrowed.is_infinite() == value.is_infinite()
 }
 
 /// Narrows a double literal such as `CAST(0.5 AS double)` to a `Float32` column's
@@ -1051,6 +1077,9 @@ mod tests {
         "x > CAST(1e-300 AS DOUBLE)",
         col("x").gt(cast(lit(1e-300), DataType::Float64))
     )]
+    #[case::bare_rounded("x = 0.1", col("x").eq(lit(0.1_f32)))]
+    #[case::bare_overflow("x = 1e39", col("x").eq(lit(1e39)))]
+    #[case::bare_underflow("-1e-50 < x", lit(-1e-50).lt(col("x")))]
     #[case::case_when(
         "CASE WHEN x = 0.5 THEN TRUE ELSE FALSE END",
         Expr::Case(Case::new(
@@ -1080,6 +1109,50 @@ mod tests {
         let schema = ArrowSchema::new(vec![Field::new("x", DataType::Float32, true)]);
         let planner = crate::planner::Planner::new(Arc::new(schema));
         assert_eq!(planner.parse_filter(sql).unwrap(), expected, "{sql}");
+    }
+
+    /// A literal that `Float32` turns into zero or infinity does not match the
+    /// zeros and infinities of the column.
+    #[rstest::rstest]
+    #[case::underflow_eq("x = 1e-50", [false, false, false, false, false])]
+    #[case::underflow_not_eq("x != 1e-50", [true, true, true, true, true])]
+    #[case::underflow_gt_eq("x >= 1e-50", [false, false, true, true, true])]
+    #[case::underflow_lt("x < 1e-50", [true, true, false, false, false])]
+    #[case::negative_underflow("x > -1e-50", [true, true, true, true, true])]
+    #[case::overflow_eq("x = 1e39", [false, false, false, false, false])]
+    #[case::overflow_gt("x > 1e39", [false, false, false, false, true])]
+    #[case::overflow_lt("x < 1e39", [true, true, true, true, false])]
+    #[case::between("x BETWEEN 1e-50 AND 1e39", [false, false, true, true, false])]
+    #[case::in_list("x IN (1e-50, 0.1, 1e39)", [false, false, true, false, false])]
+    fn test_double_outside_float32_range(
+        #[case] sql: &str,
+        #[case] expected: [bool; 5],
+        #[values(false, true)] is_dictionary: bool,
+    ) {
+        let values = arrow_array::Float32Array::from(vec![0.0, -0.0, 0.1, f32::MAX, f32::INFINITY]);
+        let x: arrow_array::ArrayRef = if is_dictionary {
+            let keys = arrow_array::Int32Array::from_iter_values(0..5);
+            Arc::new(arrow_array::DictionaryArray::new(keys, Arc::new(values)))
+        } else {
+            Arc::new(values)
+        };
+        let batch = RecordBatch::try_from_iter([("x", x)]).unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_boolean(),
+            &arrow_array::BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -1124,6 +1197,16 @@ mod tests {
             resolve_column_type(&field_path_to_expr("st.`Child.With.Dot`").unwrap(), &schema),
             Some(DataType::Int32)
         );
+
+        let variadic = |names: &[&str]| {
+            let args = std::iter::once(col("st")).chain(names.iter().map(|name| lit(*name)));
+            datafusion_functions::core::get_field().call(args.collect())
+        };
+        assert_eq!(
+            resolve_column_type(&variadic(&["st", "float"]), &schema),
+            Some(DataType::Float64)
+        );
+        assert_eq!(resolve_column_type(&variadic(&[]), &schema), None);
 
         assert_eq!(resolve_column_type(&col("x"), &schema), None);
         assert_eq!(resolve_column_type(&col("str"), &schema), None);

@@ -443,6 +443,15 @@ fn publish_observation(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_TagSnapshot_nativeDelete(mut env: JNIEnv, snapshot: JObject) {
+    let result: Result<()> =
+        unsafe { env.take_rust_field::<_, _, TagSnapshot>(snapshot, NATIVE_TAG_SNAPSHOT) }
+            .map_err(Error::from)
+            .and_then(|snapshot| Ok(block_on(snapshot.delete())?));
+    ok_or_throw_without_return!(env, result)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_TagSnapshot_nativeClose(mut env: JNIEnv, snapshot: JObject) {
     let result: Result<()> =
         unsafe { env.take_rust_field::<_, _, TagSnapshot>(snapshot, NATIVE_TAG_SNAPSHOT) }

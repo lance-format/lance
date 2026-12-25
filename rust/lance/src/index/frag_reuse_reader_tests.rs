@@ -1525,7 +1525,7 @@ async fn destination_coverage_requires_every_contributing_segment(#[case] scenar
     for segment in &usable {
         assert_eq!(
             segment.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
     }
     for value in 0..8 {
@@ -1640,7 +1640,7 @@ async fn projected_coverage_does_not_skip_address_translation() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -1690,7 +1690,7 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
     let index = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
     assert_eq!(
         index.fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
 
     let plan = dataset
@@ -1830,7 +1830,7 @@ async fn text_indices_translate_through_the_shared_remapper(#[case] index_type: 
         .unwrap();
     assert_eq!(
         index.fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     for _ in 0..2 {
         let mut scan = dataset.scan();
@@ -3241,7 +3241,7 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
             resolve_query_segment_coverages(&tagged, &[selected])
                 .await
                 .unwrap(),
-            vec![tagged.table_state.fragment_bitmap.as_ref().clone()]
+            vec![tagged.fragment_bitmap().as_ref().clone()]
         );
         if let Some((path, uuid)) = &previous {
             assert_eq!(path, &tagged.manifest_location().path);
@@ -4397,7 +4397,7 @@ async fn selected_segment_recluster_requires_every_contributor() {
         .unwrap();
     assert_eq!(
         selected.fragment_bitmap.as_ref(),
-        Some(dataset.table_state.fragment_bitmap.as_ref())
+        Some(dataset.fragment_bitmap().as_ref())
     );
 
     let message = dataset
@@ -4529,7 +4529,7 @@ async fn projected_bitmap_with_dropped_transition_scans_not_drops() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -5044,9 +5044,9 @@ async fn coverage_change_misses_without_new_fri() {
         .collect();
     persist_live(&mut dataset, live).await;
     assert!(
-        !dataset.table_state.fragment_bitmap.contains(10),
+        !dataset.fragment_bitmap().contains(10),
         "{:?}",
-        dataset.table_state.fragment_bitmap
+        dataset.fragment_bitmap()
     );
     let fri_after = fri_entry(
         &crate::index::loading::load_all_indices(&dataset)
@@ -5471,10 +5471,7 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
         .filter(|index| index.name == "vector_idx")
         .filter_map(|index| index.fragment_bitmap.clone())
         .fold(RoaringBitmap::new(), |acc, b| acc | b);
-    assert_eq!(
-        derived,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
-    );
+    assert_eq!(derived, dataset.fragment_bitmap().as_ref().clone());
     let (plan, found) = nearest(dataset.clone(), true).await;
     assert!(plan.contains("ANN"), "{plan}");
     assert_eq!(found, truth);
@@ -5602,7 +5599,7 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
+        dataset.fragment_bitmap().as_ref().clone()
     );
     dataset
         .optimize_indices(&OptimizeOptions::default())
@@ -5610,7 +5607,7 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the rebalance keeps the translated coverage"
     );
     let (plan, found) = nearest(&dataset).await;
@@ -5703,7 +5700,7 @@ async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
+        dataset.fragment_bitmap().as_ref().clone()
     );
     assert_eq!(hits(&dataset).await, 12);
     dataset
@@ -5720,12 +5717,12 @@ async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(
         stored[0].fragment_bitmap.clone().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the merge commits the live coverage its file is written for"
     );
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the merge keeps the translated coverage"
     );
     assert_eq!(hits(&dataset).await, 12);
@@ -5856,7 +5853,7 @@ async fn retrain_rebuilds_a_tagged_index_with_nothing_unindexed() {
     );
     assert!(before.iter().all(|segment| {
         segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .is_some_and(|bitmap| bitmap.is_empty())
     }));
 

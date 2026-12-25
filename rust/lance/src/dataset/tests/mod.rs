@@ -47,6 +47,7 @@ mod dataset_wide_table;
 mod dataset_zone_map_seed_reuse;
 mod dataset_zone_map_seeds;
 mod dataset_zone_map_versions;
+mod duplicate_fragment_ids;
 mod fragment_update_columns_from_stream;
 mod fragment_validate_tombstones;
 mod fragment_write_columns;

@@ -173,7 +173,7 @@ pub(in crate::index) fn effective_coverage(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> Result<Vec<RoaringBitmap>> {
-    let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref();
+    let dataset_fragments = dataset.fragment_bitmap().as_ref();
     segments
         .iter()
         .map(|segment| {

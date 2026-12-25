@@ -269,7 +269,7 @@ impl MergeInsertJob {
                 .zip(&paths)
                 .map(|((_, index), path)| (path.as_str(), index.name.as_str()))
                 .collect::<Vec<_>>(),
-            self.dataset.fragments(),
+            self.dataset.fragments().as_slice(),
             None,
         )
         .await

@@ -198,7 +198,7 @@ impl IndexDescriptionImpl {
         // Index details may be absent on indices created before details were
         // persisted in the manifest. We describe such indices on a best-effort
         // basis rather than erroring, so callers can still see they exist.
-        let details = example_metadata.index_details.clone().map(IndexDetails);
+        let mut details = example_metadata.index_details.clone().map(IndexDetails);
         if let Some(details) = details.as_ref() {
             let type_url = &details.0.type_url;
             if !segments.iter().all(|shard| {
@@ -212,6 +212,21 @@ impl IndexDescriptionImpl {
                     "Index type URL should be present and identical across all segments"
                         .to_string(),
                 ));
+            }
+        }
+        if details
+            .as_ref()
+            .is_some_and(|d| scalar::inverted::has_blank_inverted_details(&d.0))
+            && let Some(path) = example_metadata
+                .keyed_field()
+                .and_then(|id| dataset.schema().field_path(id).ok())
+        {
+            match scalar::fetch_index_details(dataset, &path, example_metadata).await {
+                Ok(resolved) => details = Some(IndexDetails(resolved)),
+                Err(err) => tracing::warn!(
+                    "Could not infer inverted index details for {}: {err}",
+                    example_metadata.name
+                ),
             }
         }
 
@@ -582,7 +597,7 @@ async fn collect_segment_formats(
         let behind = segment_is_behind(&ds.manifest, metadata)
             && (tagged
                 || metadata
-                    .effective_fragment_bitmap(&ds.table_state.fragment_bitmap)
+                    .effective_fragment_bitmap(ds.fragment_bitmap())
                     .is_none_or(|coverage| !coverage.is_empty()));
         num_segments_behind += behind as usize;
         segment_formats.push(json!({

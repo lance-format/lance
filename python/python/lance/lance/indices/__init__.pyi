@@ -48,6 +48,7 @@ class PartitionArtifactBuilder:
         storage_options: Optional[dict[str, str]] = None,
         flush_workers: Optional[int] = None,
         grouped_partitions: bool = False,
+        bucket_buffer_rows: Optional[int] = None,
     ) -> None: ...
     def append_batch(self, batch: pa.RecordBatch) -> None: ...
     def finish(

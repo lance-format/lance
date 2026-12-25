@@ -2278,6 +2278,44 @@ def test_observed_tag_promotion():
     with pytest.raises(ValueError, match="closed"):
         fresh.update(1)
 
+    retirement = ds.tags.observe("release")
+    with pytest.raises(NotImplementedError, match="release"):
+        retirement.delete()
+    with pytest.raises(ValueError, match="closed"):
+        retirement.delete()
+    assert peer.tags.get_version("release") == 2
+
+
+def test_observed_tag_deletion_preserves_new_pin(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    ds.tags.create("release", 1)
+    try:
+        old = ds.tags.observe("release")
+    except NotImplementedError:
+        # The local mount does not support inode coordination.
+        assert ds.tags.get_version("release") == 1
+        return
+
+    peer = lance.dataset(tmp_path)
+    peer.insert(pa.table({"id": [3]}))
+    peer.tags.update("release", 2)
+    peer.insert(pa.table({"id": [4]}))
+    with pytest.raises(ValueError, match="release changed"):
+        old.delete()
+    with pytest.raises(ValueError, match="closed"):
+        old.delete()
+
+    peer.expire_versions(before_version=3, error_if_tagged_old_versions=False)
+    assert [v["version"] for v in peer.versions()] == [2, 3]
+    assert lance.dataset(tmp_path, version="release").count_rows() == 3
+    current = peer.tags.observe("release")
+    current.delete()
+    with pytest.raises(ValueError, match="closed"):
+        current.update(3)
+    current.close()
+    peer.expire_versions(before_version=3)
+    assert [v["version"] for v in peer.versions()] == [3]
+
 
 def test_observed_tag_publication():
     uri = f"shared-memory://publish-{uuid.uuid4()}/table"
@@ -11238,13 +11276,12 @@ def test_native_dataset_falls_back_for_blob_v2(tmp_path, monkeypatch):
         return scanner(*args, **kwargs)
 
     monkeypatch.setattr(source, "scanner", track_scanner)
-    with pytest.raises(
-        OSError, match="descriptor layout; expected logical or prepared layout"
-    ):
-        target.merge_insert(
-            "id"
-        ).when_matched_update_all().when_not_matched_insert_all().execute(source)
+    target.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(source)
     assert calls == [True]
+    rows = target.to_table(blob_handling="all_binary").sort_by("id")
+    assert rows["blob"].to_pylist() == [b"keep", b"new", b"insert"]
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -19063,6 +19100,31 @@ def test_tracked_files(tmp_path):
     assert "deletion file" in types
 
 
+def test_tracked_files_rejects_recreated_branch(tmp_path):
+    table = pa.table({"id": [1, 2]})
+    root = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    old = root.create_branch("exp")
+
+    def data_paths(ds):
+        files = ds.tracked_files().read_all().to_pylist()
+        return {f["path"] for f in files if f["type"] == "data file"}
+
+    initial = data_paths(old)
+    root.checkout_version(("exp", None)).insert(table)
+    original = data_paths(old)
+    assert initial < original
+    root.branches.delete("exp")
+    current = root.create_branch("exp")
+    current.insert(table)
+    replacement = data_paths(current)
+    assert replacement - original
+    updates = []
+    reader = old.tracked_files(progress=lambda *args: updates.append(args))
+    with pytest.raises(pa.ArrowInvalid, match="branch exp was deleted and recreated"):
+        reader.read_next_batch()
+    assert updates == []
+
+
 def test_all_files(tmp_path):
     table = pa.table({"x": [1, 2, 3]})
     root = tmp_path / "ds"
@@ -20036,3 +20098,38 @@ def test_index_commit_message(tmp_path: Path):
     assert reopened.read_transaction(reopened.version).transaction_properties == {
         LANCE_COMMIT_MESSAGE_KEY: "Commit index segments"
     }
+
+
+def _read_dataset_in_callback(other):
+    """Read `other` in each way that a Python callback of another call could."""
+    assert other.count_rows() == 10
+    assert other.take([1, 3]).num_rows == 2
+    assert other.to_table().num_rows == 10
+    assert sum(batch.num_rows for batch in other.to_batches()) == 10
+    reader = other.scanner().to_reader()
+    token = lance.CancelToken()
+    token.cancel()
+    with token, pytest.raises(Exception, match="lance query cancelled"):
+        reader.read_all()
+
+    def broken_slices():
+        yield (0, 2)
+        raise ValueError("bad slice")
+
+    with pytest.raises(Exception, match="ValueError: bad slice"):
+        other._ds.take_scan(broken_slices(), ["b"], 1).read_all()
+
+
+def test_index_progress_callback_can_read_dataset(tmp_path):
+    # PyArrow releases the GIL while it reads a Lance stream. Inside a callback, Lance
+    # then used the interpreter without the GIL and crashed the process.
+    ds = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "ds")
+    other = lance.write_dataset(pa.table({"b": range(10)}), tmp_path / "other")
+    events = []
+
+    def progress(event):
+        _read_dataset_in_callback(other)
+        events.append(event)
+
+    ds.create_scalar_index("a", "BTREE", progress_callback=progress)
+    assert events

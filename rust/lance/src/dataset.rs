@@ -2074,32 +2074,16 @@ impl Dataset {
             .await
     }
 
-    /// Scan every row of this dataset with its blob v2 columns as values another
+    /// Scan every row of this dataset with its blobs as values another
     /// dataset can be written from: the payload bytes of every blob this dataset
     /// stores, and an External blob's absolute URI and byte range, at any depth.
     ///
-    /// Each batch holds the payloads of its blobs in memory.
+    /// Give the other dataset storage options that find the same stores: this does not
+    /// check that an External blob's URI means the same object there.
+    /// [`Scanner::try_into_logical_blob_stream`] refuses External blobs, and it can copy
+    /// part of the dataset.
     pub async fn scan_blobs_as_logical(self: &Arc<Self>) -> Result<DatasetRecordBatchStream> {
-        let mut scan = self.scan();
-        scan.with_row_address();
-        let batches = scan.try_into_stream().await?;
-        let plan = Arc::new(blob::BlobV2BatchRewritePlan::try_new(
-            self.schema(),
-            lance_io::stream::RecordBatchStream::schema(&batches).as_ref(),
-            false,
-            false,
-        )?);
-        let schema = plan.output_schema().clone();
-        let dataset = self.clone();
-        let batches = batches
-            .and_then(move |batch| {
-                let (plan, dataset) = (plan.clone(), dataset.clone());
-                async move { plan.transform_batch(&dataset, batch).await }
-            })
-            .map_err(|err| datafusion::error::DataFusionError::External(Box::new(err)));
-        Ok(DatasetRecordBatchStream::new(Box::pin(
-            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, batches),
-        )))
+        self.scan().logical_blob_stream(false).await
     }
 
     /// Take [BlobFile] by row indices (offsets in the dataset).
@@ -2971,7 +2955,7 @@ impl Dataset {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.table_state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Return the highest retained version ID on the current branch whose commit
@@ -3079,7 +3063,7 @@ impl Dataset {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.table_state
+        self.table_view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -3123,7 +3107,7 @@ impl Dataset {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.table_state.count_versions().await
+        self.table_view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -3134,7 +3118,7 @@ impl Dataset {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.table_state.version_refs().await
+        self.table_view().version_refs().await
     }
 
     /// List all detached manifest locations.
