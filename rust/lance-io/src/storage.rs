@@ -294,6 +294,7 @@ pub trait StorageExt {
 
 #[async_trait]
 pub(super) trait LocalDirOperations: std::fmt::Debug + Send + Sync {
+    fn file_to_filesystem(&self, path: &Path) -> LanceResult<PathBuf>;
     fn directory_to_filesystem(&self, path: &Path) -> LanceResult<PathBuf>;
     async fn remove_dir_all(&self, path: &Path) -> LanceResult<()>;
     async fn canonicalize(&self, path: &Path) -> LanceResult<Option<PathBuf>>;
@@ -2053,6 +2054,34 @@ impl Storage {
         let absolute_path = expand_path(path.to_string_lossy()).map_err(local_storage_error)?;
         let os_path = Path::from_absolute_path(absolute_path)?;
         storage.open(&os_path).await
+    }
+
+    /// Create charged native output with a separate create-only publication right.
+    #[doc(hidden)]
+    pub async fn create_staged_with_resources(
+        &self,
+        path: &Path,
+        resources: Arc<dyn crate::spill::SpillResources>,
+    ) -> LanceResult<(Box<dyn Writer>, crate::object_writer::StagedLocalOutput)> {
+        // Wrappers require backend I/O even when a rooted store retains its
+        // native mapping for directory operations.
+        if !self.is_local() || self.local_io == LocalIo::Backend {
+            return Err(LanceError::not_supported(format!(
+                "resource-aware file output requires native local storage, got {} for {path}",
+                self.scheme(),
+            )));
+        }
+        let destination = if let Some(operations) = &self.local_dir_operations {
+            operations.file_to_filesystem(path)?
+        } else if self.has_direct_local_paths() {
+            crate::local::path_to_filesystem(path)?
+        } else {
+            return Err(LanceError::not_supported(format!(
+                "no native local mapping for {path}"
+            )));
+        };
+        crate::object_writer::StagedLocalOutput::create(destination, self.local_fsync, resources)
+            .await
     }
 
     /// Create a new file.

@@ -6714,3 +6714,1063 @@ mod tests {
         assert_eq!(output.value(0).to_data(), lists.value(0).to_data());
     }
 }
+
+#[cfg(test)]
+mod resource_tests {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    use arrow_array::{
+        Array, ArrayRef, BinaryArray, FixedSizeListArray, Int32Array, ListArray, NullArray,
+        RecordBatch, StringArray, StructArray,
+        builder::{BinaryViewBuilder, StringViewBuilder},
+        record_batch,
+        types::Int32Type,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+    use bytes::Bytes;
+    use futures::{StreamExt, TryStreamExt, stream};
+    use lance_core::{
+        Error, Result, cache::LanceCache, datatypes::Schema, utils::tempfile::TempStdDir,
+    };
+    use lance_encoding::decoder::{DecoderPlugins, FilterExpression};
+    #[cfg(unix)]
+    use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
+    use lance_io::{
+        ReadBatchParams,
+        scheduler::{ScanScheduler, SchedulerConfig},
+        spill::{LocalSpillStore, PreparedSpillIo, SpillResources, SpillStore},
+        storage::{Path, providers::local::rooted_local_store_for_test},
+        utils::{CachedFileSize, tracking_store::IOTracker},
+    };
+    use rstest::rstest;
+    use tokio::io::AsyncWriteExt;
+
+    use crate::{
+        reader::{FileReader, FileReaderOptions},
+        testing::{FsFixture, open_lance_file},
+        version::ConcreteFileVersion,
+        writer::{EncodingResources, FileWriter, ResourceFileWriter},
+    };
+
+    #[derive(Debug)]
+    struct Budget {
+        used: Arc<AtomicUsize>,
+        encode_jobs: Arc<AtomicUsize>,
+        active_jobs: Arc<AtomicUsize>,
+        stage_creations: AtomicUsize,
+        limit: usize,
+        refuse: Option<&'static str>,
+    }
+
+    struct Lease {
+        used: Arc<AtomicUsize>,
+        bytes: usize,
+    }
+
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            self.used.fetch_sub(self.bytes, Ordering::SeqCst);
+        }
+    }
+
+    struct Dispatch {
+        _lease: Box<dyn Send + Sync>,
+        active_jobs: Arc<AtomicUsize>,
+    }
+
+    struct ActiveJob(Box<Dispatch>);
+
+    impl Drop for ActiveJob {
+        fn drop(&mut self) {
+            self.0.active_jobs.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl PreparedSpillIo for Dispatch {
+        fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+            self.active_jobs.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ActiveJob(self)))
+        }
+    }
+
+    impl SpillResources for Budget {
+        fn check_open(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+            if self.refuse == Some(stage)
+                || self
+                    .used
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |used| {
+                        used.checked_add(bytes).filter(|sum| *sum <= self.limit)
+                    })
+                    .is_err()
+            {
+                return Err(Error::execution(format!(
+                    "test budget refused {bytes} bytes for {stage}"
+                )));
+            }
+            Ok(Box::new(Lease {
+                used: self.used.clone(),
+                bytes,
+            }))
+        }
+
+        fn prepare_io(&self, stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+            let lease = self.reserve(stage, 1024)?;
+            if stage == "encode file batch" {
+                self.encode_jobs.fetch_add(1, Ordering::SeqCst);
+            }
+            if stage == "create staged file" {
+                self.stage_creations.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(Box::new(Dispatch {
+                _lease: lease,
+                active_jobs: self.active_jobs.clone(),
+            }))
+        }
+    }
+
+    impl Budget {
+        fn new(refuse: Option<&'static str>) -> Arc<Self> {
+            Self::with_limit(16 * 1024 * 1024, refuse)
+        }
+
+        fn with_limit(limit: usize, refuse: Option<&'static str>) -> Arc<Self> {
+            Arc::new(Self {
+                used: Arc::new(AtomicUsize::new(0)),
+                encode_jobs: Arc::new(AtomicUsize::new(0)),
+                active_jobs: Arc::new(AtomicUsize::new(0)),
+                stage_creations: AtomicUsize::new(0),
+                limit,
+                refuse,
+            })
+        }
+    }
+
+    fn nested_batch() -> RecordBatch {
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(1), None]),
+            None,
+            Some(vec![]),
+            Some(vec![Some(2)]),
+        ]);
+        let labels = StringArray::from(vec![Some("one"), None, Some(""), Some("two")]);
+        let nested = StructArray::from(vec![
+            (
+                Arc::new(Field::new("items", lists.data_type().clone(), true)),
+                Arc::new(lists) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("label", DataType::Utf8, true)),
+                Arc::new(labels) as ArrayRef,
+            ),
+        ]);
+        let vectors = FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            [
+                Some(vec![Some(1), Some(2)]),
+                None,
+                Some(vec![Some(3), Some(4)]),
+                Some(vec![Some(5), None]),
+            ],
+            2,
+        );
+        RecordBatch::try_from_iter_with_nullable(vec![
+            (
+                "id",
+                Arc::new(Int32Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+                false,
+            ),
+            ("nested", Arc::new(nested) as ArrayRef, false),
+            ("vector", Arc::new(vectors) as ArrayRef, true),
+            ("all_null", Arc::new(NullArray::new(4)) as ArrayRef, true),
+        ])
+        .unwrap()
+    }
+
+    async fn create(
+        fs: &FsFixture,
+        batch: &RecordBatch,
+        version: ConcreteFileVersion,
+        resources: EncodingResources,
+    ) -> ResourceFileWriter {
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        FileWriter::with_encoding_resources(&fs.storage, &fs.tmp_path, schema, version, resources)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn invocation_can_drain_encodes_with_unwritten_pages() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut writer = create(
+            &fs,
+            &batch,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        let before_batch = budget.used.load(Ordering::SeqCst);
+        let result: Result<()> = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let result = async {
+                writer
+                    .write_batch_deferred_with_resources(&batch, 1)
+                    .await?;
+                assert_eq!(budget.active_jobs.load(Ordering::SeqCst), 1);
+                Err(Error::execution("training input failed"))
+            }
+            .await;
+            // An invocation drains the dispatched work before returning its
+            // result to the caller, which still owns the undrained writer.
+            while budget.active_jobs.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+            result
+        })
+        .await
+        .expect("unwritten pages must not keep an encode in the active job count");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("training input failed")
+        );
+        assert!(budget.used.load(Ordering::SeqCst) > before_batch);
+        writer.abort();
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+    }
+
+    #[rstest]
+    #[case::stable(ConcreteFileVersion::V2_2)]
+    #[case::next(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn deferred_pages_share_field_metadata(#[case] version: ConcreteFileVersion) {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let field = Field::new("id", DataType::Int32, false)
+            .with_metadata([("payload".to_string(), "x".repeat(LEAF_METADATA_BYTES))].into());
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let mut writer = create(&fs, &batch, version, EncodingResources::new(budget.clone())).await;
+        // Initialize the expected Arrow field before measuring deferred pages.
+        writer.write_batch_with_resources(&batch).await.unwrap();
+
+        let probe = MetadataProbe::start();
+        for _ in 0..64 {
+            writer
+                .write_batch_deferred_with_resources(&batch, 64)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            probe.peak_bytes(),
+            0,
+            "queued encodes copied field metadata"
+        );
+        drop(probe);
+
+        assert_eq!(writer.finish().await.unwrap().num_rows, 65);
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    #[case::immediate(false)]
+    #[case::deferred(true)]
+    #[tokio::test]
+    async fn repeated_string_views_are_refused_before_dispatch(#[case] deferred: bool) {
+        let fs = FsFixture::default();
+        let budget = Budget::with_limit(1024 * 1024, None);
+        let mut views = StringViewBuilder::new();
+        let first = views.append_block(vec![b'a'; 8192].into());
+        let second = views.append_block(vec![b'b'; 8192].into());
+        for row in 0..256 {
+            views
+                .try_append_view(if row % 2 == 0 { first } else { second }, 0, 8192)
+                .unwrap();
+        }
+        let batch =
+            RecordBatch::try_from_iter([("value", Arc::new(views.finish()) as ArrayRef)]).unwrap();
+        let schema = Schema::try_from(&ArrowSchema::new(vec![Field::new(
+            "value",
+            DataType::Utf8,
+            false,
+        )]))
+        .unwrap();
+        let mut writer = FileWriter::with_encoding_resources(
+            &fs.storage,
+            &fs.tmp_path,
+            schema,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await
+        .unwrap();
+        let weak = Arc::downgrade(&budget);
+        let used = budget.used.clone();
+        let encode_jobs = budget.encode_jobs.clone();
+        drop(budget);
+        let result = if deferred {
+            writer.write_batch_deferred_with_resources(&batch, 1).await
+        } else {
+            writer.write_batch_with_resources(&batch).await
+        };
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::Execution { .. }));
+        assert!(error.to_string().contains("encode file batch"));
+        assert_eq!(encode_jobs.load(Ordering::SeqCst), 0);
+        assert!(writer.finish().await.is_err());
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        assert_eq!(used.load(Ordering::SeqCst), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[rstest]
+    #[case::stable(ConcreteFileVersion::V2_2)]
+    #[case::next(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn nested_binary_views_round_trip(
+        #[case] version: ConcreteFileVersion,
+        #[values(false, true)] deferred: bool,
+    ) {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let value = vec![0xdb; 8192];
+        let mut builder = BinaryViewBuilder::new();
+        let block = builder.append_block(value.clone().into());
+        builder.try_append_view(block, 0, 8192).unwrap();
+        builder.append_null();
+        builder.try_append_view(block, 0, 8192).unwrap();
+        let make_batch = |values: ArrayRef| {
+            let item = Arc::new(Field::new("item", values.data_type().clone(), true));
+            let list = ListArray::new(
+                item,
+                OffsetBuffer::new(vec![0, 2, 2, 3].into()),
+                values,
+                Some(NullBuffer::from(vec![true, false, true])),
+            );
+            let outer = StructArray::from(vec![(
+                Arc::new(Field::new("items", list.data_type().clone(), true)),
+                Arc::new(list) as ArrayRef,
+            )]);
+            RecordBatch::try_from_iter([("outer", Arc::new(outer) as ArrayRef)]).unwrap()
+        };
+        let batch = make_batch(Arc::new(builder.finish()));
+        let expected = make_batch(Arc::new(BinaryArray::from(vec![
+            Some(value.as_slice()),
+            None,
+            Some(value.as_slice()),
+        ])));
+        let mut writer = create(
+            &fs,
+            &expected,
+            version,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        if deferred {
+            writer
+                .write_batch_deferred_with_resources(&batch, 1)
+                .await
+                .unwrap();
+        } else {
+            writer.write_batch_with_resources(&batch).await.unwrap();
+        }
+        writer.finish().await.unwrap();
+        let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+        let batches: Vec<_> = reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                4,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), expected.columns());
+    }
+
+    const LEAF_METADATA_BYTES: usize = 96 * 1024;
+
+    thread_local! {
+        static METADATA_ALLOCATIONS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    struct MetadataAllocator;
+
+    #[global_allocator]
+    static ALLOCATOR: MetadataAllocator = MetadataAllocator;
+
+    // SAFETY: Allocation and deallocation use the same system allocator and
+    // layout. The thread-local counter performs no allocations.
+    unsafe impl GlobalAlloc for MetadataAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: The caller supplies the requested allocation layout.
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() && layout.size() == LEAF_METADATA_BYTES {
+                let _ = METADATA_ALLOCATIONS.try_with(|counter| {
+                    if let Some((live, peak)) = counter.get() {
+                        counter.set(Some((live + 1, peak.max(live + 1))));
+                    }
+                });
+            }
+            ptr
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if layout.size() == LEAF_METADATA_BYTES {
+                let _ = METADATA_ALLOCATIONS.try_with(|counter| {
+                    if let Some((live, peak)) = counter.get() {
+                        counter.set(Some((live.saturating_sub(1), peak)));
+                    }
+                });
+            }
+            // SAFETY: The caller supplies a live allocation and its original layout.
+            unsafe { System.dealloc(ptr, layout) };
+        }
+    }
+
+    struct MetadataProbe;
+
+    impl MetadataProbe {
+        fn start() -> Self {
+            METADATA_ALLOCATIONS.set(Some((0, 0)));
+            Self
+        }
+
+        fn peak_bytes(&self) -> usize {
+            METADATA_ALLOCATIONS.get().unwrap().1 * LEAF_METADATA_BYTES
+        }
+    }
+
+    impl Drop for MetadataProbe {
+        fn drop(&mut self) {
+            METADATA_ALLOCATIONS.set(None);
+        }
+    }
+
+    #[rstest]
+    #[case::stable_lists(ConcreteFileVersion::V2_2, true)]
+    #[case::stable_structs(ConcreteFileVersion::V2_2, false)]
+    #[case::next_lists(ConcreteFileVersion::V2_3, true)]
+    #[case::next_structs(ConcreteFileVersion::V2_3, false)]
+    #[tokio::test]
+    async fn nested_schema_metadata_stays_within_admission(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_list: bool,
+    ) {
+        let fs = FsFixture::default();
+        let metadata = "x".repeat(LEAF_METADATA_BYTES);
+        let mut field = Field::new("leaf", DataType::Int32, true)
+            .with_metadata([("payload".to_string(), metadata.clone())].into());
+        for _ in 0..32 {
+            let data_type = if is_list {
+                DataType::List(Arc::new(field))
+            } else {
+                DataType::Struct(vec![field].into())
+            };
+            field = Field::new("parent", data_type, true);
+        }
+        let schema = Schema::try_from(&ArrowSchema::new(vec![field])).unwrap();
+        let low = Budget::with_limit(1024 * 1024, None);
+        let result = FileWriter::with_encoding_resources(
+            &fs.storage,
+            &fs.tmp_path,
+            schema.clone(),
+            version,
+            EncodingResources::new(low.clone()),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Execution { .. })));
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("file schema and finalization")
+        );
+        assert_eq!(low.used.load(Ordering::SeqCst), 0);
+        assert_eq!(low.stage_creations.load(Ordering::SeqCst), 0);
+        let directory =
+            lance_io::local::path_to_filesystem(&fs.tmp_path.parent().unwrap()).unwrap();
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 0);
+
+        let high = Budget::with_limit(2 * 1024 * 1024, None);
+        let probe = MetadataProbe::start();
+        let mut writer = FileWriter::with_encoding_resources(
+            &fs.storage,
+            &fs.tmp_path,
+            schema.clone(),
+            version,
+            EncodingResources::new(high.clone()),
+        )
+        .await
+        .unwrap();
+        let admitted = high.used.load(Ordering::SeqCst);
+        assert!(probe.peak_bytes() >= LEAF_METADATA_BYTES);
+        assert!(probe.peak_bytes() <= admitted);
+        writer.finish().await.unwrap();
+        assert!(probe.peak_bytes() <= admitted);
+        drop(probe);
+
+        let reader = open_lance_file(&fs, Arc::default(), FileReaderOptions::default()).await;
+        let leaf = reader.schema().fields_pre_order().last().unwrap();
+        assert_eq!(leaf.metadata["payload"], metadata);
+        assert_eq!(high.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    #[case::finish(true)]
+    #[case::abort(false)]
+    #[tokio::test]
+    async fn idle_terminal_writer_releases_owner(#[case] finish: bool) {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let weak = Arc::downgrade(&budget);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut writer = create(
+            &fs,
+            &batch,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget),
+        )
+        .await;
+        if finish {
+            writer.finish().await.unwrap();
+        } else {
+            writer.abort();
+        }
+        assert!(weak.upgrade().is_none());
+        assert!(writer.finish().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rooted_file_validation_preserves_existing_destination() {
+        let directory = TempStdDir::default();
+        let storage =
+            Arc::new(rooted_local_store_for_test(&directory, "file$resource-test".into()).unwrap());
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let resources = EncodingResources::new(budget.clone());
+        let invalid = Path::parse("index#1").unwrap();
+        let result = FileWriter::with_encoding_resources(
+            &storage,
+            &invalid,
+            schema.clone(),
+            ConcreteFileVersion::V2_2,
+            resources.clone(),
+        )
+        .await;
+        assert!(result.err().unwrap().to_string().contains("index#1"));
+        assert_eq!(budget.stage_creations.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_dir(directory.as_ref()).unwrap().count(), 0);
+
+        let valid = Path::parse("nested#1/index.lance").unwrap();
+        let mut wrapped = storage.as_ref().clone();
+        wrapped.apply_wrapper(&IOTracker::default());
+        let error = wrapped
+            .create_staged_with_resources(&valid, budget.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("requires native local storage"));
+        assert_eq!(budget.stage_creations.load(Ordering::SeqCst), 0);
+
+        let mut writer = FileWriter::with_encoding_resources(
+            &storage,
+            &valid,
+            schema.clone(),
+            ConcreteFileVersion::V2_2,
+            resources.clone(),
+        )
+        .await
+        .unwrap();
+        writer.write_batch_with_resources(&batch).await.unwrap();
+        writer.finish().await.unwrap();
+        let mut duplicate = FileWriter::with_encoding_resources(
+            &storage,
+            &valid,
+            schema,
+            ConcreteFileVersion::V2_2,
+            resources,
+        )
+        .await
+        .unwrap();
+        assert!(
+            duplicate
+                .finish()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("publish staged output")
+        );
+
+        let scheduler = ScanScheduler::new(storage, SchedulerConfig::default_for_testing());
+        let file = scheduler
+            .open_file(&valid, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<_> = reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                4,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches, [batch]);
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resource_writer_honors_local_fsync() {
+        let directory = TempStdDir::default();
+        let params = StorageParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                [("local_fsync".into(), "true".into())].into(),
+            ))),
+            ..Default::default()
+        };
+        let (storage, root) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
+            directory.to_str().unwrap(),
+            &params,
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.native_initial_manifest_fsync(), Some(true));
+        let path = root.join("nested").join("index.lance");
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let mut writer = FileWriter::with_encoding_resources(
+            &storage,
+            &path,
+            schema,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget),
+        )
+        .await
+        .unwrap();
+        writer.write_batch_with_resources(&batch).await.unwrap();
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(storage.size(&path).await.unwrap(), summary.size_bytes);
+    }
+
+    #[rstest]
+    #[case::stable_resident(ConcreteFileVersion::V2_2, false)]
+    #[case::stable_spilled(ConcreteFileVersion::V2_2, true)]
+    #[case::next_spilled(ConcreteFileVersion::V2_3, true)]
+    #[tokio::test]
+    async fn test_resource_encoding_roundtrip(
+        #[case] version: ConcreteFileVersion,
+        #[case] spill: bool,
+    ) {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let mut resources = EncodingResources::new(budget.clone());
+        let metrics = if spill {
+            let (scratch, metrics) = LocalSpillStore::with_cap(8192)
+                .unwrap()
+                .scope_with_resources(None, budget.clone())
+                .unwrap();
+            resources = resources.with_shared_page_metadata_spill(scratch).unwrap();
+            Some(metrics)
+        } else {
+            None
+        };
+        let batch = nested_batch();
+        let mut writer = create(&fs, &batch, version, resources).await;
+        writer
+            .write_batch_deferred_with_resources(&batch, 1)
+            .await
+            .unwrap();
+        let held = budget.used.load(Ordering::SeqCst);
+        writer.write_pending().await.unwrap();
+        assert!(budget.used.load(Ordering::SeqCst) < held);
+        writer.write_batch_with_resources(&batch).await.unwrap();
+        let first = writer
+            .add_global_buffer_with_resources(Bytes::from_static(b" first "))
+            .await
+            .unwrap();
+        let second = writer
+            .add_global_buffer_stream_with_resources(stream::iter([
+                Ok(Bytes::from_static(b"second ")),
+                Ok(Bytes::from_static(b"buffer")),
+            ]))
+            .await
+            .unwrap();
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        let mut published = false;
+        let result = writer
+            .finish_with_publication(|| published = true)
+            .await
+            .unwrap();
+        assert!(published);
+        assert_eq!(result.summary().num_rows, 8);
+        let reader = open_lance_file(
+            &fs,
+            Arc::new(DecoderPlugins::default()),
+            FileReaderOptions::default(),
+        )
+        .await;
+        assert_eq!(reader.read_global_buffer(first).await.unwrap(), " first ");
+        assert_eq!(
+            reader.read_global_buffer(second).await.unwrap(),
+            "second buffer"
+        );
+        let batches: Vec<RecordBatch> = reader
+            .read_stream(
+                ReadBatchParams::RangeFull,
+                4,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 2);
+        for actual in batches {
+            assert_eq!(actual.columns(), batch.columns());
+        }
+        if let Some(metrics) = metrics {
+            let usage = metrics.snapshot();
+            assert!(usage.bytes_written > 0);
+            assert_eq!(usage.charged_bytes, 0);
+        }
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[rstest]
+    #[case::batch("encode file batch")]
+    #[case::metadata("resident page metadata")]
+    #[case::finalization("finalize resource-aware file")]
+    #[tokio::test]
+    async fn test_resource_encoding_failure_cannot_publish(#[case] stage: &'static str) {
+        let fs = FsFixture::default();
+        let budget = Budget::new(Some(stage));
+        let batch = record_batch!(("id", Int32, [5, 6, 7])).unwrap();
+        let mut writer = create(
+            &fs,
+            &batch,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        let error = match writer.write_batch_with_resources(&batch).await {
+            Ok(()) => writer.finish().await.unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains(stage));
+        assert!(
+            writer
+                .finish()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("no longer usable")
+        );
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_shared_page_metadata_quota_failure() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let (scratch, metrics) = LocalSpillStore::with_cap(1)
+            .unwrap()
+            .scope_with_resources(None, budget.clone())
+            .unwrap();
+        let resources = EncodingResources::new(budget.clone())
+            .with_shared_page_metadata_spill(scratch)
+            .unwrap();
+        let batch = record_batch!(("id", Int32, [5, 6, 7])).unwrap();
+        let mut writer = create(&fs, &batch, ConcreteFileVersion::V2_2, resources).await;
+        assert!(writer.write_batch_with_resources(&batch).await.is_err());
+        assert_eq!(metrics.snapshot().quota_failures, 1);
+        assert!(writer.finish().await.is_err());
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        assert_eq!(metrics.snapshot().charged_bytes, 0);
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_shared_page_metadata_rejects_independent_pool() {
+        let budget = Budget::new(None);
+        let (scratch, _) = LocalSpillStore::with_cap(8192)
+            .unwrap()
+            .scope_with_resources(None, Budget::new(None))
+            .unwrap();
+        assert!(matches!(
+            EncodingResources::new(budget).with_shared_page_metadata_spill(scratch),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_resource_encoding_cancelled_stream_cannot_publish() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut writer = create(
+            &fs,
+            &batch,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        let owner = Arc::downgrade(&budget);
+        let used = budget.used.clone();
+        drop(budget);
+        {
+            let stream =
+                stream::once(async { Ok(Bytes::from_static(b"partial")) }).chain(stream::pending());
+            let operation = writer.add_global_buffer_stream_with_resources(stream);
+            tokio::pin!(operation);
+            assert!(futures::poll!(&mut operation).is_pending());
+        }
+        assert!(writer.finish().await.is_err());
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        assert_eq!(used.load(Ordering::SeqCst), 0);
+        assert!(owner.upgrade().is_none());
+    }
+
+    #[test]
+    fn test_resource_encoding_cancelled_finish_retains_native_write() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fs = FsFixture::default();
+            let budget = Budget::new(None);
+            let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+            let mut writer = create(
+                &fs,
+                &batch,
+                ConcreteFileVersion::V2_2,
+                EncodingResources::new(budget.clone()),
+            )
+            .await;
+            writer.write_batch_with_resources(&batch).await.unwrap();
+
+            let (started, wait_for_start) = tokio::sync::oneshot::channel();
+            let (release, wait_for_release) = tokio::sync::oneshot::channel();
+            let occupy_io = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait_for_release.blocking_recv().unwrap();
+            });
+            wait_for_start.await.unwrap();
+            let mut published = false;
+            {
+                let operation = writer.finish_with_publication(|| published = true);
+                tokio::pin!(operation);
+                assert!(futures::poll!(&mut operation).is_pending());
+            }
+            assert!(budget.used.load(Ordering::SeqCst) > 0);
+            assert!(!published);
+            assert!(writer.finish().await.is_err());
+            release.send(()).unwrap();
+            occupy_io.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while budget.used.load(Ordering::SeqCst) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn test_resource_local_writer_reuses_pending_flush() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let fs = FsFixture::default();
+            let budget = Budget::new(None);
+            let (mut writer, output) = fs
+                .storage
+                .create_staged_with_resources(&fs.tmp_path, budget.clone())
+                .await
+                .unwrap();
+            let (started, wait_for_start) = tokio::sync::oneshot::channel();
+            let (release, wait_for_release) = tokio::sync::oneshot::channel();
+            let occupy_io = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait_for_release.blocking_recv().unwrap();
+            });
+            wait_for_start.await.unwrap();
+            let data = vec![0x42; 512 * 1024];
+            let written = writer.write(&data).await.unwrap();
+            assert!(written > 0 && written < data.len());
+            assert_eq!(writer.tell().await.unwrap(), written);
+            {
+                let flush = writer.flush();
+                tokio::pin!(flush);
+                assert!(futures::poll!(&mut flush).is_pending());
+            }
+            release.send(()).unwrap();
+            occupy_io.await.unwrap();
+            writer.flush().await.unwrap();
+            writer.write_all(&data[written..]).await.unwrap();
+            let result = lance_io::traits::Writer::shutdown(writer.as_mut())
+                .await
+                .unwrap();
+            assert_eq!(result.size, data.len());
+            drop(writer);
+            output.publish().unwrap();
+            assert_eq!(
+                fs.storage
+                    .read_object(&fs.tmp_path)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap(),
+                data
+            );
+            assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_resource_local_cleanup_retry_retains_reservation() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let (writer, output) = fs
+            .storage
+            .create_staged_with_resources(&fs.tmp_path, budget.clone())
+            .await
+            .unwrap();
+        drop(writer);
+
+        let directory =
+            lance_io::local::path_to_filesystem(&fs.tmp_path.parent().unwrap()).unwrap();
+        let staged = std::fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        // Exercise failed unlink even when the tests run with permission to
+        // override directory modes. Retain the staged file inside the blocker.
+        let displaced = directory.join("displaced");
+        std::fs::rename(&staged, &displaced).unwrap();
+        std::fs::create_dir(&staged).unwrap();
+        std::fs::rename(&displaced, staged.join("data")).unwrap();
+        drop(output);
+
+        assert!(budget.used.load(Ordering::SeqCst) > 0);
+        std::fs::remove_dir_all(&staged).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while budget.used.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_resource_encoding_refuses_unaccounted_mutation() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        schema.fields[0]
+            .metadata
+            .insert("lance-encoding:compression".into(), "zstd".into());
+        let result = FileWriter::with_encoding_resources(
+            &fs.storage,
+            &fs.tmp_path,
+            schema,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::NotSupported { .. })));
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_resource_encoding_does_not_replace_destination() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut writer = create(
+            &fs,
+            &batch,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        fs.storage.put(&fs.tmp_path, b"existing").await.unwrap();
+        writer.write_batch_with_resources(&batch).await.unwrap();
+        let mut published = false;
+        assert!(
+            writer
+                .finish_with_publication(|| published = true)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("publish staged output")
+        );
+        assert!(!published);
+        assert_eq!(
+            fs.storage
+                .read_object(&fs.tmp_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+            "existing"
+        );
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+    }
+}

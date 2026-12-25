@@ -121,8 +121,15 @@ impl EncodingsIo for LanceEncodingsIo {
         self.decode_reservation.clone()
     }
 
+    fn reserve_payload_workspace(
+        &self,
+        bytes: u64,
+    ) -> lance_core::Result<Option<Arc<dyn Send + Sync>>> {
+        self.scheduler.reserve_payload_workspace(bytes)
+    }
+
     fn with_decode_budget(&self, bytes: u64) -> lance_core::Result<Option<Arc<dyn EncodingsIo>>> {
-        let reservation = self.scheduler.reserve_payload_workspace(bytes)?;
+        let reservation = self.reserve_payload_workspace(bytes)?;
         Ok(reservation.map(|reservation| {
             // A detached decoder may still hold page metadata after the reader
             // is gone. Keep the file's metadata charge with the decode lease.

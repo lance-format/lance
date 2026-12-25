@@ -6,6 +6,8 @@ use std::{borrow::Cow, sync::Arc};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Bytes, BytesMut};
 use futures::TryStreamExt;
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result, box_error};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::storage::{Error as StorageError, Metadata, ReadOptions, Result as StorageResult};
@@ -19,19 +21,17 @@ use lance_table::format::{
     IndexMetadata, MAGIC, Manifest, pb, populate_manifest_schema_dictionaries,
     storage_contract::check_manifest_storage_version,
 };
-use lance_table::io::{
-    commit::{
-        ManifestLocation, ManifestNamingScheme, ManifestSuffixRead, PrefetchedManifestTail,
-        read_manifest_suffix,
-    },
-    manifest::read_manifest_with_size,
+use lance_table::io::commit::{
+    ManifestLocation, ManifestNamingScheme, ManifestSuffixRead, PrefetchedManifestTail,
+    read_manifest_suffix,
 };
 use lance_table::transaction::Transaction;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
 use crate::caches::{IndexMetadataKey, ManifestKey, ManifestTransactionKey, TransactionKey};
-use crate::{Table, TableSession, TableState, TableView, VersionTransaction, refs};
+use crate::table::validate_history_manifest;
+use crate::{Table, TableSession, TableState, TableView, VersionTransaction};
 
 mod admitted_index_section;
 pub mod loads;
@@ -41,6 +41,41 @@ mod tagged_reader;
 pub use admitted_index_section::AdmittedIndexSection;
 pub use admitted_index_section::read_admitted_manifest;
 pub use tagged_manifest::{TaggedManifest, read_record_at};
+
+// A manifest and its inline transaction proof must be admitted and evicted
+// together. Otherwise a warm tag loses evidence available to a cold open.
+struct TaggedManifestKey<'a>(ManifestKey<'a>);
+
+struct CachedTaggedManifest {
+    manifest: Arc<Manifest>,
+    inline_digest: Option<blake3::Hash>,
+}
+
+impl DeepSizeOf for CachedTaggedManifest {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.manifest.deep_size_of_children(context)
+    }
+}
+
+impl CacheKey for TaggedManifestKey<'_> {
+    type ValueType = CachedTaggedManifest;
+
+    fn key(&self) -> Cow<'_, str> {
+        self.0.key()
+    }
+
+    fn type_name() -> &'static str {
+        "CachedTaggedManifest"
+    }
+
+    fn schema() -> CacheKeySchema {
+        ManifestKey::schema()
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        self.0.write_key(builder);
+    }
+}
 
 pub fn decode_index_metadata(
     section: pb::IndexSection,
@@ -215,6 +250,14 @@ pub async fn read_index_section_conditional(
     manifest_location: &ManifestLocation,
     pos: usize,
 ) -> Result<Option<pb::IndexSection>> {
+    read_section_conditional(storage, manifest_location, pos).await
+}
+
+async fn read_section_conditional<M: Message + Default>(
+    storage: &Storage,
+    manifest_location: &ManifestLocation,
+    pos: usize,
+) -> Result<Option<M>> {
     let (Some(size), Some(etag)) = (manifest_location.size, manifest_location.e_tag.as_deref())
     else {
         return Ok(None);
@@ -222,12 +265,12 @@ pub async fn read_index_section_conditional(
     let size = usize::try_from(size)
         .map_err(|_| Error::invalid_input(format!("manifest size {size} exceeds usize::MAX")))?;
     let reader = tagged_reader::TaggedReader::conditional(storage, manifest_location, size, etag);
-    match read_message::<pb::IndexSection>(&reader, pos).await {
+    match read_message::<M>(&reader, pos).await {
         Ok(section) => Ok(Some(section)),
         Err(ref err) if is_not_supported_error(err) => Ok(None),
         Err(ref err) if is_precondition_error(err) => Err(Error::RefConflict {
             message: format!(
-                "manifest {} changed while reading index section",
+                "manifest {} changed while reading a section",
                 manifest_location.path
             ),
         }),
@@ -318,14 +361,15 @@ impl Table {
                 .with_key_prefix(location.path.as_ref())
         });
         if let (Some(cache), Some(etag)) = (&cache, &location.e_tag) {
-            let key = ManifestKey {
+            let key = TaggedManifestKey(ManifestKey {
                 version: location.version,
                 e_tag: Some(etag.as_str()),
-            };
-            if let Some(manifest) = cache.get_with_key(&key).await {
-                ensure_can_read_manifest(&manifest)?;
-                let transaction = TaggedManifest::with_etag(&manifest, etag);
-                return Ok((manifest, Some(transaction)));
+            });
+            if let Some(cached) = cache.get_with_key(&key).await {
+                ensure_can_read_manifest(&cached.manifest)?;
+                let mut transaction = TaggedManifest::with_etag(&cached.manifest, etag);
+                transaction.inline_digest = cached.inline_digest;
+                return Ok((cached.manifest.clone(), Some(transaction)));
             }
         }
         let result = Self::load_manifest_sections(
@@ -355,11 +399,15 @@ impl Table {
         let sections = result?;
         let manifest = Arc::new(sections.manifest);
         if let Some(cache) = cache {
-            let key = ManifestKey {
+            let key = TaggedManifestKey(ManifestKey {
                 version: location.version,
                 e_tag: location.e_tag.as_deref(),
+            });
+            let cached = CachedTaggedManifest {
+                manifest: manifest.clone(),
+                inline_digest: sections.tagged.as_ref().and_then(|tag| tag.inline_digest),
             };
-            cache.insert_with_key(&key, manifest.clone()).await;
+            cache.insert_with_key(&key, Arc::new(cached)).await;
             session.record_cached_manifest_version(uri, location.version);
         }
         Ok((manifest, sections.tagged))
@@ -1133,6 +1181,24 @@ impl Table {
     }
 }
 
+fn same_transaction_snapshot(held: &Manifest, stored: &Manifest) -> bool {
+    use lance_file::datatypes::Fields;
+
+    // Legacy opens load dictionary values separately. The transaction tail
+    // contains only field descriptors, so compare those without fetching data.
+    if held.data_storage_format.version == ConcreteFileVersion::V1
+        && held.schema.has_dictionary_types()
+    {
+        if Fields::from(&held.schema).0 != Fields::from(&stored.schema).0 {
+            return false;
+        }
+        let mut header = held.clone();
+        header.schema.fields = stored.schema.fields.clone();
+        return crate::commit::same_read_snapshot(&header, stored);
+    }
+    crate::commit::same_read_snapshot(held, stored)
+}
+
 impl TableView<'_> {
     /// Read the transaction file for this version of the dataset.
     ///
@@ -1140,6 +1206,10 @@ impl TableView<'_> {
     /// then this will return None.
     pub async fn read_transaction(&self) -> Result<Option<Transaction>> {
         if let Some(snapshot) = self.state.selected_manifest(self.manifest) {
+            // A tag pins this publication. A new backend may reuse its ETag.
+            if !self.state.is_stored_manifest(self.manifest) {
+                return Ok(Box::pin(self.read_held_record()).await?.transaction);
+            }
             return Box::pin(snapshot.read_transaction(self.state, self.manifest.version)).await;
         }
         if let Some(snapshot) = self.state.catch_up_snapshot(self.manifest) {
@@ -1157,7 +1227,7 @@ impl TableView<'_> {
             };
         }
         let state = self.state;
-        if state.manifest_location.version == self.manifest.version
+        if self.manifest_generation(&state.manifest_location).is_some()
             && let Some(key) = ManifestTransactionKey::new(&state.storage, &state.manifest_location)
             && let Some(transaction) = state.metadata_cache.get_with_key(&key).await
         {
@@ -1171,14 +1241,12 @@ impl TableView<'_> {
 
     pub(crate) async fn load_ordinary_transaction(&self) -> Result<Option<Arc<Transaction>>> {
         let state = self.state;
-        let (record, location) = self
-            .read_ordinary_version_transaction(self.manifest.version)
-            .await?;
+        let (record, location) = self.read_transaction_record(self.manifest.version).await?;
         let transaction = record.transaction.map(Arc::new);
         // A numbered lookup on a named branch may have resolved a newer
         // publication of the same version. Cache using the location read.
         if let Some(transaction) = &transaction
-            && location.version == record.version
+            && let Some(location) = location
             && let Some(key) = ManifestTransactionKey::new(&state.storage, &location)
         {
             state
@@ -1192,8 +1260,8 @@ impl TableView<'_> {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// On the main branch, the held version uses the in-memory manifest without
-    /// looking up its location. On a named branch, even the held version is
+    /// On the main branch, a stored manifest with a strong ETag can serve
+    /// the held version directly. On a named branch, even the held version is
     /// resolved again. A manifest cached with that location's ETag can be reused.
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
@@ -1206,108 +1274,134 @@ impl TableView<'_> {
     /// describe the same publication. Recreating the branch invalidates these reads.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up) or the handle's branch has been deleted and recreated.
+    /// been cleaned up), its table UUID differs, or the branch was recreated.
+    /// Without table UUIDs, earlier versions lack this replacement check.
     ///
     pub async fn read_version_transaction(&self, version: u64) -> Result<VersionTransaction> {
-        if self.state.selected_manifest(self.manifest).is_some() {
-            return Box::pin(tagged_manifest::read_version_record(self, version)).await;
-        }
-        self.read_ordinary_version_transaction(version)
+        self.read_transaction_record(version)
             .await
             .map(|(record, _)| record)
     }
 
-    async fn read_ordinary_version_transaction(
+    async fn read_transaction_record(
         &self,
         version: u64,
-    ) -> Result<(VersionTransaction, Cow<'_, ManifestLocation>)> {
-        if version == self.manifest.version && self.manifest.branch.is_none() {
-            let transaction = self
-                .state
-                .read_transaction_from_storage(self.manifest, &self.state.manifest_location)
-                .await?;
-            return Ok((
-                VersionTransaction {
-                    version,
-                    timestamp: self.manifest.timestamp(),
-                    transaction,
-                },
-                Cow::Borrowed(&self.state.manifest_location),
+    ) -> Result<(VersionTransaction, Option<Cow<'_, ManifestLocation>>)> {
+        // Even the held version on a named branch may have been republished.
+        let state = self.state;
+        let tagged = state.selected_manifest(self.manifest).is_some();
+        let held = !tagged && version == self.manifest.version && self.manifest.branch.is_none();
+        let location = if held {
+            Cow::Borrowed(&state.manifest_location)
+        } else {
+            self.ensure_branch_exists().await?;
+            Cow::Owned(
+                state
+                    .commit_handler
+                    .resolve_version_location(&state.base, version, &state.storage)
+                    .await?,
+            )
+        };
+        if location.version != version {
+            return Err(Error::corrupt_file(
+                location.path.clone(),
+                format!("expected version {version}, resolved {}", location.version),
             ));
         }
 
-        // A fresh handle may have loaded its manifest before binding the branch
-        // registration. Verify even the held manifest against the live location.
-        self.ensure_branch_exists().await?;
-        let mut manifest_location = self
-            .state
-            .commit_handler
-            .resolve_version_location(&self.state.base, version, &self.state.storage)
-            .await?;
-
-        let cached_manifest = if manifest_location.size.is_some()
-            && (self.manifest.branch.is_none() || manifest_location.e_tag.is_some())
+        let cached = if held {
+            (self.manifest_generation(&location).is_some()
+                || (state.is_stored_manifest(self.manifest)
+                    && self.manifest.transaction_section.is_none()))
+            .then(|| self.manifest.clone())
+        } else if !tagged
+            && location.size.is_some()
+            && location.e_tag.as_deref().is_some_and(strong_etag)
         {
-            let manifest_key = ManifestKey {
-                version: manifest_location.version,
-                e_tag: manifest_location.e_tag.as_deref(),
-            };
-            self.state.metadata_cache.get_with_key(&manifest_key).await
+            // The held snapshot may retain its original cache across a storage
+            // change. A newly resolved version uses the current backend's scope.
+            state
+                .session
+                .metadata_cache()
+                .for_dataset(&state.uri)
+                .get_with_key(&ManifestKey {
+                    version,
+                    e_tag: location.e_tag.as_deref(),
+                })
+                .await
         } else {
             None
         };
 
-        let manifest = match cached_manifest {
-            Some(manifest) => manifest,
-            None => {
-                // Keep the DatasetNotFound variant callers expect for a missing
-                // version.
-                let (manifest, file_size) = read_manifest_with_size(
-                    &self.state.storage,
-                    &manifest_location.path,
-                    manifest_location.size,
-                )
-                .await
-                .map_err(|e| match &e {
-                    Error::NotFound { uri, .. } => {
-                        Error::dataset_not_found(uri.clone(), box_error(e))
-                    }
-                    _ => e,
-                })?;
-                // Reuse the size from the footer read when opening the inline transaction.
-                manifest_location.size = Some(file_size);
-                Arc::new(manifest)
+        if let Some(manifest) = cached
+            && let Some(record) = self.read_cached_record(&manifest, &location).await?
+        {
+            if !held {
+                self.ensure_branch_exists().await?;
             }
-        };
-
-        // The resolved manifest must belong to this dataset's branch. A
-        // mismatch means the commit handler resolved against a different chain
-        // (for example an external manifest store that ignores
-        // branch-qualified paths); error loudly rather than hand back another
-        // branch's transaction.
-        if manifest.branch != self.manifest.branch {
-            return Err(Error::internal(format!(
-                "reading version {} on branch '{}' resolved a manifest belonging to branch '{}'",
-                version,
-                refs::normalize_branch(self.manifest.branch.as_deref()),
-                refs::normalize_branch(manifest.branch.as_deref()),
-            )));
+            return Ok((record, Some(location)));
         }
 
-        let transaction = self
-            .state
-            .read_transaction_from_storage(&manifest, &manifest_location)
+        // Without a usable validator, read the record and its manifest together.
+        // A fresh response cannot populate a cache key from an earlier listing.
+        let record = if held {
+            self.read_held_record().await?
+        } else {
+            let record = read_record_at(state, &location, |manifest, _| {
+                validate_history_manifest(self.manifest, &location, manifest)
+            })
             .await?;
-        self.ensure_branch_exists().await?;
+            self.ensure_branch_exists().await?;
+            record
+        };
+        Ok((record, None))
+    }
 
-        Ok((
-            VersionTransaction {
-                version: manifest.version,
-                timestamp: manifest.timestamp(),
-                transaction,
+    async fn read_held_record(&self) -> Result<VersionTransaction> {
+        let location = &self.state.manifest_location;
+        let selected = self.state.selected_manifest(self.manifest);
+        tagged_manifest::read_record_with_selection(
+            self.state,
+            location,
+            selected,
+            |manifest, _| {
+                validate_history_manifest(self.manifest, location, manifest)?;
+                if !same_transaction_snapshot(self.manifest, manifest) {
+                    return Err(Error::RefConflict {
+                        message: format!("manifest {} changed since it was opened", location.path),
+                    });
+                }
+                Ok(())
             },
-            Cow::Owned(manifest_location),
-        ))
+        )
+        .await
+    }
+
+    async fn read_cached_record(
+        &self,
+        manifest: &Manifest,
+        location: &ManifestLocation,
+    ) -> Result<Option<VersionTransaction>> {
+        validate_history_manifest(self.manifest, location, manifest)?;
+        let transaction = if let Some(pos) = manifest.transaction_section {
+            // Cached offsets are valid only in the generation that supplied them.
+            let Some(tx) =
+                read_section_conditional::<pb::Transaction>(&self.state.storage, location, pos)
+                    .await?
+            else {
+                return Ok(None);
+            };
+            Some(Transaction::try_from(tx)?)
+        } else {
+            self.state
+                .read_transaction_from_storage(manifest, location)
+                .await?
+        };
+        Ok(Some(VersionTransaction {
+            version: manifest.version,
+            timestamp: manifest.timestamp(),
+            transaction,
+        }))
     }
 
     /// Read the transaction file for this version of the dataset.
@@ -1326,21 +1420,16 @@ impl TableView<'_> {
         &self,
         recent_transactions: usize,
     ) -> Result<Vec<Option<Transaction>>> {
-        let mut transactions = vec![];
-        let mut table = self.to_table();
-
-        loop {
-            let transaction = table.read_transaction().await?;
-            transactions.push(transaction);
-
-            if transactions.len() >= recent_transactions {
-                break;
-            } else {
-                match table.checkout_version(table.version_id() - 1).await {
-                    Ok(checked_out) => table = checked_out,
-                    Err(Error::DatasetNotFound { .. }) => break,
-                    Err(err) => return Err(err),
-                }
+        let mut transactions = vec![self.read_transaction().await?];
+        // Keep the original table identity for every predecessor.
+        for version in (1..self.manifest.version)
+            .rev()
+            .take(recent_transactions.saturating_sub(1))
+        {
+            match self.read_transaction_by_version(version).await {
+                Ok(transaction) => transactions.push(transaction),
+                Err(Error::DatasetNotFound { .. }) => break,
+                Err(err) => return Err(err),
             }
         }
 

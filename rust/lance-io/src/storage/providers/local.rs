@@ -56,6 +56,12 @@ struct FileSystemDirOperations {
 #[cfg(any(windows, test, feature = "test-util"))]
 #[lance_derive::async_trait]
 impl LocalDirOperations for FileSystemDirOperations {
+    fn file_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
+        self.local_file_system
+            .path_to_filesystem(&to_os_path(path)?)
+            .map_err(|error| crate::storage::backend::object_store::from_error(error).into())
+    }
+
     fn directory_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
         // This maps directory prefixes, which may themselves end in '#<digits>'.
         // A valid placeholder filename bypasses LocalFileSystem's file-name guard

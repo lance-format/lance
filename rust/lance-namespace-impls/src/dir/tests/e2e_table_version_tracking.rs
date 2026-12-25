@@ -511,6 +511,69 @@ impl LanceNamespace for RegisteredVersion {
     }
 }
 
+#[rstest]
+#[case::pinned(Some(2))]
+#[case::latest(None)]
+#[tokio::test]
+async fn test_managed_branch_requires_storage_ref(#[case] version: Option<u64>) {
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write(batch(1), uri, None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    let location = &dev.manifest_location().path;
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion::new(2, location.to_string()),
+        listed_path: None,
+    });
+    let open = async || {
+        DatasetBuilder::from_namespace(namespace.clone(), vec!["t".into()])
+            .await
+            .unwrap()
+            .with_branch("dev", version)
+            .load()
+            .await
+    };
+
+    let expected = record_batch!(("id", Int32, [1, 7])).unwrap();
+    let opened = open().await.unwrap();
+    assert_eq!(opened.manifest_location().path, *location);
+    assert_eq!(opened.manifest.branch.as_deref(), Some("dev"));
+    assert_eq!(opened.version_id(), 2);
+    assert_eq!(opened.get_fragments().len(), 2);
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+
+    // Keep the same catalog record and manifest, hiding only the branch identity.
+    let store = main.storage(None).await.unwrap();
+    let root = main.branch_location().path;
+    let reference = lance::dataset::refs::branch_contents_path(&root, "dev");
+    let saved = root.join("saved-dev.json");
+    store.rename(&reference, &saved).await.unwrap();
+    assert!(store.exists(location).await.unwrap());
+    let error = open().await.unwrap_err();
+    assert!(
+        matches!(error.find_root(), lance_core::Error::RefNotFound { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("branch dev does not exist"),
+        "{error}"
+    );
+
+    store.rename(&saved, &reference).await.unwrap();
+    let restored = open().await.unwrap();
+    assert_eq!(
+        restored.branch_identifier().await.unwrap(),
+        dev.branch_identifier().await.unwrap()
+    );
+    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RegisteredSize {
     Omitted,

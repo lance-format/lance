@@ -636,6 +636,9 @@ impl Writer for ObjectWriter {
     }
 }
 
+mod staged;
+pub use staged::StagedLocalOutput;
+
 pub struct LocalWriter {
     path: Path,
     state: LocalWriteState,

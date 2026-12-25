@@ -1760,3 +1760,717 @@ fn wide_window_skips_invisible_high_score_docs(#[case] block_size: usize) {
     assert!(auto_windows > 0, "Auto must open wide windows");
     assert_eq!(auto, classic, "Auto changed ranked rows or score bits");
 }
+
+fn shared_clause(term: u32, pos: u32, list: &PostingList, num_docs: usize) -> PostingIterator {
+    PostingIterator::with_query_weight(format!("t{term}"), term, pos, 1.0, list.clone(), num_docs)
+}
+
+/// Physical-group reuse eliminates duplicate-column copies/compaction, tightens
+/// duplicate follower local block bounds (`mult[p] * block_bound`), and keeps
+/// inclusive tie ordering exact with interleaved repeated clauses.
+#[test]
+fn wide_window_physical_reuse_skips_blocks_and_preserves_inclusive_ties() {
+    let num_docs = 2_048usize;
+    let docs = unit_length_docs(num_docs);
+    let make_impact = |ids: Vec<u32>, freqs: Vec<u32>| {
+        let len = ids.len();
+        generate_impact_posting_list_with_freqs_and_block_size(
+            ids,
+            freqs,
+            vec![1; len],
+            MAX_POSTING_BLOCK_SIZE,
+        )
+    };
+
+    // 6 logical / 4 physical (`not`, `or`, `be` x2, `to` x2): blocks 1280..2048
+    // of `to` have `prefix 30 + 2*1 = 32 <= 40` and skip in O(1), whereas loose
+    // `block_bound(1) + global_bound(10)` would not skip.
+    let not_docs: Vec<_> = (0..512u32)
+        .map(|i| (i * 4, if i < 4 { 5 } else { 10 }))
+        .collect();
+    let or_docs: Vec<_> = (0..1_024u32)
+        .map(|i| (i * 2, if i < 8 { 5 } else { 10 }))
+        .collect();
+    let be_ids: Vec<u32> = (0..num_docs as u32)
+        .filter(|&d| d.is_multiple_of(4) || !d.is_multiple_of(3))
+        .collect();
+    let be_list = make_impact(be_ids.clone(), vec![5; be_ids.len()]);
+    let to_ids: Vec<u32> = (0..num_docs as u32).collect();
+    let to_freqs = to_ids
+        .iter()
+        .map(|&d| if d < 16 || d == 1_025 { 10 } else { 1 })
+        .collect();
+    let to_list = make_impact(to_ids, to_freqs);
+
+    let build_six = move || {
+        vec![
+            wide_clause(0, 1.0, &not_docs, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &or_docs, MAX_POSTING_BLOCK_SIZE, num_docs),
+            shared_clause(2, 2, &be_list, num_docs),
+            shared_clause(2, 3, &be_list, num_docs),
+            shared_clause(3, 4, &to_list, num_docs),
+            shared_clause(3, 5, &to_list, num_docs),
+        ]
+    };
+    let unpruned = assert_wide_paths_agree(
+        &build_six,
+        &docs,
+        &|| UnitScorer,
+        &FtsSearchParams::default(),
+    );
+    let pruned = assert_wide_paths_agree(&build_six, &docs, &|| UnitScorer, &wide_params(4));
+    assert!(unpruned.windows >= 2 && pruned.windows >= 2 && pruned.blocks_skipped > 0);
+
+    // Interleaved duplicates (`[a_0, b, a_1, c_0, c_1]`) under exclusive and inclusive floors.
+    let a_ids: Vec<u32> = (0..512u32).map(|i| i * 4).collect();
+    let a_freqs: Vec<u32> = a_ids
+        .iter()
+        .map(|&d| if d < 20 || d == 1_024 { 8 } else { 1 })
+        .collect();
+    let a_list = make_impact(a_ids.clone(), a_freqs.clone());
+    let b_docs: Vec<_> = a_ids.into_iter().zip(a_freqs).collect();
+    let c_ids: Vec<u32> = (0..num_docs as u32).collect();
+    let c_freqs = c_ids
+        .iter()
+        .map(|&d| if d < 20 || d == 1_024 { 4 } else { 1 })
+        .collect();
+    let c_list = make_impact(c_ids, c_freqs);
+    let build_interleaved = move || {
+        vec![
+            shared_clause(0, 0, &a_list, num_docs),
+            wide_clause(1, 1.0, &b_docs, MAX_POSTING_BLOCK_SIZE, num_docs),
+            shared_clause(0, 2, &a_list, num_docs),
+            shared_clause(2, 3, &c_list, num_docs),
+            shared_clause(2, 4, &c_list, num_docs),
+        ]
+    };
+    for params in [FtsSearchParams::default(), wide_params(5)] {
+        assert!(
+            assert_wide_paths_agree(&build_interleaved, &docs, &|| UnitScorer, &params).windows
+                >= 2
+        );
+    }
+    let run_inc = |mode, wide| {
+        let mut w = Wand::new(
+            Operator::And,
+            build_interleaved().into_iter(),
+            &docs,
+            UnitScorer,
+        )
+        .with_bulk_and_mode(mode)
+        .with_bulk_and_wide(wide)
+        .with_floor_mode(CompetitiveFloorMode::Inclusive);
+        let mut r: Vec<_> = w
+            .search(&wide_params(5), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits(), h.freqs))
+            .collect();
+        r.sort_unstable();
+        r
+    };
+    assert_eq!(
+        run_inc(BulkAndMode::On, WideOverride::Always),
+        run_inc(BulkAndMode::Off, WideOverride::Off),
+    );
+}
+
+/// Repeated-term phrase queries (`slop = 0, 2`, with/without floor) across
+/// repeated lead, repeated follower, and all-duplicate topologies.
+#[test]
+fn wide_window_repeated_phrase_queries() {
+    let num_docs = 1_024usize;
+    let docs = unit_length_docs(num_docs);
+    let make_pos = |ids: Vec<u32>, pos_fn: fn(u32) -> Vec<u32>| {
+        let positions = ids.iter().map(|&d| pos_fn(d)).collect();
+        generate_posting_list_with_positions(ids, positions, 4.0, true)
+    };
+    let to = make_pos((0..256u32).map(|i| i * 2).collect(), |d| {
+        if d.is_multiple_of(8) {
+            vec![0, 1, 2, 3]
+        } else {
+            vec![0, 2]
+        }
+    });
+    let long_be = make_pos((0..512u32).map(|i| i * 2).collect(), |d| {
+        if d.is_multiple_of(4) {
+            vec![1, 3]
+        } else {
+            vec![5]
+        }
+    });
+    let short_be = make_pos((0..128u32).map(|i| i * 4).collect(), |d| {
+        if d.is_multiple_of(8) {
+            vec![1, 3]
+        } else {
+            vec![5]
+        }
+    });
+
+    let topologies: [&dyn Fn() -> Vec<PostingIterator>; 3] = [
+        &|| {
+            vec![
+                shared_clause(0, 0, &to, num_docs),
+                shared_clause(0, 1, &to, num_docs),
+                shared_clause(1, 2, &long_be, num_docs),
+            ]
+        },
+        &|| {
+            vec![
+                shared_clause(1, 0, &short_be, num_docs),
+                shared_clause(0, 1, &to, num_docs),
+                shared_clause(0, 2, &to, num_docs),
+            ]
+        },
+        &|| {
+            vec![
+                shared_clause(0, 0, &to, num_docs),
+                shared_clause(0, 1, &to, num_docs),
+            ]
+        },
+    ];
+    for slop in [0u32, 2] {
+        for params in [
+            FtsSearchParams::default().with_phrase_slop(Some(slop)),
+            wide_params(3).with_phrase_slop(Some(slop)),
+        ] {
+            for build in topologies {
+                let run = assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &params);
+                assert!(run.windows > 0 && !run.rows.is_empty());
+            }
+        }
+    }
+}
+
+/// Exercises O(1) `prefix_bound` block skip, `min_freq` integer cutoff (with
+/// `freq >= FREQ_LUT_BUCKETS`), multi-segment follower advance (`i_end < n`),
+/// and the non-monotone NaN LUT fallback (`InverseDocLengthScorer`).
+#[test]
+fn wide_window_prefix_skip_min_freq_cutoff_and_non_monotone_fallback() {
+    let num_docs = 4_096usize;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 4 + (doc_id as u32 * 7) % 32);
+    }
+    docs.set_quantized_scoring(true);
+
+    let lead: Vec<_> = (0..1_024u32)
+        .map(|i| {
+            (
+                i * 4,
+                if i < 6 {
+                    80
+                } else if i == 601 {
+                    85
+                } else if i.is_multiple_of(31) {
+                    12
+                } else {
+                    1 + i % 3
+                },
+            )
+        })
+        .collect();
+    let follower: Vec<_> = (0..num_docs as u32)
+        .filter(|&d| !d.is_multiple_of(5))
+        .map(|d| {
+            (
+                d,
+                if d < 256 || d == 2_404 {
+                    32
+                } else if (1_024..2_048).contains(&d) || (2_560..3_200).contains(&d) {
+                    1
+                } else {
+                    2 + d % 4
+                },
+            )
+        })
+        .collect();
+    let build = move || {
+        vec![
+            wide_clause(0, 1.0, &lead, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 0.9, &follower, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+
+    for params in [FtsSearchParams::default(), wide_params(4), wide_params(20)] {
+        let run = assert_wide_paths_agree(&build, &docs, &|| VariedBm25ShapeScorer, &params);
+        assert!(run.windows >= 2);
+        if params.limit == Some(4) {
+            assert!(run.blocks_skipped > 0);
+        }
+    }
+    let unit_docs = unit_length_docs(num_docs);
+    assert!(
+        assert_wide_paths_agree(
+            &build,
+            &unit_docs,
+            &|| InverseDocLengthScorer,
+            &wide_params(4)
+        )
+        .windows
+            >= 2
+    );
+}
+
+/// Single-parameter `LANCE_FTS_WIDE_WINDOW` parsing, legacy narrow fallback
+/// (`Off`), forced wide (`On`), and preservation of all safety boundaries
+/// (`>16` clauses, `search_after`, memory reservation, and grouped terms).
+#[test]
+fn wide_window_mode_parse_fallback_and_safety_boundaries() {
+    assert_eq!(WideWindowMode::default(), WideWindowMode::Auto);
+    for (raw, expected) in [
+        ("auto", Some(WideWindowMode::Auto)),
+        ("  AUTO \n", Some(WideWindowMode::Auto)),
+        ("on", Some(WideWindowMode::On)),
+        ("1", Some(WideWindowMode::On)),
+        ("off", Some(WideWindowMode::Off)),
+        ("0", Some(WideWindowMode::Off)),
+        ("", None),
+        ("always", None),
+        ("2", None),
+    ] {
+        assert_eq!(WideWindowMode::parse(raw), expected, "{raw:?}");
+    }
+
+    let params = wide_params(10);
+    let run_mode = |build: &dyn Fn() -> Vec<PostingIterator>, docs: &DocSet, mode, wide| {
+        let mut wand = Wand::new(Operator::And, build().into_iter(), docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_wide_window_mode(wide);
+        let mut rows: Vec<_> = wand
+            .search(&params, &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        rows.sort_unstable();
+        (
+            rows,
+            wand.and_window_stats.wide_windows,
+            wand.bulk_and_searches,
+        )
+    };
+
+    // 1. `Off` forces legacy narrow on a skewed query that `Auto` sends to wide.
+    let (skew_docs, skew_build) = skewed_bm25_corpus(2);
+    let (classic, ..) = run_mode(
+        &skew_build,
+        &skew_docs,
+        BulkAndMode::Off,
+        WideWindowMode::Off,
+    );
+    let (auto, auto_wins, _) = run_mode(
+        &skew_build,
+        &skew_docs,
+        BulkAndMode::On,
+        WideWindowMode::Auto,
+    );
+    let (off, off_wins, off_bulk) = run_mode(
+        &skew_build,
+        &skew_docs,
+        BulkAndMode::On,
+        WideWindowMode::Off,
+    );
+    assert_eq!(auto, classic);
+    assert_eq!(off, classic);
+    assert!(auto_wins > 0 && off_bulk > 0 && off_wins == 0);
+
+    // 2. `On` opens wide on a balanced query that `Auto` keeps narrow.
+    let num_docs = MAX_POSTING_BLOCK_SIZE * 4;
+    let bal_docs = unit_length_docs(num_docs);
+    let bal_a: Vec<_> = (0..num_docs as u32)
+        .step_by(2)
+        .map(|d| (d, 1 + d % 3))
+        .collect();
+    let bal_b: Vec<_> = (0..num_docs as u32)
+        .filter(|&d| d % 3 != 0)
+        .map(|d| (d, 1 + d % 4))
+        .collect();
+    let bal_build = || {
+        vec![
+            wide_clause(0, 1.0, &bal_a, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &bal_b, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let (classic_bal, ..) = run_mode(&bal_build, &bal_docs, BulkAndMode::Off, WideWindowMode::Off);
+    assert_eq!(
+        run_mode(&bal_build, &bal_docs, BulkAndMode::On, WideWindowMode::Auto).1,
+        0
+    );
+    let (on_bal, on_wins, _) = run_mode(&bal_build, &bal_docs, BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(on_bal, classic_bal);
+    assert!(on_wins > 0);
+
+    // 3. `On` never bypasses single-clause, >16 clauses, search_after,
+    //    memory/candidate_memory reservations, plain postings, or groups.
+    let single_build = || {
+        vec![wide_clause(
+            0,
+            1.0,
+            &bal_a,
+            MAX_POSTING_BLOCK_SIZE,
+            num_docs,
+        )]
+    };
+    let (on_1, on_1_wins, _) = run_mode(
+        &single_build,
+        &bal_docs,
+        BulkAndMode::On,
+        WideWindowMode::On,
+    );
+    assert_eq!(
+        on_1,
+        run_mode(
+            &single_build,
+            &bal_docs,
+            BulkAndMode::Off,
+            WideWindowMode::Off
+        )
+        .0
+    );
+    assert_eq!(on_1_wins, 0, "single-clause must stay out of wide windows");
+
+    let many_build = || {
+        (0..17u32)
+            .map(|t| wide_clause(t, 1.0, &bal_a, MAX_POSTING_BLOCK_SIZE, num_docs))
+            .collect()
+    };
+    let (on_17, on_17_wins, _) =
+        run_mode(&many_build, &bal_docs, BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(
+        on_17,
+        run_mode(
+            &many_build,
+            &bal_docs,
+            BulkAndMode::Off,
+            WideWindowMode::Off
+        )
+        .0
+    );
+    assert_eq!(on_17_wins, 0);
+
+    let resolver = |key: u64| Ok(Some(key));
+    let run_sa = |mode| {
+        let mut w = Wand::new(
+            Operator::And,
+            bal_build().into_iter(),
+            &bal_docs,
+            UnitScorer,
+        )
+        .with_bulk_and_mode(mode)
+        .with_wide_window_mode(WideWindowMode::On)
+        .with_search_after(SearchAfterConfig {
+            after: None,
+            resolve_row_addr: &resolver,
+            boost: 1.0,
+        });
+        let mut rows: Vec<_> = w
+            .search(&params, &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        rows.sort_unstable();
+        (rows, w.and_window_stats.wide_windows)
+    };
+    let (sa_on, sa_wins) = run_sa(BulkAndMode::On);
+    assert_eq!(sa_on, run_sa(BulkAndMode::Off).0);
+    assert_eq!(sa_wins, 0);
+
+    let pool: Arc<dyn datafusion_execution::memory_pool::MemoryPool> = Arc::new(
+        datafusion_execution::memory_pool::GreedyMemoryPool::new(1 << 20),
+    );
+    let memory = crate::scalar::inverted::FtsSearchMemory::for_pool(&pool);
+    let cand_res = memory.as_ref().map(|m| m.reservation());
+    for (mem_arg, cand_arg) in [(memory.as_deref(), None), (None, cand_res.as_ref())] {
+        let mut mem = Wand::new(
+            Operator::And,
+            bal_build().into_iter(),
+            &bal_docs,
+            UnitScorer,
+        )
+        .with_bulk_and_mode(BulkAndMode::On)
+        .with_wide_window_mode(WideWindowMode::On)
+        .with_memory(mem_arg, cand_arg)
+        .unwrap();
+        let mut rows: Vec<_> = mem
+            .search(&params, &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, classic_bal);
+        assert_eq!(mem.and_window_stats.wide_windows, 0);
+    }
+
+    let plain_build = || {
+        let plain_a = PostingList::Plain(PlainPostingList::new(
+            ScalarBuffer::from_iter(bal_a.iter().map(|&(d, _)| u64::from(d))),
+            ScalarBuffer::from_iter(bal_a.iter().map(|&(_, f)| f as f32)),
+            Some(3.0),
+            None,
+        ));
+        let plain_b = PostingList::Plain(PlainPostingList::new(
+            ScalarBuffer::from_iter(bal_b.iter().map(|&(d, _)| u64::from(d))),
+            ScalarBuffer::from_iter(bal_b.iter().map(|&(_, f)| f as f32)),
+            Some(4.0),
+            None,
+        ));
+        vec![
+            shared_clause(0, 0, &plain_a, num_docs),
+            shared_clause(1, 1, &plain_b, num_docs),
+        ]
+    };
+    let (plain_on, plain_wins, _) =
+        run_mode(&plain_build, &bal_docs, BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(
+        plain_on,
+        run_mode(
+            &plain_build,
+            &bal_docs,
+            BulkAndMode::Off,
+            WideWindowMode::Off
+        )
+        .0
+    );
+    assert_eq!(plain_wins, 0);
+
+    let grp_build = || {
+        let grouped = PostingIterator::same_position_union(
+            String::from("g"),
+            1,
+            1,
+            vec![
+                wide_clause(1, 1.0, &bal_a, MAX_POSTING_BLOCK_SIZE, num_docs),
+                wide_clause(2, 1.0, &bal_b, MAX_POSTING_BLOCK_SIZE, num_docs),
+            ],
+        )
+        .unwrap();
+        vec![
+            wide_clause(0, 1.0, &bal_a, MAX_POSTING_BLOCK_SIZE, num_docs),
+            grouped,
+        ]
+    };
+    let (grp_on, grp_wins, _) =
+        run_mode(&grp_build, &bal_docs, BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(
+        grp_on,
+        run_mode(&grp_build, &bal_docs, BulkAndMode::Off, WideWindowMode::Off).0
+    );
+    assert_eq!(grp_wins, 0);
+}
+
+/// Covers remaining wide-window edge paths: `p >= 2` `prefix_bound` accumulation
+/// skip, `cutoff >= FREQ_LUT_BUCKETS` whole-segment skip, non-finite `fb_bound`
+/// fallback, and `segment_last == u32::MAX` without overflow.
+#[test]
+fn wide_window_p2_prefix_cutoff64_non_finite_and_u32_max_edges() {
+    let num_docs = 2_048usize;
+    let docs = unit_length_docs(num_docs);
+    let lead: Vec<_> = (0..512u32)
+        .map(|i| {
+            let d = i * 4;
+            let f = if i < 4 {
+                45
+            } else if d == 1_024 {
+                63
+            } else if d >= 1_536 {
+                40
+            } else {
+                30
+            };
+            (d, f)
+        })
+        .collect();
+    let f1: Vec<_> = (0..num_docs as u32)
+        .map(|d| {
+            let f = if d < 16 {
+                45
+            } else if d == 1_025 {
+                60
+            } else if (1_280..1_536).contains(&d) {
+                2
+            } else if d >= 1_536 {
+                40
+            } else {
+                30
+            };
+            (d, f)
+        })
+        .collect();
+    let f2: Vec<_> = (0..num_docs as u32)
+        .map(|d| {
+            let f = if d == 1 {
+                63
+            } else if d < 16 {
+                45
+            } else if d == 1_025 || d == 1_793 {
+                60
+            } else {
+                10
+            };
+            (d, f)
+        })
+        .collect();
+    let build3 = move || {
+        vec![
+            wide_clause(0, 1.0, &lead, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(1, 1.0, &f1, MAX_POSTING_BLOCK_SIZE, num_docs),
+            wide_clause(2, 1.0, &f2, MAX_POSTING_BLOCK_SIZE, num_docs),
+        ]
+    };
+    let run3 = assert_wide_paths_agree(&build3, &docs, &|| UnitScorer, &wide_params(4));
+    assert!(run3.windows >= 2 && run3.blocks_skipped > 0);
+
+    // Exercise `cutoff >= FREQ_LUT_BUCKETS` directly: legacy 128-doc blocks
+    // carry a loose `block_max_score` (500.0) that passes `prefix_bound`, while
+    // `BoundedScorer` caps `st.lut[63]` at 63.0 so `cutoff` reaches 64 and
+    // skips the uncompeting follower block whole without decoding it.
+    struct BoundedScorer;
+    impl Scorer for BoundedScorer {
+        fn query_weight(&self, _: &str) -> f32 {
+            1.0
+        }
+        fn doc_weight(&self, freq: u32, _: u32) -> f32 {
+            freq.min(63) as f32
+        }
+        fn impact_doc_weight_upper_bound(&self, max_freq: u32, _: u32) -> f32 {
+            max_freq.min(63) as f32
+        }
+    }
+    let leg_lead_ids: Vec<u32> = (0..256u32).map(|i| i * 4).collect();
+    let leg_lead_freqs: Vec<u32> = (0..256u32).map(|i| if i < 4 { 63 } else { 5 }).collect();
+    let leg_lead = PostingList::Compressed(CompressedPostingList::new(
+        compress_posting_list_with_tail_codec_and_block_size(
+            leg_lead_ids.len(),
+            leg_lead_ids.iter(),
+            leg_lead_freqs.iter(),
+            [120.0_f32, 500.0_f32].into_iter(),
+            crate::scalar::inverted::PostingTailCodec::VarintDelta,
+            LEGACY_BLOCK_SIZE,
+        )
+        .unwrap(),
+        500.0,
+        leg_lead_ids.len() as u32,
+        crate::scalar::inverted::PostingTailCodec::VarintDelta,
+        LEGACY_BLOCK_SIZE,
+        None,
+        None,
+    ));
+    let leg_f1_ids: Vec<u32> = (0..1_024u32).collect();
+    let leg_f1_freqs: Vec<u32> = (0..1_024u32).map(|d| if d < 16 { 63 } else { 1 }).collect();
+    let leg_f1 = PostingList::Compressed(CompressedPostingList::new(
+        compress_posting_list_with_tail_codec_and_block_size(
+            leg_f1_ids.len(),
+            leg_f1_ids.iter(),
+            leg_f1_freqs.iter(),
+            [63.0, 5.0, 5.0, 5.0, 63.0, 5.0, 5.0, 5.0].into_iter(),
+            crate::scalar::inverted::PostingTailCodec::VarintDelta,
+            LEGACY_BLOCK_SIZE,
+        )
+        .unwrap(),
+        63.0,
+        leg_f1_ids.len() as u32,
+        crate::scalar::inverted::PostingTailCodec::VarintDelta,
+        LEGACY_BLOCK_SIZE,
+        None,
+        None,
+    ));
+    let build_cutoff = || {
+        vec![
+            shared_clause(0, 0, &leg_lead, num_docs),
+            shared_clause(1, 1, &leg_f1, num_docs),
+        ]
+    };
+    let cutoff_run =
+        assert_wide_paths_agree(&build_cutoff, &docs, &|| BoundedScorer, &wide_params(4));
+    assert!(cutoff_run.windows >= 2 && cutoff_run.blocks_skipped > 0);
+
+    struct InfLowBoundScorer;
+    impl Scorer for InfLowBoundScorer {
+        fn query_weight(&self, _: &str) -> f32 {
+            1.0
+        }
+        fn doc_weight(&self, freq: u32, _: u32) -> f32 {
+            freq as f32
+        }
+        fn impact_doc_weight_upper_bound(&self, max_freq: u32, _: u32) -> f32 {
+            if max_freq <= 2 {
+                f32::INFINITY
+            } else {
+                max_freq as f32
+            }
+        }
+    }
+    let inf_run = assert_wide_paths_agree(&build3, &docs, &|| InfLowBoundScorer, &wide_params(4));
+    assert!(inf_run.windows >= 2);
+
+    struct MaxDocSource;
+    impl WandDocuments for MaxDocSource {
+        type Candidate = u64;
+        fn len(&self) -> usize {
+            4
+        }
+        fn any_invisible(&self) -> bool {
+            false
+        }
+        fn scoring_norms(&self) -> Option<&[u8]> {
+            None
+        }
+        fn scoring_num_tokens(&self, _: u32) -> u32 {
+            1
+        }
+        fn doc_length(&self, _: &DocInfo) -> u32 {
+            1
+        }
+        fn document_key(&self, doc: &DocInfo) -> Option<u64> {
+            Some(doc.doc_id())
+        }
+        fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64> {
+            Some(u64::from(doc_id))
+        }
+        fn candidate_from_key(&self, key: u64) -> u64 {
+            key
+        }
+        fn flat_documents(&self) -> Option<FlatDocuments<'_>> {
+            None
+        }
+        fn flat_doc_length(&self, _: u64, _: u64, _: bool) -> u32 {
+            1
+        }
+    }
+    let tail_a = vec![(10u32, 1u32), (20, 2), (u32::MAX - 1, 3), (u32::MAX, 4)];
+    let tail_b = vec![
+        (10u32, 2u32),
+        (20, 1),
+        (u32::MAX - 2, 1),
+        (u32::MAX - 1, 2),
+        (u32::MAX, 5),
+    ];
+    let run_tail = |mode, wide| {
+        let mut w = Wand::new(
+            Operator::And,
+            vec![
+                wide_clause(0, 1.0, &tail_a, MAX_POSTING_BLOCK_SIZE, 4),
+                wide_clause(1, 1.0, &tail_b, MAX_POSTING_BLOCK_SIZE, 4),
+            ]
+            .into_iter(),
+            &MaxDocSource,
+            UnitScorer,
+        )
+        .with_bulk_and_mode(mode)
+        .with_wide_window_mode(wide);
+        let mut rows: Vec<_> = w
+            .search(&wide_params(4), &NoOpMetricsCollector)
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        rows.sort_unstable();
+        (rows, w.and_window_stats.wide_windows)
+    };
+    let (tail_wide, tail_wins) = run_tail(BulkAndMode::On, WideWindowMode::On);
+    assert_eq!(tail_wide, run_tail(BulkAndMode::Off, WideWindowMode::Off).0);
+    assert!(tail_wins > 0 && tail_wide.iter().any(|&(d, _)| d == u64::from(u32::MAX)));
+}

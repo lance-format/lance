@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod fragment_lookup;
 mod offset_deletions;
 
 use std::num::NonZeroU32;
@@ -475,14 +476,7 @@ async fn test_take_shares_scheduler_across_fragments_without_deadlock() {
         .collect();
     let view = table.view();
     let batch = view
-        .take_fragment_groups(
-            &row_addrs,
-            Arc::new(table.schema().clone()),
-            read_config,
-            8,
-            false,
-            None,
-        )
+        .take_fragment_groups(&row_addrs, table.schema(), read_config, 8, false, None)
         .await
         .unwrap();
     assert_eq!(values(&batch), expected.as_slice());

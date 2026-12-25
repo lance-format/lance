@@ -1567,11 +1567,16 @@ class LanceDataset(pa.dataset.Dataset):
             immutable row-level expressions are accepted. Resolve query-local
             values such as ``now()`` to literals before distributing the query.
         index_name : str
-            Explicit logical B-tree, Bitmap, or LabelList index. The complete
-            predicate must have an exact native index plan; LabelList requires
-            format version 1 or newer and supports exact membership predicates
-            (such as ``array_has``, ``array_has_any``, and ``array_has_all``),
-            not whole-list equality. Other families remain unsupported.
+            Explicit logical B-tree, Bitmap, LabelList, ZoneMap, or BloomFilter
+            index. B-tree, Bitmap, and LabelList require a complete exact native
+            index plan; LabelList requires format version 1 or newer and
+            supports exact membership predicates (such as ``array_has``,
+            ``array_has_any``, and ``array_has_all``), not whole-list equality.
+            ZoneMap and BloomFilter return conservative ``AtMost`` candidate
+            bounds (requiring residual evaluation) for pruning predicates and
+            mixed conjuncts, and exact bounds for standalone ``IS NULL`` (plus
+            ZoneMap ``IS NOT NULL``) when the index stores a null bitmap. Other
+            families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric
             version alone is insufficient; historical handles without an identity
@@ -4052,7 +4057,9 @@ class LanceDataset(pa.dataset.Dataset):
             A mapping of column names to a SQL expression. A key may also name a
             field nested in struct columns, such as ``"s.x"``, which keeps the
             other fields of ``s``. In a row where ``s`` is null, ``s`` becomes a
-            struct with ``x`` set and its other fields null.
+            struct with ``x`` set and its other fields null. A JSON column takes
+            null, JSON text, or bytes that hold JSONB or JSON text. The update
+            fails on any other value. Cast a number to a string to store it.
         where : str or pa.compute.Expression, optional
             A SQL predicate or pyarrow Expression indicating which rows should
             be updated.

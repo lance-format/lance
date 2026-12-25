@@ -950,7 +950,7 @@ async fn physical_plan_entry_empty_prefilter_enforces_native_rq_refine_budget() 
             &indices,
             &query,
             PreFilterSource::FilteredRowIds(empty_filter_exec),
-            None,
+            Default::default(),
             None,
             None,
         )
@@ -1214,7 +1214,7 @@ async fn physical_plan_batch_and_zero_nprobe_enforce_refine_factor_zero() {
             &indices,
             &query,
             PreFilterSource::FilteredRowIds(Arc::new(EmptyExec::new(empty_rowids_schema.clone()))),
-            None,
+            Default::default(),
             None,
             None,
         )

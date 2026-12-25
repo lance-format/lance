@@ -95,19 +95,12 @@ struct FtsPlanContext<'a> {
 
 impl FtsPlanContext<'_> {
     async fn masks(&self, stale_rows: &IndexVisibility) -> Result<PreFilterMasks> {
-        let external_mask = self.external_mask.cloned();
-        match self.overlay_domain {
-            MaskDomain::RowAddress => Ok(PreFilterMasks {
-                overlay_block: stale_rows
-                    .block_mask_by_address()
-                    .map(|block| DomainMask::row_addrs(Arc::new(block))),
-                external_mask: external_mask.map(DomainMask::row_ids),
-            }),
-            MaskDomain::RowId => Ok(PreFilterMasks::row_ids(
-                stale_rows.block_mask().await?,
-                external_mask,
-            )),
-        }
+        PreFilterMasks::from_visibility(
+            stale_rows,
+            self.overlay_domain,
+            self.external_mask.cloned(),
+        )
+        .await
     }
 }
 
@@ -906,7 +899,7 @@ impl Scanner {
                     // Perform vector search first then rerank according to BM25 scores
                     let vector_plan = self
                         .vector_search(
-                            &VectorFilter::scalar(&filter_plan.expr_filter_plan),
+                            &VectorFilter::scalar(&filter_plan.expr_filter_plan, overlay_domain),
                             vector_query,
                         )
                         .await?;

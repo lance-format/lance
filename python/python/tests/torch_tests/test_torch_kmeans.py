@@ -83,6 +83,27 @@ def test_kmeans_float16_total_distance():
     assert model.centroids.dtype == torch.float16
 
 
+@pytest.mark.parametrize(
+    "default_dtype", [torch.float16, torch.bfloat16], ids=["float16", "bfloat16"]
+)
+def test_kmeans_low_precision_default_dtype(default_dtype):
+    centers = torch.tensor([[-20.0], [20.0]], dtype=torch.float32)
+    model = KMeans(2, metric="dot", centroids=centers.sign(), max_iters=1, device="cpu")
+    # Accumulation happens outside the compiled distance kernel.
+    model.dist_func = dot_distance.__wrapped__
+    data = centers.repeat(4096, 1)
+
+    previous_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(default_dtype)
+        model.fit(data)
+    finally:
+        torch.set_default_dtype(previous_dtype)
+
+    torch.testing.assert_close(model.centroids, centers)
+    assert model.total_distance == -19 * len(data)
+
+
 def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
     # For vectors with norm > 1 the dot distance (1 - x.y) sums to a negative
     # value, which must not be treated as converged before the first update.
