@@ -1740,13 +1740,12 @@ mod tests {
             })
             .collect();
         let mut dataset = (*make_test_dataset().await).clone();
-        dataset.table_state.fragment_bitmap = Arc::new(
-            fragments
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect(),
-        );
-        Arc::make_mut(&mut dataset.manifest).fragments = Arc::new(fragments);
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.fragments = Arc::new(fragments);
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
         dataset
     }
 

@@ -254,12 +254,7 @@ impl<'a> DatasetStatistics<'a> {
             };
             covered |= bitmap.clone();
         }
-        if !dataset
-            .table_state
-            .fragment_bitmap
-            .as_ref()
-            .is_subset(&covered)
-        {
+        if !dataset.fragment_bitmap().as_ref().is_subset(&covered) {
             return Ok(None);
         }
 
@@ -273,7 +268,7 @@ impl<'a> DatasetStatistics<'a> {
             for idx in &segments {
                 collect_overlay_stale_frags(idx, &overlaid, &mut stale, dataset.schema())?;
             }
-            if !stale.is_disjoint(dataset.table_state.fragment_bitmap.as_ref()) {
+            if !stale.is_disjoint(dataset.fragment_bitmap().as_ref()) {
                 return Ok(None);
             }
         }
@@ -853,7 +848,7 @@ fn withdrawn_fragments(
     let Some(coverage) = segment_coverage else {
         return RoaringBitmap::new();
     };
-    let live = dataset.table_state.fragment_bitmap.as_ref();
+    let live = dataset.fragment_bitmap().as_ref();
     stored_nulls
         .iter()
         .map(|(fragment_id, _)| aliases.get(fragment_id).copied().unwrap_or(*fragment_id))
@@ -1731,7 +1726,7 @@ async fn load_and_fold_bitmap_segment(
     } else {
         // A segment without a bitmap covers every fragment.
         let recorded = idx.fragment_bitmap.as_ref();
-        Some(recorded.unwrap_or(dataset.table_state.fragment_bitmap.as_ref()) - &stale)
+        Some(recorded.unwrap_or(dataset.fragment_bitmap().as_ref()) - &stale)
     };
     let segment_filter = segment_fragment_filter(fragment_filter, coverage.as_ref());
     let mut segment_counts: HashMap<(u32, CountKey), u64> = HashMap::new();

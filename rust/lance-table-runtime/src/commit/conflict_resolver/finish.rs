@@ -638,7 +638,7 @@ impl<'a> TransactionRebase<'a> {
                     new_indices,
                     rewrites,
                     dataset.schema(),
-                    dataset.state.fragment_bitmap.as_ref(),
+                    dataset.fragment_bitmap().as_ref(),
                     self.current_lineage.as_ref(),
                 );
 

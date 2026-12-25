@@ -73,7 +73,7 @@ pub(super) async fn resolve_merge_count(
         .map_while(|segment| match &tagged_coverage {
             Some(coverage) => coverage.get(&segment.uuid).map(rows_in),
             None => segment
-                .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+                .effective_fragment_bitmap(dataset.fragment_bitmap())
                 .map(|coverage| rows_in(&coverage)),
         })
         .collect::<Vec<_>>();

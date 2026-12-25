@@ -529,7 +529,7 @@ impl Dataset {
                         coverage |= bitmap;
                     }
                 }
-                coverage &= self.table_state.fragment_bitmap.as_ref();
+                coverage &= self.fragment_bitmap().as_ref();
                 if let Some(merged) = vector::merge::refresh_merge(
                     self,
                     &source_segments,
@@ -695,7 +695,7 @@ impl Dataset {
             && staged_coverage
                 .iter()
                 .flatten()
-                .any(|coverage| !coverage.is_subset(&self.table_state.fragment_bitmap))
+                .any(|coverage| !coverage.is_subset(self.fragment_bitmap()))
         {
             return Err(Error::invalid_input(
                 "NGram merge_segments: source segments cover retired fragments but no applicable \
@@ -1746,7 +1746,7 @@ async fn decide_segment_commit_with_contracts(
         )));
     };
 
-    let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+    let dataset_fragments = dataset.fragment_bitmap().as_ref().clone();
     let ngram_segments: Vec<_> = segments
         .iter()
         .filter(|segment| {
@@ -2680,7 +2680,7 @@ impl DatasetIndexExt for Dataset {
                     )?
                 {
                     let non_empty = idx.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                        bitmap.intersection_len(self.table_state.fragment_bitmap.as_ref()) > 0
+                        bitmap.intersection_len(self.fragment_bitmap().as_ref()) > 0
                     });
                     let details = idx.index_details.clone().map(IndexDetails);
                     let is_fts_index = details.as_ref().is_some_and(IndexDetails::supports_fts);
