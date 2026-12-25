@@ -29,7 +29,7 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Projection;
 use lance_core::{
-    ROW_ADDR,
+    ROW_ADDR, ROW_ID,
     cache::{CacheKey, CacheTier, LanceCache},
 };
 use lance_datafusion::exec::RecordBatchExec;
@@ -39,7 +39,7 @@ use lance_index::scalar::{
     lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
 };
 use lance_table::format::IndexMetadata;
-use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
+use lance_table_runtime::{TakeOptions, TakeSelection};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -54,6 +54,33 @@ use crate::{
 
 mod field_identity;
 pub(super) use field_identity::{reconcile_staged_fields, source_snapshot};
+
+/// Take covering columns in their stored physical representation so JSON
+/// columns stay JSONB bytes instead of decoding to Arrow JSON text.
+pub(super) async fn take_stored_columns(
+    dataset: &Dataset,
+    selection: TakeSelection<'_>,
+    field_ids: &[i32],
+    identity: Option<&str>,
+) -> Result<RecordBatch> {
+    let mut projection = Projection::empty(dataset.manifest.clone());
+    projection.field_ids.extend(field_ids.iter().copied());
+    match identity {
+        Some(ROW_ID) => projection.with_row_id = true,
+        Some(ROW_ADDR) => projection.with_row_addr = true,
+        Some(other) => {
+            return Err(Error::internal(format!(
+                "unexpected FTS identity column {other}"
+            )));
+        }
+        None => {}
+    }
+    let batch = dataset
+        .table_view()
+        .take_physical_with_io_stats(selection, &projection, false, TakeOptions::default(), None)
+        .await?;
+    Ok(batch.unwrap_or_else(|| RecordBatch::new_empty(Arc::new(projection.to_arrow_schema()))))
+}
 
 fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
     use arrow_schema::DataType;
@@ -844,20 +871,17 @@ impl Payload {
                 {
                     return Ok(None);
                 }
-                let projection = self.dataset.schema().project_by_ids(&[self.id], true);
                 let addresses = unique
                     .iter()
                     .map(|(address, _)| *address)
                     .collect::<Vec<_>>();
-                let table = self.dataset.table_view().to_table();
-                let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
-                let taken = table
-                    .take_with_options(
-                        TakeSelection::RowAddresses(&addresses),
-                        &projection,
-                        TakeOptions::default(),
-                    )
-                    .await?;
+                let taken = take_stored_columns(
+                    &self.dataset,
+                    TakeSelection::RowAddresses(&addresses),
+                    &[self.id],
+                    None,
+                )
+                .await?;
                 if taken.num_rows() != addresses.len() {
                     return Err(Error::internal(
                         "FTS covering materialization lost a live row",
