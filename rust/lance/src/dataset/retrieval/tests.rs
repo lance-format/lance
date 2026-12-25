@@ -5105,3 +5105,42 @@ async fn vector_late_search_returns_allowed_rows_it_never_probed(
             .all(|id| *id == 39)
     );
 }
+
+#[tokio::test]
+async fn test_search_vector_segment_cosine_zero_query() {
+    let mut ds = Box::pin(write_vector_dataset(64, 8, 64, true)).await;
+    let p = VectorIndexParams::with_ivf_sq_params(
+        DistanceType::Cosine,
+        IvfBuildParams::new(2),
+        SQBuildParams::default(),
+    );
+    Box::pin(ds.create_index(&["vec"], IndexType::Vector, None, &p, true))
+        .await
+        .unwrap();
+    let req = VectorTargetRequest {
+        column: "vec".to_string(),
+        requested_metric: Some(DistanceType::Cosine),
+        ..Default::default()
+    };
+    let target = ds.resolve_vector_target(&req).await.unwrap();
+    let (seg, pf) = (
+        &target.segments()[0],
+        target
+            .query_prefilter(None, MaskDomain::RowId)
+            .await
+            .unwrap(),
+    );
+    let run = async |key: Vec<f32>, batch: bool, n: usize| {
+        let q = make_vector_query(key, 5, DistanceType::Cosine);
+        search_vector_segment(seg, &q, batch, n, None, &pf, Arc::new(NoOpMetricsCollector))
+            .await
+            .unwrap()
+    };
+    assert!(run(vec![0.0; 8], false, 1).await.is_empty());
+    assert!(run(vec![0.0; 16], true, 2).await.is_empty());
+    let valid: Vec<f32> = (1..=8).map(|d| d as f32).collect();
+    let single = run(valid.clone(), false, 1).await;
+    let mixed = run([0.0; 8].into_iter().chain(valid).collect(), true, 2).await;
+    assert_eq!(mixed.query_indices.as_deref(), Some(&[1; 5][..]));
+    assert_eq!(mixed.row_ids, single.row_ids);
+}

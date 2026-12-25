@@ -994,6 +994,25 @@ def test_batch_indexed_query_matches_repeated_single_queries(
     )
 
 
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+def test_cosine_zero_query_matches_flat_scan(tmp_path, index_type):
+    rng = np.random.default_rng(7)
+    vecs = (np.abs(rng.standard_normal((200, 16))) + 0.01).astype(np.float32)
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array(vecs.ravel(), pa.float32()), 16)
+    ds = lance.write_dataset(pa.table({"id": range(200), "vec": fsl}), tmp_path / "ds")
+    extra = {"m": 8, "ef_construction": 32} if "HNSW" in index_type else {}
+    ds.create_index("vec", index_type, metric="cosine", num_partitions=2, **extra)
+    ds = lance.dataset(tmp_path / "ds")
+    q0 = np.zeros(16, dtype=np.float32)
+    q = {"column": "vec", "q": q0, "k": 5, "metric": "cosine", "nprobes": 2}
+    res = ds.to_table(columns=["id"], nearest={**q, "distance_range": (0.0, 2.0)})
+    assert res.num_rows == 0
+    mixed = ds.to_table(
+        columns=["query_index", "id"], nearest={**q, "q": np.stack([q0, vecs[0]])}
+    )
+    assert mixed["query_index"].to_pylist() == [1] * 5
+
+
 @pytest.mark.parametrize("query_count", [1, 2])
 @pytest.mark.parametrize("use_index", [False, True])
 def test_batch_binary_query_matches_repeated_single_queries(
