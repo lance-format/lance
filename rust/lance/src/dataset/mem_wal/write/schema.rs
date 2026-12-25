@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::json::{
     arrow_json_to_lance_json, convert_json_columns, has_json_fields, is_json_field, json_field,
 };
@@ -474,6 +475,19 @@ impl Incoming {
         match self {
             Self::Rows(batches) | Self::Tombstones(batches) => {
                 batches.iter().map(|b| b.num_rows()).sum()
+            }
+        }
+    }
+
+    /// Drop the dictionary entries no key addresses. Arrow panics on a dictionary with
+    /// more entries than its keys address when a Blob write rebuilds the rows, which
+    /// comes before the memtable drops them.
+    pub(super) fn trim_dictionaries(&mut self) {
+        match self {
+            Self::Rows(batches) | Self::Tombstones(batches) => {
+                for batch in batches {
+                    *batch = trim_batch_dictionaries(batch.clone());
+                }
             }
         }
     }

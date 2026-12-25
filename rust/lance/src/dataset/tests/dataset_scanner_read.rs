@@ -14,7 +14,7 @@ use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
     FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int32Array,
     Int64Array, LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, NullArray,
-    RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -24,10 +24,10 @@ use futures::stream::StreamExt;
 use half::f16;
 use lance_arrow::SchemaExt;
 use lance_arrow::dictionary::trim_batch_dictionaries;
-use lance_core::ROW_ID;
 use lance_core::cache::{CacheSnapshotMode, LanceCache};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datagen::{
     ArrayGeneratorExt, BatchCount, ByteCount, Dimension, RowCount, array, gen_batch,
 };
@@ -2068,6 +2068,51 @@ async fn scalar_index_builds_over_a_dictionary_with_more_entries_than_its_keys_a
     assert_eq!(count, 10);
 }
 
+/// The caller can also hand an index its training rows, which never pass through the reader.
+#[rstest]
+#[case::btree("column", IndexType::BTree, "value = 'tag-3'")]
+#[case::label_list("list", IndexType::LabelList, "array_has_any(value, ['tag-3'])")]
+#[tokio::test]
+async fn index_trains_from_rows_with_more_dictionary_entries_than_keys_address(
+    #[case] shape: &str,
+    #[case] index_type: IndexType,
+    #[case] predicate: &str,
+) {
+    // The tags of ten rows, tag-0 to tag-9, are in order, as a B-tree needs them.
+    let batch = rows_with_spare_dictionary_entries(shape, &DataType::Int8, false, 10);
+    let row_addrs: ArrayRef = Arc::new(UInt64Array::from_iter_values(0..10));
+    let training =
+        RecordBatch::try_from_iter([("value", batch["value"].clone()), (ROW_ADDR, row_addrs)])
+            .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let batches = [training.slice(0, 5), training.slice(5, 5)];
+    let params = ScalarIndexParams::default();
+    dataset
+        // `IndexType::Scalar` would ignore these rows and read the dataset.
+        .create_index_builder(&["value"], index_type, &params)
+        .preprocessed_data(Box::new(RecordBatchIterator::new(
+            batches.map(Ok),
+            training.schema(),
+        )))
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter(predicate).unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+    let count = dataset.count_rows(Some(predicate.into())).await.unwrap();
+    assert_eq!(count, 1);
+}
+
 /// A table of 200 rows that holds no spare dictionary entry, and the rows 10 to 289 to
 /// merge into it, whose dictionary has two entries more than its keys address.
 async fn merge_of_spare_dictionary_entries(shape: &str) -> (Arc<Dataset>, RecordBatch) {
@@ -2329,6 +2374,40 @@ async fn merge_takes_a_dictionary_with_more_entries_than_its_keys_address(
         .map(|id| (id, id, spare_dictionary_tag(id, true)))
         .collect::<Vec<_>>();
     assert_eq!(sorted_tags(&dataset, shape).await, expected);
+}
+
+/// A query over registered batches sorts the caller's rows.
+#[rstest]
+#[tokio::test]
+async fn sql_takes_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("column", "struct", "list", "large_list", "list_of_struct", "map")] shape: &str,
+) {
+    let rows = rows_with_spare_dictionary_entries(shape, &DataType::Int8, true, 30);
+    let ids = rows.project(&[0]).unwrap();
+    let schema = ids.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(ids)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let sorted = dataset
+        .sql("SELECT * FROM extra ORDER BY id DESC")
+        .register_arrow("extra", vec![rows.slice(0, 12), rows.slice(12, 18)])
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    let expected = (0..30)
+        .rev()
+        .map(|id| (id, id, spare_dictionary_tag(id, true)))
+        .collect::<Vec<_>>();
+    assert_eq!(tags_read(&sorted, shape), expected);
 }
 
 /// Adding a column writes a value for the deleted rows too.  When one is deleted after the
