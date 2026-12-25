@@ -8,6 +8,8 @@ pub use lance_datafusion_exec::chunker;
 pub mod dataframe;
 #[cfg(feature = "datagen")]
 pub use lance_datafusion_exec::datagen;
+#[doc(hidden)]
+pub mod dictionary_keys;
 pub mod exec;
 pub use lance_datafusion_exec::expr;
 pub mod logical_expr;

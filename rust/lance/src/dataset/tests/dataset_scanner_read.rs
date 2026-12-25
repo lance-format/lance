@@ -1621,6 +1621,124 @@ async fn automatic_byte_batches_follow_the_projected_width() {
     assert_eq!(rows, [3, 3, 2]);
 }
 
+/// Three fragments of 100 rows whose tags are `tag-{id % categories}`. Each fragment
+/// has its own dictionary, in its own order, that fits the `Int8` keys.
+async fn dataset_with_dictionary_per_fragment(
+    categories: i32,
+    version: LanceFileVersion,
+) -> Dataset {
+    let batches = (0..3)
+        .map(|fragment| {
+            let ids = fragment * 100..(fragment + 1) * 100;
+            let mut values = ids.clone().map(|id| id % categories).collect::<Vec<_>>();
+            values.rotate_left(fragment as usize * 13);
+            let keys = ids.clone().map(|id| {
+                let key = values.iter().position(|value| *value == id % categories);
+                key.unwrap() as i8
+            });
+            let keys = arrow_array::Int8Array::from_iter_values(keys);
+            let values = values.iter().map(|value| Some(format!("tag-{value}")));
+            let tags = DictionaryArray::new(keys, Arc::new(values.collect::<StringArray>()));
+            RecordBatch::try_from_iter([
+                (
+                    "id",
+                    Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                ),
+                ("tag", Arc::new(tags) as ArrayRef),
+            ])
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 100,
+            max_rows_per_group: 100,
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 3);
+    dataset
+}
+
+/// A sort combines rows of all fragments. 120 tags fit the key type together, 300 do
+/// not, and then the sorted rows have to come back in several batches.
+#[rstest]
+#[tokio::test]
+async fn ordered_scan_combines_the_dictionaries_of_fragments(
+    #[values(120, 300)] categories: i32,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
+    #[values("id", "tag")] key: &str,
+    #[values(None, Some(250))] limit: Option<i64>,
+) {
+    let dataset = dataset_with_dictionary_per_fragment(categories, version).await;
+    let mut scan = dataset.scan();
+    scan.order_by(Some(vec![
+        ColumnOrdering::desc_nulls_last(key.to_string()),
+        ColumnOrdering::asc_nulls_last("id".to_string()),
+    ]))
+    .unwrap();
+    scan.limit(limit, None).unwrap();
+    let batches = scan
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+    let mut actual = Vec::new();
+    for batch in &batches {
+        assert_eq!(
+            batch["tag"].data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8))
+        );
+        let tags = arrow_cast::cast(&batch["tag"], &DataType::Utf8).unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        for (id, tag) in ids.values().iter().zip(tags.as_string::<i32>()) {
+            actual.push((*id, tag.unwrap().to_string()));
+        }
+    }
+    let mut expected = (0..300)
+        .map(|id| (id, format!("tag-{}", id % categories)))
+        .collect::<Vec<_>>();
+    expected.sort_by(|(left_id, left), (right_id, right)| match key {
+        "id" => right_id.cmp(left_id),
+        _ => right.cmp(left).then(left_id.cmp(right_id)),
+    });
+    expected.truncate(limit.unwrap_or(300) as usize);
+    assert_eq!(actual, expected);
+}
+
+/// An index is trained on sorted values, so it needs the same combined dictionary.
+#[rstest]
+#[tokio::test]
+async fn index_training_combines_the_dictionaries_of_fragments(
+    #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+) {
+    let mut dataset = dataset_with_dictionary_per_fragment(120, LanceFileVersion::V2_1).await;
+    let params = ScalarIndexParams::for_builtin(index_type.try_into().unwrap());
+    dataset
+        .create_index(&["tag"], index_type, None, &params, false)
+        .await
+        .unwrap();
+    for (tag, expected) in [("tag-7", vec![7, 127, 247]), ("tag-99", vec![99, 219])] {
+        let mut scan = dataset.scan();
+        scan.filter(&format!("tag = '{tag}'")).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        let batch = scan.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        assert_eq!(ids, expected);
+    }
+}
+
 /// Columns read after the filter are combined across fragments. When the fragments'
 /// dictionaries hold more values together than the key type addresses, the rows have
 /// to come back in several batches instead of failing the query.

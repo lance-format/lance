@@ -47,6 +47,7 @@ use lance_arrow::DataTypeExt;
 use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
+use lance_datafusion::dictionary_keys::{narrow_dictionary_keys, widen_dictionary_keys};
 use lance_datafusion::exec::{
     LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
 };
@@ -844,6 +845,14 @@ impl Scanner {
             plan = self.take(plan, content_projection)?;
         }
 
+        // The sort can gather more dictionary values into a batch than the keys of
+        // the column address. An index-ordered input stays as it is, because its
+        // ordering is stated in terms of its own columns.
+        let unsorted_schema = plan.schema();
+        if prefix_fetch.is_none() {
+            plan = widen_dictionary_keys(plan);
+        }
+
         let input_schema = plan.schema();
         let col_exprs = ordering
             .iter()
@@ -893,19 +902,17 @@ impl Scanner {
             && self.full_text_query.is_none()
             && self.minhash_query.is_none()
         {
-            return sort_with_byte_views(
-                plan,
-                sort_exprs,
-                &self.projection_plan.physical_projection,
-            )
-            .map_err(Into::into);
+            let sorted =
+                sort_with_byte_views(plan, sort_exprs, &self.projection_plan.physical_projection)?;
+            return Ok(narrow_dictionary_keys(sorted, &unsorted_schema)?);
         }
         let plan = if let Some(max_bytes) = self.sort_input_batch_bytes {
             bound_sort_input(plan, max_bytes)
         } else {
             plan
         };
-        Ok(Arc::new(SortExec::new(sort_exprs, plan)))
+        let sorted = Arc::new(SortExec::new(sort_exprs, plan));
+        Ok(narrow_dictionary_keys(sorted, &unsorted_schema)?)
     }
 
     // Collects the ids of the fields that should be materialized late (see calc_eager_projection).
