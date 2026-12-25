@@ -435,19 +435,22 @@ pub async fn delete(ds: &mut Dataset, predicate: &str) -> Result<DeleteResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::{InsertBuilder, UpdateBuilder};
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::utils::test::{TestDatasetGenerator, copy_test_data_to_tmp};
     use arrow::array::AsArray;
-    use arrow::datatypes::UInt32Type;
+    use arrow::datatypes::{Int32Type, UInt32Type};
     use arrow_array::{RecordBatch, UInt32Array, record_batch};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_file::version::LanceFileVersion;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
+    use lance_table::feature_flags::FLAG_DELETION_FILES;
     use lance_table::io::deletion::relative_deletion_file_path;
+    use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use rstest::rstest;
     use std::collections::HashSet;
     use std::ops::Range;
@@ -1716,5 +1719,381 @@ mod tests {
         );
         assert_eq!(appended.manifest.max_fragment_id, Some(1));
         assert_eq!(appended.count_rows(None).await.unwrap(), 3);
+    }
+
+    async fn sorted_id_val_pairs(ds: &Dataset) -> Vec<(i32, i32)> {
+        let batch = ds.scan().try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values();
+        let vals = batch["val"].as_primitive::<Int32Type>().values();
+        let mut pairs: Vec<(i32, i32)> = ids
+            .iter()
+            .zip(vals.iter())
+            .map(|(&id, &val)| (id, val))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    fn make_id_val_batch(pairs: &[(i32, i32)]) -> RecordBatch {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("val", DataType::Int32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::Int32Array::from_iter_values(
+                    pairs.iter().map(|(id, _)| *id),
+                )),
+                Arc::new(arrow_array::Int32Array::from_iter_values(
+                    pairs.iter().map(|(_, val)| *val),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    async fn append_pairs(ds: Dataset, params: &WriteParams, pairs: &[(i32, i32)]) -> Dataset {
+        InsertBuilder::new(Arc::new(ds))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                ..params.clone()
+            })
+            .execute(vec![make_id_val_batch(pairs)])
+            .await
+            .unwrap()
+    }
+
+    fn frag_ids(ds: &Dataset) -> Vec<u64> {
+        ds.manifest.fragments.iter().map(|f| f.id).collect()
+    }
+
+    #[tokio::test]
+    async fn test_delete_conflicts_with_concurrent_update_on_predicate_rows() {
+        let dir = TempStrDir::default();
+        let v1 = InsertBuilder::new(dir.as_str())
+            .execute(vec![make_id_val_batch(&[
+                (0, 10),
+                (1, 10),
+                (2, 20),
+                (3, 30),
+            ])])
+            .await
+            .unwrap();
+
+        let stale_job = DeleteJob {
+            dataset: Arc::new(v1.clone()),
+            filter: ExprFilter::Sql("val = 10".into()),
+            deletion_options: DeletionWriteOptions::default(),
+            transaction_properties: None,
+        };
+        let staged_data = stale_job.execute_impl().await.unwrap();
+
+        let v2 = UpdateBuilder::new(Arc::new(v1.clone()))
+            .update_where("id = 1")
+            .unwrap()
+            .set("val", "99")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        assert_eq!(v2.manifest.version, 2);
+
+        let conflict = stale_job.commit(Arc::new(v1.clone()), staged_data).await;
+        assert!(
+            matches!(conflict, Err(Error::RetryableCommitConflict { .. })),
+            "{conflict:?}"
+        );
+
+        let res = DeleteBuilder::new(Arc::new(v1), "val = 10")
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            (res.num_deleted_rows, res.new_dataset.manifest.version),
+            (1, 3)
+        );
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(
+            sorted_id_val_pairs(&reopened).await,
+            vec![(1, 99), (2, 20), (3, 30)]
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_delete_comprehensive_modes_indices_and_frag_reuse(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let params = WriteParams {
+            enable_stable_row_ids,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        };
+        let mut ds = InsertBuilder::new(dir.as_str())
+            .with_params(&params)
+            .execute(vec![make_id_val_batch(&[(0, 10), (1, 11), (2, 12)])])
+            .await
+            .unwrap();
+        ds = append_pairs(ds, &params, &[(10, 20), (11, 21), (12, 22)]).await;
+        ds = append_pairs(ds, &params, &[(20, 30), (21, 31), (22, 32)]).await;
+        assert_eq!(frag_ids(&ds), vec![0, 1, 2]);
+        let initial_nri = ds.manifest.next_row_id;
+
+        ds.create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_btree".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        ds = append_pairs(ds, &params, &[(30, 40), (31, 41), (32, 42)]).await;
+        ds.optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+            .await
+            .unwrap();
+        async fn btree_segs(d: &Dataset) -> Vec<lance_table::format::IndexMetadata> {
+            d.load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| i.name == "id_btree")
+                .cloned()
+                .collect()
+        }
+        assert_eq!(btree_segs(&ds).await.len(), 2);
+        let (pre_max, pre_nri) = (ds.manifest.max_fragment_id, ds.manifest.next_row_id);
+        assert!(!enable_stable_row_ids || pre_nri > initial_nri);
+
+        // 1. Empty deletes.
+        assert_eq!(ds.delete("false").await.unwrap().num_deleted_rows, 0);
+        assert_eq!(ds.delete("id = 999").await.unwrap().num_deleted_rows, 0);
+
+        // 2. Partial deletion across fragments 0 and 2.
+        assert_eq!(
+            ds.delete("id IN (1, 21)").await.unwrap().num_deleted_rows,
+            2
+        );
+        assert_eq!(
+            (ds.manifest.max_fragment_id, ds.manifest.next_row_id),
+            (pre_max, pre_nri)
+        );
+        for fid in [0, 2] {
+            let f = ds.manifest.fragments.iter().find(|f| f.id == fid).unwrap();
+            assert_eq!(
+                f.deletion_file.as_ref().and_then(|d| d.num_deleted_rows),
+                Some(1)
+            );
+        }
+
+        // 3. Whole-fragment removal of fragment 3 prunes empty second BTree segment.
+        assert_eq!(ds.delete("id >= 30").await.unwrap().num_deleted_rows, 3);
+        assert_eq!(
+            (
+                frag_ids(&ds),
+                ds.manifest.max_fragment_id,
+                ds.manifest.next_row_id
+            ),
+            (vec![0, 1, 2], pre_max, pre_nri)
+        );
+        let segs = btree_segs(&ds).await;
+        assert_eq!(segs.len(), 1);
+        assert_eq!(
+            segs[0]
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            ds.scan()
+                .filter("id = 11")
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap()
+                .num_rows(),
+            1
+        );
+        assert_eq!(
+            sorted_id_val_pairs(&ds).await,
+            vec![
+                (0, 10),
+                (2, 12),
+                (10, 20),
+                (11, 21),
+                (12, 22),
+                (20, 30),
+                (22, 32)
+            ]
+        );
+
+        // 4. Deferred compaction + delete preserves FRI and indexed queries.
+        compact_files(
+            &mut ds,
+            CompactionOptions {
+                defer_index_remap: true,
+                target_rows_per_fragment: 100,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        async fn fri_uuid(d: &Dataset) -> Option<uuid::Uuid> {
+            d.load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .find(|i| i.name == FRAG_REUSE_INDEX_NAME)
+                .map(|i| i.uuid)
+        }
+        let fri_before = fri_uuid(&ds).await;
+        assert_eq!(ds.delete("id = 10").await.unwrap().num_deleted_rows, 1);
+        assert_eq!(fri_uuid(&ds).await, fri_before);
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(
+            sorted_id_val_pairs(&reopened).await,
+            vec![(0, 10), (2, 12), (11, 21), (12, 22), (20, 30), (22, 32)]
+        );
+        assert_eq!(
+            reopened
+                .scan()
+                .filter("id = 10")
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap()
+                .num_rows(),
+            0
+        );
+        assert_eq!(
+            reopened
+                .scan()
+                .filter("id = 11")
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap()
+                .num_rows(),
+            1
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_delete_cold_reopen_historical_snapshots_and_compaction(
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let params = WriteParams {
+            enable_stable_row_ids,
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        };
+        let mut ds = InsertBuilder::new(dir.as_str())
+            .with_params(&params)
+            .execute(vec![make_id_val_batch(&[(0, 1), (1, 2), (2, 3)])])
+            .await
+            .unwrap();
+        ds = append_pairs(ds, &params, &[(10, 11), (11, 12), (12, 13)]).await;
+        ds = append_pairs(ds, &params, &[(20, 21), (21, 22), (22, 23)]).await;
+        let ver_initial = ds.manifest.version;
+
+        ds.delete("id = 1").await.unwrap();
+        let ver_partial = ds.manifest.version;
+
+        let mut ds = Dataset::open(dir.as_str()).await.unwrap();
+        ds.delete("id >= 10 AND id < 20").await.unwrap();
+        let ver_whole = ds.manifest.version;
+
+        let mut ds = Dataset::open(dir.as_str()).await.unwrap();
+        compact_files(
+            &mut ds,
+            CompactionOptions {
+                target_rows_per_fragment: 100,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let ver_compacted = ds.manifest.version;
+
+        let latest = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(latest.manifest.version, ver_compacted);
+        assert!(
+            latest
+                .manifest
+                .fragments
+                .iter()
+                .all(|f| f.deletion_file.is_none())
+        );
+        assert_eq!(
+            latest.manifest.reader_feature_flags & FLAG_DELETION_FILES,
+            0
+        );
+        assert_eq!(
+            sorted_id_val_pairs(&latest).await,
+            vec![(0, 1), (2, 3), (20, 21), (21, 22), (22, 23)]
+        );
+
+        for (ver, expected_frags, expected_rows) in [
+            (
+                ver_initial,
+                vec![0, 1, 2],
+                vec![
+                    (0, 1),
+                    (1, 2),
+                    (2, 3),
+                    (10, 11),
+                    (11, 12),
+                    (12, 13),
+                    (20, 21),
+                    (21, 22),
+                    (22, 23),
+                ],
+            ),
+            (
+                ver_partial,
+                vec![0, 1, 2],
+                vec![
+                    (0, 1),
+                    (2, 3),
+                    (10, 11),
+                    (11, 12),
+                    (12, 13),
+                    (20, 21),
+                    (21, 22),
+                    (22, 23),
+                ],
+            ),
+            (
+                ver_whole,
+                vec![0, 2],
+                vec![(0, 1), (2, 3), (20, 21), (21, 22), (22, 23)],
+            ),
+        ] {
+            let snap = latest.checkout_version(ver).await.unwrap();
+            assert_eq!(frag_ids(&snap), expected_frags);
+            if ver == ver_partial {
+                assert_eq!(
+                    snap.manifest.fragments[0]
+                        .deletion_file
+                        .as_ref()
+                        .and_then(|d| d.num_deleted_rows),
+                    Some(1)
+                );
+            }
+            assert_eq!(sorted_id_val_pairs(&snap).await, expected_rows);
+        }
     }
 }

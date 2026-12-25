@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Shared parent header, logical fragment changes, and pure preparation rules
-//! for fragment-changing transaction operations (`Append`, `Rewrite`).
+//! for fragment-changing transaction operations (`Append`, `Delete`, `Rewrite`).
 //!
 //! Logical preparation consumes only [`ParentHeader`], [`PreparedIndices`],
 //! and scoped parent-existence lookups for touched fragment IDs. It never
@@ -18,7 +18,8 @@ use roaring::RoaringBitmap;
 
 use crate::format::clustering::{ChangedReferences, validate_clustering_references};
 use crate::format::{
-    ClusteringDefinition, DataStorageFormat, Fragment, IndexMetadata, ManifestBuildConfig,
+    ClusteringDefinition, DataStorageFormat, DeletionFile, Fragment, IndexMetadata,
+    ManifestBuildConfig,
 };
 use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use crate::transaction::manifest_build::{
@@ -74,11 +75,25 @@ impl ParentHeader<'_> {
     }
 }
 
+/// Narrow per-fragment deletion metadata replacement produced by
+/// [`Transaction::prepare_delete`].
+///
+/// Carries only the target fragment ID and its replacement `deletion_file` so
+/// manifest assembly updates the current surviving fragment directly without
+/// copying stale fragment state from the transaction's read version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FragmentDeletionUpdate {
+    pub fragment_id: u64,
+    pub deletion_file: Option<DeletionFile>,
+}
+
 /// Logical fragment-set changes resolved by a pure operation preparation.
 #[derive(Debug, Clone, Default)]
 pub struct FragmentChanges {
     /// Distinct parent fragment IDs retired by this commit.
     pub removed: Vec<u64>,
+    /// Narrow deletion-file updates applied onto surviving parent fragments.
+    pub deletion_updates: Vec<FragmentDeletionUpdate>,
     /// Newly added fragments after ID assignment, validation, normalization
     /// (sorted by ID, tombstoned files removed, overlays verified
     /// newest-last), row-lineage carrier checks, and range-segment
@@ -87,19 +102,22 @@ pub struct FragmentChanges {
 }
 
 impl FragmentChanges {
-    /// Fragment IDs removed or added by this commit, derived directly from the
-    /// resolved changes so manifest assembly's `reuse_encoded_fragments` needs
-    /// no hand-maintained duplicate list.
+    /// Fragment IDs removed, updated, or added by this commit, derived directly
+    /// from the resolved changes so manifest assembly's
+    /// `reuse_encoded_fragments` needs no hand-maintained duplicate list.
     pub fn changed_fragment_ids(&self) -> Vec<u64> {
-        let mut ids = Vec::with_capacity(self.removed.len() + self.added.len());
+        let mut ids =
+            Vec::with_capacity(self.removed.len() + self.deletion_updates.len() + self.added.len());
         ids.extend(self.removed.iter().copied());
+        ids.extend(self.deletion_updates.iter().map(|u| u.fragment_id));
         ids.extend(self.added.iter().map(|f| f.id));
         ids
     }
 }
 
 /// Pure logical commit result shared by fragment-changing operations
-/// ([`Transaction::prepare_append`] and [`Transaction::prepare_rewrite`]).
+/// ([`Transaction::prepare_append`], [`Transaction::prepare_delete`], and
+/// [`Transaction::prepare_rewrite`]).
 ///
 /// Feature-flag derivation and index-policy checks that operate on
 /// `&mut Manifest` remain in manifest assembly (`feature_flags.rs`).
@@ -111,7 +129,7 @@ pub struct PreparedFragmentChanges {
     /// Blob v2 promotion; `None` when the schema is unchanged from the parent
     /// (avoiding a `Schema` clone on ordinary commits).
     pub promoted_schema: Option<Schema>,
-    /// Logical fragment additions and removals.
+    /// Logical fragment additions, removals, and deletion-file updates.
     pub fragments: FragmentChanges,
     /// Final index list for this commit (before manifest assembly's optional
     /// MemWAL read-version coverage derivation and untracked `minor_version`
@@ -356,7 +374,12 @@ pub(super) fn finalize_fragment_changes(
     config: &ManifestBuildConfig,
 ) -> Result<PreparedFragmentChanges> {
     let LogicalChangesDraft {
-        fragments: FragmentChanges { removed, mut added },
+        fragments:
+            FragmentChanges {
+                removed,
+                deletion_updates,
+                mut added,
+            },
         was_auto_ids,
         original_indices,
         final_indices,
@@ -433,7 +456,11 @@ pub(super) fn finalize_fragment_changes(
     Ok(PreparedFragmentChanges {
         version: parent.version + 1,
         promoted_schema,
-        fragments: FragmentChanges { removed, added },
+        fragments: FragmentChanges {
+            removed,
+            deletion_updates,
+            added,
+        },
         final_indices,
         max_fragment_id,
         next_row_id,
@@ -474,14 +501,26 @@ mod tests {
 
         let append_only = FragmentChanges {
             removed: Vec::new(),
+            deletion_updates: Vec::new(),
             added: vec![Fragment::new(4), Fragment::new(7)],
         };
         assert_eq!(append_only.changed_fragment_ids(), vec![4, 7]);
 
         let rewrite = FragmentChanges {
             removed: vec![1, 2],
+            deletion_updates: Vec::new(),
             added: vec![Fragment::new(9)],
         };
         assert_eq!(rewrite.changed_fragment_ids(), vec![1, 2, 9]);
+
+        let delete = FragmentChanges {
+            removed: vec![3],
+            deletion_updates: vec![FragmentDeletionUpdate {
+                fragment_id: 5,
+                deletion_file: None,
+            }],
+            added: Vec::new(),
+        };
+        assert_eq!(delete.changed_fragment_ids(), vec![3, 5]);
     }
 }
