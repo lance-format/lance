@@ -770,12 +770,15 @@ def _scan_rows_in_fragments(
     with_row_id: bool,
 ) -> Generator[pa.RecordBatch, None, None]:
     """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
+    # Every rank runs this scan, so all of them must pick the same rows: an
+    # unordered scan can apply the window to a different order each time.
     scanner = dataset.scanner(
         batch_size=batch_size,
         columns=columns,
         filter=filter,
         with_row_id=with_row_id,
         batch_readahead=batch_readahead,
+        scan_in_order=True,
     )
     # The tags name the fragment that stored each row, also for deleted rows
     # and whatever the projection calls its columns.
@@ -809,10 +812,12 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
 
     If the dataset's ``default_scan_options`` hold a ``limit``, an ``offset`` or a
     search, those apply to the whole scan: each rank reads the scan and keeps
-    the rows stored in its fragments, in scan order. ``limit`` and the ``k`` of
-    a search then cap the rows of all ranks together, so some ranks can receive
-    fewer rows or none. A fragment listed more than once in the saved scope
-    belongs to the rank of its first position.
+    the rows stored in its fragments, in scan order. That scan runs in order
+    even if ``scan_in_order`` is saved as ``False``, so that all ranks pick
+    the same rows. ``limit`` and the ``k`` of a search then cap the rows of
+    all ranks together, so some ranks can receive fewer rows or none. A
+    fragment listed more than once in the saved scope belongs to the rank of
+    its first position.
 
     Parameters
     ----------

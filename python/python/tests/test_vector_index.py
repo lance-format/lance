@@ -5274,9 +5274,10 @@ def test_vector_search_filter_matches_column_element_type(tmp_path, dtype, prefi
 
 
 @pytest.mark.parametrize("prefilter", [True, False])
-@pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter):
-    # A flat query holding two vectors is valid for a multivector column.
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+@pytest.mark.parametrize("shape", ["flat", "numpy", "list", "arrow", "sliced-fsl"])
+def test_vector_search_filter_multivector_query(tmp_path, shape, dtype, prefilter):
+    # A query of two vectors, flat or 2-D, is valid for a multivector column.
     rng = np.random.default_rng(11)
     docs = [rng.standard_normal((1 + i % 3, 2)).astype(dtype) for i in range(30)]
     query = np.array([[1.0, 0.0], [0.0, 1.0]])
@@ -5285,7 +5286,8 @@ def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter)
             {
                 "id": pa.array(range(30), pa.int64()),
                 "vector": pa.array(
-                    [doc.tolist() for doc in docs],
+                    # PyArrow 14 takes float16 values only as NumPy scalars.
+                    [[list(vector) for vector in doc] for doc in docs],
                     pa.list_(pa.list_(pa.from_numpy_dtype(np.dtype(dtype)), 2)),
                 ),
                 "text": ["match" if i % 2 == 0 else "other" for i in range(30)],
@@ -5309,13 +5311,97 @@ def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter)
     else:
         expected = [i for i in nearest if i % 2 == 0][:5]
 
+    flat = query.reshape(-1)
+    q = {
+        "flat": flat,
+        "numpy": query,
+        "list": query.tolist(),
+        "arrow": pa.array(query.tolist()),
+        "sliced-fsl": pa.FixedSizeListArray.from_arrays(
+            pa.array([9.0, 9.0, *flat], pa.float32()), 2
+        )[1:],
+    }[shape]
     result = ds.to_table(
         columns=["id"],
-        filter=VectorSearchQuery("vector", query.reshape(-1), k=5, metric="cosine"),
+        filter=VectorSearchQuery("vector", q, k=5, metric="cosine"),
         full_text_query=MatchQuery("match", column="text"),
         prefilter=prefilter,
     )
     assert sorted(result["id"].to_pylist()) == sorted(expected)
+
+
+@pytest.mark.parametrize("make_query", [np.array, pa.array, list])
+def test_vector_search_filter_multivector_query_keeps_float64(tmp_path, make_query):
+    # Float32 cannot tell 1e7 from 1e7 + 0.4, and turns 1e40 into infinity.
+    vectors = [[[1e7, 0.0]], [[1e7 + 0.4, 0.0]], [[0.0, 1e40]]]
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["match"] * 3,
+                "vector": pa.array(vectors, pa.list_(pa.list_(pa.float64(), 2))),
+            }
+        ),
+        tmp_path / "test.lance",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+    for expected in (1, 2):
+        q = make_query(vectors[expected])
+        # A cosine similarity ignores the length, so the sizes need the L2 distance.
+        nearest = {"column": "vector", "q": q, "k": 1, "metric": "l2"}
+        result = ds.to_table(columns=["id"], nearest=nearest)
+        filtered = ds.to_table(
+            columns=["id"],
+            filter=VectorSearchQuery("vector", q, k=1, metric="l2"),
+            full_text_query=MatchQuery("match", column="text"),
+        )
+        assert result["id"].to_pylist() == [expected]
+        assert filtered["id"].to_pylist() == [expected]
+
+
+@pytest.mark.parametrize("prefilter", [True, False])
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("multivector", [True, False])
+def test_vector_search_filter_rejects_unusable_query(
+    tmp_path, multivector, dtype, prefilter
+):
+    vector_type = pa.list_(pa.from_numpy_dtype(np.dtype(dtype)), 2)
+    vectors = [np.array(v, dtype=dtype) for v in ([1.0, 0.0], [0.0, 1.0])]
+    rows = [[list(v)] for v in vectors] if multivector else [list(v) for v in vectors]
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1],
+                "text": ["match"] * 2,
+                "vector": pa.array(
+                    rows, pa.list_(vector_type) if multivector else vector_type
+                ),
+            }
+        ),
+        tmp_path / "test.lance",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+    pairs = pa.list_(pa.float32())
+    queries = [
+        (pa.array([1.0, None], pa.float32()), "non-null"),
+        (pa.array([[1.0, None], [0.0, 1.0]], pairs), "non-null"),
+        (pa.array([[1.0, 0.0], None], pairs), "non-null"),
+    ]
+    if not multivector:
+        # `nearest` runs one search per vector here, which a filter cannot do.
+        queries.append((np.eye(2), "single query vector"))
+    for query, message in queries:
+        if message == "non-null":
+            with pytest.raises(ValueError, match=message):
+                nearest = {"column": "vector", "q": query, "k": 2}
+                ds.to_table(columns=["id"], nearest=nearest)
+        with pytest.raises(ValueError, match=message):
+            ds.to_table(
+                columns=["id"],
+                filter=VectorSearchQuery("vector", query, k=2),
+                full_text_query=MatchQuery("match", column="text"),
+                prefilter=prefilter,
+            )
 
 
 @pytest.mark.parametrize("prefilter", [True, False])
@@ -5344,19 +5430,25 @@ def test_vector_search_filter_rejects_partial_multivector_query(
     if index_type is not None:
         ds = ds.create_index("vector", index_type, metric="cosine", num_partitions=2)
 
-    query = [1.0, 0.0, 999.0]
-    with pytest.raises(ValueError, match="size 3"):
-        ds.to_table(
-            columns=["id"],
-            nearest={"column": "vector", "q": query, "k": 5, "metric": "cosine"},
-        )
-    with pytest.raises(ValueError, match="positive multiple"):
-        ds.to_table(
-            columns=["id"],
-            filter=VectorSearchQuery("vector", query, k=5, metric="cosine"),
-            full_text_query=MatchQuery("match", column="text"),
-            prefilter=prefilter,
-        )
+    partial = [1.0, 0.0, 999.0]
+    # The four values of the last query would fit two vectors of the column.
+    for query, nearest_message, message in [
+        (partial, "size 3", "positive multiple"),
+        ([partial], r"dim\(3\)", "size 3 does not match"),
+        ([partial + [0.0]], r"dim\(4\)", "size 4 does not match"),
+    ]:
+        with pytest.raises(ValueError, match=nearest_message):
+            ds.to_table(
+                columns=["id"],
+                nearest={"column": "vector", "q": query, "k": 5, "metric": "cosine"},
+            )
+        with pytest.raises(ValueError, match=message):
+            ds.to_table(
+                columns=["id"],
+                filter=VectorSearchQuery("vector", query, k=5, metric="cosine"),
+                full_text_query=MatchQuery("match", column="text"),
+                prefilter=prefilter,
+            )
 
 
 def test_scanner_rejects_unknown_index_segments(tmp_path):

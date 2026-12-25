@@ -146,6 +146,36 @@ LANCE_COMMIT_MESSAGE_KEY = "__lance_commit_message"
 # Mirrors Rust's `lance::dataset::DEFAULT_COMMIT_TIMEOUT`; keep the two in sync.
 _DEFAULT_COMMIT_TIMEOUT = timedelta(minutes=30)
 
+# FTS build options that create_scalar_index accepts as keyword arguments. With
+# an IndexConfig they are written into its parameters, which use the same names.
+_FTS_INDEX_OPTIONS = (
+    "analyzer",
+    "document_granularity",
+    "covering_columns",
+    "with_position",
+    "base_tokenizer",
+    "language",
+    "max_token_length",
+    "lower_case",
+    "stem",
+    "remove_stop_words",
+    "custom_stop_words",
+    "ascii_folding",
+    "min_ngram_length",
+    "max_ngram_length",
+    "prefix_only",
+    "block_size",
+    "split_identifiers",
+    "split_on_numerics",
+    "preserve_original",
+    "index_operators",
+    "memory_limit",
+    "num_workers",
+    "format_version",
+)
+# None disables the token length limit and selects the built-in stop words.
+# For the other options, None means the default, so it leaves the config as is.
+_FTS_OPTIONS_WITH_NONE = ("max_token_length", "custom_stop_words")
 # Computed by scans, never stored: `is_system_column` in lance-core.
 _ROW_METADATA_COLUMNS = (
     "_rowid",
@@ -192,6 +222,40 @@ def _check_cleanup_args(
     if versions is not None:
         for version in versions:
             _check_non_negative("versions", version)
+
+
+# Saved scan options that cannot change how many rows match the filter that is
+# passed to ``count_rows``. That filter replaces a saved one.
+_ROW_NEUTRAL_SCAN_OPTIONS = frozenset(
+    {
+        "batch_readahead",
+        "batch_size",
+        "batch_size_bytes",
+        "blob_handling",
+        "columns",
+        "disable_scoring_autoprojection",
+        "filter",
+        "fragment_readahead",
+        "ignored_scalar_indices",
+        "index_segments",
+        "io_buffer_size",
+        "late_materialization",
+        "limit",
+        "offset",
+        "order_by",
+        "ordered_index",
+        "ordered_results",
+        "prefilter",
+        "scan_in_order",
+        "scan_stats_callback",
+        "strict_batch_size",
+        "substrait_aggregate",
+        "use_scalar_index",
+        "use_stats",
+        "with_row_address",
+        "with_row_id",
+    }
+)
 
 
 def _snapshot_scan_scope_defaults(
@@ -3276,9 +3340,10 @@ class LanceDataset(pa.dataset.Dataset):
     ) -> int:
         """Count rows in the dataset matching the filter.
 
-        Filtered counts honor saved fragment, fragment-slice and row address
-        selections. Counts on ordinary scans ignore saved ``limit``,
-        ``offset``, and ``order_by``.
+        A filtered count uses the saved scan options that choose rows, for
+        example ``fragments``, ``nearest`` or ``include_deleted_rows``. Counts on
+        ordinary scans ignore saved ``limit``, ``offset``, and ``order_by``. A
+        count without a filter covers every live row of the dataset.
 
         Parameters
         ----------
@@ -3303,7 +3368,7 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
-        # The native count path cannot carry a saved selection of stored rows.
+        # The native count path cannot carry a saved option that chooses rows.
         defaults = self._default_scan_options or {}
         if (
             isinstance(filter, pa.compute.Expression)
@@ -3311,14 +3376,10 @@ class LanceDataset(pa.dataset.Dataset):
             or (
                 filter is not None
                 and any(
-                    defaults.get(option) is not None
-                    for option in (
-                        "scalar_index_policy",
-                        "fragments",
-                        "fragment_slices",
-                        "row_addr_allowlist",
-                        "row_addr_blocklist",
-                    )
+                    value is not None
+                    and value is not False
+                    and option not in _ROW_NEUTRAL_SCAN_OPTIONS
+                    for option, value in defaults.items()
                 )
             )
         ):
@@ -5079,8 +5140,13 @@ class LanceDataset(pa.dataset.Dataset):
                 raise KeyError(f"{column} not found in schema")
             parameters = dict(index_type.parameters)
             if logical_index_type in ["INVERTED", "FTS"]:
-                for key in ("document_granularity", "covering_columns"):
-                    if key in kwargs:
+                # The native call reads only the config, so explicit options
+                # must be written into it to take precedence, as they do with a
+                # string index type.
+                for key in _FTS_INDEX_OPTIONS:
+                    if key in kwargs and (
+                        kwargs[key] is not None or key in _FTS_OPTIONS_WITH_NONE
+                    ):
                         parameters[key] = kwargs[key]
             config = json.dumps(parameters)
             kwargs["config"] = indices.IndexConfig(index_type.index_type, config)
@@ -5284,7 +5350,9 @@ class LanceDataset(pa.dataset.Dataset):
             selected text in one dataset row as one document. ``LIST_ELEMENT``
             treats each element of the deepest list on ``column`` as one document.
             If unset, uses the ``document_granularity`` parameter of an
-            ``IndexConfig``, or ``ROW`` when there is none.
+            ``IndexConfig``, or ``ROW`` when there is none. Like this option,
+            the other ``INVERTED`` options below, and ``format_version``,
+            override the parameters of an ``IndexConfig``.
 
         with_position: bool, default False
             This is for the ``INVERTED`` index. If True, the index will store the
@@ -5430,6 +5498,10 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["document_granularity"] = document_granularity.value
         if covering_columns is not None:
             kwargs["covering_columns"] = covering_columns
+        # Set before the request is prepared so that it also overrides the
+        # parameters of an IndexConfig.
+        if format_version is not None:
+            kwargs["format_version"] = format_version
         column, index_type, logical_index_type = self._prepare_scalar_index_request(
             column, index_type, kwargs
         )
@@ -5455,8 +5527,6 @@ class LanceDataset(pa.dataset.Dataset):
             kwargs["index_uuid"] = index_uuid
         if progress_callback is not None:
             kwargs["progress_callback"] = progress_callback
-        if format_version is not None:
-            kwargs["format_version"] = format_version
         self._ds.create_index(
             [column],
             index_type,
@@ -7173,6 +7243,26 @@ class LanceDataset(pa.dataset.Dataset):
         read_params: Optional[Dict[str, Any]],
         kwargs: Dict[str, Any],
     ) -> "LanceDataset":
+        cache_size_options = {
+            "index_cache_size",
+            "index_cache_size_bytes",
+            "metadata_cache_size",
+            "metadata_cache_size_bytes",
+        }
+        # As in the constructor, None means that the option was not passed.
+        for name in (
+            *cache_size_options,
+            "session",
+            "namespace_client_managed_versioning",
+        ):
+            if kwargs.get(name) is None:
+                kwargs.pop(name, None)
+        for name in ("index_cache_size", "metadata_cache_size"):
+            entries = kwargs.get(name)
+            if _check_for_numpy(entries) and isinstance(entries, np.integer):
+                # The size in bytes may not fit a small NumPy type.
+                kwargs[name] = int(entries)
+
         if not kwargs:
             if read_params is not None:
                 new_ds = new_ds._with_read_params(read_params)
@@ -7200,13 +7290,6 @@ class LanceDataset(pa.dataset.Dataset):
                 base_store_params = dict(explicit_base_store_params)
             else:
                 base_store_params.update(explicit_base_store_params)
-
-        cache_size_options = {
-            "index_cache_size",
-            "index_cache_size_bytes",
-            "metadata_cache_size",
-            "metadata_cache_size_bytes",
-        }
 
         if serialized_manifest is not None:
             # An explicit manifest replaces the target's, so reopen through the

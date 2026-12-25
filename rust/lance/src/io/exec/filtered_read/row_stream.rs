@@ -722,7 +722,9 @@ impl RowStreamRead {
                     );
                     output.push((rows, data));
                 }
-                Err(ArrowError::DictionaryKeyOverflowError) if rows.num_rows() > 1 => {
+                Err(
+                    ArrowError::DictionaryKeyOverflowError | ArrowError::OffsetOverflowError(_),
+                ) if rows.num_rows() > 1 => {
                     let middle = rows.num_rows() / 2;
                     // The first half is pushed last so that it is handled first.
                     for half in [
