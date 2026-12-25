@@ -1113,6 +1113,68 @@ def test_alter_columns_representable_downcast(tmp_path: Path, values, data_type)
     assert dataset.to_table()["x"].combine_chunks() == expected
 
 
+def test_alter_columns_map_children(tmp_path: Path):
+    ms_t = pa.map_(pa.string(), pa.struct([("k", pa.int32()), ("v", pa.string())]))
+    mk_k = pa.field("key", pa.struct([("a", pa.int32()), ("b", pa.string())]), False)
+    mk_t = pa.map_(mk_k, pa.field("value", pa.int32()))
+    lsm_t = pa.list_(pa.struct([("a", pa.int32()), ("m", ms_t)]))
+    tbl = pa.table(
+        {
+            "id": pa.array([0, 1], pa.int64()),
+            "mf": pa.array(
+                [[("a", 1.5)], [("b", 1e100)]], pa.map_(pa.string(), pa.float64())
+            ),
+            "m_sv": pa.array([[("a", 1)], []], pa.map_(pa.string(), pa.int32())),
+            "m_ik": pa.array([[(1, "a")], None], pa.map_(pa.int32(), pa.string())),
+            "ms": pa.array([[("a", {"k": 1, "v": "x"})], []], ms_t),
+            "mk": pa.array([[({"a": 1, "b": "x"}, 10)], []], mk_t),
+            "lsm": pa.array([[{"a": 7, "m": [("a", {"k": 1, "v": "x"})]}], []], lsm_t),
+        }
+    )
+    ds = lance.write_dataset(
+        tbl, tmp_path, data_storage_version="2.2", max_rows_per_file=1
+    )
+    k_alt = {"path": "mf.entries.key", "data_type": pa.large_string()}
+    v_alt = {"path": "mf.entries.value", "data_type": pa.float32()}
+    for alts in [[k_alt, v_alt], [v_alt]]:
+        with pytest.raises(OSError, match="cannot be represented in the new type"):
+            ds.alter_columns(*alts)
+        assert lance.dataset(tmp_path).version == 1
+        assert lance.dataset(tmp_path).to_table().equals(tbl)
+
+    ds.alter_columns(
+        {"path": "ms.entries.key", "data_type": pa.large_string()},
+        {"path": "ms.entries.value.k", "data_type": pa.int64()},
+        {"path": "mk.entries.key.a", "data_type": pa.int64()},
+        {"path": "mk.entries.value", "data_type": pa.int64()},
+        {"path": "m_sv.entries.value", "data_type": pa.int64()},
+        {"path": "m_ik.entries.key", "data_type": pa.int64()},
+        {"path": "lsm.item.m.entries.value.k", "data_type": pa.int64()},
+    )
+    reopened = lance.dataset(tmp_path)
+    reopened.validate()
+    out = reopened.to_table()
+    assert out.to_pydict() == tbl.to_pydict()
+    assert reopened.take([0])["ms"].to_pylist() == [[("a", {"k": 1, "v": "x"})]]
+    sql_b = reopened.sql("SELECT id, ms FROM dataset ORDER BY id").build()
+    assert (
+        pa.Table.from_batches(sql_b.to_batch_records())["ms"].to_pylist()
+        == out["ms"].to_pylist()
+    )
+    s = out.schema
+    assert (
+        s.field("ms").type.key_type,
+        s.field("ms").type.item_type.field("k").type,
+        s.field("mk").type.key_type.field("a").type,
+        s.field("mk").type.item_type,
+        s.field("m_sv").type.item_type,
+        s.field("m_ik").type.key_type,
+        s.field("lsm").type.value_type.field("m").type.item_type.field("k").type,
+    ) == (pa.large_string(),) + (pa.int64(),) * 6
+    reopened.optimize.compact_files()
+    assert lance.dataset(tmp_path).to_table().equals(out)
+
+
 def _add_list_child(dataset, source, new_child, batch_size=None):
     if source == "reader":
         reader = pa.table({"s": new_child}).to_reader()

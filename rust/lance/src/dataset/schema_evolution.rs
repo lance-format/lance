@@ -1844,6 +1844,15 @@ pub(super) async fn alter_columns(
             }
         }
 
+        if !cast_fields.is_empty() {
+            cast_fields = cast::expand_container_cast_fields(
+                dataset.schema(),
+                &mut new_schema,
+                cast_fields,
+                &mut next_field_id,
+            )?;
+        }
+
         new_schema.validate()?;
         new_schema.verify_primary_key()?;
         new_schema
