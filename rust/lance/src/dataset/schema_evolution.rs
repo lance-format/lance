@@ -1675,15 +1675,24 @@ async fn add_columns_from_stream(
         }
     }
 
-    // Ensure the stream is fully consumed
-    if last_seen_batch.is_some() || stream.next().await.is_some() {
-        cleanup_new_column_data_files(fragments, &new_fragments).await;
-        return Err(Error::invalid_input_source(
+    // A stream may end with empty batches that do not contribute any rows.
+    let remaining = if let Some(batch) = last_seen_batch {
+        Ok(Some(batch))
+    } else {
+        stream
+            .try_filter(|batch| futures::future::ready(batch.num_rows() > 0))
+            .try_next()
+            .await
+    };
+    let error = match remaining {
+        Ok(None) => return Ok(new_fragments),
+        Ok(Some(_)) => Error::invalid_input_source(
             "Stream produced more values than expected for dataset".into(),
-        ));
-    }
-
-    Ok(new_fragments)
+        ),
+        Err(error) => error.into(),
+    };
+    cleanup_new_column_data_files(fragments, &new_fragments).await;
+    Err(error)
 }
 
 /// Whether casting `cast_field_id` rewrites data that `index` depends on.
@@ -4461,6 +4470,108 @@ mod test {
             data.column_by_name("fixed").unwrap().as_ref(),
             &expected_fixed
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::reader(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn test_add_columns_accepts_trailing_empty_batches(
+        #[case] use_stream: bool,
+    ) -> Result<()> {
+        let source = record_batch!(("id", Int32, [1, 2, 3, 4]))?;
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(source.clone())], source.schema()),
+            &test_dir,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let values = record_batch!(("value", Int32, [10, 20, 30, 40]))?;
+        let empty = RecordBatch::new_empty(values.schema());
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            [
+                Ok(empty.clone()),
+                Ok(values.clone()),
+                Ok(empty.clone()),
+                Ok(empty),
+            ],
+            values.schema(),
+        ));
+        let transform = if use_stream {
+            NewColumnTransform::Stream(reader.into_stream())
+        } else {
+            NewColumnTransform::Reader(reader)
+        };
+        dataset.add_columns(transform, None, None).await?;
+        let actual = dataset.scan().try_into_batch().await?;
+        assert_eq!(actual.column_by_name("id").unwrap(), source.column(0));
+        assert_eq!(actual.column_by_name("value").unwrap(), values.column(0));
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::reader(false)]
+    #[case::stream(true)]
+    #[tokio::test]
+    async fn test_add_columns_rejects_rows_or_errors_after_empty_batches(
+        #[case] use_stream: bool,
+    ) -> Result<()> {
+        let source = record_batch!(("id", Int32, [1, 2, 3, 4]))?;
+        let values = record_batch!(("value", Int32, [10, 20, 30, 40]))?;
+        for (tail, expected_error) in [
+            (
+                Ok(values.slice(0, 1)),
+                "Stream produced more values than expected for dataset",
+            ),
+            (
+                Err(arrow_schema::ArrowError::ComputeError(
+                    "backfill read failed".into(),
+                )),
+                "backfill read failed",
+            ),
+        ] {
+            let test_dir = TempStrDir::default();
+            let mut dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(source.clone())], source.schema()),
+                &test_dir,
+                Some(WriteParams {
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await?;
+            let version = dataset.version().version;
+            let baseline_files = data_file_paths_in(test_dir.as_str());
+            let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+                [
+                    Ok(values.clone()),
+                    Ok(RecordBatch::new_empty(values.schema())),
+                    tail,
+                ],
+                values.schema(),
+            ));
+            let transform = if use_stream {
+                NewColumnTransform::Stream(reader.into_stream())
+            } else {
+                NewColumnTransform::Reader(reader)
+            };
+            let err = dataset
+                .add_columns(transform, None, None)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains(expected_error),
+                "unexpected error: {err}"
+            );
+            assert_eq!(dataset.version().version, version);
+            assert_eq!(data_file_paths_in(test_dir.as_str()), baseline_files);
+            assert_eq!(dataset.scan().try_into_batch().await?, source);
+        }
         Ok(())
     }
 
