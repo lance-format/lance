@@ -66,7 +66,7 @@ pub use types::{
     prepared_to_descriptor_blob_schema, prepared_to_logical_blob_schema,
     sidecar_path_for_data_file, validate_prepared_blob_array,
 };
-pub use write::{BlobPayloadInventory, BlobPreprocessor};
+pub use write::{BlobPayloadInventory, BlobPreprocessor, PendingBlobWrites};
 pub use write_sources::BlobWriteSources;
 #[cfg(test)]
 mod test_util;

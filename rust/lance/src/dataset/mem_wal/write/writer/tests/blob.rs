@@ -207,11 +207,16 @@ async fn test_failed_shared_blob_pack_cannot_enter_wal() {
     assert!(tailer.read_entry(1).await.unwrap().is_none());
 }
 
+/// A payload that fails to upload, whether into the shared pack or into its
+/// own object in the background, keeps its descriptors out of the WAL.
+#[rstest]
+#[case::packed(b"first")]
+#[case::dedicated(b"dedicated data")]
 #[tokio::test]
-async fn test_failed_shared_blob_pack_retry_cannot_enter_wal() {
+async fn test_failed_shared_blob_pack_retry_cannot_enter_wal(#[case] payload: &[u8]) {
     let (store, base_path, controls) = failing_memory_store().await;
     let shard_id = Uuid::new_v4();
-    let batch = create_blob_v2_batch(0, &[BlobTestValue::Bytes(b"first".to_vec())]);
+    let batch = create_blob_v2_batch(0, &[BlobTestValue::Bytes(payload.to_vec())]);
     let writer = ShardWriter::open(
         store.clone(),
         base_path.clone(),
@@ -229,6 +234,8 @@ async fn test_failed_shared_blob_pack_retry_cannot_enter_wal() {
     .await
     .unwrap();
 
+    // A dedicated payload uploads in the background, so fail it before the put.
+    controls.fail_blob_puts(1);
     let (_, watcher) = writer.put_no_wait(vec![batch]).await.unwrap();
     let batch_store = match &writer.mode {
         WriterMode::MemTable { state, .. } => state.read().await.memtable.batch_store(),
@@ -237,7 +244,6 @@ async fn test_failed_shared_blob_pack_retry_cannot_enter_wal() {
     let source = WalFlushSource::BatchStore {
         batch_store: batch_store.clone(),
     };
-    controls.fail_blob_puts(1);
     let first_error = writer.wal_flusher.flush(&source, 1).await.unwrap_err();
     assert!(
         first_error
@@ -263,8 +269,11 @@ async fn test_failed_shared_blob_pack_retry_cannot_enter_wal() {
     assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
 }
 
+/// Puts keep spilling payloads while a WAL flush completes the packs they
+/// would otherwise wait on, and a flush abandoned mid-finish keeps every later
+/// flush from appending descriptors whose payloads it may never have finished.
 #[tokio::test]
-async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
+async fn test_puts_proceed_while_blob_packs_finish() {
     let (store, base_path, controls) = failing_memory_store().await;
     let shard_id = Uuid::new_v4();
     let with_small_pack = |batch: RecordBatch| {
@@ -287,14 +296,12 @@ async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
             .collect::<Vec<_>>();
         RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), batch.columns().to_vec()).unwrap()
     };
-    let first = with_small_pack(create_blob_v2_batch(
-        0,
-        &[BlobTestValue::Bytes(b"first".to_vec())],
-    ));
-    let second = with_small_pack(create_blob_v2_batch(
-        1,
-        &[BlobTestValue::Bytes(b"later".to_vec())],
-    ));
+    let batch = |id: i32, payload: &[u8]| {
+        with_small_pack(create_blob_v2_batch(
+            id,
+            &[BlobTestValue::Bytes(payload.to_vec())],
+        ))
+    };
     let writer = ShardWriter::open(
         store.clone(),
         base_path.clone(),
@@ -306,36 +313,52 @@ async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
             max_wal_flush_interval: Some(Duration::from_secs(60)),
             ..Default::default()
         },
-        first.schema(),
+        batch(0, b"first").schema(),
         vec![],
     )
     .await
     .unwrap();
+    let put_promptly = async |batch: RecordBatch| {
+        tokio::time::timeout(Duration::from_secs(10), writer.put_no_wait(vec![batch]))
+            .await
+            .expect("put waited on a pack upload")
+            .unwrap()
+            .1
+            .unwrap()
+    };
 
-    let (_, first_watcher) = writer.put_no_wait(vec![first]).await.unwrap();
+    let first = put_promptly(batch(0, b"first")).await;
     controls.set_block_blob_puts(true);
-    let cancelled =
-        tokio::time::timeout(Duration::from_millis(50), writer.put_no_wait(vec![second])).await;
-    assert!(cancelled.is_err());
-    assert_eq!(controls.blob_attempts(), 1);
-    controls.set_block_blob_puts(false);
+    // The second payload fills the pack. It is left for the WAL flush to
+    // complete rather than completed under the lock.
+    let second = put_promptly(batch(1, b"later")).await;
+    assert_eq!(controls.blob_attempts(), 0);
 
     let batch_store = match &writer.mode {
         WriterMode::MemTable { state, .. } => state.read().await.memtable.batch_store(),
         WriterMode::WalOnly { .. } => unreachable!(),
     };
-    let error = writer
-        .wal_flusher
-        .flush(
-            &WalFlushSource::BatchStore {
-                batch_store: batch_store.clone(),
-            },
-            1,
-        )
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("terminally failed Blob v2 pack"));
-    assert!(first_watcher.unwrap().wait().await.is_err());
+    let source = WalFlushSource::BatchStore {
+        batch_store: batch_store.clone(),
+    };
+    // Boxed, so dropping it abandons the flush mid-finish.
+    let mut flush = Box::pin(writer.wal_flusher.flush(&source, 2));
+    while controls.blob_attempts() == 0 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut flush)
+                .await
+                .is_err()
+        );
+    }
+    let third = put_promptly(batch(2, b"third")).await;
+
+    drop(flush);
+    controls.set_block_blob_puts(false);
+    let error = writer.wal_flusher.flush(&source, 3).await.unwrap_err();
+    assert!(error.to_string().contains("abandoned"), "{error}");
+    for mut watcher in [first, second, third] {
+        assert!(watcher.wait().await.is_err());
+    }
     assert!(
         WalTailer::new(store.clone(), base_path.clone(), "", shard_id)
             .read_entry(1)
@@ -349,6 +372,155 @@ async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
         .generation_path(&base_path, "", &shard_id)
         .join(DATA_DIR);
     assert!(blob_sidecars(store.as_ref(), &data_dir).await.is_empty());
+}
+
+/// A crash while a WAL flush completes its detached pack leaves only entries
+/// whose payloads were complete: replay restores them and nothing after.
+#[tokio::test]
+async fn test_crash_during_blob_pack_finish_replays_only_complete_entries() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        shard_id,
+        durable_write: true,
+        max_wal_buffer_size: usize::MAX,
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let batch = |id: i32, payload: &[u8]| {
+        create_blob_v2_batch(id, &[BlobTestValue::Bytes(payload.to_vec())])
+    };
+    let schema = batch(0, b"first").schema();
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        "memory://".to_string(),
+        config.clone(),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let (_, durable) = writer.put_no_wait(vec![batch(0, b"first")]).await.unwrap();
+    let batch_store = match &writer.mode {
+        WriterMode::MemTable { state, .. } => state.read().await.memtable.batch_store(),
+        WriterMode::WalOnly { .. } => unreachable!(),
+    };
+    let source = WalFlushSource::BatchStore {
+        batch_store: batch_store.clone(),
+    };
+    writer.wal_flusher.flush(&source, 1).await.unwrap();
+    durable.unwrap().wait().await.unwrap();
+
+    // Neither the next pack nor the background dedicated upload completes.
+    let attempts = controls.blob_attempts();
+    controls.set_block_blob_puts(true);
+    writer
+        .put_no_wait(vec![batch(1, b"later"), batch(2, b"dedicated data")])
+        .await
+        .unwrap();
+    // Boxed, so dropping it abandons the flush mid-finish.
+    let mut flush = Box::pin(writer.wal_flusher.flush(&source, 3));
+    while controls.blob_attempts() < attempts + 2 {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut flush)
+                .await
+                .is_err()
+        );
+    }
+    writer.put_no_wait(vec![batch(3, b"third")]).await.unwrap();
+    // Crash: the flush and the writer stop without completing anything.
+    drop(flush);
+    drop(writer);
+    controls.set_block_blob_puts(false);
+
+    let tailer = WalTailer::new(store.clone(), base_path.clone(), "", shard_id);
+    assert_eq!(
+        tailer.read_entry(1).await.unwrap().unwrap().batches.len(),
+        1
+    );
+    assert!(tailer.read_entry(2).await.unwrap().is_none());
+    // Only the first entry's pack is complete; the detached writes never landed.
+    let data_dir = batch_store
+        .target()
+        .unwrap()
+        .generation_path(&base_path, "", &shard_id)
+        .join(DATA_DIR);
+    let sidecars = blob_sidecars(store.as_ref(), &data_dir).await;
+    assert_eq!(sidecars.len(), 1);
+    let payload = store
+        .read_object(&sidecars[0])
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(payload.as_ref(), b"first");
+
+    let reopened = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        "memory://".to_string(),
+        config,
+        schema,
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.memtable_stats().await.unwrap().row_count, 1);
+    reopened.close().await.unwrap();
+}
+
+/// Background dedicated uploads take a permit before copying their payload,
+/// so at most the store's I/O parallelism of them hold memory at once, and a
+/// put past that waits for one to finish.
+#[tokio::test]
+async fn test_background_dedicated_uploads_are_bounded() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let parallelism = store.io_parallelism();
+    let payloads = (0..parallelism + 3)
+        .map(|i| BlobTestValue::Bytes(format!("dedicated payload {i:04}").into_bytes()))
+        .collect::<Vec<_>>();
+    let batch = create_blob_v2_batch(0, &payloads);
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        "memory://".to_string(),
+        ShardWriterConfig {
+            shard_id: Uuid::new_v4(),
+            durable_write: true,
+            max_wal_buffer_size: usize::MAX,
+            max_wal_flush_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        },
+        batch.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    controls.set_block_blob_puts(true);
+    let put = writer.put_no_wait(vec![batch]);
+    tokio::pin!(put);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while controls.blob_attempts() < parallelism {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "uploads never started"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut put)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut put)
+            .await
+            .is_err(),
+        "a put past the bound must wait for an upload slot"
+    );
+    assert_eq!(controls.blob_attempts(), parallelism);
 }
 
 /// A writer schema whose fields carry their ids, a blob's children

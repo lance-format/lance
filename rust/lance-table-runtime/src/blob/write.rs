@@ -39,6 +39,7 @@ use crate::blob::{
 };
 use crate::write::ExternalBlobMode;
 use lance_core::datatypes::{BlobKind, BlobV2Layout};
+use lance_core::utils::tokio::{JoinHandle, spawn};
 use lance_core::{Error, Result};
 use lance_io::traits::Reader;
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
@@ -171,6 +172,45 @@ impl BlobPack {
     }
 }
 
+/// Payload writes a preprocessor has started but not made durable: packs left
+/// open and dedicated uploads still running. Taken out with
+/// [`BlobPreprocessor::take_pending_writes`], so they can finish without
+/// holding whatever guards the preprocessor.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PendingBlobWrites {
+    packs: Vec<BlobPack>,
+    uploads: Vec<JoinHandle<Result<()>>>,
+}
+
+impl PendingBlobWrites {
+    /// Whether there is nothing to finish.
+    pub fn is_empty(&self) -> bool {
+        self.packs.is_empty() && self.uploads.is_empty()
+    }
+
+    /// Complete every pack and wait for every upload, so each payload is durable.
+    pub async fn finish(self) -> Result<()> {
+        let uploads =
+            futures::future::try_join_all(self.uploads.into_iter().map(|upload| async move {
+                upload.await.map_err(|error| {
+                    Error::io(format!("dedicated Blob v2 upload task failed: {error}"))
+                })?
+            }));
+        let packs =
+            futures::future::try_join_all(self.packs.into_iter().map(|pack| pack.writer.finish()));
+        futures::future::try_join(uploads, packs).await?;
+        Ok(())
+    }
+
+    fn abort(&mut self) {
+        for upload in self.uploads.drain(..) {
+            upload.abort();
+        }
+        self.packs.clear();
+    }
+}
+
 enum DedicatedTarget {
     Sidecar(u32),
     Managed(ManagedBlobLocation),
@@ -186,6 +226,19 @@ struct DedicatedUpload {
 }
 
 impl DedicatedUpload {
+    /// The descriptor of this object once it holds a `size`-byte payload.
+    fn descriptor(&self, size: u64) -> BlobDescriptor {
+        match &self.target {
+            DedicatedTarget::Sidecar(blob_id) => BlobDescriptor::Dedicated {
+                blob_id: *blob_id,
+                size,
+            },
+            DedicatedTarget::Managed(location) => {
+                location.descriptor(BlobRange { offset: 0, size })
+            }
+        }
+    }
+
     async fn write(self, source: BlobWriteSource<'_>) -> Result<BlobDescriptor> {
         // Record on first poll so cleanup only visits paths whose writes were attempted.
         if let Some(payloads) = self.created_payloads {
@@ -272,6 +325,13 @@ pub struct BlobPreprocessor {
     blob_id_allocator: BlobIdAllocator,
     is_part: bool,
     current_pack: Option<BlobPack>,
+    /// Writes besides `current_pack` that are not yet durable. Only
+    /// filled when `background_uploads` is set.
+    pending: PendingBlobWrites,
+    /// Set by [`Self::for_mem_wal`]. Dedicated uploads then run in the
+    /// background, at most this many at once, and a full pack is left open;
+    /// the caller finishes both through [`Self::take_pending_writes`].
+    background_uploads: Option<Arc<Semaphore>>,
     /// Write-param override for the pack-file roll size. When set, it takes
     /// precedence over each field's `blob-pack-file-size-threshold` metadata for
     /// this write job only; it is not persisted into the dataset schema.
@@ -511,6 +571,8 @@ impl BlobPreprocessor {
             blob_id_allocator: BlobIdAllocator::new(1),
             is_part: false,
             current_pack: None,
+            pending: PendingBlobWrites::default(),
+            background_uploads: None,
             pack_file_size_override,
             field_processors: field_processors.into(),
             external_base_resolver,
@@ -592,6 +654,11 @@ impl BlobPreprocessor {
         )?;
         preprocessor.summary = None;
         preprocessor.blob_id_allocator = blob_id_allocator;
+        // The writer finishes these before it makes their descriptors durable,
+        // so a put need not wait on uploads.
+        preprocessor.background_uploads = Some(Arc::new(Semaphore::new(
+            preprocessor.object_store.io_parallelism().max(1),
+        )));
         Ok(preprocessor)
     }
 
@@ -641,6 +708,36 @@ impl BlobPreprocessor {
         self.reserve_dedicated()?.write(source).await
     }
 
+    /// Upload `data` to its reserved object in the background. A fresh object
+    /// holds exactly the payload, so its descriptor is known before the upload.
+    /// The permit is taken first, so at most `permits` payload copies are held.
+    async fn spawn_dedicated_upload(
+        &mut self,
+        permits: &Arc<Semaphore>,
+        upload: DedicatedUpload,
+        data: &[u8],
+    ) -> Result<BlobDescriptor> {
+        let permit = permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::internal("Blob v2 upload permits were closed"))?;
+        let expected = upload.descriptor(data.len() as u64);
+        let payload = Bytes::copy_from_slice(data);
+        let check = expected.clone();
+        self.pending.uploads.push(spawn(async move {
+            let _permit = permit;
+            let written = upload.write(BlobWriteSource::Bytes(&payload)).await?;
+            if written != check {
+                return Err(Error::internal(format!(
+                    "dedicated Blob v2 upload wrote {written:?}, expected {check:?}"
+                )));
+            }
+            Ok(())
+        }));
+        Ok(expected)
+    }
+
     async fn write_packed(
         &mut self,
         field_pack_file_threshold: usize,
@@ -660,7 +757,11 @@ impl BlobPreprocessor {
         });
         if needs_new_pack {
             if let Some(pack) = self.current_pack.take() {
-                pack.writer.finish().await?;
+                if self.background_uploads.is_some() {
+                    self.pending.packs.push(pack);
+                } else {
+                    pack.writer.finish().await?;
+                }
             }
             let (address, path) = if let Some((base_id, root)) = &self.managed_base {
                 self.validate_managed_base(*base_id)?;
@@ -1558,6 +1659,7 @@ impl BlobPreprocessor {
         // concurrently once the batch has been walked.
         let mut dedicated_rows = Vec::new();
         let mut dedicated_uploads = Vec::new();
+        let mut deferred_uploads = Vec::new();
 
         for i in 0..struct_arr.len() {
             if struct_arr.is_null(i) {
@@ -1605,10 +1707,12 @@ impl BlobPreprocessor {
 
             if has_data && data_len > dedicated_threshold {
                 dedicated_rows.push(blob_writer.len());
-                dedicated_uploads.push(
-                    self.reserve_dedicated()?
-                        .write(BlobWriteSource::Bytes(data_col.value(i))),
-                );
+                let upload = self.reserve_dedicated()?;
+                if self.background_uploads.is_some() {
+                    deferred_uploads.push((upload, i));
+                } else {
+                    dedicated_uploads.push(upload.write(BlobWriteSource::Bytes(data_col.value(i))));
+                }
                 blob_writer.push(BlobDescriptor::Null)?;
                 continue;
             }
@@ -1695,13 +1799,26 @@ impl BlobPreprocessor {
             }
         }
 
-        let parallelism = self.object_store.io_parallelism().max(1);
-        let descriptors = collect_dedicated_uploads(
-            dedicated_uploads,
-            parallelism,
-            self.created_payloads.as_ref(),
-        )
-        .await?;
+        let descriptors = if let Some(permits) = self.background_uploads.clone() {
+            // Started only once the whole batch is accepted, as the uploads
+            // below are, so a rejected batch leaves no object behind.
+            let mut descriptors = Vec::with_capacity(deferred_uploads.len());
+            for (upload, row) in deferred_uploads {
+                descriptors.push(
+                    self.spawn_dedicated_upload(&permits, upload, data_col.value(row))
+                        .await?,
+                );
+            }
+            descriptors
+        } else {
+            let parallelism = self.object_store.io_parallelism().max(1);
+            collect_dedicated_uploads(
+                dedicated_uploads,
+                parallelism,
+                self.created_payloads.as_ref(),
+            )
+            .await?
+        };
         for (row, descriptor) in dedicated_rows.into_iter().zip(descriptors) {
             blob_writer.set(row, descriptor)?;
         }
@@ -1711,17 +1828,24 @@ impl BlobPreprocessor {
         Ok((array, Arc::new(field)))
     }
 
+    /// Detach every write that is not yet durable, so the caller can finish
+    /// them without holding this preprocessor. Later payloads start a new pack.
+    #[doc(hidden)]
+    pub fn take_pending_writes(&mut self) -> PendingBlobWrites {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.packs.extend(self.current_pack.take());
+        pending
+    }
+
     #[doc(hidden)]
     pub async fn finish(&mut self) -> Result<()> {
-        if let Some(pack) = self.current_pack.take() {
-            pack.writer.finish().await?;
-        }
-        Ok(())
+        self.take_pending_writes().finish().await
     }
 
     #[doc(hidden)]
     pub fn abort(&mut self) {
         self.current_pack.take();
+        self.pending.abort();
     }
 }
 

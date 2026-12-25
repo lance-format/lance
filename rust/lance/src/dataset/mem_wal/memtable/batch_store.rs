@@ -54,11 +54,17 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::MemTableDataTarget;
+use lance_table_runtime::blob::PendingBlobWrites;
 
 #[derive(Default)]
 pub(crate) struct BlobPreprocessorState {
     preprocessor: Option<BlobPreprocessor>,
     failure: Option<String>,
+    /// Set while a WAL flush finishes writes it detached from the preprocessor.
+    /// Flushes run one at a time, so a flush that finds it still set knows an
+    /// earlier finish was abandoned, and payloads that finish held may never
+    /// become durable.
+    detached_finish: bool,
 }
 
 impl BlobPreprocessorState {
@@ -111,6 +117,30 @@ impl BlobPreprocessorState {
 
     pub(crate) fn complete_operation(&mut self) {
         self.failure = None;
+    }
+
+    /// Take every payload write not yet durable, leaving the preprocessor to
+    /// start a new pack. `None` when there is nothing to finish.
+    fn detach_pending_writes(&mut self) -> crate::Result<Option<PendingBlobWrites>> {
+        if let Some(failure) = &self.failure {
+            return Err(crate::Error::writer_poisoned(format!(
+                "cannot finalize terminally failed Blob v2 pack: {failure}"
+            )));
+        }
+        if self.detached_finish {
+            return Err(crate::Error::writer_poisoned(
+                "an earlier Blob v2 pack finish was abandoned before completing",
+            ));
+        }
+        let Some(preprocessor) = self.preprocessor.as_mut() else {
+            return Ok(None);
+        };
+        let pending = preprocessor.take_pending_writes();
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        self.detached_finish = true;
+        Ok(Some(pending))
     }
 }
 
@@ -676,28 +706,37 @@ impl BatchStore {
         self.blob_preprocessor.lock().await.fail(error);
     }
 
-    /// Finish the generation's current packed sidecar before its descriptors are
-    /// made durable in the WAL. The preprocessor remains reusable so later puts
-    /// can start a new pack under the same generation target.
+    /// Make the generation's spilled payloads durable before their descriptors
+    /// are made durable in the WAL. The preprocessor remains reusable so later
+    /// puts can start a new pack under the same generation target.
+    ///
+    /// The writes are detached under the lock and finished without it, so puts
+    /// keep spilling into a fresh pack during the upload instead of waiting
+    /// for it. A WAL flush covers only batches stored before it began, and a
+    /// batch is stored only after its payloads were spilled under this lock,
+    /// so the detached writes hold every payload the flush's range refers to.
     pub(crate) async fn finish_blob_pack(&self) -> crate::Result<()> {
+        let Some(pending) = self
+            .blob_preprocessor
+            .lock()
+            .await
+            .detach_pending_writes()?
+        else {
+            return Ok(());
+        };
+        let result = pending.finish().await;
         let mut state = self.blob_preprocessor.lock().await;
-        if let Some(failure) = &state.failure {
+        if let Err(error) = result {
+            state.fail(&error);
             return Err(crate::Error::writer_poisoned(format!(
-                "cannot finalize terminally failed Blob v2 pack: {failure}"
+                "failed to finalize Blob v2 pack: {error}"
             )));
         }
-        if state.preprocessor.is_none() {
-            return Ok(());
-        }
-        let result = state.begin_operation()?.finish().await;
-        match result {
-            Ok(()) => state.complete_operation(),
-            Err(error) => {
-                state.fail(&error);
-                return Err(crate::Error::writer_poisoned(format!(
-                    "failed to finalize Blob v2 pack: {error}"
-                )));
-            }
+        state.detached_finish = false;
+        if let Some(failure) = &state.failure {
+            return Err(crate::Error::writer_poisoned(format!(
+                "Blob v2 pack failed while its writes were finishing: {failure}"
+            )));
         }
         Ok(())
     }
