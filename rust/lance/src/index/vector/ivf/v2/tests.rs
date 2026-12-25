@@ -9155,7 +9155,8 @@ async fn test_compaction_remaps_second_delta_with_shared_partition_topology() {
     compact_files(
         &mut dataset,
         CompactionOptions {
-            target_rows_per_fragment: 5_000,
+            // Leave out the base fragment, so that only the delta is remapped.
+            target_rows_per_fragment: 4_000,
             ..Default::default()
         },
         None,

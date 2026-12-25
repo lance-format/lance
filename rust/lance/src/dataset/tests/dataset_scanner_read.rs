@@ -1703,6 +1703,367 @@ async fn late_read_splits_batches_whose_dictionaries_exceed_the_key_type(
     assert_eq!(actual, expected);
 }
 
+/// The tag of row `id` in [`rows_with_spare_dictionary_entries`]: with `nulls`, every
+/// tenth one is null.
+fn spare_dictionary_tag(id: i32, nulls: bool) -> Option<String> {
+    (!nulls || id % 10 != 9).then(|| format!("tag-{}", id % 100))
+}
+
+/// One batch whose `value` column holds, at the depth `shape` names, a dictionary with
+/// two entries more than its keys address.  No key points at them.  pyarrow builds such
+/// a dictionary when it narrows the keys of a slice, because it keeps every entry.  Row
+/// `id` holds [`spare_dictionary_tag`], and `count` starts as `id`.
+fn rows_with_spare_dictionary_entries(
+    shape: &str,
+    key_type: &DataType,
+    nulls: bool,
+    rows: i32,
+) -> RecordBatch {
+    let addressable = match key_type {
+        DataType::Int8 => 1 << 7,
+        DataType::UInt8 => 1 << 8,
+        DataType::Int16 => 1 << 15,
+        DataType::UInt16 => 1 << 16,
+        other => panic!("unexpected key type {other}"),
+    };
+    let entries =
+        StringArray::from_iter_values((0..addressable + 2).map(|entry| format!("tag-{entry}")));
+    let keys = (0..rows)
+        .map(|id| (!nulls || id % 10 != 9).then_some(id % 100))
+        .collect::<Int32Array>();
+    let keys = arrow_cast::cast(&keys, key_type).unwrap();
+    let tags = arrow_array::make_array(
+        keys.to_data()
+            .into_builder()
+            .data_type(DataType::Dictionary(
+                Box::new(key_type.clone()),
+                Box::new(DataType::Utf8),
+            ))
+            .add_child_data(entries.to_data())
+            .build()
+            .unwrap(),
+    );
+    let item =
+        |items: &ArrayRef| Arc::new(ArrowField::new("item", items.data_type().clone(), true));
+    let in_struct = |tags: ArrayRef| -> ArrayRef {
+        Arc::new(StructArray::from(vec![(
+            Arc::new(ArrowField::new("tag", tags.data_type().clone(), true)),
+            tags,
+        )]))
+    };
+    let one_each = std::iter::repeat_n(1, rows as usize);
+    let value: ArrayRef = match shape {
+        "column" => tags,
+        "struct" => in_struct(tags),
+        "list" => Arc::new(ListArray::new(
+            item(&tags),
+            OffsetBuffer::from_lengths(one_each),
+            tags,
+            None,
+        )),
+        "large_list" => Arc::new(LargeListArray::new(
+            item(&tags),
+            OffsetBuffer::from_lengths(one_each),
+            tags,
+            None,
+        )),
+        "list_of_struct" => {
+            let items = in_struct(tags);
+            Arc::new(ListArray::new(
+                item(&items),
+                OffsetBuffer::from_lengths(one_each),
+                items,
+                None,
+            ))
+        }
+        "map" => {
+            let keys: ArrayRef = Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|id| format!("key-{id}")),
+            ));
+            let entries = StructArray::from(vec![
+                (
+                    Arc::new(ArrowField::new("key", DataType::Utf8, false)),
+                    keys,
+                ),
+                (
+                    Arc::new(ArrowField::new("value", tags.data_type().clone(), true)),
+                    tags,
+                ),
+            ]);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    entries.data_type().clone(),
+                    false,
+                )),
+                OffsetBuffer::from_lengths(one_each),
+                entries,
+                None,
+                false,
+            ))
+        }
+        other => panic!("unknown shape {other}"),
+    };
+    let ids = || Arc::new(Int32Array::from_iter_values(0..rows)) as ArrayRef;
+    RecordBatch::try_from_iter([("id", ids()), ("count", ids()), ("value", value)]).unwrap()
+}
+
+/// The `id`, `count` and tag of every row of batches that hold the table of
+/// [`rows_with_spare_dictionary_entries`], in the order read.
+fn tags_read(batches: &[RecordBatch], shape: &str) -> Vec<(i32, i32, Option<String>)> {
+    fn items<O: arrow_array::OffsetSizeTrait>(lists: &ArrayRef) -> ArrayRef {
+        let lists = lists.as_list::<O>();
+        let offsets = lists.value_offsets();
+        let start = offsets[0].as_usize();
+        lists
+            .values()
+            .slice(start, offsets[lists.len()].as_usize() - start)
+    }
+    let mut rows = Vec::new();
+    for batch in batches {
+        let value = &batch["value"];
+        let tags = match shape {
+            "column" => value.clone(),
+            "struct" => value.as_struct().column(0).clone(),
+            "list" => items::<i32>(value),
+            "large_list" => items::<i64>(value),
+            "list_of_struct" => items::<i32>(value).as_struct().column(0).clone(),
+            "map" => {
+                let map = value.as_map();
+                let offsets = map.value_offsets();
+                let start = offsets[0] as usize;
+                map.values()
+                    .slice(start, offsets[map.len()] as usize - start)
+            }
+            other => panic!("unknown shape {other}"),
+        };
+        let tags = arrow_cast::cast(&tags, &DataType::Utf8).unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>();
+        let counts = batch["count"].as_primitive::<Int32Type>();
+        assert_eq!(tags.len(), ids.len());
+        for ((id, count), tag) in ids
+            .values()
+            .iter()
+            .zip(counts.values().iter())
+            .zip(tags.as_string::<i32>())
+        {
+            rows.push((*id, *count, tag.map(str::to_string)));
+        }
+    }
+    rows
+}
+
+/// Writes [`rows_with_spare_dictionary_entries`] and checks that a scan and a filtered
+/// scan, each asking for all rows in one batch, return every row.
+async fn check_scans_of_spare_dictionary_entries(
+    version: LanceFileVersion,
+    shape: &str,
+    key_type: &DataType,
+    nulls: bool,
+    rows: i32,
+) {
+    let batch = rows_with_spare_dictionary_entries(shape, key_type, nulls, rows);
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    for filter in [None, Some("id >= 5")] {
+        let mut scan = dataset.scan();
+        scan.batch_size(rows as usize);
+        if let Some(filter) = filter {
+            scan.filter(filter).unwrap();
+        }
+        let batches = scan
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let first = if filter.is_some() { 5 } else { 0 };
+        let expected = (first..rows)
+            .map(|id| (id, id, spare_dictionary_tag(id, nulls)))
+            .collect::<Vec<_>>();
+        assert_eq!(tags_read(&batches, shape), expected, "filter {filter:?}");
+    }
+}
+
+/// Arrow panics when it concatenates arrays that share a dictionary with more entries
+/// than its keys address.  A file can hold such a dictionary, and the reader returns a
+/// batch of more rows than the keys address in pieces that share it.  A filtered scan
+/// combines the pieces it reads late, so it has to get through them.
+#[rstest]
+#[tokio::test]
+async fn filtered_scan_reads_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
+    #[values("column", "struct", "list", "large_list", "list_of_struct")] shape: &str,
+    #[values(DataType::Int8, DataType::UInt8)] key_type: DataType,
+) {
+    // The 2.0 writer stores a null as an entry.  These dictionaries have none, so it
+    // would add one past the key range and then refuse the column.
+    let nulls = version != LanceFileVersion::V2_0;
+    check_scans_of_spare_dictionary_entries(version, shape, &key_type, nulls, 1000).await;
+}
+
+/// Wider keys address more rows than a default batch holds, so the pieces only appear
+/// when a scan asks for more rows at once.
+#[rstest]
+#[tokio::test]
+async fn filtered_scan_reads_a_wide_keyed_dictionary_with_more_entries_than_its_keys_address(
+    #[values(DataType::Int16, DataType::UInt16)] key_type: DataType,
+) {
+    check_scans_of_spare_dictionary_entries(
+        LanceFileVersion::V2_2,
+        "column",
+        &key_type,
+        true,
+        70_000,
+    )
+    .await;
+}
+
+/// An update and a merge insert read the rows they keep as a filtered scan does.  A
+/// merge insert also takes rows, and a compaction filters the deleted ones out, which
+/// arrow cannot do to a list or a map around such a dictionary at any batch size.
+#[rstest]
+#[tokio::test]
+async fn writes_read_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("column", "list", "map")] shape: &str,
+) {
+    use crate::dataset::write::merge_insert::{WhenMatched, WhenNotMatched};
+    use crate::dataset::{MergeInsertBuilder, UpdateBuilder};
+
+    const ROWS: i32 = 1000;
+    let batch = rows_with_spare_dictionary_entries(shape, &DataType::Int8, true, ROWS);
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            // Maps need 2.2.
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let dataset = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id % 7 = 0")
+        .unwrap()
+        .set("count", "count + 10000")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap()
+        .new_dataset;
+
+    // The source has no `value`: the rows it matches keep theirs.
+    let source = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![2, 14, 600])) as ArrayRef,
+        ),
+        (
+            "count",
+            Arc::new(Int32Array::from(vec![-2, -14, -600])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let source_schema = source.schema();
+    let (dataset, _) = MergeInsertBuilder::try_new(dataset, vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute(lance_datafusion::utils::reader_to_stream(Box::new(
+            RecordBatchIterator::new([Ok(source)], source_schema),
+        )))
+        .await
+        .unwrap();
+
+    let mut dataset = dataset.as_ref().clone();
+    // Rows with a null tag are among those that stay.
+    dataset.delete("id % 3 = 1").await.unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            materialize_deletions_threshold: 0.0,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let batches = dataset
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut actual = tags_read(&batches, shape);
+    actual.sort();
+    let expected = (0..ROWS)
+        .filter(|id| id % 3 != 1)
+        .map(|id| {
+            let count = match id {
+                2 | 14 | 600 => -id,
+                id if id % 7 == 0 => id + 10000,
+                id => id,
+            };
+            (id, count, spare_dictionary_tag(id, true))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+/// Building a scalar index reads the whole column in batches of its own size.
+#[tokio::test]
+async fn scalar_index_builds_over_a_dictionary_with_more_entries_than_its_keys_address() {
+    let batch = rows_with_spare_dictionary_entries("column", &DataType::Int8, true, 1000);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    dataset
+        .create_index(
+            &["value"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Ids 3, 103, ..., 903.
+    let count = dataset
+        .count_rows(Some("value = 'tag-3'".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(count, 10);
+}
+
 /// The batches split for their dictionaries are one output for blob materialization:
 /// a readahead limit that holds one of them but not all must not stall the scan.
 #[rstest]

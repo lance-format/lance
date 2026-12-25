@@ -53,6 +53,7 @@ use futures::{
 use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{
     Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
@@ -2457,15 +2458,13 @@ pub(crate) async fn remap_index_file_v3_with_budget(
             ))),
         },
         (SubIndexType::Flat, QuantizationType::Product) => {
-            remap_boxed(
-                IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_remapper(
-                    dataset, column, index_dir, index,
-                )?,
-                mapping,
-                owned_fragments,
-                shared_budget,
-            )
-            .await
+            let mut builder = IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_remapper(
+                dataset, column, index_dir, index,
+            )?;
+            // Only sources of a staging merge name their fragments. That merge
+            // reads codes row by row and transposes the merged partitions itself.
+            builder.with_transpose(owned_fragments.is_none());
+            remap_boxed(builder, mapping, owned_fragments, shared_budget).await
         }
         (SubIndexType::Flat, QuantizationType::Scalar) => {
             remap_boxed(
@@ -3660,31 +3659,40 @@ where
         .with_balance_factor(1.0)
         .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
-    let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
-        data,
-        kmeans_params,
-        dimension,
-        params.num_partitions.unwrap_or(32),
-        params.sample_rate,
-        training.f32_l2(),
-    );
+    let data = data.clone();
+    let num_partitions = params.num_partitions.unwrap_or(32);
+    let sample_rate = params.sample_rate;
+    let training_span = tracing::info_span!("train IVF kmeans");
+    let model = spawn_cpu(move || {
+        training_span.in_scope(|| {
+            let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
+                &data,
+                kmeans_params,
+                dimension,
+                num_partitions,
+                sample_rate,
+                training.f32_l2(),
+            )?;
+            let loss = match training {
+                IvfTraining::Standalone => {
+                    let training_data = FixedSizeListArray::try_new_from_values(
+                        Arc::new(data) as ArrayRef,
+                        dimension as i32,
+                    )?;
+                    Some(kmeans.compute_loss(&training_data)?)
+                }
+                IvfTraining::IndexBuild(_) => None,
+            };
+            Ok(IvfModel::new(
+                FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
+                loss,
+            ))
+        })
+    })
+    .await;
     drop(progress_tx);
     progress_worker.await??;
-    let kmeans = kmeans?;
-    let loss = match training {
-        IvfTraining::Standalone => {
-            let training_data = FixedSizeListArray::try_new_from_values(
-                Arc::new(data.clone()) as ArrayRef,
-                dimension as i32,
-            )?;
-            Some(kmeans.compute_loss(&training_data)?)
-        }
-        IvfTraining::IndexBuild(_) => None,
-    };
-    Ok(IvfModel::new(
-        FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
-        loss,
-    ))
+    model
 }
 
 /// Given `drawn_offsets`, the chunk takes only rows absent from that set and

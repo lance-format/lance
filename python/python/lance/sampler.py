@@ -701,7 +701,7 @@ class FragmentSampler(Sampler):
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         filter: Optional[str] = None,
         batch_readahead: int = 16,
-        with_row_id: bool = False,
+        with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
         fragments = list(self.iter_fragments(dataset, *args, **kwargs))
@@ -767,15 +767,18 @@ def _scan_rows_in_fragments(
     columns: Optional[Union[List[str], Dict[str, str]]],
     filter: Optional[str],
     batch_readahead: int,
-    with_row_id: bool,
+    with_row_id: Optional[bool],
 ) -> Generator[pa.RecordBatch, None, None]:
     """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
+    # Every rank runs this scan, so all of them must pick the same rows: an
+    # unordered scan can apply the window to a different order each time.
     scanner = dataset.scanner(
         batch_size=batch_size,
         columns=columns,
         filter=filter,
         with_row_id=with_row_id,
         batch_readahead=batch_readahead,
+        scan_in_order=True,
     )
     # The tags name the fragment that stored each row, also for deleted rows
     # and whatever the projection calls its columns.
@@ -809,10 +812,12 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
 
     If the dataset's ``default_scan_options`` hold a ``limit``, an ``offset`` or a
     search, those apply to the whole scan: each rank reads the scan and keeps
-    the rows stored in its fragments, in scan order. ``limit`` and the ``k`` of
-    a search then cap the rows of all ranks together, so some ranks can receive
-    fewer rows or none. A fragment listed more than once in the saved scope
-    belongs to the rank of its first position.
+    the rows stored in its fragments, in scan order. That scan runs in order
+    even if ``scan_in_order`` is saved as ``False``, so that all ranks pick
+    the same rows. ``limit`` and the ``k`` of a search then cap the rows of
+    all ranks together, so some ranks can receive fewer rows or none. A
+    fragment listed more than once in the saved scope belongs to the rank of
+    its first position.
 
     Parameters
     ----------
@@ -983,7 +988,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
-        with_row_id: bool,
+        with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
         accumulated_batches = []
         rows_accumulated = 0
@@ -1046,7 +1051,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
-        with_row_id: bool,
+        with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
         shard_scan = self._shard_scan(
             dataset, batch_size, columns, batch_readahead, filter, with_row_id
@@ -1188,7 +1193,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             )
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
-                dataset, batch_size, columns, batch_readahead, filter, bool(with_row_id)
+                dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
         if with_row_id:

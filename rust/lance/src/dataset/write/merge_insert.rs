@@ -524,6 +524,14 @@ struct MergeInsertParams {
 }
 
 impl MergeInsertParams {
+    /// Whether new data files are routed to registered bases rather than the
+    /// dataset's primary storage.
+    fn routes_to_target_bases(&self) -> bool {
+        self.target_bases.is_some()
+            || self.target_base_names_or_paths.is_some()
+            || self.target_all_bases.is_some()
+    }
+
     fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
@@ -538,7 +546,8 @@ impl MergeInsertParams {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -654,10 +663,7 @@ async fn resolve_target_bases(
     dataset: &Dataset,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
-    if params.target_bases.is_none()
-        && params.target_base_names_or_paths.is_none()
-        && params.target_all_bases.is_none()
-    {
+    if !params.routes_to_target_bases() {
         return Ok(None);
     }
     // Reuse the normal write path resolution (validation, name/path lookup,

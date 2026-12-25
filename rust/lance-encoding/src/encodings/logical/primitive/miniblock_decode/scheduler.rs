@@ -1132,15 +1132,29 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 
 impl MiniBlockScheduler {
     pub(in super::super) fn enable_sharding_for(&mut self, mut leaf: &arrow_schema::DataType) {
+        let mut inside_fixed_size_list = false;
         // A physical fixed-size list is one item in the chunk index, so its
         // dimension does not affect where a page can be split.
         while let arrow_schema::DataType::FixedSizeList(item, 1..) = leaf {
+            inside_fixed_size_list = true;
             leaf = item.data_type();
         }
-        // List schedulers pass the item type here. Keep variable-width leaves
-        // in one decoder: concatenating their partial buffers can exceed the
-        // byte estimate, especially when reading disjoint string ranges.
-        self.allow_sharding = leaf.primitive_width().is_some();
+        let is_fixed_width = leaf.primitive_width().is_some()
+            || matches!(
+                leaf,
+                arrow_schema::DataType::Boolean | arrow_schema::DataType::FixedSizeBinary(1..)
+            );
+        let is_variable_width = matches!(
+            leaf,
+            arrow_schema::DataType::Utf8
+                | arrow_schema::DataType::LargeUtf8
+                | arrow_schema::DataType::Binary
+                | arrow_schema::DataType::LargeBinary
+        );
+        // Variable-width leaves shard only when not wrapped in a FixedSizeList.
+        // Dictionary, View, Struct, and zero-width FixedSizeList/FixedSizeBinary
+        // stay in a single decoder.
+        self.allow_sharding = is_fixed_width || (!inside_fixed_size_list && is_variable_width);
     }
 
     pub(super) fn schedule_ranges_with_policy(

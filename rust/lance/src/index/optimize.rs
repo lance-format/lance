@@ -43,8 +43,8 @@
 //! A default optimize also refreshes covered scalar segments whose indexed
 //! fields have newer overlay rows. A split plan with only such owners can have
 //! merge groups and no build tasks. A partly retired NGram owner instead
-//! rebuilds from its live fragments in bounded tasks. An explicit delta count
-//! keeps its merge window, and plain stable-row-ID FTS verifies coverage independently.
+//! rebuilds from its live fragments in bounded tasks. An explicit delta count or
+//! size ratio keeps its merge window. Plain stable-row-ID FTS verifies coverage independently.
 //!
 //! Split ZoneMap optimize merges compatible v1 segments. Selected v0 or
 //! incompatible segments stay in one task so the single-process optimize can
@@ -107,6 +107,7 @@
 //! fail the optimization.
 
 mod consolidate;
+mod size_tiers;
 mod zonemap;
 
 pub use zonemap::ZoneMapMaintenance;
@@ -323,6 +324,7 @@ pub(super) fn covered_scalar_without_merge(
     !options.retrain
         && options.max_rows_to_upgrade.is_none()
         && options.num_indices_to_merge.is_none_or(|count| count == 0)
+        && options.segment_size_ratio.is_none()
         && !segments.iter().any(|s| {
             dataset.legacy_json_requires_query_verification(s)
                 || super::fts_covering::needs_rescan(dataset, s)
@@ -414,6 +416,11 @@ pub struct OptimizeIndexTask {
     /// How many of `old_segments` to fold in, as
     /// [`OptimizeOptions::num_indices_to_merge`] counts them.
     pub num_indices_to_merge: Option<usize>,
+    /// The [`OptimizeOptions::segment_size_ratio`] that `num_indices_to_merge`
+    /// was derived from. No other segment is then folded in to drop its
+    /// deleted rows.
+    #[serde(default)]
+    pub segment_size_ratio: Option<f32>,
     /// Allow IVF partition splitting and joining within the task's merge window.
     /// Split builds keep this disabled so their results share the reference model.
     pub enable_partition_rebalancing: bool,
@@ -563,6 +570,17 @@ async fn fragment_row_count(dataset: &Dataset, fragment: &Fragment) -> Result<u6
             .count_rows_in_fragments(&[fragment.id as u32])
             .await? as u64),
     }
+}
+
+async fn rows_by_fragment(dataset: &Dataset) -> Result<HashMap<u32, u64>> {
+    let mut rows = HashMap::with_capacity(dataset.fragments().len());
+    for fragment in dataset.fragments().iter() {
+        rows.insert(
+            fragment.id as u32,
+            fragment_row_count(dataset, fragment).await?,
+        );
+    }
+    Ok(rows)
 }
 
 /// Next-fit bin packing: each item joins the last bin while it has room, or
@@ -805,6 +823,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
 ) -> Result<Option<OptimizeIndicesPlan>> {
     validate_partition_rebalancing_options(options)?;
     consolidate::validate_options(options)?;
+    size_tiers::validate_options(options)?;
     if has_unsupported_frag_reuse_history(dataset, indices).await? {
         log::warn!(
             "Skipping index optimization: the tagged fragment reuse history carries \
@@ -824,6 +843,10 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         read_version: dataset.manifest.version,
         tasks: Vec::new(),
         merges: Vec::new(),
+    };
+    let fragment_rows = match options.segment_size_ratio {
+        Some(_) => Some(rows_by_fragment(dataset).await?),
+        None => None,
     };
     let has_overlays = scalar::merge::has_overlay_files(dataset);
     let can_refresh = has_overlays
@@ -926,6 +949,14 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         } else {
             dataset.unindexed_fragments(&name).await?
         };
+        let options = match &fragment_rows {
+            Some(rows) => Cow::Owned(
+                size_tiers::resolve_merge_count(dataset, &segments, &unindexed, rows, options)
+                    .await?,
+            ),
+            None => Cow::Borrowed(options),
+        };
+        let options = options.as_ref();
         let selected = if split && !segment_has_vector_details(last) {
             select_scalar_segments_to_optimize(dataset, &segments, &unindexed, options, &refresh)
         } else {
@@ -1048,6 +1079,7 @@ async fn plan_unsplit_index(
         reference: last.clone(),
         old_segments: segments.iter().map(|segment| (*segment).clone()).collect(),
         num_indices_to_merge: options.num_indices_to_merge,
+        segment_size_ratio: options.segment_size_ratio,
         enable_partition_rebalancing: options.enable_partition_rebalancing,
         retrain: options.retrain,
         rebuild: false,
@@ -1640,6 +1672,7 @@ async fn pack_split_index(
                 fragments,
                 reference: source.unwrap_or(&reference).clone(),
                 num_indices_to_merge: Some(absorbed_by_task.len()),
+                segment_size_ratio: None,
                 enable_partition_rebalancing: false,
                 old_segments: absorbed_by_task.clone(),
                 retrain: false,
@@ -1682,6 +1715,7 @@ impl OptimizeIndexTask {
         lance_index::resources::admission::check_unscoped_index_build("optimize build task")?;
         let mut options = OptimizeOptions::default().progress(progress);
         options.num_indices_to_merge = self.num_indices_to_merge;
+        options.segment_size_ratio = self.segment_size_ratio;
         options.enable_partition_rebalancing = self.enable_partition_rebalancing;
         options.retrain = self.retrain;
         validate_partition_rebalancing_options(&options)?;

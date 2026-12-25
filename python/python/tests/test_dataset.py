@@ -3768,19 +3768,29 @@ def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan
         pytest.param("slice", [4], id="slice"),
         pytest.param("empty-fragments", [], id="empty-fragments"),
         pytest.param("empty-slices", [], id="empty-slices"),
+        pytest.param("allowlist", [1, 4], id="allowlist"),
+        pytest.param("empty-allowlist", [], id="empty-allowlist"),
+        pytest.param("blocklist", [2, 3, 5], id="blocklist"),
+        pytest.param("allowlist-in-fragment", [4], id="allowlist-in-fragment"),
     ],
 )
-def test_count_rows_with_saved_fragment_scope(tmp_path, scope, expected_ids):
+def test_count_rows_with_saved_row_scope(tmp_path, scope, expected_ids):
     dataset = lance.write_dataset(
         pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
     )
     last = dataset.get_fragments()[-1]
+    addrs = dataset.to_table(columns=["_rowaddr"])["_rowaddr"].to_pylist()
+    chosen = lance.serialize_row_addrs([addrs[0], addrs[1], addrs[4]])
     defaults = {
         "unscoped": {},
         "fragment": {"fragments": [last]},
         "slice": {"fragment_slices": [lance.FragmentSlice(last.fragment_id, 1, 1)]},
         "empty-fragments": {"fragments": []},
         "empty-slices": {"fragment_slices": []},
+        "allowlist": {"row_addr_allowlist": chosen},
+        "empty-allowlist": {"row_addr_allowlist": lance.serialize_row_addrs([])},
+        "blocklist": {"row_addr_blocklist": chosen},
+        "allowlist-in-fragment": {"fragments": [last], "row_addr_allowlist": chosen},
     }[scope]
     scoped = lance.dataset(tmp_path, default_scan_options=defaults)
     sql = "id >= 1"
@@ -3792,6 +3802,51 @@ def test_count_rows_with_saved_fragment_scope(tmp_path, scope, expected_ids):
     assert scoped.count_rows(filter=pc.field("id") >= 1) == expected
     assert scoped.count_rows(filter=sql, scalar_index_policy="auto") == expected
     assert scoped.count_rows(filter=sql) == expected
+
+
+@pytest.mark.parametrize("include_deleted", [None, False, True])
+def test_count_rows_with_saved_include_deleted_rows(tmp_path, include_deleted):
+    dataset = lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    dataset.delete("id IN (0, 2, 3)")
+    defaults = {"with_row_id": True, "include_deleted_rows": include_deleted}
+    reopened = lance.dataset(tmp_path, default_scan_options=defaults)
+    sql = "id >= 1"
+    expected_ids = [1, 2, 3, 4, 5] if include_deleted else [1, 4, 5]
+
+    assert reopened.to_table(filter=sql)["id"].to_pylist() == expected_ids
+    assert reopened.count_rows(filter=pc.field("id") >= 1) == len(expected_ids)
+    assert reopened.count_rows(filter=sql) == len(expected_ids)
+    assert reopened.count_rows() == 3
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        pytest.param({"nearest": {"column": "vector", "q": [0.0, 0.0], "k": 3}}, 2),
+        pytest.param({"full_text_query": "odd"}, 4),
+        pytest.param({"full_text_query": "odd", "fast_search": True}, 3),
+        pytest.param({"fast_search": True}, 5),
+        pytest.param({"fast_search": False}, 7),
+        pytest.param({"prefilter": True, "use_scalar_index": False}, 7),
+    ],
+    ids=["nearest", "text", "text-fast", "fast", "not-fast", "neutral"],
+)
+def test_count_rows_with_saved_search(tmp_path, options, expected):
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(16), pa.float32()), 2)
+    text = ["even", "odd"] * 4
+    data = pa.table({"id": range(8), "text": text, "vector": vectors})
+    dataset = lance.write_dataset(data.slice(0, 6), tmp_path)
+    dataset.create_scalar_index("id", "BTREE")
+    dataset.create_scalar_index("text", "INVERTED")
+    # Fast search leaves out these two rows, which no index covers.
+    lance.write_dataset(data.slice(6), tmp_path, mode="append")
+    reopened = lance.dataset(tmp_path, default_scan_options=options)
+    sql = "id >= 1"
+
+    assert reopened.to_table(filter=sql).num_rows == expected
+    assert reopened.count_rows(filter=pc.field("id") >= 1) == expected
+    assert reopened.count_rows(filter=sql) == expected
+    assert reopened.count_rows() == 8
 
 
 @pytest.mark.parametrize(
@@ -7297,6 +7352,73 @@ def test_plan_splits(tmp_path: Path, filter_options):
             dataset.scanner().plan_splits(**{cap: 0})
 
 
+@pytest.mark.parametrize(
+    ("predicate", "max_rows", "late_materialization"),
+    [(None, None, False), (None, 3, True), ("id >= 5", 3, ["value"])],
+    ids=["whole-fragments", "sliced", "sliced-filtered"],
+)
+def test_scan_partial_state(tmp_path: Path, predicate, max_rows, late_materialization):
+    data = pa.table({"id": range(12), "value": [1, None, 2] * 4})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    dataset.create_scalar_index("id", "ZONEMAP")
+    dataset.delete("id IN (2, 9)")
+    columns = ["id", "value"]
+    scanner = dataset.scanner(columns=columns, filter=predicate)
+    expected = scanner.to_table()
+    states = [
+        dataset.serialize_partial_state(split)
+        for split in scanner.plan_splits(max_rows=max_rows)
+    ]
+
+    # Workers read the planned snapshot, not the latest version.
+    planned_version = dataset.version
+    dataset.delete("id = 11")
+    session = lance.Session()
+    stats = []
+    batches = []
+    for state in states:
+        reader = lance.scan_partial_state(
+            dataset.uri,
+            state,
+            columns,
+            predicate,
+            storage_options={},
+            base_store_params={},
+            session=session,
+            batch_size=1,
+            batch_readahead=2,
+            fragment_readahead=1,
+            io_buffer_size=1 << 20,
+            late_materialization=late_materialization,
+            scan_stats_callback=stats.append,
+        )
+        batches.extend(reader)
+    assert all(batch.num_rows <= 1 for batch in batches)
+    assert pa.Table.from_batches(batches, expected.schema) == expected
+    assert len(stats) == len(states)
+    # The partial manifests must not reach the session's caches.
+    full = lance.dataset(tmp_path, version=planned_version, session=session)
+    assert full.count_rows() == 10
+
+
+def test_scan_partial_state_errors(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"id": range(3)}), tmp_path)
+    [split] = dataset.scanner().plan_splits()
+    state = dataset.serialize_partial_state(split)
+    with pytest.raises(ValueError, match="partial table state"):
+        lance.scan_partial_state(dataset.uri, state[:-1], ["id"])
+    # Zero the first tag of the manifest embedded as the state's first field.
+    corrupt = bytearray(state)
+    length_end = 1
+    while corrupt[length_end] & 0x80:
+        length_end += 1
+    corrupt[length_end + 1] = 0
+    with pytest.raises(ValueError, match="failed to decode Protobuf"):
+        lance.scan_partial_state(dataset.uri, bytes(corrupt), ["id"])
+    with pytest.raises(NotImplementedError, match="_rowoffset"):
+        lance.scan_partial_state(dataset.uri, state, ["_rowoffset"])
+
+
 def _substrait_aggregate(table, sql):
     from datafusion import SessionContext
     from datafusion.substrait import Plan, Producer
@@ -7900,12 +8022,24 @@ def test_merge_data(tmp_path: Path):
     assert dataset.to_table() == expected
 
 
+@pytest.mark.parametrize(
+    "default_scan_options",
+    [
+        None,
+        {"columns": ["source_id"]},
+        # `tag` is a new column for the merge, not a stored one.
+        {"columns": {"tag": "status"}},
+    ],
+)
 @pytest.mark.parametrize("right_on", [None, "source_id"])
-def test_merge_ignore_overlapping_columns(tmp_path: Path, right_on):
+def test_merge_ignore_overlapping_columns(
+    tmp_path: Path, right_on, default_scan_options
+):
     left = pa.table(
         {"id": [1, 2, 3, 4], "status": ["a", "b", None, "d"], "source_id": range(4)}
     )
-    ds = lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    lance.write_dataset(left, tmp_path, max_rows_per_file=2)
+    ds = lance.dataset(tmp_path, default_scan_options=default_scan_options)
     score = pa.field("score", pa.int64(), metadata={b"unit": b"points"})
     right = pa.table(
         {"status": [10, 20], right_on or "id": [3, 1], "tag": ["c", "a"]}
@@ -7949,6 +8083,28 @@ def test_merge_ignore_overlapping_columns_preserves_validation(columns, message)
         ds.merge(right, "id", ignore_overlapping_columns=True)
     assert ds.version == 1
     assert ds.to_table() == left
+
+
+@pytest.mark.parametrize("in_default_scan", [False, True])
+def test_merge_ignore_overlapping_columns_skips_row_metadata(
+    tmp_path: Path, in_default_scan
+):
+    left = pa.table({"id": [1, 2], "status": ["a", "b"]})
+    lance.write_dataset(left, tmp_path, enable_stable_row_ids=True)
+    columns = [
+        "id",
+        "_rowid",
+        "_rowaddr",
+        "_rowoffset",
+        "_row_created_at_version",
+        "_row_last_updated_at_version",
+    ]
+    options = {"columns": columns} if in_default_scan else None
+    ds = lance.dataset(tmp_path, default_scan_options=options)
+    score = pa.array([10, 20])
+    right = ds.to_table(columns=columns).append_column("score", score)
+    ds.merge(right, "id", ignore_overlapping_columns=True)
+    assert lance.dataset(tmp_path).to_table() == left.append_column("score", score)
 
 
 def test_merge_ignore_overlapping_columns_requires_bool():
@@ -18138,6 +18294,189 @@ def test_deep_clone(tmp_path: Path):
     assert cloned.to_table() == expected
     assert lance.dataset(destination_dir).to_table() == expected
     assert list(destination_dir.glob("data/*.lance"))
+    assert cloned._base_store_params is None
+
+
+@pytest.mark.parametrize("mode", ["base_store_params", "outside_bases"])
+def test_deep_clone_preserves_external_blob_settings(tmp_path: Path, mode: str):
+    from lance.blob import Blob, blob_array, blob_field
+    from lance.file import LanceFileSession
+
+    payloads = (b"BLOB_0", b"BLOB_1", b"BLOB_2")
+    want = [b"BLOB_0", None, b"BLOB_2"]
+    schema = pa.schema([pa.field("id", pa.int64()), blob_field("b", nullable=True)])
+
+    if mode == "base_store_params":
+        suffix = uuid.uuid4().hex
+        src = f"shared-memory://src-{suffix}/t"
+        ext = f"shared-memory://ext-{suffix}/blobs"
+        target_opts = {"test_store_options": "target"}
+        uris = []
+        for data in payloads:
+            w = LanceFileSession(ext).open_managed_blob_writer()
+            name = w.path.split("/")[-1]
+            w.write_blob(data)
+            w.finish()
+            uris.append(f"{ext}/_blobs/{name}")
+        base = lance.DatasetBasePath(ext, name="ext", is_dataset_root=False)
+        write_kw = {"initial_bases": [base], "base_store_params": {ext: {}}}
+        open_kw = {"base_store_params": {ext: {}}}
+        dst_a = f"shared-memory://dc-{suffix}/t"
+        dst_b = f"shared-memory://dc-kw-{suffix}/t"
+        clone_kw = {"storage_options": target_opts}
+    else:
+        unreg = tmp_path / "unreg"
+        unreg.mkdir()
+        uris = []
+        for i, data in enumerate(payloads):
+            p = unreg / f"b{i}.bin"
+            p.write_bytes(data)
+            uris.append(p.as_uri())
+        src = tmp_path / "src"
+        write_kw = {"allow_external_blob_outside_bases": True}
+        open_kw = {"read_params": {"allow_external_blob_outside_bases": True}}
+        dst_a, dst_b = tmp_path / "dc", tmp_path / "dc_kw"
+        clone_kw = {}
+
+    blobs = [
+        Blob.from_uri(uris[0]),
+        Blob.from_uri(uris[1]),
+        None,
+        Blob.from_uri(uris[2]),
+    ]
+    table = pa.table({"id": [0, 1, 2, 3], "b": blob_array(blobs)}, schema=schema)
+    ds = lance.write_dataset(
+        table, src, data_storage_version="2.2", max_rows_per_file=2, **write_kw
+    )
+    ds.delete("id == 1")
+    ds = lance.dataset(src, **open_kw)
+
+    def read_blobs(d: lance.LanceDataset):
+        return d.scanner(blob_handling="all_binary").to_table()["b"].to_pylist()
+
+    dc = ds.deep_clone(dst_a, ds.version, **clone_kw)
+    assert read_blobs(dc) == want
+    reconf = ds.deep_clone(dst_b, ds.version, block_size=1024, **clone_kw)
+    assert read_blobs(reconf) == want
+
+    if mode == "base_store_params":
+        assert dc._storage_options == target_opts
+        assert dc._base_store_params == {ext: {}}
+        assert read_blobs(pickle.loads(pickle.dumps(dc))) == want
+    else:
+        off = ds.deep_clone(
+            tmp_path / "dc_off",
+            ds.version,
+            read_params={"allow_external_blob_outside_bases": False},
+        )
+        with pytest.raises((ValueError, OSError, pa.ArrowInvalid), match="outside"):
+            read_blobs(off)
+
+
+@pytest.mark.parametrize(
+    ("name", "kwargs", "want_cache", "want_ids"),
+    [
+        ("inherit", {}, 5 * 1024 * 1024, [0, 1, 2, 3]),
+        (
+            "cache",
+            {"index_cache_size_bytes": 8 * 1024 * 1024},
+            8 * 1024 * 1024,
+            [0, 1, 2, 3],
+        ),
+        (
+            "scan_opts",
+            {"default_scan_options": {"filter": "id >= 2"}},
+            5 * 1024 * 1024,
+            [2, 3],
+        ),
+        (
+            "read_params",
+            {"read_params": {"cache_repetition_index": False}},
+            5 * 1024 * 1024,
+            [0, 1, 2, 3],
+        ),
+    ],
+)
+def test_deep_clone_session_and_kwargs(
+    tmp_path: Path, name: str, kwargs: dict, want_cache: int, want_ids: list[int]
+):
+    session = lance.Session(index_cache_size_bytes=5 * 1024 * 1024)
+    src = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3]}), tmp_path / "src", session=session
+    )
+    cloned = src.deep_clone(tmp_path / name, src.version, **kwargs)
+    diag = cloned.session().cache_diagnostics()
+    assert diag["index"]["backend"]["capacity_bytes"] == want_cache
+    assert cloned.to_table()["id"].to_pylist() == want_ids
+    if "read_params" in kwargs:
+        assert cloned._read_params == kwargs["read_params"]
+
+
+@pytest.mark.parametrize("kwargs", [{"block_size": 0}, {"index_cache_size_bytes": -1}])
+def test_deep_clone_rejects_invalid_sizes(tmp_path: Path, kwargs: dict):
+    src = lance.write_dataset(pa.table({"id": [0]}), tmp_path / "src")
+    with pytest.raises(ValueError, match=next(iter(kwargs))):
+        src.deep_clone(tmp_path / "clone", src.version, **kwargs)
+    assert not (tmp_path / "clone").exists()
+
+
+@pytest.mark.parametrize("method", ["shallow_clone", "deep_clone"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "index_cache_size",
+        "metadata_cache_size",
+        "index_cache_size_bytes",
+        "metadata_cache_size_bytes",
+        "session",
+        "namespace_client_managed_versioning",
+    ],
+)
+@pytest.mark.parametrize("with_manifest", [False, True])
+def test_clone_treats_none_as_unset(
+    tmp_path: Path, method: str, option: str, with_manifest: bool
+):
+    table = pa.table({"id": [0, 1]})
+    session = lance.Session(index_cache_size_bytes=5 * 1024 * 1024)
+    src = lance.write_dataset(table, tmp_path / "src", session=session)
+    kwargs = {option: None}
+    if with_manifest:
+        kwargs["serialized_manifest"] = src._ds.serialized_manifest()
+    cloned = getattr(src, method)(tmp_path / "clone", src.version, **kwargs)
+    assert cloned.count_rows() == 2
+    # The clone keeps the source's session.
+    index_cache = cloned.session().cache_diagnostics()["index"]["backend"]
+    assert index_cache["capacity_bytes"] == 5 * 1024 * 1024
+
+
+@pytest.mark.parametrize("method", ["shallow_clone", "deep_clone"])
+@pytest.mark.parametrize(
+    ("cache", "bytes_per_entry"),
+    [("index", 20 * 1024 * 1024), ("metadata", 10 * 1024 * 1024)],
+)
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        {"cache_size": 3, "cache_size_bytes": None},
+        # The size in bytes does not fit the NumPy type.
+        {"cache_size": np.int8(3)},
+    ],
+    ids=["bytes_none", "numpy_int8"],
+)
+def test_clone_converts_deprecated_cache_sizes(
+    tmp_path: Path, method: str, cache: str, bytes_per_entry: int, sizes: dict
+):
+    src = lance.write_dataset(pa.table({"id": [0]}), tmp_path / "src")
+    kwargs = {f"{cache}_{name}": value for name, value in sizes.items()}
+    # Only index_cache_size has a deprecation warning.
+    with (
+        pytest.warns(DeprecationWarning, match="'index_cache_size' parameter")
+        if cache == "index"
+        else contextlib.nullcontext()
+    ):
+        cloned = getattr(src, method)(tmp_path / "clone", src.version, **kwargs)
+    diagnostics = cloned.session().cache_diagnostics()
+    assert diagnostics[cache]["backend"]["capacity_bytes"] == 3 * bytes_per_entry
 
 
 def test_deep_clone_resume_reuses_completed_file(tmp_path: Path):

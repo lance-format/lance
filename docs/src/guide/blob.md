@@ -228,6 +228,14 @@ keeps the source table base through its data-file metadata; compaction preserves
 that base when it moves descriptors into new files. A deep clone copies local
 objects at the same relative paths without rewriting their descriptors.
 
+With Managed storage enabled, a `merge_insert` that rewrites whole matched rows
+keeps the values of the Blob columns its source omits as references: Managed
+objects, adopted sidecars and External references are written into the new files
+without reading their payloads, and only Inline values are copied from the old
+data file. When the merge routes new files to registered bases (`target_bases` and
+its variants), it copies the values instead, because a reference that names no base
+would resolve against the wrong one.
+
 Before activating Managed Blobs on an existing table, upgrade all clients that
 run table maintenance to a version that supports Managed Blobs, or stop their
 maintenance tasks. After activation, all maintenance must use a supporting
@@ -386,6 +394,15 @@ opted out with `"false"`; existing unflagged tables must commit
 write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.
+
+In Rust, a payload produced incrementally or too large to hold in memory can
+be streamed with `write_blob_from_async_read`. It reads a `tokio::io::AsyncRead`
+to its end, stages at most 64 KiB of it at a time, and records one descriptor,
+so it mixes freely with `write_blob` and `write_blobs` in the same object. An
+empty reader records a zero-length value rather than a null. Because the length
+is not declared, a source that ends early looks like a shorter value; compare
+the returned byte count with the expected size. A failed or cancelled stream
+makes the writer unusable, so no partial value is ever published.
 
 ## Blob v2: Write Patterns
 

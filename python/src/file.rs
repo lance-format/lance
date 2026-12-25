@@ -676,7 +676,7 @@ impl LanceFileSession {
             };
 
             // List all files under the specified path
-            let stream = self.storage.list(Some(list_path));
+            let stream = self.storage.list(Some(&list_path));
             let results: Vec<_> = stream.collect().await;
 
             let mut paths: Vec<String> = Vec::new();
@@ -838,7 +838,7 @@ impl LanceFileSession {
             let full_path = self.base_path.child_path(&Path::from(path));
             let bytes = self
                 .storage
-                .read_one_range(&full_path, offset..offset + length)
+                .read_range(&full_path, offset as u64..(offset + length) as u64)
                 .await
                 .map_err(|e| {
                     PyIOError::new_err(format!("Failed to read range from remote file: {}", e))

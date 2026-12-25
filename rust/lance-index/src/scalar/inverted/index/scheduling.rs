@@ -164,23 +164,23 @@ pub(super) fn buffered_search_chunks(
 }
 
 // All indices share the CPU pool, so query pressure must span index instances.
-pub(super) static MODERN_SEARCHES: SearchConcurrency = SearchConcurrency {
+pub(in crate::scalar::inverted) static MODERN_SEARCHES: SearchConcurrency = SearchConcurrency {
     active: AtomicUsize::new(0),
 };
 
 #[derive(Default)]
-pub(super) struct SearchConcurrency {
+pub(in crate::scalar::inverted) struct SearchConcurrency {
     active: AtomicUsize,
 }
 
 impl SearchConcurrency {
-    pub(super) fn enter(&self) -> SearchGuard<'_> {
+    pub(in crate::scalar::inverted) fn enter(&self) -> SearchGuard<'_> {
         self.active.fetch_add(1, Ordering::Relaxed);
         SearchGuard(self)
     }
 }
 
-pub(super) struct SearchGuard<'a>(&'a SearchConcurrency);
+pub(in crate::scalar::inverted) struct SearchGuard<'a>(&'a SearchConcurrency);
 
 impl SearchGuard<'_> {
     pub(super) fn scheduling(
@@ -215,6 +215,33 @@ impl SearchGuard<'_> {
                 .clamp(2, DEFAULT_FTS_SEARCH_CHUNK)
                 .next_power_of_two()
         })
+    }
+
+    /// Partition chunk size and in-flight task limit for multi-partition
+    /// compound scoring on `lance-cpu`.
+    ///
+    /// Unlike `chunk_size` (which targets two waves per worker and floors at 2
+    /// for streaming I/O+CPU overlap), compound scoring runs after partitions
+    /// are loaded, so low concurrency uses `1` partition per task to preserve
+    /// full intra-query parallelism, while high concurrency collapses
+    /// partitions into larger chunks (up to `DEFAULT_FTS_SEARCH_CHUNK`) and
+    /// caps in-flight `spawn_cpu` tasks to avoid oversubscribing the shared
+    /// CPU pool or violating `with_compute_concurrency`.
+    pub(in crate::scalar::inverted) fn compound_scheduling(
+        &self,
+        partitions: usize,
+        workers: usize,
+    ) -> (usize, usize) {
+        let workers = workers.max(1);
+        if let Some(chunk) = configured_fts_search_chunk() {
+            return (chunk, workers);
+        }
+        let active = self.0.active.load(Ordering::Relaxed).max(1);
+        let workers_per_search = workers.div_ceil(active).max(1);
+        let chunk = partitions
+            .div_ceil(workers_per_search)
+            .clamp(1, DEFAULT_FTS_SEARCH_CHUNK);
+        (chunk, workers_per_search)
     }
 }
 
@@ -644,5 +671,54 @@ mod tests {
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(concurrency.enter().chunk_size(128, 32), 2);
+    }
+
+    #[test]
+    fn compound_scheduling_adapts_to_concurrency() {
+        let concurrency = SearchConcurrency::default();
+        let g1 = concurrency.enter();
+        // Low concurrency preserves per-partition parallelism (chunk = 1).
+        assert_eq!(g1.compound_scheduling(0, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(1, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(4, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(8, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(16, 32), (1, 32));
+        assert_eq!(g1.compound_scheduling(64, 32), (2, 32));
+        // Zero / single workers never divide by zero and cap in-flight tasks at 1.
+        assert_eq!(g1.compound_scheduling(4, 0), (4, 1));
+        assert_eq!(g1.compound_scheduling(64, 0), (DEFAULT_FTS_SEARCH_CHUNK, 1));
+        assert_eq!(g1.compound_scheduling(64, 1), (DEFAULT_FTS_SEARCH_CHUNK, 1));
+
+        // At active = 16 on 32 workers, workers_per_search = 2.
+        let extra_15: Vec<_> = (0..15).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.compound_scheduling(4, 32), (2, 2));
+        assert_eq!(g1.compound_scheduling(5, 32), (3, 2));
+        assert_eq!(g1.compound_scheduling(8, 32), (4, 2));
+        assert_eq!(g1.compound_scheduling(16, 32), (8, 2));
+
+        // At active = 32 on 32 workers, workers_per_search = 1: collapse into one task (capped at 16).
+        let extra_16: Vec<_> = (0..16).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.compound_scheduling(4, 32), (4, 1));
+        assert_eq!(g1.compound_scheduling(8, 32), (8, 1));
+        assert_eq!(g1.compound_scheduling(16, 32), (16, 1));
+        assert_eq!(
+            g1.compound_scheduling(64, 32),
+            (DEFAULT_FTS_SEARCH_CHUNK, 1)
+        );
+
+        // Saturated active > workers (e.g., C=64 on 32 workers) keeps max_in_flight = 1.
+        let extra_32: Vec<_> = (0..32).map(|_| concurrency.enter()).collect();
+        assert_eq!(g1.compound_scheduling(4, 32), (4, 1));
+        assert_eq!(
+            g1.compound_scheduling(64, 32),
+            (DEFAULT_FTS_SEARCH_CHUNK, 1)
+        );
+        // 54 workers at active = 64 also collapses to (chunk, 1).
+        assert_eq!(g1.compound_scheduling(4, 54), (4, 1));
+
+        drop(extra_32);
+        drop(extra_16);
+        drop(extra_15);
+        assert_eq!(g1.compound_scheduling(4, 32), (1, 32));
     }
 }

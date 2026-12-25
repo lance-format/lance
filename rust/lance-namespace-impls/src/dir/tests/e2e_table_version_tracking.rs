@@ -347,7 +347,7 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     let root = dataset.branch_location().path;
     let files = || {
         store
-            .list(Some(root.clone()))
+            .list(Some(&root))
             .map_ok(|file| file.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -877,7 +877,7 @@ async fn test_dataset_commit_with_external_manifest_store() {
         .storage(None)
         .await
         .unwrap()
-        .list(Some(dataset.versions_dir()))
+        .list(Some(&dataset.versions_dir()))
         .try_collect()
         .await
         .unwrap();
@@ -1995,7 +1995,7 @@ async fn test_cleanup_staging_manifest_without_version_record(
                 .storage(None)
                 .await
                 .unwrap()
-                .list(Some(dataset.versions_dir()))
+                .list(Some(&dataset.versions_dir()))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()

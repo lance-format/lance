@@ -132,6 +132,48 @@ fn test_validate_footer_rejects_offset_past_end() {
     );
 }
 
+/// Opening a footer-only file whose offsets are out of order or past its end
+/// must return an error instead of underflowing when sizing the tail reads.
+#[rstest]
+#[case::out_of_order(30, 20, 10, "is after the")]
+#[case::past_end(0, 0, 1 << 40, "beyond the file size 40")]
+#[tokio::test]
+async fn test_open_rejects_footer_only_file_with_bad_offsets(
+    #[case] column_meta_start: u64,
+    #[case] column_meta_offsets_start: u64,
+    #[case] global_buff_offsets_start: u64,
+    #[case] expected_message: &str,
+) {
+    let mut footer = Vec::with_capacity(super::FOOTER_LEN);
+    footer.extend_from_slice(&column_meta_start.to_le_bytes());
+    footer.extend_from_slice(&column_meta_offsets_start.to_le_bytes());
+    footer.extend_from_slice(&global_buff_offsets_start.to_le_bytes());
+    footer.extend_from_slice(&1u32.to_le_bytes());
+    footer.extend_from_slice(&1u32.to_le_bytes());
+    footer.extend_from_slice(&2u16.to_le_bytes());
+    footer.extend_from_slice(&1u16.to_le_bytes());
+    footer.extend_from_slice(super::MAGIC);
+
+    let fs = FsFixture::default();
+    fs.storage.put(&fs.tmp_path, &footer).await.unwrap();
+    let scheduler = fs
+        .scheduler
+        .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let error = FileReader::read_all_metadata(&scheduler)
+        .await
+        .expect_err("bad footer offsets must be rejected");
+    assert!(
+        matches!(error, lance_core::Error::CorruptFile { .. }),
+        "expected CorruptFile, got {error:?}"
+    );
+    assert!(
+        error.to_string().contains(expected_message),
+        "unexpected error: {error}"
+    );
+}
+
 #[test]
 fn test_decode_schema_rejects_missing_schema() {
     use prost::Message;

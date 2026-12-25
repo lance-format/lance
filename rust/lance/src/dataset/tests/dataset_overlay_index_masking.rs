@@ -3781,6 +3781,19 @@ async fn test_overlay_only_refresh_partial_commit(#[values(false, true)] stable:
     let idle = plan_optimize_indices(&dataset, &options).await.unwrap();
     assert!(idle.tasks.is_empty() && idle.merges.is_empty());
     let dataset = overlay_age(dataset, "first", 0, &[(1, Some(999))]).await;
+    // Both segments cover six rows. A size tier can leave the stale first
+    // segment alone or select both, even though only the first has an overlay.
+    let by_size = OptimizeOptions::default().max_rows_per_task(Some(6));
+    let idle = plan_optimize_indices(&dataset, &by_size.clone().segment_size_ratio(Some(0.5)))
+        .await
+        .unwrap();
+    assert!(idle.tasks.is_empty() && idle.merges.is_empty());
+    let pair = plan_optimize_indices(&dataset, &by_size.segment_size_ratio(Some(1.0)))
+        .await
+        .unwrap();
+    assert!(pair.tasks.is_empty());
+    assert_eq!(pair.merges.len(), 1);
+    assert_eq!(pair.merges[0].old_segments.len(), 2);
     let mut dataset = overlay_age(dataset, "second", 1, &[(1, Some(888))]).await;
     for explicit in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
         let idle = plan_optimize_indices(&dataset, &explicit).await.unwrap();

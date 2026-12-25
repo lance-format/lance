@@ -11,9 +11,10 @@ use lance::dataset::{
     WhenNotMatchedBySource, WriteMode,
 };
 use lance::index::DatasetIndexExt;
+use lance::index::vector::utils::infer_vector_dim;
 use lance_core::{Error, Result, box_error};
 use lance_derive::async_trait;
-use lance_index::is_system_index;
+use lance_index::{IndexType, is_system_index};
 use lance_io::storage::{Error as StorageError, Path, PathPart};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
@@ -1182,6 +1183,25 @@ impl LanceNamespace for DirectoryNamespace {
             .load_branch_dataset(&table_uri, branch, None, "create_table_index")
             .await?;
         let index_request = Self::build_index_params(&request)?;
+        // A small table commits the index untrained, so a bad value would only
+        // fail in a later optimize.
+        if let Some(num_sub_vectors) = request.num_sub_vectors
+            && matches!(
+                index_request.index_type(),
+                IndexType::IvfPq | IndexType::IvfHnswPq
+            )
+            && let Some(field) = dataset.schema().field_case_insensitive(&request.column)
+            && let Ok(dimension) = infer_vector_dim(&field.data_type())
+            && !dimension.is_multiple_of(num_sub_vectors as usize)
+        {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "num_sub_vectors must divide the dimension {} of column '{}', got {}",
+                    dimension, request.column, num_sub_vectors
+                ),
+            }
+            .into());
+        }
 
         dataset
             .create_index(
