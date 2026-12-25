@@ -214,6 +214,8 @@ public class OpenDatasetBuilder {
     // Call describe_table to get location and storage options
     DescribeTableRequest request = new DescribeTableRequest();
     request.setId(tableId);
+    // The namespace spec lets a server skip credentials unless they are requested.
+    request.setVendCredentials(true);
     // Do not set the dataset version here. Some namespace implementations only support describing
     // the latest table metadata; the requested version is applied when opening the dataset below.
 
