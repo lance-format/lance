@@ -57,6 +57,29 @@ def test_drop_columns(tmp_path: Path):
         dataset.drop_columns(["c"])
 
 
+def test_drop_only_stored_child_of_list(tmp_path: Path):
+    # Old fragments do not store a sub-column that was added with a schema only, so
+    # dropping the ones they do store would lose their lists.
+    items = pa.array([[{"a": 1}, {"a": 2}], None, [], [{"a": 3}]])
+    dataset = lance.write_dataset(
+        pa.table({"id": range(4), "items": items}),
+        tmp_path,
+        max_rows_per_file=2,
+        data_storage_version="2.2",
+    )
+    dataset.add_columns(
+        pa.schema([("items", pa.list_(pa.struct([("b", pa.int64())])))])
+    )
+    expected = [[{"b": None}, {"b": None}], None, [], [{"b": None}]]
+
+    with pytest.raises(ValueError, match='only children of "items" that fragment 0'):
+        dataset.drop_columns(["items.item.a"])
+
+    dataset.optimize.compact_files()
+    dataset.drop_columns(["items.item.a"])
+    assert dataset.to_table()["items"].to_pylist() == expected
+
+
 # The LanceDataset.add_columns and LanceFragment.merge_columns should be mostly the
 # same.  Tests that test these methods can use this fixture to test both methods.
 def check_add_columns(

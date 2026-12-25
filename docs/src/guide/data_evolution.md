@@ -274,6 +274,12 @@ rejected while the map stays. Drop the whole map column or `entries` instead;
 dropping one of several fields in a key or value struct, changing `value`
 nullability, and renaming map child fields remain allowed.
 
+A fragment must keep at least one of the sub-columns it stores for a nested column.
+For example, after adding `people.item.location` with a schema only, older fragments
+may still store just `people.item.city`, and dropping `city` would lose their lists.
+The drop is rejected until those fragments are rewritten, for example with
+`dataset.optimize.compact_files(...)`.
+
 To actually remove the data from disk, the files must be rewritten to remove the
 columns and then the old files must be deleted. This can be done using
 `dataset.optimize.compact_files(...)` followed by

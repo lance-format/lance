@@ -205,17 +205,73 @@ fn exclude_schema(version: ConcreteFileVersion, source: &Schema, other: &Schema)
     exclude_with(source, other, exclude)
 }
 
-/// A surviving packed column needs its full child layout while its file is reused.
-pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Result<()> {
-    fn drops_child(original: &[Field], projected: &[Field]) -> bool {
-        original.iter().any(|child| {
-            projected
-                .iter()
-                .find(|remaining| remaining.id == child.id)
-                .is_none_or(|remaining| drops_child(&child.children, &remaining.children))
-        })
+fn drops_child(original: &[Field], projected: &[Field]) -> bool {
+    original.iter().any(|child| {
+        projected
+            .iter()
+            .find(|remaining| remaining.id == child.id)
+            .is_none_or(|remaining| drops_child(&child.children, &remaining.children))
+    })
+}
+
+/// Check that every fragment that stores a nested field still stores one of its
+/// children under `schema`.
+///
+/// From file version 2.1 on, the nulls and list lengths of a nested field are
+/// stored with its children. A fragment can lack some of them: they were added
+/// later, or left out of an append. Dropping the children it does store would turn
+/// the whole field into nulls.
+pub fn validate_stored_child_drop(manifest: &Manifest, schema: &Schema) -> Result<()> {
+    let mut parents = HashSet::new();
+    let mut top_level = HashSet::new();
+    for field in manifest.schema.fields_pre_order() {
+        let keeps_part = schema
+            .field_by_id(field.id)
+            .is_some_and(|remaining| drops_child(&field.children, &remaining.children));
+        if keeps_part && let Some(ancestry) = manifest.schema.field_ancestry_by_id(field.id) {
+            parents.insert(field.id);
+            top_level.extend(ancestry.first().map(|ancestor| ancestor.id));
+        }
+    }
+    if parents.is_empty() {
+        return Ok(());
     }
 
+    for fragment in manifest.fragments.iter() {
+        // Overlays are left out: they hold the parent of only some rows.
+        let stored_parents = |schema: &Schema| -> HashSet<i32> {
+            fragment
+                .files
+                .iter()
+                .flat_map(|file| {
+                    file.schema_filtered(schema, |field| top_level.contains(&field.id))
+                        .field_ids()
+                })
+                .filter(|id| parents.contains(id))
+                .collect()
+        };
+        let before = stored_parents(&manifest.schema);
+        let after = stored_parents(schema);
+        if let Some(parent) = manifest
+            .schema
+            .fields_pre_order()
+            .find(|field| before.contains(&field.id) && !after.contains(&field.id))
+        {
+            let path = manifest.schema.field_path(parent.id)?;
+            return Err(Error::invalid_input(format!(
+                "Cannot drop the only children of \"{path}\" that fragment {} stores: its nulls \
+                 and list lengths are stored with them, so \"{path}\" would become null in every \
+                 row of the fragment. Rewrite the fragment first, for example with \
+                 compact_files, or drop \"{path}\" itself",
+                fragment.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A surviving packed column needs its full child layout while its file is reused.
+pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Result<()> {
     let partial_drops: HashSet<_> = manifest
         .schema
         .fields_pre_order()
@@ -363,6 +419,7 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
         }
     }
     validate_packed_struct_drop(manifest, &new_schema)?;
+    validate_stored_child_drop(manifest, &new_schema)?;
     Ok(new_schema)
 }
 
@@ -471,6 +528,55 @@ mod tests {
         );
         let err = plan_drop_columns(&mixed, &["items.item.a"]).unwrap_err();
         assert!(err.to_string().contains("different metadata semantics"));
+    }
+
+    /// Field IDs in `test_schema`: nested 2 (x 3, y 4), items 5 (item 6 (a 7, b 8)).
+    #[rstest]
+    #[case::struct_only_child(
+        vec![(ConcreteFileVersion::V2_1, vec![0, 3])],
+        "nested.x",
+        Some("nested")
+    )]
+    #[case::list_only_child(
+        vec![(ConcreteFileVersion::V2_2, vec![0, 7])],
+        "items.item.a",
+        Some("items")
+    )]
+    #[case::sibling_in_same_file(
+        vec![(ConcreteFileVersion::V2_2, vec![0, 7, 8])],
+        "items.item.a",
+        None
+    )]
+    #[case::sibling_in_other_file(
+        vec![(ConcreteFileVersion::V2_2, vec![0, 3]), (ConcreteFileVersion::V2_2, vec![4])],
+        "nested.x",
+        None
+    )]
+    #[case::parent_not_stored(vec![(ConcreteFileVersion::V2_2, vec![0])], "nested.x", None)]
+    // A 2.0 file stores the struct in a column of its own.
+    #[case::struct_header(vec![(ConcreteFileVersion::V2_0, vec![0, 2, 3])], "nested.x", None)]
+    fn test_drop_only_stored_child(
+        #[case] files: Vec<(ConcreteFileVersion, Vec<i32>)>,
+        #[case] column: &str,
+        #[case] rejected_parent: Option<&str>,
+    ) {
+        let manifest = manifest_with_files(test_schema(), files);
+        let result = plan_drop_columns(&manifest, &[column]);
+        match rejected_parent {
+            Some(parent) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                assert!(
+                    error.to_string().contains(&format!(
+                        "the only children of \"{parent}\" that fragment 0"
+                    )),
+                    "{error}"
+                );
+                // Dropping the whole column stays possible.
+                assert!(plan_drop_columns(&manifest, &[parent]).is_ok());
+            }
+            None => assert!(result.unwrap().field(column).is_none()),
+        }
     }
 
     #[rstest]

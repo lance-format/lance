@@ -7,7 +7,7 @@
 //! a fragment list that disagrees with the schema, a merge that silently dropped
 //! or rewrote data files — before any manifest is written.
 
-use crate::format::{Fragment, Manifest, validate_packed_struct_drop};
+use crate::format::{Fragment, Manifest, validate_packed_struct_drop, validate_stored_child_drop};
 use crate::io::deletion::relative_deletion_file_path;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
@@ -595,6 +595,7 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
         Operation::Project { schema, .. } => {
             // Recheck the actual input files after rebasing over other commits.
             validate_packed_struct_drop(manifest, schema)?;
+            validate_stored_child_drop(manifest, schema)?;
             schema_fragments_valid(Some(manifest), schema, manifest.fragments.as_ref())
         }
         Operation::Merge {

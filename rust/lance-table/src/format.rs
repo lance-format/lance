@@ -43,8 +43,8 @@ pub use row_ids::{
 };
 #[doc(hidden)]
 pub use schema_evolution::apply_column_metadata_alteration;
-pub(crate) use schema_evolution::validate_packed_struct_drop;
 pub use schema_evolution::{ColumnAlteration, plan_drop_columns, plan_metadata_alter_columns};
+pub(crate) use schema_evolution::{validate_packed_struct_drop, validate_stored_child_drop};
 pub use transaction::{Transaction, operation_may_change_schema};
 
 use lance_core::{Error, Result};
