@@ -28,11 +28,11 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
-* Rust callers constructing `lance_index::pb::VectorIndexDetails` with a
-  complete struct literal must add `coarse_routing_identity: None` to keep
-  the previous behavior. If you destructure every field, add `..` to the
-  pattern to ignore the new field. Existing vector indices need no rebuild.
-  Readers route each segment independently when the field is absent.
+* The new optional `VectorIndexDetails.coarse_routing_identity` field identifies
+  IVF segments that can share partition selection. Rust callers constructing
+  `lance_index::pb::VectorIndexDetails` with a complete struct literal should
+  add `coarse_routing_identity: None` to preserve the previous behavior.
+  Existing vector indices require no migration or rebuild.
 
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected

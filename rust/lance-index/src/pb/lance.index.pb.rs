@@ -324,12 +324,12 @@ pub struct VectorIndexDetails {
     #[prost(map = "string, string", tag = "9")]
     pub runtime_hints:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
-    /// Optional v1 identity of the final IVF coarse-routing state. Omit when
-    /// the writer cannot establish the identity for this output segment.
-    /// Readers route independently if absent, malformed, or bound to another
-    /// segment. Future schemes must use a different field.
-    /// See "Coarse-routing fingerprint" in
-    /// docs/src/format/index/vector/index.md for the canonical encoding.
+    /// Optional identity of this segment's IVF coarse quantizer. Readers may
+    /// share partition selection across segments with the same valid fingerprint.
+    /// If the identity is absent or invalid, readers must select partitions
+    /// independently for this segment.
+    /// Field 10 is reserved for v1. See "IVF Coarse Quantizer Fingerprint" in
+    /// docs/src/format/index/vector/index.md for encoding and compatibility rules.
     #[prost(message, optional, tag = "10")]
     pub coarse_routing_identity: ::core::option::Option<CoarseRoutingIdentity>,
     #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
@@ -452,14 +452,15 @@ impl ::prost::Name for VectorIndexDetails {
         "/lance.index.pb.VectorIndexDetails".into()
     }
 }
-/// A writer's assertion about one physical IVF segment.
+/// Binds an IVF coarse quantizer fingerprint to one physical segment.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CoarseRoutingIdentity {
-    /// The 16 raw bytes of the enclosing IndexMetadata.uuid at write time.
+    /// The physical segment's 16-byte UUID at write time. Readers must verify
+    /// that it matches the segment's manifest UUID before using the fingerprint.
     #[prost(bytes = "vec", tag = "1")]
     pub segment_uuid: ::prost::alloc::vec::Vec<u8>,
-    /// The 32 raw BLAKE3 bytes for the final metric and ordered centroids.
-    /// After verifying segment_uuid, compare only this digest across segments.
+    /// The raw 32-byte BLAKE3 fingerprint of the IVF coarse quantizer.
+    /// The segment UUID is excluded from the hash input.
     #[prost(bytes = "vec", tag = "2")]
     pub fingerprint: ::prost::alloc::vec::Vec<u8>,
 }
