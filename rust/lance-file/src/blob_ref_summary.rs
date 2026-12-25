@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, Bytes};
-use lance_core::datatypes::{BlobKind, Schema};
+use lance_core::datatypes::{BlobKind, FieldId, Schema};
 
 use crate::raw_section::crc32c_bytes;
 use crate::reader::{
@@ -50,7 +50,7 @@ pub type ManagedBlobObjects = BTreeMap<ManagedBlobObject, ManagedBlobExtent>;
 /// The keys are field IDs, not column positions. A summary keyed by physical columns is
 /// a [`PhysicalBlobRefSummary`]; neither type can be used where the other is expected.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FieldIdBlobRefSummary(BTreeMap<i32, ManagedBlobObjects>);
+pub struct FieldIdBlobRefSummary(BTreeMap<FieldId, ManagedBlobObjects>);
 
 /// Complete references keyed by physical column index within one file.
 ///
@@ -79,28 +79,28 @@ impl FieldIdBlobRefSummary {
     }
 
     /// The objects referenced by `field_id`, or None when the field is absent.
-    pub fn get(&self, field_id: i32) -> Option<&ManagedBlobObjects> {
+    pub fn get(&self, field_id: FieldId) -> Option<&ManagedBlobObjects> {
         self.0.get(&field_id)
     }
 
-    pub fn contains_key(&self, field_id: i32) -> bool {
+    pub fn contains_key(&self, field_id: FieldId) -> bool {
         self.0.contains_key(&field_id)
     }
 
     pub fn insert(
         &mut self,
-        field_id: i32,
+        field_id: FieldId,
         objects: ManagedBlobObjects,
     ) -> Option<ManagedBlobObjects> {
         self.0.insert(field_id, objects)
     }
 
     /// The objects referenced by `field_id`, created empty when absent.
-    pub fn get_or_insert_default(&mut self, field_id: i32) -> &mut ManagedBlobObjects {
+    pub fn get_or_insert_default(&mut self, field_id: FieldId) -> &mut ManagedBlobObjects {
         self.0.entry(field_id).or_default()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (i32, &ManagedBlobObjects)> {
+    pub fn iter(&self) -> impl Iterator<Item = (FieldId, &ManagedBlobObjects)> {
         self.0
             .iter()
             .map(|(&field_id, objects)| (field_id, objects))
@@ -110,25 +110,25 @@ impl FieldIdBlobRefSummary {
         self.0.values()
     }
 
-    pub(crate) fn remove(&mut self, field_id: i32) -> Option<ManagedBlobObjects> {
+    pub(crate) fn remove(&mut self, field_id: FieldId) -> Option<ManagedBlobObjects> {
         self.0.remove(&field_id)
     }
 }
 
-impl From<BTreeMap<i32, ManagedBlobObjects>> for FieldIdBlobRefSummary {
-    fn from(fields: BTreeMap<i32, ManagedBlobObjects>) -> Self {
+impl From<BTreeMap<FieldId, ManagedBlobObjects>> for FieldIdBlobRefSummary {
+    fn from(fields: BTreeMap<FieldId, ManagedBlobObjects>) -> Self {
         Self(fields)
     }
 }
 
-impl<const N: usize> From<[(i32, ManagedBlobObjects); N]> for FieldIdBlobRefSummary {
-    fn from(fields: [(i32, ManagedBlobObjects); N]) -> Self {
+impl<const N: usize> From<[(FieldId, ManagedBlobObjects); N]> for FieldIdBlobRefSummary {
+    fn from(fields: [(FieldId, ManagedBlobObjects); N]) -> Self {
         Self(fields.into_iter().collect())
     }
 }
 
-impl FromIterator<(i32, ManagedBlobObjects)> for FieldIdBlobRefSummary {
-    fn from_iter<T: IntoIterator<Item = (i32, ManagedBlobObjects)>>(iter: T) -> Self {
+impl FromIterator<(FieldId, ManagedBlobObjects)> for FieldIdBlobRefSummary {
+    fn from_iter<T: IntoIterator<Item = (FieldId, ManagedBlobObjects)>>(iter: T) -> Self {
         Self(iter.into_iter().collect())
     }
 }
@@ -206,7 +206,7 @@ fn physical_summary(
     let mut ids = std::collections::HashSet::new();
     if stored
         .iter()
-        .any(|field| field.id < 0 || !ids.insert(field.id))
+        .any(|field| !field.id.is_schema() || !ids.insert(field.id))
     {
         return None;
     }
@@ -352,7 +352,7 @@ impl FileReader {
     /// return None. Scan any field absent from the index.
     ///
     /// ```
-    /// # async fn example(reader: &lance_file::reader::FileReader, file_field_id: i32) -> lance_core::Result<()> {
+    /// # async fn example(reader: &lance_file::reader::FileReader, file_field_id: lance_core::FieldId) -> lance_core::Result<()> {
     /// let summary = reader.read_managed_blob_ref_summary().await?;
     /// let needs_scan = summary.as_ref().is_none_or(|fields| !fields.contains_key(file_field_id));
     /// # Ok(()) }
@@ -375,7 +375,7 @@ pub(crate) fn encode(summary: &FieldIdBlobRefSummary) -> Option<Bytes> {
     bytes.put_u32_le(0);
     bytes.put_u32_le(summary.len().try_into().ok()?);
     for (id, objects) in summary.iter() {
-        bytes.put_i32_le(id);
+        bytes.put_i32_le(id.get());
         bytes.put_u32_le(objects.len().try_into().ok()?);
         for (object, extent) in objects {
             let kind = if object.base_id.is_some() {
@@ -408,7 +408,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<FieldIdBlobRefSummary> {
     // Never reserve memory from unchecked counts or lengths.
     let mut summary = FieldIdBlobRefSummary::new();
     for _ in 0..data.try_get_u32_le().ok()? {
-        let id = data.try_get_i32_le().ok()?;
+        let id = FieldId::from(data.try_get_i32_le().ok()?);
         let mut objects = BTreeMap::new();
         for _ in 0..data.try_get_u32_le().ok()? {
             let kind = BlobKind::try_from(*data.split_off_first()?).ok()?;
@@ -464,12 +464,12 @@ mod tests {
     fn physical_columns_use_only_file_local_ids() {
         let batch = record_batch!(("a", Int32, [1]), ("b", Int32, [2])).unwrap();
         let mut schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
-        schema.fields[0].id = 1;
-        schema.fields[1].id = 0;
-        let empty = || FieldIdBlobRefSummary::from([(0, BTreeMap::new())]);
+        schema.fields[0].id = FieldId::from(1);
+        schema.fields[1].id = FieldId::from(0);
+        let empty = || FieldIdBlobRefSummary::from([(FieldId::from(0), BTreeMap::new())]);
         assert!(physical_summary(&schema, 1, empty()).is_none());
         assert!(physical_summary(&schema, 2, empty()).unwrap().is_empty());
-        schema.fields[0].id = 0;
+        schema.fields[0].id = FieldId::from(0);
         assert!(physical_summary(&schema, 2, empty()).is_none());
     }
 
@@ -500,7 +500,7 @@ mod tests {
                 },
             ),
         ]);
-        let summary = FieldIdBlobRefSummary::from([(7, objects)]);
+        let summary = FieldIdBlobRefSummary::from([(FieldId::from(7), objects)]);
         assert_eq!(encode(&summary).unwrap().as_ref(), bytes);
         assert_eq!(decode(bytes), Some(summary));
     }
@@ -558,9 +558,12 @@ mod tests {
         )
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
-        let mut bytes = encode(&FieldIdBlobRefSummary::from([(0, BTreeMap::new())]))
-            .unwrap()
-            .to_vec();
+        let mut bytes = encode(&FieldIdBlobRefSummary::from([(
+            FieldId::from(0),
+            BTreeMap::new(),
+        )]))
+        .unwrap()
+        .to_vec();
         assert!(decode(&bytes).is_some());
         if let Some(offset) = corrupt_byte {
             bytes[offset] ^= 1;
@@ -609,7 +612,7 @@ mod tests {
         .unwrap();
         writer.write_batch(&batch).await.unwrap();
         writer
-            .finish_with_managed_blob_ref_summary(&[(0, BTreeMap::new())].into())
+            .finish_with_managed_blob_ref_summary(&[(FieldId::from(0), BTreeMap::new())].into())
             .await
             .unwrap();
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;
@@ -650,7 +653,7 @@ mod tests {
             .await
             .unwrap();
         writer
-            .finish_with_managed_blob_ref_summary(&[(0, BTreeMap::new())].into())
+            .finish_with_managed_blob_ref_summary(&[(FieldId::from(0), BTreeMap::new())].into())
             .await
             .unwrap();
         let reader = open_lance_file(&fs, Default::default(), Default::default()).await;

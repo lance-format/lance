@@ -20,7 +20,10 @@ use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
 use arrow_select::concat::concat_batches;
 use futures::{StreamExt, prelude::stream::TryStreamExt};
 use lance_arrow::{BLOB_META_KEY, RecordBatchExt};
-use lance_core::{ArrowResult, datatypes::Schema};
+use lance_core::{
+    ArrowResult,
+    datatypes::{FieldId, Schema},
+};
 use lance_datagen::{ArrayGeneratorExt, BatchCount, RowCount, array, gen_batch};
 use lance_encoding::decoder::{DecoderConfig, DecoderPlugins, FilterExpression};
 use lance_io::{ReadBatchParams, utils::CachedFileSize};
@@ -676,7 +679,7 @@ async fn test_lazy_reader_loads_only_selected_opaque_column_metadata(
     assert_eq!(projection.column_indices, [TARGET_INDEX as u32]);
     let field = &mut Arc::make_mut(&mut projection.schema).fields[0];
     field.name = "output".into();
-    field.id = 0;
+    field.id = FieldId::from(0);
 
     let io = Arc::new(crate::LanceEncodingsIo::new(scheduler));
     let reader = ProjectedFileReader::try_open_with_metadata_index(
@@ -1383,7 +1386,7 @@ async fn test_raw_reader_reads_blob_v2_descriptor_children(
     for name in ["blob_a", "blob_b"] {
         let blob = schema.field(name).unwrap();
         assert!(blob.is_blob_v2());
-        assert!(blob.parent_id == -1);
+        assert!(blob.parent_id == FieldId::UNASSIGNED);
         assert_eq!(
             blob.children.len(),
             lance_core::datatypes::BLOB_V2_DESC_LANCE_FIELD

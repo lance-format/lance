@@ -23,6 +23,7 @@ use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt, stream};
+use lance_core::datatypes::FieldId;
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
@@ -99,7 +100,7 @@ impl Dataset {
 /// Statistics about a single field in the dataset
 pub struct FieldStatistics {
     /// Id of the field
-    pub id: u32,
+    pub id: FieldId,
     /// Amount of data in the field (after compression, if any)
     ///
     /// This will be 0 if the data storage version is less than 2
@@ -122,12 +123,12 @@ pub trait DatasetStatisticsExt {
 impl DatasetStatisticsExt for Dataset {
     async fn calculate_data_stats(self: &Arc<Self>) -> Result<DataStatistics> {
         let field_ids = self.schema().field_ids();
-        let mut field_stats: HashMap<u32, FieldStatistics> =
+        let mut field_stats: HashMap<FieldId, FieldStatistics> =
             HashMap::from_iter(field_ids.iter().map(|id| {
                 (
-                    *id as u32,
+                    *id,
                     FieldStatistics {
-                        id: *id as u32,
+                        id: *id,
                         bytes_on_disk: 0,
                     },
                 )
@@ -140,7 +141,7 @@ impl DatasetStatisticsExt for Dataset {
         .await?;
         let field_stats = field_ids
             .into_iter()
-            .map(|id| field_stats.remove(&(id as u32)).unwrap())
+            .map(|id| field_stats.remove(&id).unwrap())
             .collect();
         Ok(DataStatistics {
             fields: field_stats,
@@ -150,7 +151,7 @@ impl DatasetStatisticsExt for Dataset {
 
 pub(super) async fn collect_current_data_stats(
     dataset: &Arc<Dataset>,
-    field_stats: &mut HashMap<u32, FieldStatistics>,
+    field_stats: &mut HashMap<FieldId, FieldStatistics>,
 ) -> Result<()> {
     let scan_scheduler = ScanScheduler::new(
         dataset.table_state.storage.clone(),
@@ -2160,7 +2161,7 @@ mod tests {
             .fields
             .iter()
             .zip(stats.columns.iter())
-            .map(|(field_id, column)| (*field_id, column.size_bytes))
+            .map(|(field_id, column)| (field_id.get(), column.size_bytes))
             .collect()
     }
 
@@ -2209,7 +2210,7 @@ mod tests {
 
         let stats = Arc::new(dataset).calculate_data_stats().await.unwrap();
         assert_eq!(stats.fields.len(), 1);
-        assert_eq!(stats.fields[0].id, 0);
+        assert_eq!(stats.fields[0].id, FieldId::from(0));
         assert!(
             stats.fields[0].bytes_on_disk > 0,
             "bytes_on_disk should include the remaining column after drop_columns"
@@ -2245,8 +2246,8 @@ mod tests {
                 }
             }
         }
-        let before_id = field_bytes(&before, 0);
-        let before_val = field_bytes(&before, 1);
+        let before_id = field_bytes(&before, FieldId::from(0));
+        let before_val = field_bytes(&before, FieldId::from(1));
         assert_eq!(
             before_id, raw_base[&0],
             "id bytes must cover both fragments"
@@ -2269,7 +2270,7 @@ mod tests {
         let mut overlay = dataset
             .get_fragment(0)
             .unwrap()
-            .write_overlay(&dataset.schema().project_by_ids(&[1], true))
+            .write_overlay(&dataset.schema().project_by_ids(&[FieldId::from(1)], true))
             .await
             .unwrap();
         let values = record_batch!(("_rowaddr", UInt64, [0, 1]), ("val", Int32, [5, 15])).unwrap();
@@ -2309,7 +2310,7 @@ mod tests {
         );
         assert_eq!(
             overlay_file.fields.as_ref(),
-            &[1],
+            &[FieldId::from(1)],
             "the overlay file should hold only `val` (field 1)"
         );
 
@@ -2323,8 +2324,8 @@ mod tests {
         assert!(overlay_bytes > 0, "the overlay column has no page bytes");
 
         let after = dataset.calculate_data_stats().await.unwrap();
-        let after_id = field_bytes(&after, 0);
-        let after_val = field_bytes(&after, 1);
+        let after_id = field_bytes(&after, FieldId::from(0));
+        let after_val = field_bytes(&after, FieldId::from(1));
         assert_eq!(after_id, before_id, "untouched id bytes must not change");
         assert_eq!(
             after_val - before_val,
@@ -2334,7 +2335,7 @@ mod tests {
         assert_eq!(after_val, raw_base[&1] + overlay_bytes);
     }
 
-    fn field_bytes(stats: &DataStatistics, id: u32) -> u64 {
+    fn field_bytes(stats: &DataStatistics, id: FieldId) -> u64 {
         stats
             .fields
             .iter()

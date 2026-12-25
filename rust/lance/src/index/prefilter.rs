@@ -939,6 +939,7 @@ impl PreFilter for DatasetPreFilter {
 
 #[cfg(test)]
 mod test {
+    use lance_core::FieldId;
     use lance_core::utils::address::RowAddress;
     use lance_select::RowSetOps;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1928,7 +1929,7 @@ mod test {
         let make_idx = |frags: Option<RoaringBitmap>| IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
             name: "vec_idx".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: frags,

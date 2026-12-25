@@ -4,10 +4,12 @@
 //! Index descriptions and serialized index statistics.
 
 use super::field_dependencies::described_field_ids;
+use super::numeric_field_ids;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use lance_core::datatypes::FieldId;
 use lance_core::utils::parse::parse_env_as_bool;
 use lance_index::frag_reuse::CompactFragReuseIndexHandle;
 use lance_index::mem_wal::MemWalIndexHandle;
@@ -116,7 +118,7 @@ fn legacy_type_name(index_uri: &str, index_type_hint: Option<&str>) -> String {
 
 pub(super) struct IndexDescriptionImpl {
     name: String,
-    field_ids: Vec<u32>,
+    field_ids: Vec<FieldId>,
     segments: Vec<IndexMetadata>,
     index_type: String,
     /// Index details, or `None` for indices created before details were
@@ -177,11 +179,11 @@ impl IndexDescriptionImpl {
                  fields {:?} (carried {:?})",
                 name,
                 example_metadata.uuid,
-                example_metadata.fields,
-                example_metadata.covering_fields,
+                numeric_field_ids(&example_metadata.fields),
+                numeric_field_ids(&example_metadata.covering_fields),
                 mismatched.uuid,
-                mismatched.fields,
-                mismatched.covering_fields,
+                numeric_field_ids(&mismatched.fields),
+                numeric_field_ids(&mismatched.covering_fields),
             )));
         }
         // Only the query inputs. `fields` can also list additional dependencies
@@ -190,10 +192,7 @@ impl IndexDescriptionImpl {
         // `_default_vector_index_for_column` matches on membership of it, so
         // including a carried column here would hand back the keyed column's IVF
         // model for a query about the carried one.
-        let field_ids_vec: Vec<u32> = described_field_ids(example_metadata)
-            .iter()
-            .map(|id| *id as u32)
-            .collect();
+        let field_ids_vec: Vec<FieldId> = described_field_ids(example_metadata).into_owned();
 
         // Index details may be absent on indices created before details were
         // persisted in the manifest. We describe such indices on a best-effort
@@ -346,7 +345,7 @@ impl IndexDescription for IndexDescriptionImpl {
         &self.name
     }
 
-    fn field_ids(&self) -> &[u32] {
+    fn field_ids(&self) -> &[FieldId] {
         &self.field_ids
     }
 

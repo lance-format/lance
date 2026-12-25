@@ -718,6 +718,7 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 
     use crate::Error;
+    use lance_core::datatypes::FieldId;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_io::utils::CachedFileSize;
     use lance_io::{assert_io_eq, assert_io_gt};
@@ -743,7 +744,7 @@ mod tests {
     async fn raw_arrow_new_dataset_preserves_user_metadata() {
         let mut field =
             lance_core::datatypes::Field::new_arrow("a", DataType::Int32, false).unwrap();
-        field.id = 42;
+        field.id = FieldId::from(42);
         let metadata = HashMap::from([("source".to_string(), "user metadata".to_string())]);
         let schema = lance_core::datatypes::Schema {
             fields: vec![field],
@@ -764,13 +765,13 @@ mod tests {
             .execute(transaction)
             .await
             .unwrap();
-        assert_eq!(dataset.schema().field("a").unwrap().id, 42);
+        assert_eq!(dataset.schema().field("a").unwrap().id, FieldId::from(42));
         assert_eq!(dataset.schema().metadata, metadata);
         let committed = dataset.read_transaction().await.unwrap().unwrap();
         let Operation::Overwrite { schema, .. } = committed.operation else {
             panic!("expected Overwrite");
         };
-        assert_eq!(schema.field("a").unwrap().id, 42);
+        assert_eq!(schema.field("a").unwrap().id, FieldId::from(42));
         assert_eq!(schema.metadata, metadata);
     }
 
@@ -873,7 +874,7 @@ mod tests {
         dataset.migrate_to_non_reusable_field_ids().await.unwrap();
         let mut raw_schema = dataset.schema().clone();
         for field in &mut raw_schema.fields {
-            field.id += 10;
+            field.id = FieldId::from(field.id.get() + 10);
         }
         let mut transaction = Transaction::new(
             dataset.version().version,
@@ -911,7 +912,7 @@ mod tests {
             id: 0,
             files: vec![DataFile {
                 path: "file.lance".to_string(),
-                fields: Arc::from([0]),
+                fields: Arc::from([FieldId::from(0)]),
                 column_indices: Arc::from([0]),
                 file_major_version: major_version,
                 file_minor_version: minor_version,

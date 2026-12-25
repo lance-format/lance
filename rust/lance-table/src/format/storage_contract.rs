@@ -3,7 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use lance_core::{Error, Result, datatypes::Field};
+use lance_core::{
+    Error, Result,
+    datatypes::{Field, FieldId},
+};
 use lance_file::version::ConcreteFileVersion;
 
 use super::{DataFile, DataStorageFormat, Manifest};
@@ -175,7 +178,7 @@ pub fn validate_column_indices(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn field_column_requirements(manifest: &Manifest) -> HashMap<i32, (&Field, bool)> {
+fn field_column_requirements(manifest: &Manifest) -> HashMap<FieldId, (&Field, bool)> {
     let mut fields_by_id = HashMap::new();
     for field in manifest.schema.fields_pre_order() {
         let needs_column = field.is_leaf() || field.is_packed_struct() || field.is_blob();
@@ -187,7 +190,7 @@ fn field_column_requirements(manifest: &Manifest) -> HashMap<i32, (&Field, bool)
 }
 
 fn validate_file_column_indices(
-    fields_by_id: &HashMap<i32, (&Field, bool)>,
+    fields_by_id: &HashMap<FieldId, (&Field, bool)>,
     validated_lists: &mut HashSet<(usize, usize)>,
     fragment_id: u64,
     data_file: &DataFile,

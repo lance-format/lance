@@ -16,6 +16,7 @@
 
 use super::{Action, CompositeOperation, FieldRef, Ref, UserStep};
 use crate::format::pb_actions;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 
 pub(super) fn required<T>(value: Option<T>, what: &str) -> Result<T> {
@@ -60,7 +61,7 @@ impl TryFrom<pb_actions::Ref> for Ref {
 impl From<FieldRef> for pb_actions::FieldRef {
     fn from(value: FieldRef) -> Self {
         let kind = match value {
-            FieldRef::Committed(id) => pb_actions::field_ref::Kind::Committed(id),
+            FieldRef::Committed(id) => pb_actions::field_ref::Kind::Committed(id.get()),
             FieldRef::Local(token) => pb_actions::field_ref::Kind::Local(token),
         };
         Self { kind: Some(kind) }
@@ -72,7 +73,9 @@ impl TryFrom<pb_actions::FieldRef> for FieldRef {
 
     fn try_from(message: pb_actions::FieldRef) -> Result<Self> {
         match message.kind {
-            Some(pb_actions::field_ref::Kind::Committed(id)) => Ok(Self::Committed(id)),
+            Some(pb_actions::field_ref::Kind::Committed(id)) => {
+                Ok(Self::Committed(FieldId::from(id)))
+            }
             Some(pb_actions::field_ref::Kind::Local(token)) => Ok(Self::Local(token)),
             None => Err(Error::invalid_input(
                 "a FieldRef in an action was empty; it must be either committed or local",
@@ -239,7 +242,7 @@ mod tests {
             Action::AddClustering(
                 AddClustering::try_new(
                     0,
-                    vec![FieldRef::Committed(0), FieldRef::Local(0)],
+                    vec![FieldRef::Committed(FieldId::from(0)), FieldRef::Local(0)],
                     "org.example.cluster".into(),
                     1,
                 )
@@ -261,7 +264,7 @@ mod tests {
                 AddDataFile::try_new_unchecked(
                     Ref::Local(0),
                     sample_data_file(),
-                    vec![FieldRef::Committed(1), FieldRef::Local(3)],
+                    vec![FieldRef::Committed(FieldId::from(1)), FieldRef::Local(3)],
                     Some(Ref::Local(1)),
                     false,
                 )
@@ -272,7 +275,7 @@ mod tests {
                     3,
                     Field::try_from(ArrowField::new("added", DataType::Int32, true)).unwrap(),
                 )
-                .with_parent(FieldRef::Committed(1)),
+                .with_parent(FieldRef::Committed(FieldId::from(1))),
             ),
             Action::AddBase(AddBase::new(
                 1,
@@ -280,7 +283,10 @@ mod tests {
             )),
             Action::TombstoneFieldData(TombstoneFieldData::new(
                 Ref::Committed(4),
-                vec![FieldRef::Committed(7), FieldRef::Committed(8)],
+                vec![
+                    FieldRef::Committed(FieldId::from(7)),
+                    FieldRef::Committed(FieldId::from(8)),
+                ],
             )),
             Action::RemoveFragment(RemoveFragment::new(Ref::Committed(5))),
             Action::SetDeletionFile(
@@ -324,16 +330,16 @@ mod tests {
                 .unwrap(),
             ),
             Action::AlterField(
-                AlterField::new(FieldRef::Committed(2))
+                AlterField::new(FieldRef::Committed(FieldId::from(2)))
                     .with_name("renamed")
                     .with_nullable(false),
             ),
-            Action::DropField(DropField::new(FieldRef::Committed(3))),
+            Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(3)))),
             Action::AddIndexSegment(
                 AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
                     uuid: Uuid::from_u128(7),
                     name: "by_a".into(),
-                    fields: vec![FieldRef::Committed(1), FieldRef::Local(3)],
+                    fields: vec![FieldRef::Committed(FieldId::from(1)), FieldRef::Local(3)],
                     covering_fields: vec![FieldRef::Local(3)],
                     index_details: Some(Arc::new(prost_types::Any {
                         type_url: "type.googleapis.com/lance.table.MemWalIndexDetails".into(),
@@ -366,8 +372,8 @@ mod tests {
                     name: "by_b".into(),
                     add_fragments: vec![Ref::Committed(1), Ref::Local(0)],
                     remove_fragments: vec![2, 3],
-                    fields: vec![FieldRef::Committed(0)],
-                    covering_fields: vec![FieldRef::Committed(1)],
+                    fields: vec![FieldRef::Committed(FieldId::from(0))],
+                    covering_fields: vec![FieldRef::Committed(FieldId::from(1))],
                 })
                 .unwrap(),
             ),
@@ -380,7 +386,7 @@ mod tests {
             ),
             Action::AssertUniqueKeys(
                 AssertUniqueKeys::try_new_unchecked(
-                    vec![FieldRef::Committed(1), FieldRef::Local(3)],
+                    vec![FieldRef::Committed(FieldId::from(1)), FieldRef::Local(3)],
                     KeyExistenceFilter {
                         field_ids: Vec::new(),
                         filter: FilterType::ExactSet([7u64, 9].into_iter().collect()),
@@ -390,7 +396,7 @@ mod tests {
             ),
             Action::AssertCellsUnchanged(
                 AssertCellsUnchanged::try_new(
-                    vec![FieldRef::Committed(1)],
+                    vec![FieldRef::Committed(FieldId::from(1))],
                     vec![
                         RowSelection {
                             fragment_id: 4,
@@ -536,7 +542,7 @@ mod tests {
         let segment = pb_actions::AddIndexSegment {
             uuid: Some((&Uuid::from_u128(1)).into()),
             name: "by_a".into(),
-            fields: vec![FieldRef::Committed(0).into()],
+            fields: vec![FieldRef::Committed(FieldId::from(0)).into()],
             covered_fragments: Some(pb_actions::FragmentCoverage {
                 fragments: vec![Ref::Committed(0).into()],
             }),

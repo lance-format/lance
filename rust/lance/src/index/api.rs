@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use datafusion::execution::SendableRecordBatchStream;
+use lance_core::datatypes::FieldId;
 use lance_derive::async_trait;
 use lance_index::{
     FtsPrewarmResult, IndexParams, IndexType, PrewarmOptions, optimize::OptimizeOptions,
@@ -57,9 +58,9 @@ pub struct IndexSegment {
     fragment_bitmap: RoaringBitmap,
     /// Field IDs whose physical values are encoded in this segment, besides any
     /// that only `covering_fields` lists.
-    fields: Vec<i32>,
+    fields: Vec<FieldId>,
     /// Field IDs whose values this segment carries.
-    covering_fields: Vec<i32>,
+    covering_fields: Vec<FieldId>,
     /// Metadata specific to the index type.
     index_details: Arc<prost_types::Any>,
     /// The on-disk index version for this segment.
@@ -111,8 +112,8 @@ impl IndexSegment {
     ) -> Self
     where
         I: IntoIterator<Item = u32>,
-        F: IntoIterator<Item = i32>,
-        C: IntoIterator<Item = i32>,
+        F: IntoIterator<Item = FieldId>,
+        C: IntoIterator<Item = FieldId>,
     {
         Self {
             uuid,
@@ -276,7 +277,7 @@ impl IndexSegment {
 
     /// Return the field IDs whose values are encoded in this segment, besides any
     /// that only [`Self::covering_fields`] lists.
-    pub fn fields(&self) -> &[i32] {
+    pub fn fields(&self) -> &[FieldId] {
         &self.fields
     }
 
@@ -284,7 +285,7 @@ impl IndexSegment {
     ///
     /// Read against [`Self::fields`] as [`IndexMetadata::covering_fields`]
     /// describes.
-    pub fn covering_fields(&self) -> &[i32] {
+    pub fn covering_fields(&self) -> &[FieldId] {
         &self.covering_fields
     }
 
@@ -295,7 +296,7 @@ impl IndexSegment {
     ///
     /// Reads the keys as [`IndexMetadata::keyed_field`] does, so a segment
     /// commits under the column its manifest entry is read back keyed on.
-    pub fn keyed_field(&self) -> Option<i32> {
+    pub fn keyed_field(&self) -> Option<FieldId> {
         match IndexMetadata::keyed_fields_of(&self.fields, &self.covering_fields) {
             [only] => Some(*only),
             _ => None,
@@ -333,8 +334,8 @@ impl IndexSegment {
     ) -> (
         Uuid,
         RoaringBitmap,
-        Vec<i32>,
-        Vec<i32>,
+        Vec<FieldId>,
+        Vec<FieldId>,
         Arc<prost_types::Any>,
         i32,
         u64,
@@ -784,7 +785,7 @@ mod tests {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "test".to_string(),
-            fields: vec![3, 7],
+            fields: vec![FieldId::from(3), FieldId::from(7)],
             covering_fields: vec![],
             dataset_version: 42,
             fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2])),
@@ -803,22 +804,38 @@ mod tests {
         };
 
         let segment = metadata.into_index_segment().unwrap();
-        assert_eq!(segment.fields(), [3, 7]);
+        assert_eq!(segment.fields(), [FieldId::from(3), FieldId::from(7)]);
         assert_eq!(segment.dataset_version(), 42);
     }
 
     #[rstest]
-    #[case::not_covered(vec![7], vec![], Some(7))]
-    #[case::covered(vec![7, 11], vec![11], Some(7))]
-    #[case::composite(vec![7, 11], vec![], None)]
-    #[case::keys_only(vec![7], vec![11, 13], Some(7))]
-    #[case::carries_its_key(vec![7], vec![7, 11], Some(7))]
-    #[case::carries_its_leading_key(vec![7, 11], vec![7], None)]
-    #[case::no_fields(vec![], vec![11], None)]
+    #[case::not_covered(vec![FieldId::from(7)], vec![], Some(FieldId::from(7)))]
+    #[case::covered(
+        vec![FieldId::from(7), FieldId::from(11)],
+        vec![FieldId::from(11)],
+        Some(FieldId::from(7))
+    )]
+    #[case::composite(vec![FieldId::from(7), FieldId::from(11)], vec![], None)]
+    #[case::keys_only(
+        vec![FieldId::from(7)],
+        vec![FieldId::from(11), FieldId::from(13)],
+        Some(FieldId::from(7))
+    )]
+    #[case::carries_its_key(
+        vec![FieldId::from(7)],
+        vec![FieldId::from(7), FieldId::from(11)],
+        Some(FieldId::from(7))
+    )]
+    #[case::carries_its_leading_key(
+        vec![FieldId::from(7), FieldId::from(11)],
+        vec![FieldId::from(7)],
+        None
+    )]
+    #[case::no_fields(vec![], vec![FieldId::from(11)], None)]
     fn test_index_segment_keyed_field(
-        #[case] fields: Vec<i32>,
-        #[case] covering_fields: Vec<i32>,
-        #[case] expected: Option<i32>,
+        #[case] fields: Vec<FieldId>,
+        #[case] covering_fields: Vec<FieldId>,
+        #[case] expected: Option<FieldId>,
     ) {
         let segment = IndexSegment::new(
             Uuid::new_v4(),
@@ -844,8 +861,8 @@ mod tests {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "covered".to_string(),
-            fields: vec![7, 11],
-            covering_fields: vec![11],
+            fields: vec![FieldId::from(7), FieldId::from(11)],
+            covering_fields: vec![FieldId::from(11)],
             dataset_version: 1,
             fragment_bitmap: Some(RoaringBitmap::from_iter([0u32])),
             index_details: Some(Arc::new(prost_types::Any {
@@ -863,8 +880,8 @@ mod tests {
         };
 
         let segment = metadata.into_index_segment().unwrap();
-        assert_eq!(segment.fields(), &[7, 11]);
-        assert_eq!(segment.covering_fields(), &[11]);
+        assert_eq!(segment.fields(), &[FieldId::from(7), FieldId::from(11)]);
+        assert_eq!(segment.covering_fields(), &[FieldId::from(11)]);
     }
 
     #[test]
@@ -876,7 +893,7 @@ mod tests {
         let segment = IndexSegment::new(
             Uuid::new_v4(),
             [1u32, 2],
-            [7],
+            [FieldId::from(7)],
             Arc::new(prost_types::Any::default()),
             1,
             5,

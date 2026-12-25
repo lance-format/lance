@@ -27,6 +27,7 @@ use futures::{FutureExt, TryStreamExt};
 use lance_arrow::{list::ListArrayExt, r#struct::StructArrayExt};
 use lance_core::datatypes::{
     BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobKind, BlobV2Layout, Field as LanceField,
+    FieldId,
 };
 use lance_core::{Error, Result};
 
@@ -184,7 +185,7 @@ fn external_blob_uri(base_uri: &str, relative_path: &str) -> Result<String> {
 #[allow(clippy::too_many_arguments)]
 async fn descriptor_to_logical_blob_array(
     dataset: &Table,
-    blob_field_id: u32,
+    blob_field_id: FieldId,
     struct_arr: &StructArray,
     descriptor: &BlobV2Descriptor<'_>,
     classification: &RowClassification,
@@ -367,7 +368,7 @@ enum BlobV2FieldRewritePlan {
     },
     Blob {
         rewrite: Option<PayloadRewrite>,
-        field_id: u32,
+        field_id: FieldId,
         field_name: String,
         output_field: Arc<ArrowField>,
     },
@@ -406,12 +407,13 @@ impl BlobV2FieldRewritePlan {
         }
 
         if field.is_blob_v2() {
-            let field_id = u32::try_from(field.id).map_err(|_| {
-                Error::internal(format!(
+            if field.id.get() < 0 {
+                return Err(Error::internal(format!(
                     "Blob v2 field id {} for '{}' does not fit in u32",
                     field.id, field.name
-                ))
-            })?;
+                )));
+            }
+            let field_id = field.id;
             let ArrowDataType::Struct(input_children) = input_field.data_type() else {
                 // Legacy blob bytes: the writer converts them to Blob v2.
                 if matches!(
@@ -1015,6 +1017,27 @@ pub async fn transform_blob_v2_batch(
 mod tests {
     use super::*;
     use arrow_schema::{DataType, Field, Schema};
+
+    #[rstest::rstest]
+    #[case::unassigned(-1)]
+    #[case::tombstone(-2)]
+    #[case::row_id(-3)]
+    #[case::unknown_reserved(-6)]
+    #[case::minimum(i32::MIN)]
+    fn test_blob_v2_rewrite_plan_rejects_negative_field_ids(#[case] raw_id: i32) {
+        let blob = crate::blob::blob_field("blob", true);
+        let mut schema =
+            lance_core::datatypes::Schema::try_from(&Schema::new(vec![blob.clone()])).unwrap();
+        schema.fields[0].id = FieldId::from(raw_id);
+        let input = Schema::new(vec![blob, lance_core::ROW_ADDR_FIELD.clone()]);
+        let error = BlobV2BatchRewritePlan::try_new(&schema, &input, false, false)
+            .err()
+            .expect("negative blob field IDs must be rejected");
+        assert!(matches!(error, Error::Internal { .. }));
+        assert!(error.to_string().contains(&format!(
+            "Blob v2 field id {raw_id} for 'blob' does not fit in u32"
+        )));
+    }
 
     #[test]
     fn test_blob_v2_rewrite_plan_skips_non_blob_list_subtree() {

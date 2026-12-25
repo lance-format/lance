@@ -21,6 +21,7 @@ use uuid::Uuid;
 use super::pb;
 use crate::feature_flags::CoveringContract;
 use lance_core::cache::{CacheEntryReader, CacheEntryWriter};
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 
 // v15 may extend an inverted index's fragment bitmap after moving stable rows,
@@ -61,7 +62,7 @@ pub struct IndexMetadata {
     /// may be additional plugin dependencies or merely carried columns -- see
     /// [`Self::covering_fields`]. Query input routing must also consult the
     /// plugin's additional field declaration.
-    pub fields: Vec<i32>,
+    pub fields: Vec<FieldId>,
 
     /// Fields whose values this index carries.
     ///
@@ -78,7 +79,7 @@ pub struct IndexMetadata {
     /// [`Self::from_manifest_proto`] and [`Self::to_manifest_proto`] convert
     /// between that layout and this shape. A transaction file always stores
     /// the suffix layout.
-    pub covering_fields: Vec<i32>,
+    pub covering_fields: Vec<FieldId>,
 
     /// Human readable index name
     pub name: String,
@@ -559,7 +560,7 @@ impl IndexMetadata {
     /// dependencies. Query input routing resolves those through the plugin;
     /// [`Self::dependency_fields`] answers what invalidates the index without
     /// loading a plugin. Empty for a system index that declares no fields.
-    pub fn keyed_fields(&self) -> &[i32] {
+    pub fn keyed_fields(&self) -> &[FieldId] {
         Self::keyed_fields_of(&self.fields, &self.covering_fields)
     }
 
@@ -567,13 +568,31 @@ impl IndexMetadata {
     /// outside an `IndexMetadata`.
     ///
     /// ```
+    /// use lance_core::FieldId;
     /// use lance_table::format::IndexMetadata;
     ///
-    /// assert_eq!(IndexMetadata::keyed_fields_of(&[7, 11], &[11]), &[7]);
-    /// assert_eq!(IndexMetadata::keyed_fields_of(&[7], &[7, 11]), &[7]);
-    /// assert_eq!(IndexMetadata::keyed_fields_of(&[7, 11], &[7]), &[7, 11]);
+    /// let ids = |ids: &[i32]| {
+    ///     ids.iter()
+    ///         .map(|id| FieldId::from(*id))
+    ///         .collect::<Vec<_>>()
+    /// };
+    /// assert_eq!(
+    ///     IndexMetadata::keyed_fields_of(&ids(&[7, 11]), &ids(&[11])),
+    ///     &ids(&[7])
+    /// );
+    /// assert_eq!(
+    ///     IndexMetadata::keyed_fields_of(&ids(&[7]), &ids(&[7, 11])),
+    ///     &ids(&[7])
+    /// );
+    /// assert_eq!(
+    ///     IndexMetadata::keyed_fields_of(&ids(&[7, 11]), &ids(&[7])),
+    ///     &ids(&[7, 11])
+    /// );
     /// ```
-    pub fn keyed_fields_of<'a>(fields: &'a [i32], covering_fields: &[i32]) -> &'a [i32] {
+    pub fn keyed_fields_of<'a>(
+        fields: &'a [FieldId],
+        covering_fields: &[FieldId],
+    ) -> &'a [FieldId] {
         &fields[..suffix_layout_key_count(fields, covering_fields).unwrap_or(fields.len())]
     }
 
@@ -591,7 +610,7 @@ impl IndexMetadata {
     ///
     /// Most selection paths are only defined for one keyed column, so they can
     /// compare this against the column they are resolving.
-    pub fn keyed_field(&self) -> Option<i32> {
+    pub fn keyed_field(&self) -> Option<FieldId> {
         match self.keyed_fields() {
             [only] => Some(*only),
             _ => None,
@@ -603,8 +622,14 @@ impl IndexMetadata {
     ///
     /// ```
     /// use lance_table::format::IndexMetadata;
+    /// use lance_core::FieldId;
     ///
-    /// let entry = |fields: Vec<i32>, covering_fields: Vec<i32>| IndexMetadata {
+    /// let ids = |ids: &[i32]| {
+    ///     ids.iter()
+    ///         .map(|id| FieldId::from(*id))
+    ///         .collect::<Vec<_>>()
+    /// };
+    /// let entry = |fields: Vec<FieldId>, covering_fields: Vec<FieldId>| IndexMetadata {
     ///     uuid: uuid::Uuid::new_v4(),
     ///     name: "idx".to_string(),
     ///     fields,
@@ -621,8 +646,13 @@ impl IndexMetadata {
     ///     local_fragment_aliases: Default::default(),
     ///     minor_version: 0,
     /// };
-    /// assert!(entry(vec![7, 11], vec![11]).declares_same_fields(&entry(vec![7], vec![11])));
-    /// assert!(!entry(vec![7], vec![11]).declares_same_fields(&entry(vec![7], vec![13])));
+    /// assert!(
+    ///     entry(ids(&[7, 11]), ids(&[11]))
+    ///         .declares_same_fields(&entry(ids(&[7]), ids(&[11])))
+    /// );
+    /// assert!(
+    ///     !entry(ids(&[7]), ids(&[11])).declares_same_fields(&entry(ids(&[7]), ids(&[13])))
+    /// );
     /// ```
     pub fn declares_same_fields(&self, other: &Self) -> bool {
         self.keyed_fields() == other.keyed_fields() && self.covering_fields == other.covering_fields
@@ -640,11 +670,13 @@ impl IndexMetadata {
     /// ```
     /// use lance_table::format::IndexMetadata;
     ///
+    /// use lance_core::FieldId;
+    ///
     /// let mut index = IndexMetadata {
     ///     uuid: uuid::Uuid::new_v4(),
     ///     name: "vector_idx".to_string(),
-    ///     fields: vec![0, 1],
-    ///     covering_fields: vec![1],
+    ///     fields: vec![FieldId::from(0), FieldId::from(1)],
+    ///     covering_fields: vec![FieldId::from(1)],
     ///     dataset_version: 1,
     ///     fragment_bitmap: None,
     ///     index_details: None,
@@ -657,12 +689,18 @@ impl IndexMetadata {
     ///     local_fragment_aliases: Default::default(),
     ///     minor_version: 0,
     /// };
-    /// assert_eq!(index.dependency_fields().as_ref(), &[0, 1]);
+    /// assert_eq!(
+    ///     index.dependency_fields().as_ref(),
+    ///     &[FieldId::from(0), FieldId::from(1)]
+    /// );
     ///
-    /// index.fields = vec![0];
-    /// assert_eq!(index.dependency_fields().as_ref(), &[0, 1]);
+    /// index.fields = vec![FieldId::from(0)];
+    /// assert_eq!(
+    ///     index.dependency_fields().as_ref(),
+    ///     &[FieldId::from(0), FieldId::from(1)]
+    /// );
     /// ```
-    pub fn dependency_fields(&self) -> Cow<'_, [i32]> {
+    pub fn dependency_fields(&self) -> Cow<'_, [FieldId]> {
         if self
             .covering_fields
             .iter()
@@ -696,7 +734,8 @@ impl IndexMetadata {
             return Err(Error::invalid_input(format!(
                 "index '{}' declares covering fields {:?} but no fields; \
                  at least one field must remain indexed",
-                self.name, self.covering_fields,
+                self.name,
+                numeric_field_ids(&self.covering_fields),
             )));
         }
         Ok(())
@@ -707,7 +746,9 @@ impl IndexMetadata {
         if let Some(duplicate) = self.covering_fields.iter().find(|f| !seen.insert(**f)) {
             return Err(Error::invalid_input(format!(
                 "index '{}' declares covering field {} more than once in {:?}",
-                self.name, duplicate, self.covering_fields,
+                self.name,
+                duplicate,
+                numeric_field_ids(&self.covering_fields),
             )));
         }
         Ok(())
@@ -728,7 +769,7 @@ impl IndexMetadata {
             return Ok(());
         }
 
-        let missing: Vec<i32> = self
+        let missing: Vec<FieldId> = self
             .covering_fields
             .iter()
             .copied()
@@ -738,7 +779,10 @@ impl IndexMetadata {
             return Err(Error::invalid_input(format!(
                 "index '{}' declares covering fields {:?} but {:?} are not \
                  among its fields {:?}",
-                self.name, self.covering_fields, missing, self.fields,
+                self.name,
+                numeric_field_ids(&self.covering_fields),
+                numeric_field_ids(&missing),
+                numeric_field_ids(&self.fields),
             )));
         }
 
@@ -752,7 +796,9 @@ impl IndexMetadata {
             return Err(Error::invalid_input(format!(
                 "index '{}' declares covering fields {:?} but its fields are {:?}; \
                  at least one field must remain indexed",
-                self.name, self.covering_fields, self.fields,
+                self.name,
+                numeric_field_ids(&self.covering_fields),
+                numeric_field_ids(&self.fields),
             )));
         }
 
@@ -761,7 +807,9 @@ impl IndexMetadata {
             return Err(Error::invalid_input(format!(
                 "index '{}' declares covering fields {:?} which are not the trailing \
                  entries of {:?}; covering fields must come last",
-                self.name, self.covering_fields, self.fields,
+                self.name,
+                numeric_field_ids(&self.covering_fields),
+                numeric_field_ids(&self.fields),
             )));
         }
 
@@ -880,7 +928,11 @@ impl IndexMetadata {
     pub(crate) fn to_transaction_proto(&self) -> Result<pb::IndexMetadata> {
         self.validate_covering_fields()?;
         let mut proto = pb::IndexMetadata::from(self);
-        proto.fields = [self.keyed_fields(), &self.covering_fields].concat();
+        proto.fields = [self.keyed_fields(), &self.covering_fields]
+            .concat()
+            .iter()
+            .map(|id| id.get())
+            .collect();
         Ok(proto)
     }
 
@@ -894,10 +946,14 @@ impl IndexMetadata {
     }
 }
 
+fn numeric_field_ids(fields: &[FieldId]) -> Vec<i32> {
+    fields.iter().map(|id| id.get()).collect()
+}
+
 /// How many leading entries of `fields` are keys under the suffix layout, or
 /// `None` when `covering_fields` is not a shorter trailing slice of `fields`
 /// and so can only be read as independent.
-fn suffix_layout_key_count(fields: &[i32], covering_fields: &[i32]) -> Option<usize> {
+fn suffix_layout_key_count(fields: &[FieldId], covering_fields: &[FieldId]) -> Option<usize> {
     let key_count = fields.len().checked_sub(covering_fields.len())?;
     (key_count > 0 && fields.ends_with(covering_fields)).then_some(key_count)
 }
@@ -1009,8 +1065,12 @@ impl IndexMetadata {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
             })??,
             name: proto.name,
-            fields: proto.fields,
-            covering_fields: proto.covering_fields,
+            fields: proto.fields.into_iter().map(FieldId::from).collect(),
+            covering_fields: proto
+                .covering_fields
+                .into_iter()
+                .map(FieldId::from)
+                .collect(),
             dataset_version: proto.dataset_version,
             fragment_bitmap,
             index_details: proto.index_details.map(Arc::new),
@@ -1136,8 +1196,8 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
         Self {
             uuid: Some((&idx.uuid).into()),
             name: idx.name.clone(),
-            fields: idx.fields.clone(),
-            covering_fields: idx.covering_fields.clone(),
+            fields: idx.fields.iter().map(|id| id.get()).collect(),
+            covering_fields: idx.covering_fields.iter().map(|id| id.get()).collect(),
             dataset_version: idx.dataset_version,
             fragment_bitmap,
             index_details: idx
@@ -1328,7 +1388,11 @@ mod tests {
         }
 
         // Future layouts and ordinary FTS keep their own coverage semantics.
-        for (version, fields) in [(5, vec![1]), (4, vec![]), (3, vec![1])] {
+        for (version, fields) in [
+            (5, vec![FieldId::from(1)]),
+            (4, vec![]),
+            (3, vec![FieldId::from(1)]),
+        ] {
             built.index_version = version;
             built.covering_fields = fields;
             let written = built.to_manifest_proto(contract).unwrap();
@@ -1348,7 +1412,7 @@ mod tests {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "my_index".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: 1,
             fragment_bitmap: Some(bitmap.clone()),
@@ -1482,7 +1546,7 @@ mod tests {
             IndexMetadata {
                 uuid: Uuid::new_v4(),
                 name: "my_index".to_string(),
-                fields: vec![0, 1],
+                fields: vec![FieldId::from(0), FieldId::from(1)],
                 covering_fields: vec![],
                 dataset_version: 42,
                 fragment_bitmap: Some(RoaringBitmap::from_iter([1, 2, 3])),
@@ -1503,7 +1567,7 @@ mod tests {
             IndexMetadata {
                 uuid: Uuid::new_v4(),
                 name: "second_index".to_string(),
-                fields: vec![2],
+                fields: vec![FieldId::from(2)],
                 covering_fields: vec![],
                 dataset_version: 43,
                 fragment_bitmap: None,
@@ -1654,8 +1718,8 @@ mod tests {
 
         let decoded =
             IndexMetadata::from_manifest_proto(proto, CoveringContract::Independent).unwrap();
-        assert_eq!(decoded.keyed_fields(), keyed.as_slice());
-        assert_eq!(decoded.covering_fields, covering_fields);
+        assert_eq!(decoded.keyed_fields(), ids(keyed).as_slice());
+        assert_eq!(decoded.covering_fields, ids(covering_fields));
         assert_eq!(
             dependency_set(&decoded),
             dependency_set(&metadata),
@@ -1669,7 +1733,11 @@ mod tests {
     }
 
     fn dependency_set(metadata: &IndexMetadata) -> HashSet<i32> {
-        metadata.dependency_fields().iter().copied().collect()
+        metadata
+            .dependency_fields()
+            .iter()
+            .map(|id| id.get())
+            .collect()
     }
 
     /// The same bytes name different keys under each contract, so decode must
@@ -1685,8 +1753,8 @@ mod tests {
 
         let decoded = IndexMetadata::from_manifest_proto(proto, contract).unwrap();
 
-        assert_eq!(decoded.keyed_fields(), keyed.as_slice());
-        assert_eq!(decoded.covering_fields, vec![11]);
+        assert_eq!(decoded.keyed_fields(), ids(keyed).as_slice());
+        assert_eq!(decoded.covering_fields, ids([11]));
         assert_eq!(dependency_set(&decoded), HashSet::from([7, 11]));
     }
 
@@ -1743,8 +1811,8 @@ mod tests {
     ) {
         let metadata = index_metadata_with(fields, covering_fields);
 
-        assert_eq!(metadata.keyed_fields(), expected_keyed.as_slice());
-        assert_eq!(metadata.keyed_field(), expected_single);
+        assert_eq!(metadata.keyed_fields(), ids(expected_keyed).as_slice());
+        assert_eq!(metadata.keyed_field().map(|id| id.get()), expected_single);
         assert_eq!(metadata.requires_independent_contract(), independent);
     }
 
@@ -1783,16 +1851,20 @@ mod tests {
         let metadata = index_metadata_with(fields, covering_fields);
         let dependency_fields = metadata.dependency_fields();
 
-        assert_eq!(dependency_fields.as_ref(), expected.as_slice());
+        assert_eq!(dependency_fields.as_ref(), ids(expected).as_slice());
         assert_eq!(matches!(dependency_fields, Cow::Borrowed(_)), borrows);
+    }
+
+    fn ids(ids: impl IntoIterator<Item = i32>) -> Vec<FieldId> {
+        ids.into_iter().map(FieldId::from).collect()
     }
 
     fn index_metadata_with(fields: Vec<i32>, covering_fields: Vec<i32>) -> IndexMetadata {
         IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "idx".to_string(),
-            fields,
-            covering_fields,
+            fields: ids(fields),
+            covering_fields: ids(covering_fields),
             dataset_version: 1,
             fragment_bitmap: None,
             index_details: None,

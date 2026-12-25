@@ -49,7 +49,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
-use lance_core::datatypes::parse_field_path;
+use lance_core::datatypes::{FieldId, parse_field_path};
 use lance_core::{Error, ROW_ADDR, Result, is_system_column};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::InvertedIndexParams;
@@ -505,7 +505,7 @@ fn transient_fts_index_store(
             .map(|name| {
                 schema
                     .index_of(name)
-                    .map(|idx| (name.clone(), idx as i32))
+                    .map(|idx| (name.clone(), FieldId::from(idx as i32)))
                     .map_err(|_| {
                         Error::invalid_input(format!(
                             "primary-key column '{name}' is not in the MemWAL schema"
@@ -1790,7 +1790,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -2043,7 +2043,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes
             .add_fts_with_params(
                 "tags_list_element_fts".to_string(),
@@ -2178,7 +2178,7 @@ mod tests {
         .unwrap();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes
             .add_fts_with_params(
                 "tags_list_element_fts".to_string(),
@@ -2288,7 +2288,7 @@ mod tests {
         // Active memtable with its own FTS index, containing a matching row.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_batch(
             &schema,
@@ -2399,7 +2399,7 @@ mod tests {
         // Active memtable rows 0 and 3 both contain "lance".
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_batch(&schema, &[0, 3], &["lance zero", "lance three"]);
         batch_store.append(active_batch.clone()).unwrap();
@@ -2735,7 +2735,7 @@ mod tests {
         let newer = make_tombstone_batch(&mem_schema, &updates);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
         let (batch_position, row_offset, _) = batch_store.append(newer.clone()).unwrap();
         index_store
@@ -2807,7 +2807,7 @@ mod tests {
         );
         let frozen_batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut frozen_index_store = IndexStore::new();
-        frozen_index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        frozen_index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         frozen_index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
         let (frozen_batch_position, frozen_row_offset, _) =
             frozen_batch_store.append(frozen_batch.clone()).unwrap();
@@ -2825,7 +2825,7 @@ mod tests {
         );
         let active_batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut active_index_store = IndexStore::new();
-        active_index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        active_index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         active_index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
         let (active_batch_position, active_row_offset, _) =
             active_batch_store.append(active_batch.clone()).unwrap();
@@ -3099,7 +3099,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_batch(&schema, &[2], &["alpha beta"]);
         batch_store.append(active_batch.clone()).unwrap();
@@ -3259,7 +3259,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let active_batch = make_batch(&schema, &[99], &["active text has no fts index"]);
         let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
         indexes
@@ -3354,7 +3354,7 @@ mod tests {
         // row the query should keep, one the MUST_NOT clause should drop.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_batch(&schema, &[10, 11], &["lance memwal", "lance beta"]);
         let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
@@ -3449,7 +3449,7 @@ mod tests {
         // index is built after `set_lsm_write_spec`.
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let active_batch = make_batch(&schema, &[10, 11], &["lance in memtable", "no match here"]);
         let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
         indexes
@@ -3545,7 +3545,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let active_batch = make_batch(&schema, &[10], &["lance rocks in memtable"]);
         let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
         indexes
@@ -3704,7 +3704,7 @@ mod tests {
         .unwrap();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let (_, row_offset, batch_position) = batch_store.append(active_batch.clone()).unwrap();
         indexes
             .insert_with_batch_position(&active_batch, row_offset, Some(batch_position))
@@ -3769,7 +3769,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         let indexes = Arc::new(indexes);
         let tmp = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
@@ -3850,7 +3850,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_batch(
             &schema,
@@ -3961,7 +3961,7 @@ mod tests {
         let schema = two_column_fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
         indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
         let active_batch = make_two_column_batch(
@@ -4055,7 +4055,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         // Deliberately no FTS index on `text`.
         let active_batch = make_batch(
             &schema,
@@ -4177,7 +4177,7 @@ mod tests {
         .unwrap();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         if maintained {
             indexes
                 .add_fts_with_params("text_fts".to_string(), 1, "text".to_string(), params)
@@ -4249,7 +4249,7 @@ mod tests {
         let schema = two_column_fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
         indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
         let active_batch = make_two_column_batch(
@@ -4336,7 +4336,7 @@ mod tests {
         let schema = two_column_fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
         indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
         let active_batch = make_two_column_batch(
@@ -4574,7 +4574,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for (name, field_id, column) in [
             ("tags_element_fts", 1, "tags"),
             ("notes_element_fts", 2, "notes"),
@@ -4641,7 +4641,7 @@ mod tests {
         let schema = two_column_fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         for column in indexed_columns {
             let field_id = match *column {
                 "title" => 1,
@@ -4834,7 +4834,7 @@ mod tests {
         let schema = two_column_fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
         indexes.add_fts("body_fts".to_string(), 2, "body".to_string());
         let active_batch = make_two_column_batch(&schema, &[(1, "alpha title", "beta body")]);
@@ -4990,7 +4990,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -5084,7 +5084,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -5196,7 +5196,7 @@ mod tests {
         // Active memtable: pk=5 appended twice (active then archived), both "lance".
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_row(&["active", "archived"]);
         batch_store.append(active_batch.clone()).unwrap();
@@ -5309,7 +5309,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let active_batch = make_rows(&[(5, "lance active newest", "archived")]);
         batch_store.append(active_batch.clone()).unwrap();
@@ -5372,7 +5372,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         // text column has field_id 1 in fts_schema()
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let batch = make_batch(
@@ -5462,7 +5462,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
         let batch = make_batch(
             &schema,
@@ -5536,7 +5536,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
 
         // First append (positions 0,1): id=1 is the stale version of the PK.
@@ -5630,7 +5630,7 @@ mod tests {
         let schema = fts_schema();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
 
         // Insert pk=1 ("alpha lance") and an unrelated live pk=2 ("alpha foo").
@@ -5717,7 +5717,7 @@ mod tests {
         // Frozen gen=1: pk=1 "alpha lance" (matches), pk=2 "alpha foo" (live).
         let frozen_store = Arc::new(BatchStore::with_capacity(16));
         let mut frozen_idx = IndexStore::new();
-        frozen_idx.enable_pk_index(&[("id".to_string(), 0)]);
+        frozen_idx.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         frozen_idx.add_fts("text_fts".to_string(), 1, "text".to_string());
         let fb = make_batch(&schema, &[1, 2], &["alpha lance", "alpha foo"]);
         let (bp, off, _) = frozen_store.append(fb.clone()).unwrap();
@@ -5728,7 +5728,7 @@ mod tests {
         // Active gen=2: pk=1 updated to "beta lance" (no longer matches "alpha").
         let active_store = Arc::new(BatchStore::with_capacity(16));
         let mut active_idx = IndexStore::new();
-        active_idx.enable_pk_index(&[("id".to_string(), 0)]);
+        active_idx.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         active_idx.add_fts("text_fts".to_string(), 1, "text".to_string());
         let ab = make_batch(&schema, &[1], &["beta lance"]);
         let (bp, off, _) = active_store.append(ab.clone()).unwrap();
@@ -6015,7 +6015,7 @@ mod tests {
         let (table_schema, stored_schema, batch) = predating_source();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("title_fts".to_string(), 1, "title".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -6214,7 +6214,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("list_fts".to_string(), 3, "tags.body".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -6289,7 +6289,7 @@ mod tests {
         .unwrap();
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        indexes.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         indexes.add_fts("nested_fts".to_string(), 4, "meta.b".to_string());
         batch_store.append(batch.clone()).unwrap();
         indexes
@@ -6371,7 +6371,7 @@ mod tests {
 
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut index_store = IndexStore::new();
-        index_store.enable_pk_index(&[("id".to_string(), 0)]);
+        index_store.enable_pk_index(&[("id".to_string(), FieldId::from(0))]);
         index_store.add_fts("text_fts".to_string(), 1, "text".to_string());
         let initial = make_batch(&schema, &[2], &["lance other"]);
         let (position, offset, _) = batch_store.append(initial.clone()).unwrap();

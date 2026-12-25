@@ -15,7 +15,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
-use lance_core::Result;
+use lance_core::{FieldId, Result};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use lance_table_runtime::write::{
@@ -43,13 +43,13 @@ pub(super) enum MergeInsertWriteResult {
         deletions: DeletionArtifacts,
         updated_fragments: Vec<Fragment>,
         inserted_fragments: Vec<Fragment>,
-        fields_for_preserving_frag_bitmap: Vec<u32>,
+        fields_for_preserving_frag_bitmap: Vec<FieldId>,
         affected_rows: Option<RowAddrTreeMap>,
     },
     RewriteColumns {
         rewritten_fragments: Vec<FragmentColumnRewrite>,
         inserted_fragments: Vec<Fragment>,
-        fields_modified: Vec<u32>,
+        fields_modified: Vec<FieldId>,
     },
 }
 
@@ -224,8 +224,8 @@ pub(super) fn take_exec_output(plan: &dyn ExecutionPlan) -> Option<MergeInsertOu
     }
 }
 
-pub(super) fn all_preserving_field_ids(schema: &lance_core::datatypes::Schema) -> Vec<u32> {
-    schema.fields_pre_order().map(|f| f.id as u32).collect()
+pub(super) fn all_preserving_field_ids(schema: &lance_core::datatypes::Schema) -> Vec<FieldId> {
+    schema.fields_pre_order().map(|f| f.id).collect()
 }
 
 /// `when_matched` for a write node's plan display; an `UpdateIf` gated by

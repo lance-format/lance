@@ -193,7 +193,9 @@ impl DatasetIndexRemapper {
                                 "Index {} has fields {:?} (carried fields {:?}); the \
                                  legacy index-details migration path only supports a \
                                  single keyed field",
-                                index.uuid, index.fields, index.covering_fields
+                                index.uuid,
+                                crate::index::numeric_field_ids(&index.fields),
+                                crate::index::numeric_field_ids(&index.covering_fields)
                             )));
                         };
                         let field = self.dataset.schema().field_by_id(field).ok_or_else(|| {
@@ -588,6 +590,7 @@ mod tests {
     use crate::index::vector::VectorIndexParams;
     use crate::index::{DatasetIndexExt, IntoIndexSegment, loading::DatasetIndexInternalExt};
     use futures::TryStreamExt;
+    use lance_core::datatypes::FieldId;
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_index::IndexType;
     use lance_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails};
@@ -972,7 +975,7 @@ mod tests {
             index.index_details = None;
             index.index_version = 0;
         }
-        index.covering_fields = vec![999, 999];
+        index.covering_fields = vec![FieldId::from(999), FieldId::from(999)];
         dataset.index_cache.clear().await;
         let metadata_key = crate::session::index_caches::IndexMetadataKey {
             version: dataset.version().version,
@@ -1331,7 +1334,7 @@ mod tests {
         let make_seg = |files: Option<Vec<IndexFile>>| IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "vec_idx".to_string(),
-            fields: vec![1],
+            fields: vec![FieldId::from(1)],
             dataset_version: 1,
             fragment_bitmap: None,
             index_details: None,

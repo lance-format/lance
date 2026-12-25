@@ -130,23 +130,27 @@ async fn test_merge_over_create_index(
             merge_schema = dataset.schema().project_by_ids(&[b_id], true);
             let mut cast_a =
                 lance_core::datatypes::Field::new_arrow("a", DataType::Int64, false).unwrap();
-            let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
-            cast_a.try_set_id(-1, &mut next_id).unwrap();
+            let mut next_id = i64::from(dataset.manifest.max_field_id().get()) + 1;
+            cast_a
+                .try_set_id(FieldId::UNASSIGNED, &mut next_id)
+                .unwrap();
             merge_schema.fields.insert(0, cast_a);
         }
         "cast_b" => {
             merge_schema = dataset.schema().project_by_ids(&[a_id], true);
             let mut cast_b =
                 lance_core::datatypes::Field::new_arrow("b", DataType::Int64, true).unwrap();
-            let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
-            cast_b.try_set_id(-1, &mut next_id).unwrap();
+            let mut next_id = i64::from(dataset.manifest.max_field_id().get()) + 1;
+            cast_b
+                .try_set_id(FieldId::UNASSIGNED, &mut next_id)
+                .unwrap();
             merge_schema.fields.push(cast_b);
         }
         "add_c" => {
             let mut col_c =
                 lance_core::datatypes::Field::new_arrow("c", DataType::Int32, true).unwrap();
-            let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
-            col_c.try_set_id(-1, &mut next_id).unwrap();
+            let mut next_id = i64::from(dataset.manifest.max_field_id().get()) + 1;
+            col_c.try_set_id(FieldId::UNASSIGNED, &mut next_id).unwrap();
             merge_schema.fields.push(col_c);
         }
         "retype_a" => {
@@ -301,7 +305,7 @@ async fn test_merge_nested_change_over_create_index(
         .unwrap();
     let dependency_id = dataset.schema().field(dependency).unwrap().id;
     let changed_id = dataset.schema().field(changed).unwrap().id;
-    let next_id = dataset.manifest.max_field_id() + 1;
+    let next_id = FieldId::from(dataset.manifest.max_field_id().get() + 1);
 
     let merge_schemas = match change {
         "cast" => [true, false]
@@ -406,8 +410,10 @@ async fn test_fragmentless_merge_over_missing_versions() {
     let mut merge_schema = dataset.schema().clone();
     let mut new_field =
         lance_core::datatypes::Field::new_arrow("c", DataType::Int64, true).unwrap();
-    let mut next_id = i64::from(dataset.manifest.max_field_id()) + 1;
-    new_field.try_set_id(-1, &mut next_id).unwrap();
+    let mut next_id = i64::from(dataset.manifest.max_field_id().get()) + 1;
+    new_field
+        .try_set_id(FieldId::UNASSIGNED, &mut next_id)
+        .unwrap();
     merge_schema.fields.push(new_field);
     let merge_txn = Transaction::new_from_version(
         version,
@@ -441,7 +447,7 @@ fn test_create_index_conflicts_only_on_same_name() {
     let index0 = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
         name: "test".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -523,7 +529,7 @@ fn test_create_index_conflicts_only_on_same_name() {
                 new_indices: vec![IndexMetadata {
                     uuid: uuid::Uuid::new_v4(),
                     name: "test".to_string(),
-                    fields: vec![0],
+                    fields: vec![FieldId::from(0)],
                     covering_fields: vec![],
                     dataset_version: 1,
                     fragment_bitmap: None,
@@ -576,7 +582,7 @@ fn test_create_index_conflicts_with_concurrent_drop(
     let existing = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "test".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -646,7 +652,7 @@ fn test_concurrent_index_drops_are_compatible() {
     let existing = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "test".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -696,7 +702,7 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
     let index = |uuid| IndexMetadata {
         uuid,
         name: "test".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: None,
@@ -752,7 +758,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
     let ngram_index = |fragment_id| IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "text_ngram".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
@@ -875,7 +881,7 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         IndexMetadata {
             uuid: Uuid::new_v4(),
             name: "mixed".to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             dataset_version: 1,
             fragment_bitmap: Some(RoaringBitmap::from_iter([fragment])),
             index_details: Some(Arc::new(prost_types::Any {
@@ -944,7 +950,7 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
     let row_id_domain_index = |fragment_id| IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "vector_ivf".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
@@ -1051,7 +1057,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
         |name: &str, fragment_bitmap: Option<RoaringBitmap>, version: u64| IndexMetadata {
             uuid: Uuid::new_v4(),
             name: name.to_string(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: vec![],
             dataset_version: version,
             fragment_bitmap,
@@ -1209,7 +1215,7 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
     };
     let mut overlaid = Fragment::new(0);
     overlaid.overlays = vec![lance_table::format::overlay::DataOverlayFile {
-        data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
+        data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![FieldId::from(0)], None),
         coverage: lance_table::format::overlay::OverlayCoverage::dense(RoaringBitmap::from_iter([
             0u32,
         ])),
@@ -1247,7 +1253,7 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
     let row_id_domain_index = IndexMetadata {
         uuid: Uuid::new_v4(),
         name: "vector_ivf".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([5u32])),
@@ -1431,7 +1437,7 @@ fn action_txn(actions: Vec<TxnAction>) -> Transaction {
     )
 }
 
-fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
+fn tombstone_txn(fragment: u64, field: FieldId) -> Transaction {
     action_txn(vec![TxnAction::TombstoneFieldData(
         TombstoneFieldData::new(
             ActionRef::Committed(fragment),
@@ -1542,7 +1548,7 @@ async fn test_a_legacy_operation_against_an_action_txn(
 ) {
     let dataset = test_dataset(10, 2).await;
     let legacy = Transaction::new_from_version(1, legacy);
-    let action = tombstone_txn(0, 0);
+    let action = tombstone_txn(0, FieldId::from(0));
 
     for (ours, theirs) in [(action.clone(), legacy.clone()), (legacy, action)] {
         assert_retryable_or_ok(&dataset, ours, &theirs, expected).await;
@@ -1597,7 +1603,7 @@ async fn test_a_legacy_operation_against_an_action_txn_by_order(
         *schema = dataset.schema().clone();
     }
     let legacy = Transaction::new_from_version(1, legacy);
-    let action = tombstone_txn(0, 0);
+    let action = tombstone_txn(0, FieldId::from(0));
 
     assert_retryable_or_ok(&dataset, action.clone(), &legacy, action_over_legacy).await;
     assert_retryable_or_ok(&dataset, legacy, &action, legacy_over_action).await;
@@ -1618,7 +1624,7 @@ fn committed_manifest(dataset: &Table, committed: &Transaction) -> Manifest {
                 .iter_mut()
                 .find(|fragment| Some(fragment.id) == tombstone.fragment().committed())
                 .unwrap();
-            let tombstoned: Vec<i32> = tombstone
+            let tombstoned: Vec<FieldId> = tombstone
                 .field_ids()
                 .iter()
                 .filter_map(|field| field.committed())
@@ -1627,7 +1633,13 @@ fn committed_manifest(dataset: &Table, committed: &Transaction) -> Manifest {
                 file.fields = file
                     .fields
                     .iter()
-                    .map(|id| if tombstoned.contains(id) { -2 } else { *id })
+                    .map(|id| {
+                        if tombstoned.contains(id) {
+                            FieldId::TOMBSTONE
+                        } else {
+                            *id
+                        }
+                    })
                     .collect();
             }
         }
@@ -1680,7 +1692,7 @@ async fn test_a_legacy_delete_restating_a_tombstoned_fragment() {
             predicate: "a > 5".into(),
         },
     );
-    let tombstone = tombstone_txn(0, 0);
+    let tombstone = tombstone_txn(0, FieldId::from(0));
 
     assert_retryable_or_ok(&dataset, tombstone.clone(), &delete, false).await;
     assert_retryable_or_ok(&dataset, delete, &tombstone, true).await;
@@ -1693,7 +1705,7 @@ fn create_index_txn(fragments: impl IntoIterator<Item = u32>) -> Transaction {
             new_indices: vec![IndexMetadata {
                 uuid: uuid::Uuid::new_v4(),
                 name: "by_i".to_string(),
-                fields: vec![0],
+                fields: vec![FieldId::from(0)],
                 covering_fields: vec![],
                 dataset_version: 1,
                 fragment_bitmap: Some(fragments.into_iter().collect()),
@@ -1731,7 +1743,7 @@ async fn test_a_legacy_index_build_over_a_column_an_action_set_rewrote(
     assert_retryable_or_ok(
         &dataset,
         create_index_txn([0, 1]),
-        &tombstone_txn(0, field),
+        &tombstone_txn(0, FieldId::from(field)),
         expected,
     )
     .await;
@@ -1856,7 +1868,7 @@ async fn test_create_index_over_missing_versions_checks_indexed_fields(
         .map(|(id, name, data_type)| {
             let mut field =
                 lance_core::datatypes::Field::new_arrow(name, data_type.clone(), true).unwrap();
-            field.id = *id;
+            field.id = FieldId::from(*id);
             field
         })
         .collect();
@@ -2759,7 +2771,7 @@ fn test_create_index_removal_vs_rewrite(
     let make_index = |uuid, fragment_id| IndexMetadata {
         uuid,
         name: "id_idx".to_string(),
-        fields: vec![0],
+        fields: vec![FieldId::from(0)],
         covering_fields: vec![],
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),

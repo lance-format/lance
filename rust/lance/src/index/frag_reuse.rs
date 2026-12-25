@@ -1580,6 +1580,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, record_batch};
+    use lance_core::datatypes::FieldId;
     use lance_datagen::Dimension;
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
     use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
@@ -5097,7 +5098,7 @@ mod tests {
             .push(lance_table::format::overlay::DataOverlayFile {
                 data_file: lance_table::format::DataFile::new(
                     "overlay-0.lance",
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     overlay_version,
                     None,
@@ -5195,7 +5196,7 @@ mod tests {
             .push(lance_table::format::overlay::DataOverlayFile {
                 data_file: lance_table::format::DataFile::new(
                     "overlay-f.lance",
-                    vec![0],
+                    vec![FieldId::from(0)],
                     vec![0],
                     overlay_version,
                     None,

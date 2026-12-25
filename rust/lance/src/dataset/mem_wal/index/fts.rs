@@ -59,7 +59,7 @@ use fst::automaton::{Automaton, Levenshtein, Str};
 use fst::{IntoStreamer, Map, Streamer};
 use lance_bitpacking::{BitPacker, BitPacker4x};
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_core::{Error, Result};
 use lance_index::scalar::IndexStore as _;
 use lance_index::scalar::InvertedIndexParams;
@@ -1396,7 +1396,7 @@ impl IndexState {
 /// In-memory full-text search index. See module docs for the concurrency
 /// model and visibility contract.
 pub struct FtsMemIndex {
-    field_id: i32,
+    field_id: FieldId,
     column: String,
     params: InvertedIndexParams,
     resolved_field: OnceLock<ResolvedFtsField>,
@@ -1485,7 +1485,7 @@ impl QueryLocalFtsStats {
 impl QueryLocalFtsIndex {
     #[cfg(test)]
     pub(crate) fn try_with_params(
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column_name: String,
         params: InvertedIndexParams,
     ) -> Result<Self> {
@@ -1500,7 +1500,7 @@ impl QueryLocalFtsIndex {
     }
 
     pub(crate) fn try_with_loaded_tokenizer(
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column_name: String,
         params: InvertedIndexParams,
         tokenizer: Box<dyn LanceTokenizer>,
@@ -1604,7 +1604,7 @@ impl std::fmt::Debug for FtsMemIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let st = self.state.load();
         f.debug_struct("FtsMemIndex")
-            .field("field_id", &self.field_id)
+            .field("field_id", &self.field_id.get())
             .field("column", &self.column_name())
             .field("doc_count", &self.doc_count())
             .field("partitions", &st.partitions.len())
@@ -1713,19 +1713,23 @@ impl FtsMemIndex {
     const MERGE_FACTOR: usize = 8;
 
     /// Create a new FTS index for the given field with default parameters.
-    pub fn new(field_id: i32, column_name: String) -> Self {
+    pub fn new(field_id: impl Into<FieldId>, column_name: String) -> Self {
         Self::with_params(field_id, column_name, InvertedIndexParams::default())
     }
 
     /// Create a new FTS index with custom tokenizer parameters.
-    pub fn with_params(field_id: i32, column_name: String, params: InvertedIndexParams) -> Self {
+    pub fn with_params(
+        field_id: impl Into<FieldId>,
+        column_name: String,
+        params: InvertedIndexParams,
+    ) -> Self {
         Self::try_with_params(field_id, column_name, params)
             .expect("invalid MemWAL FTS index parameters")
     }
 
     /// Try to create a new FTS index with custom tokenizer parameters.
     pub fn try_with_params(
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column_name: String,
         params: InvertedIndexParams,
     ) -> Result<Self> {
@@ -1733,7 +1737,7 @@ impl FtsMemIndex {
     }
 
     fn try_with_params_and_maintenance(
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column_name: String,
         params: InvertedIndexParams,
         background_maintenance: bool,
@@ -1750,7 +1754,7 @@ impl FtsMemIndex {
     }
 
     fn with_tokenizer_pool_and_maintenance(
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column_name: String,
         params: InvertedIndexParams,
         pool: TokenizerPool,
@@ -1758,7 +1762,7 @@ impl FtsMemIndex {
     ) -> Self {
         let writer_tokenizer = pool.template.box_clone();
         Self {
-            field_id,
+            field_id: field_id.into(),
             column: column_name,
             params,
             resolved_field: OnceLock::new(),
@@ -1772,7 +1776,7 @@ impl FtsMemIndex {
     }
 
     pub(crate) fn try_with_resolved_field(
-        field_id: i32,
+        field_id: FieldId,
         column_name: String,
         params: InvertedIndexParams,
         resolved_field: ResolvedFtsField,
@@ -1793,7 +1797,7 @@ impl FtsMemIndex {
         self
     }
 
-    pub fn field_id(&self) -> i32 {
+    pub fn field_id(&self) -> FieldId {
         self.field_id
     }
 
@@ -5944,9 +5948,11 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
                 params.params.clone(),
                 resolved.clone(),
             )?,
-            None => {
-                FtsMemIndex::try_with_params(field_id, column.to_string(), params.params.clone())?
-            }
+            None => FtsMemIndex::try_with_params(
+                field_id.get(),
+                column.to_string(),
+                params.params.clone(),
+            )?,
         };
         Ok(Arc::new(index))
     }
@@ -6019,14 +6025,18 @@ impl PartialEq for FtsParams {
 
 impl MemIndexSpec {
     /// A full-text index over one column, with default parameters.
-    pub fn fts(name: impl Into<String>, field_id: i32, column: impl Into<String>) -> Self {
+    pub fn fts(
+        name: impl Into<String>,
+        field_id: impl Into<FieldId>,
+        column: impl Into<String>,
+    ) -> Self {
         Self::fts_with_params(name, field_id, column, Default::default())
     }
 
     /// A full-text index over one column.
     pub fn fts_with_params(
         name: impl Into<String>,
-        field_id: i32,
+        field_id: impl Into<FieldId>,
         column: impl Into<String>,
         params: InvertedIndexParams,
     ) -> Self {
@@ -6066,7 +6076,7 @@ mod tests {
     /// A position-enabled index — required for phrase search. The default
     /// `InvertedIndexParams` (`with_position = false`) indexes no positions, so
     /// phrase tests must opt in, mirroring the on-disk / Lucene contract.
-    fn position_index(field_id: i32, column: &str) -> FtsMemIndex {
+    fn position_index(field_id: impl Into<FieldId>, column: &str) -> FtsMemIndex {
         FtsMemIndex::with_params(
             field_id,
             column.to_string(),

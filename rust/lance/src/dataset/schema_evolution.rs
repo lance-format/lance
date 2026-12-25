@@ -37,7 +37,7 @@ use lance_arrow::{
 };
 use lance_core::ROW_ID;
 use lance_core::datatypes::{
-    BlobHandling, Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
+    BlobHandling, Field, FieldId, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
     format_field_path_minimal,
 };
@@ -1001,7 +1001,7 @@ fn checkpoint_context(
         "transaction_file": dataset.manifest.transaction_file,
         "base_paths": base_paths,
         "schemas": schemas,
-        "max_field_id": dataset.manifest.max_field_id(),
+        "max_field_id": dataset.manifest.max_field_id().get(),
         "fragment": source,
         "read_columns": read_columns,
         "batch_size": batch_size,
@@ -1319,7 +1319,8 @@ async fn add_columns_impl(
             let legacy_blob_ids = schema
                 .fields_pre_order()
                 .filter(|field| field.is_blob() && !field.is_blob_v2())
-                .filter_map(|field| u32::try_from(field.id).ok())
+                .map(|field| field.id)
+                .filter(|id| id.is_schema())
                 .collect::<HashSet<_>>();
             if legacy_blob_ids.is_empty() {
                 BlobHandling::BlobsDescriptions
@@ -1694,9 +1695,9 @@ async fn add_columns_from_stream(
 /// shape a `listelement` index writes, `[list_col, key_child]`), narrowing is
 /// inferred from that shape so an unindexed sibling under the container can
 /// still be cast. Covering fields always protect their full subtrees.
-fn cast_affects_index(cast_field_id: i32, index: &IndexMetadata, schema: &Schema) -> bool {
+fn cast_affects_index(cast_field_id: FieldId, index: &IndexMetadata, schema: &Schema) -> bool {
     let keyed = index.keyed_fields();
-    let is_narrowed = |id: i32| {
+    let is_narrowed = |id: FieldId| {
         keyed.iter().any(|&other| {
             other != id
                 && schema
@@ -1704,7 +1705,7 @@ fn cast_affects_index(cast_field_id: i32, index: &IndexMetadata, schema: &Schema
                     .is_some_and(|ancestry| ancestry.iter().any(|field| field.id == id))
         })
     };
-    let dependencies: Vec<i32> = keyed
+    let dependencies: Vec<FieldId> = keyed
         .iter()
         .copied()
         .filter(|&id| !is_narrowed(id))
@@ -1764,7 +1765,7 @@ pub(super) async fn alter_columns(
         // Validate referenced columns exist and enforce NOT NULL when tightening
         // a column from nullable to non-nullable.
         let mut new_schema = dataset.schema().clone();
-        let mut next_field_id = i64::from(dataset.manifest.max_field_id()) + 1;
+        let mut next_field_id = i64::from(dataset.manifest.max_field_id().get()) + 1;
         let fallback_version = dataset.manifest.data_storage_format.lance_file_format();
 
         for alteration in alterations {
@@ -4747,7 +4748,7 @@ mod test {
         let mut checkpointed_fragment = original_fragments[0].metadata().clone();
         checkpointed_fragment.files.push(DataFile::new(
             "checkpointed.lance",
-            vec![dataset.manifest.max_field_id() + 1],
+            vec![FieldId::from(dataset.manifest.max_field_id().get() + 1)],
             vec![0],
             ConcreteFileVersion::V2_2,
             NonZero::new(17),
@@ -9532,7 +9533,7 @@ mod test {
         .await?;
         dataset.migrate_to_non_reusable_field_ids().await?;
         assert!(dataset.manifest.uses_non_reusable_field_ids());
-        assert_eq!(dataset.manifest.max_field_id(), 0);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(0));
 
         // Test we can add 1 column, drop it, then add another column. Validate
         // the field ids are as expected.
@@ -9543,10 +9544,10 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(1));
 
         dataset.drop_columns(&["x"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 1);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(1));
 
         dataset
             .add_columns(
@@ -9555,7 +9556,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(2));
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_data = RecordBatch::try_new(
@@ -9567,7 +9568,7 @@ mod test {
         )?;
         assert_eq!(data, expected_data);
         dataset.drop_columns(&["y"]).await?;
-        assert_eq!(dataset.manifest.max_field_id(), 2);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(2));
 
         // Test we can add 2 columns, drop 1, then add another column. Validate
         // the field ids are as expected.
@@ -9581,12 +9582,12 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(4));
 
         dataset.drop_columns(&["b"]).await?;
         // Even though we dropped a column, we still have the fragment with a and
         // b. So it should still act as if that field id is still in play.
-        assert_eq!(dataset.manifest.max_field_id(), 4);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(4));
 
         dataset
             .add_columns(
@@ -9595,7 +9596,7 @@ mod test {
                 None,
             )
             .await?;
-        assert_eq!(dataset.manifest.max_field_id(), 5);
+        assert_eq!(dataset.manifest.max_field_id(), FieldId::from(5));
 
         let data = dataset.scan().try_into_batch().await?;
         let expected_schema = Arc::new(ArrowSchema::new(vec![

@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -416,11 +416,35 @@ impl TryFrom<pb::ShardManifest> for ShardManifest {
     }
 }
 
+/// Serde helper keeping field ids numeric in serialized sharding specs.
+mod field_id_vec {
+    use lance_core::datatypes::FieldId;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        ids: &[FieldId],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        ids.iter()
+            .map(|id| id.get())
+            .collect::<Vec<_>>()
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<FieldId>, D::Error> {
+        Vec::<i32>::deserialize(deserializer)
+            .map(|ids| ids.into_iter().map(FieldId::from).collect())
+    }
+}
+
 /// Sharding field definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, DeepSizeOf)]
 pub struct ShardingField {
     pub field_id: String,
-    pub source_ids: Vec<i32>,
+    #[serde(with = "field_id_vec")]
+    pub source_ids: Vec<FieldId>,
     pub transform: Option<String>,
     pub expression: Option<String>,
     pub result_type: String,
@@ -431,7 +455,7 @@ impl From<&ShardingField> for pb::ShardingField {
     fn from(rf: &ShardingField) -> Self {
         Self {
             field_id: rf.field_id.clone(),
-            source_ids: rf.source_ids.clone(),
+            source_ids: rf.source_ids.iter().map(|id| id.get()).collect(),
             transform: rf.transform.clone(),
             expression: rf.expression.clone(),
             result_type: rf.result_type.clone(),
@@ -444,7 +468,7 @@ impl From<pb::ShardingField> for ShardingField {
     fn from(rf: pb::ShardingField) -> Self {
         Self {
             field_id: rf.field_id,
-            source_ids: rf.source_ids,
+            source_ids: rf.source_ids.into_iter().map(FieldId::from).collect(),
             transform: rf.transform,
             expression: rf.expression,
             result_type: rf.result_type,
@@ -944,6 +968,31 @@ pub fn check_schema_change(
 mod tests {
     use super::*;
 
+    /// Sharding source field ids stay numeric in both serialized forms, so
+    /// existing mem-wal metadata keeps its JSON and protobuf shape.
+    #[test]
+    fn sharding_source_ids_stay_numeric() {
+        let field = ShardingField {
+            field_id: "bucket".to_string(),
+            source_ids: vec![FieldId::from(3), FieldId::from(-3)],
+            transform: Some("identity".to_string()),
+            expression: None,
+            result_type: "int32".to_string(),
+            parameters: HashMap::new(),
+        };
+
+        let json = serde_json::to_value(&field).unwrap();
+        assert_eq!(json["source_ids"], serde_json::json!([3, -3]));
+        assert_eq!(
+            serde_json::from_value::<ShardingField>(json).unwrap(),
+            field
+        );
+
+        let proto = pb::ShardingField::from(&field);
+        assert_eq!(proto.source_ids, vec![3, -3]);
+        assert_eq!(ShardingField::from(proto), field);
+    }
+
     /// An SSTable written before the size fields existed decodes as
     /// unmeasured, not as zero. A reader that saw zero would treat a full
     /// generation as costing nothing.
@@ -1036,7 +1085,7 @@ mod tests {
             spec_id: 1,
             fields: vec![ShardingField {
                 field_id: "f1".to_string(),
-                source_ids: vec![0],
+                source_ids: vec![FieldId::from(0)],
                 transform: Some("identity".to_string()),
                 expression: None,
                 result_type: "int32".to_string(),

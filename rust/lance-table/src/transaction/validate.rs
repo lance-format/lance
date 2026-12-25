@@ -12,7 +12,7 @@ use crate::io::deletion::relative_deletion_file_path;
 use crate::transaction::action::Action;
 use crate::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
 use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_META_KEY};
-use lance_core::datatypes::{Field, Schema};
+use lance_core::datatypes::{Field, FieldId, Schema};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use std::collections::{HashMap, HashSet};
@@ -189,7 +189,7 @@ fn canonicalize_merge_replacements(
     let field_id_remap = original
         .fields_pre_order()
         .zip(schema.fields_pre_order())
-        .filter(|(original, _)| original.id >= 0)
+        .filter(|(original, _)| original.id.get() >= 0)
         .map(|(original, canonical)| (original.id, canonical.id))
         .collect();
     remap_fragment_field_ids(fragments, &field_id_remap, retained_files);
@@ -199,7 +199,7 @@ fn canonicalize_merge_replacements(
 fn clear_replaced_and_new_field_ids(
     field: &mut Field,
     base_schema: &Schema,
-    replaced_field_ids: &HashSet<i32>,
+    replaced_field_ids: &HashSet<FieldId>,
 ) {
     if base_schema.field_by_id(field.id).is_none() || replaced_field_ids.contains(&field.id) {
         clear_field_ids(field);
@@ -213,7 +213,13 @@ fn clear_replaced_and_new_field_ids(
 fn canonicalize_raw_project_schema(manifest: &Manifest, schema: &mut Schema) -> Result<()> {
     let mut unmatched_fields = Vec::new();
     for field in &mut schema.fields {
-        if !canonicalize_field(field, -1, &manifest.schema, None, Some(&manifest.schema)) {
+        if !canonicalize_field(
+            field,
+            FieldId::UNASSIGNED,
+            &manifest.schema,
+            None,
+            Some(&manifest.schema),
+        ) {
             unmatched_fields.push(field.name.clone());
         }
     }
@@ -272,11 +278,11 @@ fn resolve_append_staged_field_ids(
         .map(|field| (field.id, field.id))
         .collect::<HashMap<_, _>>();
 
-    let explains = |fragment: &Fragment, ids: &HashMap<i32, i32>| {
+    let explains = |fragment: &Fragment, ids: &HashMap<FieldId, FieldId>| {
         fragment.referenced_lance_files().all(|file| {
             // Positional IDs ascend in schema order.
-            let mut previous = -1;
-            file.fields.iter().filter(|id| **id >= 0).all(|id| {
+            let mut previous = FieldId::UNASSIGNED;
+            file.fields.iter().filter(|id| id.is_schema()).all(|id| {
                 ids.get(id)
                     .is_some_and(|&position| std::mem::replace(&mut previous, position) < position)
             })
@@ -287,7 +293,7 @@ fn resolve_append_staged_field_ids(
         let field_ids = fragment
             .referenced_lance_files()
             .flat_map(|file| file.fields.iter().copied())
-            .filter(|id| *id >= 0)
+            .filter(|id| id.is_schema())
             .collect::<HashSet<_>>();
         let changes_ids = field_ids.iter().any(|id| {
             table_to_positional
@@ -338,7 +344,7 @@ fn check_renumbered_files_readable(
     fragment: &Fragment,
     table_schema: &Schema,
     schema: &Schema,
-    table_to_positional: &HashMap<i32, i32>,
+    table_to_positional: &HashMap<FieldId, FieldId>,
 ) -> Result<()> {
     let reject = |reason: String| {
         Err(Error::invalid_input(format!(
@@ -349,7 +355,7 @@ fn check_renumbered_files_readable(
         )))
     };
     for file in fragment.referenced_lance_files() {
-        let ids = file.fields.iter().filter(|id| **id >= 0);
+        let ids = file.fields.iter().filter(|id| id.is_schema());
         for id in ids.clone() {
             let (Some(before), Some(after)) = (
                 table_schema.field_by_id(*id),
@@ -368,7 +374,8 @@ fn check_renumbered_files_readable(
             }
         }
         if matches!(file.file_version(), Ok(ConcreteFileVersion::V1)) {
-            let mut shifts = ids.filter_map(|id| table_to_positional.get(id).map(|new| new - id));
+            let mut shifts =
+                ids.filter_map(|id| table_to_positional.get(id).map(|new| new.get() - id.get()));
             if let Some(shift) = shifts.next()
                 && shifts.any(|other| other != shift)
             {
@@ -384,7 +391,11 @@ fn check_renumbered_files_readable(
 }
 
 /// Record the ID in `field` for each ID in `table_field`, matching children by name.
-fn match_field_ids_by_name(table_field: &Field, field: &Field, ids: &mut HashMap<i32, i32>) {
+fn match_field_ids_by_name(
+    table_field: &Field,
+    field: &Field,
+    ids: &mut HashMap<FieldId, FieldId>,
+) {
     let both_blobs = (table_field.is_blob() || table_field.is_blob_v2())
         && (field.is_blob() || field.is_blob_v2());
     if table_field.logical_type != field.logical_type && !both_blobs {
@@ -403,7 +414,7 @@ fn canonicalize_schema(
     schema: &mut Schema,
     matching_schema: Option<&Schema>,
     remap_raw_source_ids: bool,
-) -> Result<HashMap<i32, i32>> {
+) -> Result<HashMap<FieldId, FieldId>> {
     let mut original = schema.clone();
     if remap_raw_source_ids {
         original.try_set_field_id(None)?;
@@ -412,7 +423,7 @@ fn canonicalize_schema(
     let max_existing_id = manifest.map(Manifest::max_field_id);
     if let Some(matching_schema) = matching_schema {
         for field in &mut schema.fields {
-            canonicalize_field(field, -1, matching_schema, None, None);
+            canonicalize_field(field, FieldId::UNASSIGNED, matching_schema, None, None);
         }
         schema.try_set_field_id(max_existing_id)?;
     } else {
@@ -424,14 +435,14 @@ fn canonicalize_schema(
     Ok(original
         .fields_pre_order()
         .zip(schema.fields_pre_order())
-        .filter(|(original, _)| original.id >= 0)
+        .filter(|(original, _)| original.id.get() >= 0)
         .map(|(original, canonical)| (original.id, canonical.id))
         .collect())
 }
 
 fn canonicalize_field(
     field: &mut Field,
-    parent_id: i32,
+    parent_id: FieldId,
     base_schema: &Schema,
     base_parent: Option<&Field>,
     identity_schema: Option<&Schema>,
@@ -445,11 +456,11 @@ fn canonicalize_field(
     };
     let allow_id_binding =
         identity_schema.is_some_and(|schema| schema.field_by_id(field.id).is_some());
-    let by_id = (allow_id_binding && field.id >= 0)
+    let by_id = (allow_id_binding && field.id.get() >= 0)
         .then(|| base_schema.field_by_id(field.id))
         .flatten()
         .filter(|base| base.parent_id == parent_id);
-    let base_field = if allow_id_binding && field.id >= 0 {
+    let base_field = if allow_id_binding && field.id.get() >= 0 {
         by_id
             .filter(|base| base.logical_type == field.logical_type)
             .or_else(|| same_name.filter(|base| base.logical_type == field.logical_type))
@@ -480,8 +491,8 @@ fn canonicalize_field(
 }
 
 fn clear_field_ids(field: &mut Field) {
-    field.id = -1;
-    field.parent_id = -1;
+    field.id = FieldId::UNASSIGNED;
+    field.parent_id = FieldId::UNASSIGNED;
     for child in &mut field.children {
         clear_field_ids(child);
     }
@@ -489,7 +500,7 @@ fn clear_field_ids(field: &mut Field) {
 
 fn resolve_fragment_field_ids(
     fragments: &mut [Fragment],
-    field_id_remap: &HashMap<i32, i32>,
+    field_id_remap: &HashMap<FieldId, FieldId>,
     retained_files: &HashSet<DataFileIdentity>,
     schema: &Schema,
 ) -> Result<()> {
@@ -503,7 +514,7 @@ fn resolve_fragment_field_ids(
             .referenced_lance_files()
             .filter(|file| !retained_files.contains(&(file.base_id, file.path.clone())))
             .flat_map(|file| file.fields.iter().copied())
-            .filter(|field_id| *field_id >= 0)
+            .filter(|field_id| field_id.get() >= 0)
             .collect::<HashSet<_>>();
         let canonical_source = fragment_field_ids
             .iter()
@@ -542,7 +553,7 @@ fn resolve_fragment_field_ids(
 
 fn remap_fragment_field_ids(
     fragments: &mut [Fragment],
-    field_id_remap: &HashMap<i32, i32>,
+    field_id_remap: &HashMap<FieldId, FieldId>,
     retained_files: &HashSet<DataFileIdentity>,
 ) {
     for fragment in fragments {
@@ -711,7 +722,7 @@ pub fn validate_non_reusable_field_id_transition(
         .flat_map(|fragment| fragment.referenced_lance_files())
         .flat_map(|file| file.fields.iter())
         .copied()
-        .filter(|field_id| *field_id >= 0)
+        .filter(|field_id| field_id.get() >= 0)
     {
         if matches!(operation, Operation::Overwrite { .. })
             && !successor_schema_ids.contains(&field_id)
@@ -879,8 +890,8 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
     //     column_index = -1), and obsolete/retained ids are dropped.
     // A required leaf must therefore have its own id physically present, and a
     // required container must have some id from its subtree present.
-    fn subtree_has_present(field: &Field, present: &HashSet<i32>) -> bool {
-        (field.id >= 0 && present.contains(&field.id))
+    fn subtree_has_present(field: &Field, present: &HashSet<FieldId>) -> bool {
+        (field.id.get() >= 0 && present.contains(&field.id))
             || field
                 .children
                 .iter()
@@ -895,13 +906,13 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
     fn check(
         fields: &[Field],
         required_path: bool,
-        present: &HashSet<i32>,
+        present: &HashSet<FieldId>,
         fragment: &Fragment,
     ) -> Result<()> {
         for field in fields {
             let required = required_path && !field.nullable;
             if field.children.is_empty() {
-                if required && field.id >= 0 && !present.contains(&field.id) {
+                if required && field.id.get() >= 0 && !present.contains(&field.id) {
                     return Err(missing(field, fragment));
                 }
             } else {
@@ -925,7 +936,7 @@ pub fn schema_fragments_modern_valid(schema: &Schema, fragments: &[Fragment]) ->
     }
 
     for fragment in fragments {
-        let mut present: HashSet<i32> = HashSet::new();
+        let mut present: HashSet<FieldId> = HashSet::new();
         for data_file in &fragment.files {
             // validate that each data file at least contains one field.
             if data_file.fields.is_empty() {
@@ -1146,8 +1157,8 @@ fn merge_schema_valid(
             .into_iter()
             .rev()
             .nth(1);
-        let prior_parent_id = prior_parent.map_or(-1, |parent| parent.id);
-        let new_parent_id = new_parent.map_or(-1, |parent| parent.id);
+        let prior_parent_id = prior_parent.map_or(FieldId::UNASSIGNED, |parent| parent.id);
+        let new_parent_id = new_parent.map_or(FieldId::UNASSIGNED, |parent| parent.id);
         if prior_field.parent_id != prior_parent_id || field.parent_id != new_parent_id {
             return Err(Error::invalid_input(format!(
                 "Merge operation has inconsistent parent ids for field id {} (\"{}\"): \
@@ -1197,7 +1208,7 @@ fn merge_schema_valid(
     let max_field_id = manifest.max_field_id();
     for field in new_schema.fields_pre_order() {
         if prior_schema.field_by_id(field.id).is_none() && field.id <= max_field_id {
-            let next_id_msg = match max_field_id.checked_add(1) {
+            let next_id_msg = match max_field_id.get().checked_add(1) {
                 Some(next_id) => format!("New fields must use ids of at least {}.", next_id),
                 None => {
                     "No further field id can be allocated because ids are exhausted.".to_string()
@@ -1245,7 +1256,7 @@ fn merge_schema_valid(
     Ok(())
 }
 
-fn file_materializes_field(file_field_ids: &[i32], field: &Field) -> bool {
+fn file_materializes_field(file_field_ids: &[FieldId], field: &Field) -> bool {
     file_field_ids.contains(&field.id)
         || field
             .children
@@ -1401,7 +1412,9 @@ mod tests {
     };
     use arrow_array::StringArray;
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
-    use lance_core::datatypes::{Field as LanceCoreField, LogicalType, Schema as LanceSchema};
+    use lance_core::datatypes::{
+        Field as LanceCoreField, FieldId, LogicalType, Schema as LanceSchema,
+    };
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::collections::HashMap;
@@ -1547,9 +1560,11 @@ mod tests {
 
     fn fragment_with_file_fields(id: u64, path: &str, fields: Vec<i32>) -> Fragment {
         let mut fragment = Fragment::new(id);
-        fragment
-            .files
-            .push(DataFile::new_legacy_from_fields(path, fields, None));
+        fragment.files.push(DataFile::new_legacy_from_fields(
+            path,
+            fields.into_iter().map(FieldId::from).collect(),
+            None,
+        ));
         fragment
     }
 
@@ -1575,7 +1590,7 @@ mod tests {
         // non-nullable "c" -> commit must be rejected.
         let missing = DataFile::new(
             "f.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -1593,7 +1608,7 @@ mod tests {
         // Storing both columns is accepted.
         let full = DataFile::new(
             "f.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -1616,7 +1631,7 @@ mod tests {
         // Omitting a nullable column is the subschema-insert contract (#3041).
         let file = DataFile::new(
             "f.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
@@ -1710,7 +1725,14 @@ mod tests {
         let mut partial = Fragment::new(3);
         partial.files = file_fields
             .iter()
-            .map(|fields| make_file(&schema.project_by_ids(fields, false)))
+            .map(|fields| {
+                let ids = fields
+                    .iter()
+                    .copied()
+                    .map(FieldId::from)
+                    .collect::<Vec<_>>();
+                make_file(&schema.project_by_ids(&ids, false))
+            })
             .collect();
         let outputs = vec![complete(2), partial];
         let operation = if rewrite {
@@ -1761,7 +1783,7 @@ mod tests {
                 lance_file::versions::data_file_columns(version, file_schema);
             DataFile::new("data.lance", fields, column_indices, version, None, None)
         };
-        let validate_subset = |schema: &LanceSchema, ids: &[i32]| {
+        let validate_subset = |schema: &LanceSchema, ids: &[FieldId]| {
             let mut fragment = Fragment::new(1);
             fragment
                 .files
@@ -1987,7 +2009,14 @@ mod tests {
         // The file stores id, the struct header, and p.y -- but NOT required p.x.
         // A bare structural header (V2.0) or retained id (V2.1 column_index=-1)
         // must not count as coverage of its children.
-        let file = DataFile::new("partial.lance", vec![0, 1, 3], columns, version, None, None);
+        let file = DataFile::new(
+            "partial.lance",
+            vec![FieldId::from(0), FieldId::from(1), FieldId::from(3)],
+            columns,
+            version,
+            None,
+            None,
+        );
         assert!(!schema.fields[1].is_packed_struct());
         assert!(file.schema(&schema).field_by_id(2).is_none());
         let mut fragment = Fragment::new(0);
@@ -2024,7 +2053,7 @@ mod tests {
         // physical data and must be rejected.
         let file = DataFile::new(
             "retained.lance",
-            vec![0, 1, 99],
+            vec![FieldId::from(0), FieldId::from(1), FieldId::from(99)],
             vec![0, -1, 1],
             ConcreteFileVersion::V2_1,
             None,
@@ -2049,11 +2078,11 @@ mod tests {
     #[test]
     fn non_reusable_field_ids_allow_reserved_ids_above_high_water_mark() {
         let mut manifest = activated_manifest();
-        manifest.max_allocated_field_id = Some(5);
+        manifest.max_allocated_field_id = Some(FieldId::from(5));
         let mut schema = manifest.schema.clone();
         let mut new_field =
             LanceCoreField::try_from(&ArrowField::new("b", DataType::Int32, true)).unwrap();
-        new_field.id = 6;
+        new_field.id = FieldId::from(6);
         schema.fields.push(new_field);
         let valid = Operation::Project {
             schema: schema.clone(),
@@ -2061,14 +2090,14 @@ mod tests {
         };
         validate_operation(Some(&manifest), &valid).unwrap();
 
-        schema.fields.last_mut().unwrap().id = 7;
+        schema.fields.last_mut().unwrap().id = FieldId::from(7);
         let reserved = Operation::Project {
             schema: schema.clone(),
             preserves_nullability: true,
         };
         validate_operation(Some(&manifest), &reserved).unwrap();
 
-        schema.fields.last_mut().unwrap().id = 5;
+        schema.fields.last_mut().unwrap().id = FieldId::from(5);
         let reused = Operation::Project {
             schema,
             preserves_nullability: true,
@@ -2124,7 +2153,7 @@ mod tests {
     #[test]
     fn resolve_new_table_overwrite_keeps_supplied_field_ids() {
         let mut schema = one_field_schema();
-        schema.fields[0].id = 5;
+        schema.fields[0].id = FieldId::from(5);
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment_with_file_fields(0, "new.lance", vec![5])],
             schema,
@@ -2140,15 +2169,15 @@ mod tests {
         else {
             unreachable!();
         };
-        assert_eq!(schema.fields[0].id, 5);
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[5]);
+        assert_eq!(schema.fields[0].id.get(), 5);
+        assert_eq!(fragments[0].files[0].fields.as_ref(), &[FieldId::from(5)]);
     }
 
     #[test]
     fn canonicalize_overwrite_remaps_hostile_arrow_field_ids() {
         let manifest = activated_manifest();
         let mut schema = one_field_schema();
-        schema.fields[0].id = i32::MAX;
+        schema.fields[0].id = FieldId::from(i32::MAX);
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment_with_file_fields(0, "new.lance", vec![i32::MAX])],
             schema,
@@ -2164,8 +2193,8 @@ mod tests {
         else {
             unreachable!();
         };
-        assert_eq!(schema.fields[0].id, 1);
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[1]);
+        assert_eq!(schema.fields[0].id.get(), 1);
+        assert_eq!(fragments[0].files[0].fields.as_ref(), &[FieldId::from(1)]);
     }
 
     #[rstest::rstest]
@@ -2173,7 +2202,7 @@ mod tests {
     #[case::exhausted(i32::MAX)]
     fn overwrite_cannot_keep_existing_ids_to_avoid_exhaustion(#[case] max_id: i32) {
         let mut manifest = activated_manifest();
-        manifest.max_allocated_field_id = Some(max_id);
+        manifest.max_allocated_field_id = Some(FieldId::from(max_id));
         let mut operation = Operation::Overwrite {
             schema: manifest.schema.clone(),
             fragments: vec![],
@@ -2190,7 +2219,7 @@ mod tests {
             let Operation::Overwrite { schema, .. } = operation else {
                 unreachable!();
             };
-            assert_eq!(schema.fields[0].id, i32::MAX);
+            assert_eq!(schema.fields[0].id.get(), i32::MAX);
         }
     }
 
@@ -2206,7 +2235,7 @@ mod tests {
     fn table_with_columns(columns: &[(&str, i32)], non_reusable: bool) -> Manifest {
         let mut schema = int_schema(&columns.iter().map(|(name, _)| *name).collect::<Vec<_>>());
         for (field, (_, id)) in schema.fields.iter_mut().zip(columns) {
-            field.id = *id;
+            field.id = FieldId::from(*id);
         }
         let ids = columns.iter().map(|(_, id)| *id).collect();
         let mut manifest = manifest_with_file_fields(schema, ids);
@@ -2242,7 +2271,12 @@ mod tests {
         else {
             unreachable!();
         };
-        Ok((schema, fragments[0].files[0].fields.to_vec()))
+        let fields = fragments[0].files[0]
+            .fields
+            .iter()
+            .map(|id| id.get())
+            .collect();
+        Ok((schema, fields))
     }
 
     /// Fragments staged in append mode carry the table's IDs. Each stored
@@ -2261,7 +2295,7 @@ mod tests {
         let manifest = table_with_columns(table, non_reusable);
         let staged = columns
             .iter()
-            .map(|column| manifest.schema.field(column).unwrap().id)
+            .map(|column| manifest.schema.field(column).unwrap().id.get())
             .collect();
 
         let (schema, file_fields) =
@@ -2340,7 +2374,7 @@ mod tests {
     fn canonicalize_overwrite_remaps_standalone_fragment_field_ids() {
         let manifest = activated_manifest();
         let mut schema = one_field_schema();
-        schema.fields[0].id = -1;
+        schema.fields[0].id = FieldId::from(-1);
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment_with_file_fields(0, "new.lance", vec![0])],
             schema,
@@ -2356,8 +2390,8 @@ mod tests {
         else {
             unreachable!();
         };
-        assert_eq!(schema.fields[0].id, 1);
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[1]);
+        assert_eq!(schema.fields[0].id.get(), 1);
+        assert_eq!(fragments[0].files[0].fields.as_ref(), &[FieldId::from(1)]);
     }
 
     #[rstest::rstest]
@@ -2367,7 +2401,7 @@ mod tests {
         let read = activated_manifest();
         let mut staged = read.schema.clone();
         let mut new_field = Field::new_arrow("new_column", DataType::Int32, true).unwrap();
-        new_field.id = 1;
+        new_field.id = FieldId::from(1);
         staged.fields.push(new_field.clone());
         let mut latest_schema = read.schema.clone();
         if replace {
@@ -2375,7 +2409,11 @@ mod tests {
         }
         new_field.name = "concurrent_column".to_string();
         latest_schema.fields.push(new_field);
-        let latest_ids = latest_schema.field_ids().into_iter().collect();
+        let latest_ids = latest_schema
+            .field_ids()
+            .into_iter()
+            .map(i32::from)
+            .collect();
         let mut latest = manifest_with_file_fields(latest_schema, latest_ids);
         latest.activate_non_reusable_field_ids();
         let mut operation = Operation::Overwrite {
@@ -2399,11 +2437,14 @@ mod tests {
             schema
                 .fields
                 .iter()
-                .map(|field| field.id)
+                .map(|field| field.id.get())
                 .collect::<Vec<_>>(),
             vec![2, 3]
         );
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[2, 3]);
+        assert_eq!(
+            fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(2), FieldId::from(3)]
+        );
         assert_eq!(schema.fields[1].name, "new_column");
     }
 
@@ -2436,8 +2477,8 @@ mod tests {
         let Operation::Overwrite { schema, .. } = operation else {
             unreachable!();
         };
-        assert_eq!(schema.field("b").unwrap().id, 2);
-        assert_eq!(schema.field("a").unwrap().id, 3);
+        assert_eq!(schema.field("b").unwrap().id.get(), 2);
+        assert_eq!(schema.field("a").unwrap().id.get(), 3);
         assert_eq!(schema.metadata.get("source").unwrap(), "user metadata");
     }
 
@@ -2453,8 +2494,8 @@ mod tests {
             ArrowField::new("c", DataType::Int32, true),
         ]))
         .unwrap();
-        schema.fields[0].id = input_ids[0];
-        schema.fields[1].id = input_ids[1];
+        schema.fields[0].id = FieldId::from(input_ids[0]);
+        schema.fields[1].id = FieldId::from(input_ids[1]);
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment_with_file_fields(0, "new.lance", vec![1, 2])],
             schema,
@@ -2473,11 +2514,14 @@ mod tests {
         assert_eq!(
             schema
                 .fields_pre_order()
-                .map(|field| field.id)
+                .map(|field| field.id.get())
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[1, 2]);
+        assert_eq!(
+            fragments[0].files[0].fields.as_ref(),
+            &[FieldId::from(1), FieldId::from(2)]
+        );
     }
 
     #[test]
@@ -2489,12 +2533,14 @@ mod tests {
         ]))
         .unwrap();
         for field in &mut schema.fields {
-            field.id = -1;
+            field.id = FieldId::from(-1);
         }
         let mut fragment = fragment_with_file_fields(0, "b.lance", vec![0]);
-        fragment
-            .files
-            .push(DataFile::new_legacy_from_fields("c.lance", vec![1], None));
+        fragment.files.push(DataFile::new_legacy_from_fields(
+            "c.lance",
+            [1].map(FieldId::from).to_vec(),
+            None,
+        ));
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment],
             schema,
@@ -2513,12 +2559,12 @@ mod tests {
         assert_eq!(
             schema
                 .fields_pre_order()
-                .map(|field| field.id)
+                .map(|field| field.id.get())
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[1]);
-        assert_eq!(fragments[0].files[1].fields.as_ref(), &[2]);
+        assert_eq!(fragments[0].files[0].fields.as_ref(), &[FieldId::from(1)]);
+        assert_eq!(fragments[0].files[1].fields.as_ref(), &[FieldId::from(2)]);
     }
 
     /// The files already use the replacement IDs (`b`=1, `c`=2) but the schema
@@ -2531,8 +2577,8 @@ mod tests {
             ArrowField::new("c", DataType::Int32, true),
         ]))
         .unwrap();
-        schema.fields[0].id = 2;
-        schema.fields[1].id = 1;
+        schema.fields[0].id = FieldId::from(2);
+        schema.fields[1].id = FieldId::from(1);
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment_with_file_fields(0, "new.lance", vec![1, 2])],
             schema,
@@ -2554,8 +2600,8 @@ mod tests {
             ArrowField::new("c", DataType::Int32, true),
         ]))
         .unwrap();
-        schema.fields[0].id = 2;
-        schema.fields[1].id = 1;
+        schema.fields[0].id = FieldId::from(2);
+        schema.fields[1].id = FieldId::from(1);
         let mut operation = Operation::Overwrite {
             fragments: vec![fragment_with_file_fields(0, "new.lance", vec![2, 1])],
             schema,
@@ -2573,7 +2619,7 @@ mod tests {
         let manifest = activated_manifest();
         let mut schema = one_field_schema();
         schema.fields[0].name = "renamed".to_string();
-        schema.fields[0].id = -1;
+        schema.fields[0].id = FieldId::from(-1);
         let mut operation = Operation::Project {
             schema,
             preserves_nullability: true,
@@ -2600,14 +2646,14 @@ mod tests {
             unreachable!();
         };
         assert_eq!(schema.fields[0].name, "renamed");
-        assert_eq!(schema.fields[0].id, 0);
+        assert_eq!(schema.fields[0].id.get(), 0);
     }
 
     #[test]
     fn canonicalize_raw_arrow_schema_for_legacy_dataset() {
         let manifest = manifest_with_file_fields(one_field_schema(), vec![0]);
         let mut schema = one_field_schema();
-        schema.fields[0].id = -1;
+        schema.fields[0].id = FieldId::from(-1);
         let mut operation = Operation::Project {
             schema,
             preserves_nullability: true,
@@ -2618,7 +2664,7 @@ mod tests {
         let Operation::Project { schema, .. } = operation else {
             unreachable!();
         };
-        assert_eq!(schema.fields[0].id, 0);
+        assert_eq!(schema.fields[0].id.get(), 0);
         assert!(schema.metadata.is_empty());
     }
 
@@ -2645,9 +2691,9 @@ mod tests {
         else {
             unreachable!();
         };
-        assert_eq!(schema.fields[0].id, 0);
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[0]);
-        assert_eq!(fragments[1].files[0].fields.as_ref(), &[0]);
+        assert_eq!(schema.fields[0].id.get(), 0);
+        assert_eq!(fragments[0].files[0].fields.as_ref(), &[FieldId::from(0)]);
+        assert_eq!(fragments[1].files[0].fields.as_ref(), &[FieldId::from(0)]);
         validate_operation(
             Some(&manifest),
             &Operation::Merge {
@@ -2665,7 +2711,7 @@ mod tests {
         let mut merged_fragment = manifest.fragments[0].clone();
         merged_fragment.files.push(DataFile::new_legacy_from_fields(
             "replacement.lance",
-            vec![0],
+            [0].map(FieldId::from).to_vec(),
             None,
         ));
         let mut operation = Operation::Merge {
@@ -2682,9 +2728,9 @@ mod tests {
         else {
             unreachable!();
         };
-        assert_eq!(schema.fields[0].id, 1);
-        assert_eq!(fragments[0].files[0].fields.as_ref(), &[0]);
-        assert_eq!(fragments[0].files[1].fields.as_ref(), &[1]);
+        assert_eq!(schema.fields[0].id.get(), 1);
+        assert_eq!(fragments[0].files[0].fields.as_ref(), &[FieldId::from(0)]);
+        assert_eq!(fragments[0].files[1].fields.as_ref(), &[FieldId::from(1)]);
     }
 
     #[test]
@@ -2696,13 +2742,13 @@ mod tests {
             ArrowField::new("c", DataType::Int32, true),
         ]))
         .unwrap();
-        schema.fields[0].id = 0;
-        schema.fields[1].id = 2;
-        schema.fields[2].id = 1;
+        schema.fields[0].id = FieldId::from(0);
+        schema.fields[1].id = FieldId::from(2);
+        schema.fields[2].id = FieldId::from(1);
         let mut merged_fragment = manifest.fragments[0].clone();
         merged_fragment.files.push(DataFile::new_legacy_from_fields(
             "new.lance",
-            vec![1, 2],
+            [1, 2].map(FieldId::from).to_vec(),
             None,
         ));
         let mut operation = Operation::Merge {
@@ -2722,7 +2768,11 @@ mod tests {
         Arc::make_mut(&mut manifest.fragments)[0]
             .overlays
             .push(DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![7], None),
+                data_file: DataFile::new_legacy_from_fields(
+                    "overlay.lance",
+                    [7].map(FieldId::from).to_vec(),
+                    None,
+                ),
                 coverage: OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0_u32]))),
                 committed_version: 1,
             });
@@ -2768,7 +2818,7 @@ mod tests {
             manifest.schema.clone(),
             manifest.fragments.clone(),
         );
-        successor.max_allocated_field_id = Some(manifest.max_field_id() - 1);
+        successor.max_allocated_field_id = Some(FieldId::from(manifest.max_field_id().get() - 1));
         let operation = Operation::UpdateConfig {
             config_updates: None,
             table_metadata_updates: None,
@@ -2818,10 +2868,13 @@ mod tests {
         false
     )]
     #[case::rename(
-        Action::AlterField(AlterField::new(FieldRef::Committed(0)).with_name("renamed")),
+        Action::AlterField(AlterField::new(FieldRef::Committed(FieldId::from(0))).with_name("renamed")),
         true
     )]
-    #[case::drop_field(Action::DropField(DropField::new(FieldRef::Committed(0))), true)]
+    #[case::drop_field(
+        Action::DropField(DropField::new(FieldRef::Committed(FieldId::from(0)))),
+        true
+    )]
     #[case::data_only(
         Action::SetDeletionFile(
             SetDeletionFile::try_new_unchecked(
@@ -2938,7 +2991,7 @@ mod tests {
             fragment.files = vec![
                 DataFile::new(
                     format!("{prefix}-{id}.lance"),
-                    vec![0, 3],
+                    vec![FieldId::from(0), FieldId::from(3)],
                     vec![0, 1],
                     ConcreteFileVersion::V2_2,
                     None,
@@ -2946,7 +2999,7 @@ mod tests {
                 ),
                 DataFile::new(
                     format!("{prefix}-country-{id}.lance"),
-                    vec![4],
+                    vec![FieldId::from(4)],
                     vec![0],
                     ConcreteFileVersion::V2_2,
                     None,
@@ -2959,7 +3012,7 @@ mod tests {
         prior_fragments[1].overlays.push(DataOverlayFile {
             data_file: DataFile::new(
                 "old-overlay.lance",
-                vec![4],
+                vec![FieldId::from(4)],
                 vec![0],
                 ConcreteFileVersion::V2_2,
                 None,
@@ -2993,7 +3046,7 @@ mod tests {
         missing_struct[1].files.clear();
         missing_struct[1].files.push(DataFile::new(
             "id-only.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_2,
             None,
@@ -3114,7 +3167,11 @@ mod tests {
         let schema = one_field_schema();
         let mut prior_fragment = fragment_with_file_fields(0, "old.lance", vec![0]);
         prior_fragment.overlays.push(DataOverlayFile {
-            data_file: DataFile::new_legacy_from_fields("old-overlay.lance", vec![0], None),
+            data_file: DataFile::new_legacy_from_fields(
+                "old-overlay.lance",
+                [0].map(FieldId::from).to_vec(),
+                None,
+            ),
             coverage: OverlayCoverage::Shared(Arc::new(RoaringBitmap::from_iter([0_u32]))),
             committed_version: 1,
         });
@@ -3144,9 +3201,13 @@ mod tests {
         let schema = one_field_schema();
         let manifest = manifest_with_file_fields(schema.clone(), vec![0]);
         let mut rewritten_schema = schema;
-        rewritten_schema.fields[0].id = 1;
+        rewritten_schema.fields[0].id = FieldId::from(1);
         let mut rewritten = manifest.fragments[0].clone();
-        rewritten.files[0] = DataFile::new_legacy_from_fields("rewritten.lance", vec![1], None);
+        rewritten.files[0] = DataFile::new_legacy_from_fields(
+            "rewritten.lance",
+            [1].map(FieldId::from).to_vec(),
+            None,
+        );
         merge_schema_valid(&manifest, &rewritten_schema, &[rewritten]).unwrap();
     }
 
@@ -3175,8 +3236,8 @@ mod tests {
 
         // Renaming an ancestor must not hide an accidental remapping of its children.
         renamed.fields[0].children.swap(0, 1);
-        renamed.fields[0].children[0].id = 1;
-        renamed.fields[0].children[1].id = 2;
+        renamed.fields[0].children[0].id = FieldId::from(1);
+        renamed.fields[0].children[1].id = FieldId::from(2);
         let err = merge_schema_valid(&manifest, &renamed, &manifest.fragments).unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
         assert!(err.to_string().contains("remaps field id 1"), "{err}");
@@ -3212,7 +3273,7 @@ mod tests {
         }
         child.name = "renamed".into();
         if update_parent_id {
-            child.parent_id = -1;
+            child.parent_id = FieldId::from(-1);
         }
         moved.fields.push(child);
         moved.validate().unwrap();
@@ -3236,12 +3297,12 @@ mod tests {
     fn test_merge_rejects_max_field_id_overflow() {
         let schema = one_field_schema();
         let manifest = manifest_with_file_fields(schema.clone(), vec![0, i32::MAX]);
-        assert_eq!(manifest.max_field_id(), i32::MAX);
+        assert_eq!(manifest.max_field_id().get(), i32::MAX);
 
         let mut new_schema = schema;
         let mut extra =
             LanceCoreField::try_from(&ArrowField::new("b", DataType::Int32, true)).unwrap();
-        extra.id = 1;
+        extra.id = FieldId::from(1);
         new_schema.fields.push(extra);
 
         let err = merge_schema_valid(&manifest, &new_schema, &manifest.fragments).unwrap_err();
@@ -3269,7 +3330,11 @@ mod tests {
         // Field ids, top-level case: id=0, address=1, address.city=2.
         // Nested case: id=0, address=1, address.inner=2, address.inner.city=3.
         // STABLE files record only the leaves.
-        let leaf_fields = if nested { vec![0, 3] } else { vec![0, 2] };
+        let leaf_fields = if nested {
+            vec![FieldId::from(0), FieldId::from(3)]
+        } else {
+            vec![FieldId::from(0), FieldId::from(2)]
+        };
 
         let mk_schema = |flip: bool| {
             let city = ArrowField::new("city", DataType::Utf8, false);
@@ -3358,13 +3423,13 @@ mod tests {
         // is a different field (id 5, above max_field_id)
         let prior_schema = mk_schema("city", false);
         let mut proposed_schema = mk_schema("zip", true);
-        proposed_schema.fields[1].children[0].id = 5;
+        proposed_schema.fields[1].children[0].id = FieldId::from(5);
 
         let mk_fragment = |path: &str, fields: Vec<i32>| Fragment {
             id: 0,
             files: vec![DataFile::new(
                 path,
-                fields.clone(),
+                fields.iter().copied().map(FieldId::from).collect(),
                 (0..fields.len() as i32).collect(),
                 ConcreteFileVersion::V2_2,
                 None,
@@ -3442,7 +3507,12 @@ mod tests {
             id: 0,
             files: vec![DataFile::new(
                 "data.lance",
-                vec![0, 1, 3, 4], // no field 2 (struct parent)
+                vec![
+                    FieldId::from(0),
+                    FieldId::from(1),
+                    FieldId::from(3),
+                    FieldId::from(4),
+                ], // no field 2 (struct parent)
                 vec![0, 1, 2, 3],
                 ConcreteFileVersion::V1,
                 None,

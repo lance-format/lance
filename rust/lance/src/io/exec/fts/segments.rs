@@ -1262,6 +1262,7 @@ pub(super) async fn merge_segment_results<D: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use datafusion::execution::memory_pool::GreedyMemoryPool;
+    use lance_core::datatypes::FieldId;
     use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, reserve_bytes};
 
     use super::*;
@@ -1437,7 +1438,7 @@ mod tests {
     fn segment(name: &str, index_version: i32) -> IndexMetadata {
         IndexMetadata {
             uuid: uuid::Uuid::new_v4(),
-            fields: vec![0],
+            fields: vec![FieldId::from(0)],
             covering_fields: Vec::new(),
             name: name.to_string(),
             dataset_version: 1,

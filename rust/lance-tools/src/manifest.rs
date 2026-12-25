@@ -4,6 +4,7 @@
 use crate::cli::LanceTableManifestArgs;
 use chrono::{DateTime, Utc};
 use lance_core::Result;
+use lance_core::datatypes::FieldId;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_io::utils::read_message;
@@ -297,7 +298,7 @@ impl fmt::Display for LanceToolManifest {
             f,
             2,
             "max_allocated_field_id",
-            &format_option_i32(self.manifest.max_allocated_field_id),
+            &format_option_i32(self.manifest.max_allocated_field_id.map(|id| id.get())),
         )?;
         write_kv(
             f,
@@ -532,7 +533,14 @@ fn write_data_file(f: &mut Formatter<'_>, indent: usize, data_file: &DataFile) -
         f,
         indent + 2,
         "fields",
-        &format!("{:?}", data_file.fields.as_ref()),
+        &format!(
+            "{:?}",
+            data_file
+                .fields
+                .iter()
+                .map(|id| id.get())
+                .collect::<Vec<_>>()
+        ),
     )?;
     write_kv(
         f,
@@ -1388,7 +1396,7 @@ fn format_row_dataset_version_meta(value: Option<&RowDatasetVersionMeta>) -> Str
     }
 }
 
-fn format_row_lineage_file(fragment: &Fragment, field_id: i32) -> String {
+fn format_row_lineage_file(fragment: &Fragment, field_id: FieldId) -> String {
     match fragment.row_lineage_file(field_id) {
         Ok(Some(file)) => file.path.clone(),
         Ok(None) => "absent".to_string(),

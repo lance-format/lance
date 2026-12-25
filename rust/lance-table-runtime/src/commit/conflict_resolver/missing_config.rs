@@ -122,7 +122,7 @@ pub(super) fn update_config_targets_changed(
 /// type, under another parent of the same name, or on the same path under
 /// another container kind. Metadata and nullability are not compared, so a
 /// metadata update on a nested field does not conflict with this one.
-fn field_changed(read: &Schema, latest: &Schema, field_id: i32) -> bool {
+fn field_changed(read: &Schema, latest: &Schema, field_id: FieldId) -> bool {
     let (Some(read_path), Some(latest_path)) = (
         read.field_ancestry_by_id(field_id),
         latest.field_ancestry_by_id(field_id),

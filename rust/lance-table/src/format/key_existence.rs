@@ -21,6 +21,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, TimeUnit};
 use lance_core::Result;
+use lance_core::datatypes::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder};
 
@@ -69,12 +70,12 @@ impl KeyValue {
 #[derive(Debug, Clone)]
 pub struct KeyExistenceFilterBuilder {
     sbbf: Sbbf,
-    field_ids: Vec<i32>,
+    field_ids: Vec<FieldId>,
     item_count: usize,
 }
 
 impl KeyExistenceFilterBuilder {
-    pub fn new(field_ids: Vec<i32>) -> Self {
+    pub fn new(field_ids: Vec<FieldId>) -> Self {
         let sbbf = SbbfBuilder::new()
             .expected_items(BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS)
             .false_positive_probability(BLOOM_FILTER_DEFAULT_PROBABILITY)
@@ -103,7 +104,7 @@ impl KeyExistenceFilterBuilder {
             .map_err(|e| lance_core::Error::invalid_input(e.to_string()))
     }
 
-    pub fn field_ids(&self) -> &[i32] {
+    pub fn field_ids(&self) -> &[FieldId] {
         &self.field_ids
     }
 
@@ -135,7 +136,7 @@ impl KeyExistenceFilterBuilder {
 impl From<&KeyExistenceFilterBuilder> for pb_actions::KeyExistenceFilter {
     fn from(builder: &KeyExistenceFilterBuilder) -> Self {
         Self {
-            field_ids: builder.field_ids.clone(),
+            field_ids: builder.field_ids.iter().map(|id| id.get()).collect(),
             data: Some(pb_actions::key_existence_filter::Data::Bloom(
                 pb_actions::BloomFilter {
                     bitmap: builder.sbbf.to_bytes(),
@@ -164,7 +165,7 @@ pub enum FilterType {
 /// Only created when ON columns match the schema's unenforced primary key.
 #[derive(Debug, Clone, DeepSizeOf, PartialEq)]
 pub struct KeyExistenceFilter {
-    pub field_ids: Vec<i32>,
+    pub field_ids: Vec<FieldId>,
     pub filter: FilterType,
 }
 
@@ -330,7 +331,7 @@ impl From<&KeyExistenceFilter> for pb_actions::KeyExistenceFilter {
     fn from(filter: &KeyExistenceFilter) -> Self {
         match &filter.filter {
             FilterType::ExactSet(hashes) => Self {
-                field_ids: filter.field_ids.clone(),
+                field_ids: filter.field_ids.iter().map(|id| id.get()).collect(),
                 data: Some(pb_actions::key_existence_filter::Data::Exact(
                     pb_actions::ExactKeySetFilter {
                         key_hashes: hashes.iter().copied().collect(),
@@ -343,7 +344,7 @@ impl From<&KeyExistenceFilter> for pb_actions::KeyExistenceFilter {
                 number_of_items,
                 probability,
             } => Self {
-                field_ids: filter.field_ids.clone(),
+                field_ids: filter.field_ids.iter().map(|id| id.get()).collect(),
                 data: Some(pb_actions::key_existence_filter::Data::Bloom(
                     pb_actions::BloomFilter {
                         bitmap: bitmap.clone(),
@@ -387,7 +388,11 @@ impl TryFrom<&pb_actions::KeyExistenceFilter> for KeyExistenceFilter {
             None => FilterType::ExactSet(HashSet::new()),
         };
         Ok(Self {
-            field_ids: message.field_ids.clone(),
+            field_ids: message
+                .field_ids
+                .iter()
+                .map(|id| FieldId::from(*id))
+                .collect(),
             filter,
         })
     }
@@ -723,7 +728,7 @@ mod tests {
             Some(KeyValue::Binary(vec![2; size as usize]))
         );
 
-        let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+        let mut builder = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]);
         builder.insert(key).unwrap();
         assert_eq!(
             builder
@@ -1058,7 +1063,7 @@ mod tests {
         let present = KeyValue::Int64(4);
         let absent = KeyValue::Int64(99);
         let exact = KeyExistenceFilter {
-            field_ids: vec![0],
+            field_ids: vec![FieldId::from(0)],
             filter: FilterType::ExactSet(HashSet::from([present.hash_value()])),
         };
         assert!(exact.might_contain(&present).unwrap());
@@ -1070,7 +1075,7 @@ mod tests {
             vec![true, false, false]
         );
 
-        let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+        let mut builder = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]);
         builder.insert(present.clone()).unwrap();
         builder.insert(KeyValue::Int64(8)).unwrap();
         let bloom = KeyExistenceFilter::from_bloom_filter(&builder);
@@ -1090,7 +1095,7 @@ mod tests {
             (vec![0; 33], "multiple of 32"),
         ] {
             let filter = KeyExistenceFilter {
-                field_ids: vec![0],
+                field_ids: vec![FieldId::from(0)],
                 filter: FilterType::Bloom {
                     num_bits: (bitmap.len() as u32) * 8,
                     bitmap,
@@ -1185,7 +1190,7 @@ mod tests {
         let other = extract_key_value_from_batch(&batch, 0, &on_columns).unwrap();
         assert_ne!(key.hash_value(), other.hash_value());
 
-        let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+        let mut builder = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]);
         builder.insert(key).unwrap();
         assert_eq!(
             builder
@@ -1208,7 +1213,7 @@ mod tests {
         let key = extract_key_value_from_batch(&batch, 0, &on_columns).unwrap();
         assert_eq!(extract_key_value_from_batch(&batch, 1, &on_columns), None);
 
-        let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+        let mut builder = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]);
         builder.insert(key).unwrap();
         assert_eq!(
             builder
@@ -1256,7 +1261,7 @@ mod tests {
     #[test]
     fn test_intersects_only_on_a_shared_key() {
         fn filter(keys: impl IntoIterator<Item = i64>) -> KeyExistenceFilter {
-            let mut builder = KeyExistenceFilterBuilder::new(vec![0]);
+            let mut builder = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]);
             for key in keys {
                 builder.insert(KeyValue::Int64(key)).unwrap();
             }

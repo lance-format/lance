@@ -73,7 +73,10 @@ use datafusion_physical_plan::{
 };
 use futures::{StreamExt, TryStreamExt, future::Either, stream};
 use lance_core::{
-    Error, ROW_ADDR, Result, cache::LanceCache, datatypes::LogicalType, deepsize::DeepSizeOf,
+    Error, ROW_ADDR, Result,
+    cache::LanceCache,
+    datatypes::{FieldId, LogicalType},
+    deepsize::DeepSizeOf,
     utils::row_addr_remap::RowAddrRemap,
 };
 use lance_datafusion::udf::{ANY_ELEMENT, any_element_predicate, plan_element_predicate};
@@ -1518,7 +1521,7 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
         LIST_ELEMENT_INDEX_VERSION
     }
 
-    fn additional_field_ids(&self, index_details: &prost_types::Any) -> Result<Vec<i32>> {
+    fn additional_field_ids(&self, index_details: &prost_types::Any) -> Result<Vec<FieldId>> {
         let details = decode_details(index_details)?;
         if details.keys.is_empty() || details.key_field_ids.len() != details.keys.len() {
             return Err(corrupt_details(format!(
@@ -1528,7 +1531,11 @@ impl ScalarIndexPlugin for ListElementIndexPlugin {
                 details.keys.len(),
             )));
         }
-        Ok(details.key_field_ids)
+        Ok(details
+            .key_field_ids
+            .into_iter()
+            .map(FieldId::from)
+            .collect())
     }
 
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
@@ -2237,7 +2244,7 @@ mod tests {
             plugin
                 .additional_field_ids(&prost_types::Any::from_msg(&details).unwrap())
                 .unwrap(),
-            [4, 2],
+            [FieldId::from(4), FieldId::from(2)],
         );
         // The unindexed area field is absent, and names do not identify dependencies.
         details.keys = vec!["score".to_string(), "class".to_string()];
@@ -2245,7 +2252,7 @@ mod tests {
             plugin
                 .additional_field_ids(&prost_types::Any::from_msg(&details).unwrap())
                 .unwrap(),
-            [4, 2],
+            [FieldId::from(4), FieldId::from(2)],
         );
     }
 

@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 use lance_core::cache::LanceCache;
+use lance_core::datatypes::FieldId;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
 use lance_io::scheduler::ScanScheduler;
@@ -204,7 +205,7 @@ impl RowVersionKind {
     }
 
     /// The reserved field id of the hidden column a spilled sequence lives in.
-    pub fn field_id(self) -> i32 {
+    pub fn field_id(self) -> FieldId {
         match self {
             Self::CreatedAt => ROW_CREATED_AT_VERSION_FIELD_ID,
             Self::LastUpdatedAt => ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
@@ -245,7 +246,7 @@ pub(crate) enum SpilledColumnValues {
 pub(crate) async fn cached_spilled_column(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<Option<SpilledColumnValues>> {
     let cache = &ctx.storage().metadata_cache;
     if field_id == ROW_ID_FIELD_ID {
@@ -264,7 +265,7 @@ pub(crate) async fn cached_spilled_column(
 pub(crate) async fn load_whole_spilled_column(
     ctx: &FragmentReadContext,
     fragment: &Fragment,
-    field_id: i32,
+    field_id: FieldId,
 ) -> Result<SpilledColumnValues> {
     if field_id == ROW_ID_FIELD_ID {
         return load_row_id_sequence_from_context(ctx, fragment)
@@ -283,7 +284,7 @@ pub(crate) async fn load_whole_spilled_column(
         })
 }
 
-fn spilled_version_kind(field_id: i32) -> Result<RowVersionKind> {
+fn spilled_version_kind(field_id: FieldId) -> Result<RowVersionKind> {
     match field_id {
         ROW_CREATED_AT_VERSION_FIELD_ID => Ok(RowVersionKind::CreatedAt),
         ROW_LAST_UPDATED_AT_VERSION_FIELD_ID => Ok(RowVersionKind::LastUpdatedAt),

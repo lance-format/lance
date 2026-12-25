@@ -25,6 +25,7 @@ use half::f16;
 use lance_arrow::SchemaExt;
 use lance_core::ROW_ID;
 use lance_core::cache::{CacheSnapshotMode, LanceCache};
+use lance_core::datatypes::FieldId;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_datagen::{
@@ -2852,7 +2853,7 @@ async fn test_filter_project_list_struct_sparse_tail(
         .unwrap()
         .child("b")
         .unwrap()
-        .id as u32;
+        .id;
     let mut scan = dataset.scan();
     scan.filter("grp = 7").unwrap();
     scan.project(&["id", "items"]).unwrap();
@@ -2975,7 +2976,10 @@ async fn test_nested_projection() {
     // 0 - metadata
     // 2 - x
     // 4 - age
-    let take_schema = data.schema().project_by_ids(&[0, 2, 4], false);
+    let take_schema = data.schema().project_by_ids(
+        &[FieldId::from(0), FieldId::from(2), FieldId::from(4)],
+        false,
+    );
 
     let taken = data.take_rows(&[0, 5], take_schema).await.unwrap();
 

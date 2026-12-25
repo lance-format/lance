@@ -270,7 +270,7 @@ pub extern "system" fn Java_org_lance_file_LanceFileReader_readAllNative(
                 .into_iter()
                 .zip(column_indices)
                 .filter_map(|(field_id, column_index)| {
-                    (column_index >= 0).then_some((field_id as u32, column_index as u32))
+                    (column_index >= 0).then_some((field_id, column_index as u32))
                 })
                 .collect::<BTreeMap<_, _>>();
 

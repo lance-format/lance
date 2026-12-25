@@ -6,7 +6,10 @@ use std::{collections::HashMap, sync::Arc};
 use arrow_array::{Array, Float32Array, Int32Array, RecordBatch, UInt32Array, UInt64Array};
 use arrow_schema::{DataType, Field};
 use lance_arrow::RecordBatchExt;
-use lance_core::{ROW_ID, datatypes::Projection};
+use lance_core::{
+    ROW_ID,
+    datatypes::{FieldId, Projection},
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_index::vector::DIST_COL;
 
@@ -27,7 +30,7 @@ use super::{IoStatsRecorder, TakeOptions, TakeSelection, VectorCandidates};
 /// Callers should route unsupported projections to the general `Dataset::take*`
 /// materialization path.
 pub fn can_take_physical(dataset: &Dataset, projection: &Projection) -> bool {
-    let is_selected = |field_id: i32| projection.field_ids.contains(&field_id);
+    let is_selected = |field_id: FieldId| projection.field_ids.contains(&field_id);
     for field in dataset.schema().fields_pre_order() {
         if is_selected(field.id)
             && (field.is_blob() || projection.blob_handling.returns_description(field))
@@ -36,7 +39,7 @@ pub fn can_take_physical(dataset: &Dataset, projection: &Projection) -> bool {
         }
     }
     let schema = projection.to_schema();
-    let nested_leaf_groups: Vec<Vec<i32>> = schema
+    let nested_leaf_groups: Vec<Vec<FieldId>> = schema
         .fields
         .iter()
         .filter(|field| matches!(field.data_type(), DataType::Struct(_)))

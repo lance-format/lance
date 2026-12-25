@@ -127,7 +127,8 @@ impl CommitIndexHook for LanceCommitHook {
         .ok_or_else(|| {
             Error::internal(format!(
                 "Cannot recover coverage of index {} with keyed fields {:?}",
-                index.uuid, index.fields,
+                index.uuid,
+                crate::index::numeric_field_ids(&index.fields),
             ))
         })?;
         let dataset = self.dataset(table);

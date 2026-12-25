@@ -15,6 +15,7 @@ use lance_io::storage::Path;
 
 use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
+use lance_core::datatypes::FieldId;
 use lance_core::{Error, Result};
 use lance_io::storage::{Storage, StorageRegistry};
 use lance_io::stream::SendableRecordBatchStream;
@@ -328,14 +329,14 @@ fn prefix_location<'a>(prefix: &'a str, scheme: &str) -> Option<&'a str> {
 /// # use lance::Dataset;
 /// # async fn preserve(dataset: Arc<Dataset>, values: &StructArray, rows: &[u64], field: &Field) -> lance::Result<()> {
 /// let prepared = lance::dataset::preserve_managed_descriptors(
-///     &dataset, 0, values, rows, field, None,
+///     &dataset, lance::datatypes::FieldId::from(0), values, rows, field, None,
 /// ).await?;
 /// # let _ = prepared;
 /// # Ok(()) }
 /// ```
 pub async fn preserve_managed_descriptors(
     dataset: &Arc<Dataset>,
-    field_id: u32,
+    field_id: FieldId,
     values: &StructArray,
     row_addrs: &[u64],
     field: &ArrowField,

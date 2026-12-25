@@ -20,7 +20,7 @@ pub mod plain;
 use lance_arrow::DataTypeExt;
 use lance_core::{
     Error, Result,
-    datatypes::{Field, Schema},
+    datatypes::{Field, FieldId, Schema},
 };
 use lance_io::{
     ReadBatchParams,
@@ -91,7 +91,7 @@ pub async fn read_fixed_stride_array(
 
 /// Persist every schema dictionary using the v1 value codecs.
 pub async fn write_schema_dictionaries(writer: &mut dyn Writer, schema: &mut Schema) -> Result<()> {
-    let max_field_id = schema.max_field_id().unwrap_or(-1);
+    let max_field_id = schema.max_field_id().unwrap_or(FieldId::UNASSIGNED).get();
     for field_id in 0..=max_field_id {
         let Some(field) = schema.mut_field_by_id(field_id) else {
             continue;

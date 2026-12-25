@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::StringDictionaryBuilder;
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int8Type, Int32Type};
+use arrow_array::types::{Int8Type, Int32Type, Int64Type};
 use arrow_array::{
     Array, ArrayRef, Int32Array, LargeBinaryArray, ListArray, RecordBatch, StringArray, UInt32Array,
 };
@@ -14,7 +14,7 @@ use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::Schema as LanceSchema;
+use lance_core::datatypes::{FieldId, Schema as LanceSchema};
 use lance_encoding::decoder::{DecoderPlugins, EncodedBatchLayout, FilterExpression, decode_batch};
 use lance_encoding::encoder::{EncodedBatch, EncodingOptions, encode_batch};
 use lance_encoding::format::metadata::{compressive_encoding::Compression, page_layout::Layout};
@@ -631,6 +631,63 @@ async fn v1_writer_and_reader_are_wire_compatible() {
         .unwrap();
     assert_eq!(reader.num_batches(), 5);
     assert_record_batch_eq(&actual_batch, &v1_reader_expected_batch(&batch));
+}
+
+#[tokio::test]
+async fn v1_released_page_stats_select_data_field_ids() {
+    // This 0.10.5 file stores y and z under IDs 1 and 2 in physical slots 0 and 1.
+    // Its statistics use a separate ID space: z's struct is 4, with leaves 5..=7.
+    let fixture = include_bytes!(
+        "../../../test_data/v0.10.5/corrupt_schema/data/c888f970-b7b3-4efb-9293-d7c6dc4996d2.lance"
+    );
+    let fs = FsFixture::default();
+    let mut writer = fs.storage.create(&fs.tmp_path).await.unwrap();
+    writer.write_all(fixture).await.unwrap();
+    Writer::shutdown(writer.as_mut()).await.unwrap();
+
+    let mut schema = LanceSchema::try_from(&ArrowSchema::new(vec![
+        Field::new("y", DataType::Int64, true),
+        Field::new("z", DataType::Int64, true),
+    ]))
+    .unwrap();
+    schema.fields[0].id = FieldId::from(1);
+    schema.fields[1].id = FieldId::from(2);
+    let reader = V1Reader::try_new_with_fragment_id(
+        fs.storage.as_ref(),
+        &fs.tmp_path,
+        schema,
+        0,
+        FieldId::from(1),
+        FieldId::from(2),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let selected = [FieldId::from(2)];
+    let projection = reader.page_stats_schema(&selected).unwrap();
+    assert_eq!(projection.field_ids(), [4, 5, 6, 7].map(FieldId::from));
+    let stats = reader.read_page_stats(&selected).await.unwrap().unwrap();
+    assert_eq!(stats.num_columns(), 1);
+    assert_eq!(stats.num_rows(), 1);
+    let stats = stats.column_by_name("2").unwrap().as_struct();
+    assert_eq!(stats.num_columns(), 3);
+    assert_eq!(stats.null_count(), 0);
+    for (name, expected) in [("null_count", 0), ("min_value", 0), ("max_value", 3)] {
+        let values = stats
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        assert_eq!(values.null_count(), 0);
+        assert_eq!(values.values().as_ref(), &[expected]);
+    }
+    assert!(
+        reader
+            .read_page_stats(&[FieldId::from(99)])
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[rstest]

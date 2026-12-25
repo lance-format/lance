@@ -55,7 +55,7 @@ fn stable_fixture() -> Manifest {
 
 /// The parts of `read` that differ in `latest`, each at its most specific.
 fn changed_parts(read: &Manifest, latest: &Manifest) -> Vec<Part> {
-    let fields: Vec<i32> = read.schema.fields_pre_order().map(|f| f.id).collect();
+    let fields: Vec<FieldId> = read.schema.fields_pre_order().map(|f| f.id).collect();
     let mut parts = vec![Part::NewRowSchema];
     for fragment in read.fragments.iter().map(|fragment| fragment.id) {
         parts.extend([
@@ -123,7 +123,7 @@ fn changed_parts(read: &Manifest, latest: &Manifest) -> Vec<Part> {
     parts
 }
 
-fn overlays_over(fragment: Option<&Fragment>, field: i32) -> Vec<&str> {
+fn overlays_over(fragment: Option<&Fragment>, field: FieldId) -> Vec<&str> {
     fragment
         .into_iter()
         .flat_map(|fragment| &fragment.overlays)
@@ -186,7 +186,10 @@ fn undeclared(read: &Manifest, operation: Operation) -> Vec<Part> {
 }
 
 fn cells(fragment: u64, field: i32) -> Part {
-    Part::Cells { fragment, field }
+    Part::Cells {
+        fragment,
+        field: FieldId::from(field),
+    }
 }
 
 /// What a drop of `c` leaves undeclared. It tombstones the field out of every
@@ -197,11 +200,11 @@ fn data_of_c() -> Vec<Part> {
     vec![
         Part::FieldData {
             fragment: 0,
-            field: C,
+            field: FieldId::from(C),
         },
         Part::FieldData {
             fragment: 1,
-            field: C,
+            field: FieldId::from(C),
         },
         cells(1, C),
     ]
@@ -241,7 +244,7 @@ fn legacy_config_update() -> Operation {
         config_updates: Some(set_k()),
         table_metadata_updates: Some(set_k()),
         schema_metadata_updates: Some(set_k()),
-        field_metadata_updates: HashMap::from([(C, set_k())]),
+        field_metadata_updates: HashMap::from([(FieldId::from(C), set_k())]),
     }
 }
 
@@ -267,10 +270,10 @@ fn legacy_config_update() -> Operation {
 #[case::a_required_column(add_column(false), vec![Part::NewRowSchema])]
 // A child added needs only its struct to exist, and commutes with other edits
 // of the struct.
-#[case::a_child_added(add_child_under_s(), vec![Part::FieldDefinition(S), Part::NewRowSchema])]
+#[case::a_child_added(add_child_under_s(), vec![Part::FieldDefinition(FieldId::from(S)), Part::NewRowSchema])]
 #[case::a_drop(drop_c(), [
     data_of_c(),
-    vec![Part::MapEntry { map: ConfigMap::Field(C), key: "k".into() }],
+    vec![Part::MapEntry { map: ConfigMap::Field(FieldId::from(C)), key: "k".into() }],
 ].concat())]
 // String maps and bases.
 #[case::a_config_edit(config("k"), vec![])]

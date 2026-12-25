@@ -22,7 +22,7 @@ use futures::{
 };
 use lance_core::{
     Error, Result,
-    datatypes::{Field, Schema},
+    datatypes::{Field, FieldId, Schema},
     utils::{bit::pad_bytes, tokio::get_num_compute_intensive_cpus},
 };
 use lance_encoding::{
@@ -842,7 +842,7 @@ pub struct EncodingPipeline {
     expected_types: Option<ExpectedTypes>,
     field_encoders: Vec<Box<dyn FieldEncoder>>,
     field_has_non_nullable: Vec<bool>,
-    field_id_to_column_indices: Vec<(u32, u32)>,
+    field_id_to_column_indices: Vec<(FieldId, u32)>,
     rows_written: u64,
     field_rows_written: Vec<u64>,
     schema_metadata: HashMap<String, String>,
@@ -1440,7 +1440,7 @@ impl EncodingPipeline {
         self.rows_written
     }
 
-    pub fn field_id_to_column_indices(&self) -> &[(u32, u32)] {
+    pub fn field_id_to_column_indices(&self) -> &[(FieldId, u32)] {
         &self.field_id_to_column_indices
     }
 }
