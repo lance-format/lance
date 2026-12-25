@@ -2749,6 +2749,10 @@ fn arrow_binary_array_data_to_data_block(
     let offsets = data_vec
         .iter()
         .map(|d| {
+            // Empty ArrayData may omit the terminal offset.
+            if d.is_empty() && d.buffers()[0].is_empty() {
+                return LanceBuffer::from(d.buffers()[0].clone());
+            }
             LanceBuffer::from(d.buffers()[0].slice_with_length(
                 d.offset() * bytes_per_offset,
                 (d.len() + 1) * bytes_per_offset,
@@ -2785,7 +2789,9 @@ fn encode_flat_data(arrays: &[ArrayRef], num_values: u64) -> LanceBuffer {
     let mut buffer = Vec::with_capacity(num_values as usize * bytes_per_value);
     for arr in arrays {
         let data = arr.to_data();
-        buffer.extend_from_slice(data.buffers()[0].as_slice());
+        let start = data.offset() * bytes_per_value;
+        let len = data.len() * bytes_per_value;
+        buffer.extend_from_slice(&data.buffers()[0][start..start + len]);
     }
     LanceBuffer::from(buffer)
 }
@@ -3549,8 +3555,9 @@ mod tests {
     use std::{cell::Cell, sync::Arc};
 
     use arrow_array::{
-        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray, Int8Array,
-        LargeBinaryArray, LargeStringArray, StringArray, StringViewArray, UInt8Array, UInt16Array,
+        ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, DictionaryArray,
+        FixedSizeBinaryArray, Int8Array, LargeBinaryArray, LargeStringArray, StringArray,
+        StringViewArray, UInt8Array, UInt16Array,
         cast::AsArray,
         make_array, new_null_array,
         types::{Int8Type, Int32Type, UInt8Type, UInt16Type},
@@ -3615,6 +3622,16 @@ mod tests {
 
         let nullable = data.as_nullable().unwrap();
         assert_eq!(nullable.nulls, LanceBuffer::from(vec![0b00000010]));
+    }
+
+    #[test]
+    fn test_fixed_size_binary_ignores_trailing_bytes_between_arrays() {
+        let first = FixedSizeBinaryArray::try_new(2, Buffer::from(b"ab!"), None).unwrap();
+        let second = FixedSizeBinaryArray::try_new(2, Buffer::from(b"cd"), None).unwrap();
+        let arrays: [ArrayRef; 2] = [Arc::new(first), Arc::new(second)];
+        DataBlock::validate_arrays(&arrays, "binary").unwrap();
+        let data = DataBlock::from_arrays(&arrays, 2).as_fixed_width().unwrap();
+        assert_eq!(data.data, LanceBuffer::copy_slice(b"abcd"));
     }
 
     #[test]
@@ -3784,6 +3801,11 @@ mod tests {
         #[case] bits_per_offset: u8,
         #[case] expected_offsets: LanceBuffer,
     ) {
+        let empty = ArrayData::builder(data_type.clone())
+            .add_buffer(Buffer::default())
+            .add_buffer(Buffer::default())
+            .build()
+            .unwrap();
         let array_data = ArrayData::builder(data_type)
             .len(1)
             .offset(1)
@@ -3792,8 +3814,10 @@ mod tests {
             .build()
             .unwrap();
 
-        DataBlock::validate_array_data(&array_data, "text", 0).unwrap();
-        let data = super::arrow_binary_array_data_to_data_block(&[array_data], 1, bits_per_offset);
+        DataBlock::validate_array_data(&empty, "text", 0).unwrap();
+        DataBlock::validate_array_data(&array_data, "text", 1).unwrap();
+        let data =
+            super::arrow_binary_array_data_to_data_block(&[empty, array_data], 1, bits_per_offset);
 
         let data = data.as_variable_width().unwrap();
         assert_eq!(data.offsets, expected_offsets);
