@@ -30,8 +30,9 @@ use super::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams, MergeInsertWriteStrategy,
 };
 
-/// Conditions over target columns, evaluated by [`MergeConditionExec`] on the
-/// rows they gate rather than folded into `__action`.
+/// Conditions over target columns, and those the session optimizer would change,
+/// evaluated by [`MergeConditionExec`] on the rows they gate rather than folded
+/// into `__action`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd)]
 pub struct DeferredConditions {
     /// `UpdateIf`, on the matched rows.

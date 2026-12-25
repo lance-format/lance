@@ -1580,6 +1580,20 @@ impl Planner {
     /// Optimize the filter expression and coerce data types.
     pub fn optimize_expr(&self, expr: Expr) -> Result<Expr> {
         let df_schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
+        let simplify_context = SimplifyContext::builder()
+            .with_schema(df_schema)
+            .with_query_execution_start_time(Some(Utc::now()))
+            .build();
+        Self::optimize_expr_with_context(expr, simplify_context)
+    }
+
+    /// Like [`Self::optimize_expr`], using an existing [`SimplifyContext`] to
+    /// preserve its schema qualifiers, configuration options, and query start time.
+    pub fn optimize_expr_with_context(
+        expr: Expr,
+        simplify_context: SimplifyContext,
+    ) -> Result<Expr> {
+        let df_schema = simplify_context.schema().clone();
 
         // DataFusion rewrites arrow_cast to Expr::Cast, whose Arrow kernel does not support
         // integer-to-Time32 casts. Convert literal values with Lance's scalar coercion first.
@@ -1620,10 +1634,6 @@ impl Planner {
 
         // DataFusion needs the coerce and simplify passes to be applied before
         // expressions can be handled by the physical planner.
-        let simplify_context = SimplifyContext::builder()
-            .with_schema(df_schema.clone())
-            .with_query_execution_start_time(Some(Utc::now()))
-            .build();
         let simplifier = CastPreservingSimplifier::new(simplify_context);
         // Simplify a part of the filter with the same membership protection the
         // whole filter gets below. The passes before it fold operands, such as the
