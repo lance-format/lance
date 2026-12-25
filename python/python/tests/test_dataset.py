@@ -12506,6 +12506,25 @@ def test_update_by_rowid_in_list(tmp_path: Path):
             assert row["name"] == "foo"
 
 
+@pytest.mark.parametrize("clause", ["WHERE id = 3", "LIMIT 1", "ORDER BY id"])
+def test_value_expressions_reject_trailing_clause(tmp_path: Path, clause: str):
+    data = pa.table({"id": [1, 2, 3], "x": [10, 20, 30]})
+    dataset = lance.write_dataset(data, tmp_path)
+    error = f"found {clause.split()[0]} after it"
+
+    # Dropping the clause would overwrite or compute every row.
+    with pytest.raises(ValueError, match=error):
+        dataset.update({"x": f"0 {clause}"})
+    with pytest.raises((OSError, ValueError), match=error):
+        dataset.add_columns({"y": f"x {clause}"})
+    with pytest.raises((OSError, ValueError), match=error):
+        dataset.to_table(columns={"y": f"x {clause}"})
+
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == 1
+    assert reopened.to_table() == data
+
+
 def test_update_dataset_all_types(tmp_path: Path):
     table = pa.table(
         {
