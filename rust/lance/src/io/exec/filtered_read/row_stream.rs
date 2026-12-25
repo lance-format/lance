@@ -1449,13 +1449,16 @@ impl RowStreamRead {
                     let concurrent_batches =
                         capped_cpu_pool_size(self.decode_parallelism(), target_partitions)
                             .max(ROW_STREAM_CONCURRENT_BATCHES);
+                    // Scattered rows also fan out within each batch. Keep that
+                    // narrow, or the two would multiply into lock contention
+                    let decode_parallelism =
+                        self.decode_parallelism().min(ROW_STREAM_CONCURRENT_BATCHES);
                     batches
                         .enumerate()
                         .map(move |(batch_index, batch)| {
                             let batch = batch?;
                             let this = self.clone();
                             let admission = this.materialization_context.admission(None);
-                            let decode_parallelism = this.decode_parallelism();
                             DataFusionResult::Ok(
                                 // SpawnedTask aborts on drop: cancelling the query
                                 // cancels in-flight batches
