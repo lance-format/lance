@@ -1574,9 +1574,17 @@ impl Storage {
     /// Bytes one multipart upload of `total_bytes` to this store can hold in
     /// memory at once. See [`crate::object_writer::upload_memory_bound_bytes`].
     pub fn upload_memory_bound_bytes(&self, total_bytes: u64) -> u64 {
-        crate::object_writer::upload_memory_bound_bytes(
+        // OpenDAL keeps one completed part until the next write or close,
+        // in addition to Lance's partially filled buffer.
+        let buffered_parts = if self.uses_opendal_path_encoding() {
+            2
+        } else {
+            1
+        };
+        crate::object_writer::upload_memory_bound_with_buffers(
             total_bytes,
             self.use_constant_size_upload_parts,
+            buffered_parts,
         )
     }
 

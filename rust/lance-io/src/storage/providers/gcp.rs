@@ -377,7 +377,8 @@ impl StorageProvider for GcsStoreProvider {
             let store = self
                 .build_opendal_gcs_store(&base_path, &storage_options)
                 .await?;
-            Arc::new(store) as Arc<dyn crate::storage::StorageBackend>
+            Arc::new(store.with_constant_parts(params.use_constant_size_upload_parts))
+                as Arc<dyn crate::storage::StorageBackend>
         } else {
             let (store, directory_store, conditional) = self
                 .build_google_cloud_store(
@@ -411,6 +412,7 @@ impl StorageProvider for GcsStoreProvider {
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
         backend_config.max_single_copy_size = Some(5 * 1024 * 1024 * 1024);
+        backend_config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Gcp);
         Ok(backend_config)

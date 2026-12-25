@@ -198,29 +198,86 @@ async fn mixed_delete_keeps_marker_and_duplicate_indices() {
     );
 }
 
-#[cfg(feature = "aws")]
+#[cfg(any(
+    feature = "aws",
+    feature = "oss",
+    feature = "tencent",
+    feature = "tos",
+    feature = "gcp",
+    feature = "azure"
+))]
+#[rstest]
+#[cfg_attr(feature = "aws", case::s3(Operator::new(
+    opendal::services::S3::default().bucket("test-bucket")
+        .region("us-east-1")
+        .skip_signature()
+        .disable_config_load()
+        .disable_ec2_metadata()
+).unwrap()))]
+#[cfg_attr(feature = "oss", case::oss(Operator::new(
+    opendal::services::Oss::default().bucket("test-bucket")
+        .endpoint("https://oss-cn-hangzhou.aliyuncs.com")
+        .skip_signature()
+).unwrap()))]
+#[cfg_attr(feature = "tencent", case::cos(Operator::new(
+    opendal::services::Cos::default().bucket("test-bucket")
+        .endpoint("https://cos.ap-beijing.myqcloud.com")
+        .disable_config_load()
+        .secret_id("dummy")
+        .secret_key("dummy")
+).unwrap()))]
+#[cfg_attr(feature = "tos", case::tos(Operator::new(
+    opendal::services::Tos::default().bucket("test-bucket")
+        .endpoint("https://tos-cn-beijing.volces.com")
+        .region("cn-beijing")
+        .skip_signature()
+).unwrap()))]
+#[cfg_attr(feature = "gcp", case::gcs(Operator::new(
+    opendal::services::Gcs::default().bucket("test-bucket")
+        .disable_config_load()
+        .disable_vm_metadata()
+        .skip_signature()
+).unwrap()))]
+#[cfg_attr(feature = "azure", case::azblob(Operator::new(
+    opendal::services::Azblob::default().container("test")
+        .account_name("test")
+        .endpoint("https://example.com")
+        .skip_signature()
+).unwrap()))]
 #[tokio::test]
-async fn streaming_s3_grows_parts_before_the_service_limit() {
-    use crate::object_writer::{INITIAL_UPLOAD_STEP, streaming_part_size};
+async fn streaming_part_sizes(#[case] op: Operator, #[values(false, true)] constant: bool) {
+    use crate::object_writer::{
+        INITIAL_UPLOAD_STEP, max_upload_parallelism, upload_memory_bound_bytes,
+    };
     use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter};
     use std::sync::Mutex;
 
-    #[derive(Clone, Debug, Default)]
-    struct CountParts(Arc<Mutex<Vec<usize>>>);
+    #[derive(Clone, Debug)]
+    struct CountParts {
+        sizes: Arc<Mutex<Vec<usize>>>,
+        tos: bool,
+    }
 
     impl HttpTransport for CountParts {
         async fn fetch(
             &self,
             req: http::Request<Buffer>,
         ) -> opendal::Result<http::Response<HttpBody>> {
+            let query = req.uri().query().unwrap_or_default();
             let body = match *req.method() {
-                http::Method::POST if req.uri().query().unwrap().contains("uploads") => {
-                    "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"
+                http::Method::POST if query.contains("uploads") => {
+                    if self.tos {
+                        r#"{"UploadId":"id"}"#
+                    } else {
+                        "<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>"
+                    }
                 }
+                http::Method::PUT if query.contains("comp=blocklist") => "",
                 http::Method::PUT => {
-                    self.0.lock().unwrap().push(req.body().len());
+                    self.sizes.lock().unwrap().push(req.body().len());
                     ""
                 }
+                http::Method::POST if self.tos => r#"{"ETag":"final"}"#,
                 http::Method::POST => {
                     "<CompleteMultipartUploadResult><ETag>final</ETag></CompleteMultipartUploadResult>"
                 }
@@ -236,36 +293,59 @@ async fn streaming_s3_grows_parts_before_the_service_limit() {
         }
     }
 
-    let counter = CountParts::default();
-    let service = opendal::services::S3::default()
-        .bucket("test-bucket")
-        .region("us-east-1")
-        .skip_signature()
-        .disable_config_load()
-        .disable_ec2_metadata();
-    let op = Operator::new(service).unwrap();
+    let scheme = op.info().scheme();
+    let counter = CountParts {
+        sizes: Default::default(),
+        tos: scheme == "tos",
+    };
     let ctx = op
         .base_context()
         .with_http_transport(HttpTransporter::new(counter.clone()));
-    let backend = OpendalBackend::new(op.with_context(ctx));
+    let backend = OpendalBackend::new(op.with_context(ctx)).with_constant_parts(constant);
+    // GCS conditional uploads use resumable writes instead of XML multipart.
+    let condition = match scheme {
+        "cos" | "gcs" => WriteCondition::Overwrite,
+        _ => WriteCondition::Create,
+    };
     let mut writer = backend
-        .writer(&Path::from("file"), WriteCondition::Create)
+        .writer(&Path::from("file"), condition)
         .await
         .unwrap();
-    // Reuse one allocation. The transport only counts bytes, including
-    // the final partial part, without serializing a 49 GiB request stream.
+    // Reuse one allocation. Count actual HTTP bodies without sending them.
     let chunk = Bytes::from(vec![0; INITIAL_UPLOAD_STEP]);
-    for _ in 0..10_001 {
+    let total = if constant {
+        104 * INITIAL_UPLOAD_STEP as u64 + 4
+    } else {
+        52_u64 << 30
+    };
+    for _ in 0..total / chunk.len() as u64 {
         writer.write(chunk.clone()).await.unwrap();
     }
-    writer.write(Bytes::from_static(b"tail")).await.unwrap();
+    let tail = (total % chunk.len() as u64) as usize;
+    writer.write(chunk.slice(..tail)).await.unwrap();
     writer.finish().await.unwrap();
-    let sizes = counter.0.lock().unwrap();
-    assert!(sizes.len() < 10_000);
+    let sizes = counter.sizes.lock().unwrap();
+    assert_eq!(sizes.iter().map(|&n| n as u64).sum::<u64>(), total);
+    let largest = *sizes.iter().max().unwrap() as u64;
     assert_eq!(
-        sizes.iter().map(|&n| n as u64).sum::<u64>(),
-        10_001 * INITIAL_UPLOAD_STEP as u64 + 4
+        upload_memory_bound_bytes(total, constant),
+        largest * (max_upload_parallelism() as u64 + 2)
     );
+    if constant {
+        assert_eq!(
+            sizes.iter().filter(|&&n| n == INITIAL_UPLOAD_STEP).count(),
+            104
+        );
+        assert!(sizes.contains(&4));
+    } else {
+        assert!(sizes.len() < 2_000, "{} parts", sizes.len());
+        assert!(sizes.iter().any(|&n| n > INITIAL_UPLOAD_STEP));
+    }
+}
+
+#[test]
+fn streaming_schedule_covers_five_tib() {
+    use crate::object_writer::streaming_part_size;
     assert!(
         (0..100)
             .map(|tier| 100 * streaming_part_size(tier) as u64)

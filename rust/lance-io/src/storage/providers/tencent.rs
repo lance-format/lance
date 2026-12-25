@@ -162,10 +162,18 @@ impl StorageProvider for TencentStoreProvider {
                     Self::build_cos_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                Arc::new(dynamic.with_ordered_list(ordered))
+                Arc::new(
+                    dynamic
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             } else {
                 let store = Self::build_cos_store(Self::normalize_cos_config(&base_options)?)?;
-                Arc::new(store.with_ordered_list(ordered))
+                Arc::new(
+                    store
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             };
 
         let mut url = base_path;

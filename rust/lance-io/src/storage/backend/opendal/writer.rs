@@ -92,18 +92,39 @@ impl OpendalBackend {
                 source: "LANCE_UPLOAD_CONCURRENCY must be greater than zero".into(),
             });
         }
+        let scheme = self.publisher.info().scheme();
+        let max_parts = match scheme {
+            "s3" | "oss" | "cos" | "tos" => Some(10_000),
+            // Conditional GCS writes use resumable sessions, not XML multipart.
+            "gcs" if condition == WriteCondition::Overwrite => Some(10_000),
+            "azblob" => {
+                // Azure allows 4,000 MiB per block, below the S3 upper bound
+                // accepted by LANCE_INITIAL_UPLOAD_SIZE.
+                if initial_upload_size() > 4_000 * 1024 * 1024 {
+                    return Err(Error::InvalidInput {
+                        source: format!("LANCE_INITIAL_UPLOAD_SIZE={} exceeds the Azure Blob block limit of 4000 MiB", initial_upload_size()).into(),
+                    });
+                }
+                Some(50_000)
+            }
+            _ => None,
+        };
         // An explicit OpenDAL chunk splits every write into exact-size
-        // parts. Leave it unset when Lance controls the growing part size.
-        let growing =
-            size.is_none() && self.publisher.info().scheme() == "s3" && !self.constant_parts;
-        if !growing {
+        // parts. Leave it unset when Lance assembles the streaming parts.
+        let parts = max_parts
+            .filter(|_| size.is_none())
+            .map(|limit| StreamingParts {
+                limit,
+                constant: self.constant_parts,
+                ..Default::default()
+            });
+        if parts.is_none() {
             options.chunk =
                 Some(initial_upload_size().max(size.unwrap_or_default().div_ceil(10_000)));
         }
         let operator = &self.publisher;
         #[cfg(feature = "aws")]
-        let publishing =
-            (operator.info().scheme() == "s3").then(|| Arc::new(AtomicBool::new(false)));
+        let publishing = (scheme == "s3").then(|| Arc::new(AtomicBool::new(false)));
         #[cfg(feature = "aws")]
         let operator = match &publishing {
             Some(flag) => &crate::storage::providers::aws::track_completion(operator, flag.clone()),
@@ -115,7 +136,7 @@ impl OpendalBackend {
             .map_err(|e| write_error(e, path, condition == WriteCondition::Create))?;
         Ok(OpendalWriter {
             writer: Some(writer),
-            parts: growing.then(GrowingParts::default),
+            parts,
             interrupted: false,
             path: path.clone(),
             create: condition == WriteCondition::Create,
@@ -128,30 +149,41 @@ impl OpendalBackend {
 }
 
 #[derive(Default)]
-struct GrowingParts {
+struct StreamingParts {
+    limit: usize,
+    constant: bool,
     pending: Vec<Bytes>,
     buffered: usize,
     submitted: usize,
 }
 
-impl GrowingParts {
-    fn push(&mut self, data: &mut Bytes) -> Option<Buffer> {
-        let size = streaming_part_size(self.submitted / 100);
+impl StreamingParts {
+    fn push(&mut self, data: &mut Bytes) -> Result<Option<Buffer>> {
+        if self.submitted == self.limit {
+            return Err(Error::InvalidInput {
+                source: format!("upload exceeds the service limit of {} parts", self.limit).into(),
+            });
+        }
+        let size = if self.constant {
+            initial_upload_size()
+        } else {
+            streaming_part_size(self.submitted / 100)
+        };
         let n = (size - self.buffered).min(data.len());
         self.pending.push(data.split_to(n));
         self.buffered += n;
         if self.buffered < size {
-            return None;
+            return Ok(None);
         }
         self.buffered = 0;
         self.submitted += 1;
-        Some(Buffer::from_iter(std::mem::take(&mut self.pending)))
+        Ok(Some(Buffer::from_iter(std::mem::take(&mut self.pending))))
     }
 }
 
 pub(super) struct OpendalWriter {
     writer: Option<Writer>,
-    parts: Option<GrowingParts>,
+    parts: Option<StreamingParts>,
     interrupted: bool,
     path: Path,
     create: bool,
@@ -223,7 +255,7 @@ impl StorageWriter for OpendalWriter {
         self.interrupted = true;
         while !data.is_empty() {
             let chunk = if let Some(parts) = &mut self.parts {
-                let Some(chunk) = parts.push(&mut data) else {
+                let Some(chunk) = parts.push(&mut data)? else {
                     break;
                 };
                 chunk

@@ -335,8 +335,8 @@ impl StorageProvider for AwsStoreProvider {
         )?;
 
         let is_s3_express = check_s3_express(&base_path, &storage_options);
-        let use_constant_size_upload_parts =
-            resolved_s3_options.requires_constant_size_upload_parts();
+        let use_constant_size_upload_parts = params.use_constant_size_upload_parts
+            || resolved_s3_options.requires_constant_size_upload_parts();
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let throttle_defaults = resolved_s3_options.throttle_defaults(is_s3_express, use_opendal);
         let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
@@ -350,7 +350,8 @@ impl StorageProvider for AwsStoreProvider {
                 .await?;
             Arc::new(
                 store
-                    .with_s3(update_conditions, use_constant_size_upload_parts)
+                    .with_s3(update_conditions)
+                    .with_constant_parts(use_constant_size_upload_parts)
                     .with_ordered_list(!is_s3_express),
             ) as Arc<dyn crate::storage::StorageBackend>
         } else {

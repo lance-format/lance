@@ -290,7 +290,8 @@ impl StorageProvider for AzureBlobStoreProvider {
             let store = self
                 .build_opendal_azure_store(&base_path, &storage_options)
                 .await?;
-            Arc::new(store) as Arc<dyn crate::storage::StorageBackend>
+            Arc::new(store.with_constant_parts(params.use_constant_size_upload_parts))
+                as Arc<dyn crate::storage::StorageBackend>
         } else {
             let (store, conditional) = self
                 .build_microsoft_azure_store(
@@ -322,6 +323,7 @@ impl StorageProvider for AzureBlobStoreProvider {
         backend_config.block_size = block_size;
         backend_config.has_explicit_block_size = params.block_size.is_some();
         backend_config.io_parallelism = DEFAULT_CLOUD_IO_PARALLELISM;
+        backend_config.use_constant_size_upload_parts = params.use_constant_size_upload_parts;
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Azure);
         Ok(backend_config)

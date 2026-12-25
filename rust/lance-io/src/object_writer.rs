@@ -198,8 +198,18 @@ pub(crate) fn streaming_part_size(tier: usize) -> usize {
 }
 
 /// Upper bound on the bytes one multipart upload of `total_bytes` holds at
-/// once, including in-flight parts and the buffer being filled.
+/// once, including in-flight parts, the last part retained by OpenDAL
+/// until the next write or close, and the part being assembled.
 pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -> u64 {
+    // Callers without a storage binding must budget for OpenDAL's extra part.
+    upload_memory_bound_with_buffers(total_bytes, constant_upload_size, 2)
+}
+
+pub(crate) fn upload_memory_bound_with_buffers(
+    total_bytes: u64,
+    constant_upload_size: bool,
+    buffered_parts: u64,
+) -> u64 {
     let initial = initial_upload_size() as u64;
     let mut part_size = initial;
     if !constant_upload_size {
@@ -214,7 +224,7 @@ pub fn upload_memory_bound_bytes(total_bytes: u64, constant_upload_size: bool) -
             tier += 1;
         }
     }
-    part_size.saturating_mul(max_upload_parallelism() as u64 + 1)
+    part_size.saturating_mul((max_upload_parallelism() as u64).saturating_add(buffered_parts))
 }
 
 /// Maximum body size for a single S3 PUT: strictly less than 5 GiB.
@@ -274,10 +284,9 @@ enum PublicationMode {
 /// PUT request. If the object is larger, the writer will create a multipart
 /// upload and upload parts in parallel.
 ///
-/// Parts stay in flight across writes and flushes, so a writer can hold up to
-/// `LANCE_UPLOAD_CONCURRENCY` part bodies in memory at once. With a large
-/// `LANCE_INITIAL_UPLOAD_SIZE` that product is what bounds the writer's
-/// footprint, not the part size alone.
+/// Parts stay in flight across writes and flushes. See
+/// [`upload_memory_bound_bytes`] for how part growth, buffering and
+/// `LANCE_UPLOAD_CONCURRENCY` affect the writer's memory footprint.
 ///
 /// This implements the `AsyncWrite` trait.
 pub struct ObjectWriter {

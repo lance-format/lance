@@ -31,6 +31,7 @@ pub(in crate::storage) struct DynamicOpendalBackend {
     normalize_config: NormalizeConfigFn,
     build_store: BuildStoreFn,
     ordered_list: bool,
+    constant_parts: bool,
     protected_keys: Vec<&'static str>,
     fallback_option: Option<(&'static [&'static str], String)>,
     cache: Arc<RwLock<Option<CachedBackend>>>,
@@ -69,6 +70,7 @@ impl DynamicOpendalBackend {
             normalize_config,
             build_store,
             ordered_list: true,
+            constant_parts: false,
             protected_keys: Vec::new(),
             fallback_option: None,
             cache: Arc::new(RwLock::new(None)),
@@ -77,6 +79,12 @@ impl DynamicOpendalBackend {
 
     pub(in crate::storage) fn with_ordered_list(mut self, ordered: bool) -> Self {
         self.ordered_list = ordered;
+        self
+    }
+
+    #[cfg(any(feature = "oss", feature = "tencent", feature = "tos"))]
+    pub(in crate::storage) fn with_constant_parts(mut self, constant_parts: bool) -> Self {
+        self.constant_parts = constant_parts;
         self
     }
 
@@ -136,8 +144,11 @@ impl DynamicOpendalBackend {
             }
         }
 
-        let store =
-            Arc::new((self.build_store)(config.clone())?.with_ordered_list(self.ordered_list));
+        let store = Arc::new(
+            (self.build_store)(config.clone())?
+                .with_ordered_list(self.ordered_list)
+                .with_constant_parts(self.constant_parts),
+        );
         let mut cache = self.cache.write().await;
         if let Some(cached) = cache.as_ref()
             && cached.config == config

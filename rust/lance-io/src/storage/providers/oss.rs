@@ -135,10 +135,18 @@ impl StorageProvider for OssStoreProvider {
                     Self::build_oss_store,
                 )
                 .with_protected_keys(["bucket", "root"]);
-                Arc::new(dynamic.with_ordered_list(ordered))
+                Arc::new(
+                    dynamic
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             } else {
                 let store = Self::build_oss_store(Self::normalize_oss_config(&base_options)?)?;
-                Arc::new(store.with_ordered_list(ordered))
+                Arc::new(
+                    store
+                        .with_ordered_list(ordered)
+                        .with_constant_parts(params.use_constant_size_upload_parts),
+                )
             };
 
         let mut url = base_path;

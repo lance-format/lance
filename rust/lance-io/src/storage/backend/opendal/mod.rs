@@ -70,13 +70,22 @@ impl OpendalBackend {
         self
     }
 
-    #[cfg(feature = "aws")]
-    pub(in crate::storage) fn with_s3(
-        mut self,
-        conditional_updates: bool,
-        constant_parts: bool,
-    ) -> Self {
+    #[cfg(any(
+        feature = "aws",
+        feature = "azure",
+        feature = "gcp",
+        feature = "oss",
+        feature = "tencent",
+        feature = "tos",
+        feature = "huggingface"
+    ))]
+    pub(in crate::storage) fn with_constant_parts(mut self, constant_parts: bool) -> Self {
         self.constant_parts = constant_parts;
+        self
+    }
+
+    #[cfg(feature = "aws")]
+    pub(in crate::storage) fn with_s3(mut self, conditional_updates: bool) -> Self {
         if conditional_updates && self.publisher.info().capability().write_with_if_match {
             self.caps.cas = crate::storage::Cas::ContentETag;
         }
