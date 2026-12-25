@@ -3192,13 +3192,19 @@ mod tests {
         assert_eq!(actual, expected);
     }
 
-    /// Reading some children of a struct nested in a packed 2.0 struct must
-    /// never return another child's bytes: it returns the requested values or
-    /// fails.
+    /// Reading some children of a struct nested in a packed 2.0 struct, or its
+    /// children in another order, returns the values written for each child.
     #[rstest]
     #[tokio::test]
-    async fn test_v2_0_nested_packed_struct_projection_is_not_misread(
-        #[values(&["s.inner"], &["s.inner.y"], &["s.a", "s.inner.x"])] columns: &[&str],
+    async fn test_v2_0_nested_packed_struct_projection(
+        #[values(
+            &["s.inner"],
+            &["s.inner.y"],
+            &["s.a", "s.inner.x"],
+            &["s.a", "s.inner.y", "s.inner.x"]
+        )]
+        columns: &[&str],
+        #[values(false, true)] blocking: bool,
     ) {
         use lance_arrow::RecordBatchExt;
 
@@ -3238,26 +3244,42 @@ mod tests {
         )
         .unwrap();
         let expected = expected
-            .project_by_schema(&ArrowSchema::from(projection.schema.as_ref()))
+            .project_by_schema(&ArrowSchema::from(
+                &reader.schema().project(columns).unwrap(),
+            ))
             .unwrap();
-        let result = match reader
-            .read_stream_projected(
-                ReadBatchParams::RangeFull,
-                2,
-                1,
-                projection,
-                FilterExpression::no_filter(),
-            )
+        let batches = if blocking {
+            tokio::task::spawn_blocking(move || {
+                reader
+                    .read_stream_projected_blocking(
+                        ReadBatchParams::RangeFull,
+                        2,
+                        Some(projection),
+                        FilterExpression::no_filter(),
+                    )
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<RecordBatch>, _>>()
+                    .unwrap()
+            })
             .await
-        {
-            Ok(stream) => stream.try_collect::<Vec<_>>().await,
-            Err(error) => Err(error),
+            .unwrap()
+        } else {
+            reader
+                .read_stream_projected(
+                    ReadBatchParams::RangeFull,
+                    2,
+                    1,
+                    projection,
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
         };
-        if let Ok(batches) = result {
-            let actual =
-                arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
-            assert_eq!(actual, expected);
-        }
+        let actual = arrow_select::concat::concat_batches(&expected.schema(), &batches).unwrap();
+        assert_eq!(actual, expected);
     }
 
     /// Packed structs whose children are values still round-trip: fixed-width
