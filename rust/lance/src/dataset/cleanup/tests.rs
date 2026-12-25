@@ -27,6 +27,11 @@ use crate::dataset::optimize::{
     execute_compaction_plan_with_output_bases,
 };
 use crate::index::DatasetIndexExt;
+use crate::io::commit::{
+    AUTO_CLEANUP_INLINE_BUDGET, AUTO_CLEANUP_TIMEOUT_COOLDOWN, CLEANUP_IN_FLIGHT,
+    CLEANUP_TIMED_OUT_AT,
+};
+use crate::utils::test::ThrottledStoreWrapper;
 use crate::{
     dataset::transaction::{Operation, Transaction},
     dataset::{
@@ -509,6 +514,14 @@ impl MockDatasetFixture {
     // Auto-cleanup is disabled by default; this helper creates a dataset
     // with auto-cleanup enabled using the default interval/older_than.
     async fn create_some_data_with_auto_cleanup(&self) -> Result<()> {
+        self.create_some_data_with_auto_cleanup_params(AutoCleanupParams::default())
+            .await
+    }
+
+    async fn create_some_data_with_auto_cleanup_params(
+        &self,
+        auto_cleanup: AutoCleanupParams,
+    ) -> Result<()> {
         Dataset::write(
             some_batch(),
             &self.dataset_path,
@@ -516,7 +529,7 @@ impl MockDatasetFixture {
                 store_params: Some(self.os_params()),
                 commit_handler: Some(Arc::new(RenameCommitHandler)),
                 mode: WriteMode::Create,
-                auto_cleanup: Some(AutoCleanupParams::default()),
+                auto_cleanup: Some(auto_cleanup),
                 ..Default::default()
             }),
         )
