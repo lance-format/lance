@@ -8114,6 +8114,237 @@ mod tests {
         ids
     }
 
+    const SCALAR_SEGMENT_ROWS: i32 = 4;
+
+    /// Four rows with ids from `start` on, for any scalar index type.
+    fn scalar_segment_rows(start: i32) -> impl arrow_array::RecordBatchReader + Send + 'static {
+        lance_datagen::gen_batch()
+            .col(
+                "id",
+                array::step_custom::<arrow::datatypes::Int32Type>(start, 1),
+            )
+            .col(
+                "text",
+                array::cycle_utf8_literals(&["hello world", "lance"]),
+            )
+            .col(
+                "labels",
+                array::cycle_vec_var(
+                    array::step::<arrow::datatypes::Int64Type>(),
+                    Dimension::from(1),
+                    Dimension::from(2),
+                ),
+            )
+            .into_reader_rows(
+                RowCount::from(SCALAR_SEGMENT_ROWS as u64),
+                lance_datagen::BatchCount::from(1),
+            )
+    }
+
+    /// The type of an index is in the metadata of its segments. An optimize
+    /// that leaves segments out of the merge must not open them to learn it,
+    /// or each small append pays for every segment written before. Segments
+    /// from before details were recorded still have to be opened.
+    #[rstest]
+    #[case::btree(BuiltinIndexType::BTree, "id", "id >= 6", 0)]
+    #[case::btree_without_details(BuiltinIndexType::BTree, "id", "id >= 6", 2)]
+    #[case::bitmap(BuiltinIndexType::Bitmap, "id", "id >= 6", 0)]
+    #[case::zone_map(BuiltinIndexType::ZoneMap, "id", "id >= 6", 0)]
+    #[case::bloom_filter(BuiltinIndexType::BloomFilter, "id", "id = 17", 0)]
+    #[case::ngram(BuiltinIndexType::NGram, "text", "contains(text, 'hello')", 0)]
+    #[case::fm(BuiltinIndexType::Fm, "text", "contains(text, 'hello')", 0)]
+    #[case::label_list(BuiltinIndexType::LabelList, "labels", "array_has_any(labels, [1])", 0)]
+    #[tokio::test]
+    async fn test_optimize_does_not_open_unselected_scalar_segments(
+        #[case] index_type: BuiltinIndexType,
+        #[case] column: &str,
+        #[case] filter: &str,
+        #[case] num_without_details: usize,
+        #[values(0, 1)] num_to_merge: usize,
+    ) {
+        const NUM_SEGMENTS: i32 = 4;
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = Dataset::write(scalar_segment_rows(0), test_dir.as_str(), None)
+            .await
+            .unwrap();
+        dataset
+            .create_index_builder(
+                &[column],
+                IndexType::Scalar,
+                &ScalarIndexParams::for_builtin(index_type),
+            )
+            .name("test_idx".into())
+            .await
+            .unwrap();
+        for segment in 1..=NUM_SEGMENTS {
+            dataset
+                .append(scalar_segment_rows(segment * SCALAR_SEGMENT_ROWS), None)
+                .await
+                .unwrap();
+            // The last fragment stays unindexed.
+            if segment < NUM_SEGMENTS {
+                dataset
+                    .optimize_indices(&OptimizeOptions::append())
+                    .await
+                    .unwrap();
+            }
+        }
+        if num_without_details > 0 {
+            let current = dataset.load_indices_by_name("test_idx").await.unwrap();
+            let mut stripped = current.clone();
+            for segment in &mut stripped[..num_without_details] {
+                segment.index_details = None;
+                segment.index_version = 0;
+            }
+            let transaction = Transaction::new(
+                dataset.manifest.version,
+                Operation::CreateIndex {
+                    new_indices: stripped,
+                    removed_indices: current,
+                },
+                None,
+            );
+            dataset
+                .apply_commit(transaction, &Default::default(), &Default::default())
+                .await
+                .unwrap();
+        }
+
+        // Reopen with a fresh session so a cached index cannot hide a read.
+        let mut dataset = Dataset::open(test_dir.as_str()).await.unwrap();
+        let old = dataset.load_indices_by_name("test_idx").await.unwrap();
+        assert_eq!(old.len(), NUM_SEGMENTS as usize);
+        assert!(
+            old.iter()
+                .enumerate()
+                .all(|(i, segment)| segment.index_details.is_none() == (i < num_without_details))
+        );
+        dataset.table_state.storage.io_stats_incremental();
+        dataset
+            .optimize_indices(&OptimizeOptions::default().num_indices_to_merge(Some(num_to_merge)))
+            .await
+            .unwrap();
+        let requests = dataset.table_state.storage.io_stats_incremental().requests;
+        let opened = old
+            .iter()
+            .enumerate()
+            .filter(|(_, segment)| {
+                let directory = segment.uuid.to_string();
+                requests
+                    .iter()
+                    .any(|request| request.path.as_ref().contains(&directory))
+            })
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        // The newest segment is merged, or supplies the settings of the new one.
+        let expected = (0..num_without_details)
+            .chain([old.len() - 1])
+            .collect::<Vec<_>>();
+        assert_eq!(opened, expected);
+
+        let new = dataset.load_indices_by_name("test_idx").await.unwrap();
+        assert_eq!(new.len(), old.len() + 1 - num_to_merge);
+        for kept in &old[..old.len() - num_to_merge] {
+            assert!(new.contains(kept), "segment {} changed", kept.uuid);
+        }
+        let covered = new
+            .iter()
+            .filter_map(|segment| segment.fragment_bitmap.as_ref())
+            .fold(RoaringBitmap::new(), |covered, bitmap| covered | bitmap);
+        assert_eq!(covered, *dataset.table_state.fragment_bitmap);
+        let scanned = sorted_ids(&dataset, filter, false).await;
+        assert!(!scanned.is_empty());
+        assert_eq!(sorted_ids(&dataset, filter, true).await, scanned);
+    }
+
+    #[tokio::test]
+    async fn test_optimize_rejects_segments_of_different_scalar_types() {
+        let mut dataset = Dataset::write(scalar_segment_rows(0), "memory://", None)
+            .await
+            .unwrap();
+        for index_type in [BuiltinIndexType::BTree, BuiltinIndexType::Bitmap] {
+            let name = index_type.as_str().to_string();
+            dataset
+                .create_index_builder(
+                    &["id"],
+                    IndexType::Scalar,
+                    &ScalarIndexParams::for_builtin(index_type),
+                )
+                .name(name)
+                .await
+                .unwrap();
+        }
+        let segments = dataset.load_indices().await.unwrap();
+        assert_eq!(segments.len(), 2);
+
+        let error = merge_indices_with_unindexed_frags(
+            Arc::new(dataset),
+            &segments.iter().collect::<Vec<_>>(),
+            &[],
+            &OptimizeOptions::append(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::Index { .. }), "{error}");
+        assert!(
+            error.to_string().contains("invalid index deltas"),
+            "{error}"
+        );
+    }
+
+    /// A JSON index looks for a segment that learned the type of its path, so
+    /// it opens segments of its own. They must report failures the same way.
+    #[tokio::test]
+    async fn test_optimize_reports_json_segment_open_error() {
+        let test_dir = TempStrDir::default();
+        let (schema, batch) = json_btree_schema_and_batch(0..4);
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            test_dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index_builder(&["doc"], IndexType::Scalar, &json_wrapped_params("btree"))
+            .name("doc_idx".into())
+            .await
+            .unwrap();
+        let (_, more) = json_btree_schema_and_batch(4..8);
+        dataset
+            .append(RecordBatchIterator::new([Ok(more)], schema), None)
+            .await
+            .unwrap();
+
+        let mut dataset = Dataset::open(test_dir.as_str()).await.unwrap();
+        let segment = dataset
+            .load_index_by_name("doc_idx")
+            .await
+            .unwrap()
+            .unwrap();
+        for file in segment.files.as_ref().unwrap() {
+            let path = dataset
+                .indices_dir()
+                .join(segment.uuid.to_string())
+                .join(file.path.as_str());
+            dataset.table_state.storage.delete(&path).await.unwrap();
+        }
+        let error = dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Index { .. }), "{error}");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!(
+                "Cannot open index 'doc_idx' (segment {}) on column 'doc'",
+                segment.uuid
+            )),
+            "{message}"
+        );
+    }
+
     /// An in-place column rewrite takes fragment 1 out of the bloom filter
     /// segment, whose file keeps the fragment's zones and null rows; the
     /// default optimize indexes the fragment into the same segment again,
