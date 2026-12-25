@@ -333,23 +333,37 @@ mod tests {
         let mut page = large_page();
         let ranges = [0..3, 4..18, 19..24];
         for leaf in [
+            DataType::new_fixed_size_list(DataType::Utf8, 3, true),
+            DataType::new_fixed_size_list(DataType::Binary, 3, true),
+            DataType::new_fixed_size_list(DataType::Int32, 0, true),
+            DataType::FixedSizeBinary(0),
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            DataType::Utf8View,
+            DataType::BinaryView,
+            DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
+        ] {
+            page.enable_sharding_for(&leaf);
+            let tasks = page.schedule_ranges(&ranges, &io).unwrap();
+            assert_eq!(tasks.len(), 1, "expected {leaf:?} to stay unsharded");
+            assert_eq!(tasks[0].num_rows, 22);
+        }
+        for leaf in [
             DataType::Utf8,
             DataType::LargeUtf8,
             DataType::Binary,
             DataType::LargeBinary,
-            DataType::new_fixed_size_list(DataType::Utf8, 3, true),
+            DataType::Boolean,
+            DataType::FixedSizeBinary(16),
             DataType::new_fixed_size_list(DataType::Boolean, 3, true),
-            DataType::new_fixed_size_list(DataType::Int32, 0, true),
+            DataType::new_fixed_size_list(DataType::FixedSizeBinary(4), 2, true),
+            DataType::Int16,
+            DataType::new_fixed_size_list(DataType::Float32, 3, true),
         ] {
             page.enable_sharding_for(&leaf);
             let tasks = page.schedule_ranges(&ranges, &io).unwrap();
-            assert_eq!(tasks.len(), 1);
-            assert_eq!(tasks[0].num_rows, 22);
+            assert!(tasks.len() > 1, "expected {leaf:?} to shard");
+            assert_eq!(tasks.iter().map(|t| t.num_rows).sum::<u64>(), 22);
         }
-        page.enable_sharding_for(&DataType::Int16);
-        let tasks = page.schedule_ranges(&ranges, &io).unwrap();
-        assert!(tasks.len() > 1);
-        assert_eq!(tasks.iter().map(|t| t.num_rows).sum::<u64>(), 22);
     }
 
     #[test]
@@ -890,6 +904,547 @@ mod tests {
         let Err(err) = tasks.next().unwrap().decoder_fut.await else {
             panic!("expected injected follow-up I/O error");
         };
+        assert!(err.to_string().contains("injected follow-up I/O error"));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ExtendedCase {
+        Utf8Raw,
+        Utf8RawNonNull,
+        LargeUtf8Raw,
+        BinaryRaw,
+        LargeBinaryRaw,
+        Utf8Dict,
+        Utf8Fsst,
+        ListUtf8,
+        StructListUtf8,
+        Boolean,
+        ListBoolean,
+        FixedSizeListBoolean,
+    }
+
+    #[rstest::rstest]
+    #[case::utf8_raw(ExtendedCase::Utf8Raw)]
+    #[case::utf8_raw_non_null(ExtendedCase::Utf8RawNonNull)]
+    #[case::large_utf8_raw(ExtendedCase::LargeUtf8Raw)]
+    #[case::binary_raw(ExtendedCase::BinaryRaw)]
+    #[case::large_binary_raw(ExtendedCase::LargeBinaryRaw)]
+    #[case::utf8_dict(ExtendedCase::Utf8Dict)]
+    #[case::utf8_fsst(ExtendedCase::Utf8Fsst)]
+    #[case::list_utf8(ExtendedCase::ListUtf8)]
+    #[case::struct_list_utf8(ExtendedCase::StructListUtf8)]
+    #[case::boolean(ExtendedCase::Boolean)]
+    #[case::list_boolean(ExtendedCase::ListBoolean)]
+    #[case::fsl_boolean(ExtendedCase::FixedSizeListBoolean)]
+    #[tokio::test]
+    async fn test_miniblock_variable_and_bool_split_load_round_trip_and_fault(
+        #[case] case: ExtendedCase,
+    ) {
+        use arrow_array::{
+            Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, LargeBinaryArray,
+            LargeStringArray, ListArray, StringArray, StructArray, cast::AsArray,
+        };
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        use arrow_select::concat::concat;
+        use std::collections::{HashMap, VecDeque};
+
+        use crate::compression::DefaultDecompressionStrategy;
+        use crate::decoder::{LoadedPageShard, PageEncoding, StructuralFieldDecoder};
+        use crate::encoder::{
+            ColumnIndexSequence, EncodingOptions, MIN_PAGE_BUFFER_ALIGNMENT, OutOfLineBuffers,
+        };
+        use crate::encodings::logical::r#struct::StructuralStructDecoder;
+        use crate::format::metadata::compressive_encoding::Compression;
+        use crate::format::metadata::page_layout::Layout;
+        use crate::repdef::RepDefBuilder;
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+
+        type RecordedCall = (Vec<Range<u64>>, bool);
+
+        #[derive(Debug)]
+        struct BytesRecordingIo {
+            data: Bytes,
+            bypass: bool,
+            fail_on_call: Option<usize>,
+            calls: Arc<Mutex<Vec<RecordedCall>>>,
+        }
+
+        impl BytesRecordingIo {
+            fn new(data: Bytes, fail_on_call: Option<usize>) -> Arc<Self> {
+                Arc::new(Self {
+                    data,
+                    bypass: false,
+                    fail_on_call,
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                })
+            }
+        }
+
+        impl EncodingsIo for BytesRecordingIo {
+            fn submit_request(&self, ranges: Vec<Range<u64>>, _priority: u64) -> Chunks {
+                let mut log = self.calls.lock().unwrap();
+                let call_idx = log.len();
+                log.push((ranges.clone(), self.bypass));
+                drop(log);
+                if self.fail_on_call == Some(call_idx) {
+                    return futures::future::ready(Err(Error::io("injected follow-up I/O error")))
+                        .boxed();
+                }
+                let slices = ranges
+                    .into_iter()
+                    .map(|r| self.data.slice(r.start as usize..r.end as usize))
+                    .collect();
+                futures::future::ready(Ok(slices)).boxed()
+            }
+
+            fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+                Some(Arc::new(Self {
+                    data: self.data.clone(),
+                    bypass: true,
+                    fail_on_call: self.fail_on_call,
+                    calls: self.calls.clone(),
+                }))
+            }
+        }
+
+        let with_meta = |field: ArrowField, kv: &[(&str, &str)]| {
+            let mut meta = HashMap::new();
+            for &(k, v) in kv {
+                meta.insert(k.to_string(), v.to_string());
+            }
+            field.with_metadata(meta)
+        };
+
+        let make_string_rows =
+            |n: usize, nullable: bool, repetitive: bool| -> Vec<Option<String>> {
+                (0..n)
+                    .map(|i| {
+                        if nullable && i % 13 == 0 {
+                            None
+                        } else if repetitive {
+                            Some(format!("category_{:02}_repeated_value_tag", i % 4))
+                        } else if i % 17 == 0 {
+                            Some(String::new())
+                        } else {
+                            Some(format!("row_{i:05}_payload_{}", "x".repeat(24 + (i % 19))))
+                        }
+                    })
+                    .collect()
+            };
+
+        let (input, field, leaf, path): (ArrayRef, ArrowField, DataType, VecDeque<u32>) = match case
+        {
+            ExtendedCase::Utf8Raw => {
+                let arr: ArrayRef =
+                    Arc::new(StringArray::from(make_string_rows(1200, true, false)));
+                let f = with_meta(
+                    ArrowField::new("data", DataType::Utf8, true),
+                    &[("lance-encoding:compression", "none")],
+                );
+                (arr, f, DataType::Utf8, VecDeque::from([0]))
+            }
+            ExtendedCase::Utf8RawNonNull => {
+                let arr: ArrayRef =
+                    Arc::new(StringArray::from(make_string_rows(1200, false, false)));
+                let f = with_meta(
+                    ArrowField::new("data", DataType::Utf8, false),
+                    &[("lance-encoding:compression", "none")],
+                );
+                (arr, f, DataType::Utf8, VecDeque::from([0]))
+            }
+            ExtendedCase::LargeUtf8Raw => {
+                let rows = make_string_rows(1200, true, false);
+                let arr: ArrayRef = Arc::new(LargeStringArray::from(rows));
+                let f = with_meta(
+                    ArrowField::new("data", DataType::LargeUtf8, true),
+                    &[("lance-encoding:compression", "none")],
+                );
+                (arr, f, DataType::LargeUtf8, VecDeque::from([0]))
+            }
+            ExtendedCase::BinaryRaw => {
+                let rows: Vec<Option<Vec<u8>>> = (0..1200)
+                    .map(|i| {
+                        (i % 11 != 0).then(|| {
+                            if i % 19 == 0 {
+                                Vec::new()
+                            } else {
+                                vec![(i % 251) as u8; 20 + (i % 29)]
+                            }
+                        })
+                    })
+                    .collect();
+                let refs: Vec<Option<&[u8]>> = rows.iter().map(|r| r.as_deref()).collect();
+                let arr: ArrayRef = Arc::new(BinaryArray::from(refs));
+                let f = with_meta(
+                    ArrowField::new("data", DataType::Binary, true),
+                    &[("lance-encoding:compression", "none")],
+                );
+                (arr, f, DataType::Binary, VecDeque::from([0]))
+            }
+            ExtendedCase::LargeBinaryRaw => {
+                let rows: Vec<Option<Vec<u8>>> = (0..1200)
+                    .map(|i| (i % 11 != 0).then(|| vec![(i % 251) as u8; 20 + (i % 29)]))
+                    .collect();
+                let refs: Vec<Option<&[u8]>> = rows.iter().map(|r| r.as_deref()).collect();
+                let arr: ArrayRef = Arc::new(LargeBinaryArray::from(refs));
+                let f = with_meta(
+                    ArrowField::new("data", DataType::LargeBinary, true),
+                    &[("lance-encoding:compression", "none")],
+                );
+                (arr, f, DataType::LargeBinary, VecDeque::from([0]))
+            }
+            ExtendedCase::Utf8Dict => {
+                let arr: ArrayRef = Arc::new(StringArray::from(make_string_rows(5000, true, true)));
+                let f = ArrowField::new("data", DataType::Utf8, true);
+                (arr, f, DataType::Utf8, VecDeque::from([0]))
+            }
+            ExtendedCase::Utf8Fsst => {
+                let rows: Vec<Option<String>> = (0..1500)
+                    .map(|i| {
+                        (i % 13 != 0).then(|| {
+                            format!(
+                                "the_quick_brown_fox_jumps_over_the_lazy_dog_segment_{i:05}_suffix"
+                            )
+                        })
+                    })
+                    .collect();
+                let arr: ArrayRef = Arc::new(StringArray::from(rows));
+                let f = with_meta(
+                    ArrowField::new("data", DataType::Utf8, true),
+                    &[("lance-encoding:compression", "fsst")],
+                );
+                (arr, f, DataType::Utf8, VecDeque::from([0]))
+            }
+            ExtendedCase::ListUtf8 | ExtendedCase::StructListUtf8 => {
+                let row_specs: &[(bool, usize)] = &[
+                    (false, 0), // leading null list
+                    (true, 0),  // leading empty list
+                    (true, 120),
+                    (true, 180),
+                    (true, 0),
+                    (true, 900), // spans >= 3 chunks with small minichunk_size
+                    (false, 0),
+                    (true, 140),
+                    (true, 260),
+                    (true, 0),
+                    (true, 150),
+                    (true, 200),
+                ];
+                let mut vals = Vec::new();
+                let mut lens = Vec::new();
+                let mut valid = Vec::new();
+                for (r, &(ok, len)) in row_specs.iter().enumerate() {
+                    valid.push(ok);
+                    lens.push(len);
+                    for j in 0..len {
+                        if j % 23 == 0 {
+                            vals.push(None);
+                        } else {
+                            vals.push(Some(format!("r{r}_j{j}_{}", "s".repeat(12 + (j % 9)))));
+                        }
+                    }
+                }
+                let item_field = Arc::new(with_meta(
+                    ArrowField::new("item", DataType::Utf8, true),
+                    &[("lance-encoding:compression", "none")],
+                ));
+                let mut arr: ArrayRef = Arc::new(ListArray::new(
+                    item_field.clone(),
+                    OffsetBuffer::from_lengths(lens),
+                    Arc::new(StringArray::from(vals)),
+                    Some(NullBuffer::from(valid)),
+                ));
+                if case == ExtendedCase::StructListUtf8 {
+                    let list_field = ArrowField::new("items", arr.data_type().clone(), true);
+                    arr = Arc::new(StructArray::new(
+                        vec![list_field].into(),
+                        vec![arr],
+                        Some(NullBuffer::from_iter((0..row_specs.len()).map(|i| i != 6))),
+                    ));
+                    let f = ArrowField::new("data", arr.data_type().clone(), true);
+                    (arr, f, DataType::Utf8, VecDeque::from([0, 0]))
+                } else {
+                    let f = ArrowField::new("data", arr.data_type().clone(), true);
+                    (arr, f, DataType::Utf8, VecDeque::from([0]))
+                }
+            }
+            ExtendedCase::Boolean => {
+                let arr: ArrayRef = Arc::new(BooleanArray::from_iter(
+                    (0..20_000).map(|i| (i % 17 != 0).then_some(i % 3 == 0)),
+                ));
+                let f = ArrowField::new("data", DataType::Boolean, true);
+                (arr, f, DataType::Boolean, VecDeque::from([0]))
+            }
+            ExtendedCase::ListBoolean => {
+                let row_specs: &[(bool, usize)] = &[
+                    (false, 0),
+                    (true, 0),
+                    (true, 1200),
+                    (true, 1500),
+                    (true, 14_000), // spans >= 3 chunks
+                    (false, 0),
+                    (true, 1800),
+                    (true, 2200),
+                    (true, 0),
+                    (true, 1900),
+                ];
+                let mut vals = Vec::new();
+                let mut lens = Vec::new();
+                let mut valid = Vec::new();
+                for (r, &(ok, len)) in row_specs.iter().enumerate() {
+                    valid.push(ok);
+                    lens.push(len);
+                    for j in 0..len {
+                        vals.push((j % 19 != 0).then_some((r + j) % 2 == 0));
+                    }
+                }
+                let item_field = Arc::new(ArrowField::new("item", DataType::Boolean, true));
+                let arr: ArrayRef = Arc::new(ListArray::new(
+                    item_field,
+                    OffsetBuffer::from_lengths(lens),
+                    Arc::new(BooleanArray::from_iter(vals)),
+                    Some(NullBuffer::from(valid)),
+                ));
+                let f = ArrowField::new("data", arr.data_type().clone(), true);
+                (arr, f, DataType::Boolean, VecDeque::from([0]))
+            }
+            ExtendedCase::FixedSizeListBoolean => {
+                let n = 8_000;
+                let dim = 3;
+                let vals = Arc::new(BooleanArray::from_iter(
+                    (0..n * dim).map(|i| (i % 23 != 0).then_some(i % 5 < 2)),
+                ));
+                let item_field = Arc::new(ArrowField::new("item", DataType::Boolean, true));
+                let arr: ArrayRef = Arc::new(FixedSizeListArray::new(
+                    item_field,
+                    dim as i32,
+                    vals,
+                    Some(NullBuffer::from_iter((0..n).map(|i| i % 13 != 0))),
+                ));
+                let leaf = arr.data_type().clone();
+                let f = ArrowField::new("data", leaf.clone(), true);
+                (arr, f, leaf, VecDeque::from([0]))
+            }
+        };
+
+        let make_decoder =
+            || StructuralStructDecoder::new(vec![field.clone()].into(), true, true, false).unwrap();
+        let lance_field = lance_core::datatypes::Field::try_from(&field).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let mut col_seq = ColumnIndexSequence::default();
+        let options = EncodingOptions {
+            max_page_bytes: 32 * 1024 * 1024,
+            cache_bytes_per_column: 32 * 1024 * 1024,
+            keep_original_array: true,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut encoder =
+            create_test_field_encoder(strategy.as_ref(), &lance_field, &mut col_seq, &options)
+                .unwrap();
+        let mut external = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut tasks = encoder
+            .maybe_encode(
+                input.clone(),
+                &mut external,
+                RepDefBuilder::default(),
+                0,
+                input.len() as u64,
+            )
+            .unwrap();
+        tasks.extend(encoder.flush(&mut external).unwrap());
+        let mut pages = Vec::new();
+        for t in tasks {
+            pages.push(t.await.unwrap());
+        }
+        let cols = encoder.finish(&mut external).await.unwrap();
+        assert_eq!(cols.len(), 1);
+        pages.extend(cols.into_iter().next().unwrap().final_pages);
+        assert_eq!(pages.len(), 1, "{case:?}: expected a single MiniBlock page");
+        let encoded_page = pages.into_iter().next().unwrap();
+
+        let PageEncoding::Structural(page_layout) = &encoded_page.description else {
+            panic!("{case:?}: expected structural page layout");
+        };
+        let Some(Layout::MiniBlockLayout(mini_block)) = &page_layout.layout else {
+            panic!(
+                "{case:?}: expected MiniBlockLayout, got {:?}",
+                page_layout.layout
+            );
+        };
+        // Assert we actually exercised the intended codecs!
+        match case {
+            ExtendedCase::Utf8Dict => {
+                assert!(
+                    mini_block.dictionary.is_some(),
+                    "expected dictionary-encoded Utf8"
+                );
+            }
+            ExtendedCase::Utf8Fsst => {
+                let comp = mini_block
+                    .value_compression
+                    .as_ref()
+                    .and_then(|v| v.compression.as_ref());
+                assert!(
+                    matches!(comp, Some(Compression::Fsst(_))),
+                    "expected FSST compression, got {comp:?}"
+                );
+            }
+            ExtendedCase::Utf8Raw
+            | ExtendedCase::Utf8RawNonNull
+            | ExtendedCase::LargeUtf8Raw
+            | ExtendedCase::BinaryRaw
+            | ExtendedCase::LargeBinaryRaw => {
+                let comp = mini_block
+                    .value_compression
+                    .as_ref()
+                    .and_then(|v| v.compression.as_ref());
+                assert!(
+                    matches!(comp, Some(Compression::Variable(_))),
+                    "expected Variable (BinaryMiniBlock), got {comp:?}"
+                );
+            }
+            _ => {}
+        }
+
+        let mut blob = Vec::<u8>::new();
+        let mut offsets_and_sizes = Vec::new();
+        for buf in encoded_page.data {
+            let pad = lance_core::utils::bit::pad_bytes::<{ MIN_PAGE_BUFFER_ALIGNMENT as usize }>(
+                blob.len(),
+            );
+            blob.resize(blob.len() + pad, 0);
+            let start = blob.len() as u64;
+            let len = buf.len() as u64;
+            blob.extend_from_slice(&buf);
+            offsets_and_sizes.push((start, len));
+        }
+        let raw_bytes = Bytes::from(blob);
+
+        let decompressors = DefaultDecompressionStrategy::default();
+        let mut scheduler =
+            MiniBlockScheduler::try_new(&offsets_and_sizes, 7, None, mini_block, &decompressors)
+                .unwrap();
+        scheduler.enable_sharding_for(&leaf);
+
+        let init_io: Arc<dyn EncodingsIo> = BytesRecordingIo::new(raw_bytes.clone(), None);
+        let init = scheduler.init_layout().unwrap();
+        let init_ranges: Vec<Range<u64>> = init.required_ranges().cloned().collect();
+        let init_bufs = init_io.submit_request(init_ranges, 0).await.unwrap();
+        let cached = scheduler
+            .init_from_buffers(init.with_buffers(init_bufs).unwrap(), &init_io)
+            .await
+            .unwrap();
+        scheduler.try_load(&cached).unwrap();
+
+        let num_chunks = scheduler
+            .page_meta
+            .as_ref()
+            .unwrap()
+            .chunk_index
+            .num_chunks();
+        assert!(
+            num_chunks >= 3,
+            "{case:?}: expected multi-chunk page (>=3), got {num_chunks}"
+        );
+
+        let len = input.len() as u64;
+        let full = vec![0..len];
+        let disjoint = vec![0..2, 3..5, 6..8, 9..len];
+        let mut selections = vec![&full];
+        if len >= 12 {
+            selections.push(&disjoint);
+        }
+        for ranges in selections {
+            let expected_parts: Vec<ArrayRef> = ranges
+                .iter()
+                .map(|r| input.slice(r.start as usize, (r.end - r.start) as usize))
+                .collect();
+            let expected_refs: Vec<&dyn Array> =
+                expected_parts.iter().map(|a| a.as_ref()).collect();
+            let expected = concat(&expected_refs).unwrap();
+
+            for drain_step in [1_u64, 5, expected.len() as u64] {
+                let rec = BytesRecordingIo::new(raw_bytes.clone(), None);
+                let io: Arc<dyn EncodingsIo> = rec.clone();
+                let load_tasks = scheduler
+                    .schedule_ranges_with_policy(ranges, &io, path.len() - 1, 256, 256)
+                    .unwrap();
+                assert!(
+                    load_tasks.len() >= 2,
+                    "{case:?}: expected split loads, got {}",
+                    load_tasks.len()
+                );
+                let mut field_decoder = make_decoder();
+                for task in load_tasks {
+                    let decoder = task.decoder_fut.await.unwrap();
+                    field_decoder
+                        .accept_page(LoadedPageShard {
+                            decoder,
+                            path: path.clone(),
+                        })
+                        .unwrap();
+                }
+                // Check no duplicate or overlapping byte range reads across loads.
+                let calls = rec.calls.lock().unwrap();
+                let mut seen: Vec<Range<u64>> = calls
+                    .iter()
+                    .flat_map(|(req_ranges, _)| req_ranges.iter().cloned())
+                    .collect();
+                drop(calls);
+                seen.sort_by_key(|r| (r.start, r.end));
+                for pair in seen.windows(2) {
+                    assert!(
+                        pair[0].end <= pair[1].start,
+                        "{case:?}: overlapping chunk fetches {:?} and {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+
+                let mut remaining = expected.len() as u64;
+                let mut batches = Vec::new();
+                while remaining > 0 {
+                    let take = remaining.min(drain_step);
+                    let arr = field_decoder.drain(take).unwrap().decode().unwrap().array;
+                    batches.push(arr.as_struct().column(0).clone());
+                    remaining -= take;
+                }
+                let batch_refs: Vec<&dyn Array> = batches.iter().map(|a| a.as_ref()).collect();
+                let actual = concat(&batch_refs).unwrap();
+                assert_eq!(actual.to_data(), expected.to_data(), "{case:?} mismatch");
+            }
+        }
+
+        // Inject mid-stream I/O error on follow-up load 1 when there are >= 2 loads.
+        let failing_rec = BytesRecordingIo::new(raw_bytes, Some(1));
+        let failing_io: Arc<dyn EncodingsIo> = failing_rec;
+        let mut tasks = scheduler
+            .schedule_ranges_with_policy(&full, &failing_io, path.len() - 1, 256, 256)
+            .unwrap()
+            .into_iter();
+        let first_task = tasks.next().unwrap();
+        let first_rows = first_task.num_rows;
+        let mut prefix_decoder = make_decoder();
+        prefix_decoder
+            .accept_page(LoadedPageShard {
+                decoder: first_task.decoder_fut.await.unwrap(),
+                path,
+            })
+            .unwrap();
+        let prefix = prefix_decoder
+            .drain(first_rows)
+            .unwrap()
+            .decode()
+            .unwrap()
+            .array;
+        assert_eq!(
+            prefix.as_struct().column(0).to_data(),
+            input.slice(0, first_rows as usize).to_data()
+        );
+        let second_task = tasks
+            .next()
+            .expect("expected at least two split loads for fault injection");
+        let err = second_task.decoder_fut.await.unwrap_err();
         assert!(err.to_string().contains("injected follow-up I/O error"));
     }
 }
