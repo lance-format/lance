@@ -534,6 +534,12 @@ being limited to <code>struct</code> only.</p>
 of a GeoArrow point) cannot be dropped or renamed while the column stays, because
 the extension type fixes the column's storage layout. Drop or rename the whole
 column instead.</p>
+<p>Map columns must keep a non-nullable <code>entries</code> struct with both <code>key</code> and
+<code>value</code> fields and a non-nullable <code>key</code> field. Dropping <code>key</code>, <code>value</code>, or the
+only field of a key or value struct, or making <code>entries</code> or <code>key</code> nullable, is
+rejected while the map stays. Drop the whole map column or <code>entries</code> instead;
+dropping one of several fields in a key or value struct, changing <code>value</code>
+nullability, and renaming map child fields remain allowed.</p>
 <p>To actually remove the data from disk, the files must be rewritten to remove the
 columns and then the old files must be deleted. This can be done using
 <code>dataset.optimize.compact_files(...)</code> followed by
