@@ -10,7 +10,7 @@ so every benchmark here is parametrized on it:
   ``v1_indexed`` — ``use_index(True)`` with an indexed key.  Takes the legacy
       indexed-scan path (``create_indexed_scan_joined_stream``).
   ``v2_hash`` — ``use_index(False)``.  Disables the index gate in
-      ``can_use_create_plan``, so the DataFusion path
+      ``resolve_route``, so the DataFusion path
       (``LanceRead + HashJoin``) runs instead.
 
 For a partial-schema source the write sink is a second, independent choice, made
@@ -542,7 +542,7 @@ def test_update_only(benchmark, narrow: Target, plan: str) -> None:
 def test_delete_by_source(benchmark, narrow: Target) -> None:
     """Deleting rows absent from the source requires a full target scan.
 
-    The index gate in `can_use_create_plan` rejects this shape outright, so
+    The index gate in `resolve_route` rejects this shape outright, so
     there is no v1 variant to compare against.
     """
     source = narrow_source(existing_rows(CLAUSE_SOURCE_ROWS))
@@ -596,7 +596,7 @@ def test_composite_key_fully_indexed(benchmark, narrow: Target, plan: str) -> No
 def test_composite_key_partially_indexed(benchmark, narrow: Target) -> None:
     """One key column unindexed, which forces the hash join regardless of flag.
 
-    A partial index probe would under-match, so `can_use_create_plan` keeps
+    A partial index probe would under-match, so `resolve_route` keeps
     this shape off the indexed path.
     """
     source = narrow_source(existing_rows(CLAUSE_SOURCE_ROWS))

@@ -12,12 +12,12 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{InvertedIndexParams, SCORE_COL};
 use lance_index::{IndexType, optimize::OptimizeOptions, scalar::FullTextSearchQuery};
-use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
 
 async fn open_cold(uri: &str) -> (Dataset, Arc<IOTracker>) {
     let io = Arc::new(IOTracker::default());
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(io.clone()),
+    let params = StorageParams {
+        backend_wrappers: vec![io.clone()],
         ..Default::default()
     };
     let ds = DatasetBuilder::from_uri(uri)

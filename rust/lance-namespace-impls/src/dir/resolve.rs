@@ -12,12 +12,13 @@ use futures::StreamExt;
 use lance::dataset::refs::check_valid_branch;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
-use lance_io::object_store::throttle::is_throttle_error;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, ReadDirOptions};
+use lance_io::storage::Error as StorageError;
+use lance_io::storage::Path;
+use lance_io::storage::throttle::is_throttle_error;
+use lance_io::storage::{ReadDirOptions, Storage, StorageParams, StorageRegistry};
+use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
-use lance_namespace::models::{DescribeTableRequest, Identity};
-use object_store::Error as ObjectStoreError;
-use object_store::path::Path;
+use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
 
 use super::{DirectoryNamespace, TableStatus, manifest};
 
@@ -39,10 +40,10 @@ impl DirectoryNamespace {
             .write_manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::from_directory(
-                    self.root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
-                    self.object_store.clone(),
+                    self.storage.clone(),
                     self.base_path.clone(),
                     self.table_discovery_mode.has_directory_listing(),
                     self.inline_optimization_enabled,
@@ -53,6 +54,37 @@ impl DirectoryNamespace {
             })
             .await?;
         Ok(Some(manifest_ns.clone()))
+    }
+
+    /// The manifest namespace to run a schema change on table `id` through, or
+    /// `None` when reads find that table by directory listing.
+    ///
+    /// Reads resolve a root table to its listed directory, either always or, in
+    /// migration mode, when the manifest does not have it. The change must reach
+    /// that same directory: the manifest may not know the table, or may register
+    /// its name at another location.
+    pub(super) async fn manifest_ns_for_schema_change(
+        &self,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<Arc<manifest::ManifestNamespace>>> {
+        let is_listed_root = self.table_discovery_mode.has_directory_listing()
+            && id.as_ref().is_some_and(|id| id.len() == 1);
+        if is_listed_root && !self.table_discovery_mode.uses_manifest_for_root() {
+            return Ok(None);
+        }
+        let manifest_ns = self.manifest_ns_for_write().await?;
+        if is_listed_root && let Some(manifest_ns) = &manifest_ns {
+            let request = TableExistsRequest {
+                id: id.clone(),
+                ..Default::default()
+            };
+            match manifest_ns.table_exists(request).await {
+                Ok(()) => {}
+                Err(e) if Self::is_manifest_table_absent_error(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(manifest_ns)
     }
 
     /// Lazily open the `__manifest` dataset (read-only) into the read cell.
@@ -77,10 +109,10 @@ impl DirectoryNamespace {
             .manifest_ns
             .get_or_try_init(|| async {
                 manifest::ManifestNamespace::open_from_directory(
-                    self.root.clone(),
+                    self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
-                    self.object_store.clone(),
+                    self.storage.clone(),
                     self.base_path.clone(),
                     self.table_discovery_mode.has_directory_listing(),
                     self.inline_optimization_enabled,
@@ -167,7 +199,7 @@ impl DirectoryNamespace {
         None
     }
 
-    /// Page size requested from [`ObjectStore::read_dir_page`] while scanning the namespace
+    /// Page size requested from [`Storage::read_dir_page`] while scanning the namespace
     /// directory for tables. Only bounds the cost of one backend request on stores that push
     /// pagination down (S3, GCS, Azure); `list_directory_tables` always walks every page.
     const LIST_DIRECTORY_PAGE_SIZE: usize = 1000;
@@ -179,7 +211,7 @@ impl DirectoryNamespace {
 
         loop {
             let page = self
-                .object_store
+                .storage
                 .read_dir_page(
                     self.base_path.clone(),
                     ReadDirOptions {
@@ -308,13 +340,16 @@ impl DirectoryNamespace {
             .unwrap_or_else(|| "table id '<unknown>'".to_string())
     }
 
+    /// The URI to open the table `id` at, under the root resolved at build time.
     pub(super) async fn resolve_table_location(&self, id: &Option<Vec<String>>) -> Result<String> {
         let mut describe_req = DescribeTableRequest::new();
         describe_req.id = id.clone();
         describe_req.load_detailed_metadata = Some(false);
 
         // Use internal impl to avoid counting this as an external API call
-        let describe_resp = self.describe_table_impl(describe_req).await?;
+        let describe_resp = self
+            .describe_table_impl(describe_req, &self.resolved_root)
+            .await?;
 
         describe_resp.location.ok_or_else(|| {
             lance_core::Error::from(NamespaceError::TableNotFound {
@@ -483,10 +518,45 @@ impl DirectoryNamespace {
 
     pub(super) async fn table_has_actual_manifests(&self, table_name: &str) -> Result<bool> {
         manifest::ManifestNamespace::path_has_actual_manifests(
-            &self.object_store,
+            &self.storage,
             &self.table_path(table_name),
         )
         .await
+    }
+
+    /// The name of root table `id` when reads find it by directory listing but
+    /// the manifest does not have it, such as one written without the namespace.
+    /// The manifest alone would treat that name as free.
+    pub(super) async fn listed_table_missing_from_manifest(
+        &self,
+        manifest_ns: &manifest::ManifestNamespace,
+        id: &Option<Vec<String>>,
+    ) -> Result<Option<String>> {
+        if !self.table_discovery_mode.has_directory_listing()
+            || id.as_ref().is_none_or(|id| id.len() != 1)
+        {
+            return Ok(None);
+        }
+        // The manifest accepts names that no listed directory can have.
+        let Ok(table_name) = Self::table_name_from_id(id) else {
+            return Ok(None);
+        };
+        let status = self.check_table_status(&table_name).await?;
+        if !status.exists
+            || status.is_deregistered
+            || !self.table_has_actual_manifests(&table_name).await?
+        {
+            return Ok(None);
+        }
+        let request = TableExistsRequest {
+            id: id.clone(),
+            ..Default::default()
+        };
+        match manifest_ns.table_exists(request).await {
+            Ok(()) => Ok(None),
+            Err(e) if Self::is_manifest_table_absent_error(&e) => Ok(Some(table_name)),
+            Err(e) => Err(e),
+        }
     }
 
     pub(super) async fn filter_declared_tables(
@@ -565,20 +635,19 @@ impl DirectoryNamespace {
     }
 
     pub(super) async fn table_uri_has_actual_manifests(&self, table_uri: &str) -> Result<bool> {
-        let table_path = self.object_store_path_from_uri(table_uri)?;
-        manifest::ManifestNamespace::path_has_actual_manifests(&self.object_store, &table_path)
-            .await
+        let table_path = self.storage_path_from_uri(table_uri)?;
+        manifest::ManifestNamespace::path_has_actual_manifests(&self.storage, &table_path).await
     }
 
-    pub(super) fn object_store_path_from_uri(&self, uri: &str) -> Result<Path> {
-        ObjectStore::extract_path_from_uri(self.store_registry(), uri)
+    pub(super) fn storage_path_from_uri(&self, uri: &str) -> Result<Path> {
+        Storage::extract_path_from_uri(self.store_registry(), uri).map_err(Into::into)
     }
 
-    fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    fn store_registry(&self) -> Arc<StorageRegistry> {
         self.session
             .as_ref()
             .map(|session| session.store_registry())
-            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()))
+            .unwrap_or_else(|| Arc::new(StorageRegistry::default()))
     }
 
     /// Normalize and validate a branch selector: `None`, empty, and `main` mean
@@ -739,9 +808,9 @@ impl DirectoryNamespace {
         if let Some(extra_storage_options) = extra_storage_options {
             merged_storage_options.extend(extra_storage_options);
         }
-        let store_params = (!merged_storage_options.is_empty()).then(|| ObjectStoreParams {
+        let store_params = (!merged_storage_options.is_empty()).then(|| StorageParams {
             storage_options_accessor: Some(Arc::new(
-                lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                lance_io::storage::StorageOptionsAccessor::with_static_options(
                     merged_storage_options,
                 ),
             )),
@@ -771,8 +840,19 @@ impl DirectoryNamespace {
         Ok(dataset)
     }
 
+    /// The location returned to callers for a root table. A relative root is
+    /// absolute here, so the location names this table from any directory.
     pub(super) fn table_full_uri(&self, table_name: &str) -> String {
-        format!("{}/{}.lance", self.root, table_name)
+        Self::table_uri_under(&self.root, table_name)
+    }
+
+    /// The URI to open a root table at, under the root resolved at build time.
+    pub(super) fn table_open_uri(&self, table_name: &str) -> String {
+        Self::table_uri_under(&self.resolved_root, table_name)
+    }
+
+    pub(super) fn table_uri_under(root: &str, table_name: &str) -> String {
+        format!("{root}/{table_name}.lance")
     }
 
     /// Get the object store path for a table (relative to base_path)
@@ -851,7 +931,7 @@ impl DirectoryNamespace {
     }
 
     async fn read_table_dir_status(&self, table_path: Path) -> Result<TableStatus> {
-        match self.object_store.read_dir(table_path).await {
+        match self.storage.read_dir(table_path).await {
             Ok(entries) => {
                 let exists = !entries.is_empty();
                 let is_deregistered = entries.iter().any(|e| e.ends_with(".lance-deregistered"));
@@ -864,7 +944,7 @@ impl DirectoryNamespace {
             }
             // Local filesystems error on a missing directory where object stores
             // return an empty listing; both mean the table does not exist.
-            Err(e) if manifest::ManifestNamespace::is_not_found_load_error(&e) => Ok(TableStatus {
+            Err(StorageError::NotFound { .. }) => Ok(TableStatus {
                 exists: false,
                 is_deregistered: false,
                 has_reserved_file: false,
@@ -872,7 +952,7 @@ impl DirectoryNamespace {
             // Any other failure must propagate: collapsing it to "does not exist"
             // lets a transient error overwrite a live table via create/exist-ok
             // callers and destroys the retry evidence classifiers depend on.
-            Err(e) => Err(Self::classify_storage_error(e)),
+            Err(e) => Err(Self::classify_storage_error(e.into())),
         }
     }
 
@@ -886,7 +966,7 @@ impl DirectoryNamespace {
         }
         let detail = err.to_string();
         if let Error::IO { source, .. } = err.find_root()
-            && let Some(os_err) = source.downcast_ref::<ObjectStoreError>()
+            && let Some(os_err) = source.downcast_ref::<StorageError>()
         {
             if is_throttle_error(os_err) {
                 return NamespaceError::Throttling {
@@ -913,8 +993,8 @@ impl DirectoryNamespace {
     /// Detect a clearly-transient 5xx not already caught by [`is_throttle_error`].
     /// `object_store` does not expose HTTP status codes, so match the (deliberately
     /// narrow) canonical status phrases in the message.
-    fn is_service_unavailable_error(err: &ObjectStoreError) -> bool {
-        if let ObjectStoreError::Generic { source, .. } = err {
+    fn is_service_unavailable_error(err: &StorageError) -> bool {
+        if let StorageError::Generic { source, .. } = err {
             let message = source.to_string().to_ascii_lowercase();
             message.contains("503 service unavailable")
                 || message.contains("502 bad gateway")

@@ -27,10 +27,11 @@ use datafusion::physical_plan::{
 use datafusion_expr::Expr;
 use futures::StreamExt;
 use lance_core::ROW_ADDR;
+use lance_datafusion::membership::protect_memberships;
 use lance_datafusion::projection::ProjectionPlan;
 
 use crate::Dataset;
-use crate::dataset::TakeBuilder;
+use crate::dataset::take::take_stored_addresses;
 use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, target_blob_handling,
@@ -173,7 +174,11 @@ impl MergeConditionExec {
                 .build(),
         );
         let physical = |condition: Expr, clause: &str| -> DFResult<Arc<dyn PhysicalExpr>> {
-            let condition = simplifier.simplify(simplifier.coerce(condition, &eval_df_schema)?)?;
+            let condition = simplifier.coerce(condition, &eval_df_schema)?;
+            let condition = protect_memberships(condition, &eval_df_schema, &|part| {
+                simplifier.simplify(part)
+            })?;
+            let condition = simplifier.simplify(condition)?;
             let condition = session.create_physical_expr(condition, &eval_df_schema)?;
             let data_type = condition.data_type(eval_schema.as_ref())?;
             if data_type != DataType::Boolean {
@@ -323,10 +328,9 @@ impl Evaluator {
             .map(|&i| take(batch.column(i), &indices, None))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some(take) = &self.take {
-            let taken =
-                TakeBuilder::try_new_from_addresses(self.dataset.clone(), addrs, take.clone())?
-                    .execute()
-                    .await?;
+            // The conditions were planned against the stored types, which for
+            // JSON is JSONB rather than the text a public take returns.
+            let taken = take_stored_addresses(&self.dataset, &addrs, take.clone()).await?;
             if taken.num_rows() != candidates.len() {
                 return Err(DataFusionError::Internal(format!(
                     "Took {} of {} rows for the merge insert conditions",

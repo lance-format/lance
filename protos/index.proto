@@ -231,18 +231,24 @@ message VectorIndexDetails {
    */
   map<string, string> runtime_hints = 9;
 
-  /* A 32-byte v1 BLAKE3 fingerprint of the final IVF coarse-routing state:
-   * - Index distance metric.
-   * - Centroid scalar type and shape (count and dimension).
-   * - Centroid values in partition-ID order and coordinate order.
-   *
-   * Readers may reuse routing only for identical, well-formed fingerprints.
-   * This field is reserved for v1; future schemes use a different field.
-   * Absent when no reliable v1 fingerprint is available.
+  /* Optional v1 identity of the final IVF coarse-routing state. Omit when
+   * the writer cannot establish the identity for this output segment.
+   * Readers route independently if absent, malformed, or bound to another
+   * segment. Future schemes must use a different field.
    * See "Coarse-routing fingerprint" in
    * docs/src/format/index/vector/index.md for the canonical encoding.
    */
-  optional bytes coarse_quantizer_fingerprint = 10;
+  CoarseRoutingIdentity coarse_routing_identity = 10;
+}
+
+// A writer's assertion about one physical IVF segment.
+message CoarseRoutingIdentity {
+  // The 16 raw bytes of the enclosing IndexMetadata.uuid at write time.
+  bytes segment_uuid = 1;
+  /* The 32 raw BLAKE3 bytes for the final metric and ordered centroids.
+   * After verifying segment_uuid, compare only this digest across segments.
+   */
+  bytes fingerprint = 2;
 }
 
 // Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.

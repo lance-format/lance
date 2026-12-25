@@ -58,24 +58,37 @@ async fn adaptive_batch_dataset(
     is_multi_delta: bool,
     metric: MetricType,
 ) -> Dataset {
+    adaptive_dataset(index_type, is_multi_delta, metric, 2_000, 16).await
+}
+
+/// `num_rows` random vectors over 4 fragments with an index of `num_partitions`.
+/// With `is_multi_delta`, 500 more rows are appended and indexed as a second
+/// delta.
+async fn adaptive_dataset(
+    index_type: &str,
+    is_multi_delta: bool,
+    metric: MetricType,
+    num_rows: u32,
+    num_partitions: usize,
+) -> Dataset {
     let mut dataset = gen_batch()
         .col("i", array::step::<Int32Type>())
         .col(
             "vec",
             array::rand_vec::<Float32Type>(Dimension::from(ADAPTIVE_DIM as u32)),
         )
-        .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(500))
+        .into_ram_dataset(FragmentCount::from(4), FragmentRowCount::from(num_rows / 4))
         .await
         .unwrap();
     let params = match index_type {
-        "IVF_FLAT" => VectorIndexParams::ivf_flat(16, metric),
-        "IVF_PQ" => VectorIndexParams::ivf_pq(16, 8, 4, metric, 10),
+        "IVF_FLAT" => VectorIndexParams::ivf_flat(num_partitions, metric),
+        "IVF_PQ" => VectorIndexParams::ivf_pq(num_partitions, 8, 4, metric, 10),
         "IVF_SQ" => VectorIndexParams::with_ivf_sq_params(
             metric,
-            IvfBuildParams::new(16),
+            IvfBuildParams::new(num_partitions),
             SQBuildParams::default(),
         ),
-        "IVF_RQ" => VectorIndexParams::ivf_rq(16, 8, metric),
+        "IVF_RQ" => VectorIndexParams::ivf_rq(num_partitions, 8, metric),
         other => panic!("unsupported index type {other}"),
     };
     dataset
@@ -90,7 +103,7 @@ async fn adaptive_batch_dataset(
         .unwrap();
     if is_multi_delta {
         let extra = gen_batch()
-            .col("i", array::step_custom::<Int32Type>(2000, 1))
+            .col("i", array::step_custom::<Int32Type>(num_rows as i32, 1))
             .col(
                 "vec",
                 array::rand_vec::<Float32Type>(Dimension::from(ADAPTIVE_DIM as u32)),
@@ -1087,6 +1100,65 @@ async fn test_batch_knn_adaptive_nprobes_matches_single(
     }
 }
 
+/// A filter that passes few rows spreads the nearest matches over more
+/// partitions than an unfiltered search of the same `k` reads. Recall is relative
+/// to searching every partition of the same index, so it measures the choice of
+/// partitions alone.
+#[rstest]
+#[tokio::test]
+async fn test_adaptive_nprobes_selective_filter_recall(
+    #[values("IVF_FLAT", "IVF_PQ", "IVF_SQ", "IVF_RQ")] index_type: &str,
+    #[values(false, true)] is_multi_delta: bool,
+) {
+    let num_partitions = 64;
+    let k = 10;
+    let filter = Some("i % 50 = 0");
+    let dataset = adaptive_dataset(
+        index_type,
+        is_multi_delta,
+        MetricType::L2,
+        4_000,
+        num_partitions,
+    )
+    .await;
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(adaptive_batch_queries(&dataset).await),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut exhaustive_scan = dataset.scan();
+    configure_adaptive_scan(&mut exhaustive_scan, &queries, k, filter, None, true);
+    exhaustive_scan
+        .minimum_nprobes(num_partitions)
+        .maximum_nprobes(num_partitions);
+    let exhaustive = exhaustive_scan.try_into_batch().await.unwrap();
+
+    let mut single_hits = 0;
+    let mut batch_hits = 0;
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let nearest = rows_for_query(&exhaustive, query_index);
+        let nearest = nearest["i"].as_primitive::<Int32Type>().values();
+        assert_eq!(nearest.len(), k);
+        let count_hits = |found: &RecordBatch| {
+            let found = found["i"].as_primitive::<Int32Type>().values();
+            nearest.iter().filter(|id| found.contains(id)).count()
+        };
+        let query = queries.value(query_index);
+        let mut single_scan = dataset.scan();
+        configure_adaptive_scan(&mut single_scan, &query, k, filter, None, true);
+        single_hits += count_hits(&single_scan.try_into_batch().await.unwrap());
+        batch_hits += count_hits(&rows_for_query(&batch, query_index));
+    }
+    for (search, hits) in [("single", single_hits), ("batch", batch_hits)] {
+        let recall = hits as f32 / (ADAPTIVE_QUERIES * k) as f32;
+        assert!(recall >= 0.7, "{search} recall {recall} below 0.7");
+    }
+}
+
 #[tokio::test]
 async fn test_rq_batch_probe_routing_with_filtered_deletions() {
     let mut dataset = adaptive_batch_dataset("IVF_RQ", false, MetricType::L2).await;
@@ -1350,6 +1422,130 @@ async fn test_knn_adaptive_fewer_than_k_match_skips_null_vectors(
                 vec![0, 2, 4],
                 "batch={is_batch} query {query_index}: rows without a vector must not be \
                  returned, got distances {:?}",
+                indexed[DIST_COL].as_primitive::<Float32Type>().values()
+            );
+        }
+    }
+}
+
+/// An index build also leaves out a row whose vector it cannot score: one with
+/// a `NaN` element, or an all-zero vector under cosine, which has no
+/// direction. Probing never reaches such a row either, so the fewer-than-k
+/// shortcut must leave it out, as a flat search does. A cosine build keeps a
+/// nonzero vector with a null element (normalizing reads it as zero, as flat
+/// search does), so the shortcut must keep that row.
+#[rstest]
+#[tokio::test]
+async fn test_knn_adaptive_fewer_than_k_match_skips_unindexable_vectors(
+    #[values(MetricType::Cosine, MetricType::L2)] metric: MetricType,
+    #[values(false, true)] enable_stable_row_ids: bool,
+) {
+    let num_rows = 2000;
+    let unindexable_rows = [1, 3];
+    let mut values = array::rand::<Float32Type>()
+        .generate_default(RowCount::from((num_rows * ADAPTIVE_DIM) as u64))
+        .unwrap()
+        .as_primitive::<Float32Type>()
+        .values()
+        .to_vec();
+    for row in unindexable_rows {
+        let vector = &mut values[row * ADAPTIVE_DIM..(row + 1) * ADAPTIVE_DIM];
+        if metric == MetricType::Cosine {
+            vector.fill(0.0);
+        } else {
+            vector[0] = f32::NAN;
+        }
+    }
+    // Under cosine, row 2 has a null first element and stays indexable.
+    let null_element = (metric == MetricType::Cosine).then_some(2 * ADAPTIVE_DIM);
+    let values = Float32Array::from_iter(
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| (Some(i) != null_element).then_some(*value)),
+    );
+    let vectors = FixedSizeListArray::try_new_from_values(values, ADAPTIVE_DIM as i32).unwrap();
+    let rows = RecordBatch::try_from_iter([
+        (
+            "i",
+            Arc::new(arrow_array::Int32Array::from_iter_values(
+                0..num_rows as i32,
+            )) as arrow_array::ArrayRef,
+        ),
+        ("vec", Arc::new(vectors)),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        arrow_array::RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 500,
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx".into()),
+            &VectorIndexParams::ivf_flat(16, metric),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let query_values = (0..ADAPTIVE_QUERIES * ADAPTIVE_DIM)
+        .map(|i| (i % 7) as f32 / 7.0 + 0.1)
+        .collect::<Vec<_>>();
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+    // Rows 0..5 match, fewer than k, and two of them cannot be indexed.
+    let filter = Some("i < 5");
+
+    for is_batch in [false, true] {
+        let batch = if is_batch {
+            let mut scan = dataset.scan();
+            configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+            scan.distance_metric(metric);
+            Some(scan.try_into_batch().await.unwrap())
+        } else {
+            None
+        };
+        for query_index in 0..ADAPTIVE_QUERIES {
+            let query = Float32Array::from(
+                query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM].to_vec(),
+            );
+            let indexed = match &batch {
+                Some(batch) => rows_for_query(batch, query_index),
+                None => {
+                    let mut scan = dataset.scan();
+                    configure_adaptive_scan(&mut scan, &query, k, filter, None, true);
+                    scan.distance_metric(metric);
+                    scan.try_into_batch().await.unwrap()
+                }
+            };
+            let mut flat_scan = dataset.scan();
+            configure_adaptive_scan(&mut flat_scan, &query, k, filter, None, false);
+            flat_scan.distance_metric(metric);
+            let flat = flat_scan.try_into_batch().await.unwrap();
+            let mut flat_rows = flat["i"].as_primitive::<Int32Type>().values().to_vec();
+            flat_rows.sort_unstable();
+            assert_eq!(flat_rows, vec![0, 2, 4], "flat search, {metric:?}");
+
+            let mut rows = indexed["i"].as_primitive::<Int32Type>().values().to_vec();
+            rows.sort_unstable();
+            assert_eq!(
+                rows,
+                flat_rows,
+                "{metric:?} batch={is_batch} query {query_index}: rows the index left out \
+                 must not be returned, got distances {:?}",
                 indexed[DIST_COL].as_primitive::<Float32Type>().values()
             );
         }

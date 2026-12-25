@@ -43,8 +43,8 @@ use crate::encoder::{
 };
 use crate::encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
-    MAX_LARGE_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
-    MiniBlockCompressor, MiniBlockLevelSizer, MiniBlockLevelSizes,
+    MAX_LARGE_MINIBLOCK_BYTES, MAX_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed,
+    MiniBlockCompressionContext, MiniBlockCompressor, MiniBlockLevelSizer, MiniBlockLevelSizes,
 };
 use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
 use crate::format::metadata::CompressiveEncoding;
@@ -788,6 +788,32 @@ impl PrimitiveStructuralEncoder {
         }
         // Otherwise only use miniblock if it is narrow
         Self::is_narrow(data_block)
+    }
+
+    /// Whether a packed struct with only fixed-width children has to use mini-blocks
+    /// because the file version cannot store it in a full-zip page.
+    fn packed_struct_needs_miniblock(
+        data_block: &DataBlock,
+        encoding_metadata: &HashMap<String, String>,
+        compression_strategy: &dyn CompressionStrategy,
+    ) -> bool {
+        let DataBlock::Struct(packed) = data_block else {
+            return false;
+        };
+        if packed.has_variable_width_child()
+            || compression_strategy.allows_fixed_packed_struct_full_zip()
+            || encoding_metadata.contains_key(STRUCTURAL_ENCODING_META_KEY)
+        {
+            return false;
+        }
+        // A chunk must hold at least two rows.
+        let bits_per_row = packed
+            .children
+            .iter()
+            .filter_map(|child| child.as_fixed_width_ref())
+            .map(|child| child.bits_per_value)
+            .sum::<u64>();
+        2 * bits_per_row.div_ceil(8) < MAX_MINIBLOCK_BYTES
     }
 
     fn prefers_fullzip(encoding_metadata: &HashMap<String, String>) -> bool {
@@ -3420,7 +3446,13 @@ impl PrimitiveStructuralEncoder {
                 return Ok(DensePageEncoding::Encoded(encoded));
             }
         }
-        if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref()) {
+        if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref())
+            || Self::packed_struct_needs_miniblock(
+                &data_block,
+                encoding_metadata.as_ref(),
+                compression_strategy.as_ref(),
+            )
+        {
             log::debug!(
                 "Encoding column {} with {} items using mini-block layout",
                 column_idx,

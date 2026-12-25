@@ -245,18 +245,23 @@ impl Footprint {
         }
         self.add_rows(true);
         for fragment in fragments {
-            match &fragment.row_id_meta {
-                Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
-                    Ok(sequence) => self.supply_row_ids(&sequence.to_treemap()),
-                    Err(_) => self.mark_opaque(),
-                },
-                // The ids live in the data files, which a footprint does not read.
-                Some(RowIdMeta::Column) => self.mark_opaque(),
-                None => {}
-            }
+            self.supply_fragment_row_ids(fragment);
             for file in &fragment.files {
                 self.write_field_data(Ref::Local(0), field_refs(&file.fields), true);
             }
+        }
+    }
+
+    /// Claim carried row ids without treating a compaction's rows as inserts.
+    fn supply_fragment_row_ids(&mut self, fragment: &Fragment) {
+        match &fragment.row_id_meta {
+            Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
+                Ok(sequence) => self.supply_row_ids(&sequence.to_treemap()),
+                Err(_) => self.mark_opaque(),
+            },
+            // The ids live in the data files, which a footprint does not read.
+            Some(RowIdMeta::Column) => self.mark_opaque(),
+            None => {}
         }
     }
 
@@ -340,13 +345,16 @@ impl Footprint {
         }
     }
 
-    /// What a `Rewrite` does to the indices over the rows it moves.
+    /// What a `Rewrite` does to row ids and the indices over the rows it moves.
     fn rewrite_facts(
         &mut self,
         groups: &[RewriteGroup],
         rewritten_indices: &[RewrittenIndex],
         writes_frag_reuse_index: bool,
     ) {
+        for fragment in groups.iter().flat_map(|group| &group.new_fragments) {
+            self.supply_fragment_row_ids(fragment);
+        }
         self.remap_indices_over(
             groups
                 .iter()

@@ -87,6 +87,48 @@ async fn only_the_later_writers_own_read_assertion_can_block_it(#[case] first_re
     assert!(!winner.manifest().config.contains_key("copied"));
 }
 
+#[rstest::rstest]
+#[case::rename(|field| Action::AlterField(AlterField::new(field).with_name("renamed")))]
+#[case::drop(|field| Action::DropField(DropField::new(field)))]
+#[tokio::test]
+async fn stale_schema_edit_conflicts_with_reused_field_id(#[case] edit: fn(FieldRef) -> Action) {
+    use crate::dataset::NewColumnTransform;
+
+    // A column in its own file can release its ID when dropped.
+    let column = |expr: &str| NewColumnTransform::SqlExpressions(vec![("x".into(), expr.into())]);
+    let mut dataset = test_dataset(false).await;
+    dataset
+        .add_columns(column("a + 1"), None, None)
+        .await
+        .unwrap();
+    let read = dataset.clone();
+    let field = read.schema().field("x").unwrap();
+    let pending = edit(FieldRef::Committed(field.id));
+
+    dataset.drop_columns(&["x"]).await.unwrap();
+    dataset
+        .add_columns(column("a + 2"), None, None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.schema().field("x").unwrap(), field);
+
+    let error = try_commit(read, vec![pending]).await.unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("definition of field 'x' changed"),
+        "{error}"
+    );
+    assert_eq!(
+        dataset.latest_version_id().await.unwrap(),
+        dataset.version_id()
+    );
+}
+
 #[tokio::test]
 async fn late_validation_failure_rolls_back_data_schema_and_config() {
     let dir = TempStrDir::default();

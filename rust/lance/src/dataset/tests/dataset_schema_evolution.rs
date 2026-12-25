@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::dataset_io::file_object_store_uri;
+use super::dataset_take_deletions::{DelayedDeletionReads, open_dataset, write_dataset};
 use crate::Dataset;
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::{
-    ColumnAlteration, MergeInsertBuilder, NewColumnTransform, WhenMatched, WhenNotMatched,
-    WriteMode, WriteParams,
+    BatchUDF, ColumnAlteration, MergeInsertBuilder, NewColumnTransform, WhenMatched,
+    WhenNotMatched, WriteMode, WriteParams,
 };
+use crate::session::Session;
 use arrow_array::{
-    Array, ArrayRef, Decimal32Array, Decimal64Array, FixedSizeListArray, Int32Array, Int64Array,
-    ListArray, NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray,
+    Array, ArrayRef, BinaryArray, Decimal32Array, Decimal64Array, FixedSizeBinaryArray,
+    FixedSizeListArray, Int32Array, Int64Array, ListArray, NullArray, RecordBatch,
+    RecordBatchIterator, StringArray, StructArray,
 };
+use arrow_array::{cast::AsArray, types::Int32Type};
 use arrow_schema::{
     DataType, Field as ArrowField, Field, Fields as ArrowFields, Fields, Schema as ArrowSchema,
 };
@@ -18,9 +24,14 @@ use lance_core::datatypes::{
 };
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
+use lance_io::storage::StorageParams;
 use rstest::rstest;
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
 
 #[rstest]
 #[tokio::test]
@@ -2365,4 +2376,459 @@ async fn test_filtered_scan_list_fixed_size_list_struct(#[case] kind: &str) {
             .as_ref(),
         &[21]
     );
+}
+
+#[rstest]
+#[case::primary(false)]
+#[case::registered_base(true)]
+#[tokio::test]
+async fn add_columns_bounds_fragment_reads(#[case] registered: bool) -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 4).await;
+    let reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(10)));
+    let clone_dir = TempStrDir::default();
+    let mut dataset = if registered {
+        let mut source = Dataset::open(&uri).await?;
+        source
+            .shallow_clone(clone_dir.as_str(), source.version_id(), None)
+            .await?;
+        DatasetBuilder::from_uri(clone_dir.as_str())
+            .with_store_params(StorageParams {
+                io_parallelism: Some(4),
+                ..Default::default()
+            })
+            .with_base_store_params(
+                &uri,
+                StorageParams {
+                    io_parallelism: Some(2),
+                    backend_wrappers: vec![reads.clone()],
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await?
+    } else {
+        open_dataset(&uri, 2, reads.clone()).await
+    };
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("copy".into(), "id".into())]),
+            None,
+            None,
+        )
+        .await?;
+
+    // Each fragment loads one deletion vector from the cold store.
+    assert_eq!(reads.peak(), 2, "peak concurrent fragment reads");
+    let batch = dataset.scan().try_into_batch().await?;
+    assert_eq!(
+        batch["copy"].as_primitive::<Int32Type>().values().as_ref(),
+        [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_cleans_up_in_flight_fragments() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 4).await;
+    let reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(10)));
+    let mut dataset = open_dataset(&uri, 2, reads).await;
+    let files = || {
+        std::fs::read_dir(dir.path().join("data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = files();
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "copy",
+        DataType::Int32,
+        true,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            // Fail on the second live row of the third fragment, after starting its writer.
+            if batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .contains(&10)
+            {
+                return Err(crate::Error::invalid_input("injected UDF failure"));
+            }
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![batch["id"].clone()],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    let error = dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("injected UDF failure"),
+        "{error}"
+    );
+    assert_eq!(files(), before);
+    Ok(())
+}
+
+#[rstest]
+#[case::primary(false)]
+#[case::registered_base(true)]
+#[tokio::test]
+async fn add_columns_bounds_data_file_reads(#[case] registered: bool) -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 4).await;
+    let mut prep = Dataset::open(&uri).await?;
+    prep.add_columns(
+        NewColumnTransform::SqlExpressions(vec![("extra".into(), "id + id".into())]),
+        None,
+        None,
+    )
+    .await?;
+    prep.add_columns(
+        NewColumnTransform::SqlExpressions(vec![("extra2".into(), "extra + id".into())]),
+        None,
+        None,
+    )
+    .await?;
+    assert!(
+        prep.get_fragments()
+            .iter()
+            .all(|fragment| fragment.metadata().files.len() == 3),
+        "expected 3 data files per fragment"
+    );
+
+    let reads = Arc::new(DelayedDeletionReads::new_for_data(Duration::from_millis(
+        20,
+    )));
+    let clone_dir = TempStrDir::default();
+    let mut dataset = if registered {
+        prep.shallow_clone(clone_dir.as_str(), prep.version_id(), None)
+            .await?;
+        DatasetBuilder::from_uri(clone_dir.as_str())
+            .with_store_params(StorageParams {
+                io_parallelism: Some(4),
+                ..Default::default()
+            })
+            .with_base_store_params(
+                &uri,
+                StorageParams {
+                    io_parallelism: Some(2),
+                    backend_wrappers: vec![reads.clone()],
+                    ..Default::default()
+                },
+            )
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await?
+    } else {
+        open_dataset(&uri, 2, reads.clone()).await
+    };
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("sum".into(), "id + extra + extra2".into())]),
+            None,
+            Some(1),
+        )
+        .await?;
+
+    assert!(
+        reads.reads() >= 12,
+        "expected reads across all 12 data files, got {}",
+        reads.reads()
+    );
+    assert_eq!(reads.peak(), 2, "peak concurrent data-file reads");
+    let batch = dataset.scan().try_into_batch().await?;
+    assert_eq!(
+        batch["sum"].as_primitive::<Int32Type>().values().as_ref(),
+        [6, 12, 18, 30, 36, 42, 54, 60, 66, 78, 84, 90]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_aborts_without_launching_doomed_fragments() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 6).await;
+    let initial = Dataset::open(&uri).await?;
+    let frag0_file = initial.get_fragments()[0].metadata().files[0].path.clone();
+    // Gate fragment 0's data-file reads until fragment 1 fails while
+    // fragment 0 sits ahead of it in FuturesOrdered.
+    let (release_frag0, frag0_gate) = tokio::sync::watch::channel(false);
+    let reads = Arc::new(DelayedDeletionReads::new_for_file_gated(
+        frag0_file, frag0_gate,
+    ));
+    let mut dataset = open_dataset(&uri, 2, reads).await;
+    let files = || {
+        std::fs::read_dir(dir.path().join("data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = files();
+
+    let seen_fragments = Arc::new(Mutex::new(BTreeSet::new()));
+    let mapper_calls = Arc::new(AtomicUsize::new(0));
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "copy",
+        DataType::Int32,
+        true,
+    )]));
+    let schema = output_schema.clone();
+    let seen = seen_fragments.clone();
+    let calls = mapper_calls.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let ids = batch["id"].as_primitive::<Int32Type>().values();
+            for &id in ids.iter() {
+                seen.lock().unwrap().insert(id / 4);
+            }
+            // Fail on the first live row of fragment 1.
+            if ids.contains(&5) {
+                let _ = release_frag0.send(true);
+                return Err(crate::Error::invalid_input("injected UDF failure"));
+            }
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![batch["id"].clone()],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+
+    let error = dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("injected UDF failure"),
+        "{error}"
+    );
+
+    let seen = seen_fragments.lock().unwrap();
+    assert!(seen.contains(&1), "expected failing fragment 1 to run");
+    assert!(
+        seen.iter().all(|&frag| frag < 2),
+        "expected no doomed fragments (>= 2) to launch after error, saw {seen:?}"
+    );
+    assert!(
+        mapper_calls.load(Ordering::SeqCst) <= 2,
+        "expected prompt cooperative abort, got {} mapper calls",
+        mapper_calls.load(Ordering::SeqCst)
+    );
+    assert_eq!(files(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_variable_width_output_stays_serial() -> crate::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 8).await;
+    let reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(10)));
+    let mut dataset = open_dataset(&uri, 8, reads.clone()).await;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "payload",
+        DataType::Binary,
+        true,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            let values = vec![7_u8; 16];
+            let output = BinaryArray::from_iter_values((0..batch.num_rows()).map(|_| &values));
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(output)],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(1))
+        .await?;
+    assert_eq!(
+        reads.peak(),
+        1,
+        "variable-width output must stay serial to bound updater buffering"
+    );
+    assert_eq!(dataset.count_rows(None).await?, 24);
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_wide_fixed_width_output_bounds_concurrency_below_io_parallelism()
+-> crate::Result<()> {
+    const PAYLOAD_BYTES: i32 = 3 * 1024 * 1024;
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    write_dataset(&uri, 8).await;
+    let reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(10)));
+    let mut dataset = open_dataset(&uri, 8, reads.clone()).await;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "payload",
+        DataType::FixedSizeBinary(PAYLOAD_BYTES),
+        true,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            let output = FixedSizeBinaryArray::try_new(
+                PAYLOAD_BYTES,
+                arrow_buffer::Buffer::from_vec(vec![
+                    42_u8;
+                    batch.num_rows() * PAYLOAD_BYTES as usize
+                ]),
+                None,
+            )?;
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(output)],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(1))
+        .await?;
+    assert!(
+        reads.peak() <= 2,
+        "wide fixed-width output peak {} must stay bounded below io_parallelism=8",
+        reads.peak()
+    );
+    let batch = dataset
+        .scan()
+        .project(&["payload"])?
+        .try_into_batch()
+        .await?;
+    assert_eq!(batch.num_rows(), 24);
+    let payloads = batch["payload"].as_fixed_size_binary();
+    assert!(
+        (0..payloads.len()).all(|i| payloads.value(i).len() == PAYLOAD_BYTES as usize),
+        "expected every row to hold a 3 MiB payload"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn add_columns_wide_fixed_width_input_bounds_concurrency_below_io_parallelism()
+-> crate::Result<()> {
+    const NUM_FRAGMENTS: usize = 12;
+    const ROWS_PER_FRAGMENT: usize = 1_024;
+    const DIM: i32 = 2_048;
+
+    let dir = tempfile::tempdir()?;
+    let uri = file_object_store_uri(dir.path());
+    let item = Arc::new(Field::new("item", DataType::Float32, false));
+    let input_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "vector",
+        DataType::FixedSizeList(item.clone(), DIM),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(
+        input_schema.clone(),
+        vec![Arc::new(FixedSizeListArray::try_new(
+            item,
+            DIM,
+            Arc::new(arrow_array::Float32Array::from(vec![
+                1.0_f32;
+                ROWS_PER_FRAGMENT
+                    * DIM as usize
+            ])),
+            None,
+        )?)],
+    )?;
+    let written = Dataset::write(
+        RecordBatchIterator::new(
+            std::iter::repeat_n(batch, NUM_FRAGMENTS).map(Ok),
+            input_schema,
+        ),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: ROWS_PER_FRAGMENT,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    assert_eq!(written.get_fragments().len(), NUM_FRAGMENTS);
+    drop(written);
+
+    let reads = Arc::new(DelayedDeletionReads::new_for_data(Duration::from_millis(
+        20,
+    )));
+    let mut dataset = DatasetBuilder::from_uri(&uri)
+        .with_store_params(StorageParams {
+            io_parallelism: Some(8),
+            backend_wrappers: vec![reads.clone()],
+            ..Default::default()
+        })
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await?;
+    let output_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "answer",
+        DataType::Int32,
+        false,
+    )]));
+    let schema = output_schema.clone();
+    let udf = BatchUDF {
+        mapper: Box::new(move |batch| {
+            let vector = batch["vector"].as_fixed_size_list();
+            let values = vector
+                .values()
+                .as_primitive::<arrow_array::types::Float32Type>();
+            assert_eq!(values.value(0), 1.0_f32);
+            Ok(RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![42; batch.num_rows()]))],
+            )?)
+        }),
+        output_schema,
+        result_checkpoint: None,
+    };
+    dataset
+        .add_columns(NewColumnTransform::BatchUDF(udf), None, Some(8))
+        .await?;
+
+    assert!(
+        reads.peak() <= 3,
+        "wide fixed-width input peak {} must stay bounded below io_parallelism=8",
+        reads.peak()
+    );
+    assert_eq!(
+        dataset.count_rows(None).await?,
+        NUM_FRAGMENTS * ROWS_PER_FRAGMENT
+    );
+    let out = dataset
+        .scan()
+        .project(&["answer"])?
+        .try_into_batch()
+        .await?;
+    let answers = out["answer"].as_primitive::<Int32Type>();
+    assert_eq!(answers.len(), NUM_FRAGMENTS * ROWS_PER_FRAGMENT);
+    assert!(answers.iter().all(|v| v == Some(42)));
+    Ok(())
 }

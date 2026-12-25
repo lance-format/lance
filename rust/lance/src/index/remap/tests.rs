@@ -11,6 +11,7 @@ use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_index::scalar::BuiltinIndexType;
 use lance_linalg::distance::DistanceType;
 use lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS;
+use lance_table::format::IndexMetadata;
 use rstest::rstest;
 
 use crate::dataset::transaction::{Operation, Transaction};
@@ -141,7 +142,16 @@ async fn test_remap_partial_map_does_not_keep_index() {
     let RemapResult::Remapped(remapped) = result else {
         panic!("vector index should be remapped");
     };
-    assert_eq!(remapped.index_details, *index_meta.index_details.unwrap());
+    let original = CoarseQuantizerFingerprint::from_metadata(&index_meta).unwrap();
+    let output = IndexMetadata {
+        uuid: remapped.new_id,
+        index_details: Some(Arc::new(remapped.index_details)),
+        ..index_meta
+    };
+    assert_eq!(
+        CoarseQuantizerFingerprint::from_metadata(&output),
+        Some(original)
+    );
 
     let complete_remap = RowAddrRemap::direct((0u64..256).map(|offset| (offset, None)).collect());
     let mut legacy_dataset = dataset.clone();
@@ -272,7 +282,7 @@ async fn test_remap_index_rejects_malformed_covering_fields() {
     dataset.index_cache.clear().await;
     let metadata_key = crate::session::index_caches::IndexMetadataKey {
         version: dataset.version().version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     };
     dataset

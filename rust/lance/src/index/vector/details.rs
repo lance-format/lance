@@ -14,10 +14,10 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use lance_file::reader::FileReaderOptions;
-use lance_index::pb::VectorIndexDetails;
 use lance_index::pb::VectorMetricType;
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
+use lance_index::pb::{CoarseRoutingIdentity, VectorIndexDetails};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
@@ -36,7 +36,6 @@ use lance_index::vector::sq::builder::SQBuildParams;
 use super::{StageParams, VectorIndexParams};
 use crate::dataset::Dataset;
 use crate::index::loading::open_index_proto;
-use crate::index::vector::coarse_quantizer::CoarseQuantizerFingerprint;
 use crate::{Error, Result};
 
 // Private structs for JSON serialization of VectorIndexDetails.
@@ -89,11 +88,11 @@ enum CompressionDetailsJson {
 /// `built_target` is the vectors per partition the build settled on, which
 /// `params` may not carry: an index built from a partition count or centroids
 /// records the size they gave. A target in `params` wins.
-/// `fingerprint` describes the final routing model, not the requested build parameters.
+/// The optional routing identity describes the final model and its output segment.
 pub fn vector_index_details(
     params: &VectorIndexParams,
     built_target: Option<usize>,
-    fingerprint: Option<CoarseQuantizerFingerprint>,
+    coarse_routing_identity: Option<CoarseRoutingIdentity>,
 ) -> prost_types::Any {
     let metric_type = match params.metric_type {
         lance_linalg::distance::DistanceType::L2 => VectorMetricType::L2,
@@ -173,7 +172,7 @@ pub fn vector_index_details(
         hnsw_index_config,
         compression,
         runtime_hints,
-        coarse_quantizer_fingerprint: fingerprint.map(|value| value.to_bytes()),
+        coarse_routing_identity,
     };
     prost_types::Any::from_msg(&details).unwrap()
 }
@@ -604,7 +603,7 @@ pub async fn infer_vector_index_details(
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
     let file_sizes = index.file_size_map();
     let reader: Arc<dyn Reader> = super::open_index_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &index_file,
         INDEX_FILE_NAME,
         &file_sizes,
@@ -657,14 +656,14 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
         hnsw_index_config: None,
         compression,
         runtime_hints: Default::default(),
-        coarse_quantizer_fingerprint: None,
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
 
 async fn convert_v3_metadata_to_details(
     dataset: &Dataset,
-    file_dir: &object_store::path::Path,
+    file_dir: &lance_io::storage::Path,
 ) -> Result<prost_types::Any> {
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
     use lance_index::pb::vector_index_details::*;
@@ -798,7 +797,7 @@ async fn convert_v3_metadata_to_details(
         hnsw_index_config,
         compression,
         runtime_hints: Default::default(),
-        coarse_quantizer_fingerprint: None,
+        coarse_routing_identity: None,
     };
     Ok(prost_types::Any::from_msg(&details).unwrap())
 }
@@ -812,11 +811,11 @@ enum CompressionKind {
 
 async fn open_lance_file(
     dataset: &Dataset,
-    path: &object_store::path::Path,
+    path: &lance_io::storage::Path,
 ) -> Result<lance_file::reader::FileReader> {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+        dataset.table_state.storage.clone(),
+        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
     );
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
@@ -848,7 +847,7 @@ mod tests {
             hnsw_index_config: hnsw,
             compression,
             runtime_hints: Default::default(),
-            coarse_quantizer_fingerprint: None,
+            coarse_routing_identity: None,
         };
         prost_types::Any::from_msg(&details).unwrap()
     }
@@ -998,7 +997,7 @@ mod tests {
                 hnsw_index_config: None,
                 compression: None,
                 runtime_hints: Default::default(),
-                coarse_quantizer_fingerprint: None,
+                coarse_routing_identity: None,
             };
             prost_types::Any::from_msg(&d).unwrap()
         };

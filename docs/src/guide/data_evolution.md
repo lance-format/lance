@@ -262,6 +262,11 @@ Starting with Lance file format `2.2`, nested sub-column removal is supported fo
 nested types (for example `people.item.city` on `list<struct<...>>`), instead of
 being limited to `struct` only.
 
+Fields under a column with an Arrow extension type (for example the coordinates
+of a GeoArrow point) cannot be dropped or renamed while the column stays, because
+the extension type fixes the column's storage layout. Drop or rename the whole
+column instead.
+
 To actually remove the data from disk, the files must be rewritten to remove the
 columns and then the old files must be deleted. This can be done using
 `dataset.optimize.compact_files(...)` followed by
@@ -331,8 +336,9 @@ the other columns.
 
 !!! note
 
-    If the column has an index, the index will be dropped if the column type is
-    changed.
+    A cast is refused while an index depends on the column, on a field nested
+    inside it, or on a column that contains it. Drop the index first, then
+    build it again after the cast.
 
 This method can be used to change the vector type of a column. For example, we
 can change a float32 embedding column into a float16 column to save disk space

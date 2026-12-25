@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use super::utils::AllocTracker;
 use all_asserts::assert_le;
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, types::Float32Type};
+use arrow_array::{
+    Array, ArrayRef, Float32Array, RecordBatch, RecordBatchIterator, types::Float32Type,
+};
 use arrow_schema::{DataType, Field, Schema};
 use lance::Dataset;
 use lance::dataset::{InsertBuilder, WriteMode, WriteParams};
@@ -18,13 +20,13 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_linalg::distance::MetricType;
 
 #[tokio::test]
 async fn test_nullable_fragment_sampling_memory_stays_bounded() {
     let dim = 1024;
-    let num_fragments = 4;
+    let num_fragments = 3;
     let rows_per_fragment = 8_192;
     let sample_size = 32;
     let schema = Arc::new(Schema::new(vec![Field::new(
@@ -34,10 +36,13 @@ async fn test_nullable_fragment_sampling_memory_stays_bounded() {
     )]));
 
     let batches = (0..num_fragments)
-        .map(|seed| {
-            let values = lance_testing::datagen::generate_random_array_with_seed::<Float32Type>(
-                rows_per_fragment * dim as usize,
-                [seed as u8; 32],
+        .map(|fragment| {
+            let len = rows_per_fragment * dim as usize;
+            // High-entropy values keep the encoded fragments full size, so the
+            // full-scan lower bound below holds; cheaper than seeded random floats.
+            let values = Float32Array::from_iter_values(
+                (fragment * len..(fragment + 1) * len)
+                    .map(|i| (i as u32).wrapping_mul(2_654_435_761) as f32),
             );
             let vectors = Arc::new(
                 arrow_array::FixedSizeListArray::try_new_from_values(values, dim).unwrap(),
@@ -120,7 +125,7 @@ async fn test_ivf_split_reshuffle_memory_stays_bounded() {
     )]));
     // Cloud stores report a 64 KiB block size; the re-read must not size its
     // batches from it.
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         block_size: Some(64 * 1024),
         ..Default::default()
     };

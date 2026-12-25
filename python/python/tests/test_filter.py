@@ -19,6 +19,14 @@ import pyarrow.compute as pc
 import pytest
 from lance.vector import vec_to_table
 
+# PyArrow 16 and later write unsigned integers, large_string, large_binary,
+# date64, time32 and time64("ns") as types Lance can decode inside a struct or
+# list. Older versions cannot filter on such nested fields.
+requires_pyarrow_16 = pytest.mark.skipif(
+    int(pa.__version__.split(".")[0]) < 16,
+    reason="PyArrow < 16 cannot write these nested types to Substrait",
+)
+
 
 def create_table(nrows=100):
     intcol = pa.array(range(nrows))
@@ -76,6 +84,47 @@ def test_simple_predicates(dataset):
         assert dataset.to_table(filter=expr) == dataset.to_table().filter(expr)
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("f32").isin([0.1, 0.7]), id="float32"),
+        pytest.param(~pc.field("f32").isin([0.1]), id="float32_not"),
+        pytest.param(
+            (pc.field("f32") > 0.5) & pc.field("f32").isin([0.7]), id="float32_and"
+        ),
+        pytest.param(pc.field("i64").isin([float(2**53)]), id="int64"),
+        pytest.param(pc.field("u64").isin([float(2**53)]), id="uint64"),
+        pytest.param(pc.field("s", "f32").isin([0.1]), id="struct_field"),
+    ],
+)
+@pytest.mark.parametrize("use_index", [False, True])
+def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
+    """PyArrow casts an `isin` value set to the column's type. Widening the
+    column to float64 instead makes 0.1 miss the float32 nearest to it, and
+    makes 2**53 match 2**53 + 1 as well."""
+    table = pa.table(
+        {
+            "id": range(4),
+            "f32": pa.array([0.1, 0.5, 0.7, 1.0], pa.float32()),
+            "i64": pa.array([1, 2**53, 2**53 + 1, 5], pa.int64()),
+            "u64": pa.array([1, 2**53, 2**53 + 1, 5], pa.uint64()),
+            "s": pa.array(
+                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0]],
+                pa.struct([("f32", pa.float32())]),
+            ),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    if use_index:
+        for column in ["f32", "i64", "u64"]:
+            dataset.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(dataset.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert dataset.count_rows(filter=expr) == len(expected)
+
+
 @pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
 @pytest.mark.parametrize("skip_nulls", [False, True])
 @pytest.mark.parametrize("use_index", [False, True])
@@ -116,7 +165,17 @@ def test_pyarrow_isin_null_value_set(
             )
             assert dataset.to_table(filter=explicit_null_match) == table.filter(expr)
     else:
-        assert dataset.to_table(filter=expr) == table.filter(expr)
+        # A null value is not in the set, so PyArrow keeps null rows under ~isin.
+        for predicate in [
+            expr,
+            ~expr,
+            ~(expr | (pc.field("i") == 2)),
+            expr == pc.scalar(False),
+            ~expr.isin([False]),
+        ]:
+            expected = table.filter(predicate)
+            assert dataset.to_table(filter=predicate) == expected
+            assert dataset.count_rows(filter=predicate) == expected.num_rows
 
     assert dataset.to_table(filter="i IN (1, NULL)")["i"].to_pylist() == [
         value for value in values if value == 1
@@ -239,6 +298,67 @@ def test_sql_current_date(tmp_path: Path):
 
     filtered = dataset.to_table(filter="date <= current_date()")
     assert filtered.equals(dataset.to_table())
+
+
+def _float_dictionary_table() -> pa.Table:
+    # Both signs of zero and of NaN, as plain floats and dictionary encoded.
+    negative_nan = float(np.copysign(np.nan, -1.0))
+    values = [-1.0, -0.0, 0.0, 1.0, float("nan"), negative_nan, None]
+    other = [0.0, 0.0, -0.0, 1.0, negative_nan, negative_nan, None]
+
+    def encoded(column):
+        keys = pa.array([0, 1, 2, 3, 4, 5, None], pa.int32())
+        return pa.DictionaryArray.from_arrays(keys, pa.array(column[:6]))
+
+    return pa.table(
+        {
+            "id": range(7),
+            "plain": pa.array(values),
+            "plain_other": pa.array(other),
+            "encoded": encoded(values),
+            "encoded_other": encoded(other),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("{c} = 0.0", [1, 2]),
+        ("{c} != 0.0", [0, 3, 4, 5]),
+        ("{c} < 0.0", [0]),
+        ("{c} >= 0.0", [1, 2, 3, 4, 5]),
+        ("{c} <= 1.0", [0, 1, 2, 3]),
+        ("{c} IN (0.0, 1.0)", [1, 2, 3]),
+        ("{c} NOT IN (0.0, 7.0, 8.0, 9.0)", [0, 3, 4, 5]),
+        ("{c} BETWEEN 0.0 AND 1.0", [1, 2, 3]),
+        ("{c} = CAST('NaN' AS DOUBLE)", [4, 5]),
+        ("{c} < CAST('NaN' AS DOUBLE)", [0, 1, 2, 3]),
+        ("{c} = {c}_other", [1, 2, 3, 4, 5]),
+        ("{c} < {c}_other", [0]),
+    ],
+)
+@pytest.mark.parametrize("index", [None, "BTREE", "BITMAP"])
+def test_sql_filter_on_float_dictionary(tmp_path: Path, predicate, expected, index):
+    # The sign of a zero or of a NaN takes no part in a comparison, however the
+    # column is encoded.
+    dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
+    if index is not None:
+        dataset.create_scalar_index("plain", index)
+        dataset.create_scalar_index("encoded", index)
+
+    def ids(column):
+        rows = dataset.to_table(columns=["id"], filter=predicate.format(c=column))
+        return sorted(rows["id"].to_pylist())
+
+    assert ids("plain") == expected
+    assert ids("encoded") == expected
+
+
+def test_delete_with_float_dictionary_filter(tmp_path: Path):
+    dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
+    dataset.delete("encoded = 0.0")
+    assert dataset.to_table(columns=["id"])["id"].to_pylist() == [0, 3, 4, 5, 6]
 
 
 def test_illegal_predicates(dataset):
@@ -537,6 +657,614 @@ def test_filter_on_column_beside_unsupported_substrait_type(tmp_path, column):
     ds.update({"id": "id + 10"}, where=pc.field("id") == 2)
     ds.delete(pc.field("id") == 1)
     assert ds.to_table()["id"].to_pylist() == [12]
+
+
+def _tensor_array(values):
+    storage = pa.array(values, pa.list_(pa.float32(), 2))
+    return pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(pa.float32(), (2,)), storage
+    )
+
+
+# Columns of types that Lance binds as a placeholder, with a null in row 1.
+_PLACEHOLDER_COLUMNS = [
+    pytest.param(
+        pa.array(
+            [[1.0, 2.0], None, [None, None], [3.0, 4.0]], pa.list_(pa.float32(), 2)
+        ),
+        id="fixed_size_list",
+    ),
+    pytest.param(
+        pa.array([["a"], None, [], [None]], pa.large_list(pa.large_string())),
+        id="large_list",
+    ),
+    pytest.param(
+        pa.array([timedelta(1), None, timedelta(0), timedelta(2)], pa.duration("us")),
+        id="duration",
+    ),
+    pytest.param(pa.array([1, None, 0, 2], pa.time64("us")), id="time64_us"),
+    pytest.param(
+        pa.array([Decimal(1), None, Decimal(0), Decimal(2)], pa.decimal256(40, 0)),
+        id="decimal256",
+    ),
+    pytest.param(
+        _tensor_array([[1.0, 2.0], None, [0.0, 0.0], [3.0, 4.0]]), id="tensor"
+    ),
+]
+
+
+@pytest.mark.parametrize("column", _PLACEHOLDER_COLUMNS)
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("col").is_null(), id="is_null"),
+        pytest.param(pc.field("col").is_valid(), id="is_valid"),
+        pytest.param(
+            ~pc.field("col").is_null() & (pc.field("id") > 0), id="two_columns"
+        ),
+        pytest.param(pc.field("s", "col").is_null(), id="struct_field"),
+        pytest.param(pc.field("id") > 1, id="other_column"),
+    ],
+)
+@pytest.mark.parametrize("list_of_struct", [False, True])
+def test_pyarrow_null_check_on_unsupported_substrait_type(
+    tmp_path, column, expr, list_of_struct
+):
+    """A null check does not read the values, so it works on columns whose type
+    cannot round-trip through substrait, such as embeddings and Polars lists."""
+    table = pa.table(
+        {
+            "col": column,
+            "s": pa.StructArray.from_arrays([column, pa.array(range(4))], ["col", "n"]),
+            "id": range(4),
+        }
+    )
+    if list_of_struct:
+        # Lance matches the bound types with the stored ones when PyArrow leaves
+        # out names, as it does below a list.
+        table = table.append_column("items", pa.array([[{"x": 1}], [], None, [None]]))
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < 4
+    assert ds.to_table(filter=expr)["id"].to_pylist() == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+    ds.delete(expr)
+    kept = [i for i in range(4) if i not in expected]
+    assert ds.to_table()["id"].to_pylist() == kept
+
+
+@pytest.mark.parametrize("column", _PLACEHOLDER_COLUMNS)
+def test_pyarrow_filter_rejects_unsupported_substrait_type(tmp_path, column):
+    """Only the nulls of these columns can be checked. Filters that Lance would
+    evaluate differently from PyArrow are rejected with the null check too."""
+    table = pa.table({"col": column, "other": column, "score": [float("nan")] * 4})
+    ds = lance.write_dataset(table, tmp_path)
+    col = pc.field("col")
+    for expr in [
+        col == column[0],
+        col != pc.field("other"),
+        col.is_valid() & (pc.field("score") > 1.0),
+        pc.if_else(pc.field("score") > 1.0, col, pc.field("other")).is_null(),
+    ]:
+        with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+            ds.delete(expr)
+    assert ds.count_rows() == 4
+
+
+_NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "America/New_York"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda ts, t: ts == t, id="eq"),
+        pytest.param(lambda ts, t: ts != t, id="ne"),
+        pytest.param(lambda ts, t: ts < t, id="lt"),
+        pytest.param(lambda ts, t: ts <= t, id="le"),
+        pytest.param(lambda ts, t: ts > t, id="gt"),
+        pytest.param(lambda ts, t: ts >= t, id="ge"),
+        pytest.param(lambda ts, t: ~(ts >= t), id="not"),
+        pytest.param(lambda ts, t: ts >= t.replace(microsecond=0), id="seconds"),
+        pytest.param(lambda ts, t: (ts > t) & (pc.field("id") < 5), id="two_columns"),
+        pytest.param(lambda ts, t: ts > pd.Timestamp(t).as_unit("ns"), id="pandas_ns"),
+        pytest.param(
+            lambda ts, t: (
+                ts > pa.scalar(t).cast(pa.timestamp("ns", t.tzinfo and str(t.tzinfo)))
+            ),
+            id="arrow_ns",
+        ),
+        pytest.param(lambda ts, t: pc.field("s", "ts") <= t, id="struct_field"),
+    ],
+)
+def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, indexed, tz):
+    """PyArrow cannot write nanosecond literals to Substrait. The PyArrow table
+    filter is the expected result."""
+    time = (
+        _NS_FILTER_TIME if tz is None else _NS_FILTER_TIME.replace(tzinfo=ZoneInfo(tz))
+    )
+    base = pa.scalar(time).cast(pa.timestamp("ns", tz)).value
+    # Neighbors less than a microsecond away must not compare as equal.
+    values = [None, base - 1000, base - 1, base, base + 1, base + 999, base + 1000, -1]
+    ts = pa.array(values, pa.timestamp("ns", tz))
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "ts": ts,
+            "s": pa.StructArray.from_arrays([ts], ["ts"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=5)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    expr = make_expr(pc.field("ts"), time)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < len(values)
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(
+            pc.field("meta", "name") == "b",
+            id="large_string",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(
+            pc.field("meta", "count") > 1, id="uint32", marks=requires_pyarrow_16
+        ),
+        pytest.param(
+            pc.field("meta", "day") > pa.scalar(date(2024, 1, 1), pa.date64()),
+            id="date64",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(
+            pc.field("meta", "inner", "key") == pa.scalar(b"y", pa.large_binary()),
+            id="nested_large_binary",
+            marks=requires_pyarrow_16,
+        ),
+        pytest.param(pc.field("meta", "id") == 2, id="int64_beside_large_string"),
+        pytest.param(
+            pc.field("meta", "inner", "level") > 1,
+            id="nested_int32_beside_large_binary",
+        ),
+        pytest.param(pc.field("meta").is_null(), id="struct_is_null"),
+        pytest.param(
+            pc.field("tags").is_valid(),
+            id="list_of_large_string",
+            marks=requires_pyarrow_16,
+        ),
+    ],
+)
+def test_pyarrow_filter_on_struct_fields(tmp_path: Path, expr):
+    """Filters can name any struct field Lance can decode, even when other
+    fields of the struct cannot be written to Substrait. PyArrow writes
+    large_string, unsigned and date64 values as user-defined types, which Lance
+    decodes inside structs and lists too. Polars writes every string, including
+    struct fields, as large_string, and lists as large_list."""
+    meta_type = pa.struct(
+        [
+            ("embedding", pa.list_(pa.float32(), 2)),
+            ("notes", pa.large_list(pa.large_string())),
+            ("id", pa.int64()),
+            ("name", pa.large_string()),
+            ("count", pa.uint32()),
+            ("day", pa.date64()),
+            (
+                "inner",
+                pa.struct(
+                    [
+                        ("wait", pa.duration("s")),
+                        ("key", pa.large_binary()),
+                        ("level", pa.int32()),
+                    ]
+                ),
+            ),
+        ]
+    )
+
+    def meta(name, count, day, key):
+        return {
+            "embedding": [0.5, 1.5],
+            "notes": [name],
+            "id": count,
+            "name": name,
+            "count": count,
+            "day": date(2024, 1, day),
+            "inner": {"wait": timedelta(seconds=count), "key": key, "level": count},
+        }
+
+    table = pa.table(
+        {
+            "id": range(4),
+            "meta": pa.array(
+                [
+                    meta("a", 1, 1, b"x"),
+                    meta("b", 2, 2, b"y"),
+                    None,
+                    meta("b", 3, 3, b"y"),
+                ],
+                meta_type,
+            ),
+            "tags": pa.array([["x"], None, [], ["y"]], pa.list_(pa.large_string())),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert ds.to_table(filter=expr)["id"].to_pylist() == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+    ds.delete(expr)
+    kept = [i for i in range(4) if i not in expected]
+    assert ds.to_table()["id"].to_pylist() == kept
+
+
+@requires_pyarrow_16
+def test_duckdb_filter_on_polars_struct_field(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+    pl = pytest.importorskip("polars")
+    meta = [{"src": "a", "tags": ["x"]}, {"src": "b", "tags": []}, {"src": "a"}]
+    df = pl.DataFrame({"id": [1, 2, 3], "meta": meta})
+    ds = lance.write_dataset(df, tmp_path)
+
+    rows = duckdb.query("SELECT id FROM ds WHERE meta.src = 'a' ORDER BY id")
+    assert rows.fetchall() == [(1,), (3,)]
+    filtered = ds.to_table(filter=pc.field("meta", "src") == "a")
+    assert filtered["id"].to_pylist() == [1, 3]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("u8") == 5, id="uint8"),
+        pytest.param(pc.field("u8") < 300, id="uint8_out_of_range"),
+        pytest.param(pc.field("u8") != -1, id="uint8_negative"),
+        pytest.param(pc.field("u8").isin([1, 5]), id="uint8_isin"),
+        pytest.param(~(pc.field("u16") >= 5), id="uint16_not"),
+        pytest.param(pc.field("u32") > 5, id="uint32"),
+        pytest.param(pc.field("u64") <= 5, id="uint64"),
+        pytest.param(pc.field("i8") < 300, id="int8_out_of_range"),
+        pytest.param(pc.field("f32") > 0.7, id="float32_gt"),
+        pytest.param(pc.field("f32") >= 0.1, id="float32_ge"),
+        pytest.param(pc.field("f32") == 0.7, id="float32_eq"),
+        pytest.param(pc.field("fsb") == b"0005", id="fixed_size_binary"),
+        pytest.param(pc.field("fsb") < b"00055", id="fixed_size_binary_longer"),
+        pytest.param(pc.field("s", "i8") > 200, id="struct_int8"),
+        pytest.param(
+            (pc.field("u8") > 3) & (pc.field("fsb") != b"0007"), id="two_columns"
+        ),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
+    """PyArrow casts the column in these comparisons, which its Substrait
+    serializer rejects. The PyArrow dataset filter is the expected result."""
+    values = [None, *range(10)]
+    floats = [None, *(v / 10 for v in range(10))]
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "u8": pa.array(values, pa.uint8()),
+            "u16": pa.array(values, pa.uint16()),
+            "u32": pa.array(values, pa.uint32()),
+            "u64": pa.array(values, pa.uint64()),
+            "i8": pa.array(values, pa.int8()),
+            "f32": pa.array(floats, pa.float32()),
+            "fsb": pa.array(
+                [None if v is None else b"%04d" % v for v in values], pa.binary(4)
+            ),
+            "s": pa.array([{"i8": v} for v in values], pa.struct([("i8", pa.int8())])),
+            # Filters on the other columns must not depend on this one. PyArrow 14
+            # and 15 cannot write its type, so there the float32 and isin cases fail.
+            "tag": pa.array(["a"] * len(values)).dictionary_encode(),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=6)
+    if indexed:
+        for column in ["u8", "u16", "u32", "u64", "i8", "f32", "fsb"]:
+            ds.create_scalar_index(column, "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("tag") == "b", id="string_eq"),
+        pytest.param(pc.field("tag") != "b", id="string_ne"),
+        pytest.param(~(pc.field("tag") < "c"), id="string_not_lt"),
+        pytest.param((pc.field("tag") == "b").is_null(), id="string_is_null"),
+        pytest.param(pc.field("name") != "b", id="large_string"),
+        pytest.param(pc.field("code") > 10, id="int16_values"),
+        pytest.param(pc.field("raw") == b"b", id="binary"),
+        pytest.param(pc.field("large_raw") > b"a", id="large_binary"),
+        pytest.param(pc.field("s", "tag") == "a", id="struct_field"),
+        pytest.param(
+            (pc.field("tag") == "a") | (pc.field("code") == 30), id="two_columns"
+        ),
+        pytest.param(
+            (pc.field("tag") == "a") & pc.field("score").is_valid(),
+            id="float_is_valid",
+        ),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_on_dictionary_column(tmp_path: Path, expr, indexed):
+    """PyArrow casts a dictionary column to compare it with a literal, which
+    its Substrait serializer rejects. The PyArrow table filter is the expected
+    result."""
+    tags = [None, "a", "b", "c", "a", "b"]
+    codes = [None, 10, 20, 30, 10, 20]
+    raw = [None if v is None else v.encode() for v in tags]
+    tag_type = pa.dictionary(pa.int32(), pa.string())
+    table = pa.table(
+        {
+            "id": range(len(tags)),
+            "tag": pa.array(tags, tag_type),
+            # pandas stores a categorical column of strings as this type
+            "name": pa.array(tags, pa.large_string())
+            .dictionary_encode()
+            .cast(pa.dictionary(pa.int8(), pa.large_string())),
+            "code": pa.array(codes, pa.int16()).dictionary_encode(),
+            "raw": pa.array(raw, pa.binary()).dictionary_encode(),
+            "large_raw": pa.array(raw, pa.large_binary()).dictionary_encode(),
+            "s": pa.array([{"tag": v} for v in tags], pa.struct([("tag", tag_type)])),
+            "score": [None, float("nan"), 1.0, 2.0, None, 3.0],
+            # PyArrow leaves out the names below a list, so Lance has to match the
+            # bound types with the stored ones to complete them.
+            "items": pa.array([[{"x": 1}]] * len(tags)),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
+    if indexed:
+        ds.create_scalar_index("tag", "BITMAP")
+        ds.create_scalar_index("name", "BITMAP")
+        ds.create_scalar_index("code", "BTREE")
+
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(tags)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize(
+    "values, expr",
+    [
+        pytest.param(
+            pa.array([0.5, 0.7, None], pa.float32()),
+            pc.field("d").isin([0.7]),
+            id="float32_isin",
+        ),
+        pytest.param(
+            pa.array([-0.0, 0.0, None], pa.float64()),
+            pc.field("d") == 0.0,
+            id="float64_signed_zero",
+        ),
+        pytest.param(
+            pa.array([True, False, None]),
+            pc.field("d") == pc.scalar(True),
+            id="bool",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_other_dictionaries(tmp_path: Path, values, expr):
+    """Lance cannot plan a comparison on a dictionary of booleans, and floats
+    would need their own checks for NaN and signed zero. These filters are
+    still rejected."""
+    table = pa.table({"id": range(3), "d": values.dictionary_encode()})
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
+        ds.to_table(filter=expr)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("tag").isin(["a"]), id="isin"),
+        pytest.param(pc.field("tag").isin(["a"]).is_null(), id="isin_is_null"),
+        pytest.param(pc.field("code").isin([float(2**53)]), id="float_isin"),
+        pytest.param(pc.if_else(pc.field("tag") == "a", False, True), id="if_else"),
+        pytest.param(
+            (pc.field("tag") == "b") | ~pc.field("code").isin([0]), id="nested_isin"
+        ),
+        pytest.param(
+            pc.struct_field(
+                pc.if_else(pc.field("tag") == "a", pc.field("s"), pc.field("s")), "tag"
+            )
+            == "a",
+            id="field_of_if_else",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr):
+    """Lance evaluates `isin` with a float list on large integers, and `if_else`
+    with a null condition, differently from PyArrow. On a dictionary column both
+    are rejected, so that `delete` cannot remove rows that PyArrow leaves out."""
+    struct_type = pa.struct([("tag", pa.dictionary(pa.int32(), pa.string()))])
+    table = pa.table(
+        {
+            "id": range(3),
+            "tag": pa.array(["a", None, "b"]).dictionary_encode(),
+            "code": pa.array([2**53, 2**53 + 1, None], pa.int64()).dictionary_encode(),
+            "s": pa.array([{"tag": v} for v in ["a", None, "b"]], struct_type),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
+        ds.delete(expr)
+    assert ds.count_rows() == 3
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pc.field("score") > 1.0, id="float64"),
+        pytest.param(pc.field("small") >= pc.field("small"), id="float32"),
+        pytest.param(~(pc.field("s", "score") <= 1.0), id="struct_field"),
+        pytest.param(pc.scalar(float("nan")) > 1.0, id="literal"),
+        pytest.param(
+            pc.struct_field(pc.scalar(pa.scalar({"x": float("nan")})), "x")
+            > pc.struct_field(pc.scalar(pa.scalar({"x": 1.0})), "x"),
+            id="struct_literal",
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_dictionary_with_float(tmp_path: Path, expr):
+    """Lance orders NaN above every number, so `score > 1.0` selects it, while
+    PyArrow leaves it out. Next to a comparison on a dictionary column, a float
+    is rejected, so that `delete` cannot remove rows that PyArrow leaves out."""
+    scores = [float("nan"), 2.0, None]
+    table = pa.table(
+        {
+            "tag": pa.array(["a", "a", "b"]).dictionary_encode(),
+            "score": pa.array(scores, pa.float64()),
+            "small": pa.array(scores, pa.float32()),
+            "s": [{"score": v} for v in scores],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
+        ds.delete((pc.field("tag") == "a") & expr)
+    assert ds.count_rows() == 3
+
+
+def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    times = [datetime(2024, 1, 1), datetime(2024, 1, 2), None]
+    table = pa.table({"id": [1, 2, 3], "ts": pa.array(times).cast(pa.timestamp("ns"))})
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    query = "SELECT id FROM ds WHERE ts >= '2024-01-02'"
+    assert duckdb.sql(query).fetchall() == [(2,)]
+
+
+def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
+    """A literal that microseconds cannot hold must fail, not be rounded."""
+    table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        ds.to_table(filter=pc.field("ts") >= pa.scalar(1, pa.timestamp("ns")))
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        # Rows 0 and 1 match in float32 arithmetic, but only row 1 in float64.
+        pytest.param(
+            (pc.field("f") + pa.scalar(0.1, pa.float32())) > 0.70000004, id="float32"
+        ),
+        pytest.param(
+            (pc.field("u") == 5) & (pc.field("f") * pc.field("f") > 0.5), id="nested"
+        ),
+    ],
+)
+def test_pyarrow_filter_rejects_widened_arithmetic(tmp_path: Path, expr):
+    """Binding the columns as wider types would change the arithmetic, so the
+    expression is rejected instead of selecting or deleting other rows."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "f": pa.array([0.6, 0.7, None], pa.float32()),
+            "u": pa.array([5, 5, 5], pa.uint8()),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid):
+        ds.delete(~expr)
+    assert ds.count_rows() == 3
+
+
+def _ns_table_with_other_columns():
+    values = [None, *range(8)]
+    base = pa.scalar(_NS_FILTER_TIME).cast(pa.timestamp("ns")).value
+    return pa.table(
+        {
+            "id": range(len(values)),
+            "ts": pa.array(
+                [None if v is None else base + (v - 2) * 500 for v in values],
+                pa.timestamp("ns"),
+            ),
+            "u8": pa.array(values, pa.uint8()),
+            "f": pa.array(
+                [None if v is None else v / 10 for v in values], pa.float32()
+            ),
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(
+            lambda t: (pc.field("ts") > t) & (pc.field("u8") != 6), id="wider_literal"
+        ),
+        pytest.param(
+            lambda t: (pc.field("ts") > t) | (pc.field("id") + 1 < 3), id="arithmetic"
+        ),
+    ],
+)
+def test_pyarrow_filter_on_nanosecond_timestamp_with_other_columns(
+    tmp_path: Path, make_expr
+):
+    """A nanosecond timestamp comparison next to a wider literal, or next to
+    arithmetic that needs no wider binding. The PyArrow table filter is the
+    expected result."""
+    table = _ns_table_with_other_columns()
+    ds = lance.write_dataset(table, tmp_path)
+    expr = make_expr(_NS_FILTER_TIME)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < table.num_rows
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+
+def test_pyarrow_filter_rejects_widened_arithmetic_with_nanosecond_timestamp(
+    tmp_path: Path,
+):
+    """Binding the timestamp in microseconds must not let arithmetic on a
+    widened column through."""
+    ds = lance.write_dataset(_ns_table_with_other_columns(), tmp_path)
+    expr = (
+        (pc.field("ts") > _NS_FILTER_TIME)
+        & (pc.field("u8") == 5)
+        & (pc.field("f") * pc.field("f") > 0.5)
+    )
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+        ds.to_table(filter=expr)
+    with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
+        ds.delete(~expr)
+    assert ds.count_rows() == 9
+
+
+def test_duckdb_fixed_size_binary_filter(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    table = pa.table(
+        {"id": [1, 2, 3], "key": pa.array([b"aa", b"bb", None], pa.binary(2))}
+    )
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    assert duckdb.sql("SELECT id FROM ds WHERE key = 'bb'::BLOB").fetchall() == [(2,)]
 
 
 @pytest.mark.skip(

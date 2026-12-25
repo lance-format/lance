@@ -9,6 +9,7 @@ use std::{
     any::Any,
     collections::HashSet,
     fmt::Debug,
+    ops::{Bound, RangeBounds},
     sync::{Arc, Mutex},
 };
 
@@ -145,6 +146,52 @@ impl LabelListIndex {
             values_index,
             list_nulls,
         }
+    }
+
+    /// Iterate over distinct, non-null labels stored in this segment in index order.
+    ///
+    /// The iterator borrows the open index's dictionary and reads no posting lists.
+    /// Use `..` for all labels. Bounds must be non-null and have the label's
+    /// data type. Empty and reversed ranges yield no labels.
+    ///
+    /// This is a source of candidate labels. A key can remain after its last row
+    /// was deleted. Other segments and unindexed rows may contain additional labels.
+    ///
+    /// This example finds up to ten labels with a given prefix in a UTF-8 index.
+    ///
+    /// ```
+    /// # use datafusion_common::ScalarValue;
+    /// # use lance_index::scalar::label_list::LabelListIndex;
+    /// # fn example(index: &LabelListIndex) -> lance_core::Result<()> {
+    /// let prefix = "region:";
+    /// let labels = index.labels_in_range(ScalarValue::from(prefix)..)?
+    ///     .map_while(|label| label.try_as_str().flatten())
+    ///     .take_while(|label| label.starts_with(prefix))
+    ///     .take(10)
+    ///     .collect::<Vec<_>>();
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn labels_in_range(
+        &self,
+        range: impl RangeBounds<ScalarValue>,
+    ) -> Result<impl Iterator<Item = &ScalarValue>> {
+        let start = range.start_bound();
+        let end = range.end_bound();
+        let label_type = self.values_index.value_type();
+        for bound in [start, end] {
+            if let Bound::Included(value) | Bound::Excluded(value) = bound
+                && (value.is_null() || &value.data_type() != label_type)
+            {
+                return Err(Error::invalid_input(format!(
+                    "Expected a non-null LabelList bound of type {label_type}, got {value:?}"
+                )));
+            }
+        }
+        Ok(self
+            .values_index
+            .entries_in_range(start, end)
+            .map(|(key, _)| key))
     }
 
     async fn load(
@@ -319,16 +366,22 @@ impl LabelListIndex {
             .await?;
         // Reserve one window outside all point-cache loads. If admission isn't
         // bounded we use each point's ordinary reservation and consume serially.
-        let _window = match parallel {
-            Some((_, bytes)) => reserve_index_load(metrics, || async { Ok(bytes) }).await,
+        let _window = match &parallel {
+            Some(reads) => reserve_index_load(metrics, || async { Ok(reads.bytes) }).await,
             None => None,
         };
-        let mut postings = futures::stream::iter(offsets)
-            .map(|row| {
-                self.values_index
-                    .search_exact_at(row, metrics, parallel.is_none())
+        let (width, windows) = match &parallel {
+            Some(reads) => (reads.width, reads.windows(offsets)),
+            None => (1, vec![offsets]),
+        };
+        let reserve = parallel.is_none();
+        let mut postings = futures::stream::iter(windows)
+            .map(|window| {
+                futures::stream::iter(window)
+                    .map(move |row| self.values_index.search_exact_at(row, metrics, reserve))
+                    .buffer_unordered(width)
             })
-            .buffer_unordered(parallel.map_or(1, |(width, _)| width));
+            .flatten();
         let Some(mut result) = intersection else {
             return self.set_union(postings, false).await;
         };
@@ -404,6 +457,7 @@ impl LabelListIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("LabelList remap")?;
         let mut mapping = PostingRemap::new(mapping);
         let remapped_nulls = mapping.apply(&self.list_nulls).await?;
         let mut writer = new_bounded_bitmap_batch_writer(
@@ -478,6 +532,7 @@ impl LabelListIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: &dyn IndexBuildProgress,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("label list segment merge")?;
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "LabelList segment merge requires at least one source segment".to_string(),
@@ -670,6 +725,7 @@ impl ScalarIndex for LabelListIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("label list update")?;
         Self::merge_segments(
             &[self],
             Some(new_data),
@@ -1306,6 +1362,7 @@ pub async fn merge_label_list_indices(
     old_data_filter: Option<OldIndexDataFilter>,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("label list segment merge")?;
     let segments = source_indices.iter().map(Arc::as_ref).collect::<Vec<_>>();
     let old_data_filters = vec![old_data_filter; segments.len()];
     LabelListIndex::merge_segments(
@@ -1494,6 +1551,7 @@ impl BasicTrainer for LabelListIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("label_list trainer")?;
         let schema = data.schema();
         let field = schema
             .column_with_name(VALUE_COLUMN_NAME)
@@ -2146,6 +2204,85 @@ mod tests {
         (tmpdir, index)
     }
 
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_labels_in_range_borrows_distinct_non_null_keys() {
+        let rows = [
+            (0, Some(vec![Some("b".into()), None, Some("a".into())])),
+            (1, None),
+            (2, Some(vec![])),
+            (1 << 32, Some(vec![Some("c".into()), Some("b".into())])),
+        ];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+        let labels: Vec<_> = index.labels_in_range(..).unwrap().collect();
+        assert_eq!(labels, ["a", "b", "c"].map(ScalarValue::from).each_ref());
+
+        let mut subset = index
+            .labels_in_range(ScalarValue::from("b")..ScalarValue::from("c"))
+            .unwrap();
+        assert!(std::ptr::eq(subset.next().unwrap(), labels[1]));
+        assert_eq!(subset.next(), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(LANCE_DF_SPILL_POOL)]
+    async fn test_labels_in_range_without_non_null_keys() {
+        let rows = [(0, None), (1, Some(vec![])), (2, Some(vec![None]))];
+        let (_dir, index) = build_label_list_segment(&rows).await;
+        assert_eq!(index.labels_in_range(..).unwrap().next(), None);
+    }
+
+    #[tokio::test]
+    async fn test_labels_in_range_from_cached_state_without_postings() {
+        // The store is empty. Only the cached dictionary is available.
+        let (_dir, store) = test_util::index_store();
+        let index = sample_state()
+            .into_label_list_index(store, &LanceCache::no_cache(), None)
+            .unwrap();
+        let bounds = (
+            Bound::Excluded(ScalarValue::from(28)),
+            Bound::Included(ScalarValue::from(30)),
+        );
+        assert!(
+            index
+                .labels_in_range(bounds)
+                .unwrap()
+                .cloned()
+                .eq([29, 30].map(ScalarValue::from))
+        );
+        let key = ScalarValue::from(10);
+        let equal = (Bound::Excluded(key.clone()), Bound::Excluded(key.clone()));
+        assert_eq!(index.labels_in_range(equal).unwrap().next(), None);
+        assert_eq!(
+            index
+                .labels_in_range(key..ScalarValue::from(3))
+                .unwrap()
+                .next(),
+            None
+        );
+    }
+
+    #[rstest]
+    #[case::null(ScalarValue::Int32(None))]
+    #[case::wrong_type(ScalarValue::from("a"))]
+    #[tokio::test]
+    async fn test_labels_in_range_rejects_invalid_bounds(#[case] bound: ScalarValue) {
+        let (_dir, store) = test_util::index_store();
+        let index = sample_state()
+            .into_label_list_index(store, &LanceCache::no_cache(), None)
+            .unwrap();
+        let error = index
+            .labels_in_range(..=bound)
+            .err()
+            .expect("invalid upper bound");
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("non-null LabelList bound of type Int32")
+        );
+    }
+
     #[rstest]
     #[case::any(LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("a".into()))]))]
     #[case::all(LabelListQuery::HasAllLabels(vec![ScalarValue::Utf8(Some("a".into()))]))]
@@ -2346,13 +2483,13 @@ mod tests {
         let bitmap = BitmapIndex::load(store, None, &cache, true).await.unwrap();
         let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
         let (budget, metrics) = budgeted();
-        let (width, charge) = index
+        let reads = index
             .values_index
             .parallel_posting_reads(&[0, 1], UNION_POSTING_READS, &metrics)
             .await
             .unwrap()
             .expect("the native fixture must qualify for parallel reads");
-        assert_eq!(width, 2);
+        assert_eq!(reads.width, 2);
         let query = LabelListQuery::HasAnyLabel(vec![7.into(), 9.into()]);
         let mut search = Box::pin(index.search(&query, &metrics));
         timeout(Duration::from_secs(5), async {
@@ -2363,7 +2500,7 @@ mod tests {
         })
         .await
         .expect("both label reads must be in flight");
-        assert_eq!(budget.reserved_bytes(), charge);
+        assert_eq!(budget.reserved_bytes(), reads.bytes);
         drop(search);
         assert_eq!(budget.reserved_bytes(), 0);
 
@@ -2377,6 +2514,40 @@ mod tests {
             panic!("label-list search must be exact");
         };
         assert_eq!(row_addrs(&found.true_rows()), vec![17, 23]);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[rstest]
+    #[case::three_windows(&[140, 1, 40, 7, 79, 39])]
+    #[case::outside_of_all_windows(&[1, 40, 7, 81])]
+    #[tokio::test]
+    async fn test_labels_of_several_pages_stay_within_the_read_budget(#[case] labels: &[i32]) {
+        use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+
+        use crate::scalar::budget_test_util::Budgeted;
+
+        let (_directory, store, postings) = test_util::four_page_postings().await;
+        let bitmap = BitmapIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        let index = LabelListIndex::new(bitmap, Arc::new(RowAddrTreeMap::default()));
+        let budget = Arc::new(ReadMemoryBudget::new(16 << 20));
+        let metrics = Budgeted(budget.reader(QueryId::unique()));
+        let selected: Vec<_> = labels.iter().map(|&key| &postings[key as usize]).collect();
+        let values: Vec<ScalarValue> = labels.iter().map(|&key| key.into()).collect();
+
+        let query = LabelListQuery::HasAnyLabel(values.clone());
+        let SearchResult::Exact(any) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(any.true_rows(), RowAddrTreeMap::union_all(&selected));
+        assert!(budget.stats().peak_reserved_bytes <= budget.unit_bytes());
+
+        let query = LabelListQuery::HasAllLabels(values);
+        let SearchResult::Exact(all) = index.search(&query, &metrics).await.unwrap() else {
+            panic!("label-list search must be exact");
+        };
+        assert_eq!(row_addrs(&all.true_rows()), vec![test_util::SHARED_ROW]);
         assert_eq!(budget.reserved_bytes(), 0);
     }
 

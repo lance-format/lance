@@ -72,6 +72,7 @@ use super::pagination::{
 };
 use super::pagination_fts::encode_fts_query_canonical;
 use super::source::TakeOperation;
+use super::total_order::total_order_key;
 use super::{ColumnOrdering, DatasetRecordBatchStream, OrderedIndexMode, Scanner};
 
 /// Physical filter keeping rows strictly after `(resume_keys..., resume_row_addr)`
@@ -2486,8 +2487,9 @@ impl Scanner {
 
         let mut sort_exprs = Vec::with_capacity(order_cols.len() + 1);
         for (idx, col) in order_cols.iter().enumerate() {
-            let expr =
-                expressions::col(schema.field(idx).name(), schema.as_ref()).map_err(Error::from)?;
+            let field = schema.field(idx);
+            let expr = expressions::col(field.name(), schema.as_ref()).map_err(Error::from)?;
+            let expr = total_order_key(expr, field.data_type());
             sort_exprs.push(PhysicalSortExpr {
                 expr,
                 options: SortOptions {
@@ -3888,6 +3890,76 @@ mod tests {
                 extract_i32_col(&paged, "id"),
                 expected_ids,
                 "mismatch on col={col_name}, asc={ascending}, nulls_first={nulls_first}"
+            );
+        }
+    }
+
+    /// The top-k sort drops rows early only from its second input batch on, so
+    /// this reads small batches that each hold zeros of both signs.
+    #[rstest]
+    #[tokio::test]
+    async fn order_keyset_returns_signed_zeros_from_every_batch(
+        #[values(DataType::Float32, DataType::Float64)] key_type: DataType,
+        #[values(true, false)] ascending: bool,
+    ) {
+        init_test_clock();
+        let num_rows = 64;
+        let keys = Float64Array::from_iter((0..num_rows).map(|i| match i % 8 {
+            0 | 3 | 5 => Some(0.0),
+            1 | 4 | 6 => Some(-0.0),
+            2 => Some(-1.0),
+            _ => None,
+        }));
+        let keys = arrow_cast::cast(&keys, &key_type).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("f", key_type, true),
+            Field::new("tie", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..num_rows)),
+                keys,
+                Arc::new(Int32Array::from_iter_values((0..num_rows).rev())),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let dataset = Arc::new(dataset);
+
+        let by_key = ColumnOrdering {
+            column_name: "f".to_owned(),
+            ascending,
+            nulls_first: false,
+        };
+        let by_tie = ColumnOrdering::asc_nulls_first("tie".to_owned());
+        for orderings in [vec![by_key.clone()], vec![by_key, by_tie]] {
+            let expected_ids = oracle_order_keyset_ids(&dataset, None, &orderings).await;
+            let (paged, _) = collect_all_pages(
+                &dataset,
+                5,
+                |scan| {
+                    scan.project(&["id"])
+                        .unwrap()
+                        .batch_size(8)
+                        .order_by(Some(orderings.clone()))
+                        .unwrap();
+                },
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(
+                extract_i32_col(&paged, "id"),
+                expected_ids,
+                "mismatch for {orderings:?}"
             );
         }
     }

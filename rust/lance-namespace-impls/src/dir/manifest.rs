@@ -6,6 +6,7 @@
 //! This module provides a namespace implementation that uses a manifest table
 //! to track tables and nested namespaces.
 
+use super::DirectoryNamespace;
 use super::manifest_feature_flags::{
     FLAG_ESCAPED_OBJECT_IDS, READER_FEATURE_FLAGS_KEY, WRITER_FEATURE_FLAGS_KEY, ensure_readable,
     ensure_writable, reader_flags, writer_flags,
@@ -14,7 +15,6 @@ use super::snapshot::SnapshotReader;
 use arrow::array::builder::{ListBuilder, StringBuilder};
 use arrow::array::{Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
-use arrow_ipc::reader::StreamReader;
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{
@@ -43,7 +43,8 @@ use lance_index::scalar::registry::VALUE_COLUMN_NAME;
 use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, ScalarIndexParams, index_files_to_table,
 };
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+use lance_io::storage::{Error as StorageError, Path};
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_io::stream::RecordBatchStream as LanceRecordBatchStream;
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
@@ -62,9 +63,7 @@ use lance_table::feature_flags::{apply_feature_flags, ensure_can_write_manifest}
 use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
-use object_store::{Error as ObjectStoreError, path::Path};
 use roaring::RoaringBitmap;
-use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -455,6 +454,18 @@ enum ConflictResolution<O> {
     /// Deleting `object_id`. If it is already absent from the latest manifest the delete
     /// has effectively happened, so return `output` as success; otherwise retry.
     SucceedIfAbsent { object_id: String, output: O },
+}
+
+/// Whether a manifest commit that returned an error took effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManifestCommitOutcome {
+    /// The target version holds our transaction.
+    Landed,
+    /// The target version holds another transaction, so our staged files are unreferenced.
+    NotLanded,
+    /// The target version could not be read. Our commit may have landed or may still land,
+    /// so the staged files must be kept.
+    Unknown,
 }
 
 trait ManifestStreamMutation: Send {
@@ -973,7 +984,7 @@ pub struct ManifestNamespace {
     root: String,
     storage_options: Option<HashMap<String, String>>,
     session: Option<Arc<Session>>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     manifest_dataset: DatasetConsistencyWrapper,
     /// Whether directory listing is enabled in dual mode
@@ -1081,7 +1092,7 @@ impl ManifestNamespace {
         root: String,
         storage_options: Option<HashMap<String, String>>,
         session: Option<Arc<Session>>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         dir_listing_enabled: bool,
         inline_optimization_enabled: bool,
@@ -1095,7 +1106,7 @@ impl ManifestNamespace {
             root,
             storage_options,
             session,
-            object_store,
+            storage,
             base_path,
             manifest_dataset,
             dir_listing_enabled,
@@ -1110,7 +1121,7 @@ impl ManifestNamespace {
         root: String,
         storage_options: Option<HashMap<String, String>>,
         session: Option<Arc<Session>>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         dir_listing_enabled: bool,
         inline_optimization_enabled: bool,
@@ -1123,7 +1134,7 @@ impl ManifestNamespace {
             root,
             storage_options,
             session,
-            object_store,
+            storage,
             base_path,
             manifest_dataset,
             dir_listing_enabled,
@@ -1137,7 +1148,7 @@ impl ManifestNamespace {
         root: String,
         storage_options: Option<HashMap<String, String>>,
         session: Option<Arc<Session>>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         base_path: Path,
         manifest_dataset: DatasetConsistencyWrapper,
         dir_listing_enabled: bool,
@@ -1148,7 +1159,7 @@ impl ManifestNamespace {
             root,
             storage_options,
             session,
-            object_store,
+            storage,
             base_path,
             manifest_dataset,
             dir_listing_enabled,
@@ -1266,14 +1277,14 @@ impl ManifestNamespace {
     /// provider's encoding of the relative segments is taken from the resolved
     /// URI; they are joined to `base_path`, captured when the namespace was built.
     pub(crate) fn provider_path_under_base(
-        registry: Arc<ObjectStoreRegistry>,
+        registry: Arc<StorageRegistry>,
         root: &str,
         base_path: &Path,
         relative_location: &str,
     ) -> Result<Path> {
         let root_uri = Self::construct_full_uri(root, "")?;
-        let resolved_root = ObjectStore::extract_path_from_uri(registry.clone(), &root_uri)?;
-        let resolved = ObjectStore::extract_path_from_uri(
+        let resolved_root = Storage::extract_path_from_uri(registry.clone(), &root_uri)?;
+        let resolved = Storage::extract_path_from_uri(
             registry,
             &Self::construct_full_uri(&root_uri, relative_location)?,
         )?;
@@ -1289,7 +1300,7 @@ impl ManifestNamespace {
 
     /// Construct a full URI from root and relative location
     pub(crate) fn construct_full_uri(root: &str, relative_location: &str) -> Result<String> {
-        let mut base_url = lance_io::object_store::uri_to_url(root)?;
+        let mut base_url = lance_io::storage::uri_to_url(root)?;
 
         // Ensure the base URL has a trailing slash so that path segment mutation
         // appends rather than replaces the last path segment.
@@ -2090,12 +2101,12 @@ impl ManifestNamespace {
     }
 
     /// Delete the staged (uncommitted) data files and index directories for a rewrite.
-    /// Only call this once the rewrite is known *not* to have landed (a put-if-not-exists
-    /// conflict, or an ambiguous error whose target version does not reference our data
-    /// file) — otherwise it would orphan files a committed manifest still references.
+    /// Only call this once the rewrite is known *not* to have landed (it was never
+    /// submitted, or [`Self::manifest_commit_outcome`] returned `NotLanded`). Otherwise it
+    /// would delete files a committed manifest still references.
     async fn cleanup_staged_manifest_files(
         &self,
-        object_store: &ObjectStore,
+        storage: &Storage,
         data_files: &HashSet<String>,
         index_uuids: &[Uuid],
     ) {
@@ -2106,7 +2117,7 @@ impl ManifestNamespace {
             .join(LANCE_DATA_DIR);
         for path in data_files {
             let data_path = data_dir.clone().join(path.as_str());
-            if let Err(err) = object_store.delete(&data_path).await {
+            if let Err(err) = storage.delete(&data_path).await {
                 log::warn!(
                     "Failed to clean up uncommitted manifest rewrite data file '{}': {}",
                     data_path,
@@ -2114,13 +2125,13 @@ impl ManifestNamespace {
                 );
             }
         }
-        self.cleanup_uncommitted_manifest_index_dirs(object_store, index_uuids.iter().copied())
+        self.cleanup_uncommitted_manifest_index_dirs(storage, index_uuids.iter().copied())
             .await;
     }
 
     async fn cleanup_uncommitted_manifest_index_dirs(
         &self,
-        object_store: &ObjectStore,
+        storage: &Storage,
         index_uuids: impl IntoIterator<Item = Uuid>,
     ) {
         for index_uuid in index_uuids {
@@ -2130,8 +2141,8 @@ impl ManifestNamespace {
                 .join(MANIFEST_TABLE_NAME)
                 .join(LANCE_INDICES_DIR)
                 .join(index_uuid.to_string());
-            if let Err(err) = object_store.remove_dir_all(index_dir.clone()).await
-                && !matches!(err, LanceError::NotFound { .. })
+            if let Err(err) = storage.remove_dir_all(index_dir.clone()).await
+                && !matches!(err, StorageError::NotFound { .. })
             {
                 log::warn!(
                     "Failed to clean up uncommitted manifest rewrite index directory '{}': {}",
@@ -2147,7 +2158,7 @@ impl ManifestNamespace {
     async fn commit_manifest_overwrite(
         &self,
         dataset: &Dataset,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         transaction: Transaction,
@@ -2171,7 +2182,7 @@ impl ManifestNamespace {
                 manifest,
                 indices,
                 &base_path,
-                object_store,
+                storage,
                 write_manifest_file_to_path,
                 naming_scheme,
                 Some(inline_transaction),
@@ -2182,25 +2193,35 @@ impl ManifestNamespace {
             .map(|_location| ())
     }
 
-    /// After an ambiguous commit error, determine whether our overwrite actually landed at
-    /// `target_version`. A network failure can leave the manifest committed even though the
-    /// client observed an error; in that case the committed version references one of our
-    /// staged data files, and deleting them would corrupt the catalog.
-    async fn manifest_commit_landed(
+    /// After a commit error, determine whether our overwrite landed at `target_version`. A
+    /// network failure can leave the manifest committed even though the client observed an
+    /// error.
+    ///
+    /// The commit is recognized by its transaction rather than by its data files, because a
+    /// rewrite that empties the catalog stages index files but no data file.
+    async fn manifest_commit_outcome(
         &self,
         dataset: &Dataset,
         target_version: u64,
-        data_files: &HashSet<String>,
-    ) -> bool {
-        let Ok(committed) = dataset.checkout_version(target_version).await else {
-            return false;
-        };
-        committed.manifest().fragments.iter().any(|fragment| {
-            fragment
-                .files
-                .iter()
-                .any(|file| data_files.contains(file.path.as_str()))
-        })
+        transaction_uuid: &str,
+    ) -> ManifestCommitOutcome {
+        match dataset.read_transaction_by_version(target_version).await {
+            Ok(Some(committed)) if committed.uuid == transaction_uuid => {
+                ManifestCommitOutcome::Landed
+            }
+            Ok(_) => ManifestCommitOutcome::NotLanded,
+            // A missing version is not proof either: a timed-out PUT may still finish
+            // after this read.
+            Err(err) => {
+                log::warn!(
+                    "Could not verify the manifest commit for version {}; treating its status \
+                     as unknown: {}",
+                    target_version,
+                    err
+                );
+                ManifestCommitOutcome::Unknown
+            }
+        }
     }
 
     /// Resolve a storage commit conflict against the latest committed catalog state.
@@ -2271,7 +2292,7 @@ impl ManifestNamespace {
             ensure_writable(dataset.metadata())?;
             // Staged files, indices, the commit, and cleanup must all use the dataset's
             // own object store (see `commit_manifest_overwrite`).
-            let object_store = dataset.object_store(None).await?;
+            let storage = dataset.storage(None).await?;
 
             let source = Self::manifest_projected_stream(&dataset).await?;
             let resolution = make_mutation().conflict_resolution();
@@ -2319,8 +2340,7 @@ impl ManifestNamespace {
                 }
                 .into());
             };
-            // Unique data files this attempt staged. Used to clean up orphans and to
-            // attribute an ambiguous commit error back to us.
+            // Unique data files this attempt staged. Used to clean up orphans.
             let staged_data_files = fragments
                 .iter()
                 .flat_map(|fragment| fragment.files.iter())
@@ -2329,7 +2349,7 @@ impl ManifestNamespace {
                 .collect::<HashSet<_>>();
 
             if !mutation.has_changes {
-                self.cleanup_staged_manifest_files(&object_store, &staged_data_files, &[])
+                self.cleanup_staged_manifest_files(&storage, &staged_data_files, &[])
                     .await;
                 return Ok(mutation.result);
             }
@@ -2360,7 +2380,7 @@ impl ManifestNamespace {
                 &manifest,
                 &transaction.operation,
             ) {
-                self.cleanup_staged_manifest_files(&object_store, &staged_data_files, &[])
+                self.cleanup_staged_manifest_files(&storage, &staged_data_files, &[])
                     .await;
                 return Err(err);
             }
@@ -2375,7 +2395,7 @@ impl ManifestNamespace {
                     Ok(indices) => Some(indices),
                     Err(err) => {
                         self.cleanup_staged_manifest_files(
-                            &object_store,
+                            &storage,
                             &staged_data_files,
                             &index_uuids,
                         )
@@ -2387,15 +2407,10 @@ impl ManifestNamespace {
                 None
             };
             let staged_index_uuids: &[Uuid] = if build_indices { &index_uuids } else { &[] };
+            let transaction_uuid = transaction.uuid.clone();
 
             let commit_result = self
-                .commit_manifest_overwrite(
-                    &dataset,
-                    &object_store,
-                    &mut manifest,
-                    indices,
-                    transaction,
-                )
+                .commit_manifest_overwrite(&dataset, &storage, &mut manifest, indices, transaction)
                 .await;
 
             match commit_result {
@@ -2407,15 +2422,32 @@ impl ManifestNamespace {
                     // The put may have landed even though the client saw an error (lost
                     // ack). Verify before deleting anything so we never orphan files that a
                     // committed manifest still references.
-                    if self
-                        .manifest_commit_landed(&dataset, target_version, &staged_data_files)
+                    match self
+                        .manifest_commit_outcome(&dataset, target_version, &transaction_uuid)
                         .await
                     {
-                        let _ = self.manifest_dataset.get_refreshed().await;
-                        return Ok(mutation.result);
+                        ManifestCommitOutcome::Landed => {
+                            let _ = self.manifest_dataset.get_refreshed().await;
+                            return Ok(mutation.result);
+                        }
+                        ManifestCommitOutcome::NotLanded => {}
+                        ManifestCommitOutcome::Unknown => {
+                            let source = match err {
+                                CommitError::OtherError(err) => box_error(err),
+                                CommitError::CommitConflict => {
+                                    "manifest commit reported a conflict but the target version \
+                                     could not be read back for verification"
+                                        .into()
+                                }
+                            };
+                            return Err(Error::commit_status_unknown_source(
+                                target_version,
+                                source,
+                            ));
+                        }
                     }
                     self.cleanup_staged_manifest_files(
-                        &object_store,
+                        &storage,
                         &staged_data_files,
                         staged_index_uuids,
                     )
@@ -2582,7 +2614,7 @@ impl ManifestNamespace {
     }
 
     pub(crate) async fn path_has_actual_manifests(
-        object_store: &ObjectStore,
+        storage: &Storage,
         table_path: &Path,
     ) -> Result<bool> {
         let versions_path = table_path
@@ -2590,8 +2622,8 @@ impl ManifestNamespace {
             .join(lance_table::io::commit::VERSIONS_DIR);
         // `_versions/` should only contain manifest files, so probing the first entry is enough
         // to distinguish declared-only tables (empty `_versions/`) from created tables.
-        Ok(object_store
-            .list(Some(versions_path))
+        Ok(storage
+            .list(Some(&versions_path))
             .try_next()
             .await?
             .is_some())
@@ -2606,12 +2638,13 @@ impl ManifestNamespace {
     /// writer instead of a percent-encoded single segment (`Path::join`) or an
     /// `EmptySegment` error for accepted inputs like `a//b`. `..` stays rejected to
     /// match `register_table`'s traversal contract rather than silently rewriting
-    /// such input. `Path::parse` preserves raw segment bytes, so escaped slashes and
-    /// non-ASCII names stay literal.
-    fn join_location(
-        base: &object_store::path::Path,
-        location: &str,
-    ) -> Result<object_store::path::Path> {
+    /// such input. The segments are encoded through the store's provider from the
+    /// URI the writer uses, so they name the writer's directory on every store: the
+    /// local and cloud providers keep escaped slashes and non-ASCII names literal,
+    /// while the in-memory provider percent-encodes them. They are joined to the
+    /// base path captured at build time, which a relative root does not follow
+    /// when the current directory changes.
+    fn join_location(&self, location: &str) -> Result<lance_io::storage::Path> {
         let mut canonical = String::new();
         for segment in location.split('/') {
             if segment.is_empty() || segment == "." {
@@ -2626,29 +2659,53 @@ impl ManifestNamespace {
                 }
                 .into());
             }
+            // The URL parser drops tabs and line breaks, so a segment made of them
+            // would resolve to its parent directory.
+            if segment.chars().any(char::is_control) {
+                return Err(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Table location must not contain control characters, got {:?}",
+                        location
+                    ),
+                }
+                .into());
+            }
             if !canonical.is_empty() {
                 canonical.push('/');
             }
             canonical.push_str(segment);
         }
         if canonical.is_empty() {
-            return Ok(base.clone());
+            return Ok(self.base_path.clone());
         }
-        Ok(object_store::path::Path::parse(format!(
-            "{base}/{canonical}"
-        ))?)
+        let registry = self
+            .session
+            .as_ref()
+            .map(|session| session.store_registry())
+            .unwrap_or_else(|| Arc::new(StorageRegistry::default()));
+        match Self::provider_path_under_base(registry, &self.root, &self.base_path, &canonical) {
+            Ok(path) => Ok(path),
+            Err(_) => Ok(lance_io::storage::Path::parse(format!(
+                "{}/{canonical}",
+                self.base_path
+            ))?),
+        }
     }
 
     async fn location_has_actual_manifests(&self, location: &str) -> Result<bool> {
-        let path = Self::join_location(&self.base_path, location)?;
-        Self::path_has_actual_manifests(&self.object_store, &path).await
+        let path = self.join_location(location)?;
+        Self::path_has_actual_manifests(&self.storage, &path).await
     }
 
     // Validate the recursive delete before removing the manifest row. Registrations
     // can share storage across namespaces, and unsafe aliases must remain available
     // for deregister_table to remove without deleting data.
-    async fn validate_drop_location(&self, object_id: &str, location: &str) -> Result<Path> {
-        let table_path = Self::join_location(&self.base_path, location)?;
+    pub(crate) async fn validate_drop_location(
+        &self,
+        object_id: &str,
+        location: &str,
+    ) -> Result<Path> {
+        let table_path = self.join_location(location)?;
         if table_path == self.base_path {
             return Err(NamespaceError::InvalidInput {
                 message: format!(
@@ -2683,7 +2740,7 @@ impl ManifestNamespace {
                     continue;
                 }
                 let other_location = Self::required_string_value(locations, row, "location")?;
-                let other_path = Self::join_location(&self.base_path, other_location)?;
+                let other_path = self.join_location(other_location)?;
                 if table_path.prefix_matches(&other_path) || other_path.prefix_matches(&table_path)
                 {
                     return Err(NamespaceError::InvalidInput {
@@ -2703,15 +2760,15 @@ impl ManifestNamespace {
         match err.find_root() {
             LanceError::NotFound { .. } => true,
             LanceError::IO { source, .. } => source
-                .downcast_ref::<ObjectStoreError>()
-                .is_some_and(|source| matches!(source, ObjectStoreError::NotFound { .. })),
+                .downcast_ref::<StorageError>()
+                .is_some_and(|source| matches!(source, StorageError::NotFound { .. })),
             LanceError::DatasetNotFound { source, .. } => {
                 source
                     .downcast_ref::<LanceError>()
                     .is_some_and(|source| matches!(source, LanceError::NotFound { .. }))
                     || source
-                        .downcast_ref::<ObjectStoreError>()
-                        .is_some_and(|source| matches!(source, ObjectStoreError::NotFound { .. }))
+                        .downcast_ref::<StorageError>()
+                        .is_some_and(|source| matches!(source, StorageError::NotFound { .. }))
             }
             _ => false,
         }
@@ -3006,19 +3063,17 @@ impl ManifestNamespace {
     ) -> Result<DatasetConsistencyWrapper> {
         let manifest_path = format!("{}/{}", root, MANIFEST_TABLE_NAME);
         log::debug!("Attempting to load manifest from {}", manifest_path);
-        let store_options = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: storage_options.as_ref().map(|opts| {
                 Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                        opts.clone(),
-                    ),
+                    lance_io::storage::StorageOptionsAccessor::with_static_options(opts.clone()),
                 )
             }),
             ..Default::default()
         };
         let read_params = ReadParams {
             session,
-            store_options: Some(store_options),
+            store_params: Some(store_params),
             ..Default::default()
         };
         let dataset = DatasetBuilder::from_uri(&manifest_path)
@@ -3042,19 +3097,17 @@ impl ManifestNamespace {
     ) -> Result<DatasetConsistencyWrapper> {
         let manifest_path = format!("{}/{}", root, MANIFEST_TABLE_NAME);
         log::debug!("Attempting to load manifest from {}", manifest_path);
-        let store_options = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: storage_options.as_ref().map(|opts| {
                 Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
-                        opts.clone(),
-                    ),
+                    lance_io::storage::StorageOptionsAccessor::with_static_options(opts.clone()),
                 )
             }),
             ..Default::default()
         };
         let read_params = ReadParams {
             session: session.clone(),
-            store_options: Some(store_options.clone()),
+            store_params: Some(store_params.clone()),
             ..Default::default()
         };
         let dataset_result = DatasetBuilder::from_uri(&manifest_path)
@@ -3111,10 +3164,10 @@ impl ManifestNamespace {
                 let empty_batch = RecordBatch::new_empty(schema.clone());
                 let reader = RecordBatchIterator::new(vec![Ok(empty_batch)], schema.clone());
 
-                let store_params = ObjectStoreParams {
+                let store_params = StorageParams {
                     storage_options_accessor: storage_options.as_ref().map(|opts| {
                         Arc::new(
-                            lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                            lance_io::storage::StorageOptionsAccessor::with_static_options(
                                 opts.clone(),
                             ),
                         )
@@ -3155,10 +3208,10 @@ impl ManifestNamespace {
                             "Manifest table was created by another process, loading it: {}",
                             manifest_path
                         );
-                        let recovery_store_options = ObjectStoreParams {
+                        let recovery_store_params = StorageParams {
                             storage_options_accessor: storage_options.as_ref().map(|opts| {
                                 Arc::new(
-                                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                                    lance_io::storage::StorageOptionsAccessor::with_static_options(
                                         opts.clone(),
                                     ),
                                 )
@@ -3167,7 +3220,7 @@ impl ManifestNamespace {
                         };
                         let recovery_read_params = ReadParams {
                             session,
-                            store_options: Some(recovery_store_options),
+                            store_params: Some(recovery_store_params),
                             ..Default::default()
                         };
                         let dataset = DatasetBuilder::from_uri(&manifest_path)
@@ -3368,9 +3421,9 @@ impl LanceNamespace for ManifestNamespace {
         let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
         let registered_path;
         let (table_path, is_only_declared) = if should_check_declared {
-            registered_path = Self::join_location(&self.base_path, &info.location)?;
+            registered_path = self.join_location(&info.location)?;
             let materialized =
-                Self::path_has_actual_manifests(&self.object_store, &registered_path).await?;
+                Self::path_has_actual_manifests(&self.storage, &registered_path).await?;
             (&registered_path, Some(!materialized))
         } else {
             // Shallow descriptions only validate selectors and never inspect the table path.
@@ -3529,51 +3582,19 @@ impl LanceNamespace for ManifestNamespace {
             }
         }
 
-        // Validate that request_data is provided
-        if data.is_empty() {
-            return Err(NamespaceError::InvalidInput {
-                message: "Request data (Arrow IPC stream) is required for create_table".to_string(),
-            }
-            .into());
-        }
-
-        // Write the data using Lance Dataset
-        let cursor = Cursor::new(data.to_vec());
-        let stream_reader = StreamReader::try_new(cursor, None).map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to read IPC stream: {:?}", e),
-            })
-        })?;
-
-        let batches: Vec<RecordBatch> = stream_reader
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to collect batches: {:?}", e),
-            })
-        })?;
-
-        if batches.is_empty() {
-            return Err(NamespaceError::Internal {
-                message: "No data provided for table creation".to_string(),
-            }
-            .into());
-        }
-
-        let schema = batches[0].schema();
-        let batch_results: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> =
-            batches.into_iter().map(Ok).collect();
-        let reader = RecordBatchIterator::new(batch_results, schema);
+        // A stream without batches still has a schema and creates an empty table.
+        let (reader, _num_rows) =
+            DirectoryNamespace::ipc_reader_from_request_data(&data, "create_table")?;
 
         let mut write_storage_options = self.storage_options.clone().unwrap_or_default();
         if let Some(request_storage_options) = request.storage_options.as_ref() {
             write_storage_options.extend(request_storage_options.clone());
         }
 
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             storage_options_accessor: (!write_storage_options.is_empty()).then(|| {
                 Arc::new(
-                    lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                    lance_io::storage::StorageOptionsAccessor::with_static_options(
                         write_storage_options,
                     ),
                 )
@@ -3586,7 +3607,7 @@ impl LanceNamespace for ManifestNamespace {
             store_params: Some(store_params),
             ..Default::default()
         };
-        let dataset = Dataset::write(Box::new(reader), &table_uri, Some(write_params))
+        let dataset = Dataset::write(reader, &table_uri, Some(write_params))
             .await
             .map_err(|e| {
                 lance_core::Error::from(NamespaceError::Internal {
@@ -3680,14 +3701,14 @@ impl LanceNamespace for ManifestNamespace {
                 let table_uri = Self::construct_full_uri(&self.root, &info.location)?;
 
                 // Keep the registration if the backend cannot address its directory.
-                self.object_store
+                self.storage
                     .preflight_remove_dir_all(&table_path)
                     .boxed()
                     .await?;
                 self.delete_from_manifest(&object_id).boxed().await?;
 
                 // Remove the table directory
-                self.object_store
+                self.storage
                     .remove_dir_all(table_path)
                     .boxed()
                     .await
@@ -4124,7 +4145,7 @@ impl LanceNamespace for ManifestNamespace {
             // Child namespace table or dir listing disabled: use hash-based naming
             Self::generate_dir_name(&object_id)
         };
-        let table_path = Self::join_location(&self.base_path, &dir_name)?;
+        let table_path = self.join_location(&dir_name)?;
         let table_uri = Self::construct_full_uri(&self.root, &dir_name)?;
 
         // Validate location if provided
@@ -4148,7 +4169,7 @@ impl LanceNamespace for ManifestNamespace {
         // publication + MarkerFileError::AlreadyExists → TableAlreadyExists).
         let reserved_file_path = table_path.clone().join(".lance-reserved");
         super::put_marker_file_atomic(
-            &self.object_store,
+            &self.storage,
             &reserved_file_path,
             &format!("table {}", table_name),
         )
@@ -4248,6 +4269,9 @@ impl LanceNamespace for ManifestNamespace {
             }
             .into());
         }
+
+        // Rejects control characters, which would resolve to another directory.
+        self.join_location(&location)?;
 
         let (namespace, table_name) = Self::split_object_id(table_id);
         let object_id = Self::build_object_id(&namespace, &table_name);
@@ -4509,10 +4533,10 @@ mod tests {
     use super::{
         BASE_OBJECTS_INDEX_NAME, ConflictResolution, CopyOnWriteMutation,
         DatasetConsistencyWrapper, DeleteObjectMutation, FLAG_ESCAPED_OBJECT_IDS, LANCE_DATA_DIR,
-        LANCE_INDICES_DIR, MANIFEST_TABLE_NAME, ManifestBatchBuilder, ManifestEntry,
-        ManifestIndexAccumulator, ManifestNamespace, ManifestOutputRow, ManifestRowValue,
-        ManifestStreamMutation, OBJECT_ID_INDEX_NAME, OBJECT_TYPE_INDEX_NAME, ObjectType,
-        has_auto_cleanup_config,
+        LANCE_INDICES_DIR, MANIFEST_TABLE_NAME, ManifestBatchBuilder, ManifestCommitOutcome,
+        ManifestEntry, ManifestIndexAccumulator, ManifestNamespace, ManifestOutputRow,
+        ManifestRowValue, ManifestStreamMutation, OBJECT_ID_INDEX_NAME, OBJECT_TYPE_INDEX_NAME,
+        ObjectType, has_auto_cleanup_config,
     };
     use crate::{DirectoryNamespace, DirectoryNamespaceBuilder};
     use arrow::array::record_batch;
@@ -4526,14 +4550,15 @@ mod tests {
     use lance::index::DatasetIndexExt;
     use lance::session::Session;
     use lance_core::utils::tempfile::TempStdDir;
-    use lance_io::object_store::providers::memory::MemoryStoreProvider;
-    use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use lance_io::storage::Path;
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{Storage, StorageParams, StorageRegistry};
     use lance_namespace::LanceNamespace;
     use lance_namespace::error::NamespaceError;
     use lance_namespace::models::{
         CreateNamespaceRequest, CreateTableRequest, DeclareTableRequest, DeregisterTableRequest,
-        DescribeTableRequest, DropTableRequest, ListTablesRequest, RegisterTableRequest,
-        TableExistsRequest,
+        DescribeTableRequest, DropNamespaceRequest, DropTableRequest, ListTablesRequest,
+        RegisterTableRequest, TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
     use lance_table::format::{
@@ -4543,10 +4568,10 @@ mod tests {
         CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
         RenameCommitHandler,
     };
-    use object_store::path::Path;
     use rstest::rstest;
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
@@ -4563,10 +4588,10 @@ mod tests {
         inline_optimization_enabled: bool,
         commit_retries: Option<u32>,
     ) -> ManifestNamespace {
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (storage, base_path) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             root,
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
         )
         .await
         .unwrap();
@@ -4574,7 +4599,7 @@ mod tests {
             root.to_string(),
             None,
             None,
-            object_store,
+            storage,
             base_path,
             true,
             inline_optimization_enabled,
@@ -4584,13 +4609,30 @@ mod tests {
         .unwrap()
     }
 
+    /// A relative root resolves against the current directory each time it is
+    /// read. Pointing `root` at another relative path after the build stands in
+    /// for a change of directory: the location that drop validates and deletes
+    /// must stay under the base path captured when the namespace was built.
+    #[tokio::test]
+    async fn test_join_location_stays_under_build_time_base_path() {
+        let temp_dir = TempStdDir::default();
+        let mut namespace = create_manifest_namespace(temp_dir.to_str().unwrap(), false).await;
+        let base_path = namespace.base_path.clone();
+        namespace.root = "elsewhere/catalog".to_string();
+
+        assert_eq!(
+            namespace.join_location("ns/./t[1].lance").unwrap(),
+            Path::parse(format!("{base_path}/ns/t[1].lance")).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn test_manifest_rewrite_uses_dataset_provider_commit_policy() {
         let root = "cos://catalog";
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("cos", Arc::new(MemoryStoreProvider));
         let session = Arc::new(Session::new(0, 0, registry));
-        let (namespace_store, base_path) = ObjectStore::from_uri("memory://catalog").await.unwrap();
+        let (namespace_store, base_path) = Storage::from_uri("memory://catalog").await.unwrap();
         let namespace = ManifestNamespace::from_directory(
             root.to_string(),
             None,
@@ -4606,7 +4648,7 @@ mod tests {
         let dataset = namespace.manifest_dataset.get().await.unwrap().clone();
         assert!(!Arc::ptr_eq(
             &namespace_store,
-            &dataset.object_store(None).await.unwrap()
+            &dataset.storage(None).await.unwrap()
         ));
 
         namespace
@@ -4776,7 +4818,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_DATA_DIR);
-        let mut stream = manifest_ns.object_store.read_dir_all(&data_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&data_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());
@@ -4790,7 +4832,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_INDICES_DIR);
-        let mut stream = manifest_ns.object_store.read_dir_all(&index_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&index_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());
@@ -6050,7 +6092,7 @@ mod tests {
                 manifest: &mut Manifest,
                 indices: Option<Vec<IndexMetadata>>,
                 base_path: &Path,
-                object_store: &ObjectStore,
+                storage: &Storage,
                 manifest_writer: ManifestWriter,
                 naming_scheme: ManifestNamingScheme,
                 transaction: Option<ManifestTransaction>,
@@ -6060,7 +6102,7 @@ mod tests {
                         manifest,
                         indices,
                         base_path,
-                        object_store,
+                        storage,
                         manifest_writer,
                         naming_scheme,
                         transaction,
@@ -6073,7 +6115,7 @@ mod tests {
                 manifest: &mut Manifest,
                 indices: Option<Vec<IndexMetadata>>,
                 base_path: &Path,
-                object_store: &ObjectStore,
+                storage: &Storage,
                 manifest_writer: ManifestWriter,
                 naming_scheme: ManifestNamingScheme,
                 transaction: Option<ManifestTransaction>,
@@ -6090,7 +6132,7 @@ mod tests {
                         manifest,
                         indices,
                         base_path,
-                        object_store,
+                        storage,
                         manifest_writer,
                         naming_scheme,
                         transaction,
@@ -6134,7 +6176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_manifest_commit_landed_attributes_data_file() {
+    async fn test_manifest_commit_outcome_attributes_transaction() {
         let temp_dir = TempStdDir::default();
         let temp_path = temp_dir.to_str().unwrap();
         let manifest_ns = create_manifest_namespace(temp_path, false).await;
@@ -6154,35 +6196,237 @@ mod tests {
 
         let dataset = Arc::new(manifest_ns.manifest_dataset.get().await.unwrap().clone());
         let version = dataset.manifest().version;
-        let our_files = dataset
+        let transaction = dataset.read_transaction().await.unwrap().unwrap();
+
+        for (version, transaction_uuid, expected) in [
+            (
+                version,
+                transaction.uuid.as_str(),
+                ManifestCommitOutcome::Landed,
+            ),
+            (
+                version,
+                "another-transaction",
+                ManifestCommitOutcome::NotLanded,
+            ),
+            // The PUT for a missing version may still be in flight.
+            (
+                version + 100,
+                transaction.uuid.as_str(),
+                ManifestCommitOutcome::Unknown,
+            ),
+        ] {
+            assert_eq!(
+                manifest_ns
+                    .manifest_commit_outcome(&dataset, version, transaction_uuid)
+                    .await,
+                expected
+            );
+        }
+    }
+
+    /// What storage does with the next manifest commit before its reply is lost.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum LostReply {
+        /// The commit landed and can be read back.
+        Landed,
+        /// The commit landed but reading it back fails too.
+        LandedUnreadable,
+        /// The PUT is still running when the client gives up on it.
+        InFlight,
+    }
+
+    type InFlightCommit = (
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<std::result::Result<ManifestLocation, CommitError>>,
+    );
+
+    #[derive(Debug, Default)]
+    struct LostReplyCommitHandler {
+        next_commit: std::sync::Mutex<Option<LostReply>>,
+        is_readback_down: AtomicBool,
+        in_flight: std::sync::Mutex<Option<InFlightCommit>>,
+    }
+
+    impl LostReplyCommitHandler {
+        /// Let storage recover: reads work again and an in-flight PUT completes.
+        async fn recover(&self) {
+            self.is_readback_down.store(false, Ordering::SeqCst);
+            let in_flight = self.in_flight.lock().unwrap().take();
+            if let Some((release, commit)) = in_flight {
+                release.send(()).unwrap();
+                commit.await.unwrap().unwrap();
+            }
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for LostReplyCommitHandler {
+        async fn resolve_version_location(
+            &self,
+            base_path: &Path,
+            version: u64,
+            storage: &Storage,
+        ) -> lance_core::Result<ManifestLocation> {
+            if self.is_readback_down.load(Ordering::SeqCst) {
+                return Err(lance_core::Error::io("simulated readback failure"));
+            }
+            RenameCommitHandler
+                .resolve_version_location(base_path, version, storage)
+                .await
+        }
+
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            storage: &Storage,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<ManifestTransaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            let lost_reply = self.next_commit.lock().unwrap().take();
+            let Some(lost_reply) = lost_reply else {
+                return RenameCommitHandler
+                    .commit(
+                        manifest,
+                        indices,
+                        base_path,
+                        storage,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await;
+            };
+
+            let mut manifest = manifest.clone();
+            let base_path = base_path.clone();
+            let storage = storage.clone();
+            let (release, released) = oneshot::channel();
+            let commit = tokio::spawn(async move {
+                released.await.unwrap();
+                RenameCommitHandler
+                    .commit(
+                        &mut manifest,
+                        indices,
+                        &base_path,
+                        &storage,
+                        manifest_writer,
+                        naming_scheme,
+                        transaction,
+                    )
+                    .await
+            });
+            if lost_reply == LostReply::InFlight {
+                *self.in_flight.lock().unwrap() = Some((release, commit));
+            } else {
+                release.send(()).unwrap();
+                commit.await.unwrap()?;
+            }
+            self.is_readback_down
+                .store(lost_reply == LostReply::LandedUnreadable, Ordering::SeqCst);
+            Err(CommitError::OtherError(lance_core::Error::io(
+                "simulated lost commit reply",
+            )))
+        }
+    }
+
+    async fn create_lost_reply_namespace(
+        root: &str,
+    ) -> (ManifestNamespace, Arc<LostReplyCommitHandler>) {
+        let mut manifest_ns = create_manifest_namespace(root, true).await;
+        let handler = Arc::new(LostReplyCommitHandler::default());
+        let manifest_dataset = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_commit_handler(handler.clone())
+            .load()
+            .await
+            .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+        (manifest_ns, handler)
+    }
+
+    async fn assert_latest_manifest_files_exist(manifest_ns: &ManifestNamespace) {
+        let dataset = manifest_ns.manifest_dataset.get().await.unwrap().clone();
+        let data_paths = manifest_data_paths(manifest_ns).await;
+        for file in dataset
             .manifest()
             .fragments
             .iter()
             .flat_map(|fragment| fragment.files.iter())
-            .map(|file| file.path.clone())
-            .collect::<HashSet<_>>();
-        assert!(!our_files.is_empty());
+        {
+            assert!(
+                data_paths
+                    .iter()
+                    .any(|path| path.ends_with(file.path.as_str())),
+                "version {} references deleted data file {}",
+                dataset.version().version,
+                file.path
+            );
+        }
+        let index_paths = manifest_index_paths(manifest_ns).await;
+        for index in dataset.load_indices().await.unwrap().iter() {
+            let index_uuid = index.uuid.to_string();
+            assert!(
+                index_paths.iter().any(|path| path.contains(&index_uuid)),
+                "version {} references deleted index {} ({index_uuid})",
+                dataset.version().version,
+                index.name
+            );
+        }
+    }
 
-        // The committed version references our data file => attributed to us (a lost-ack
-        // commit must be treated as success, not cleaned up).
+    #[rstest]
+    #[case::readback_fails(LostReply::LandedUnreadable)]
+    #[case::put_still_in_flight(LostReply::InFlight)]
+    #[tokio::test]
+    async fn test_manifest_commit_with_unknown_outcome_keeps_staged_files(
+        #[case] lost_reply: LostReply,
+    ) {
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let (manifest_ns, handler) = create_lost_reply_namespace(temp_path).await;
+
+        *handler.next_commit.lock().unwrap() = Some(lost_reply);
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        let result = manifest_ns.create_namespace(request).await;
+        handler.recover().await;
+
+        // The commit is now visible, so a new reader must find every file it references.
+        let reopened = create_manifest_namespace(temp_path, true).await;
+        assert_latest_manifest_files_exist(&reopened).await;
+        assert!(reopened.manifest_contains_object("child").await.unwrap());
+
+        let error = result.unwrap_err();
+        assert!(error.is_commit_status_unknown(), "{error:?}");
         assert!(
-            manifest_ns
-                .manifest_commit_landed(&dataset, version, &our_files)
-                .await
+            error.to_string().contains("simulated lost commit reply"),
+            "{error}"
         );
-        // A different file set is not attributed to us.
-        let other = HashSet::from(["missing.lance".to_string()]);
-        assert!(
-            !manifest_ns
-                .manifest_commit_landed(&dataset, version, &other)
-                .await
-        );
-        // A version that does not exist did not land.
-        assert!(
-            !manifest_ns
-                .manifest_commit_landed(&dataset, version + 100, &our_files)
-                .await
-        );
+    }
+
+    /// Dropping the last entry stages no data file, so the landed commit can only be
+    /// recognized by its transaction.
+    #[tokio::test]
+    async fn test_manifest_lost_reply_when_dropping_last_entry_succeeds() {
+        let temp_dir = TempStdDir::default();
+        let temp_path = temp_dir.to_str().unwrap();
+        let (manifest_ns, handler) = create_lost_reply_namespace(temp_path).await;
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        manifest_ns.create_namespace(request).await.unwrap();
+
+        *handler.next_commit.lock().unwrap() = Some(LostReply::Landed);
+        let mut request = DropNamespaceRequest::new();
+        request.id = Some(vec!["child".to_string()]);
+        let result = manifest_ns.drop_namespace(request).await;
+
+        let reopened = create_manifest_namespace(temp_path, true).await;
+        assert_latest_manifest_files_exist(&reopened).await;
+        assert!(!reopened.manifest_contains_object("child").await.unwrap());
+        result.unwrap();
     }
 
     #[tokio::test]

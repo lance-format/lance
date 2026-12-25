@@ -59,6 +59,7 @@ impl<'a> InsertBuilder<'a> {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn with_preassigned_data_file_name(
         mut self,
         preassigned_data_file_name: impl Into<String>,
@@ -1067,7 +1068,7 @@ mod test {
     async fn dir_entries(dataset: &Dataset, subdir: &str) -> Vec<String> {
         let mut entries = dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(dataset.table_state.base.clone().join(subdir))
             .await
             .unwrap();

@@ -277,15 +277,15 @@ impl Fixture {
     }
 }
 
-async fn assert_recall(dataset: &Dataset, k: usize, ranked: usize) {
+async fn assert_recall(dataset: &Dataset, k: usize, ranked: usize, nprobes: usize) {
     let stats_holder = StatsHolder::default();
     let query = Float32Array::from(vec![0.4, 0.6]);
     let actual = dataset
         .scan()
         .nearest("vector", &query, k)
         .unwrap()
-        .minimum_nprobes(2)
-        .maximum_nprobes(2)
+        .minimum_nprobes(nprobes)
+        .maximum_nprobes(nprobes)
         .project(&Vec::<String>::new())
         .unwrap()
         .with_row_id()
@@ -319,7 +319,7 @@ async fn assert_recall(dataset: &Dataset, k: usize, ranked: usize) {
     }
     let stats = stats_holder.consume();
     assert_eq!(stats.all_counts[PARTITIONS_RANKED_METRIC], ranked);
-    assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 6);
+    assert_eq!(stats.all_counts[PARTITIONS_SEARCHED_METRIC], 3 * nprobes);
 }
 
 #[rstest]
@@ -333,9 +333,14 @@ async fn reopened_mixed_segments(#[case] valid: usize, #[case] unknown_scheme: b
     let expected = CoarseQuantizerFingerprint::from_metadata(&segments[0]).unwrap();
     for segment in &mut segments[valid..] {
         segment.index_details = if unknown_scheme {
-            let mut any = with_fingerprint(segment.index_details.as_deref(), None).unwrap();
+            let mut any =
+                with_fingerprint(segment.index_details.as_deref(), segment.uuid, None).unwrap();
             // An unknown field must not identify a group, even for equal digests.
-            prost::encoding::bytes::encode(1000, &expected.to_bytes(), &mut any.value);
+            prost::encoding::bytes::encode(
+                1000,
+                &expected.bind(segment.uuid).fingerprint,
+                &mut any.value,
+            );
             Some(Arc::new(any))
         } else {
             None
@@ -352,7 +357,25 @@ async fn reopened_mixed_segments(#[case] valid: usize, #[case] unknown_scheme: b
         );
     }
     // One ranking for the valid group and one per unidentified segment.
-    assert_recall(&dataset, 10, 2 * (1 + segments.len() - valid)).await;
+    assert_recall(&dataset, 10, 2 * (1 + segments.len() - valid), 2).await;
+}
+
+#[tokio::test]
+async fn copied_details_do_not_route_a_rewritten_segment() {
+    let dir = TempStrDir::default();
+    let (mut dataset, mut segments) = Fixture::build_segments(&dir, [0, 0, 1]).await;
+    // An older writer copied the opaque details after reversing the centroid order.
+    segments[2].index_details = segments[0].index_details.clone();
+    let rewritten_uuid = segments[2].uuid;
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, segments).await;
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    let rewritten = segments.iter().find(|s| s.uuid == rewritten_uuid).unwrap();
+    assert!(CoarseQuantizerFingerprint::from_metadata(rewritten).is_none());
+
+    // All 24 vectors have nonnegative coordinates. One probe must select partition
+    // 0 for the shared pair and partition 1 for the rewritten segment.
+    assert_recall(&dataset, 24, 4, 1).await;
 }
 
 fn context(concurrency: usize) -> Arc<TaskContext> {
@@ -461,7 +484,7 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
         .unwrap();
     assert_eq!(batches.len(), 3);
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2 * ranked);
-    assert_recall(&fixture.dataset, 3, ranked).await;
+    assert_recall(&fixture.dataset, 3, ranked, 2).await;
 }
 
 #[tokio::test]
@@ -494,7 +517,7 @@ async fn cold_opens_preserve_segment_order_when_a_later_member_ranks_first() {
             .collect::<Vec<_>>()
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
-    assert_recall(&fixture.dataset, 3, 2).await;
+    assert_recall(&fixture.dataset, 3, 2, 2).await;
 }
 
 #[tokio::test]
@@ -524,7 +547,7 @@ async fn cold_open_failure_is_not_silently_skipped() {
     fixture.opens.gates[&failed]
         .fail
         .store(false, Ordering::SeqCst);
-    assert_recall(&fixture.dataset, 3, 2).await;
+    assert_recall(&fixture.dataset, 3, 2, 2).await;
 }
 
 #[tokio::test]
@@ -567,7 +590,7 @@ async fn routing_errors_are_shared_without_retry_and_do_not_escape_the_execution
         3
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 4);
-    assert_recall(&fixture.dataset, 3, 2).await;
+    assert_recall(&fixture.dataset, 3, 2, 2).await;
 }
 
 #[tokio::test]
@@ -610,7 +633,7 @@ async fn dropping_the_stream_cancels_routing_while_cold_reads_drain() {
         3
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2);
-    assert_recall(&fixture.dataset, 3, 2).await;
+    assert_recall(&fixture.dataset, 3, 2, 2).await;
 }
 
 #[tokio::test]
@@ -632,5 +655,5 @@ async fn uuid_only_plan_ranks_each_segment_independently() {
         exec.index_uuids
     );
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 6);
-    assert_recall(&fixture.dataset, 3, 2).await;
+    assert_recall(&fixture.dataset, 3, 2, 2).await;
 }

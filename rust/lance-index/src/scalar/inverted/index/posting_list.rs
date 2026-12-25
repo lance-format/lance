@@ -174,16 +174,13 @@ impl PostingList {
             posting_tail_codec,
             block_size,
         );
+        let mut positions_buf = Vec::new();
         match self {
             // legacy format
             Self::Plain(posting) => {
                 // convert the posting list to the new format:
                 // 1. map row ids to doc ids
                 // 2. sort the posting list by doc ids
-                struct Item {
-                    doc_id: u32,
-                    positions: PositionRecorder,
-                }
                 let doc_ids = docs
                     .row_ids
                     .iter()
@@ -191,34 +188,37 @@ impl PostingList {
                     .map(|(doc_id, row_id)| (*row_id, doc_id as u32))
                     .collect::<HashMap<_, _>>();
                 let mut items = Vec::with_capacity(posting.len());
-                for (row_id, freq, positions) in posting.iter() {
-                    let freq = freq as u32;
-                    let positions = match positions {
-                        Some(positions) => {
-                            PositionRecorder::Position(positions.collect::<Vec<_>>().into())
-                        }
-                        None => PositionRecorder::Count(freq),
-                    };
-                    items.push(Item {
-                        doc_id: doc_ids[&row_id],
-                        positions,
-                    });
+                for (idx, row_id) in posting.row_ids.iter().enumerate() {
+                    items.push((doc_ids[row_id], idx));
                 }
-                items.sort_unstable_by_key(|item| item.doc_id);
-                for item in items {
-                    builder.add(item.doc_id, item.positions);
+                items.sort_unstable_by_key(|&(doc_id, _)| doc_id);
+                let position_offsets = posting.positions.as_ref().map(|p| p.value_offsets());
+                let position_values = posting
+                    .positions
+                    .as_ref()
+                    .map(|p| p.values().as_primitive::<Int32Type>().values());
+                for (doc_id, idx) in items {
+                    if let (Some(offsets), Some(values)) = (position_offsets, position_values) {
+                        let start = offsets[idx] as usize;
+                        let end = offsets[idx + 1] as usize;
+                        positions_buf.clear();
+                        positions_buf.extend(values[start..end].iter().map(|&pos| pos as u32));
+                        builder.add_slice(doc_id, positions_buf.len() as u32, Some(&positions_buf));
+                    } else {
+                        builder.add_slice(doc_id, posting.frequencies[idx] as u32, None);
+                    }
                 }
             }
             Self::Compressed(posting) => {
-                posting.iter().for_each(|(doc_id, freq, positions)| {
-                    let positions = match positions {
-                        Some(positions) => {
-                            PositionRecorder::Position(positions.collect::<Vec<_>>().into())
-                        }
-                        None => PositionRecorder::Count(freq),
-                    };
-                    builder.add(doc_id, positions);
-                });
+                for (doc_id, freq, positions) in posting.iter() {
+                    if let Some(positions) = positions {
+                        positions_buf.clear();
+                        positions_buf.extend(positions);
+                        builder.add_slice(doc_id, positions_buf.len() as u32, Some(&positions_buf));
+                    } else {
+                        builder.add_slice(doc_id, freq, None);
+                    }
+                }
             }
         }
         builder
@@ -789,6 +789,87 @@ impl CompressedPostingList {
     pub(super) fn shares_first_docs_with(&self, other: &Self) -> bool {
         self.first_docs.shares_state_with(&other.first_docs)
     }
+
+    /// Constant-time proof that two query views share one immutable posting
+    /// payload. Cache clones keep the same Arrow buffers; packed-group views
+    /// of one slot slice that buffer at the same offset and length. This does
+    /// not read posting bytes, unlike [`PartialEq`].
+    pub(in crate::scalar::inverted) fn shares_immutable_payload_with(&self, other: &Self) -> bool {
+        self.length == other.length
+            && self.block_size == other.block_size
+            && self.posting_tail_codec == other.posting_tail_codec
+            && self.max_score.to_bits() == other.max_score.to_bits()
+            && large_binary_same_view(&self.blocks, &other.blocks)
+            && impacts_same_view(self.impacts.as_ref(), other.impacts.as_ref())
+            && positions_same_view(self.positions.as_ref(), other.positions.as_ref())
+    }
+}
+
+fn large_binary_same_view(left: &LargeBinaryArray, right: &LargeBinaryArray) -> bool {
+    left.len() == right.len()
+        && left.offset() == right.offset()
+        && std::ptr::eq(left.values().as_ptr(), right.values().as_ptr())
+        && std::ptr::eq(
+            left.value_offsets().as_ptr(),
+            right.value_offsets().as_ptr(),
+        )
+}
+
+fn impacts_same_view(left: Option<&ImpactSkipData>, right: Option<&ImpactSkipData>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => large_binary_same_view(left.entries(), right.entries()),
+        _ => false,
+    }
+}
+
+fn positions_same_view(
+    left: Option<&CompressedPositionStorage>,
+    right: Option<&CompressedPositionStorage>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (
+            Some(CompressedPositionStorage::LegacyPerDoc(left)),
+            Some(CompressedPositionStorage::LegacyPerDoc(right)),
+        ) => list_same_view(left, right),
+        (
+            Some(CompressedPositionStorage::SharedStream(left)),
+            Some(CompressedPositionStorage::SharedStream(right)),
+        ) => {
+            left.codec() == right.codec()
+                && left.bytes().len() == right.bytes().len()
+                && std::ptr::eq(left.bytes().as_ptr(), right.bytes().as_ptr())
+                && std::ptr::eq(
+                    left.block_offsets().as_ptr(),
+                    right.block_offsets().as_ptr(),
+                )
+        }
+        _ => false,
+    }
+}
+
+fn list_same_view(left: &ListArray, right: &ListArray) -> bool {
+    left.len() == right.len()
+        && left.offset() == right.offset()
+        && std::ptr::eq(
+            left.value_offsets().as_ptr(),
+            right.value_offsets().as_ptr(),
+        )
+        && left.values().len() == right.values().len()
+        && left.values().offset() == right.values().offset()
+        && left
+            .values()
+            .to_data()
+            .buffers()
+            .iter()
+            .map(|buffer| buffer.as_ptr())
+            .eq(right
+                .values()
+                .to_data()
+                .buffers()
+                .iter()
+                .map(|buffer| buffer.as_ptr()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -904,5 +985,225 @@ impl EncodedBlocks {
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &[u8]> {
         (0..self.len()).map(|index| self.block(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_into_builder(posting: PostingList, docs: &DocSet) -> PostingListBuilder {
+        let posting_tail_codec = match &posting {
+            PostingList::Plain(_) => PostingTailCodec::Fixed32,
+            PostingList::Compressed(p) => p.posting_tail_codec,
+        };
+        let block_size = match &posting {
+            PostingList::Plain(_) => LEGACY_BLOCK_SIZE,
+            PostingList::Compressed(p) => p.block_size,
+        };
+        let mut builder = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            posting.has_position(),
+            posting_tail_codec,
+            block_size,
+        );
+        match posting {
+            PostingList::Plain(posting) => {
+                struct Item {
+                    doc_id: u32,
+                    positions: PositionRecorder,
+                }
+                let doc_ids = docs
+                    .row_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(doc_id, row_id)| (*row_id, doc_id as u32))
+                    .collect::<HashMap<_, _>>();
+                let mut items = Vec::with_capacity(posting.len());
+                for (row_id, freq, positions) in posting.iter() {
+                    let freq = freq as u32;
+                    let positions = match positions {
+                        Some(positions) => {
+                            PositionRecorder::Position(positions.collect::<Vec<_>>().into())
+                        }
+                        None => PositionRecorder::Count(freq),
+                    };
+                    items.push(Item {
+                        doc_id: doc_ids[&row_id],
+                        positions,
+                    });
+                }
+                items.sort_unstable_by_key(|item| item.doc_id);
+                for item in items {
+                    builder.add(item.doc_id, item.positions);
+                }
+            }
+            PostingList::Compressed(posting) => {
+                for (doc_id, freq, positions) in posting.iter() {
+                    let positions = match positions {
+                        Some(positions) => {
+                            PositionRecorder::Position(positions.collect::<Vec<_>>().into())
+                        }
+                        None => PositionRecorder::Count(freq),
+                    };
+                    builder.add(doc_id, positions);
+                }
+            }
+        }
+        builder
+    }
+
+    fn make_docs(num_docs: usize) -> DocSet {
+        let mut docs = DocSet::default();
+        for i in 0..num_docs {
+            docs.append(i as u64 * 7 + 3, 100);
+        }
+        docs
+    }
+
+    fn make_plain(
+        row_ids: Vec<u64>,
+        freqs: Vec<f32>,
+        doc_positions: Option<Vec<Vec<i32>>>,
+    ) -> PostingList {
+        let positions = doc_positions.map(|lists| {
+            let mut offsets = Vec::with_capacity(lists.len() + 1);
+            let mut values = Vec::new();
+            offsets.push(0i32);
+            for list in lists {
+                values.extend(list);
+                offsets.push(values.len() as i32);
+            }
+            let values_arr = Arc::new(arrow_array::Int32Array::from(values));
+            let field = Arc::new(arrow_schema::Field::new(
+                "item",
+                arrow_schema::DataType::Int32,
+                true,
+            ));
+            ListArray::new(field, OffsetBuffer::new(offsets.into()), values_arr, None)
+        });
+        PostingList::Plain(PlainPostingList::new(
+            row_ids.into(),
+            freqs.into(),
+            Some(1.0),
+            positions,
+        ))
+    }
+
+    fn make_compressed(
+        entries: &[(u32, u32, Option<&[u32]>)],
+        with_positions: bool,
+        shared_stream: bool,
+    ) -> PostingList {
+        let (tail_codec, block_size) = if shared_stream {
+            (PostingTailCodec::VarintDelta, 256)
+        } else {
+            (PostingTailCodec::Fixed32, LEGACY_BLOCK_SIZE)
+        };
+        let mut builder = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            with_positions,
+            tail_codec,
+            block_size,
+        );
+        for &(doc_id, freq, positions) in entries {
+            builder.add_slice(doc_id, freq, positions);
+        }
+        let num_blocks = entries.len().div_ceil(block_size);
+        let batch = builder.to_batch(vec![1.0; num_blocks]).unwrap();
+        let max_score = batch[MAX_SCORE_COL].as_primitive::<Float32Type>().value(0);
+        let length = batch[LENGTH_COL].as_primitive::<UInt32Type>().value(0);
+        PostingList::from_batch(&batch, Some(max_score), Some(length)).unwrap()
+    }
+
+    fn assert_builder_eq(
+        actual: PostingListBuilder,
+        expected: PostingListBuilder,
+        block_size: usize,
+    ) {
+        let actual_len = actual.len();
+        let expected_len = expected.len();
+        assert_eq!(actual_len, expected_len);
+        let num_blocks = actual_len.div_ceil(block_size);
+        let actual_batch = actual.to_batch(vec![1.0; num_blocks]).unwrap();
+        let expected_batch = expected.to_batch(vec![1.0; num_blocks]).unwrap();
+        assert_eq!(actual_batch, expected_batch);
+    }
+
+    #[test]
+    fn test_into_builder_plain_matches_reference() {
+        let docs = make_docs(10);
+
+        // Empty plain posting without positions.
+        let empty = make_plain(vec![], vec![], None);
+        assert_builder_eq(
+            empty.clone().into_builder(&docs),
+            reference_into_builder(empty, &docs),
+            LEGACY_BLOCK_SIZE,
+        );
+
+        // Empty plain posting with positions.
+        let empty_pos = make_plain(vec![], vec![], Some(vec![]));
+        assert_builder_eq(
+            empty_pos.clone().into_builder(&docs),
+            reference_into_builder(empty_pos, &docs),
+            LEGACY_BLOCK_SIZE,
+        );
+
+        // Unsorted row_ids without positions.
+        let no_pos = make_plain(vec![52, 3, 24, 10], vec![3.0, 1.0, 5.0, 2.0], None);
+        assert_builder_eq(
+            no_pos.clone().into_builder(&docs),
+            reference_into_builder(no_pos, &docs),
+            LEGACY_BLOCK_SIZE,
+        );
+
+        // Unsorted row_ids with empty, single, and multiple positions (including freq mismatch).
+        let with_pos = make_plain(
+            vec![52, 3, 24, 10],
+            vec![2.0, 1.0, 9.0, 4.0],
+            Some(vec![vec![1, 5, 9, 12], vec![7], vec![], vec![0, 2]]),
+        );
+        assert_builder_eq(
+            with_pos.clone().into_builder(&docs),
+            reference_into_builder(with_pos, &docs),
+            LEGACY_BLOCK_SIZE,
+        );
+    }
+
+    #[test]
+    fn test_into_builder_compressed_matches_reference() {
+        let docs = make_docs(300);
+
+        for (shared_stream, block_size) in [(false, LEGACY_BLOCK_SIZE), (true, 256)] {
+            // Without positions across multiple blocks.
+            let no_pos_entries: Vec<(u32, u32, Option<&[u32]>)> =
+                (0..270u32).map(|i| (i * 2, (i % 5) + 1, None)).collect();
+            let posting = make_compressed(&no_pos_entries, false, shared_stream);
+            assert_builder_eq(
+                posting.clone().into_builder(&docs),
+                reference_into_builder(posting, &docs),
+                block_size,
+            );
+
+            // With positions including empty, single, and multi-position docs across blocks.
+            let pos_vecs: Vec<Vec<u32>> = (0..270u32)
+                .map(|i| match i % 4 {
+                    0 => vec![],
+                    1 => vec![i * 3],
+                    2 => vec![i, i + 2, i + 5],
+                    _ => (0..10).map(|j| i * 2 + j * 3).collect(),
+                })
+                .collect();
+            let pos_entries: Vec<(u32, u32, Option<&[u32]>)> = pos_vecs
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32 * 2, v.len() as u32, Some(v.as_slice())))
+                .collect();
+            let posting = make_compressed(&pos_entries, true, shared_stream);
+            assert_builder_eq(
+                posting.clone().into_builder(&docs),
+                reference_into_builder(posting, &docs),
+                block_size,
+            );
+        }
     }
 }

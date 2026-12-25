@@ -11,12 +11,12 @@ use crate::index::frag_reuse_reader::tests::{
 };
 use crate::index::vector::details::vector_index_details;
 use chrono::DateTime;
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_core::{ROW_ADDR, utils::address::RowAddress};
 use lance_file::version::LanceFileVersion;
 use lance_index::INDEX_AUXILIARY_FILE_NAME;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType, VectorIndexDetails, VectorMetricType};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
 use lance_table::format::{Fragment, IndexFile};
@@ -39,12 +39,7 @@ async fn test_bitmap_index_statistics_minimal_io_via_dataset() {
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());
 
     let mut dataset = Dataset::write(reader, &test_dir, None).await.unwrap();
-    let io_tracker = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io_tracker = dataset.table_state.storage.as_ref().io_tracker().clone();
 
     let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap);
     dataset
@@ -70,7 +65,7 @@ async fn test_bitmap_index_statistics_minimal_io_via_dataset() {
         .join(BITMAP_LOOKUP_NAME);
     let meta = dataset
         .table_state
-        .object_store
+        .storage
         .stat(&lookup_path)
         .await
         .unwrap();
@@ -959,12 +954,7 @@ async fn test_scalar_index_create_does_not_list_files() {
     let mut dataset = Dataset::write(reader, test_dir.as_str(), None)
         .await
         .unwrap();
-    let io_tracker = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io_tracker = dataset.table_state.storage.as_ref().io_tracker().clone();
 
     io_tracker.incremental_stats();
     dataset
@@ -1021,12 +1011,7 @@ async fn test_vector_index_create_does_not_list_files() {
     let mut dataset = Dataset::write(reader, test_dir.as_str(), None)
         .await
         .unwrap();
-    let io_tracker = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io_tracker = dataset.table_state.storage.as_ref().io_tracker().clone();
 
     io_tracker.incremental_stats();
     dataset
@@ -1231,11 +1216,7 @@ async fn test_btree_index_iops() {
         .unwrap();
 
     // Reset IO stats before query
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Query using the BTree index
     let results = dataset
@@ -1248,11 +1229,7 @@ async fn test_btree_index_iops() {
     assert!(results.num_rows() > 0);
 
     // Verify IOPs - should be minimal (no HEAD requests)
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     // We expect reads for: index metadata + index pages + data files
     // The key assertion is that we don't have extra HEAD requests
     assert_io_lt!(
@@ -1306,11 +1283,7 @@ async fn test_bitmap_index_iops() {
         .unwrap();
 
     // Reset IO stats before query
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Query using the Bitmap index
     let results = dataset
@@ -1323,11 +1296,7 @@ async fn test_bitmap_index_iops() {
     assert!(results.num_rows() > 0);
 
     // Verify IOPs
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(
         stats,
         read_iops,
@@ -1386,11 +1355,7 @@ async fn test_inverted_index_iops() {
         .unwrap();
 
     // Reset IO stats before query
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Query using the Inverted index (full-text search)
     let results = dataset
@@ -1407,11 +1372,7 @@ async fn test_inverted_index_iops() {
     // query opens the docs file on demand — a couple more IOPs than the
     // eager path, but constant and only on the first query (prewarm or a
     // warm cache serve it with zero IO).
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(
         stats,
         read_iops,
@@ -1485,11 +1446,7 @@ async fn test_ivf_pq_index_iops() {
     let _ = dataset.scan().try_into_batch().await.unwrap();
 
     // Reset IO stats before query
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Query using the IVF_PQ index (KNN search)
     let query_vector: Vec<f32> = (0..dimension).map(|i| i as f32 / 1000.0).collect();
@@ -1505,11 +1462,7 @@ async fn test_ivf_pq_index_iops() {
     assert!(results.num_rows() > 0);
 
     // Verify IOPs
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(
         stats,
         read_iops,
@@ -2175,31 +2128,23 @@ async fn test_index_scan_statistics_counts_unique_data_files(
 }
 
 #[derive(Debug)]
-struct ScanStatisticsStore(Arc<Mutex<ProxyObjectStorePolicy>>);
+struct ScanStatisticsStore(Arc<Mutex<ProxyBackendPolicy>>);
 
-impl WrappingObjectStore for ScanStatisticsStore {
+impl lance_io::storage::BackendWrapper for ScanStatisticsStore {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.0.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.0.clone()))
     }
 }
 
-type ScanRequests = Arc<Mutex<Vec<(String, object_store::path::Path)>>>;
+type ScanRequests = Arc<Mutex<Vec<(String, lance_io::storage::Path)>>>;
 
 fn observe_scan_requests(dataset: &Dataset) -> (Dataset, ScanRequests) {
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let tracked = requests.clone();
     policy.set_before_policy(
         "record all requests",
@@ -2212,8 +2157,8 @@ fn observe_scan_requests(dataset: &Dataset) -> (Dataset, ScanRequests) {
         }),
     );
     let tracked = dataset
-        .with_object_store_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
-            as Arc<dyn WrappingObjectStore>]);
+        .with_backend_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
     (tracked, requests)
 }
 
@@ -3975,7 +3920,7 @@ async fn test_index_scan_statistics_resolves_clone_data_sizes_once() {
         .unwrap();
 
     let heads = Arc::new(Mutex::new(Vec::new()));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     let recorded = heads.clone();
     policy.set_obj_meta_policy(
         "record head",
@@ -3987,8 +3932,8 @@ async fn test_index_scan_statistics_resolves_clone_data_sizes_once() {
         }),
     );
     let tracked = cloned
-        .with_object_store_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
-            as Arc<dyn WrappingObjectStore>]);
+        .with_backend_wrappers([Arc::new(ScanStatisticsStore(Arc::new(Mutex::new(policy))))
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
 
     let defaults = IndexScanStatisticsOptions::default();
     let names = ["first".to_owned(), "second".to_owned(), "first".to_owned()];
@@ -4205,6 +4150,15 @@ async fn test_index_term_statistics_unknown_contributor_and_invalid_family() {
         .await
         .unwrap();
     let terms = ["alpha".to_owned(), "absent".to_owned()];
+    let frequent = dataset.index_top_terms("fts", 2).await.unwrap();
+    assert_eq!(
+        frequent
+            .iter()
+            .map(|s| (s.term.as_str(), s.document_frequency))
+            .collect::<Vec<_>>(),
+        [("alpha", Some(2)), ("beta", Some(1))]
+    );
+    assert!(dataset.index_top_terms("fts", 0).await.unwrap().is_empty());
     let error = dataset
         .index_term_statistics("scalar", &terms)
         .await
@@ -4266,6 +4220,7 @@ async fn test_index_term_statistics_unknown_contributor_and_invalid_family() {
     segments.push(unsupported);
     persist_fixture(&mut dataset, segments).await;
     let results = dataset.index_term_statistics("fts", &terms).await.unwrap();
+    assert!(dataset.index_top_terms("fts", 1).await.is_err());
     assert_eq!(
         results
             .iter()
@@ -4494,7 +4449,7 @@ async fn test_index_scan_statistics_ivf_partition_bytes(#[case] version: LanceFi
     // Both files' page buffers belong to the populated partition. The file
     // reader's column totals exclude schema, alignment and global metadata.
     let indices = raw_manifest_indices(&dataset).await;
-    let store = dataset.object_store_for_index(&indices[0]).await.unwrap();
+    let store = dataset.storage_for_index(&indices[0]).await.unwrap();
     let index_dir = dataset
         .indice_files_dir(&indices[0])
         .unwrap()

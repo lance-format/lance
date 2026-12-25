@@ -7,6 +7,48 @@
 //! planning live in `dataset::scanner`. This module owns physical execution:
 //! segment access, query-shape nodes, tokenization, scoring coordination, and
 //! result batching. Posting-list and ranking algorithms remain in `lance-index`.
+//!
+//! # Row identities in reconstructed plans
+//!
+//! Pin the same dataset snapshot on both sides of a remote execution boundary.
+//! With stable row IDs, `_rowid` identifies a logical row and `_rowaddr` its
+//! physical location in that snapshot. Without stable IDs their values coincide.
+//! Preserve the following inputs when rebuilding an indexed search such as
+//! [`MatchQueryExec`] from `Scanner::create_plan`.
+//!
+//! * [`PreFilterSource::ScalarIndexQuery`](crate::io::exec::PreFilterSource::ScalarIndexQuery)
+//!   consumes the upper bound of a serialized [`lance_select::IndexExprResult`].
+//!   Preserve fragment coverage. Both `mask_domain` tags must agree (0 for
+//!   IDs, 1 for addresses). A direct local scalar-index node can supply addresses without
+//!   serializing a batch.
+//! * [`PreFilterSource::FilteredRowIds`](crate::io::exec::PreFilterSource::FilteredRowIds)
+//!   reads physical `_rowaddr` when present, otherwise logical `_rowid`. Keep
+//!   the column name even when only one column crosses the boundary.
+//! * [`MatchQueryExec::with_external_mask`] accepts row IDs. It restricts
+//!   candidates independently of the statistics corpus.
+//! * [`MatchQueryExec::with_overlay_block`] also accepts row IDs. Preserve
+//!   this exclusion separately so stale postings cannot match. A native scan
+//!   can keep a private address-domain block. Per-column stale rows
+//!   for [`FlatStatsCoverage`] are also addresses, used for statistics.
+//!
+//! Before checking postings, FTS translates only masks that differ from the
+//! stored domain. Current segments store addresses. Legacy ID segments filter
+//! by ID and translate surviving hits to addresses once. A stable-ID search
+//! cannot merge postings from segments with different domains.
+//!
+//! Indexed search nodes emit scored **`_rowaddr`** values in either case.
+//! Leave them as addresses for downstream operators. The scanner derives
+//! `_rowid` when requested. A codec must preserve the output schema.
+//!
+//! ## Rolling upgrades
+//!
+//! Upgrade readers before sending tagged scalar batches. Untagged batches
+//! from Lance 14 and 15 look alike on stable-ID datasets. The loader assumes
+//! addresses (Lance 15) except for a recognized `PrefilterUnionExec`, which
+//! defaults to IDs. For a known ID producer (including Lance 14), use
+//! [`lance_select::IndexExprResult::deserialize_with_legacy_domain`] and
+//! reserialize with the tag before replaying a detached batch. Reject an
+//! unknown untagged domain instead of inferring it from the numbers.
 
 mod boolean;
 mod combined_fields;
@@ -18,6 +60,7 @@ mod flat_combined_fields;
 mod flat_match;
 mod match_query;
 pub(crate) mod matches;
+mod minimum_should_match;
 #[cfg(test)]
 mod partition_scope_tests;
 mod phrase;
@@ -40,6 +83,7 @@ pub use document::FtsDocumentExec;
 pub use flat_combined_fields::{FlatCombinedFieldsExec, FlatStatsCoverage, FlatStatsScope};
 pub use flat_match::{FlatMatchFilterExec, FlatMatchQueryExec, FtsFilterDocumentBinding};
 pub use match_query::MatchQueryExec;
+pub(crate) use minimum_should_match::MinimumShouldMatchExec;
 pub use phrase::PhraseQueryExec;
 pub use selection::{FTS_SEGMENT_BIND_DURATION_METRIC, FtsIndexMetrics};
 
@@ -2443,7 +2487,7 @@ mod tests {
         .await
         .unwrap();
         let stored = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2513,7 +2557,7 @@ mod tests {
             .await
             .unwrap();
         let raw = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2557,7 +2601,7 @@ mod tests {
         // postings. Warm the index while the original FRI mapping still exists.
         dataset.delete("false").await.unwrap();
         let stored = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )

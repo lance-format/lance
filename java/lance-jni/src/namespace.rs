@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use jni::JNIEnv;
-use jni::objects::{GlobalRef, JByteArray, JMap, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JClass, JMap, JObject, JString, JValue};
 use jni::sys::{jbyteArray, jlong, jobject, jstring};
 use lance_namespace::LanceNamespace as LanceNamespaceTrait;
 use lance_namespace::compat::merge_insert_request_from_json;
@@ -162,6 +162,10 @@ pub struct BlockingRestNamespace {
 pub struct JavaLanceNamespace {
     java_namespace: GlobalRef,
     jvm: Arc<jni::JavaVM>,
+    /// Loader of the Lance classes. Calls run on native threads, where
+    /// `FindClass` searches only the system class loader and misses classes
+    /// loaded by Spark, a web container or any other application loader.
+    class_loader: GlobalRef,
     namespace_id: String,
 }
 
@@ -179,12 +183,39 @@ impl JavaLanceNamespace {
 
         // Cache namespace_id since it's called frequently and won't change
         let namespace_id = Self::call_namespace_id_internal(env, &java_namespace)?;
+        let class_loader = Self::lance_class_loader(env)?;
 
         Ok(Self {
             java_namespace,
             jvm,
+            class_loader,
             namespace_id,
         })
+    }
+
+    /// The class loader that loaded Lance. Must run on the calling Java thread.
+    fn lance_class_loader(env: &mut JNIEnv) -> Result<GlobalRef> {
+        let dataset_class = env.find_class("org/lance/Dataset")?;
+        let mut class_loader = env
+            .call_method(
+                &dataset_class,
+                "getClassLoader",
+                "()Ljava/lang/ClassLoader;",
+                &[],
+            )?
+            .l()?;
+        if class_loader.is_null() {
+            // Null stands for the bootstrap class loader.
+            class_loader = env
+                .call_static_method(
+                    "java/lang/ClassLoader",
+                    "getSystemClassLoader",
+                    "()Ljava/lang/ClassLoader;",
+                    &[],
+                )?
+                .l()?;
+        }
+        Ok(env.new_global_ref(class_loader)?)
     }
 
     fn call_namespace_id_internal(env: &mut JNIEnv, java_namespace: &GlobalRef) -> Result<String> {
@@ -220,9 +251,28 @@ impl JavaLanceNamespace {
 }
 
 impl JavaLanceNamespace {
+    /// Load a class by its JNI name (`a/b/C`) through the Lance class loader.
+    fn load_class<'a>(
+        env: &mut JNIEnv<'a>,
+        class_loader: &GlobalRef,
+        name: &str,
+    ) -> jni::errors::Result<JClass<'a>> {
+        let binary_name = env.new_string(name.replace('/', "."))?;
+        let class = env
+            .call_method(
+                class_loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&binary_name)],
+            )?
+            .l()?;
+        Ok(JClass::from(class))
+    }
+
     /// Helper to deserialize JSON to Java object using ObjectMapper.
     fn deserialize_request<'a>(
         env: &mut JNIEnv<'a>,
+        class_loader: &GlobalRef,
         json: &str,
         request_class: &str,
     ) -> lance_core::Result<JObject<'a>> {
@@ -234,14 +284,17 @@ impl JavaLanceNamespace {
         })?;
 
         // Create ObjectMapper
-        let object_mapper_class = env
-            .find_class("com/fasterxml/jackson/databind/ObjectMapper")
-            .map_err(|e| {
-                lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                    "Failed to find ObjectMapper class: {}",
-                    e
-                ))))
-            })?;
+        let object_mapper_class = Self::load_class(
+            env,
+            class_loader,
+            "com/fasterxml/jackson/databind/ObjectMapper",
+        )
+        .map_err(|e| {
+            lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
+                "Failed to find ObjectMapper class: {}",
+                e
+            ))))
+        })?;
 
         let object_mapper = env
             .new_object(&object_mapper_class, "()V", &[])
@@ -253,12 +306,13 @@ impl JavaLanceNamespace {
             })?;
 
         // Get request class
-        let request_class_obj = env.find_class(request_class).map_err(|e| {
-            lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                "Failed to find request class {}: {}",
-                request_class, e
-            ))))
-        })?;
+        let request_class_obj =
+            Self::load_class(env, class_loader, request_class).map_err(|e| {
+                lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
+                    "Failed to find request class {}: {}",
+                    request_class, e
+                ))))
+            })?;
 
         // Call objectMapper.readValue(json, class)
         env.call_method(
@@ -286,16 +340,23 @@ impl JavaLanceNamespace {
     }
 
     /// Helper to serialize Java object to JSON using ObjectMapper.
-    fn serialize_response(env: &mut JNIEnv, response_obj: &JObject) -> lance_core::Result<String> {
+    fn serialize_response(
+        env: &mut JNIEnv,
+        class_loader: &GlobalRef,
+        response_obj: &JObject,
+    ) -> lance_core::Result<String> {
         // Create ObjectMapper
-        let object_mapper_class = env
-            .find_class("com/fasterxml/jackson/databind/ObjectMapper")
-            .map_err(|e| {
-                lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
-                    "Failed to find ObjectMapper class: {}",
-                    e
-                ))))
-            })?;
+        let object_mapper_class = Self::load_class(
+            env,
+            class_loader,
+            "com/fasterxml/jackson/databind/ObjectMapper",
+        )
+        .map_err(|e| {
+            lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
+                "Failed to find ObjectMapper class: {}",
+                e
+            ))))
+        })?;
 
         let object_mapper = env
             .new_object(&object_mapper_class, "()V", &[])
@@ -356,6 +417,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
         let response_class = response_class.to_string();
 
@@ -376,7 +438,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             // Call the interface method with request object
             let method_sig = format!("(L{};)L{};", request_class, response_class);
@@ -408,7 +471,7 @@ impl JavaLanceNamespace {
             }
 
             // Serialize Java response to JSON via ObjectMapper
-            let response_str = Self::serialize_response(&mut env, &response_obj)?;
+            let response_str = Self::serialize_response(&mut env, &class_loader, &response_obj)?;
 
             serde_json::from_str(&response_str).map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -438,6 +501,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -457,7 +521,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             // Call the interface method with request object
             let method_sig = format!("(L{};)V", request_class);
@@ -497,6 +562,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -516,7 +582,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             // Call the interface method with request object
             let method_sig = format!("(L{};)Ljava/lang/String;", request_class);
@@ -580,6 +647,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -599,7 +667,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             // Call the interface method with request object - returns Long (boxed)
             let method_sig = format!("(L{};)Ljava/lang/Long;", request_class);
@@ -673,6 +742,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
         let response_class = response_class.to_string();
 
@@ -693,7 +763,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             let widened = widen_ipc_for_java(&data).map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -739,7 +810,7 @@ impl JavaLanceNamespace {
             }
 
             // Serialize Java response to JSON via ObjectMapper
-            let response_str = Self::serialize_response(&mut env, &response_obj)?;
+            let response_str = Self::serialize_response(&mut env, &class_loader, &response_obj)?;
 
             serde_json::from_str(&response_str).map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -769,6 +840,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
 
         tokio::task::spawn_blocking(move || {
@@ -788,7 +860,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             // Call the interface method with request object - returns byte[]
             let method_sig = format!("(L{};)[B", request_class);
@@ -859,6 +932,7 @@ impl JavaLanceNamespace {
     {
         let java_namespace = self.java_namespace.clone();
         let jvm = self.jvm.clone();
+        let class_loader = self.class_loader.clone();
         let request_class = request_class.to_string();
         let response_class = response_class.to_string();
 
@@ -879,7 +953,8 @@ impl JavaLanceNamespace {
             })?;
 
             // Deserialize JSON to Java request object via ObjectMapper
-            let request_obj = Self::deserialize_request(&mut env, &request_json, &request_class)?;
+            let request_obj =
+                Self::deserialize_request(&mut env, &class_loader, &request_json, &request_class)?;
 
             // Call getter method to extract extra string (e.g., getIndexName)
             let extra_string_obj = env
@@ -934,7 +1009,7 @@ impl JavaLanceNamespace {
             }
 
             // Serialize Java response to JSON via ObjectMapper
-            let response_str = Self::serialize_response(&mut env, &response_obj)?;
+            let response_str = Self::serialize_response(&mut env, &class_loader, &response_obj)?;
 
             serde_json::from_str(&response_str).map_err(|e| {
                 lance_core::Error::io_source(Box::new(std::io::Error::other(format!(
@@ -2466,6 +2541,57 @@ pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_updateTableTa
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_createTableBranchNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.create_table_branch(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_listTableBranchesNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.list_table_branches(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_deleteTableBranchNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.delete_table_branch(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_namespace_DirectoryNamespace_createMaterializedViewNative(
     mut env: JNIEnv,
     _obj: JObject,
@@ -3128,6 +3254,40 @@ pub extern "system" fn Java_org_lance_namespace_RestNamespace_batchDeleteTableVe
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_RestNamespace_batchCreateTableVersionsNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_rest_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.batch_create_table_versions(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_RestNamespace_batchCommitTablesNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_rest_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.batch_commit_tables(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_namespace_RestNamespace_createTableScalarIndexNative(
     mut env: JNIEnv,
     _obj: JObject,
@@ -3437,6 +3597,57 @@ pub extern "system" fn Java_org_lance_namespace_RestNamespace_updateTableTagNati
         env,
         call_rest_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
             block_on(namespace_client.inner.update_table_tag(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_RestNamespace_createTableBranchNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_rest_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.create_table_branch(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_RestNamespace_listTableBranchesNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_rest_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.list_table_branches(req))
+        }),
+        std::ptr::null_mut()
+    )
+    .into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_namespace_RestNamespace_deleteTableBranchNative(
+    mut env: JNIEnv,
+    _obj: JObject,
+    handle: jlong,
+    request_json: JString,
+) -> jstring {
+    ok_or_throw_with_return!(
+        env,
+        call_rest_namespace_method(&mut env, handle, request_json, |namespace_client, req| {
+            block_on(namespace_client.inner.delete_table_branch(req))
         }),
         std::ptr::null_mut()
     )

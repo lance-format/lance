@@ -3,6 +3,7 @@
 
 pub mod address;
 pub mod aimd;
+pub mod allocation_extent;
 pub mod assume;
 pub mod backoff;
 pub mod bit;
@@ -20,6 +21,5 @@ pub mod request_planner;
 pub mod row_addr_remap;
 pub mod stable_partition;
 pub mod tempfile;
-pub mod testing;
 pub mod tokio;
 pub mod tracing;

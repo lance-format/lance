@@ -61,15 +61,23 @@ row ids throughout, and merging never combines segments of differing domain.
 
 ## Coarse-routing fingerprint
 
-Each segment's manifest `VectorIndexDetails` may contain
-`coarse_quantizer_fingerprint` (optional bytes, field 10): the raw 32-byte output
-of unkeyed BLAKE3 using the v1 encoding below, not hexadecimal text. It identifies
-the final persisted IVF coarse-routing state, not the entire index, quantization
-codebook compatibility, or eligibility for physical segment merging.
+The optional `VectorIndexDetails.coarse_routing_identity` (field 10) in the
+manifest lets readers group IVF segments before opening their index files.
+The v1 `CoarseRoutingIdentity` message contains two byte strings.
 
-Writers must recompute the fingerprint when routing state changes, and omit or
-clear it when no reliable fingerprint can be computed. An unchanged routing
-state may retain its fingerprint.
+- `segment_uuid` (field 1) is a copy of the 16 bytes in the enclosing
+  `IndexMetadata.uuid.uuid` at write time. It detects an older writer copying
+  opaque index details to a new physical segment.
+- `fingerprint` (field 2) is the raw 32-byte output of unkeyed BLAKE3 over
+  the final persisted coarse-routing state encoded below. The segment UUID
+  is excluded so different segments can share routing.
+
+Writers must assign a new segment UUID when rewriting the routing state.
+They must recompute the fingerprint after any routing change, including
+retraining or partition rebalancing, or clear the identity. A writer that
+establishes that routing is unchanged may reuse a valid input fingerprint.
+In either case the writer must bind the fingerprint to the output UUID.
+If the writer cannot establish the final identity, it must omit the field.
 
 ### Encoding
 
@@ -100,12 +108,16 @@ not covered by this encoding, such as a query pre-transform or coarse-search gra
 
 ### Compatibility
 
-Readers may reuse routing among segments with equal, exactly 32-byte fingerprints;
-each segment still searches its own partitions. Missing fields, undecodable vector
-metadata, or other byte lengths require independent routing for that segment,
-without preventing reuse among the remaining compatible segments. Unequal
-fingerprints must not share routing. The fingerprint is a writer assertion,
-not an index-file integrity checksum.
+For each segment, readers must first verify that `segment_uuid` is exactly
+16 bytes and matches that segment's manifest UUID, and that `fingerprint`
+is exactly 32 bytes. If either check fails, the identity is absent, or the
+vector details cannot be decoded, route that segment independently. Other
+segments remain eligible for reuse.
+
+Readers may share routing only among validated segments with equal fingerprints.
+Each segment still searches its own partitions. The identity asserts routing
+equivalence only. It does not establish index integrity, quantization codebook
+compatibility, or eligibility for physical merging.
 
 Older readers may ignore the optional field; existing indices need no rewrite
 and use independent routing when it is absent. Field 10 is reserved for this v1

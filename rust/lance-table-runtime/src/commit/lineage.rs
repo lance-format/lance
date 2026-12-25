@@ -342,7 +342,7 @@ async fn load_row_ids<'a>(
             });
         }
     }
-    let mut loads = stream::iter(loads).buffer_unordered(view.state.object_store.io_parallelism());
+    let mut loads = stream::iter(loads).buffer_unordered(view.state.storage.io_parallelism());
     while let Some((id, row_ids)) = loads.try_next().await? {
         spilled.entry(id).or_default().row_ids = Some(row_ids);
     }
@@ -366,7 +366,7 @@ async fn load_versions<'a>(
             ))
         });
     }
-    let mut loads = stream::iter(loads).buffer_unordered(view.state.object_store.io_parallelism());
+    let mut loads = stream::iter(loads).buffer_unordered(view.state.storage.io_parallelism());
     while let Some((id, versions)) = loads.try_next().await? {
         let lineage = spilled.entry(id).or_default();
         match kind {

@@ -16,7 +16,7 @@ use arrow_array::{RecordBatch, new_null_array};
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::future::{BoxFuture, try_join_all};
 use futures::{FutureExt, StreamExt, TryFutureExt};
-use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{
     Error, Result,
@@ -28,7 +28,7 @@ use lance_file::reader::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
-use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
+use lance_io::scheduler::FileScheduler;
 use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 
@@ -502,37 +502,12 @@ impl FragmentReadContext {
             return Ok(None);
         }
 
-        let (object_store, path) = self
+        let (storage, path) = self
             .storage()
             .resolve_data_file_location(data_file, self.base_paths())
             .await?;
-        let (store_scheduler, reader_priority) = if let Some(base_id) = data_file.base_id {
-            // Reuse one scheduler per base for the scan's lifetime so the
-            // scheduler budget scales with the number of bases, not files. When
-            // there is no scan cache (a one-off read), fall back to a dedicated
-            // scheduler for this file.
-            let scheduler = match read_config.base_schedulers.as_ref() {
-                Some(cache) => cache.get_or_create(base_id, object_store.clone()),
-                None => ScanScheduler::new(
-                    object_store.clone(),
-                    SchedulerConfig::max_bandwidth(&object_store),
-                ),
-            };
-            (scheduler, read_config.reader_priority.unwrap_or(0))
-        } else if let Some(scan_scheduler) = read_config.scan_scheduler.as_ref() {
-            (
-                scan_scheduler.clone(),
-                read_config.reader_priority.unwrap_or(0),
-            )
-        } else {
-            (
-                ScanScheduler::new(
-                    object_store.clone(),
-                    SchedulerConfig::max_bandwidth(&object_store),
-                ),
-                0,
-            )
-        };
+        let (store_scheduler, reader_priority) =
+            read_config.scheduler_for_file(data_file.base_id, &storage);
         let file_reader_options = read_config
             .file_reader_options
             .clone()
@@ -549,7 +524,7 @@ impl FragmentReadContext {
             // SmallReader retains the whole object after any metadata request.
             // A reader reused after overlay planning must hold only metadata.
             let file_size = data_file.file_size_bytes.get().map(|size| size.get());
-            let reader = object_store.open_range_reader(&path, file_size).await?;
+            let reader = storage.open_range_reader(&path, file_size).await?;
             // Current-format footers occupy 40 bytes. A full tail block may
             // otherwise fetch image payload before the structural read begins.
             let scheduler = store_scheduler
@@ -582,7 +557,10 @@ impl FragmentReadContext {
             file_scheduler.clone()
         };
         let path = file_scheduler.reader().path().clone();
-        let metadata_cache = self.storage().metadata_cache.file_metadata_cache(&path);
+        let metadata_cache = self
+            .storage()
+            .metadata_cache
+            .data_file_metadata_cache(&storage.store_prefix, &path);
         let field_id_to_column_idx = open_state.field_id_to_column_idx.clone();
         // The read map is keyed by field id, so repeated tombstones collapse
         // there. Byte attribution needs every slot, and only storage_stats
@@ -634,7 +612,7 @@ impl FragmentReadContext {
                     }
                 });
             let index = self
-                .get_file_metadata_index_with(&file_scheduler, known_schema)
+                .get_file_metadata_index_with(&file_scheduler, &metadata_cache, known_schema)
                 .await?;
             // The manifest's mapping is a hint. Use the persisted column
             // count to make the final selectivity decision.
@@ -671,8 +649,9 @@ impl FragmentReadContext {
                     })
                 }
                 None => {
-                    let metadata = full_metadata
-                        .insert(self.get_file_metadata(&full_metadata_scheduler).await?);
+                    let metadata = full_metadata.insert(
+                        Self::load_file_metadata(&full_metadata_scheduler, &metadata_cache).await?,
+                    );
                     v2::legacy_blob_fields(&schema_per_file, &field_id_to_column_idx, |index| {
                         metadata.column_infos.get(index as usize).map(Arc::as_ref)
                     })
@@ -709,7 +688,9 @@ impl FragmentReadContext {
             None => {
                 let file_metadata = match full_metadata {
                     Some(metadata) => metadata,
-                    None => self.get_file_metadata(&full_metadata_scheduler).await?,
+                    None => {
+                        Self::load_file_metadata(&full_metadata_scheduler, &metadata_cache).await?
+                    }
                 };
                 ProjectedFileReader::try_open_with_file_metadata(
                     encodings_io,
@@ -903,9 +884,27 @@ impl FragmentReadContext {
         &self,
         file_scheduler: &FileScheduler,
     ) -> Result<Arc<CachedFileMetadata>> {
-        let path = file_scheduler.reader().path();
-        let cache = self.storage().metadata_cache.file_metadata_cache(path);
+        Self::load_file_metadata(
+            file_scheduler,
+            &self.file_scheduler_metadata_cache(file_scheduler),
+        )
+        .await
+    }
 
+    fn file_scheduler_metadata_cache(&self, scheduler: &FileScheduler) -> LanceCache {
+        scheduler
+            .store_prefix()
+            .map_or_else(LanceCache::no_cache, |store_prefix| {
+                self.storage()
+                    .metadata_cache
+                    .data_file_metadata_cache(store_prefix, scheduler.reader().path())
+            })
+    }
+
+    async fn load_file_metadata(
+        file_scheduler: &FileScheduler,
+        cache: &LanceCache,
+    ) -> Result<Arc<CachedFileMetadata>> {
         let file_metadata = cache
             .get_or_insert_with_key(FileMetadataCacheKey, || async {
                 let file_metadata: CachedFileMetadata =
@@ -921,18 +920,21 @@ impl FragmentReadContext {
         file_scheduler: &FileScheduler,
         known_schema: Option<(Arc<Schema>, u64)>,
     ) -> Result<Arc<FileMetadataIndex>> {
-        self.get_file_metadata_index_with(file_scheduler, known_schema.map(|schema| move || schema))
-            .await
+        self.get_file_metadata_index_with(
+            file_scheduler,
+            &self.file_scheduler_metadata_cache(file_scheduler),
+            known_schema.map(|schema| move || schema),
+        )
+        .await
     }
 
     /// Like [`Self::get_file_metadata_index`], but builds the known schema only on a cache miss.
     async fn get_file_metadata_index_with(
         &self,
         file_scheduler: &FileScheduler,
+        cache: &LanceCache,
         known_schema: Option<impl FnOnce() -> (Arc<Schema>, u64) + Send>,
     ) -> Result<Arc<FileMetadataIndex>> {
-        let path = file_scheduler.reader().path();
-        let cache = self.storage().metadata_cache.file_metadata_cache(path);
         let key = FileMetadataIndexCacheKey {
             has_known_schema: known_schema.is_some(),
         };

@@ -60,10 +60,10 @@ use lance_index::vector::sq::{
 };
 use lance_index::vector::storage::{StorageBuilder, VectorStore};
 use lance_index::vector::v3::subindex::IvfSubIndex;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_linalg::distance::DistanceType;
 use lance_testing::datagen::generate_random_array_with_seed;
-use object_store::path::Path;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -99,6 +99,7 @@ unsafe impl GlobalAlloc for PeakAlloc {
 #[global_allocator]
 static GLOBAL: PeakAlloc = PeakAlloc;
 
+#[cfg(unix)]
 fn cpu_time() -> Duration {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage fills the struct it is given.
@@ -108,6 +109,12 @@ fn cpu_time() -> Duration {
     };
     let tv = |t: libc::timeval| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000);
     tv(usage.ru_utime) + tv(usage.ru_stime)
+}
+
+/// `getrusage` is Unix-only, so CPU time is not measured elsewhere.
+#[cfg(not(unix))]
+fn cpu_time() -> Duration {
+    Duration::ZERO
 }
 
 struct Measured<T> {
@@ -546,7 +553,7 @@ fn main() {
             if percent == deleted_percents[deleted_percents.len() - 1] {
                 // The remapped graph goes through the same writer as the index file.
                 let written = rt.block_on(async {
-                    let store = ObjectStore::memory();
+                    let store = Storage::memory();
                     let path = Path::from("hnsw_remap_graph.lance");
                     let schema =
                         lance_core::datatypes::Schema::try_from(HNSW::schema().as_ref()).unwrap();

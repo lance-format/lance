@@ -310,11 +310,11 @@ fn ivf_centroids_from_proto(ivf: &pb::Ivf) -> Result<Option<FixedSizeListArray>>
 }
 
 async fn open_sibling_index_reader(
-    object_store: &lance_io::object_store::ObjectStore,
+    storage: &lance_io::storage::Storage,
     sched: &Arc<ScanScheduler>,
-    idx_path: &object_store::path::Path,
+    idx_path: &lance_io::storage::Path,
 ) -> Result<Option<V2Reader>> {
-    if !object_store.exists(idx_path).await? {
+    if !storage.exists(idx_path).await? {
         return Ok(None);
     }
 
@@ -331,6 +331,47 @@ async fn open_sibling_index_reader(
         )
         .await?,
     ))
+}
+
+fn read_rq_shard_metadata(
+    schema_metadata: &std::collections::HashMap<String, String>,
+) -> Result<RabitQuantizationMetadata> {
+    let parse = |json: &str| {
+        serde_json::from_str::<RabitQuantizationMetadata>(json)
+            .map_err(|e| Error::index(format!("RQ metadata parse error: {}", e)))
+    };
+    if let Some(rq_json) = schema_metadata.get(RABIT_METADATA_KEY) {
+        return parse(rq_json);
+    }
+    let Some(storage_meta_json) = schema_metadata.get(STORAGE_METADATA_KEY) else {
+        return Err(Error::index("RQ metadata missing".to_string()));
+    };
+    let storage_metadata_vec: Vec<String> = serde_json::from_str(storage_meta_json)
+        .map_err(|e| Error::index(format!("Failed to parse storage metadata: {}", e)))?;
+    storage_metadata_vec
+        .first()
+        .and_then(|first_meta| serde_json::from_str(first_meta).ok())
+        .ok_or_else(|| Error::index("RQ metadata missing in storage metadata".to_string()))
+}
+
+/// Whether the RQ shard at `aux_path` stores row-major codes, as a
+/// distributed build writes them before a merge packs them. A file without
+/// readable RQ metadata is not such a shard.
+#[doc(hidden)]
+pub async fn rq_shard_stores_row_major_codes(
+    storage: &lance_io::storage::Storage,
+    aux_path: &lance_io::storage::Path,
+    size_bytes: u64,
+) -> Result<bool> {
+    let sched = ScanScheduler::new(
+        Arc::new(storage.clone()),
+        SchedulerConfig::max_bandwidth(storage),
+    );
+    let file = sched
+        .open_file(aux_path, &CachedFileSize::new(size_bytes))
+        .await?;
+    let schema = V2Reader::read_schema(&file).await?;
+    Ok(read_rq_shard_metadata(&schema.metadata).is_ok_and(|metadata| !metadata.packed))
 }
 
 /// Initialize schema-level metadata on a writer for a given storage.
@@ -368,10 +409,23 @@ pub fn shard_identity_field(schema: &LanceSchema) -> Field {
     }
 }
 
+/// Constrained writer cache cap (`limit / 64`) for Phase 2 Flat/SQ merged
+/// auxiliary writers so tight cgroups do not retain default 8 MiB/column caches.
+fn merger_file_writer_options() -> FileWriterOptions {
+    let data_cache_bytes = lance_core::memory::constrained_cgroup_limit_bytes(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+    .map(|limit| (limit / 64).clamp(1, 32 * 1024 * 1024));
+    FileWriterOptions {
+        data_cache_bytes,
+        ..Default::default()
+    }
+}
+
 /// Create and initialize a unified writer for FLAT storage.
 pub async fn init_writer_for_flat(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_out: &lance_io::storage::Path,
     d0: usize,
     item_type: &DataType,
     dt: DistanceType,
@@ -389,12 +443,12 @@ pub async fn init_writer_for_flat(
             true,
         ),
     ]);
-    let writer = object_store.create(aux_out).await?;
+    let writer = storage.create(aux_out).await?;
     let mut w = versions::create_writer(
         format_version,
         writer,
         LanceSchema::try_from(&arrow_schema)?,
-        FileWriterOptions::default(),
+        merger_file_writer_options(),
     )?;
     let meta_json = serde_json::to_string(&FlatMetadata { dim: d0 })?;
     init_writer_for_storage(&mut w, dt, &meta_json, "")?;
@@ -406,8 +460,8 @@ pub async fn init_writer_for_flat(
 /// This always writes the codebook into the unified file and resets
 /// `buffer_index` in the metadata to point at the new location.
 pub async fn init_writer_for_pq(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_out: &lance_io::storage::Path,
     dt: DistanceType,
     pm: &ProductQuantizationMetadata,
     format_version: ConcreteFileVersion,
@@ -429,7 +483,7 @@ pub async fn init_writer_for_pq(
             true,
         ),
     ]);
-    let writer = object_store.create(aux_out).await?;
+    let writer = storage.create(aux_out).await?;
     let mut w = versions::create_writer(
         format_version,
         writer,
@@ -452,8 +506,8 @@ pub async fn init_writer_for_pq(
 
 /// Create and initialize a unified writer for SQ storage.
 pub async fn init_writer_for_sq(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_out: &lance_io::storage::Path,
     dt: DistanceType,
     sq_meta: &ScalarQuantizationMetadata,
     format_version: ConcreteFileVersion,
@@ -471,12 +525,12 @@ pub async fn init_writer_for_sq(
             true,
         ),
     ]);
-    let writer = object_store.create(aux_out).await?;
+    let writer = storage.create(aux_out).await?;
     let mut w = versions::create_writer(
         format_version,
         writer,
         LanceSchema::try_from(&arrow_schema)?,
-        FileWriterOptions::default(),
+        merger_file_writer_options(),
     )?;
     let meta_json = serde_json::to_string(sq_meta)?;
     init_writer_for_storage(&mut w, dt, &meta_json, SQ_METADATA_KEY)?;
@@ -506,15 +560,15 @@ fn rq_output_schema(
 
 /// Create and initialize a unified writer for RQ storage.
 pub async fn init_writer_for_rq(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_out: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_out: &lance_io::storage::Path,
     dt: DistanceType,
     rq_meta: &RabitQuantizationMetadata,
     format_version: ConcreteFileVersion,
     identity_field: &Field,
 ) -> Result<FileWriter> {
     let arrow_schema = rq_output_schema(rq_meta, identity_field)?;
-    let writer = object_store.create(aux_out).await?;
+    let writer = storage.create(aux_out).await?;
     let mut w = versions::create_writer(
         format_version,
         writer,
@@ -567,6 +621,32 @@ pub async fn write_partition_rows(
     write_partition_rows_with_limits(reader, w, range, batch_rows, readahead).await
 }
 
+/// Target decoded bytes per row-subrange passed to `V2Reader::read_stream`
+/// during large-partition streaming merges so `schedule_structural_ranges`
+/// never eagerly schedules unbounded multi-page partitions while preserving
+/// S3 Standard throughput.
+const CONSTRAINED_STREAM_SUBRANGE_BYTES: usize = 16 * 1024 * 1024;
+const UNCAPPED_STREAM_SUBRANGE_BYTES: usize = 128 * 1024 * 1024;
+
+fn merge_stream_subrange_rows(
+    schema: &ArrowSchema,
+    batch_rows: u32,
+    readahead: u32,
+    memory_limit: Option<u64>,
+) -> usize {
+    let target_bytes = if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some()
+    {
+        CONSTRAINED_STREAM_SUBRANGE_BYTES
+    } else {
+        UNCAPPED_STREAM_SUBRANGE_BYTES
+    };
+    let row_bytes = estimate_schema_row_bytes(schema).max(1);
+    let min_rows = (batch_rows.max(1) as usize)
+        .saturating_mul((readahead.max(1) as usize).saturating_add(1))
+        .max(1);
+    (target_bytes / row_bytes).max(min_rows).max(1)
+}
+
 async fn write_partition_rows_with_limits(
     reader: &V2Reader,
     w: &mut FileWriter,
@@ -574,18 +654,42 @@ async fn write_partition_rows_with_limits(
     batch_rows: u32,
     readahead: u32,
 ) -> Result<()> {
-    let mut stream = reader
-        .read_stream(
-            lance_io::ReadBatchParams::Range(range),
-            batch_rows.max(1),
-            readahead.max(1),
-            lance_encoding::decoder::FilterExpression::no_filter(),
-        )
-        .await?;
+    let schema: ArrowSchema = reader.schema().as_ref().into();
+    let subrange_rows = merge_stream_subrange_rows(
+        &schema,
+        batch_rows,
+        readahead,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    );
+    write_partition_rows_with_subrange(reader, w, range, batch_rows, readahead, subrange_rows).await
+}
+
+async fn write_partition_rows_with_subrange(
+    reader: &V2Reader,
+    w: &mut FileWriter,
+    range: Range<usize>,
+    batch_rows: u32,
+    readahead: u32,
+    subrange_rows: usize,
+) -> Result<()> {
     use futures::StreamExt as _;
-    while let Some(rb) = stream.next().await {
-        let rb = rb?;
-        w.write_batch(&rb).await?;
+    let step = subrange_rows.max(1);
+    let mut sub_start = range.start;
+    while sub_start < range.end {
+        let sub_end = sub_start.saturating_add(step).min(range.end);
+        let mut stream = reader
+            .read_stream(
+                lance_io::ReadBatchParams::Range(sub_start..sub_end),
+                batch_rows.max(1),
+                readahead.max(1),
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await?;
+        while let Some(rb) = stream.next().await {
+            let rb = rb?;
+            w.write_batch(&rb).await?;
+        }
+        sub_start = sub_end;
     }
     Ok(())
 }
@@ -599,24 +703,58 @@ async fn write_filtered_partition_rows(
     batch_rows: u32,
     readahead: u32,
 ) -> Result<usize> {
-    let mut stream = reader
-        .read_stream(
-            lance_io::ReadBatchParams::Range(range),
-            batch_rows.max(1),
-            readahead.max(1),
-            lance_encoding::decoder::FilterExpression::no_filter(),
-        )
-        .await?;
+    let schema: ArrowSchema = reader.schema().as_ref().into();
+    let subrange_rows = merge_stream_subrange_rows(
+        &schema,
+        batch_rows,
+        readahead,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    );
+    write_filtered_partition_rows_with_subrange(
+        reader,
+        w,
+        range,
+        row_filter,
+        batch_rows,
+        readahead,
+        subrange_rows,
+    )
+    .await
+}
+
+async fn write_filtered_partition_rows_with_subrange(
+    reader: &V2Reader,
+    w: &mut FileWriter,
+    range: Range<usize>,
+    row_filter: &OldIndexDataFilter,
+    batch_rows: u32,
+    readahead: u32,
+    subrange_rows: usize,
+) -> Result<usize> {
+    let step = subrange_rows.max(1);
     let mut written_rows = 0usize;
-    while let Some(batch) = stream.next().await {
-        let batch = filter_batch_to_owned_rows(&batch?, row_filter)?;
-        if batch.num_rows() == 0 {
-            continue;
+    let mut sub_start = range.start;
+    while sub_start < range.end {
+        let sub_end = sub_start.saturating_add(step).min(range.end);
+        let mut stream = reader
+            .read_stream(
+                lance_io::ReadBatchParams::Range(sub_start..sub_end),
+                batch_rows.max(1),
+                readahead.max(1),
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await?;
+        while let Some(batch) = stream.next().await {
+            let batch = filter_batch_to_owned_rows(&batch?, row_filter)?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            written_rows = written_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                Error::index("Filtered partition row count exceeds usize capacity".to_string())
+            })?;
+            w.write_batch(&batch).await?;
         }
-        written_rows = written_rows.checked_add(batch.num_rows()).ok_or_else(|| {
-            Error::index("Filtered partition row count exceeds usize capacity".to_string())
-        })?;
-        w.write_batch(&batch).await?;
+        sub_start = sub_end;
     }
     Ok(written_rows)
 }
@@ -646,7 +784,7 @@ struct ShardInfo {
 const NON_TRANSFORMED_READ_AHEAD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SHARDS_WITH_READ_AHEAD: usize = 4;
 
-fn supports_non_transformed_read_ahead(store: &lance_io::object_store::ObjectStore) -> bool {
+fn supports_non_transformed_read_ahead(store: &lance_io::storage::Storage) -> bool {
     store.scheme() == "s3"
         && store.list_is_lexically_ordered
         && !store.use_constant_size_upload_parts
@@ -1130,30 +1268,32 @@ fn filter_batch_to_owned_rows(
 /// first encountered metadata. SQ models with different dimensions, bit widths,
 /// or bounds are rejected because codes are copied without requantization.
 pub async fn merge_partial_vector_auxiliary_files(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    crate::resources::admission::check_unscoped_index_build("vector auxiliary merge")?;
     merge_partial_vector_auxiliary_files_inner(
-        object_store,
+        storage,
         aux_paths,
         target_dir,
         None,
         progress,
-        supports_non_transformed_read_ahead(object_store),
+        supports_non_transformed_read_ahead(storage),
     )
     .await
 }
 
 /// Merge auxiliary files while retaining only rows owned by each source segment.
 pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
+    crate::resources::admission::check_unscoped_index_build("filtered vector auxiliary merge")?;
     if aux_paths.len() != row_filters.len() {
         return Err(Error::invalid_input(format!(
             "Expected one row filter per auxiliary file, got {} files and {} filters",
@@ -1162,26 +1302,26 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
         )));
     }
     merge_partial_vector_auxiliary_files_inner(
-        object_store,
+        storage,
         aux_paths,
         target_dir,
         Some(row_filters),
         progress,
-        supports_non_transformed_read_ahead(object_store),
+        supports_non_transformed_read_ahead(storage),
     )
     .await
 }
 
 async fn merge_partial_vector_auxiliary_files_inner(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
 ) -> Result<lance_table::format::IndexFile> {
     merge_partial_vector_auxiliary_files_with_config(
-        object_store,
+        storage,
         aux_paths,
         target_dir,
         row_filters,
@@ -1193,9 +1333,9 @@ async fn merge_partial_vector_auxiliary_files_inner(
 }
 
 async fn merge_partial_vector_auxiliary_files_with_config(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+    storage: &lance_io::storage::Storage,
+    aux_paths: &[lance_io::storage::Path],
+    target_dir: &lance_io::storage::Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
@@ -1225,8 +1365,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
 
     // We'll also need a scheduler to open readers efficiently
     let sched = ScanScheduler::new(
-        Arc::new(object_store.clone()),
-        SchedulerConfig::max_bandwidth(object_store),
+        Arc::new(storage.clone()),
+        SchedulerConfig::max_bandwidth(storage),
     );
 
     // Track IVF partition count consistency and accumulate lengths per partition
@@ -1289,7 +1429,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         if detected_index_type.is_none() {
             // Try to derive precise type from sibling partial index.idx metadata if available
             if !idx_reader_checked {
-                idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+                idx_reader = open_sibling_index_reader(storage, &sched, &idx_path).await?;
                 idx_reader_checked = true;
             }
             if let Some(idx_reader) = idx_reader.as_ref()
@@ -1334,7 +1474,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         let mut current_centroids = ivf_centroids_from_proto(&pb_ivf)?;
         if current_centroids.is_none() {
             if !idx_reader_checked {
-                idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+                idx_reader = open_sibling_index_reader(storage, &sched, &idx_path).await?;
             }
             if let Some(idx_reader) = idx_reader.as_ref()
                 && let Some(index_ivf) = try_read_ivf_proto(idx_reader).await?
@@ -1440,7 +1580,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
                 if v2w_opt.is_none() {
                     let w = init_writer_for_sq(
-                        object_store,
+                        storage,
                         &aux_out,
                         dt,
                         &sq_meta_parsed,
@@ -1452,43 +1592,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
             }
             SupportedIvfIndexType::IvfRq | SupportedIvfIndexType::IvfHnswRq => {
-                let rq_json = if let Some(rq_json) = reader
-                    .metadata()
-                    .file_schema
-                    .metadata
-                    .get(RABIT_METADATA_KEY)
-                {
-                    rq_json.clone()
-                } else if let Some(storage_meta_json) = reader
-                    .metadata()
-                    .file_schema
-                    .metadata
-                    .get(STORAGE_METADATA_KEY)
-                {
-                    let storage_metadata_vec: Vec<String> = serde_json::from_str(storage_meta_json)
-                        .map_err(|e| {
-                            Error::index(format!("Failed to parse storage metadata: {}", e))
-                        })?;
-                    if let Some(first_meta) = storage_metadata_vec.first() {
-                        if let Ok(_rq_meta) =
-                            serde_json::from_str::<RabitQuantizationMetadata>(first_meta)
-                        {
-                            first_meta.clone()
-                        } else {
-                            return Err(Error::index(
-                                "RQ metadata missing in storage metadata".to_string(),
-                            ));
-                        }
-                    } else {
-                        return Err(Error::index(
-                            "RQ metadata missing in storage metadata".to_string(),
-                        ));
-                    }
-                } else {
-                    return Err(Error::index("RQ metadata missing".to_string()));
-                };
-                let mut rq_meta_parsed: RabitQuantizationMetadata = serde_json::from_str(&rq_json)
-                    .map_err(|e| Error::index(format!("RQ metadata parse error: {}", e)))?;
+                let mut rq_meta_parsed =
+                    read_rq_shard_metadata(&reader.metadata().file_schema.metadata)?;
                 if rq_meta_parsed.rotation_type == crate::vector::bq::RQRotationType::Matrix
                     && rq_meta_parsed.rotate_mat.is_none()
                     && let Some(buf_idx) = rq_meta_parsed.buffer_index()
@@ -1554,7 +1659,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
                 if v2w_opt.is_none() {
                     let w = init_writer_for_rq(
-                        object_store,
+                        storage,
                         &aux_out,
                         dt,
                         &rq_meta_parsed,
@@ -1661,7 +1766,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     let mut pm_for_unified = pm.clone();
                     pm_for_unified.transposed = true;
                     let w = init_writer_for_pq(
-                        object_store,
+                        storage,
                         &aux_out,
                         dt,
                         &pm_for_unified,
@@ -1697,7 +1802,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
                 if v2w_opt.is_none() {
                     let w = init_writer_for_flat(
-                        object_store,
+                        storage,
                         &aux_out,
                         d0,
                         &item_type,
@@ -1738,7 +1843,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
                 if v2w_opt.is_none() {
                     let w = init_writer_for_flat(
-                        object_store,
+                        storage,
                         &aux_out,
                         d0,
                         &item_type,
@@ -1842,7 +1947,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                     let mut pm_for_unified = pm.clone();
                     pm_for_unified.transposed = true;
                     let w = init_writer_for_pq(
-                        object_store,
+                        storage,
                         &aux_out,
                         dt,
                         &pm_for_unified,
@@ -1907,7 +2012,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 }
                 if v2w_opt.is_none() {
                     let w = init_writer_for_sq(
-                        object_store,
+                        storage,
                         &aux_out,
                         dt,
                         &sq_meta_parsed,
@@ -2270,11 +2375,11 @@ mod tests {
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::ROW_ID_FIELD;
     use lance_file::writer::FileWriterOptions as V2WriterOptions;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
     use lance_linalg::distance::DistanceType;
-    use object_store::path::Path;
     use prost::Message;
 
     use crate::vector::bq::RQRotationType;
@@ -2312,7 +2417,7 @@ mod tests {
     }
 
     async fn write_flat_partial_aux(
-        store: &ObjectStore,
+        store: &Storage,
         aux_path: &Path,
         dim: i32,
         lengths: &[u32],
@@ -2384,7 +2489,7 @@ mod tests {
     }
 
     async fn write_flat_partial_aux_f64(
-        store: &ObjectStore,
+        store: &Storage,
         aux_path: &Path,
         dim: i32,
         lengths: &[u32],
@@ -2450,7 +2555,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_flat_success_basic() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -2463,7 +2568,7 @@ mod tests {
         let dim = 2_i32;
 
         write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux0,
             dim,
             &lengths0,
@@ -2474,7 +2579,7 @@ mod tests {
         .await
         .unwrap();
         write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             dim,
             &lengths1,
@@ -2487,7 +2592,7 @@ mod tests {
 
         let progress = Arc::new(RecordingProgress::default());
         merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             progress.clone(),
@@ -2566,12 +2671,12 @@ mod tests {
         );
 
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-        assert!(object_store.exists(&aux_out).await.unwrap());
+        assert!(storage.exists(&aux_out).await.unwrap());
 
         // Use ScanScheduler to obtain a FileScheduler (required by V2Reader::try_open)
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let fh = sched
             .open_file(&aux_out, &CachedFileSize::unknown())
@@ -2639,7 +2744,7 @@ mod tests {
     async fn test_merge_ivf_flat_filters_each_source_by_ownership(
         #[values(false, true)] allow_read_ahead: bool,
     ) {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid");
         let aux0 = index_dir
             .clone()
@@ -2652,7 +2757,7 @@ mod tests {
         let lengths = vec![2_u32, 0_u32, 1_u32];
 
         write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux0,
             2,
             &lengths,
@@ -2663,7 +2768,7 @@ mod tests {
         .await
         .unwrap();
         write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             2,
             &lengths,
@@ -2675,7 +2780,7 @@ mod tests {
         .unwrap();
 
         merge_partial_vector_auxiliary_files_inner(
-            &object_store,
+            &storage,
             &[aux0, aux1],
             &index_dir,
             Some(&[
@@ -2693,8 +2798,8 @@ mod tests {
 
         let aux_out = index_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let reader = V2Reader::try_open(
             sched
@@ -2739,7 +2844,7 @@ mod tests {
     async fn test_merge_streams_partitions_longer_than_a_read_batch(
         #[values(false, true)] filtered: bool,
     ) {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid");
         let aux = index_dir
             .clone()
@@ -2748,7 +2853,7 @@ mod tests {
         let batch_rows = MERGE_READ_BATCH_ROWS;
         let lengths = vec![batch_rows * 2 + 7, 3, batch_rows + 1];
         let total = write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux,
             2,
             &lengths,
@@ -2763,7 +2868,7 @@ mod tests {
         let kept: Vec<u64> = (0..total).filter(|id| !filtered || id % 3 != 0).collect();
         if filtered {
             merge_partial_vector_auxiliary_files_with_row_filters(
-                &object_store,
+                &storage,
                 std::slice::from_ref(&aux),
                 &index_dir,
                 &[OldIndexDataFilter::RowIds(
@@ -2775,7 +2880,7 @@ mod tests {
             .unwrap();
         } else {
             merge_partial_vector_auxiliary_files(
-                &object_store,
+                &storage,
                 std::slice::from_ref(&aux),
                 &index_dir,
                 Arc::new(RecordingProgress::default()),
@@ -2786,8 +2891,8 @@ mod tests {
 
         let aux_out = index_dir.join(INDEX_AUXILIARY_FILE_NAME);
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let reader = V2Reader::try_open(
             sched
@@ -2839,7 +2944,7 @@ mod tests {
         #[case] num_bits: u16,
         #[case] bounds: Range<f64>,
     ) {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let target = Path::from("merged");
         let mut paths = Vec::with_capacity(2);
         for shard in 0..2 {
@@ -2919,7 +3024,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_distance_type_mismatch() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -2931,7 +3036,7 @@ mod tests {
         let dim = 2_i32;
 
         write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux0,
             dim,
             &lengths,
@@ -2942,7 +3047,7 @@ mod tests {
         .await
         .unwrap();
         write_flat_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             dim,
             &lengths,
@@ -2954,7 +3059,7 @@ mod tests {
         .unwrap();
 
         let res = merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
@@ -2977,7 +3082,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_flat_preserves_float64_schema() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/float64_uuid");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -2988,15 +3093,15 @@ mod tests {
         let lengths = vec![2_u32, 2_u32];
         let dim = 3_i32;
 
-        write_flat_partial_aux_f64(&object_store, &aux0, dim, &lengths, 0, DistanceType::L2)
+        write_flat_partial_aux_f64(&storage, &aux0, dim, &lengths, 0, DistanceType::L2)
             .await
             .unwrap();
-        write_flat_partial_aux_f64(&object_store, &aux1, dim, &lengths, 100, DistanceType::L2)
+        write_flat_partial_aux_f64(&storage, &aux1, dim, &lengths, 100, DistanceType::L2)
             .await
             .unwrap();
 
         merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             Arc::new(RecordingProgress::default()),
@@ -3006,8 +3111,8 @@ mod tests {
 
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let fh = sched
             .open_file(&aux_out, &CachedFileSize::unknown())
@@ -3035,7 +3140,7 @@ mod tests {
 
     #[allow(clippy::too_many_arguments)]
     async fn write_pq_partial_aux(
-        store: &ObjectStore,
+        store: &Storage,
         aux_path: &Path,
         nbits: u32,
         num_sub_vectors: usize,
@@ -3139,7 +3244,7 @@ mod tests {
     }
 
     async fn write_rq_partial_aux(
-        store: &ObjectStore,
+        store: &Storage,
         aux_path: &Path,
         metadata: &RabitQuantizationMetadata,
         lengths: &[u32],
@@ -3267,7 +3372,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_pq_success() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_pq");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -3292,7 +3397,7 @@ mod tests {
 
         // Non-overlapping row id ranges across shards.
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux0,
             nbits,
             num_sub_vectors,
@@ -3307,7 +3412,7 @@ mod tests {
         .unwrap();
 
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             nbits,
             num_sub_vectors,
@@ -3323,7 +3428,7 @@ mod tests {
 
         // Merge PQ auxiliary files.
         merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
@@ -3333,12 +3438,12 @@ mod tests {
 
         // 3) Unified auxiliary file exists.
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-        assert!(object_store.exists(&aux_out).await.unwrap());
+        assert!(storage.exists(&aux_out).await.unwrap());
 
         // Open merged auxiliary file.
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let fh = sched
             .open_file(&aux_out, &CachedFileSize::unknown())
@@ -3399,7 +3504,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_pq_rejects_transposed_source_shard() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_pq_transposed");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -3416,7 +3521,7 @@ mod tests {
         let codebook = FixedSizeListArray::try_new_from_values(values, dimension as i32).unwrap();
 
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux0,
             nbits,
             num_sub_vectors,
@@ -3431,7 +3536,7 @@ mod tests {
         .unwrap();
 
         let res = merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             std::slice::from_ref(&aux0),
             &index_dir,
             crate::progress::noop_progress(),
@@ -3459,7 +3564,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_rq_success() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_rq");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -3481,18 +3586,11 @@ mod tests {
             query_estimator: RabitQueryEstimator::RawQuery,
         };
 
+        write_rq_partial_aux(&storage, &aux0, &rq_meta, &lengths0, 0, DistanceType::L2)
+            .await
+            .unwrap();
         write_rq_partial_aux(
-            &object_store,
-            &aux0,
-            &rq_meta,
-            &lengths0,
-            0,
-            DistanceType::L2,
-        )
-        .await
-        .unwrap();
-        write_rq_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             &rq_meta,
             &lengths1,
@@ -3503,7 +3601,7 @@ mod tests {
         .unwrap();
 
         merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
@@ -3512,11 +3610,11 @@ mod tests {
         .unwrap();
 
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-        assert!(object_store.exists(&aux_out).await.unwrap());
+        assert!(storage.exists(&aux_out).await.unwrap());
 
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let fh = sched
             .open_file(&aux_out, &CachedFileSize::unknown())
@@ -3595,7 +3693,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_rq_rejects_packed_source_shard() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_rq_packed");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -3613,19 +3711,12 @@ mod tests {
             query_estimator: RabitQueryEstimator::RawQuery,
         };
 
-        write_rq_partial_aux(
-            &object_store,
-            &aux0,
-            &rq_meta,
-            &lengths,
-            0,
-            DistanceType::L2,
-        )
-        .await
-        .unwrap();
+        write_rq_partial_aux(&storage, &aux0, &rq_meta, &lengths, 0, DistanceType::L2)
+            .await
+            .unwrap();
 
         let res = merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             std::slice::from_ref(&aux0),
             &index_dir,
             crate::progress::noop_progress(),
@@ -3685,7 +3776,7 @@ mod tests {
         #[case] expected: &str,
         #[case] expects_rotation_hint: bool,
     ) {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_rq_mismatch");
         let first = RabitQuantizationMetadata {
             rotate_mat: (rotation_type == RQRotationType::Matrix)
@@ -3708,7 +3799,7 @@ mod tests {
                 .join(format!("partial_{shard}"))
                 .join(INDEX_AUXILIARY_FILE_NAME);
             write_rq_partial_aux(
-                &object_store,
+                &storage,
                 &aux,
                 metadata,
                 &[2, 1],
@@ -3721,7 +3812,7 @@ mod tests {
         }
 
         let res = merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &aux_paths,
             &index_dir,
             crate::progress::noop_progress(),
@@ -3746,7 +3837,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_rq_multi_bit_preserves_split_columns() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_rq_multi_bit");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -3768,18 +3859,11 @@ mod tests {
             query_estimator: RabitQueryEstimator::RawQuery,
         };
 
+        write_rq_partial_aux(&storage, &aux0, &rq_meta, &lengths0, 0, DistanceType::L2)
+            .await
+            .unwrap();
         write_rq_partial_aux(
-            &object_store,
-            &aux0,
-            &rq_meta,
-            &lengths0,
-            0,
-            DistanceType::L2,
-        )
-        .await
-        .unwrap();
-        write_rq_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             &rq_meta,
             &lengths1,
@@ -3790,7 +3874,7 @@ mod tests {
         .unwrap();
 
         merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
@@ -3800,8 +3884,8 @@ mod tests {
 
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let fh = sched
             .open_file(&aux_out, &CachedFileSize::unknown())
@@ -3863,7 +3947,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_pq_codebook_mismatch() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_pq_mismatch");
 
         let partial0 = index_dir.clone().join("partial_0");
@@ -3892,7 +3976,7 @@ mod tests {
 
         // Non-overlapping row id ranges across shards.
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux0,
             nbits,
             num_sub_vectors,
@@ -3907,7 +3991,7 @@ mod tests {
         .unwrap();
 
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux1,
             nbits,
             num_sub_vectors,
@@ -3922,7 +4006,7 @@ mod tests {
         .unwrap();
 
         let res = merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux0.clone(), aux1.clone()],
             &index_dir,
             crate::progress::noop_progress(),
@@ -3948,7 +4032,7 @@ mod tests {
         // Two partial directories that map to the same (min_fragment_id, dataset_version)
         // but differ in their parent directory name. This exercises the third
         // lexicographic tie-breaker component of the sort key.
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let index_dir = Path::from("index/uuid_tie");
 
         let partial_a = index_dir.clone().join("partial_1_10");
@@ -3973,7 +4057,7 @@ mod tests {
 
         // Shard A: base_row_id = 0.
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux_a,
             nbits,
             num_sub_vectors,
@@ -3989,7 +4073,7 @@ mod tests {
 
         // Shard B: base_row_id = 1_000, identical lengths and PQ metadata.
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux_b,
             nbits,
             num_sub_vectors,
@@ -4005,7 +4089,7 @@ mod tests {
 
         // Merge must succeed and produce a unified auxiliary file.
         merge_partial_vector_auxiliary_files(
-            &object_store,
+            &storage,
             &[aux_a.clone(), aux_b.clone()],
             &index_dir,
             crate::progress::noop_progress(),
@@ -4014,15 +4098,15 @@ mod tests {
         .unwrap();
 
         let aux_out = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-        assert!(object_store.exists(&aux_out).await.unwrap());
+        assert!(storage.exists(&aux_out).await.unwrap());
 
         // Open merged auxiliary file and verify that the per-partition write
         // order follows the lexicographic parent-dir tiebreaker: rows from
         // `partial_1_10` (row ids starting at 0) should precede rows from
         // `partial_1_10b` (row ids starting at 1_000) for the first partition.
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let fh = sched
             .open_file(&aux_out, &CachedFileSize::unknown())
@@ -4069,7 +4153,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_ivf_pq_forced_spill_matches_in_memory() {
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let aux_a = Path::from("index/pq_spill_test/shard_a").join(INDEX_AUXILIARY_FILE_NAME);
         let aux_b = Path::from("index/pq_spill_test/shard_b").join(INDEX_AUXILIARY_FILE_NAME);
 
@@ -4087,7 +4171,7 @@ mod tests {
         .unwrap();
 
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux_a,
             nbits,
             num_sub_vectors,
@@ -4101,7 +4185,7 @@ mod tests {
         .await
         .unwrap();
         write_pq_partial_aux(
-            &object_store,
+            &storage,
             &aux_b,
             nbits,
             num_sub_vectors,
@@ -4131,7 +4215,7 @@ mod tests {
         // 1. Reference merge: large window budget (all in-memory).
         let ref_dir = Path::from("index/pq_spill_test/out_ref");
         merge_partial_vector_auxiliary_files_with_config(
-            &object_store,
+            &storage,
             &[aux_a.clone(), aux_b.clone()],
             &ref_dir,
             Some(&filters),
@@ -4155,7 +4239,7 @@ mod tests {
             stream_readahead: 1,
         };
         merge_partial_vector_auxiliary_files_with_config(
-            &object_store,
+            &storage,
             &[aux_a, aux_b],
             &spill_dir,
             Some(&filters),
@@ -4167,8 +4251,8 @@ mod tests {
         .unwrap();
 
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         let open_aux = |dir: Path| {
             let sched = sched.clone();
@@ -4241,7 +4325,7 @@ mod tests {
         use arrow_array::builder::NullBufferBuilder;
         use arrow_schema::DataType;
 
-        let object_store = lance_io::object_store::ObjectStore::memory();
+        let storage = lance_io::storage::Storage::memory();
         let dim = 16usize;
         let num_sub_vectors = 4usize;
         let num_bits = 8u32;
@@ -4296,7 +4380,7 @@ mod tests {
             transposed: false,
         };
         let mut w = init_writer_for_pq(
-            &object_store,
+            &storage,
             &shard_aux,
             DistanceType::L2,
             &pq_meta,
@@ -4358,7 +4442,7 @@ mod tests {
         // Merge the same shard via BOTH in-memory windowed PQ merge and spill PQ merge.
         let mem_dir = Path::from("index/pq_null_rowid_test/out_mem");
         merge_partial_vector_auxiliary_files_with_config(
-            &object_store,
+            &storage,
             std::slice::from_ref(&shard_aux),
             &mem_dir,
             None,
@@ -4380,7 +4464,7 @@ mod tests {
             stream_readahead: 1,
         };
         merge_partial_vector_auxiliary_files_with_config(
-            &object_store,
+            &storage,
             std::slice::from_ref(&shard_aux),
             &spill_dir,
             None,
@@ -4392,8 +4476,8 @@ mod tests {
         .unwrap();
 
         let sched = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
         for (label, out_dir) in [("in-memory", mem_dir), ("spill", spill_dir)] {
             let fh = sched
@@ -4496,7 +4580,7 @@ mod tests {
 
         // End-to-end FLAT merge across unfiltered and filtered paths with tight byte budget
         // (exercising both local streaming and large-partition read-ahead fallback).
-        let object_store = lance_io::object_store::ObjectStore::memory();
+        let storage = lance_io::storage::Storage::memory();
         let dim = 256usize;
         let centroids = FixedSizeListArray::try_new_from_values(
             Float32Array::from(vec![0.0f32; 2 * dim]),
@@ -4516,7 +4600,7 @@ mod tests {
         ]));
         let shard_aux = Path::from("index/flat_bounded_test/shard_0/auxiliary.idx");
         let mut w = init_writer_for_flat(
-            &object_store,
+            &storage,
             &shard_aux,
             dim,
             &arrow_schema::DataType::Float32,
@@ -4577,7 +4661,7 @@ mod tests {
         ] {
             let out_dir = Path::from(format!("index/flat_bounded_test/out_{label}"));
             merge_partial_vector_auxiliary_files_with_config(
-                &object_store,
+                &storage,
                 std::slice::from_ref(&shard_aux),
                 &out_dir,
                 row_filters,
@@ -4588,8 +4672,8 @@ mod tests {
             .await
             .unwrap();
             let sched = ScanScheduler::new(
-                Arc::new(object_store.clone()),
-                SchedulerConfig::max_bandwidth(&object_store),
+                Arc::new(storage.clone()),
+                SchedulerConfig::max_bandwidth(&storage),
             );
             let fh = sched
                 .open_file(
@@ -4614,5 +4698,211 @@ mod tests {
                 "{label}: merged row count"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_write_partition_rows_and_filtered_multi_subrange_parity() {
+        use futures::TryStreamExt;
+        let storage = lance_io::storage::Storage::memory();
+        let dim = 8usize;
+        let num_rows = 30usize;
+        let row_ids: Vec<u64> = (0..num_rows as u64).map(|i| (i % 3) << 32 | i).collect();
+        let vectors: Vec<f32> = (0..num_rows * dim).map(|i| (i as f32) * 0.25).collect();
+        let fsl = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vectors.clone()),
+            dim as i32,
+        )
+        .unwrap();
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            ROW_ID_FIELD.clone(),
+            Field::new(
+                crate::vector::flat::storage::FLAT_COLUMN,
+                fsl.data_type().clone(),
+                true,
+            ),
+        ]));
+        let src_batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![Arc::new(UInt64Array::from(row_ids.clone())), Arc::new(fsl)],
+        )
+        .unwrap();
+
+        let src_path = Path::from("index/subrange_parity_test/src/auxiliary.idx");
+        let mut src_w = init_writer_for_flat(
+            &storage,
+            &src_path,
+            dim,
+            &DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_3,
+            &ROW_ID_FIELD,
+        )
+        .await
+        .unwrap();
+        src_w.write_batch(&src_batch).await.unwrap();
+        src_w.finish().await.unwrap();
+
+        let sched = ScanScheduler::new(
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
+        );
+        let src_reader = V2Reader::try_open(
+            sched
+                .open_file(&src_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Unfiltered multi-subrange parity with non-divisible subrange=7 across 30 rows.
+        let out_unfiltered = Path::from("index/subrange_parity_test/unfiltered/auxiliary.idx");
+        let mut w_unfiltered = init_writer_for_flat(
+            &storage,
+            &out_unfiltered,
+            dim,
+            &DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_3,
+            &ROW_ID_FIELD,
+        )
+        .await
+        .unwrap();
+        write_partition_rows_with_subrange(&src_reader, &mut w_unfiltered, 0..num_rows, 4, 1, 7)
+            .await
+            .unwrap();
+        w_unfiltered.finish().await.unwrap();
+
+        let r_unfiltered = V2Reader::try_open(
+            sched
+                .open_file(&out_unfiltered, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = r_unfiltered
+            .read_stream(
+                lance_io::ReadBatchParams::RangeFull,
+                1024,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let merged = arrow::compute::concat_batches(&arrow_schema, &batches).unwrap();
+        assert_eq!(
+            merged
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec(),
+            row_ids
+        );
+        assert_eq!(
+            merged
+                .column(1)
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .to_vec(),
+            vectors
+        );
+
+        // Filtered multi-subrange parity (retaining only fragment 0 and 2 rows) across subrange=7.
+        let mut to_keep = roaring::RoaringBitmap::new();
+        to_keep.insert(0);
+        to_keep.insert(2);
+        let filter = OldIndexDataFilter::Fragments {
+            to_keep,
+            to_remove: roaring::RoaringBitmap::new(),
+        };
+        let out_filtered = Path::from("index/subrange_parity_test/filtered/auxiliary.idx");
+        let mut w_filtered = init_writer_for_flat(
+            &storage,
+            &out_filtered,
+            dim,
+            &DataType::Float32,
+            DistanceType::L2,
+            ConcreteFileVersion::V2_3,
+            &ROW_ID_FIELD,
+        )
+        .await
+        .unwrap();
+        let written = write_filtered_partition_rows_with_subrange(
+            &src_reader,
+            &mut w_filtered,
+            0..num_rows,
+            &filter,
+            4,
+            1,
+            7,
+        )
+        .await
+        .unwrap();
+        w_filtered.finish().await.unwrap();
+
+        let expected_indices: Vec<usize> = (0..num_rows).filter(|i| i % 3 != 1).collect();
+        assert_eq!(written, expected_indices.len());
+        let r_filtered = V2Reader::try_open(
+            sched
+                .open_file(&out_filtered, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            V2ReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let batches: Vec<RecordBatch> = r_filtered
+            .read_stream(
+                lance_io::ReadBatchParams::RangeFull,
+                1024,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let merged = arrow::compute::concat_batches(&arrow_schema, &batches).unwrap();
+        let expected_ids: Vec<u64> = expected_indices.iter().map(|&i| row_ids[i]).collect();
+        let expected_vecs: Vec<f32> = expected_indices
+            .iter()
+            .flat_map(|&i| vectors[i * dim..(i + 1) * dim].iter().copied())
+            .collect();
+        assert_eq!(
+            merged
+                .column(0)
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec(),
+            expected_ids
+        );
+        assert_eq!(
+            merged
+                .column(1)
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<Float32Type>()
+                .values()
+                .to_vec(),
+            expected_vecs
+        );
     }
 }

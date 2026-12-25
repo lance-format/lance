@@ -17,15 +17,15 @@ use lance_core::{
 };
 use lance_file::blob_ref_summary::{ManagedBlobExtent, ManagedBlobObject};
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::providers::BuiltinPhysicalStoreKind;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreRegistry, canonical_storage_scheme,
+use lance_io::storage::Path;
+use lance_io::storage::providers::BuiltinPhysicalStoreKind;
+use lance_io::storage::{
+    Storage, StorageParams, StorageRegistry, canonical_storage_scheme,
     is_same_registered_base_authority, uri_to_url,
 };
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, managed_blobs_enabled};
 use lance_table::format::{BasePath, DataFile, Fragment, Manifest};
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 
 use super::locate::{BlobLocator, StoredBlob};
@@ -151,7 +151,7 @@ fn stored_blob_slots<'a, I: Iterator<Item = u64> + Send + 'a>(
 
 // Resolve links in existing ancestors even before the writer creates the leaf.
 pub(super) async fn physical_directory(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
 ) -> Result<Option<std::path::PathBuf>> {
     let mut ancestor = path.clone();
@@ -181,7 +181,7 @@ pub fn storage_scheme(scheme: &str) -> &str {
 }
 
 pub async fn nested_base_error(
-    store: &ObjectStore,
+    store: &Storage,
     root: &Path,
     base: &BasePath,
     prefix: &str,
@@ -829,8 +829,6 @@ pub(super) const ADOPTED_PRIMARY_BASE_META_KEY: &str = "lance:blob_v2_adopted_pr
 enum StoreIdentity {
     /// Built-in local filesystem schemes (`file`, `file-object-store`, `file+uring`, `file+direct`).
     Local,
-    /// Deprecated caller-injected `params.object_store`, matched by `Arc` pointer identity.
-    CustomStore { store_ptr: usize },
     /// Instance-local (`memory://`) or custom scheme; requires `Arc::ptr_eq` on resolved stores.
     InstanceLocal { scheme: String },
     /// Built-in remote store matched by backend kind, prefix, location options, and provider ID.
@@ -844,8 +842,6 @@ enum StoreIdentity {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CandidateVerification {
-    /// Deprecated `params.object_store`: pointer and wrapper identity already verified.
-    ExactCustomStore,
     /// Local match: `Arc::ptr_eq` or proven built-in local provenance with compatible prefixes.
     BuiltinLocal,
     /// Remote match: `Arc::ptr_eq` or proven built-in remote provenance with matching `store_prefix`.
@@ -860,7 +856,6 @@ enum CandidateVerification {
 impl StoreIdentity {
     fn verification(&self) -> CandidateVerification {
         match self {
-            Self::CustomStore { .. } => CandidateVerification::ExactCustomStore,
             Self::Local => CandidateVerification::BuiltinLocal,
             Self::Remote {
                 kind, store_prefix, ..
@@ -876,11 +871,11 @@ impl StoreIdentity {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct BaseLocationKey {
     store: StoreIdentity,
-    /// `Arc` identity of `object_store_wrapper` (wrappers like `PrefixStore` can rewrite paths).
-    wrapper_ptr: Option<usize>,
-    /// `Arc` identity of `http_connector` (can route requests to distinct endpoints).
-    http_connector_ptr: Option<usize>,
-    /// Store prefix passed to `WrappingObjectStore::wrap` when `wrapper_ptr` is set.
+    /// `Arc` identities of `backend_wrappers` (wrappers like `PrefixStore` can rewrite paths).
+    wrapper_ptrs: Vec<usize>,
+    /// `Arc` identity of `http_client_wrapper` (can route requests to distinct endpoints).
+    http_client_wrapper_ptr: Option<usize>,
+    /// Store prefix passed to `BackendWrapper::wrap` when `wrapper_ptrs` is non-empty.
     wrapper_store_prefix: Option<String>,
     path: Path,
 }
@@ -953,17 +948,11 @@ fn normalize_location_options(options: Option<&HashMap<String, String>>) -> Vec<
 }
 
 fn store_identity_for_uri(
-    registry: &Arc<ObjectStoreRegistry>,
+    registry: &Arc<StorageRegistry>,
     uri: &str,
     scheme: &str,
-    params: &ObjectStoreParams,
+    params: &StorageParams,
 ) -> Option<StoreIdentity> {
-    #[allow(deprecated)]
-    if let Some((custom_store, _)) = &params.object_store {
-        return Some(StoreIdentity::CustomStore {
-            store_ptr: Arc::as_ptr(custom_store) as *const () as usize,
-        });
-    }
     if is_local_scheme(scheme) {
         return Some(StoreIdentity::Local);
     }
@@ -977,7 +966,7 @@ fn store_identity_for_uri(
         });
     };
 
-    let store_prefix = registry.calculate_object_store_prefix(uri, options).ok()?;
+    let store_prefix = registry.calculate_storage_prefix(uri, options).ok()?;
     let location_options = normalize_location_options(options);
     let dynamic_accessor_id = params
         .storage_options_accessor
@@ -994,38 +983,39 @@ fn store_identity_for_uri(
 }
 
 fn build_location_key(
-    registry: &Arc<ObjectStoreRegistry>,
+    registry: &Arc<StorageRegistry>,
     uri: &str,
     scheme: &str,
-    params: &ObjectStoreParams,
+    params: &StorageParams,
     path: Path,
 ) -> Option<BaseLocationKey> {
     let store = store_identity_for_uri(registry, uri, scheme, params)?;
-    let wrapper_ptr = params
-        .object_store_wrapper
-        .as_ref()
-        .map(|w| Arc::as_ptr(w) as *const () as usize);
-    let wrapper_store_prefix = if wrapper_ptr.is_some() {
+    let wrapper_ptrs: Vec<usize> = params
+        .backend_wrappers
+        .iter()
+        .map(|w| Arc::as_ptr(w) as *const () as usize)
+        .collect();
+    let wrapper_store_prefix = if !wrapper_ptrs.is_empty() {
         let scoped = params.scoped_to_base(None);
         Some(
             registry
-                .calculate_object_store_prefix(uri, scoped.as_ref().storage_options())
+                .calculate_storage_prefix(uri, scoped.as_ref().storage_options())
                 .ok()?,
         )
     } else {
         None
     };
     #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-    let http_connector_ptr = params
-        .http_connector
+    let http_client_wrapper_ptr = params
+        .http_client_wrapper
         .as_ref()
         .map(|c| Arc::as_ptr(c) as *const () as usize);
     #[cfg(not(any(feature = "aws", feature = "azure", feature = "gcp")))]
-    let http_connector_ptr = None;
+    let http_client_wrapper_ptr = None;
     Some(BaseLocationKey {
         store,
-        wrapper_ptr,
-        http_connector_ptr,
+        wrapper_ptrs,
+        http_client_wrapper_ptr,
         wrapper_store_prefix,
         path,
     })
@@ -1033,13 +1023,13 @@ fn build_location_key(
 
 fn table_primary_location_key(
     table: &Table,
-    registry: &Arc<ObjectStoreRegistry>,
+    registry: &Arc<StorageRegistry>,
 ) -> Option<BaseLocationKey> {
     let params = table.store_params_for_base(None);
     build_location_key(
         registry,
         table.uri(),
-        table.state.object_store.scheme(),
+        table.state.storage.scheme(),
         &params,
         table.state.base.clone(),
     )
@@ -1047,7 +1037,7 @@ fn table_primary_location_key(
 
 fn registered_base_location_key(
     table: &Table,
-    registry: &Arc<ObjectStoreRegistry>,
+    registry: &Arc<StorageRegistry>,
     base: &BasePath,
 ) -> Option<BaseLocationKey> {
     let url = uri_to_url(&base.path).ok()?;
@@ -1143,18 +1133,14 @@ impl TargetBaseMapping {
                 self.target.uri(),
             ))
         })?;
-        let mut src_store: Option<Arc<ObjectStore>> = None;
+        let mut src_store: Option<Arc<Storage>> = None;
         for candidate in candidates {
-            if candidate.verification == CandidateVerification::ExactCustomStore {
-                verified_cache.insert(source_base_id, candidate.target_base_id);
-                return Ok(candidate.target_base_id);
-            }
             let src = match &src_store {
                 Some(store) => store,
-                None => src_store.insert(source.object_store(source_base_id).await?),
+                None => src_store.insert(source.storage(source_base_id).await?),
             };
-            let tgt = self.target.object_store(candidate.target_base_id).await?;
-            if Arc::ptr_eq(src, &tgt) || Arc::ptr_eq(&src.inner, &tgt.inner) {
+            let tgt = self.target.storage(candidate.target_base_id).await?;
+            if Arc::ptr_eq(src, &tgt) || src.same_backend(&tgt) {
                 verified_cache.insert(source_base_id, candidate.target_base_id);
                 return Ok(candidate.target_base_id);
             }
@@ -1171,9 +1157,7 @@ impl TargetBaseMapping {
                         && src.store_prefix == *store_prefix
                         && tgt.store_prefix == *store_prefix
                 }
-                CandidateVerification::StorePtrEq | CandidateVerification::ExactCustomStore => {
-                    false
-                }
+                CandidateVerification::StorePtrEq => false,
             };
             if matches_builtin {
                 verified_cache.insert(source_base_id, candidate.target_base_id);
@@ -1484,12 +1468,12 @@ pub(super) async fn preserve_managed_descriptors_with_reservation(
 async fn find_primary_base_id(dataset: &Table) -> Option<u32> {
     let mut candidates = primary_base_candidates(dataset);
     candidates.sort_unstable_by_key(|&(is_root, exact, id)| (Reverse(is_root), Reverse(exact), id));
-    let primary_store = &dataset.state.object_store;
+    let primary_store = &dataset.state.storage;
     for (_, exact_match, id) in candidates {
         if exact_match {
             return Some(id);
         }
-        match dataset.object_store(Some(id)).await {
+        match dataset.storage(Some(id)).await {
             Ok(store) if reaches_same_backend(&store, primary_store) => return Some(id),
             Ok(_) => {}
             Err(error) => log::warn!(
@@ -1504,8 +1488,8 @@ async fn find_primary_base_id(dataset: &Table) -> Option<u32> {
 /// Whether `store`, opened for a registered base, reads the same objects as
 /// `primary`: it shares the primary store's backend, or both come from the
 /// same built-in provider. The caller has already matched the store prefix.
-fn reaches_same_backend(store: &ObjectStore, primary: &ObjectStore) -> bool {
-    Arc::ptr_eq(&store.inner, &primary.inner)
+fn reaches_same_backend(store: &Storage, primary: &Storage) -> bool {
+    store.same_backend(primary)
         || store
             .builtin_physical_store_kind()
             .is_some_and(|kind| primary.builtin_physical_store_kind() == Some(kind))
@@ -1516,7 +1500,7 @@ fn reaches_same_backend(store: &ObjectStore, primary: &ObjectStore) -> bool {
 fn primary_base_candidates(dataset: &Table) -> Vec<(bool, bool, u32)> {
     let registry = dataset.session().store_registry();
     let primary_path = &dataset.state.base;
-    let primary_store_prefix = &dataset.state.object_store.store_prefix;
+    let primary_store_prefix = &dataset.state.storage.store_prefix;
     let primary_store_params = dataset.state.store_params_for_base(None);
 
     let mut candidates = Vec::new();
@@ -1549,7 +1533,7 @@ fn primary_base_candidates(dataset: &Table) -> Vec<(bool, bool, u32)> {
             let store_params = dataset.state.store_params_for_base(Some(base));
             store_params == primary_store_params
                 && matches!(
-                    provider.calculate_object_store_prefix_for_match(
+                    provider.calculate_storage_prefix_for_match(
                         &url,
                         store_params.storage_options()
                     ),
@@ -1570,11 +1554,9 @@ mod tests {
     use bytes::Bytes;
     use lance_core::utils::tempfile::TempDir;
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider;
-    use lance_io::object_store::{
-        ObjectStoreProvider, StorageOptionsAccessor, WrappingObjectStore,
-    };
-    use object_store::ObjectStore as OSObjectStore;
+    use lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider;
+    use lance_io::storage::{BackendConfig, BackendWrapper, StorageBackend};
+    use lance_io::storage::{StorageOptionsAccessor, StorageProvider};
     use rstest::rstest;
     use url::Url;
 
@@ -1648,30 +1630,24 @@ mod tests {
         let position = prepared["position"].as_primitive::<UInt64Type>().value(0);
         let size = prepared["blob_size"].as_primitive::<UInt64Type>().value(0);
         let root = table.view().blob_base_path(Some(base_id)).unwrap();
-        let store = table.object_store(Some(base_id)).await.unwrap();
+        let store = table.storage(Some(base_id)).await.unwrap();
         let path = super::super::locate::join_base_and_relative_path(&root, uri).unwrap();
-        let range = usize::try_from(position).unwrap()..usize::try_from(position + size).unwrap();
-        store.read_one_range(&path, range).await.unwrap()
+        store
+            .read_range(&path, position..position + size)
+            .await
+            .unwrap()
     }
 
     #[derive(Debug)]
     struct PassThroughWrapper;
 
-    impl WrappingObjectStore for PassThroughWrapper {
+    impl BackendWrapper for PassThroughWrapper {
         fn wrap(
             &self,
             _store_prefix: &str,
-            original: Arc<dyn OSObjectStore>,
-        ) -> Arc<dyn OSObjectStore> {
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
             original
-        }
-
-        fn wrap_paginated(
-            &self,
-            _store_prefix: &str,
-            original: Arc<dyn object_store::list::PaginatedListStore>,
-        ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-            Some(original)
         }
     }
 
@@ -1698,8 +1674,8 @@ mod tests {
         let (field, batch) = blob_input();
         let params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
-            store_params: is_wrapped.then(|| ObjectStoreParams {
-                object_store_wrapper: Some(Arc::new(PassThroughWrapper)),
+            store_params: is_wrapped.then(|| StorageParams {
+                backend_wrappers: vec![Arc::new(PassThroughWrapper)],
                 ..Default::default()
             }),
             session: is_shared_session.then(|| Arc::new(crate::TableSession::default())),
@@ -1717,8 +1693,8 @@ mod tests {
         let result = preserve_row0(&table, &field, 2).await;
         if is_shared_session && !is_wrapped {
             let prepared = result.unwrap();
-            let store = table.object_store(Some(1)).await.unwrap();
-            assert!(Arc::ptr_eq(&store, &table.state.object_store));
+            let store = table.storage(Some(1)).await.unwrap();
+            assert!(Arc::ptr_eq(&store, &table.state.storage));
             assert_eq!(blob_id(&prepared), 1);
             assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
         } else {
@@ -1738,7 +1714,7 @@ mod tests {
         let (field, batch) = blob_input();
         let params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([(
                         "base_1.aws_endpoint".to_string(),
@@ -1758,8 +1734,8 @@ mod tests {
             .execute(vec![batch])
             .await
             .unwrap();
-        let store = table.object_store(Some(1)).await.unwrap();
-        assert!(!Arc::ptr_eq(&store.inner, &table.state.object_store.inner));
+        let store = table.storage(Some(1)).await.unwrap();
+        assert!(!store.same_backend(&table.state.storage));
         let prepared = preserve_row0(&table, &field, 2).await.unwrap();
         assert_eq!(blob_id(&prepared), 1);
         assert_eq!(read_prepared_row0(&table, &prepared).await, "hello");
@@ -1772,24 +1748,24 @@ mod tests {
     struct PathOnlyProvider(SharedMemoryStoreProvider);
 
     #[lance_derive::async_trait]
-    impl ObjectStoreProvider for PathOnlyProvider {
-        async fn new_store(
+    impl StorageProvider for PathOnlyProvider {
+        async fn new_backend(
             &self,
             base_path: Url,
-            params: &ObjectStoreParams,
-        ) -> Result<ObjectStore> {
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
             let shared = Url::parse(&format!("shared-memory://pathonly{}", base_path.path()))
                 .map_err(|err| Error::invalid_input(err.to_string()))?;
-            let mut store = self.0.new_store(shared, params).await?;
-            store.store_prefix = "pathonly".to_string();
-            Ok(store)
+            let mut config = self.0.new_backend(shared, params).await?;
+            config.store_prefix = Some("pathonly".to_string());
+            Ok(config)
         }
 
         fn extract_path(&self, url: &Url) -> Result<Path> {
             Ok(Path::from(url.path().trim_start_matches('/')))
         }
 
-        fn calculate_object_store_prefix(
+        fn calculate_storage_prefix(
             &self,
             _url: &Url,
             _storage_options: Option<&HashMap<String, String>>,
@@ -1824,7 +1800,7 @@ mod tests {
             .await
             .unwrap();
         table.state.allow_external_blob_outside_bases = true;
-        assert!(table.object_store(Some(1)).await.is_ok());
+        assert!(table.storage(Some(1)).await.is_ok());
         let err = preserve_row0(&table, &field, 2).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
         assert!(err.to_string().contains("has no registered base"), "{err}");
@@ -1847,8 +1823,8 @@ mod tests {
         assert!(registered.contains("%20"), "{registered}");
 
         let (field, batch) = blob_input();
-        let store_params = is_wrapped.then(|| ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(PassThroughWrapper)),
+        let store_params = is_wrapped.then(|| StorageParams {
+            backend_wrappers: vec![Arc::new(PassThroughWrapper)],
             ..Default::default()
         });
         let params = WriteParams {
@@ -1946,7 +1922,7 @@ mod tests {
         let (field, batch) = blob_input();
         let params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([(
                         "base_3.aws_endpoint".to_string(),
@@ -2018,8 +1994,8 @@ mod tests {
 
     #[test]
     fn store_identity_verification_and_remote_endpoints() {
-        let reg = Arc::new(ObjectStoreRegistry::default());
-        let p0 = ObjectStoreParams::default();
+        let reg = Arc::new(StorageRegistry::default());
+        let p0 = StorageParams::default();
         let id = |u, s, p| store_identity_for_uri(&reg, u, s, p).unwrap();
         let (mem, custom) = (
             id("memory://t", "memory", &p0),
@@ -2036,7 +2012,7 @@ mod tests {
         let s3 = |opts: &[(&str, &str)]| {
             let m = opts.iter().map(|&(k, v)| (k.into(), v.into())).collect();
             let acc = Arc::new(StorageOptionsAccessor::with_static_options(m));
-            let p = ObjectStoreParams {
+            let p = StorageParams {
                 storage_options_accessor: Some(acc),
                 ..Default::default()
             };

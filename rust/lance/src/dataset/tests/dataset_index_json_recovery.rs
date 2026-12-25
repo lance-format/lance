@@ -13,8 +13,8 @@ use lance_arrow::json::JsonArray;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::pb::JsonTargetDataType;
 use lance_index::scalar::json::JSON_ROW_ID_DOMAIN_VERSION;
-use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use prost::Message;
 
 /// [`json_batch`] plus an `id` column that identifies a row across
@@ -247,12 +247,7 @@ async fn test_legacy_btree_index_reports_key_type_from_metadata() {
     let plugin = index_details.get_plugin().unwrap();
     assert_eq!(plugin.name(), "BTree");
 
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     let store = Arc::new(
         LanceIndexStore::from_dataset_for_existing(&dataset, &index)
             .await
@@ -438,6 +433,57 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
     assert!(plan.contains(name), "{plan}");
     assert_eq!(json_filter_ids(&dataset, predicate, true).await, vec![0]);
     assert_eq!(json_filter_ids(&dataset, predicate, false).await, vec![0]);
+}
+
+#[rstest]
+#[case::first_value("{}")]
+#[case::already_typed(r#"{"x":1}"#)]
+#[tokio::test]
+async fn test_json_optimize_reads_overlay_for_type_inference(#[case] initial: &str) {
+    let dataset = json_btree_dataset(vec![initial, "{}"], "x").await;
+    let mut dataset = commit_overlay(
+        dataset,
+        "json_value",
+        0,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(
+            JsonArray::try_from_iter([Some(r#"{"x":2}"#)])
+                .unwrap()
+                .into_inner(),
+        )],
+    )
+    .await;
+    // Trigger optimization without providing a type in the appended fragment.
+    let batch = json_batch(vec!["{}"]);
+    let schema = batch.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    let version = dataset.manifest.version;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, version);
+    assert_eq!(segments[0].index_version, JSON_ROW_ID_DOMAIN_VERSION as i32);
+    let details =
+        JsonIndexDetails::decode(segments[0].index_details.as_ref().unwrap().value.as_slice())
+            .unwrap();
+    assert_eq!(details.target_data_type, JsonTargetDataType::Int64 as i32);
+    let mut scan = dataset.scan();
+    scan.filter("json_get_int(json, 'x') = 2").unwrap();
+    assert!(
+        scan.explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ScalarIndex")
+    );
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
 }
 
 #[rstest]
@@ -635,7 +681,7 @@ async fn assert_json_scan_coverage(
         .await
         .unwrap();
     assert_eq!(cold.manifest().version, dataset.manifest().version);
-    let io = cold.table_state.object_store.io_tracker();
+    let io = cold.table_state.storage.io_tracker();
     let options = IndexScanStatisticsOptions::default();
     let mut cold_stats: Option<IndexScanStatistics> = None;
     for (warm, detail) in [(false, false), (true, false), (true, true)] {
@@ -740,7 +786,6 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let dataset = json_index_with_recorded_type(
@@ -763,8 +808,7 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
         .join("page_lookup.lance");
     dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1308,7 +1352,6 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let dataset = json_index_with_recorded_type(
@@ -1363,8 +1406,7 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
         .join(lance_index::scalar::ngram::POSTINGS_FILENAME);
     dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .delete(&postings_path)
         .await
         .unwrap();
@@ -1486,7 +1528,6 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let batch = json_id_batch(vec![r#"{"v": 1}"#, r#"{"v": 2}"#]);
@@ -1530,8 +1571,7 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
         .join("page_lookup.lance");
     dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1581,7 +1621,6 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 ) {
     use lance_io::assert_io_eq;
     use lance_io::utils::tracking_store::IoStats;
-    use object_store::ObjectStoreExt;
 
     const ROWS: i64 = 2000;
 
@@ -1625,12 +1664,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     // The baseline: the same index with its type recorded reads nothing at
     // planning time.
     let recorded = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = recorded
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = recorded.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     recorded.scalar_index_info().await.unwrap();
     let recorded_planning = io.incremental_stats();
@@ -1657,12 +1691,10 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         .join("page_lookup.lance");
     let lookup_size = dataset
         .table_state
-        .object_store
-        .inner
-        .head(&lookup_path)
+        .storage
+        .size(&lookup_path)
         .await
-        .unwrap()
-        .size;
+        .unwrap();
     assert!(
         lookup_size > 8 * 1024,
         "the fixture needs a lookup file whose rows are distinguishable from its metadata, \
@@ -1675,7 +1707,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 
         // Sizing cannot open the lookup file to recover the missing JSON type.
         let cold = Dataset::open(test_uri.as_str()).await.unwrap();
-        let store = cold.object_store(None).await.unwrap();
+        let store = cold.storage(None).await.unwrap();
         let mut scan = cold.scan();
         scan.filter("json_get_int(json, 'v') = 7").unwrap();
         let policy = IndexSplitPolicy::default().with_unindexed_max_rows(1_000);
@@ -1690,12 +1722,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 
     // A fresh session, so planning starts with no cached index metadata.
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let cold = io.incremental_stats();
@@ -1790,12 +1817,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     );
 
     let dataset = Dataset::open(multi_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let multi_cold = io.incremental_stats();
@@ -1837,8 +1859,6 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     #[case] data_storage_version: LanceFileVersion,
 ) {
-    use object_store::ObjectStoreExt;
-
     const ROWS: i64 = 2048;
 
     let test_uri = TempStrDir::default();
@@ -1877,12 +1897,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .unwrap();
 
     let recorded = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = recorded
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = recorded.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     recorded.scalar_index_info().await.unwrap();
     let recorded_planning = io.incremental_stats();
@@ -1907,12 +1922,10 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .join("zonemap.lance");
     let zonemap_size = dataset
         .table_state
-        .object_store
-        .inner
-        .head(&zonemap_path)
+        .storage
+        .size(&zonemap_path)
         .await
-        .unwrap()
-        .size;
+        .unwrap();
     assert!(
         zonemap_size > 8 * 1024,
         "the fixture needs a zonemap file larger than one read block, got \
@@ -1920,12 +1933,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     );
 
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let cold = io.incremental_stats();
@@ -2588,23 +2596,36 @@ async fn test_json_scan_statistics_requires_routable_path(
 }
 
 #[rstest]
-#[case::json_canonical(true, None)]
-#[case::json_mixed_case(true, Some("/LANCE.INDEX.PB.jsonindexdetails"))]
-#[case::btree_canonical(false, None)]
-#[case::btree_mixed_case(false, Some("/LANCE.TABLE.btreeindexdetails"))]
+#[case::json_btree(Some("btree"), None, true, false)]
+#[case::json_bitmap(Some("bitmap"), None, true, false)]
+#[case::json_mixed_case(Some("btree"), Some("/LANCE.INDEX.PB.jsonindexdetails"), true, false)]
+#[case::json_partial_coverage(Some("bitmap"), None, true, true)]
+#[case::json_zonemap(Some("zonemap"), None, true, false)]
+#[case::json_non_srid(Some("bitmap"), None, false, false)]
+#[case::btree_canonical(None, None, true, false)]
+#[case::btree_mixed_case(None, Some("/LANCE.TABLE.btreeindexdetails"), true, false)]
 #[tokio::test]
-async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
-    #[case] json: bool,
+async fn test_json_and_btree_coverage_after_eager_compaction(
+    #[case] target: Option<&str>,
     #[case] alias: Option<&str>,
+    #[case] stable_row_ids: bool,
+    #[case] append_unindexed: bool,
 ) {
     let uri = TempStrDir::default();
-    let batch = json_id_batch(vec![r#"{"p":0}"#, r#"{"p":1}"#, r#"{"p":2}"#, r#"{"p":3}"#]);
+    let batch = json_id_batch(vec![
+        r#"{"p":2}"#,
+        r#"{"p":2}"#,
+        r#"{"p":2}"#,
+        r#"{"p":3}"#,
+        r#"{"p":2}"#,
+        r#"{}"#,
+    ]);
     let schema = batch.schema();
     let mut dataset = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
+        RecordBatchIterator::new([Ok(batch.slice(0, 4))], schema.clone()),
         &uri,
         Some(WriteParams {
-            enable_stable_row_ids: true,
+            enable_stable_row_ids: stable_row_ids,
             max_rows_per_file: 2,
             ..Default::default()
         }),
@@ -2612,12 +2633,12 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
     .await
     .unwrap();
     let name = "rewritten_idx";
-    let (column, filter, params) = if json {
+    let (column, filter, params) = if let Some(target) = target {
         (
             "json",
             "json_get_int(json, 'p') = 2",
             ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
-                "target_index_type": "btree",
+                "target_index_type": target,
                 "target_data_type": "Int64",
                 "path": "p",
             })),
@@ -2631,7 +2652,27 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
         .execute_uncommitted()
         .await
         .unwrap();
-    assert_eq!(segment.index_version, 1);
+    let can_remap = target != Some("zonemap");
+    if let Some(target) = target {
+        let details = segment.index_details.as_ref().unwrap();
+        let backing_type = match target {
+            "btree" => IndexDetailsType::BTree,
+            "bitmap" => IndexDetailsType::Bitmap,
+            "zonemap" => IndexDetailsType::ZoneMap,
+            _ => unreachable!(),
+        };
+        assert_eq!(IndexDetailsType::backing_type(details), Some(backing_type));
+        if can_remap {
+            let version = u32::from(stable_row_ids);
+            let details = JsonIndexDetails::decode(details.value.as_slice()).unwrap();
+            assert_eq!(segment.index_version, version as i32);
+            assert_eq!(details.target_index_version, Some(version));
+        } else {
+            assert!(segment.results_are_row_addrs());
+        }
+    } else {
+        assert_eq!(segment.index_version, 1);
+    }
     if let Some(alias) = alias {
         Arc::make_mut(segment.index_details.as_mut().unwrap()).type_url = alias.into();
     }
@@ -2640,8 +2681,27 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
         .commit_existing_index_segments(name, column, vec![segment])
         .await
         .unwrap();
+    if append_unindexed {
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch.slice(4, 2))], schema),
+                None,
+            )
+            .await
+            .unwrap();
+    }
     let mut dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();
-    assert_eq!(json_filter_ids(&dataset, filter, true).await, vec![2]);
+    let original_plan = dataset
+        .scan()
+        .filter(filter)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    assert!(original_plan.contains(name), "{original_plan}");
+    // Deletion changes the offset of a surviving matching row within the
+    // first fragment, in addition to both source fragment IDs changing.
+    dataset.delete("id = 0").await.unwrap();
     let metrics = compact_files(
         &mut dataset,
         CompactionOptions {
@@ -2656,10 +2716,31 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
     assert_eq!(metrics.fragments_added, 1);
 
     let dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();
-    assert_eq!(
-        dataset.fragment_bitmap().iter().collect::<Vec<_>>(),
-        vec![2]
-    );
+    let fragments = dataset.fragment_bitmap();
+    assert_eq!(fragments.len(), 1 + u64::from(append_unindexed));
+    assert!(!fragments.contains(0) && !fragments.contains(1));
+
+    let expected_ids = match (target, append_unindexed) {
+        (None, _) => vec![2],
+        (Some(_), false) => vec![1, 2],
+        (Some(_), true) => vec![1, 2, 4],
+    };
+    assert_eq!(json_filter_ids(&dataset, filter, true).await, expected_ids);
+    assert_eq!(json_filter_ids(&dataset, filter, false).await, expected_ids);
+    let plan = dataset
+        .scan()
+        .filter(filter)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    let uses_index = plan.contains("ScalarIndexQuery") && plan.contains(name);
+    let mut expected_coverage = fragments.as_ref().clone();
+    if !can_remap {
+        expected_coverage.clear();
+    } else if append_unindexed {
+        assert!(expected_coverage.remove(2));
+    }
     for detailed in [false, true] {
         let stats = dataset
             .index_scan_statistics(
@@ -2670,18 +2751,19 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
             .unwrap();
         let segment = &stats.segments[0];
         let coverage = stats.coverage.unwrap();
-        if json {
-            assert_eq!(segment.uuid, original_uuid);
-            assert_eq!(coverage.covered_fragment_live_rows, Some(0));
-            assert_eq!(coverage.uncovered_fragment_live_rows, Some(4));
-        } else {
-            assert_ne!(segment.uuid, original_uuid);
-            assert_eq!(coverage.covered_fragment_live_rows, Some(4));
-            assert_eq!(coverage.uncovered_fragment_live_rows, Some(0));
-        }
+        assert_eq!(
+            (segment.covered_fragment_ids.as_ref(), uses_index),
+            (Some(&expected_coverage), can_remap),
+            "indexed and flat queries both returned {expected_ids:?}; plan: {plan}"
+        );
+        assert_eq!(segment.uuid != original_uuid, can_remap);
+        let covered_rows = if can_remap { 3 } else { 0 };
+        assert_eq!(coverage.covered_fragment_live_rows, Some(covered_rows));
+        assert_eq!(
+            coverage.uncovered_fragment_live_rows,
+            Some(3 + 2 * u64::from(append_unindexed) - covered_rows)
+        );
     }
-    assert_eq!(json_filter_ids(&dataset, filter, true).await, vec![2]);
-    assert_eq!(json_filter_ids(&dataset, filter, false).await, vec![2]);
 }
 
 #[rstest]
@@ -2821,4 +2903,125 @@ async fn test_index_scan_statistics_json_resolved_target(
         };
         assert!(message.contains(expected), "{message}");
     }
+}
+
+#[rstest]
+#[case::int64([r#"{"val": 1}"#, r#"{"val": 2}"#], DataType::Int64, "json_get_int")]
+#[case::float64([r#"{"val": 1.5}"#, r#"{"val": 2.5}"#], DataType::Float64, "json_get_float")]
+#[case::boolean([r#"{"val": true}"#, r#"{"val": false}"#], DataType::Boolean, "json_get_bool")]
+#[tokio::test]
+async fn test_load_scalar_segment_params_json_rebuild_preserves_type(
+    #[case] docs: [&str; 2],
+    #[case] target_type: DataType,
+    #[case] accessor: &str,
+) {
+    let test_uri = TempStrDir::default();
+    let batch = json_batch(vec![
+        docs[0],
+        docs[1],
+        r#"{"val": null}"#,
+        r#"{"other": 3}"#,
+        r#"{"val": null}"#,
+        r#"{}"#,
+    ]);
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        &test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+
+    let target_params = BTreeParameters {
+        zone_size: Some(2),
+        ..Default::default()
+    };
+    let params: ScalarIndexParams = JsonIndexParameters::new(
+        "val",
+        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
+            .with_params(&target_params),
+    )
+    .into();
+    dataset
+        .create_index(
+            &["json"],
+            IndexType::Scalar,
+            Some("json_idx".to_string()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let mut dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    let recovered = load_scalar_segment_params(&dataset, &segments[0])
+        .await
+        .unwrap();
+    assert_eq!(recovered.index_type, "json");
+    let recovered_json: serde_json::Value =
+        serde_json::from_str(recovered.params.as_deref().unwrap()).unwrap();
+    assert_eq!(recovered_json["path"], "val");
+    assert_eq!(recovered_json["target_index_type"], "btree");
+    assert_eq!(
+        recovered_json["target_data_type"],
+        format!("{target_type:?}")
+    );
+    let recovered_target: BTreeParameters =
+        serde_json::from_str(recovered_json["target_index_parameters"].as_str().unwrap()).unwrap();
+    assert_eq!(recovered_target.zone_size, Some(2));
+
+    // These fragments have no non-null path values from which to recover the learned type.
+    dataset
+        .create_index_builder(&["json"], IndexType::Scalar, &recovered)
+        .name("json_idx".to_string())
+        .replace(true)
+        .fragments(vec![1, 2])
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref().unwrap(),
+        &roaring::RoaringBitmap::from_iter([1, 2])
+    );
+    assert_eq!(
+        load_scalar_segment_params(&dataset, &segments[0])
+            .await
+            .unwrap(),
+        recovered
+    );
+    let opened = dataset
+        .open_scalar_index("json", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(opened.training_data_type(), Some(target_type));
+
+    let predicate = format!("{accessor}(json, 'val') IS NULL");
+    let result = dataset
+        .scan()
+        .filter(&predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut baseline = dataset.scan();
+    baseline.use_scalar_index(false);
+    let baseline = baseline
+        .filter(&predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 4);
+    assert_eq!(result, baseline);
 }

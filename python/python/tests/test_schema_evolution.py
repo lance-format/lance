@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import lance
@@ -16,6 +17,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
 from lance import LanceDataset
+from lance.commit import CommitConflictError
 from lance.file import LanceFileReader, LanceFileWriter
 from lance.fragment import write_fragments
 
@@ -132,6 +134,23 @@ def test_add_columns_udf(tmp_path, use_fragments):
 
     expected = expected.append_column("triple_a", pa.array([3 * x for x in range(100)]))
     check_add_columns(dataset, expected, use_fragments, triple_a, read_columns=["a"])
+
+
+@pytest.mark.parametrize("use_fragments", [False, True])
+def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments):
+    @lance.batch_udf()
+    def double_a(batch):
+        return pa.record_batch([pc.multiply(batch["a"], 2)], ["double_a"])
+
+    ints = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path / "ints")
+    floats = lance.write_dataset(pa.table({"a": [1.5, 2.5]}), tmp_path / "floats")
+
+    expected = pa.table({"a": [1, 2], "double_a": [2, 4]})
+    check_add_columns(ints, expected, use_fragments, double_a)
+    # The schema inferred from `ints` must not be kept for `floats`.
+    expected = pa.table({"a": [1.5, 2.5], "double_a": [3.0, 5.0]})
+    check_add_columns(floats, expected, use_fragments, double_a)
+    assert double_a.output_schema is None
 
 
 def test_add_columns_from_rbr(tmp_path):
@@ -401,6 +420,42 @@ def test_add_columns_udf_caching(tmp_path):
     assert "cache.sqlite" not in os.listdir(tmp_path)
 
 
+def test_add_columns_udf_with_checkpoint_is_reusable(tmp_path):
+    schema = pa.schema([("a_times_2", pa.int64())])
+    checkpoint = tmp_path / "cache.sqlite"
+
+    @lance.batch_udf(output_schema=schema, checkpoint_file=checkpoint)
+    def double_a(batch):
+        if double_a.fail and batch["a"][0].as_py() >= 2:
+            raise RuntimeError("I failed")
+        return pa.record_batch([pc.multiply(batch["a"], pa.scalar(2))], schema=schema)
+
+    double_a.fail = False
+    source = pa.table({"a": range(4)})
+    expected = pa.table({"a": range(4), "a_times_2": range(0, 8, 2)})
+    # A successful call removes the checkpoint file, so each call starts anew.
+    for name in ["first", "second"]:
+        dataset = lance.write_dataset(source, tmp_path / name, max_rows_per_file=2)
+        dataset.add_columns(double_a)
+        assert dataset.to_table() == expected
+        assert not checkpoint.exists()
+
+    # The new checkpoint still saves the fragments of a call that fails.
+    dataset = lance.write_dataset(source, tmp_path / "third", max_rows_per_file=2)
+    double_a.fail = True
+    with pytest.raises(Exception, match="I failed"):
+        dataset.add_columns(double_a)
+    assert double_a.cache.get_fragment(0) is not None
+    double_a.fail = False
+    dataset.add_columns(double_a)
+    assert dataset.to_table() == expected
+
+    # A table without fragments never opens the checkpoint.
+    dataset = lance.write_dataset(source.slice(0, 0), tmp_path / "empty")
+    dataset.add_columns(double_a)
+    assert dataset.schema == expected.schema
+
+
 @pytest.mark.parametrize("use_fragments", [False, True])
 def test_add_columns_exprs(tmp_path, use_fragments):
     tab = pa.table({"a": range(100)})
@@ -415,6 +470,260 @@ def test_add_many_columns(tmp_path: Path):
     dataset.add_columns(dict([(str(i), "0") for i in range(1, 1000)]))
     dataset = lance.dataset(tmp_path)
     assert dataset.to_table().num_rows == 3
+
+
+def test_add_columns_udf_pandas_uses_output_schema(tmp_path):
+    # The second batch holds only nulls and the third a null after a number.
+    values = [1, 2, None, None, 5, None]
+    dataset = lance.write_dataset(
+        pa.table({"a": pa.array(values, pa.int64())}), tmp_path
+    )
+    schema = pa.schema(
+        [
+            pa.field("text", pa.string()),
+            pa.field("number", pa.int32()),
+            pa.field("items", pa.list_(pa.int64())),
+        ]
+    )
+
+    @lance.batch_udf(output_schema=schema)
+    def func(batch):
+        rows = batch["a"].to_pylist()
+        return pd.DataFrame(
+            {
+                "text": [None if v is None else f"v{v}" for v in rows],
+                "number": [None if v is None else v * 2 for v in rows],
+                "items": [None if v is None else [v] for v in rows],
+            }
+        )
+
+    dataset.add_columns(func, batch_size=2)
+
+    result = dataset.to_table(columns=["text", "number", "items"])
+    assert result.schema == schema
+    assert result.to_pydict() == {
+        "text": ["v1", "v2", None, None, "v5", None],
+        "number": [2, 4, None, None, 10, None],
+        "items": [[1], [2], None, None, [5], None],
+    }
+
+
+@pytest.mark.parametrize(
+    ("data_type", "values"),
+    [
+        pytest.param(pa.int64(), [1.5, 2.0], id="fraction"),
+        pytest.param(pa.list_(pa.int64()), [[1.5], [2.5]], id="fraction_in_list"),
+        pytest.param(pa.int8(), [1, 300], id="overflow"),
+        pytest.param(
+            pa.struct([("x", pa.int64())]), [{"x": 1}, {"x": 2, "y": 3}], id="field"
+        ),
+        pytest.param(
+            pa.list_(pa.struct([("x", pa.int64())])),
+            [[{"x": 1}], [{"x": 2, "y": 3}]],
+            id="field_in_list",
+        ),
+    ],
+)
+def test_add_columns_udf_pandas_rejects_lossy_values(tmp_path, data_type, values):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", data_type)]))
+    def func(batch):
+        return pd.DataFrame({"b": [values[i] for i in batch["a"].to_pylist()]})
+
+    with pytest.raises(Exception):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+def test_add_columns_udf_pandas_rejects_other_field_in_map(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    point = pa.struct([("x", pa.int64())])
+    returned = pa.map_(pa.string(), pa.struct([("x", pa.int64()), ("y", pa.int64())]))
+    values = pa.array([[("p", {"x": 1, "y": 2})], [("q", {"x": 3, "y": 4})]], returned)
+
+    @lance.batch_udf(
+        output_schema=pa.schema([pa.field("b", pa.map_(pa.string(), point))])
+    )
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(returned))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+class _PointExtension(pa.ExtensionType):
+    def __init__(self):
+        storage = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+        super().__init__(storage, "lance.test.point")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls()
+
+
+@pytest.mark.parametrize("in_list", [False, True])
+def test_add_columns_udf_pandas_rejects_other_field_in_extension(tmp_path, in_list):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    point = _PointExtension()
+    values = pa.ExtensionArray.from_storage(
+        point, pa.array([{"x": 1, "y": 2}, {"x": 3, "y": 4}], point.storage_type)
+    )
+    declared = pa.struct([("x", pa.int64())])
+    if in_list:
+        values = pa.ListArray.from_arrays(pa.array([0, 1, 2], pa.int32()), values)
+        declared = pa.list_(declared)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(column.type))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+# PyArrow 14 to 16 lack pa.opaque.
+requires_opaque = pytest.mark.skipif(
+    not hasattr(pa, "opaque"), reason="pa.opaque needs PyArrow 17 or later"
+)
+
+
+class _WrappedPointExtension(pa.ExtensionType):
+    # An extension whose storage is another extension type.
+    def __init__(self):
+        storage = pa.opaque(
+            pa.struct([("x", pa.int64()), ("y", pa.int64())]), "point", "test"
+        )
+        super().__init__(storage, "lance.test.wrapped_point")
+
+    def __arrow_ext_serialize__(self):
+        return b""
+
+    @classmethod
+    def __arrow_ext_deserialize__(cls, storage_type, serialized):
+        return cls()
+
+
+def _opaque_point_values():
+    opaque = pa.opaque(
+        pa.struct([("x", pa.int64()), ("y", pa.int64())]), "point", "test"
+    )
+    storage = pa.array([{"x": 1, "y": 2}, {"x": 3, "y": 4}], opaque.storage_type)
+    return pa.ExtensionArray.from_storage(opaque, storage)
+
+
+def _wrapped_point_values():
+    wrapped = _WrappedPointExtension()
+    return pa.ExtensionArray.from_storage(wrapped, _opaque_point_values())
+
+
+@pytest.mark.parametrize("in_list", [False, True])
+@pytest.mark.parametrize(
+    "make_values",
+    [
+        pytest.param(_opaque_point_values, id="opaque", marks=requires_opaque),
+        pytest.param(
+            _wrapped_point_values, id="extension_storage", marks=requires_opaque
+        ),
+    ],
+)
+def test_add_columns_udf_pandas_rejects_other_field_in_nested_extension(
+    tmp_path, in_list, make_values
+):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    values = make_values()
+    declared = pa.struct([("x", pa.int64())])
+    if in_list:
+        values = pa.ListArray.from_arrays(pa.array([0, 1, 2], pa.int32()), values)
+        declared = pa.list_(declared)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(column.type))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+@requires_opaque
+def test_add_columns_udf_pandas_rejects_other_field_for_opaque_target(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    declared = pa.opaque(pa.struct([("x", pa.int64())]), "point", "test")
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        rows = [{"x": 1, "y": 2}, {"x": 3, "y": 4}]
+        return pd.DataFrame({"b": [rows[i] for i in batch["a"].to_pylist()]})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+@pytest.mark.parametrize("target", ["list", "large_list", "fixed_size_list"])
+@pytest.mark.parametrize("dropped", ["value_field", "value"])
+def test_add_columns_udf_pandas_rejects_map_to_list_field_loss(
+    tmp_path, target, dropped
+):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    point = pa.struct([("x", pa.int64()), ("y", pa.int64())])
+    returned = pa.map_(pa.string(), point)
+    values = pa.array([[("p", {"x": 1, "y": 2})], [("q", {"x": 3, "y": 4})]], returned)
+    if dropped == "value_field":
+        entry = pa.struct(
+            [("key", pa.string()), ("value", pa.struct([("x", pa.int64())]))]
+        )
+    else:
+        entry = pa.struct([("key", pa.string())])
+    declared = {
+        "list": pa.list_(entry),
+        "large_list": pa.large_list(entry),
+        "fixed_size_list": pa.list_(entry, 1),
+    }[target]
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(returned))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
+    # The schema is inferred from the first row, which lacks `y`.
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+
+    def func(batch):
+        rows = [{"x": 1}, {"x": 2, "y": 3}]
+        return pd.DataFrame({"b": [rows[i] for i in batch["a"].to_pylist()]})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(lance.batch_udf()(func) if decorated else func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
+def test_add_columns_udf_pandas_rejects_other_columns(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", pa.int64())]))
+    def func(batch):
+        return pd.DataFrame({"b": [1, 2], "extra": [3, 4]})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert dataset.schema.names == ["a"]
 
 
 @pytest.mark.parametrize("use_fragments", [False, True])
@@ -459,6 +768,47 @@ def test_add_columns_arrow_udf_without_pandas_dependency(
 
     expected = table.append_column("wm", pa.array([True, False]))
     assert dataset.to_table() == expected
+
+
+@pytest.mark.parametrize("operation", ["alter_columns", "merge", "drop_columns"])
+def test_schema_commit_conflict_is_typed(tmp_path: Path, operation):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "v": range(8)}), tmp_path, max_rows_per_file=4
+    )
+    stale = lance.dataset(tmp_path)
+    if operation == "drop_columns":
+        ds.add_columns({"extra": "id + 1"})
+        run = partial(stale.drop_columns, ["v"])
+    else:
+        ds.delete("id = 1")
+        if operation == "alter_columns":
+            run = partial(stale.alter_columns, {"path": "v", "data_type": pa.int32()})
+        else:
+            run = partial(stale.merge, pa.table({"id": range(8), "m": range(8)}), "id")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        run()
+    assert isinstance(exc_info.value, OSError)
+    assert exc_info.value.retryable is True
+
+    stale.checkout_latest()
+    run()
+    assert stale.version == ds.version + 1
+
+
+def test_drop_missing_column_raises_value_error(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(2)}), tmp_path, max_rows_per_file=1)
+    message = "^Column missing does not exist in the dataset$"
+    with pytest.raises(ValueError, match=message):
+        ds.drop_columns(["missing"])
+
+
+def test_alter_missing_column_raises_os_error(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": range(2)}), tmp_path, max_rows_per_file=1)
+    message = 'Invalid user input: Column "missing" does not exist in the dataset'
+    with pytest.raises(OSError, match=message) as exc_info:
+        ds.alter_columns({"path": "missing", "name": "new"})
+    assert type(exc_info.value) is OSError
 
 
 def test_query_after_merge(tmp_path):
@@ -761,6 +1111,418 @@ def test_alter_columns_representable_downcast(tmp_path: Path, values, data_type)
 
     expected = values.cast(data_type, safe=False)
     assert dataset.to_table()["x"].combine_chunks() == expected
+
+
+def _add_list_child(dataset, source, new_child, batch_size=None):
+    if source == "reader":
+        reader = pa.table({"s": new_child}).to_reader()
+        dataset.add_columns(reader, batch_size=batch_size)
+        return
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("s", new_child.type)]))
+    def child(batch):
+        return pa.record_batch([new_child.take(batch["id"])], ["s"])
+
+    if source == "udf":
+        dataset.add_columns(child, batch_size=batch_size)
+    else:
+        fragment = dataset.get_fragments()[0]
+        merged, schema = fragment.merge_columns(child, batch_size=batch_size)
+        operation = lance.LanceOperation.Merge([merged], schema)
+        lance.LanceDataset.commit(dataset.uri, operation, read_version=dataset.version)
+
+
+# A batch of one row has the stored null list on its own. A read merges such a
+# batch whatever the new list holds, so the answer must not depend on the batches.
+@pytest.mark.parametrize("batch_size", [None, 1, 2])
+@pytest.mark.parametrize("source", ["reader", "udf", "fragments"])
+@pytest.mark.parametrize(
+    "new_lists",
+    [
+        pytest.param([[{"z": 1}], [{"z": 2}, {"z": 9}], None, []], id="one_longer"),
+        pytest.param([[{"z": 1}, {"z": 9}], [], None, []], id="shifted"),
+        pytest.param([[{"z": 1}], [{"z": 2}], [{"z": 9}], []], id="stored_null"),
+    ],
+)
+def test_add_columns_rejects_list_child_with_other_lengths(
+    tmp_path, source, new_lists, batch_size
+):
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    data_files = sorted(os.listdir(tmp_path / "data"))
+    new_child = pa.array(new_lists, pa.list_(pa.struct([("z", pa.int64())])))
+
+    with pytest.raises(
+        (OSError, ValueError),
+        match="column `s` do not line up with the lists stored in fragment 0",
+    ):
+        _add_list_child(dataset, source, new_child, batch_size)
+
+    # Nothing was committed, the rejected file is gone and the table still reads.
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert sorted(os.listdir(tmp_path / "data")) == data_files
+    assert dataset.to_table() == stored
+
+
+# One side has only null lists. A read fills its fields with nulls in the items of
+# the other side, which it cannot do for a required field.
+@pytest.mark.parametrize("batch_size", [None, 1])
+@pytest.mark.parametrize("source", ["reader", "udf", "fragments"])
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("null_side", ["stored", "new"])
+def test_add_columns_list_child_beside_null_lists(
+    tmp_path, null_side, required, source, batch_size
+):
+    def lists(name, side):
+        nullable = not (required and side == null_side)
+        child = pa.struct([pa.field(name, pa.int64(), nullable=nullable)])
+        values = [None, None] if side == null_side else [None, [{name: 1}]]
+        return pa.array(values, pa.list_(child))
+
+    stored = pa.table({"id": [0, 1], "s": lists("p", "stored")})
+    dataset = lance.write_dataset(stored, tmp_path)
+    data_files = sorted(os.listdir(tmp_path / "data"))
+    new_child = lists("z", "new")
+
+    if not required:
+        _add_list_child(dataset, source, new_child, batch_size)
+        item = {"p": None, "z": 1} if null_side == "stored" else {"p": 1, "z": None}
+        merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+        assert merged == [None, [item]]
+        return
+
+    with pytest.raises((OSError, ValueError), match="do not line up with the lists"):
+        _add_list_child(dataset, source, new_child, batch_size)
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert sorted(os.listdir(tmp_path / "data")) == data_files
+    assert dataset.to_table() == stored
+
+
+@pytest.mark.parametrize("source", ["reader", "udf"])
+def test_add_columns_rejects_list_child_in_a_later_fragment(tmp_path, source):
+    lists = [[{"p": 1}], [{"p": 2}], [{"p": 3}], [{"p": 4}]]
+    stored = pa.table({"id": [0, 1, 2, 3], "s": lists})
+    dataset = lance.write_dataset(stored, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+    data_files = sorted(os.listdir(tmp_path / "data"))
+    # The new lists line up in the first fragment and not in the second.
+    new_lists = [[{"z": 1}], [{"z": 2}], [{"z": 3}], [{"z": 4}, {"z": 9}]]
+    child_type = pa.list_(pa.struct([("z", pa.int64())]))
+    new_child = pa.array(new_lists, child_type)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("s", child_type)]))
+    def child(batch):
+        return pa.record_batch([new_child.take(batch["id"])], ["s"])
+
+    with pytest.raises(
+        OSError,
+        match="column `s` do not line up with the lists stored in fragment 1",
+    ):
+        if source == "reader":
+            dataset.add_columns(pa.table({"s": new_child}).to_reader())
+        else:
+            dataset.add_columns(child)
+
+    # Nothing was committed, and the file written for the first fragment is gone too.
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert sorted(os.listdir(tmp_path / "data")) == data_files
+    assert dataset.to_table() == stored
+
+
+@pytest.mark.parametrize("source", ["reader", "udf", "fragments"])
+def test_add_columns_list_child_with_matching_lengths(tmp_path, source):
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    # A null list and an empty list line up with each other.
+    new_lists = [[{"z": 1}], [{"z": 2}], [], None]
+    new_child = pa.array(new_lists, pa.list_(pa.struct([("z", pa.int64())])))
+
+    _add_list_child(dataset, source, new_child)
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], [], []]
+
+
+def test_add_columns_list_child_that_is_not_nullable(tmp_path):
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    required = pa.struct([pa.field("z", pa.int64(), nullable=False)])
+    new_child = pa.array([[{"z": 1}], [{"z": 2}], None, []], pa.list_(required))
+
+    _add_list_child(dataset, "reader", new_child)
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], None, []]
+
+
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_add_columns_sql_list_child(tmp_path, batch_size):
+    stored_type = pa.list_(pa.struct([("p", pa.int64())]))
+    stored = pa.table({"id": [0, 1], "s": pa.array([[{"p": 1}], None], stored_type)})
+    dataset = lance.write_dataset(stored, tmp_path)
+    one_struct = "make_array(named_struct('z', id))"
+
+    # The expression gives a list of one struct where the stored list is null.
+    with pytest.raises(
+        (OSError, ValueError),
+        match="column `s` do not line up with the lists stored in fragment 0",
+    ):
+        dataset.add_columns({"s": one_struct}, batch_size=batch_size)
+    assert lance.dataset(tmp_path).version == 1
+
+    lined_up = f"CASE WHEN id = 1 THEN NULL ELSE {one_struct} END"
+    dataset.add_columns({"s": lined_up}, batch_size=batch_size)
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [[{"p": 1, "z": 0}], None]
+
+
+def test_add_columns_list_child_from_sliced_batches(tmp_path):
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    # The four lists sit in the middle of a longer array and arrive in three batches.
+    child_type = pa.list_(pa.struct([("z", pa.int64())]))
+    padded = [[{"z": 0}, {"z": 0}], [{"z": 1}], [{"z": 2}], None, [], [{"z": 0}]]
+    new_child = pa.array(padded, child_type).slice(1, 4)
+    schema = pa.schema([pa.field("s", child_type)])
+    batches = [
+        pa.record_batch([new_child.slice(offset, length)], schema=schema)
+        for offset, length in [(0, 1), (1, 2), (3, 1)]
+    ]
+
+    dataset.add_columns(pa.RecordBatchReader.from_batches(schema, batches))
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}], None, []]
+
+
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_add_columns_checks_every_file_of_the_list(tmp_path, batch_size):
+    stored_type = pa.list_(pa.struct([("p", pa.int64())]))
+    stored = pa.table({"id": [0, 1], "s": pa.array([None, None], stored_type)})
+    dataset = lance.write_dataset(stored, tmp_path)
+
+    def child(name, lists):
+        return pa.array(lists, pa.list_(pa.struct([(name, pa.int64())])))
+
+    # Null lists line up with anything, so the first child sets the lengths.
+    first = child("q", [[{"q": 1}], [{"q": 2}]])
+    _add_list_child(dataset, "reader", first, batch_size)
+    with_q = [[{"p": None, "q": 1}], [{"p": None, "q": 2}]]
+    dataset = lance.dataset(tmp_path)
+    assert dataset.to_table()["s"].to_pylist() == with_q
+
+    # The next child has to line up with `q`, which is in the second data file.
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        longer = child("z", [[{"z": 1}], [{"z": 2}, {"z": 9}]])
+        _add_list_child(dataset, "reader", longer, batch_size)
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 2
+    assert dataset.to_table()["s"].to_pylist() == with_q
+
+
+@pytest.mark.parametrize("batch_size", [None, 1])
+def test_add_columns_list_child_counts_deleted_rows(tmp_path, batch_size):
+    # The stored list is null in the one row that is left. The deleted rows still
+    # hold lists, and a compaction merges them with the new file.
+    lists = [[{"p": 1}, {"p": 2}], None, [{"p": 3}], [{"p": 4}]]
+    dataset = lance.write_dataset(pa.table({"id": [0, 1, 2, 3], "s": lists}), tmp_path)
+    dataset.delete("id != 1")
+    child_type = pa.list_(pa.struct([("z", pa.int64())]))
+
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        _add_list_child(
+            dataset, "reader", pa.array([[{"z": 9}]], child_type), batch_size
+        )
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 2
+
+    # A null list lines up, and the table can be scanned and compacted afterwards.
+    _add_list_child(dataset, "reader", pa.array([None], child_type), batch_size)
+    dataset = lance.dataset(tmp_path)
+    assert dataset.to_table(filter="id = 1")["s"].to_pylist() == [None]
+    dataset.optimize.compact_files()
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == [None]
+
+
+@pytest.mark.parametrize(
+    "rows, deleted",
+    [
+        pytest.param(150, "id in (3, 140)", id="two_rows"),
+        pytest.param(1000, "id % 2 = 1", id="every_other_row"),
+    ],
+)
+def test_add_columns_list_child_of_a_full_dictionary_beside_deleted_rows(
+    tmp_path, rows, deleted
+):
+    # Below a list, Arrow cannot filter a dictionary that has more values than
+    # its keys can count. The check has to leave the deleted rows where they are.
+    stored = pa.array([[{"p": row}] for row in range(rows)])
+    table = pa.table({"id": list(range(rows)), "s": stored})
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.delete(deleted)
+    live = dataset.to_table(columns=["id"])["id"].to_pylist()
+
+    keys = pa.array([row % 100 for row in live], pa.int8())
+    words = pa.array([f"v{word}" for word in range(130)])
+    values = pa.DictionaryArray.from_arrays(keys, words)
+    items = pa.StructArray.from_arrays([values], ["z"])
+    offsets = pa.array(range(len(live) + 1), pa.int32())
+    _add_list_child(dataset, "reader", pa.ListArray.from_arrays(offsets, items))
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 3
+    expected = [[{"p": row, "z": f"v{row % 100}"}] for row in live]
+    assert dataset.to_table()["s"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "new_lists",
+    [
+        pytest.param([[[{"z": 1}, {"z": 9}], [{"z": 2}]], [[{"z": 3}]]], id="inner"),
+        pytest.param([[[{"z": 1}]], [[{"z": 2}], [{"z": 3}]]], id="outer"),
+    ],
+)
+def test_add_columns_rejects_nested_list_child_with_other_lengths(tmp_path, new_lists):
+    def nested(name):
+        return pa.list_(pa.list_(pa.struct([(name, pa.int64())])))
+
+    stored_lists = [[[{"p": 1}], [{"p": 2}]], [[{"p": 3}]]]
+    stored = pa.table({"id": [0, 1], "s": pa.array(stored_lists, nested("p"))})
+    dataset = lance.write_dataset(stored, tmp_path)
+
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        _add_list_child(dataset, "reader", pa.array(new_lists, nested("z")))
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert dataset.to_table() == stored
+
+
+@pytest.mark.parametrize("container", ["large_list", "in_struct"])
+def test_add_columns_rejects_list_child_in_another_container(tmp_path, container):
+    def column(name, lists):
+        item = pa.struct([(name, pa.int64())])
+        if container == "large_list":
+            return pa.array(lists, pa.large_list(item))
+        # The list is a field of a struct column.
+        in_struct = pa.struct([("l", pa.list_(item))])
+        return pa.array([{"l": row} for row in lists], in_struct)
+
+    stored = pa.table({"id": [0, 1], "s": column("p", [[{"p": 1}], [{"p": 2}]])})
+    dataset = lance.write_dataset(stored, tmp_path)
+
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        longer = column("z", [[{"z": 1}], [{"z": 2}, {"z": 9}]])
+        _add_list_child(dataset, "reader", longer)
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert dataset.to_table() == stored
+
+    _add_list_child(dataset, "reader", column("z", [[{"z": 1}], [{"z": 2}]]))
+
+    merged = [[{"p": 1, "z": 1}], [{"p": 2, "z": 2}]]
+    if container == "in_struct":
+        merged = [{"l": row} for row in merged]
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == merged
+
+
+@pytest.mark.parametrize(
+    "child, value, read_back",
+    [
+        pytest.param(
+            pa.field(
+                "z",
+                pa.struct([("data", pa.large_binary()), ("uri", pa.utf8())]),
+                metadata={"ARROW:extension:name": "lance.blob.v2"},
+            ),
+            {"data": b"xyz", "uri": None},
+            3,
+            id="blob_v2",
+        ),
+        pytest.param(
+            pa.field("z", pa.large_binary(), metadata={"lance-encoding:blob": "true"}),
+            b"xyz",
+            3,
+            id="legacy_blob",
+        ),
+        pytest.param(
+            pa.field("z", pa.utf8(), metadata={"ARROW:extension:name": "arrow.json"}),
+            '{"a":1}',
+            '{"a":1}',
+            id="json",
+        ),
+        pytest.param(
+            pa.field("z", pa.dictionary(pa.int8(), pa.utf8())),
+            "abc",
+            "abc",
+            id="dictionary",
+        ),
+        pytest.param(pa.field("z", pa.string_view()), "abc", "abc", id="string_view"),
+        pytest.param(
+            pa.field("z", pa.list_(pa.float32(), 2)),
+            [1.0, 2.0],
+            [1.0, 2.0],
+            id="fixed_size_list",
+        ),
+        pytest.param(
+            pa.field(
+                "z",
+                pa.struct([("a", pa.int64()), ("b", pa.int32())]),
+                metadata={"lance-encoding:packed": "true"},
+            ),
+            {"a": 1, "b": 2},
+            {"a": 1, "b": 2},
+            id="packed_struct",
+        ),
+        pytest.param(
+            pa.field("z", pa.map_(pa.utf8(), pa.int64())),
+            [("k", 1)],
+            [("k", 1)],
+            id="map",
+        ),
+    ],
+)
+def test_add_columns_list_child_kept_in_another_form(tmp_path, child, value, read_back):
+    # These children are stored or read in another form than they are written in.
+    # The check has to read them the way a scan does, or it would refuse them all.
+    stored = pa.table({"id": [0, 1, 2, 3], "s": [[{"p": 1}], [{"p": 2}], None, []]})
+    dataset = lance.write_dataset(stored, tmp_path)
+    child_type = pa.list_(pa.struct([child]))
+    item = {"z": value}
+
+    with pytest.raises(OSError, match="column `s` do not line up with the lists"):
+        longer = pa.array([[item], [item, item], None, []], child_type)
+        _add_list_child(dataset, "reader", longer)
+    assert lance.dataset(tmp_path).version == 1
+
+    _add_list_child(dataset, "reader", pa.array([[item], [item], None, []], child_type))
+
+    def seen(item):
+        # A blob reads back as its description.
+        z = item["z"]
+        return item["p"], z["size"] if isinstance(z, dict) and "size" in z else z
+
+    def rows(table):
+        lists = table.sort_by("id")["s"].to_pylist()
+        return [row and [seen(item) for item in row] for row in lists]
+
+    merged = [[(1, read_back)], [(2, read_back)], None, []]
+    dataset = lance.dataset(tmp_path)
+    assert rows(dataset.to_table()) == merged
+
+    # The merged column reads the same through a filter, and after a compaction
+    # that rewrites the two data files into one.
+    assert rows(dataset.to_table(filter="id > 0")) == merged[1:]
+    dataset.delete("id = 0")
+    dataset.optimize.compact_files()
+    (fragment,) = dataset.get_fragments()
+    assert len(fragment.data_files()) == 1
+    assert rows(dataset.to_table()) == merged[1:]
 
 
 def test_merge_columns(tmp_path: Path):

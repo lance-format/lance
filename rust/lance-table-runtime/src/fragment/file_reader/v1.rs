@@ -119,19 +119,24 @@ impl FragmentReadContext {
                 data_file.path
             ))
         })?;
-        let (object_store, path) = self
+        let (storage, path) = self
             .storage()
             .resolve_data_file_location(data_file, self.base_paths())
             .await?;
         let field_id_offset = Self::get_field_id_offset(data_file);
         let reader = V1FileReader::try_new_with_fragment_id(
-            &object_store,
+            &storage,
             &path,
             full_schema.clone(),
             fragment_id,
             field_id_offset as i32,
             *max_field_id,
-            Some(&self.storage().metadata_cache.file_metadata_cache(&path)),
+            Some(
+                &self
+                    .storage()
+                    .metadata_cache
+                    .data_file_metadata_cache(&storage.store_prefix, &path),
+            ),
         )
         .await?;
         let initialized_schema = reader.schema().project_by_schema(

@@ -6,10 +6,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::{ManifestLocation, PrefetchedManifestTail};
-use object_store::path::Path;
 use tokio::sync::OnceCell;
 
 #[derive(Eq, Hash, PartialEq)]
@@ -65,7 +65,7 @@ impl Drop for PendingLoad<'_> {
 impl ManifestLoads {
     pub async fn load<Fut: Future<Output = Result<LoadedManifest>>>(
         &self,
-        store: &ObjectStore,
+        store: &Storage,
         location: &ManifestLocation,
         uri: &str,
         tail: Option<&PrefetchedManifestTail>,
@@ -137,7 +137,7 @@ mod tests {
     async fn concurrent_callers_share_success_until_last_caller_leaves() {
         let loads = ManifestLoads::default();
         let uri = "memory://";
-        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let (store, _) = Storage::from_uri(uri).await.unwrap();
         let fixture = fixture();
         let location = &fixture.location;
         let (send, receive) = oneshot::channel();
@@ -174,7 +174,7 @@ mod tests {
     async fn unresolved_generation_opens_from_storage() {
         let session = crate::TableSession::default();
         let uri = "memory://";
-        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let (store, _) = Storage::from_uri(uri).await.unwrap();
         let mut fixture = fixture();
         fixture.location.e_tag = None;
         fixture.location.size = None;
@@ -212,7 +212,7 @@ mod tests {
     async fn waiter_takes_over_cancelled_load() {
         let loads = ManifestLoads::default();
         let uri = "memory://";
-        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let (store, _) = Storage::from_uri(uri).await.unwrap();
         let fixture = fixture();
         let location = &fixture.location;
         let mut first = Box::pin(loads.load(&store, location, uri, None, pending));
@@ -231,7 +231,7 @@ mod tests {
     async fn each_failed_caller_gets_its_own_error_variant() {
         let loads = ManifestLoads::default();
         let uri = "memory://";
-        let (store, _) = ObjectStore::from_uri(uri).await.unwrap();
+        let (store, _) = Storage::from_uri(uri).await.unwrap();
         let fixture = fixture();
         let location = &fixture.location;
         let (send, receive) = oneshot::channel();

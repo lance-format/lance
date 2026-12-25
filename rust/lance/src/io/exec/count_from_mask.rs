@@ -294,7 +294,7 @@ impl CountFromMaskExec {
             .filter(|f| fragments_covered.contains(f.id() as u32));
         let counts = stream::iter(frags)
             .map(|f| async move { f.count_rows(None).await })
-            .buffer_unordered(dataset.table_state.object_store.as_ref().io_parallelism())
+            .buffer_unordered(dataset.table_state.storage.as_ref().io_parallelism())
             .try_collect::<Vec<_>>()
             .await?;
         Ok(counts.iter().sum::<usize>() as i64)
@@ -443,7 +443,7 @@ impl CountFromMaskExec {
             .collect();
         let safe_metadata = dataset.manifest.writer_version.is_some()
             && dataset.fragment_bitmap().len() == dataset.fragments().len() as u64;
-        let io_parallelism = dataset.table_state.object_store.as_ref().io_parallelism();
+        let io_parallelism = dataset.table_state.storage.as_ref().io_parallelism();
 
         let mut work = Vec::with_capacity(fragments_covered.len() as usize);
         for frag_id in fragments_covered.iter() {
@@ -1075,7 +1075,7 @@ mod tests {
     ) {
         use crate::dataset::{ReadParams, WriteParams, builder::DatasetBuilder};
         use datafusion::datasource::memory::MemorySourceConfig;
-        use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+        use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
 
         let tmp = TempStrDir::default();
         let path = tmp.as_str();
@@ -1157,8 +1157,8 @@ mod tests {
         let cold = Arc::new(
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(io.clone()),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -1265,7 +1265,7 @@ mod tests {
             INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
         };
         use crate::dataset::{ReadParams, WriteParams, builder::DatasetBuilder};
-        use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+        use lance_io::{storage::StorageParams, utils::tracking_store::IOTracker};
         use lance_table::format::RowIdMeta;
 
         let tmp = TempStrDir::default();
@@ -1328,8 +1328,8 @@ mod tests {
         let cold = Arc::new(
             DatasetBuilder::from_uri(&uri)
                 .with_read_params(ReadParams {
-                    store_options: Some(ObjectStoreParams {
-                        object_store_wrapper: Some(io.clone()),
+                    store_params: Some(StorageParams {
+                        backend_wrappers: vec![io.clone()],
                         ..Default::default()
                     }),
                     ..Default::default()

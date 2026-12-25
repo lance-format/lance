@@ -295,7 +295,7 @@ async fn resident_fast_skips_plane_one_body_and_forced_whole_hits_seeded_tier(
             force_whole,
             ..Default::default()
         });
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         store.io_stats_incremental();
         let (result, accesses) = EX_ACCESSES
             .scope(Mutex::default(), async {
@@ -379,7 +379,7 @@ async fn resident_fast_views_survive_cache_eviction_and_controlled_drop() {
     assert_eq!(native.entry_columns(), EntryColumns::Codes);
     assert_eq!(native.resident_attach(), ResidentAttach::Share);
     let file = aux_file_key(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.indice_files_dir(&metadata[0]).unwrap(),
         &uuid,
     );

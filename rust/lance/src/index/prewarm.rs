@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::{StreamExt, TryStreamExt};
 use lance_core::cache::{CachePrewarmPolicy, InternalCacheKey};
 use lance_index::{
     FtsPrewarmDiagnostics, FtsPrewarmOptions, FtsPrewarmResult, FtsPrewarmSegmentStatus, Index,
@@ -18,7 +19,7 @@ use uuid::Uuid;
 
 use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::OpenPurpose;
-use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
+use crate::index::loading::{DatasetIndexInternalExt, VectorOpenSchedulers, load_all_indices};
 use crate::index::scalar;
 use crate::index::segment::segment_has_vector_details;
 use crate::{Dataset, Error, Result};
@@ -79,18 +80,28 @@ impl Dataset {
             protected_segments,
         };
         let needs_legacy_fallback = Box::pin(self.index_cache.with_scoped_prewarm(policy, async {
-            let mut opened = Vec::with_capacity(indices.len());
-            for segment in &indices {
-                opened.push(
-                    self.open_vector_index_from_metadata_with_purpose(
-                        name,
-                        segment,
-                        &NoOpMetricsCollector,
-                        OpenPurpose::Query,
-                    )
-                    .await?,
-                );
-            }
+            // Keep all concurrent futures on this task so `ScopedPrewarm`'s
+            // `tokio::task_local!` stays active for every segment open.
+            // Share one `ScanScheduler` per resolved `Storage` so parallel
+            // segment opens stay within the store's `io_parallelism` budget.
+            let concurrency = self
+                .table_state
+                .storage
+                .io_parallelism()
+                .clamp(1, indices.len());
+            let open_schedulers = VectorOpenSchedulers::default();
+            let opened: Vec<_> = futures::stream::iter(indices.iter().map(|segment| {
+                self.open_vector_index_from_metadata_with_purpose_and_schedulers(
+                    name,
+                    segment,
+                    &NoOpMetricsCollector,
+                    OpenPurpose::Query,
+                    Some(&open_schedulers),
+                )
+            }))
+            .buffered(concurrency)
+            .try_collect()
+            .await?;
             if opened.iter().all(|index| !index.supports_scoped_prewarm()) {
                 return Ok(true);
             }
@@ -99,6 +110,9 @@ impl Dataset {
                     "index {name:?} at version {version} mixes scoped prewarm and legacy segments"
                 )));
             }
+            // Prewarm segments sequentially: each segment already overlaps its
+            // own I/O windows, and overlapping segments multiplies pre-admission
+            // decoded-window memory before cache admission checks run.
             for index in &opened {
                 index.prewarm().await?;
             }
@@ -123,7 +137,7 @@ impl Dataset {
         let state = &self.table_state;
         let latest = match state
             .commit_handler
-            .resolve_latest_location(&state.base, &state.object_store)
+            .resolve_latest_location(&state.base, &state.storage)
             .await
         {
             Ok(latest) => latest,

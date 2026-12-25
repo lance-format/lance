@@ -293,7 +293,7 @@ mod tests {
     use lance_core::utils::tempfile::{TempObjFile, TempStrDir};
     use lance_index::IndexType;
     use lance_index::metrics::NoOpMetricsCollector;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_linalg::distance::MetricType;
     use lance_testing::datagen::generate_random_array;
 
@@ -307,8 +307,8 @@ mod tests {
         let flat_row_id = UInt64Array::from_iter_values([13]);
 
         let path = TempObjFile::default();
-        let object_store = ObjectStore::local();
-        let mut writer = object_store.create(&path).await.unwrap();
+        let storage = Storage::local();
+        let mut writer = storage.create(&path).await.unwrap();
         write_pq_partition_payload(
             writer.as_mut(),
             &[&codes as &dyn Array, &flat_codes as &dyn Array],
@@ -318,7 +318,7 @@ mod tests {
         .unwrap();
         Writer::shutdown(&mut writer).await.unwrap();
 
-        let reader = object_store.open(&path).await.unwrap();
+        let reader = storage.open(&path).await.unwrap();
         let bytes = reader.get_range_u64(0..30).await.unwrap();
         let mut expected = vec![2, 3, 4, 5, 7, 8];
         expected.extend_from_slice(&11_u64.to_le_bytes());

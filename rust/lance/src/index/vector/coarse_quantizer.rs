@@ -4,10 +4,11 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type, Int8Type, UInt8Type};
 use arrow_array::{Array, FixedSizeListArray};
-use lance_index::pb::VectorIndexDetails;
+use lance_index::pb::{CoarseRoutingIdentity, VectorIndexDetails};
 use lance_index::vector::ivf::storage::IvfModel;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::IndexMetadata;
+use uuid::Uuid;
 
 use crate::{Error, Result};
 
@@ -46,19 +47,28 @@ impl CoarseQuantizerFingerprint {
             .as_ref()?
             .to_msg::<VectorIndexDetails>()
             .ok()?;
-        let bytes: [u8; FINGERPRINT_SIZE] =
-            details.coarse_quantizer_fingerprint?.try_into().ok()?;
-        Some(Self(bytes))
+
+        let identity = details.coarse_routing_identity?;
+        // Older writers may copy opaque details when replacing a segment.
+        if identity.segment_uuid.as_slice() != index.uuid.as_bytes() {
+            return None;
+        }
+        Some(Self(identity.fingerprint.try_into().ok()?))
     }
 
-    pub fn to_bytes(self) -> Vec<u8> {
-        self.0.to_vec()
+    /// Bind the final model to its physical segment without changing the grouping key.
+    pub fn bind(self, segment_uuid: Uuid) -> CoarseRoutingIdentity {
+        CoarseRoutingIdentity {
+            segment_uuid: segment_uuid.as_bytes().to_vec(),
+            fingerprint: self.0.to_vec(),
+        }
     }
 }
 
 /// Replace the persisted identity while preserving all other vector details.
 pub fn with_fingerprint(
     details: Option<&prost_types::Any>,
+    segment_uuid: Uuid,
     fingerprint: Option<CoarseQuantizerFingerprint>,
 ) -> Result<prost_types::Any> {
     let mut details = match details {
@@ -69,7 +79,7 @@ pub fn with_fingerprint(
         })?,
         None => VectorIndexDetails::default(),
     };
-    details.coarse_quantizer_fingerprint = fingerprint.map(CoarseQuantizerFingerprint::to_bytes);
+    details.coarse_routing_identity = fingerprint.map(|fp| fp.bind(segment_uuid));
     prost_types::Any::from_msg(&details).map_err(|error| {
         Error::index(format!(
             "Failed to encode VectorIndexDetails with coarse quantizer fingerprint: {error}"
@@ -137,8 +147,7 @@ mod tests {
 
     use arrow_array::{Float32Array, Float64Array};
     use lance_arrow::FixedSizeListArrayExt;
-    use lance_index::pb::VectorIndexDetails;
-    use uuid::Uuid;
+    use prost::Message;
 
     use super::*;
 
@@ -205,16 +214,18 @@ mod tests {
     #[test]
     fn fingerprint_update_preserves_details() {
         let fp = CoarseQuantizerFingerprint([1; FINGERPRINT_SIZE]);
-        let mut details = with_fingerprint(None, Some(fp))
+        let uuid = Uuid::new_v4();
+        let mut details = with_fingerprint(None, uuid, Some(fp))
             .unwrap()
             .to_msg::<VectorIndexDetails>()
             .unwrap();
-        assert_eq!(details.coarse_quantizer_fingerprint, Some(fp.to_bytes()));
+        assert_eq!(details.coarse_routing_identity, Some(fp.bind(uuid)));
+        assert_eq!(details.encoded_len(), 54);
         details.target_partition_size = 4096;
         let encoded = prost_types::Any::from_msg(&details).unwrap();
-        details.coarse_quantizer_fingerprint = None;
+        details.coarse_routing_identity = None;
         assert_eq!(
-            with_fingerprint(Some(&encoded), None)
+            with_fingerprint(Some(&encoded), uuid, None)
                 .unwrap()
                 .to_msg::<VectorIndexDetails>()
                 .unwrap(),
@@ -224,13 +235,14 @@ mod tests {
 
     #[test]
     fn metadata_decoder_fails_closed() {
-        fn metadata(fingerprint: Option<Vec<u8>>) -> IndexMetadata {
+        let uuid = Uuid::new_v4();
+        let metadata = |coarse_routing_identity| {
             let details = VectorIndexDetails {
-                coarse_quantizer_fingerprint: fingerprint,
+                coarse_routing_identity,
                 ..Default::default()
             };
             IndexMetadata {
-                uuid: Uuid::new_v4(),
+                uuid,
                 name: "vector_idx".to_string(),
                 fields: vec![0],
                 covering_fields: vec![],
@@ -246,15 +258,30 @@ mod tests {
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
             }
-        }
+        };
 
-        assert!(CoarseQuantizerFingerprint::from_metadata(&metadata(None)).is_none());
-        assert!(CoarseQuantizerFingerprint::from_metadata(&metadata(Some(vec![1; 31]))).is_none());
-        assert!(CoarseQuantizerFingerprint::from_metadata(&metadata(Some(vec![1; 32]))).is_some());
+        let fp = CoarseQuantizerFingerprint([1; FINGERPRINT_SIZE]);
+        let valid = fp.bind(uuid);
+        let mut short_uuid = valid.clone();
+        short_uuid.segment_uuid.pop();
+        let mut short_digest = valid.clone();
+        short_digest.fingerprint.pop();
+        for identity in [
+            None,
+            Some(short_uuid),
+            Some(short_digest),
+            Some(fp.bind(Uuid::new_v4())),
+        ] {
+            assert!(CoarseQuantizerFingerprint::from_metadata(&metadata(identity)).is_none());
+        }
+        assert_eq!(
+            CoarseQuantizerFingerprint::from_metadata(&metadata(Some(valid))),
+            Some(fp)
+        );
 
         let mut malformed = metadata(None);
         malformed.index_details = Some(Arc::new(prost_types::Any {
-            type_url: "type.googleapis.com/lance.index.VectorIndexDetails".to_string(),
+            type_url: "type.googleapis.com/lance.index.pb.VectorIndexDetails".to_string(),
             value: vec![0xff],
         }));
         assert!(CoarseQuantizerFingerprint::from_metadata(&malformed).is_none());

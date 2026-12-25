@@ -3,6 +3,7 @@
 
 mod folded_match;
 mod leaf_prepare;
+mod reqopt_bulk;
 mod should_maxscore;
 
 use std::cell::RefCell;
@@ -298,13 +299,20 @@ pub(super) fn residual_competitive_score_floor(
     Some(next_up(f32::from_bits(lower_bits)))
 }
 
+#[cold]
+#[inline(never)]
+fn non_finite_score_error(score: f32, context: &str) -> Error {
+    Error::invalid_input(format!(
+        "{context} produced a non-finite FTS score: {score}"
+    ))
+}
+
+#[inline]
 pub(super) fn checked_score(score: f32, context: &str) -> Result<f32> {
     if score.is_finite() {
         Ok(score)
     } else {
-        Err(Error::invalid_input(format!(
-            "{context} produced a non-finite FTS score: {score}"
-        )))
+        Err(non_finite_score_error(score, context))
     }
 }
 
@@ -957,6 +965,9 @@ pub(super) struct MaterializedScorer {
     block_bounds: Box<[ScoreBounds]>,
     global_score_upper_bound: f32,
     index: Option<usize>,
+    /// Keeps `index == None` after the last row distinct from the initial state,
+    /// so later calls cannot restart from the first row.
+    exhausted: bool,
     shallow: Option<ShallowRange>,
     min_competitive_score: f32,
     scores_non_negative: bool,
@@ -990,6 +1001,7 @@ impl MaterializedScorer {
             block_bounds,
             global_score_upper_bound,
             index: None,
+            exhausted: false,
             shallow: None,
             min_competitive_score: f32::NEG_INFINITY,
             scores_non_negative,
@@ -1082,6 +1094,7 @@ impl MaterializedScorer {
             return Ok(Some(self.rows[index].row_id));
         }
         self.index = None;
+        self.exhausted = true;
         self.shallow = None;
         Ok(None)
     }
@@ -1093,10 +1106,16 @@ impl ComposableScorer for MaterializedScorer {
     }
 
     fn next(&mut self) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         self.position_at(self.index.map_or(0, |index| index + 1))
     }
 
     fn advance(&mut self, target: u64) -> Result<Option<u64>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         if self.doc().is_some_and(|doc| doc >= target) {
             return Ok(self.doc());
         }
@@ -1992,12 +2011,17 @@ impl ComposableScorer for RowAddressMergeScorer<'_> {
 #[derive(Debug)]
 pub(super) struct CompetitiveScore {
     bits: AtomicU32,
+    // Carry the query's test observer across the CPU worker boundary.
+    #[cfg(test)]
+    reqopt_dispatch_observer: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Default for CompetitiveScore {
     fn default() -> Self {
         Self {
             bits: AtomicU32::new(f32::NEG_INFINITY.to_bits()),
+            #[cfg(test)]
+            reqopt_dispatch_observer: reqopt_bulk::DISPATCH_OBSERVER.try_with(Arc::clone).ok(),
         }
     }
 }
@@ -2201,6 +2225,17 @@ impl<K: Copy + Ord> TopKCollector<K> {
         }
     }
 
+    #[inline]
+    fn reserve_for_cost(&mut self, cost: usize) {
+        let capacity_limit = match self.tie_handling {
+            TieHandling::ResolveByKey => self.limit,
+            TieHandling::RetainScoreFloor { max_buffered } => max_buffered,
+        };
+        let expected = cost.min(capacity_limit);
+        self.heap
+            .reserve(expected.saturating_sub(self.heap.capacity()));
+    }
+
     pub(super) fn collect_mapped(
         &mut self,
         scorer: &mut dyn ComposableScorer,
@@ -2217,13 +2252,7 @@ impl<K: Copy + Ord> TopKCollector<K> {
         if self.limit == 0 {
             return Ok(CollectionStatus::Complete);
         }
-        let capacity_limit = match self.tie_handling {
-            TieHandling::ResolveByKey => self.limit,
-            TieHandling::RetainScoreFloor { max_buffered } => max_buffered,
-        };
-        let expected = scorer.cost().min(capacity_limit);
-        self.heap
-            .reserve(expected.saturating_sub(self.heap.capacity()));
+        self.reserve_for_cost(scorer.cost());
 
         let mut last_min_score = self.competitive_score.get();
         scorer.set_min_competitive_score(last_min_score)?;
@@ -4303,6 +4332,25 @@ impl PreparedFtsGlobalStatistics {
     }
 }
 
+#[doc(hidden)]
+pub use leaf_prepare::{
+    FtsGlobalStatisticsAccumulator, FtsGlobalStatisticsSegmentPlan, SegmentStatsDelta,
+};
+
+/// Validate that a query can be prepared for global FTS statistics before
+/// opening any physical index segments.
+#[doc(hidden)]
+pub fn validate_fts_global_statistics_query(query: &FtsQuery) -> Result<()> {
+    let mut leaf_queries = Vec::new();
+    collect_leaf_queries(query, &mut leaf_queries)?;
+    if leaf_queries.is_empty() {
+        return Err(Error::invalid_input(
+            "FTS query must contain at least one scoring leaf",
+        ));
+    }
+    Ok(())
+}
+
 /// Prepare every scoring leaf and one corpus-wide BM25 scorer for a
 /// one-column FTS query.
 ///
@@ -4645,6 +4693,7 @@ struct OverflowedCompoundPartition {
 }
 
 fn collect_partition_with_documents<D, K>(
+    bulk_plan: Option<(reqopt_bulk::Eligible, usize)>,
     documents: &D,
     leaves: Vec<LoadedLeaf>,
     plan: &CompoundScorerPlan,
@@ -4656,6 +4705,9 @@ where
     D: WandDocuments + Sync,
     K: Copy + Ord,
 {
+    if let Some(plan) = bulk_plan {
+        return reqopt_bulk::collect(documents, leaves, plan, metrics, collector, map_document);
+    }
     let mut leaf_scorers = leaves
         .into_iter()
         .map(|leaf| {
@@ -4697,6 +4749,7 @@ fn collect_single_partition(
     metrics: &dyn MetricsCollector,
     limit: usize,
     competitive_score: Arc<CompetitiveScore>,
+    bulk: Option<reqopt_bulk::Eligible>,
 ) -> Result<SinglePartitionOutcome> {
     let LoadedPartition {
         segment_ordinal,
@@ -4712,6 +4765,7 @@ fn collect_single_partition(
                 TopKCollector::with_competitive_score(limit, competitive_score);
             let documents = LegacyWandDocuments::new(docs.as_ref(), mask);
             let status = collect_partition_with_documents(
+                None,
                 &documents,
                 leaves,
                 plan,
@@ -4731,10 +4785,14 @@ fn collect_single_partition(
             projection,
         } => {
             let documents = ModernWandDocuments::filtered(lengths.as_ref(), &visibility);
+            let bulk_plan = bulk
+                .filter(|_| visibility.is_all())
+                .and_then(|plan| plan.partition(&leaves));
             if let Some(projection) = projection {
                 let mut local_collector =
                     TopKCollector::with_competitive_score(limit, competitive_score);
                 let status = collect_partition_with_documents(
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -4764,6 +4822,7 @@ fn collect_single_partition(
                 let mut local_collector =
                     TopKCollector::retaining_score_floor(limit, competitive_score, max_buffered);
                 let status = collect_partition_with_documents(
+                    bulk_plan,
                     &documents,
                     leaves,
                     plan,
@@ -4814,6 +4873,7 @@ fn collect_stable_partition(
     let rank = |stored| Ok(stable_row_id(stored)?.map(|id| (id, stored)));
     let status = match partition.documents {
         LoadedDocuments::Legacy(docs) => collect_partition_with_documents(
+            None,
             &LegacyWandDocuments::new(docs.as_ref(), mask),
             partition.leaves,
             plan,
@@ -4831,6 +4891,7 @@ fn collect_stable_partition(
                 Error::internal("compound FTS stable row ordering requires an address projection")
             })?;
             collect_partition_with_documents(
+                None,
                 &ModernWandDocuments::filtered(lengths.as_ref(), &visibility),
                 partition.leaves,
                 plan,
@@ -5229,6 +5290,12 @@ pub(super) async fn compound_search_with_scorer_plan(
         prepared_leaves,
     )
     .await?;
+    let bulk = if params.limit.is_some() && initial_score_floor.is_none() && stable_order.is_none()
+    {
+        reqopt_bulk::query_eligibility(query, &leaves)
+    } else {
+        None
+    };
     prefilter.wait_for_ready().await?;
     let mask = prefilter.mask();
     let competitive_score = Arc::new(CompetitiveScore::default());
@@ -5295,6 +5362,7 @@ pub(super) async fn compound_search_with_scorer_plan(
                             cpu_metrics.as_ref(),
                             cpu_limit,
                             shared_score.clone(),
+                            bulk,
                         )
                     }
                 };
@@ -6656,6 +6724,35 @@ mod tests {
         .unwrap();
         let results = TopKCollector::new(2).collect(&mut dismax).unwrap();
         assert_eq!(results, rows(&[(1, 4.0), (2, 4.0)]));
+    }
+
+    #[test]
+    fn exhausted_nested_must_not_does_not_exclude_later_rows() {
+        // The nested MUST_NOT cancels every nested match, so the nested clause
+        // excludes nothing. It runs out while the outer scorer is on row 1.
+        let values = [(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)];
+        let nested = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![materialized(&values)],
+        )
+        .unwrap();
+        let mut boolean = BooleanScorer::try_new(
+            Vec::new(),
+            vec![materialized(&values)],
+            vec![Box::new(nested)],
+        )
+        .unwrap();
+        let results = TopKCollector::new(10).collect(&mut boolean).unwrap();
+        assert_eq!(results, rows(&values));
+    }
+
+    #[test]
+    fn materialized_scorer_stays_exhausted() {
+        let mut scorer = materialized(&[(1, 1.0), (2, 1.0)]);
+        assert_eq!(scorer.advance(3).unwrap(), None);
+        assert_eq!(scorer.next().unwrap(), None);
+        assert_eq!(scorer.advance(1).unwrap(), None);
     }
 
     #[test]
@@ -8509,5 +8606,22 @@ mod tests {
             + (bm25.query_weight("alpha") * bm25.doc_weight(1, 10)
                 + bm25.query_weight("beta") * bm25.doc_weight(1, 10));
         assert_eq!(results[0].score.to_bits(), expected_512.to_bits());
+    }
+
+    #[test]
+    fn checked_score_preserves_finite_bits_and_non_finite_error() {
+        for score in [0.0_f32, -0.0_f32, 1.25_f32, f32::MAX] {
+            let ok = checked_score(score, "unit test").unwrap();
+            assert_eq!(ok.to_bits(), score.to_bits());
+        }
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = checked_score(bad, "unit test").unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("unit test produced a non-finite FTS score: {bad}")),
+                "{err}"
+            );
+        }
     }
 }

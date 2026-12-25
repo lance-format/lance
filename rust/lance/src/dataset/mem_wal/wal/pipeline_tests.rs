@@ -21,6 +21,7 @@ use super::{
     WalTailer, WriterCursors, estimate_ipc_bytes, serialize_appender_batches,
     serialize_pipelined_appender_batches,
 };
+use crate::dataset::mem_wal::DEFAULT_BLOB_UPLOAD_DEADLINE;
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::test_util::failing_memory_store;
@@ -110,6 +111,7 @@ async fn test_double_buffer_overlaps_encode_with_held_put() {
             flush_interval: None,
             max_wal_buffer_size: batch_bytes,
             max_in_flight_puts: 1,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             memory_budget: budget.clone(),
@@ -296,6 +298,7 @@ async fn test_memory_budget_clamp_ordering_and_primary_forward_progress() {
             flush_interval: None,
             max_wal_buffer_size: b_size,
             max_in_flight_puts: 1,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             // 0-byte per-shard and 0-byte global pool: speculative encode must
@@ -517,6 +520,7 @@ async fn test_pipeline_flush_updates_wal_entry_position_before_durable() {
             flush_interval: None,
             max_wal_buffer_size: 1024,
             max_in_flight_puts: 1,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             memory_budget: WalPipelineMemoryBudget::for_double_buffer(1024, 64 * 1024),
@@ -589,6 +593,7 @@ async fn test_channel_closed_exits_cleanly() {
             flush_interval: Some(Duration::from_millis(20)),
             max_wal_buffer_size: 1024,
             max_in_flight_puts: 1,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             memory_budget: WalPipelineMemoryBudget::for_double_buffer(1024, 64 * 1024),
@@ -653,6 +658,7 @@ async fn test_external_poison_drains_queued_done_waiters() {
             flush_interval: None,
             max_wal_buffer_size: 1024,
             max_in_flight_puts: 1,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             memory_budget: WalPipelineMemoryBudget::for_double_buffer(1024, 64 * 1024),
@@ -1205,6 +1211,7 @@ async fn test_multi_shard_global_buffer_pool_bounded_and_charged() {
                 max_wal_buffer_size: 10 * 1024 * 1024,
                 memory_budget: budget.clone(),
                 max_in_flight_puts: 1,
+                blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
                 initial_next_wal_position: 1,
                 fence_position: Some(1),
             },
@@ -1507,6 +1514,7 @@ async fn test_pipelined_k4_out_of_order_completion_advances_contiguous_prefix_on
             flush_interval: None,
             max_wal_buffer_size: batch_bytes,
             max_in_flight_puts: 4,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             memory_budget: budget.clone(),
@@ -1651,6 +1659,7 @@ async fn test_pipelined_middle_slot_failure_poisons_and_never_advances_past_gap(
             flush_interval: None,
             max_wal_buffer_size: batch_bytes,
             max_in_flight_puts: 4,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: None,
             initial_next_wal_position: 1,
             memory_budget: WalPipelineMemoryBudget::with_custom_limits(
@@ -1751,17 +1760,17 @@ async fn test_crash_replay_skips_post_gap_orphan_and_multi_gap_bridges_cleanly()
     )
     .unwrap();
     let bytes1 = bytes::Bytes::from(
-        serialize_pipelined_appender_batches(&[b_pos1], epoch1, None, Some(1)).unwrap(),
+        serialize_pipelined_appender_batches(&[b_pos1], epoch1, Some(1), None).unwrap(),
     );
     let bytes4 = bytes::Bytes::from(
-        serialize_pipelined_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap(),
+        serialize_pipelined_appender_batches(&[b_orphan], epoch1, Some(1), None).unwrap(),
     );
     appender1
-        .put_encoded_at_position(1, bytes1, 1, 1, false)
+        .put_encoded_at_position(1, bytes1, 1, 1, false, None)
         .await
         .unwrap();
     appender1
-        .put_encoded_at_position(4, bytes4, 1, 2, false)
+        .put_encoded_at_position(4, bytes4, 1, 2, false, None)
         .await
         .unwrap();
 
@@ -1889,7 +1898,7 @@ async fn test_zone1_serial_skips_late_orphan_and_zone2_conflict_self_poisons() {
         serialize_appender_batches(&[make_batch(&schema, 900, 1, 16)], epoch1, None, None).unwrap(),
     );
     appender1
-        .put_encoded_at_position(3, orphan_bytes, 1, 1, false)
+        .put_encoded_at_position(3, orphan_bytes, 1, 1, false, None)
         .await
         .unwrap();
 
@@ -1919,6 +1928,7 @@ async fn test_zone1_serial_skips_late_orphan_and_zone2_conflict_self_poisons() {
             flush_interval: None,
             max_wal_buffer_size: 1024,
             max_in_flight_puts: 4,
+            blob_upload_deadline: DEFAULT_BLOB_UPLOAD_DEADLINE,
             fence_position: Some(2),
             initial_next_wal_position: 3,
             memory_budget: WalPipelineMemoryBudget::with_custom_limits(
@@ -1982,7 +1992,7 @@ async fn test_zone1_serial_skips_late_orphan_and_zone2_conflict_self_poisons() {
         serialize_appender_batches(&[make_batch(&schema, 901, 1, 16)], epoch1, None, None).unwrap(),
     );
     appender1
-        .put_encoded_at_position(6, conflict_bytes, 1, 1, false)
+        .put_encoded_at_position(6, conflict_bytes, 1, 1, false, None)
         .await
         .unwrap();
 
@@ -2124,13 +2134,13 @@ async fn test_replay_boundary_seed_fallback_when_gc_prunes_replay_after() {
         serialize_pipelined_appender_batches(
             &[make_batch(&schema, 777, 1, 16)],
             epoch1,
-            None,
             Some(2),
+            None,
         )
         .unwrap(),
     );
     appender1
-        .put_encoded_at_position(4, orphan4, 1, 1, false)
+        .put_encoded_at_position(4, orphan4, 1, 1, false, None)
         .await
         .unwrap();
 
@@ -2204,15 +2214,15 @@ async fn test_standalone_wal_appender_bridges_crash_gaps_before_append() {
     let b1 = make_batch(&schema, 0, 8, 64);
     let b3_orphan = make_batch(&schema, 100, 8, 64);
     let d1 = bytes::Bytes::from(
-        serialize_pipelined_appender_batches(&[b1], epoch1, None, Some(1)).unwrap(),
+        serialize_pipelined_appender_batches(&[b1], epoch1, Some(1), None).unwrap(),
     );
     let d3 = bytes::Bytes::from(
-        serialize_pipelined_appender_batches(&[b3_orphan], epoch1, None, Some(1)).unwrap(),
+        serialize_pipelined_appender_batches(&[b3_orphan], epoch1, Some(1), None).unwrap(),
     );
-    a1.put_encoded_at_position(1, d1, 1, 8, false)
+    a1.put_encoded_at_position(1, d1, 1, 8, false, None)
         .await
         .unwrap();
-    a1.put_encoded_at_position(3, d3, 1, 8, false)
+    a1.put_encoded_at_position(3, d3, 1, 8, false, None)
         .await
         .unwrap();
 
@@ -2271,7 +2281,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_fence_read_recovers_wit
     let schema = test_schema();
     let batch = make_batch(&schema, 1, 4, 32);
     let wal_data = bytes::Bytes::from(
-        serialize_appender_batches(&[batch], appender.writer_epoch(), None, Some(1)).unwrap(),
+        serialize_appender_batches(&[batch], appender.writer_epoch(), Some(1), None).unwrap(),
     );
 
     // First WAL PUT lands on the store but returns a transient I/O error (lost ack),
@@ -2283,7 +2293,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_fence_read_recovers_wit
 
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            appender.put_encoded_at_position(1, wal_data, 1, 4, true),
+            appender.put_encoded_at_position(1, wal_data, 1, 4, true, None),
             async {
                 read_started.await.unwrap();
                 // Fail the manifest read transiently while `check_fenced()` runs.
@@ -2320,7 +2330,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_verify_epoch_fails_clos
     let schema = test_schema();
     let batch = make_batch(&schema, 1, 4, 32);
     let wal_data = bytes::Bytes::from(
-        serialize_appender_batches(&[batch], appender.writer_epoch(), None, Some(1)).unwrap(),
+        serialize_appender_batches(&[batch], appender.writer_epoch(), Some(1), None).unwrap(),
     );
 
     // First WAL PUT is a lost ack; first `check_fenced()` succeeds, then the
@@ -2335,7 +2345,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_verify_epoch_fails_clos
 
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            appender.put_encoded_at_position(1, wal_data, 1, 4, true),
+            appender.put_encoded_at_position(1, wal_data, 1, 4, true, None),
             async {
                 // Wait until retry enters `wal_entry_matches` on `AlreadyExists`.
                 wal_get_started.await.unwrap();
@@ -2392,7 +2402,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_fence_read_poisons_with
     let schema = test_schema();
     let batch = make_batch(&schema, 1, 4, 32);
     let wal_data = bytes::Bytes::from(
-        serialize_appender_batches(&[batch], appender.writer_epoch(), None, Some(1)).unwrap(),
+        serialize_appender_batches(&[batch], appender.writer_epoch(), Some(1), None).unwrap(),
     );
 
     controls.set_lost_ack(true);
@@ -2402,7 +2412,7 @@ async fn test_put_encoded_at_position_lost_ack_transient_fence_read_poisons_with
 
     let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::join!(
-            appender.put_encoded_at_position(1, wal_data, 1, 4, true),
+            appender.put_encoded_at_position(1, wal_data, 1, 4, true, None),
             async {
                 read_started.await.unwrap();
                 resume_read.send(true).unwrap();
@@ -2507,14 +2517,14 @@ async fn test_replay_boundary_fallback_uses_maximum_surviving_epoch_not_highest_
         .unwrap();
 
     let b2 = make_batch(&schema, 10, 4, 32);
-    let p2_orphan = serialize_pipelined_appender_batches(&[b2], epoch1, None, Some(1)).unwrap();
+    let p2_orphan = serialize_pipelined_appender_batches(&[b2], epoch1, Some(1), None).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(2)), &p2_orphan)
         .await
         .unwrap();
 
     let b4 = make_batch(&schema, 20, 4, 32);
-    let p4_orphan = serialize_pipelined_appender_batches(&[b4], epoch1, None, Some(1)).unwrap();
+    let p4_orphan = serialize_pipelined_appender_batches(&[b4], epoch1, Some(1), None).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(4)), &p4_orphan)
         .await
@@ -2571,7 +2581,7 @@ async fn test_orphan_only_shard_takeover_skips_orphans_without_advancing_replay_
     let wal_dir = shard_wal_path(&base, dir_id, &shard_id);
     let b_orphan = make_batch(&schema, 1, 6, 32);
     let d_orphan =
-        serialize_pipelined_appender_batches(&[b_orphan], epoch1, None, Some(1)).unwrap();
+        serialize_pipelined_appender_batches(&[b_orphan], epoch1, Some(1), None).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(2)), &d_orphan)
         .await
@@ -2624,7 +2634,7 @@ async fn test_orphan_only_shard_takeover_skips_orphans_without_advancing_replay_
         .unwrap();
     let b_orphan_b = make_batch(&schema, 10, 4, 32);
     let d_orphan_b =
-        serialize_pipelined_appender_batches(&[b_orphan_b], e1, None, Some(1)).unwrap();
+        serialize_pipelined_appender_batches(&[b_orphan_b], e1, Some(1), None).unwrap();
     store
         .put(&wal_dir_b.clone().join(wal_entry_filename(2)), &d_orphan_b)
         .await
@@ -2789,7 +2799,7 @@ async fn test_rolling_upgrade_non_pipelined_entry_after_higher_epoch_sentinel_is
         .unwrap();
     let orphan_batch = make_batch(&schema, 1, 5, 32);
     let orphan_bytes =
-        serialize_pipelined_appender_batches(&[orphan_batch], pe1, None, Some(1)).unwrap();
+        serialize_pipelined_appender_batches(&[orphan_batch], pe1, Some(1), None).unwrap();
     store
         .put(
             &wal_dir_pipe.clone().join(wal_entry_filename(2)),
@@ -2848,7 +2858,7 @@ async fn test_custom_gc_pruned_boundary_allows_non_pipelined_replay_and_fails_cl
         .unwrap();
     let wal_dir_k1 = shard_wal_path(&base, dir_id, &shard_k1);
     let b3 = make_batch(&schema, 1, 4, 32);
-    let d3 = serialize_appender_batches(&[b3], e1, None, Some(1)).unwrap();
+    let d3 = serialize_appender_batches(&[b3], e1, Some(1), None).unwrap();
     store
         .put(&wal_dir_k1.clone().join(wal_entry_filename(3)), &d3)
         .await
@@ -2889,7 +2899,7 @@ async fn test_custom_gc_pruned_boundary_allows_non_pipelined_replay_and_fails_cl
         .unwrap();
     let wal_dir_pipe = shard_wal_path(&base, dir_id, &shard_pipe);
     let pb3 = make_batch(&schema, 1, 4, 32);
-    let pd3 = serialize_pipelined_appender_batches(&[pb3], pe1, None, Some(1)).unwrap();
+    let pd3 = serialize_pipelined_appender_batches(&[pb3], pe1, Some(1), None).unwrap();
     store
         .put(&wal_dir_pipe.clone().join(wal_entry_filename(3)), &pd3)
         .await
@@ -2934,12 +2944,12 @@ async fn test_non_pipelined_replay_does_not_read_boundary_entry() {
     // Write a boundary entry at pos=2 (`replay_after = 2`) and a non-pipelined
     // unflushed entry at pos=3 (`K = 1`).
     let b2 = make_batch(&schema, 1, 2, 32);
-    let d2 = serialize_appender_batches(&[b2], e1, None, Some(1)).unwrap();
+    let d2 = serialize_appender_batches(&[b2], e1, Some(1), None).unwrap();
     let boundary_path = wal_dir.clone().join(wal_entry_filename(2));
     store.put(&boundary_path, &d2).await.unwrap();
 
     let b3 = make_batch(&schema, 10, 4, 32);
-    let d3 = serialize_appender_batches(&[b3], e1, None, Some(2)).unwrap();
+    let d3 = serialize_appender_batches(&[b3], e1, Some(2), None).unwrap();
     store
         .put(&wal_dir.clone().join(wal_entry_filename(3)), &d3)
         .await
@@ -2950,6 +2960,8 @@ async fn test_non_pipelined_replay_does_not_read_boundary_entry() {
             version: current.next_version(),
             replay_after_wal_entry_position: 2,
             wal_entry_position_last_seen: 2,
+            // Generation 1 flushed through the boundary; pos=3 opens generation 2.
+            current_generation: 2,
             ..current.clone()
         })
         .await
@@ -2987,4 +2999,53 @@ async fn test_non_pipelined_replay_does_not_read_boundary_entry() {
         "boundary_pos=2 must not receive any GET during non-pipelined replay"
     );
     w2.close().await.unwrap();
+}
+
+/// A WAL entry that can't be durable by its Blob v2 upload deadline is never
+/// acknowledged: no attempt starts past the deadline, and one in flight times
+/// out at it. The writer poisons, since cleanup may collect the payloads. The
+/// test clock reads the Unix epoch, so a deadline of 0 has passed.
+#[tokio::test]
+async fn test_put_past_blob_upload_deadline_poisons_without_writing() {
+    for (deadline, hang) in [(0, false), (200, true)] {
+        let (store, base, controls) = failing_memory_store().await;
+        let shard_id = Uuid::new_v4();
+        let dir_id = "dir_blob_deadline";
+        let manifests = Arc::new(ShardManifestStore::new(
+            Arc::clone(&store),
+            &base,
+            dir_id,
+            shard_id,
+            2,
+        ));
+        let (epoch, _) = manifests.claim_epoch(1).await.unwrap();
+        let appender = WalAppender::with_claimed_epoch(
+            Arc::clone(&store),
+            base.clone(),
+            dir_id,
+            shard_id,
+            manifests,
+            epoch,
+            1,
+            WalRetryConfig::default(),
+        );
+        let batch = make_batch(&test_schema(), 0, 8, 64);
+        let data = bytes::Bytes::from(
+            serialize_pipelined_appender_batches(&[batch], epoch, Some(1), None).unwrap(),
+        );
+        let entry = shard_wal_path(&base, dir_id, &shard_id).join(wal_entry_filename(1));
+        // Never released: the PUT hangs until the deadline drops it.
+        let _held = hang.then(|| controls.hold_next_put(entry.clone()));
+
+        let error = appender
+            .put_encoded_at_position(1, data, 1, 8, false, Some(deadline))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.fence_reason(),
+            Some(lance_core::FenceReason::PersistenceFailure)
+        );
+        assert!(error.to_string().contains("upload deadline"), "{error}");
+        assert!(!store.exists(&entry).await.unwrap());
+    }
 }

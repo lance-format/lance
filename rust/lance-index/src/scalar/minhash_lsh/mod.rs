@@ -97,8 +97,8 @@ use crate::scalar::expression::ScalarQueryParser;
 use crate::scalar::inverted::tokenizer::InvertedIndexParams;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use crate::scalar::registry::{
-    BasicTrainer, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering, TrainingRequest,
-    VALUE_COLUMN_NAME,
+    BasicTrainer, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
+    TrainingRequest, VALUE_COLUMN_NAME, single_flight_store_bound_open,
 };
 use crate::scalar::{
     AnyQuery, BuiltinIndexType, CreatedIndex, IndexFile, IndexReader, IndexStore, IndexWriter,
@@ -873,6 +873,7 @@ impl BasicTrainer for MinHashLshIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH trainer")?;
         let request = (request as Box<dyn Any>)
             .downcast::<MinHashLshTrainingRequest>()
             .map_err(|_| {
@@ -964,6 +965,29 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
             MinHashLshIndex::load(index_store, index_details, frag_reuse_index, cache).await?
                 as Arc<dyn ScalarIndex>,
         )
+    }
+
+    async fn get_or_insert_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        load: ScalarIndexLoad<'_>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        let rebind_store = index_store.clone();
+        single_flight_store_bound_open(index_store, cache, load, |index| async move {
+            let index = index
+                .as_any()
+                .downcast_ref::<MinHashLshIndex>()
+                .ok_or_else(|| {
+                    Error::internal("cached MinHash LSH index has an unexpected type")
+                })?;
+            let index = index
+                .rebind_for_request(rebind_store.as_ref(), frag_reuse_index, cache)
+                .await?;
+            Ok(Some(Arc::new(index) as Arc<dyn ScalarIndex>))
+        })
+        .await
     }
 
     fn validate_new_segments_against_existing(
