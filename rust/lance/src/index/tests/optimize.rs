@@ -1986,7 +1986,7 @@ async fn test_optimize_trains_vector_definition_under_tagged_history() {
     assert_ne!(after[0].uuid, before[0].uuid);
     assert_eq!(
         after[0].fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     dataset.validate().await.unwrap();
 
@@ -2354,7 +2354,7 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
     assert_eq!(retained.len(), 1);
     assert!(
         retained[0]
-            .effective_fragment_bitmap(&updated.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(updated.fragment_bitmap())
             .unwrap()
             .is_empty()
     );
@@ -2366,7 +2366,7 @@ async fn test_optimize_rebuilds_dormant_vector_index_instead_of_merging_stale_ro
     assert_eq!(rebuilt.len(), 1);
     assert!(
         !rebuilt[0]
-            .effective_fragment_bitmap(&updated.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(updated.fragment_bitmap())
             .unwrap()
             .is_empty()
     );

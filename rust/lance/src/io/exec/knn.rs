@@ -5837,7 +5837,7 @@ mod tests {
             .unwrap();
         let first_index = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let first_version = dataset.manifest.version;
-        let first_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let first_fragments = dataset.fragment_bitmap().as_ref().clone();
         let field_id = dataset.schema().field("vector").unwrap().id;
 
         let second = lance_datagen::gen_batch()
@@ -5848,7 +5848,7 @@ mod tests {
             .into_reader_rows(RowCount::from(20), BatchCount::from(1));
         assert_eq!(second.schema(), first_schema);
         dataset.append(second, None).await.unwrap();
-        let appended_fragments = dataset.table_state.fragment_bitmap.as_ref() - &first_fragments;
+        let appended_fragments = dataset.fragment_bitmap().as_ref() - &first_fragments;
         let dataset = Arc::new(dataset);
         let old_segment = IndexMetadata {
             uuid: first_index[0].uuid,
@@ -6131,7 +6131,7 @@ mod tests {
         let dataset = Dataset::write(vectors(), "memory://", Some(params))
             .await
             .unwrap();
-        let first_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let first_fragments = dataset.fragment_bitmap().as_ref().clone();
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
             fields: vec![dataset.schema().field("vector").unwrap().id],
@@ -6181,7 +6181,7 @@ mod tests {
         let mut appended = (*dataset).clone();
         appended.append(vectors(), None).await.unwrap();
         let appended = Arc::new(appended);
-        let new_fragment = (appended.table_state.fragment_bitmap.as_ref() - &first_fragments)
+        let new_fragment = (appended.fragment_bitmap().as_ref() - &first_fragments)
             .iter()
             .next()
             .unwrap();

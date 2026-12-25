@@ -521,7 +521,7 @@ async fn fri_query_plan_for_listing(
         } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
             && let Some(bitmap) = &entry.fragment_bitmap
         {
-            let mut coverage = bitmap & dataset.table_state.fragment_bitmap.as_ref();
+            let mut coverage = bitmap & dataset.fragment_bitmap().as_ref();
             if let Some(removed) = fts_withdrawals.get(&source.uuid) {
                 coverage -= removed;
             }
@@ -643,7 +643,7 @@ fn direct_coverage(
     segment: &IndexMetadata,
 ) -> lance_core::Result<RoaringBitmap> {
     segment
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
         .ok_or_else(|| {
             Error::invalid_input(format!(
                 "Index '{}' segment {} is missing fragment coverage",
@@ -2687,7 +2687,7 @@ mod tests {
             } else {
                 assert_eq!(
                     segment.fragment_bitmap.as_ref().unwrap(),
-                    dataset.table_state.fragment_bitmap.as_ref()
+                    dataset.fragment_bitmap().as_ref()
                 );
             }
 

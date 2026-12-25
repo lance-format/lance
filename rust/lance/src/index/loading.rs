@@ -1246,8 +1246,7 @@ impl Dataset {
             // Only include indices with non-empty fragment bitmaps: a search needs a
             // segment that covers a fragment of the dataset.
             let has_non_empty_bitmap = index.fragment_bitmap.as_ref().is_some_and(|bitmap| {
-                !bitmap.is_empty()
-                    && !(bitmap & self.table_state.fragment_bitmap.as_ref()).is_empty()
+                !bitmap.is_empty() && !(bitmap & self.fragment_bitmap().as_ref()).is_empty()
             });
 
             // Dependencies and carried columns do not add query inputs.
