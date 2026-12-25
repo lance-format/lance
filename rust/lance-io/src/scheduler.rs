@@ -1417,11 +1417,14 @@ pub struct SchedulerConfig {
 
 impl SchedulerConfig {
     pub fn new(io_buffer_size_bytes: u64) -> Self {
+        static USE_LITE_SCHEDULER: LazyLock<Option<bool>> = LazyLock::new(|| {
+            std::env::var("LANCE_USE_LITE_SCHEDULER")
+                .ok()
+                .map(|v| str_is_truthy(v.trim()))
+        });
         Self {
             io_buffer_size_bytes,
-            use_lite_scheduler: std::env::var("LANCE_USE_LITE_SCHEDULER")
-                .ok()
-                .map(|v| str_is_truthy(v.trim())),
+            use_lite_scheduler: *USE_LITE_SCHEDULER,
         }
     }
 
