@@ -611,18 +611,30 @@ async fn test_compaction_merges_only_connected_segments(
     );
     assert_vector_index_coverage(&dataset).await;
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Quantizer {
+    Flat,
+    Sq,
+    Pq { bits: usize },
+}
+
 #[rstest]
-#[case::flat_one(false, 1, None, false)]
-#[case::flat_multi(false, 2, None, false)]
-#[case::flat_deletions(false, 2, Some("id % 3 = 0"), false)]
-#[case::flat_deleted_source(false, 2, Some("id < 128"), false)]
-#[case::sq_one(true, 1, None, false)]
-#[case::sq_multi(true, 2, Some("id % 3 = 0"), false)]
-#[case::flat_nulls(false, 2, None, true)]
-#[case::sq_nulls(true, 2, None, true)]
+#[case::flat_one(Quantizer::Flat, 1, None, false)]
+#[case::flat_multi(Quantizer::Flat, 2, None, false)]
+#[case::flat_deletions(Quantizer::Flat, 2, Some("id % 3 = 0"), false)]
+#[case::flat_deleted_source(Quantizer::Flat, 2, Some("id < 128"), false)]
+#[case::sq_one(Quantizer::Sq, 1, None, false)]
+#[case::sq_multi(Quantizer::Sq, 2, Some("id % 3 = 0"), false)]
+#[case::flat_nulls(Quantizer::Flat, 2, None, true)]
+#[case::sq_nulls(Quantizer::Sq, 2, None, true)]
+#[case::pq_one(Quantizer::Pq { bits: 8 }, 1, None, false)]
+#[case::pq_multi(Quantizer::Pq { bits: 8 }, 2, Some("id % 3 = 0"), false)]
+#[case::pq_deleted_source(Quantizer::Pq { bits: 8 }, 2, Some("id < 128"), false)]
+#[case::pq_nulls(Quantizer::Pq { bits: 8 }, 2, None, true)]
+#[case::pq_4bit(Quantizer::Pq { bits: 4 }, 2, Some("id % 3 = 0"), false)]
 #[tokio::test]
 async fn test_compaction_merges_compatible_vector_segments(
-    #[case] is_sq: bool,
+    #[case] quantizer: Quantizer,
     #[case] partitions: usize,
     #[case] deletion: Option<&str>,
     #[case] has_nulls: bool,
@@ -654,12 +666,18 @@ async fn test_compaction_merges_compatible_vector_segments(
     )
     .unwrap();
     let ivf = IvfBuildParams::try_with_centroids(partitions, Arc::new(centroids)).unwrap();
-    let params = if is_sq {
-        VectorIndexParams::with_ivf_sq_params(DistanceType::L2, ivf, SQBuildParams::default())
-    } else {
-        VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf)
+    let params = match quantizer {
+        Quantizer::Flat => VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf),
+        Quantizer::Sq => {
+            VectorIndexParams::with_ivf_sq_params(DistanceType::L2, ivf, SQBuildParams::default())
+        }
+        Quantizer::Pq { bits } => VectorIndexParams::with_ivf_pq_params(
+            DistanceType::L2,
+            ivf,
+            PQBuildParams::new(DIM as usize, bits),
+        ),
     };
-    // Copy one stored model to ensure exact SQ compatibility. Each source
+    // Copy one stored model to ensure exact quantizer compatibility. Each source
     // deliberately contains stale rows owned by the other two segments.
     let template = CreateIndexBuilder::new(&mut dataset, &["vec"], IndexType::Vector, &params)
         .name("vec_idx".to_string())
@@ -749,11 +767,12 @@ async fn test_compaction_merges_compatible_vector_segments(
     scanner.use_index(false);
     let truth = scanner.try_into_batch().await.unwrap();
     let truth = truth["id"].as_primitive::<Int32Type>().values();
-    if is_sq {
-        assert!(after.iter().filter(|id| truth.contains(id)).count() >= 5);
-    } else {
-        assert_eq!(after, before);
+    // A merge moves the codes as they are, so the answers stay the same.
+    assert_eq!(after, before);
+    if quantizer == Quantizer::Flat {
         assert_eq!(after.as_slice(), truth.as_ref());
+    } else {
+        assert!(after.iter().filter(|id| truth.contains(id)).count() >= 5);
     }
     assert_vector_index_coverage(&dataset).await;
 }
@@ -1061,8 +1080,14 @@ async fn test_commit_rejects_vector_boundary_crossing_when_remap_mode_changes() 
     );
     dataset.validate().await.unwrap();
 }
+#[rstest]
+#[case::same_codebook([0.0, 0.0], 1)]
+#[case::different_codebooks([0.0, 1.0], 0)]
 #[tokio::test]
-async fn test_compaction_preserves_pq_segment_boundaries() {
+async fn test_compaction_merges_pq_segments_with_one_codebook(
+    #[case] codebooks: [f32; 2],
+    #[case] expected_tasks: usize,
+) {
     const DIM: u32 = 16;
     let mut dataset = lance_datagen::gen_batch()
         .col("id", lance_datagen::array::step::<Int32Type>())
@@ -1079,24 +1104,24 @@ async fn test_compaction_preserves_pq_segment_boundaries() {
         DIM as i32,
     )
     .unwrap();
-    let codebook = Arc::new(Float32Array::from_iter_values(std::iter::repeat_n(
-        0.0,
-        DIM as usize * 16,
-    )));
-    let params = VectorIndexParams::with_ivf_pq_params(
-        DistanceType::L2,
-        IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
-        PQBuildParams::with_codebook(4, 4, codebook),
-    );
+    let centroids = Arc::new(centroids);
+    let params = |codebook: f32| {
+        let codebook = std::iter::repeat_n(codebook, DIM as usize * 16);
+        VectorIndexParams::with_ivf_pq_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(1, centroids.clone()).unwrap(),
+            PQBuildParams::with_codebook(4, 4, Arc::new(Float32Array::from_iter_values(codebook))),
+        )
+    };
     let mut segments = Vec::new();
     let fragment_ids = dataset
         .get_fragments()
         .iter()
         .map(|fragment| fragment.id() as u32)
         .collect::<Vec<_>>();
-    for fragment_id in fragment_ids {
+    for (fragment_id, codebook) in fragment_ids.into_iter().zip(codebooks) {
         segments.push(
-            CreateIndexBuilder::new(&mut dataset, &["vec"], IndexType::Vector, &params)
+            CreateIndexBuilder::new(&mut dataset, &["vec"], IndexType::Vector, &params(codebook))
                 .name("vec_idx".to_string())
                 .fragments(vec![fragment_id])
                 .execute_uncommitted()
@@ -1109,16 +1134,19 @@ async fn test_compaction_preserves_pq_segment_boundaries() {
         .await
         .unwrap();
 
-    let plan = plan_compaction(
-        &dataset,
-        &CompactionOptions {
-            target_rows_per_fragment: 1_000,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(plan.num_tasks(), 0);
+    let options = CompactionOptions {
+        target_rows_per_fragment: 1_000,
+        ..Default::default()
+    };
+    let conservative = plan_compaction(&dataset, &options).await.unwrap();
+    assert_eq!(conservative.num_tasks(), 0);
+    let plan = DefaultCompactionPlanner::new(options)
+        .unwrap()
+        .with_index_remapper(&DatasetIndexRemapperOptions::default())
+        .plan(&dataset)
+        .await
+        .unwrap();
+    assert_eq!(plan.num_tasks(), expected_tasks);
 }
 #[tokio::test]
 async fn test_compaction_merges_compatible_vector_segment_subset() {

@@ -67,7 +67,7 @@ use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatMetadata
 use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::storage::IvfModel;
-use lance_index::vector::pq::ProductQuantizer;
+use lance_index::vector::pq::{ProductQuantizer, storage::ProductQuantizationMetadata};
 use lance_index::vector::quantizer::{
     QuantizationType, Quantizer, QuantizerMetadata, QuantizerStorage,
 };
@@ -1692,9 +1692,12 @@ impl<Q: Quantization + 'static> IvfStateEntry for IvfIndexState<Q> {
                     (&self.metadata as &dyn Any).downcast_ref::<ScalarQuantizationMetadata>()?;
                 super::CompactionQuantizer::Scalar(meta.clone())
             }
-            QuantizationType::FlatBin | QuantizationType::Product | QuantizationType::Rabit => {
-                return None;
+            QuantizationType::Product => {
+                let meta =
+                    (&self.metadata as &dyn Any).downcast_ref::<ProductQuantizationMetadata>()?;
+                super::CompactionQuantizer::product(meta)?
             }
+            QuantizationType::FlatBin | QuantizationType::Rabit => return None,
         };
         Some(super::CompactionModelSnapshot {
             distance_type: self.distance_type,
