@@ -2717,7 +2717,7 @@ mod tests {
             Field::try_from(&ArrowField::new("values", array.data_type().clone(), true)).unwrap();
         let ctx = PrimitiveEncodeContext {
             column_idx: 0,
-            field: field.clone(),
+            field: Arc::new(field.clone()),
             encoding_metadata: Arc::new(HashMap::new()),
             is_simple_validity: true,
             has_repdef_info: true,

@@ -6675,6 +6675,7 @@ mod resource_tests {
     struct Budget {
         used: Arc<AtomicUsize>,
         encode_jobs: Arc<AtomicUsize>,
+        active_jobs: Arc<AtomicUsize>,
         stage_creations: AtomicUsize,
         limit: usize,
         refuse: Option<&'static str>,
@@ -6691,11 +6692,23 @@ mod resource_tests {
         }
     }
 
-    struct Dispatch(Box<dyn Send + Sync>);
+    struct Dispatch {
+        _lease: Box<dyn Send + Sync>,
+        active_jobs: Arc<AtomicUsize>,
+    }
+
+    struct ActiveJob(Box<Dispatch>);
+
+    impl Drop for ActiveJob {
+        fn drop(&mut self) {
+            self.0.active_jobs.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     impl PreparedSpillIo for Dispatch {
         fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
-            Ok(self.0)
+            self.active_jobs.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(ActiveJob(self)))
         }
     }
 
@@ -6731,7 +6744,10 @@ mod resource_tests {
             if stage == "create staged file" {
                 self.stage_creations.fetch_add(1, Ordering::SeqCst);
             }
-            Ok(Box::new(Dispatch(lease)))
+            Ok(Box::new(Dispatch {
+                _lease: lease,
+                active_jobs: self.active_jobs.clone(),
+            }))
         }
     }
 
@@ -6744,6 +6760,7 @@ mod resource_tests {
             Arc::new(Self {
                 used: Arc::new(AtomicUsize::new(0)),
                 encode_jobs: Arc::new(AtomicUsize::new(0)),
+                active_jobs: Arc::new(AtomicUsize::new(0)),
                 stage_creations: AtomicUsize::new(0),
                 limit,
                 refuse,
@@ -6801,6 +6818,85 @@ mod resource_tests {
         FileWriter::with_encoding_resources(&fs.storage, &fs.tmp_path, schema, version, resources)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn invocation_can_drain_encodes_with_unwritten_pages() {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let mut writer = create(
+            &fs,
+            &batch,
+            ConcreteFileVersion::V2_2,
+            EncodingResources::new(budget.clone()),
+        )
+        .await;
+        let before_batch = budget.used.load(Ordering::SeqCst);
+        let result: Result<()> = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let result = async {
+                writer
+                    .write_batch_deferred_with_resources(&batch, 1)
+                    .await?;
+                assert_eq!(budget.active_jobs.load(Ordering::SeqCst), 1);
+                Err(Error::execution("training input failed"))
+            }
+            .await;
+            // An invocation drains the dispatched work before returning its
+            // result to the caller, which still owns the undrained writer.
+            while budget.active_jobs.load(Ordering::SeqCst) != 0 {
+                tokio::task::yield_now().await;
+            }
+            result
+        })
+        .await
+        .expect("unwritten pages must not keep an encode in the active job count");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("training input failed")
+        );
+        assert!(budget.used.load(Ordering::SeqCst) > before_batch);
+        writer.abort();
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+        assert!(!fs.storage.exists(&fs.tmp_path).await.unwrap());
+    }
+
+    #[rstest]
+    #[case::stable(ConcreteFileVersion::V2_2)]
+    #[case::next(ConcreteFileVersion::V2_3)]
+    #[tokio::test]
+    async fn deferred_pages_share_field_metadata(#[case] version: ConcreteFileVersion) {
+        let fs = FsFixture::default();
+        let budget = Budget::new(None);
+        let field = Field::new("id", DataType::Int32, false)
+            .with_metadata([("payload".to_string(), "x".repeat(LEAF_METADATA_BYTES))].into());
+        let batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .unwrap();
+        let mut writer = create(&fs, &batch, version, EncodingResources::new(budget.clone())).await;
+        // Initialize the expected Arrow field before measuring deferred pages.
+        writer.write_batch_with_resources(&batch).await.unwrap();
+
+        let probe = MetadataProbe::start();
+        for _ in 0..64 {
+            writer
+                .write_batch_deferred_with_resources(&batch, 64)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            probe.peak_bytes(),
+            0,
+            "queued encodes copied field metadata"
+        );
+        drop(probe);
+
+        assert_eq!(writer.finish().await.unwrap().num_rows, 65);
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
     }
 
     #[rstest]

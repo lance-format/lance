@@ -22,6 +22,10 @@ use crate::{version::ConcreteFileVersion, versions};
 
 use super::{FileWriteResult, FileWriteSummary, FileWriter, FileWriterOptions};
 
+tokio::task_local! {
+    pub(super) static DEFERRED_BATCH_RESERVATION: Arc<dyn Send + Sync>;
+}
+
 /// Supplies the shared memory and dispatch owner for a bounded file write.
 #[derive(Clone)]
 pub struct EncodingResources {
@@ -289,10 +293,18 @@ impl ResourceFileWriter {
         })?;
         let lease = state.owner.reserve(stage, bytes)?;
         let job = state.owner.start_io(stage)?;
-        let owner = Arc::new((lease, job, state.schema_lease.clone()));
-        with_cpu_work_owner(owner, async {
+        let workspace: Arc<dyn Send + Sync> = Arc::new((lease, state.schema_lease.clone()));
+        let work_owner = Arc::new((workspace.clone(), job));
+        with_cpu_work_owner(work_owner, async {
             match max_pending {
-                Some(max_pending) => state.writer.write_batch_deferred(batch, max_pending).await,
+                Some(max_pending) => {
+                    DEFERRED_BATCH_RESERVATION
+                        .scope(
+                            workspace,
+                            state.writer.write_batch_deferred(batch, max_pending),
+                        )
+                        .await
+                }
                 None => state.writer.write_batch(batch).await,
             }
         })

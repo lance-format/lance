@@ -58,7 +58,10 @@ use crate::{
     },
 };
 
-use super::page_metadata::{MetadataSpill, ResourceMetadata, resident_page_bytes};
+use super::{
+    page_metadata::{MetadataSpill, ResourceMetadata, resident_page_bytes},
+    resources::DEFERRED_BATCH_RESERVATION,
+};
 
 mod page_buffer_tail;
 
@@ -1373,13 +1376,13 @@ impl EncodingPipeline {
                     spawn_eagerly(task)
                 })
                 .collect::<FuturesOrdered<_>>();
-            // The async jobs own their workspace while encoding. Keep a second
-            // reference across the output handoff so completed pages waiting
-            // for their turn at the sink stay charged too.
+            // Keep the reservation with queued output after encoding. The
+            // invocation waits only for active work and can return before the
+            // caller drains or drops the writer.
+            let workspace = DEFERRED_BATCH_RESERVATION.try_with(Arc::clone).ok();
             tasks
-                .map(move |page| {
-                    let _owner = &owner;
-                    page
+                .inspect(move |_| {
+                    let _workspace = &workspace;
                 })
                 .boxed()
         } else {
