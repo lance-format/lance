@@ -122,6 +122,7 @@ public class TransactionTest {
 
       try (Dataset dataset = testDataset.createEmptyDataset()) {
         assertEquals(1, dataset.version());
+        TestUtils.enableFeatures(dataset, "local_fragment_aliases");
       }
 
       try (Dataset ignored = testDataset.write(1, 5)) {}
@@ -866,6 +867,7 @@ public class TransactionTest {
       TestUtils.SimpleTestDataset testDataset =
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       try (Dataset dataset = testDataset.createEmptyDataset()) {
+        TestUtils.enableFeatures(dataset, "object_metadata");
         FragmentMetadata written = testDataset.createNewFragment(10);
         // Old-style construction leaves both fields unset.
         assertNull(written.getClusteringId());
@@ -999,6 +1001,7 @@ public class TransactionTest {
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       try (Dataset ignored = testDataset.createEmptyDataset();
           Dataset dataset = testDataset.write(1, 10)) {
+        TestUtils.enableFeatures(dataset, "object_metadata");
         IndexParams indexParams =
             IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build();
         dataset.createIndex(

@@ -207,13 +207,16 @@ pub(super) mod frag_reuse {
         Action, AddDataFile, AddFragment, AddFragmentParts, AppendFragReuseTransition, FieldRef,
         FragReuseMapping, Ref, RemoveFragment,
     };
+    use crate::feature_flags::Feature;
     use crate::format::pb::fragment_reuse_index_details as pb_fri;
     use crate::format::{DataFile, Fragment, IndexMetadata, Manifest, RowIdMeta, pb};
     use crate::rowids::version::{RowDatasetVersionMeta, RowDatasetVersionSequence};
     use crate::rowids::write_row_ids;
     use crate::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
     use crate::system_index::frag_reuse::ledger::FragReuseLedger;
-    use crate::transaction::test_support::{make_stable_row_id_manifest, sample_manifest};
+    use crate::transaction::test_support::{
+        make_stable_row_id_manifest, sample_manifest, with_features,
+    };
     use lance_core::utils::address::RowAddress;
     use lance_file::version::ConcreteFileVersion;
     use prost::Message;
@@ -253,7 +256,11 @@ pub(super) mod frag_reuse {
             manifest
         };
         manifest.update_max_fragment_id();
-        manifest
+        let mut features = vec![Feature::FragmentReuseIndex];
+        if stable_row_ids {
+            features.push(Feature::FragReuseWithStableRowIds);
+        }
+        with_features(manifest, &features)
     }
 
     /// The surviving-row bitmap of an ordered compaction keeping every row of

@@ -2150,6 +2150,7 @@ mod test {
         delete(&mut dataset, "i % 500 >= 100 and i % 500 < 400").await;
         compact(&mut dataset, 5000).await;
         let map_before = scan_rowid_map(&dataset).await;
+        let reader_flags = dataset.manifest().reader_feature_word();
         assert_eq!(map_before.len(), 800);
 
         // Without the opt-in the bitmaps stay.
@@ -2174,7 +2175,7 @@ mod test {
         );
         assert_eq!(
             dataset.manifest().reader_feature_word(),
-            lance_table::feature_flags::Feature::StableRowIds.test_mask(),
+            reader_flags,
             "the wire format did not change, so no new reader flag"
         );
 

@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
+use lance_table::feature_flags::Feature;
 
 #[tokio::test]
 #[allow(deprecated)]
@@ -1849,7 +1851,11 @@ async fn clean_old_explicit_path_delete_files() {
         IncrementingInt32::new().named("filter_me".to_owned()),
     ));
     fixture.create_with_data(data_gen.batch(16)).await.unwrap();
-    let dataset = *fixture.open().await.unwrap();
+    let mut dataset = *fixture.open().await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::DeletionFilePaths]))
+        .await
+        .unwrap();
 
     let write = |dataset: &Dataset, rel_path: &str, offsets: &[u32]| {
         let base = dataset.table_state.base.clone();
@@ -1926,7 +1932,7 @@ async fn clean_old_explicit_path_delete_files() {
         .await
         .unwrap();
 
-    assert_eq!(removed.old_versions, 2);
+    assert_eq!(removed.old_versions, 3);
     assert_eq!(removed.deletion_files_removed, 2);
     let after_count = fixture.count_files().await.unwrap();
     assert_eq!(after_count.num_delete_files, 1);

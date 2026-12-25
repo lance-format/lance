@@ -306,6 +306,8 @@ impl<'a> InsertBuilder<'a> {
 
 #[cfg(test)]
 mod test {
+    use crate::dataset::FeatureChange;
+    use crate::utils::test::to_edition;
     use std::collections::HashMap;
 
     use arrow_array::{
@@ -390,6 +392,7 @@ mod test {
         let batch = record_batch!(("id", Int32, [0])).unwrap();
         let create_params = WriteParams {
             data_storage_version: Some(default_version),
+            features: to_edition("1"),
             ..Default::default()
         };
         let dataset = InsertBuilder::new("memory://")
@@ -402,7 +405,7 @@ mod test {
             mode: WriteMode::Append,
             ..Default::default()
         };
-        let dataset = InsertBuilder::new(Arc::new(dataset))
+        let mut dataset = InsertBuilder::new(Arc::new(dataset))
             .with_params(&default_params)
             .execute(vec![batch.clone()])
             .await
@@ -418,6 +421,12 @@ mod test {
             0
         );
 
+        if default_version != target_version {
+            dataset
+                .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+                .await
+                .unwrap();
+        }
         let explicit_params = WriteParams {
             mode: WriteMode::Append,
             data_storage_version: Some(target_version),
@@ -556,6 +565,7 @@ mod test {
         );
         let dataset = CommitBuilder::new(test_dir.as_str())
             .with_storage_format(LanceFileVersion::V2_0)
+            .with_feature_change(FeatureChange::enabling([Feature::MixedDataFileVersions]))
             .execute(transaction)
             .await
             .unwrap();
@@ -578,9 +588,10 @@ mod test {
     }
 
     #[tokio::test]
-    async fn concurrent_exact_version_appends_derive_capability_from_final_manifest() {
+    async fn concurrent_exact_version_appends_keep_mixed_versions_enabled() {
         let create_params = WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         };
         let original = Arc::new(
@@ -862,6 +873,7 @@ mod test {
             InsertBuilder::new(uri)
                 .with_params(&WriteParams {
                     data_storage_version: Some(version),
+                    features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
                     ..Default::default()
                 })
                 .execute_stream(RecordBatchIterator::new(

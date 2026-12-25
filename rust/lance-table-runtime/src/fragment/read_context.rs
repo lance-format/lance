@@ -1087,6 +1087,7 @@ mod tests {
             HashMap::new(),
         );
         manifest.version = 3;
+        manifest.enable_features(&[lance_table::feature_flags::Feature::InlineDeletions]);
         lance_table::feature_flags::apply_feature_flags(&mut manifest, false, false).unwrap();
         let manifest_ctx =
             FragmentReadContext::from_manifest(ctx.storage().clone(), Arc::new(manifest));

@@ -17,7 +17,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
-use lance_file::version::ConcreteFileVersion;
+use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStore;
 use lance_io::storage::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -26,6 +26,7 @@ use lance_io::storage::{
 };
 use lance_io::utils::testing::TestBackendWrapper;
 use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
+use lance_table::feature_flags::{Feature, FeatureChange};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
     Manifest, ManifestBuildConfig,
@@ -1697,6 +1698,7 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         true,
     )]);
     let table = CommitBuilder::new("memory://")
+        .with_feature_change(FeatureChange::enabling([Feature::ObjectMetadata]))
         .execute(Transaction::new(
             0,
             Operation::Overwrite {
@@ -2875,6 +2877,7 @@ async fn external_store_detached_commit_does_not_hijack_head_or_break_rebase() {
     ]))
     .unwrap();
     let v1 = CommitBuilder::new(uri.as_str())
+        .with_storage_format(LanceFileVersion::V2_1)
         .with_commit_handler(handler.clone())
         .execute(Transaction::new(
             0,

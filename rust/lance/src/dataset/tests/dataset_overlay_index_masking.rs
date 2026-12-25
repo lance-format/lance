@@ -59,8 +59,8 @@ use crate::dataset::optimize::{CompactionMode, CompactionOptions, compact_files,
 use crate::dataset::scanner::{IndexSplitPolicy, RowAddrMask, RowAddrTreeMap, SplitOptions};
 use crate::dataset::transaction::{DataOverlayGroup, Operation, RewriteGroup, Transaction};
 use crate::dataset::{
-    ColumnAlteration, CommitBuilder, MergeInsertBuilder, MergeInsertWriteMode, NewColumnTransform,
-    UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
+    ColumnAlteration, CommitBuilder, FeatureChange, MergeInsertBuilder, MergeInsertWriteMode,
+    NewColumnTransform, UpdateBuilder, WhenMatched, WhenNotMatched, WriteDestination, WriteParams,
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
@@ -2479,6 +2479,10 @@ async fn create_text_dataset(stable_row_ids: bool) -> Dataset {
     let write_params = WriteParams {
         max_rows_per_file: 6,
         enable_stable_row_ids: stable_row_ids,
+        features: FeatureChange::enabling([
+            Feature::ObjectMetadata,
+            Feature::IndependentCoveringFields,
+        ]),
         ..Default::default()
     };
     let reader = RecordBatchIterator::new(vec![Ok(batch)], schema.clone());

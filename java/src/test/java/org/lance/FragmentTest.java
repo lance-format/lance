@@ -112,6 +112,7 @@ public class FragmentTest {
           new TestUtils.SimpleTestDataset(allocator, datasetPath);
       testDataset.createEmptyDataset().close();
       try (Dataset dataset = testDataset.write(1, 5)) {
+        TestUtils.enableFeatures(dataset, "deletion_file_paths");
         dataset.delete("id = 1");
         assertEquals(4, dataset.countRows());
 

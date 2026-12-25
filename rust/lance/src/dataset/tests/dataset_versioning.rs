@@ -3066,7 +3066,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(error.to_string().contains("Flags:"), "{error}");
+    assert!(error.to_string().contains("bit 28"), "{error}");
 
     let mut wrong = branch.manifest().clone();
     lance_table::io::commit::write_manifest_file_to_path(

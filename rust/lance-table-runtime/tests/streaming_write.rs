@@ -166,10 +166,7 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error.to_string().contains("Unsupported flags: 2^61, 2^63."),
-        "{error}"
-    );
+    assert!(error.to_string().contains("bit 61, bit 63."), "{error}");
 
     *manifest.reader_feature_word_mut() |= 1 << 62;
     let error = TableBuilder::from_uri(uri)
@@ -178,10 +175,7 @@ async fn open_and_append_report_only_unsupported_feature_flags() -> Result<()> {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    assert!(
-        error.to_string().contains("Unsupported flags: 2^62."),
-        "{error}"
-    );
+    assert!(error.to_string().contains("bit 62."), "{error}");
     Ok(())
 }
 

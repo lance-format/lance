@@ -25,10 +25,10 @@
 
 use super::{CompositeOperation, FieldId, FieldRef, Ref, UserStep};
 use crate::feature_flags::{
-    Feature, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_index_minor_versions,
-    apply_index_object_metadata_flag, apply_zone_write_seeds_version_config,
-    inherit_sticky_feature_flags, managed_blobs_enabled, settings_with_prefix,
-    validate_auto_cleanup_config, validate_non_reusable_field_id_flags, validate_table_uuid_flag,
+    Feature, INDEX_MINOR_VERSIONS_KEY, ZONE_WRITE_SEEDS_CONFIG_PREFIX, apply_config_opt_ins,
+    apply_index_minor_versions, enable_features_already_in_use, ensure_features_enabled,
+    managed_blobs_enabled, settings_with_prefix, validate_auto_cleanup_config,
+    validate_feature_state, validate_non_reusable_field_id_flags, validate_table_uuid_flag,
     validate_written_auto_cleanup_interval, validate_zone_write_seeds_config,
 };
 use crate::format::clustering::{
@@ -365,6 +365,8 @@ pub struct WorkingManifest {
     /// actions edit this list; the assembly then prunes whatever the data
     /// actions invalidated.
     indices: Arc<Vec<IndexMetadata>>,
+    /// The index segments of the version being committed on top of.
+    current_indices: Arc<Vec<IndexMetadata>>,
     /// Definitions minted by this operation, appended to the inherited list
     /// when assembling the manifest. ResetTable preserves them.
     new_clustering: Arc<Vec<ClusteringDefinition>>,
@@ -375,12 +377,9 @@ pub struct WorkingManifest {
     config: Arc<HashMap<String, String>>,
     table_metadata: Arc<HashMap<String, String>>,
     auto_cleanup_interval_written: bool,
-    /// Whether an action in this operation wrote or deleted
-    /// [`ZONE_WRITE_SEEDS_VERSION_KEY`](crate::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY).
-    /// An inherited value, even `"1"`, is not an opt-in.
-    zone_write_seeds_version_written: bool,
-    /// Same for [`INDEX_MINOR_VERSIONS_KEY`](crate::feature_flags::INDEX_MINOR_VERSIONS_KEY).
-    index_minor_versions_written: bool,
+    /// The config keys this operation itself writes. An inherited value, even one
+    /// that asks for a feature, is not a request.
+    written_config_keys: HashSet<String>,
 
     /// The highest id handed out so far in each space, by the version being
     /// committed on top of or by this operation. Kept as marks rather than
@@ -558,6 +557,7 @@ impl WorkingManifest {
         read_manifest: &Manifest,
         has_committed_clustering_keys: bool,
     ) -> ApplyResult<Self> {
+        let indices = Arc::new(indices);
         let fragments = WorkingFragments::from_manifest(&manifest)?;
         let fragment_high_water = match (manifest.max_fragment_id(), fragments.max_base_id()) {
             (Some(mark), Some(base_max)) => Some(mark.max(base_max)),
@@ -582,7 +582,8 @@ impl WorkingManifest {
             row_ids_need_dry_run: false,
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
-            indices: Arc::new(indices),
+            current_indices: Arc::clone(&indices),
+            indices,
             new_clustering: Default::default(),
             existing_clustering_ids: Arc::new(
                 manifest
@@ -596,8 +597,7 @@ impl WorkingManifest {
             config: Arc::new(manifest.config.clone()),
             table_metadata: Arc::new(manifest.table_metadata.clone()),
             auto_cleanup_interval_written: false,
-            zone_write_seeds_version_written: false,
-            index_minor_versions_written: false,
+            written_config_keys: HashSet::new(),
             fragment_high_water,
             field_high_water: manifest.max_field_id(),
             base_high_water: max_base_id(&manifest),
@@ -849,6 +849,7 @@ impl WorkingManifest {
         let Self {
             mut schema,
             indices,
+            current_indices,
             touched_index_names,
             new_bases,
             new_clustering,
@@ -858,8 +859,7 @@ impl WorkingManifest {
             config: dataset_config,
             table_metadata,
             auto_cleanup_interval_written,
-            zone_write_seeds_version_written,
-            index_minor_versions_written,
+            written_config_keys,
             updates_field_metadata,
             added_index_segments,
             mem_wal_segments_before,
@@ -994,8 +994,7 @@ impl WorkingManifest {
         }
         // Fails only on the committed flags, validated above, so a failure is
         // a bug.
-        inherit_sticky_feature_flags(&mut manifest, current_manifest)
-            .map_err(ApplyError::Internal)?;
+        validate_feature_state(current_manifest).map_err(ApplyError::Internal)?;
         if !new_clustering.is_empty() {
             Transaction::activate_field_identity_for_clustering(&mut manifest)
                 .map_err(ApplyError::rejection)?;
@@ -1003,20 +1002,19 @@ impl WorkingManifest {
                 .clustering
                 .extend(Arc::unwrap_or_clone(new_clustering));
             manifest.max_clustering_id = clustering_high_water;
-            manifest.feature_set = manifest
-                .feature_set
-                .with(&[Feature::ObjectMetadata])
-                .map_err(ApplyError::Internal)?;
         }
         // References have already resolved at apply. The definition set still
         // needs its uniqueness and watermark checks, including inherited entries.
         validate_clustering_of(&manifest, &ChangedReferences::default())
             .map_err(ApplyError::rejection)?;
-        apply_index_object_metadata_flag(&mut manifest, &indices).map_err(ApplyError::Internal)?;
         // Before the minor versions: a ConfigUpdate here may opt in.
         manifest.config = Arc::unwrap_or_clone(dataset_config);
-        apply_index_minor_versions(&mut manifest, &mut indices, index_minor_versions_written)
-            .map_err(ApplyError::Internal)?;
+        apply_index_minor_versions(
+            &mut manifest,
+            &mut indices,
+            written_config_keys.contains(INDEX_MINOR_VERSIONS_KEY),
+        )
+        .map_err(ApplyError::Internal)?;
         if publishes_frag_reuse {
             frag_reuse_history::set_feature_flags(&mut manifest, &indices)
                 .map_err(ApplyError::Internal)?;
@@ -1053,7 +1051,7 @@ impl WorkingManifest {
                 .with(&[Feature::ManagedBlobs])
                 .map_err(ApplyError::Internal)?;
         }
-        apply_zone_write_seeds_version_config(&mut manifest, zone_write_seeds_version_written)
+        apply_config_opt_ins(&mut manifest, |key| written_config_keys.contains(key))
             .map_err(ApplyError::rejection)?;
 
         // The assembly derives the marks from what the manifest still holds,
@@ -1081,6 +1079,9 @@ impl WorkingManifest {
         if let Some(next_row_id) = next_row_id {
             manifest.next_row_id = next_row_id;
         }
+        enable_features_already_in_use(&mut manifest, &indices, current_manifest, &current_indices)
+            .map_err(ApplyError::Internal)?;
+        ensure_features_enabled(&manifest, &indices).map_err(ApplyError::rejection)?;
 
         Ok((manifest, indices))
     }
@@ -1396,14 +1397,10 @@ impl WorkingManifest {
         self.auto_cleanup_interval_written = true;
     }
 
-    /// Record that this operation itself writes or deletes the zone write seed
-    /// version key, as opposed to inheriting it from the current manifest.
-    pub(super) fn mark_zone_write_seeds_version_written(&mut self) {
-        self.zone_write_seeds_version_written = true;
-    }
-
-    pub(super) fn mark_index_minor_versions_written(&mut self) {
-        self.index_minor_versions_written = true;
+    /// Record that this operation itself writes config `keys`, as opposed to
+    /// inheriting them from the current manifest.
+    pub(super) fn mark_config_written(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.written_config_keys.extend(keys);
     }
 
     pub(super) fn table_metadata_mut(&mut self) -> &mut HashMap<String, String> {
@@ -2565,6 +2562,7 @@ mod tests {
     };
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
+        with_features,
     };
     use crate::transaction::{DataReplacementGroup, Operation, UpdateMap, UpdateMapEntry};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -2703,7 +2701,7 @@ mod tests {
         #[case] retain_definition: bool,
         #[values(false, true)] add_index: bool,
     ) {
-        let mut read = unbacked_manifest();
+        let mut read = with_features(unbacked_manifest(), &[Feature::ObjectMetadata]);
         read.clustering.push(ClusteringDefinition {
             id: 7,
             columns: vec![0],
@@ -3793,9 +3791,8 @@ mod tests {
         assert!(next.is_ok(), "{next:?}");
     }
 
-    /// The object-metadata writer bit is derived from the index list on every
-    /// commit, so an action set has to set it too, or it would drop the fence
-    /// for segments it carries over unchanged.
+    /// An action set keeps the object-metadata writer bit, the fence for segments
+    /// it carries over unchanged.
     #[test]
     fn test_an_action_set_keeps_the_object_metadata_fence() {
         let mut index = sample_index_metadata("idx");
@@ -3804,7 +3801,7 @@ mod tests {
             .insert("org.example.test".into(), "opaque".into());
 
         let (manifest, _) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::ObjectMetadata]),
             vec![
                 mint_fragment(0),
                 write_data(Ref::Local(0), FieldRef::Committed(0)),
@@ -5920,7 +5917,13 @@ mod tests {
 
     #[test]
     fn test_v2_rebind_covering_field_withdraws_independent_covering_index() {
-        let manifest = backed_manifest();
+        let manifest = with_features(
+            backed_manifest(),
+            &[
+                Feature::CoveredIndexMetadata,
+                Feature::IndependentCoveringFields,
+            ],
+        );
         let manifest = apply(
             &manifest,
             vec![
@@ -6319,7 +6322,7 @@ mod tests {
         actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
 
         let (_, next_indices) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::FragmentReuseIndex]),
             actions,
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
         )
@@ -6336,7 +6339,7 @@ mod tests {
     #[case::before(true)]
     #[case::after(false)]
     fn test_tagged_rebind_withdraws_retired_provenance(#[case] before_tombstone: bool) {
-        let mut manifest = backed_manifest();
+        let mut manifest = with_features(backed_manifest(), &[Feature::FragmentReuseIndex]);
         manifest.max_fragment_id = Some(7);
         let retired_uuid = Uuid::new_v4();
         let add = add_btree_segment(retired_uuid, "idx", vec![7]);
@@ -6373,7 +6376,7 @@ mod tests {
         actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
 
         let (_, next_indices) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::FragmentReuseIndex]),
             actions,
             vec![history(1, Vec::new(), vec![recorded(&[7], &[0])]), existing],
         )

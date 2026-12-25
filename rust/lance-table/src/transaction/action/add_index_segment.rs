@@ -625,7 +625,9 @@ mod tests {
         AdjustIndexCoverageParts, CompositeOperation, DropField, RemoveIndexSegment, ResetTable,
         TombstoneFieldData, UserStep,
     };
-    use crate::transaction::test_support::{default_build_config, sample_index_metadata};
+    use crate::transaction::test_support::{
+        default_build_config, sample_index_metadata, with_features,
+    };
     use crate::transaction::{Operation, ReadVersionState, Transaction};
     use lance_core::ROW_ID_FIELD_ID;
     use lance_file::version::ConcreteFileVersion;
@@ -661,7 +663,7 @@ mod tests {
         #[case] clustering_id: Option<u32>,
         #[case] has_metadata: bool,
     ) {
-        let mut manifest = backed_manifest();
+        let mut manifest = with_features(backed_manifest(), &[Feature::ObjectMetadata]);
         if let Some(id) = clustering_id {
             manifest.clustering.push(ClusteringDefinition {
                 id,
@@ -708,14 +710,7 @@ mod tests {
         assert!(index.dataset_version < next.version);
         assert_eq!(index.clustering_id, clustering_id);
         assert_eq!(index.metadata, metadata);
-        assert_eq!(
-            next.writer_feature_word() & Feature::ObjectMetadata.mask() != 0,
-            clustering_id.is_some() || has_metadata
-        );
-        assert_eq!(
-            next.reader_feature_word() & Feature::ObjectMetadata.mask(),
-            0
-        );
+        assert_eq!(next.feature_set, manifest.feature_set);
     }
 
     /// The stated minor version is recorded on a table that tracks minor
@@ -732,8 +727,7 @@ mod tests {
     ) {
         let mut manifest = backed_manifest();
         if tracked {
-            *manifest.writer_feature_word_mut() |=
-                crate::feature_flags::Feature::IndexMinorVersions.mask();
+            *manifest.writer_feature_word_mut() |= Feature::IndexMinorVersions.mask();
         }
         let mut actions = Vec::new();
         if opt_in {
@@ -942,7 +936,7 @@ mod tests {
     #[test]
     fn test_a_disjoint_covering_declaration_lowers_to_the_legacy_form() {
         let (next, indices) = apply_with_indices(
-            &backed_manifest(),
+            &with_features(backed_manifest(), &[Feature::CoveredIndexMetadata]),
             vec![
                 Action::AddField(AddField::new(0, added_field("carried"))),
                 Action::AddIndexSegment(
@@ -1019,7 +1013,7 @@ mod tests {
     #[case::plain(false)]
     #[case::metadata(true)]
     fn test_a_second_segment_extends_the_same_index(#[case] has_metadata: bool) {
-        let manifest = two_fragment_manifest();
+        let manifest = with_features(two_fragment_manifest(), &[Feature::ObjectMetadata]);
         let mut existing = sample_index_metadata("by_a");
         existing
             .metadata
@@ -1688,7 +1682,7 @@ mod tests {
         let uuid = action.parts().uuid;
 
         let result = apply_with_indices(
-            &table(3, true),
+            &with_features(table(3, true), &[Feature::RowAddrIndices]),
             vec![Action::AddIndexSegment(action)],
             vec![tagged_history()],
         );

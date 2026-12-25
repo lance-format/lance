@@ -21,6 +21,7 @@ import org.lance.FragmentOperation;
 import org.lance.ReadOptions;
 import org.lance.Ref;
 import org.lance.Session;
+import org.lance.TestUtils;
 import org.lance.Transaction;
 import org.lance.WriteParams;
 import org.lance.expire.ExpireVersionsPolicy;
@@ -1464,6 +1465,7 @@ public class DirectoryNamespaceTest {
           .close();
     }
     try (Dataset dataset = Dataset.open(tempDir.resolve("decimals.lance").toString(), allocator)) {
+      TestUtils.enableFeatures(dataset, "decimal32_and_decimal64");
       dataset.addColumns(
           new SqlExpressions.Builder()
               .withExpression("d", "arrow_cast(id, 'Decimal32(9, 2)')")

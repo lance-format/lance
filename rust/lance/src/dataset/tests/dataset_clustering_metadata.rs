@@ -30,7 +30,7 @@ use crate::dataset::cleanup::CleanupPolicyBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::{Operation, Transaction, UpdateMap, UpdateMapEntry};
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
-use crate::dataset::{NewColumnTransform, write_manifest_file};
+use crate::dataset::{FeatureChange, NewColumnTransform, write_manifest_file};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use lance_table::format::ManifestBuildConfig;
@@ -63,6 +63,7 @@ async fn write_dataset(uri: &str) -> Dataset {
         uri,
         Some(WriteParams {
             max_rows_per_file: 50,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )
@@ -681,7 +682,7 @@ async fn index_only_metadata_keeps_its_writer_fence_through_clone_and_branch() {
 }
 
 #[tokio::test]
-async fn metadata_only_on_an_index_segment_sets_the_writer_flag() {
+async fn metadata_only_on_an_index_segment_keeps_the_writer_flag() {
     let dir = TempStrDir::default();
     let mut dataset = write_dataset(&dir).await;
     dataset
@@ -1819,6 +1820,7 @@ async fn compaction_merging_vector_segments_publishes_an_unlabelled_segment() {
         &dir,
         Some(WriteParams {
             max_rows_per_file: 32,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )

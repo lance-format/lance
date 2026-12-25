@@ -1186,6 +1186,31 @@ public class DatasetTest {
   }
 
   @Test
+  void testUpdateFeatures(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("testUpdateFeatures").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      dataset = testDataset.createEmptyDataset();
+      assertEquals("12", dataset.getFeatures());
+      long version = dataset.version();
+
+      dataset.updateFeatures(
+          Optional.of("15"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
+      assertEquals("15 +stable_row_ids", dataset.getFeatures());
+      assertEquals(version + 1, dataset.version());
+
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              dataset.updateFeatures(
+                  Optional.empty(),
+                  Collections.emptyList(),
+                  Collections.singletonList("stable_row_ids")));
+    }
+  }
+
+  @Test
   void testMigrateToNonReusableFieldIds(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("testMigrateToNonReusableFieldIds").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -4845,6 +4870,7 @@ public class DatasetTest {
           .close();
     }
     try (Dataset dataset = Dataset.open(path, allocator)) {
+      TestUtils.enableFeatures(dataset, "decimal32_and_decimal64");
       dataset.addColumns(
           new SqlExpressions.Builder()
               .withExpression("d", "arrow_cast(id, 'Decimal32(9, 2)')")
@@ -5288,6 +5314,7 @@ public class DatasetTest {
             .schema(schema)
             .dataStorageVersion(version)
             .execute();
+    TestUtils.enableFeatures(empty, "decimal32_and_decimal64");
     if (rows == 0) {
       return empty;
     }

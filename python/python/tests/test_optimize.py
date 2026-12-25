@@ -214,7 +214,11 @@ def test_compaction_option_wrong_type_raises_type_error(tmp_path: Path):
 def test_compact_files_exact_data_storage_version(tmp_path: Path, mode):
     data = pa.table({"id": range(4)})
     dataset = lance.write_dataset(
-        data, tmp_path / "dataset", max_rows_per_file=2, data_storage_version="2.1"
+        data,
+        tmp_path / "dataset",
+        max_rows_per_file=2,
+        data_storage_version="2.1",
+        features=["mixed_data_file_versions"],
     )
     options = dict(
         target_rows_per_fragment=4, data_storage_version="2.2", compaction_mode=mode
@@ -241,6 +245,7 @@ def test_compaction_version_config_precedence(tmp_path: Path, version, expected)
         tmp_path / "dataset",
         max_rows_per_file=2,
         data_storage_version="2.1",
+        features=["mixed_data_file_versions"],
     )
     dataset.update_config({"lance.compaction.data_storage_version": "2.2"})
     options = dict(data_storage_version=version)
@@ -1628,6 +1633,7 @@ def test_dataset_distributed_optimize(tmp_path: Path, version):
         base_dir,
         max_rows_per_file=2,
         data_storage_version="2.1",
+        features=["mixed_data_file_versions"],
     )
     fragments = dataset.get_fragments()
     assert len(fragments) == 4

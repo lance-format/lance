@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use crate::index::DatasetIndexExt;
 use crate::index::create::CreateIndexBuilder;
-use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::vector::details::is_vector_details_type;
 use crate::session::index_caches::ProstAny;
 use crate::{
@@ -92,7 +92,7 @@ use lance_index::scalar::{
 };
 use lance_index::{Index, IndexCriteria, IndexType};
 use lance_io::scheduler::SchedulerConfig;
-use lance_table::feature_flags::CoveringContract;
+use lance_table::feature_flags::{CoveringContract, Feature, is_feature_in_use};
 use lance_table::format::{Fragment, IndexMetadata};
 use log::info;
 use prost::Message;
@@ -698,6 +698,34 @@ impl IndexDetails {
     }
 }
 
+/// Whether new indexes of `index_type` store row addresses on a table with stable row
+/// IDs. A JSON index follows its target, and plugins decide for themselves.
+fn writes_row_addrs(index_type: &str) -> bool {
+    row_id_domain_version(index_type).is_some()
+        || [
+            BuiltinIndexType::ZoneMap,
+            BuiltinIndexType::BloomFilter,
+            BuiltinIndexType::Inverted,
+            BuiltinIndexType::Fm,
+            BuiltinIndexType::MinHashLsh,
+        ]
+        .iter()
+        .any(|builtin| index_type.eq_ignore_ascii_case(builtin.as_str()))
+}
+
+/// Whether an index that stores row addresses can be committed to `dataset`. Tables
+/// from before editions may have stable row IDs without the feature, or have such an
+/// index without its flag.
+pub(in crate::index) async fn allows_row_addr_indices(dataset: &Dataset) -> Result<bool> {
+    let manifest = &dataset.manifest;
+    if !manifest.uses_stable_row_ids() || manifest.feature_set().is_enabled(Feature::RowAddrIndices)
+    {
+        return Ok(true);
+    }
+    let indices = load_all_indices(dataset).await?;
+    is_feature_in_use(manifest, &indices, Feature::RowAddrIndices)
+}
+
 /// The format version of `index_type` from before it moved to the row-address
 /// domain, for the index types that did so with a version bump.
 pub(in crate::index) fn row_id_domain_version(index_type: &str) -> Option<u32> {
@@ -842,6 +870,16 @@ pub(super) async fn build_scalar_index(
             format!("The '{}' index type does not support basic training, please refer to the index's documentation for more details on how to create this index.", params.index_type).into(),
         )
     })?;
+    // The commit checks this too, but only after the index is built.
+    if writes_row_addrs(plugin.name()) && !allows_row_addr_indices(dataset).await? {
+        dataset.features().ensure_enabled(
+            &[Feature::RowAddrIndices],
+            format!(
+                "Creating a {} index on a table with stable row IDs",
+                plugin.name()
+            ),
+        )?;
+    }
     let mut training_request =
         trainer.new_training_request(params.params.as_deref().unwrap_or("{}"), &field)?;
     // Only the plugin knows whether its stored layout depends on this, and the

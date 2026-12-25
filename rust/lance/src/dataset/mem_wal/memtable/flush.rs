@@ -21,7 +21,7 @@ use lance_index::mem_wal::{ShardManifest, SsTable};
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::Path;
-use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
+use lance_table::feature_flags::{MANAGED_BLOBS_META_KEY, finalize_feature_flags};
 use lance_table::format::{BasePath, IndexMetadata};
 use lance_table::io::commit::write_manifest_file_to_path;
 use lance_table::io::deletion::write_deletion_file;
@@ -572,6 +572,8 @@ impl MemTableFlusher {
         manifest.index_section = None;
         manifest.transaction_section = None;
         manifest.transaction_file = None;
+        // This write does not go through a commit, which would do it.
+        finalize_feature_flags(&mut manifest, indexes.as_deref().unwrap_or_default(), false)?;
 
         write_manifest_file_to_path(
             &self.object_store,

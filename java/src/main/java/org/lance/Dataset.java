@@ -985,6 +985,49 @@ public class Dataset implements Closeable {
   private native void nativeMigrateToStableRowIds();
 
   /**
+   * The features this version of the dataset has enabled, relative to the nearest edition, such as
+   * {@code 15 +stable_row_ids}.
+   */
+  public String getFeatures() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetFeatures();
+    }
+  }
+
+  private native String nativeGetFeatures();
+
+  /**
+   * Move the dataset to another edition, or enable and disable features.
+   *
+   * <p>This makes at most one commit, and none if there is nothing to change. It updates this
+   * dataset handle. Existing data files do not change. Moving to an edition also changes the version
+   * of new data files, unless the dataset already writes a newer one.
+   *
+   * <p>Enabling a feature can stop older versions of Lance from reading or writing the dataset.
+   * Upgrade every client before calling this.
+   *
+   * <pre>{@code
+   * dataset.updateFeatures(
+   *     Optional.of("15"), Collections.singletonList("stable_row_ids"), Collections.emptyList());
+   * }</pre>
+   *
+   * @param edition the edition to move to. Extra features that the dataset has enabled are kept
+   * @param enable names of features to enable. Features they depend on are enabled too
+   * @param disable names of features to disable. This fails if a feature is still in use, is part
+   *     of the edition, or can never be disabled
+   */
+  public void updateFeatures(Optional<String> edition, List<String> enable, List<String> disable) {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeUpdateFeatures(edition, enable, disable);
+    }
+  }
+
+  private native void nativeUpdateFeatures(
+      Optional<String> edition, List<String> enable, List<String> disable);
+
+  /**
    * Stop reusing field IDs in this dataset.
    *
    * <p>By default, the highest field ID can be reused after its column is dropped. The migration

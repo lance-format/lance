@@ -73,6 +73,7 @@ mod data_file;
 pub mod deletions;
 pub mod delta;
 pub mod expire;
+mod features;
 pub mod files;
 pub mod fragment;
 mod fragment_pruning;
@@ -181,6 +182,7 @@ pub use write::merge_insert::{
     WhenNotMatched, WhenNotMatchedBySource,
 };
 
+pub use lance_table::feature_flags::{Edition, Feature, FeatureChange, FeatureSet, TableFeatures};
 pub use write::update::{UncommittedUpdate, UpdateBuilder, UpdateJob, UpdateResult};
 #[allow(deprecated)]
 pub use write::{
@@ -3653,37 +3655,8 @@ impl Dataset {
     /// This method is idempotent: if the table already uses stable row IDs,
     /// it returns `Ok(())` immediately.
     pub async fn migrate_to_stable_row_ids(&mut self) -> Result<()> {
-        if self.manifest.uses_stable_row_ids() {
-            return Ok(());
-        }
-
-        let mut fragments = self.manifest.fragments.as_ref().clone();
-        // Restore carries the high-water mark forward across a version that
-        // predates activation, so a re-migration must allocate above it rather
-        // than reissue ids the earlier versions still hold.
-        let next_row_id =
-            Self::assign_stable_row_ids_for_migration(&mut fragments, self.manifest.next_row_id)?;
-        let schema = self.manifest.schema.clone();
-        let read_version = self.manifest.version;
-
-        let transaction = Transaction::new(
-            read_version,
-            Operation::Merge {
-                fragments,
-                schema,
-                preserves_nullability: true,
-            },
-            None,
-        );
-
-        let new_ds = CommitBuilder::new(Arc::new(self.clone()))
-            .with_max_retries(0)
-            .with_stable_row_id_migration_activation(next_row_id)
-            .execute(transaction)
-            .await?;
-
-        *self = new_ds;
-        Ok(())
+        self.update_features_from_this_version(&FeatureChange::enabling([Feature::StableRowIds]))
+            .await
     }
 
     /// Activate monotonic, non-reusable field IDs for a legacy dataset.
@@ -3707,28 +3680,10 @@ impl Dataset {
     /// # }
     /// ```
     pub async fn migrate_to_non_reusable_field_ids(&mut self) -> Result<()> {
-        if self.manifest.uses_non_reusable_field_ids() {
-            return Ok(());
-        }
-
-        let mut repaired_manifest = self.manifest.as_ref().clone();
-        fix_schema(&mut repaired_manifest)?;
-        let transaction = Transaction::new(
-            self.manifest.version,
-            Operation::Merge {
-                fragments: repaired_manifest.fragments.as_ref().clone(),
-                schema: repaired_manifest.schema,
-                preserves_nullability: true,
-            },
-            None,
-        );
-        let new_ds = CommitBuilder::new(Arc::new(self.clone()))
-            .with_max_retries(0)
-            .with_non_reusable_field_id_migration_activation()
-            .execute(transaction)
-            .await?;
-        *self = new_ds;
-        Ok(())
+        self.update_features_from_this_version(&FeatureChange::enabling([
+            Feature::NonReusableFieldIds,
+        ]))
+        .await
     }
 
     /// Shared clone-target preflight for `shallow_clone` and `deep_clone`:

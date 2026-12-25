@@ -5121,7 +5121,7 @@ def test_fragment_object_metadata_round_trips_through_append(tmp_path: Path):
 
     table = pa.Table.from_pydict({"a": range(10)})
     base_dir = tmp_path / "fragment_metadata"
-    dataset = lance.write_dataset(table, base_dir)
+    dataset = lance.write_dataset(table, base_dir, features=["object_metadata"])
 
     metadata = {
         "org.example.cluster.bucket": "3",
@@ -9023,6 +9023,7 @@ def test_merge_insert_subcols_in_place(tmp_path: Path, base_version, patch_versi
         tmp_path / "dataset",
         max_rows_per_file=5,
         data_storage_version=base_version,
+        features=["mixed_data_file_versions"],
     )
     fragments_before = [f.fragment_id for f in dataset.get_fragments()]
 
@@ -9308,7 +9309,10 @@ def test_merge_insert_rejects_null_partial_struct(
         }
     )
     ds = lance.write_dataset(
-        initial.slice(0, 1), tmp_path, data_storage_version=version
+        initial.slice(0, 1),
+        tmp_path,
+        data_storage_version=version,
+        features=["mixed_data_file_versions"],
     )
     if indexed:
         ds.create_scalar_index("id", "BTREE")
@@ -12311,6 +12315,7 @@ def test_update_exact_data_storage_version(tmp_path: Path, version):
         tmp_path / "dataset",
         data_storage_version="2.1",
         max_rows_per_file=1,
+        features=["mixed_data_file_versions"],
     )
 
     dataset.update({"value": "value + 1"}, data_storage_version=version)
@@ -12338,6 +12343,7 @@ def test_merge_insert_exact_data_storage_version(tmp_path: Path, version):
         tmp_path / "dataset",
         data_storage_version="2.1",
         max_rows_per_file=1,
+        features=["mixed_data_file_versions"],
     )
 
     builder = (
@@ -12413,6 +12419,7 @@ def test_mixed_version_mutations_preserve_data(tmp_path: Path, versions, mode):
         uri,
         max_rows_per_file=2,
         data_storage_version=versions[0],
+        features=["mixed_data_file_versions"],
         enable_table_uuid=True,
     )
     table_uuid = dataset.uuid
@@ -12501,6 +12508,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
             uri,
             mode="create" if i == 0 else "append",
             data_storage_version=version,
+            features=["mixed_data_file_versions"] if i == 0 else None,
         )
     snapshot = dataset.version
     assert {
@@ -15089,6 +15097,7 @@ def test_zone_null_rows_aliased_segments(tmp_path: Path):
         tmp_path,
         max_rows_per_file=4,
         enable_stable_row_ids=True,
+        features=["local_fragment_aliases"],
     )
     dataset.create_scalar_index("x", index_type="ZONEMAP", name="x_zm")
     original = dataset.read_transaction(dataset.version).operation.new_indices[0]
@@ -15481,7 +15490,12 @@ def test_mixed_version_overlays_preserve_data(
 ):
     uri = tmp_path / "dataset"
     data = pa.table({"id": range(6), "value": [10, 20, 30, 40, 50, 60]})
-    dataset = lance.write_dataset(data.slice(0, 3), uri, data_storage_version="2.0")
+    dataset = lance.write_dataset(
+        data.slice(0, 3),
+        uri,
+        data_storage_version="2.0",
+        features=["mixed_data_file_versions"],
+    )
     dataset = lance.write_dataset(
         data.slice(3), dataset, mode="append", data_storage_version="2.1"
     )

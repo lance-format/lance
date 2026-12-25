@@ -90,6 +90,7 @@ impl<'a> FragmentCreateBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    use crate::dataset::FeatureChange;
     use std::sync::Arc;
 
     use arrow_array::cast::AsArray;
@@ -310,6 +311,9 @@ mod tests {
             &test_dir,
             Some(WriteParams {
                 data_storage_version: Some(LanceFileVersion::V2_1),
+                features: FeatureChange::enabling([
+                    lance_table::feature_flags::Feature::MixedDataFileVersions,
+                ]),
                 ..Default::default()
             }),
         )

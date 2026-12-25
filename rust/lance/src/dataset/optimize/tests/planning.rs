@@ -4,6 +4,7 @@
 //! Compaction tests for the planning contract area.
 
 use super::*;
+use crate::dataset::FeatureChange;
 use std::collections::BTreeSet;
 
 use lance_table::format::BasePath;
@@ -237,6 +238,7 @@ async fn compaction_outputs_carry_the_tasks_output_properties() {
             uri,
             Some(WriteParams {
                 max_rows_per_file: 100,
+                features: FeatureChange::enabling([Feature::ObjectMetadata]),
                 ..Default::default()
             }),
         )
@@ -747,6 +749,7 @@ async fn grouped_compaction_replaces_only_the_selected_fragments() {
         &dir,
         Some(WriteParams {
             max_rows_per_file: 100,
+            features: FeatureChange::enabling([Feature::ObjectMetadata]),
             ..Default::default()
         }),
     )
@@ -2267,6 +2270,7 @@ async fn plan_compaction_freezes_storage_version_selector(
         Some(WriteParams {
             max_rows_per_file: 2,
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         }),
     )

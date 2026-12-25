@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::FeatureChange;
 use lance_file::version::ConcreteFileVersion;
 use lance_table::feature_flags::Feature;
 use lance_table::format::Fragment;
@@ -21,6 +22,12 @@ async fn test_append_preserves_object_metadata(
         .execute(vec![id_batch([0])])
         .await
         .unwrap();
+    if has_metadata {
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::ObjectMetadata]))
+            .await
+            .unwrap();
+    }
     if has_clustering {
         let transaction = Transaction::new(
             dataset.version().version,
@@ -99,6 +106,7 @@ async fn test_append_params_preserve_layout_and_format(
         .with_params(&WriteParams {
             enable_stable_row_ids: stable,
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         })
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
@@ -125,6 +133,7 @@ async fn test_append_params_preserve_layout_and_format(
         .with_params(&WriteParams {
             enable_stable_row_ids: stable,
             data_storage_version: Some(LanceFileVersion::V2_0),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         })
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
@@ -1694,6 +1703,7 @@ async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
     let dataset = InsertBuilder::new("memory://")
         .with_params(&WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_1),
+            features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
             ..Default::default()
         })
         .execute(vec![batch(0, b"v21")])

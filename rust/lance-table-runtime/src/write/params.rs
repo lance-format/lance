@@ -9,6 +9,7 @@ use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_io::object_store::{ObjectStoreParams, ObjectStoreRegistry};
+use lance_table::feature_flags::FeatureChange;
 use lance_table::format::BasePath;
 use lance_table::io::commit::CommitHandler;
 
@@ -175,6 +176,24 @@ pub struct WriteParams<S> {
     /// `migrate_to_non_reusable_field_ids` method. Default is false.
     pub enable_non_reusable_field_ids: bool,
 
+    /// The edition and features of the table that this write creates or overwrites.
+    ///
+    /// With an edition, `data_storage_version` defaults to the version of that
+    /// edition. An append refuses this; use `Dataset::update_features` to change an
+    /// existing table without replacing its data.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::FeatureChange;
+    /// use lance_table_runtime::write::WriteParams;
+    ///
+    /// let params: WriteParams = WriteParams {
+    ///     features: FeatureChange::parse(Some("15"), &["stable_row_ids"], &[] as &[&str])?,
+    ///     ..Default::default()
+    /// };
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub features: FeatureChange,
+
     /// If set to true, and this is a new dataset, uses the new v2 manifest paths.
     /// These allow constant-time lookups for the latest manifest on object storage.
     /// This parameter has no effect on existing datasets. To migrate an existing
@@ -308,6 +327,7 @@ impl<S> Default for WriteParams<S> {
             enable_stable_row_ids: false,
             enable_table_uuid: false,
             enable_non_reusable_field_ids: false,
+            features: FeatureChange::default(),
             enable_v2_manifest_paths: true,
             session: None,
             auto_cleanup: None,
@@ -345,6 +365,7 @@ impl<S> WriteParams<S> {
             enable_stable_row_ids: self.enable_stable_row_ids,
             enable_table_uuid: self.enable_table_uuid,
             enable_non_reusable_field_ids: self.enable_non_reusable_field_ids,
+            features: self.features,
             enable_v2_manifest_paths: self.enable_v2_manifest_paths,
             session,
             auto_cleanup: self.auto_cleanup,
@@ -372,8 +393,12 @@ impl<S> WriteParams<S> {
         }
     }
 
+    /// The data file version of a table created with these params.
     pub fn storage_version_or_default(&self) -> ConcreteFileVersion {
-        self.data_storage_version.unwrap_or_default().resolve()
+        match (self.data_storage_version, self.features.edition()) {
+            (None, Some(edition)) => edition.file_version(),
+            (version, _) => version.unwrap_or_default().resolve(),
+        }
     }
 
     pub fn store_registry(&self) -> Arc<ObjectStoreRegistry>

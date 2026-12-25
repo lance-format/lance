@@ -166,7 +166,9 @@ pub(super) fn prepare_write_schema(
     let schema = if dataset.is_none() {
         let mut schema = normalized_converted_schema;
         assign_new_table_field_ids(&mut schema, inherited_field_ids)?;
-        enable_managed_blobs_for_new_table(&mut schema, version)?;
+        if params.features.manages_new_blobs()? {
+            enable_managed_blobs_for_new_table(&mut schema, version)?;
+        }
         schema
     } else if let Some(dataset) = dataset
         && matches!(params.mode, WriteMode::Append | WriteMode::Create)
@@ -263,6 +265,13 @@ pub fn resolve_effective_write_version(
     params: &WriteParams,
 ) -> ConcreteFileVersion {
     match existing {
+        // Overwriting replaces every file, so an edition applies as on creation.
+        Some(_)
+            if matches!(params.mode, WriteMode::Overwrite)
+                && params.features.edition().is_some() =>
+        {
+            params.storage_version_or_default()
+        }
         Some(table) => params
             .data_storage_version
             .map(LanceFileVersion::resolve)

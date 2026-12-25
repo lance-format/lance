@@ -19,6 +19,7 @@ use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::IoStats;
 use lance_io::storage::Path;
+use lance_table::feature_flags::Feature;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{
     DataStorageFormat, Fragment, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -349,6 +350,7 @@ async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
     );
     manifest.version = 3;
     manifest.next_row_id = 107;
+    manifest.enable_features(&[Feature::SpilledRowLineage]);
     publish_manifest(&store, &base, &mut manifest).await;
 
     let table = Table::open(uri).await.unwrap();
@@ -596,6 +598,7 @@ async fn sparse_ranges_read_unordered_spilled_lineage(
     );
     manifest.version = 10;
     manifest.next_row_id = 2 * u64::from(ROWS);
+    manifest.enable_features(&[Feature::SpilledRowLineage]);
     publish_manifest(&store, &base, &mut manifest).await;
     let budget = Arc::new(ReadMemoryBudget::new(if projected {
         64 << 20

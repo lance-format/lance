@@ -6,6 +6,7 @@
 //! No IO: manifests are built in memory.
 
 use super::*;
+use crate::feature_flags::Feature;
 use crate::format::key_existence::FilterType;
 use crate::format::{
     DataFile, DataStorageFormat, DeletionFile, DeletionFileType, Fragment, Manifest, RowIdMeta,
@@ -21,7 +22,7 @@ use crate::transaction::action::{
     SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables, UserStep,
 };
 use crate::transaction::test_support::{
-    default_build_config, overlay_with_field, sample_index_metadata,
+    default_build_config, overlay_with_field, sample_index_metadata, with_features,
 };
 use crate::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
@@ -73,7 +74,7 @@ fn table() -> Manifest {
         HashMap::new(),
     );
     manifest.version = 2;
-    manifest
+    with_features(manifest, &[Feature::CoveredIndexMetadata])
 }
 
 fn field_file(name: &str, field: i32) -> DataFile {

@@ -1242,10 +1242,7 @@ impl DefaultCompactionPlanner {
         hooks: &CompactionHooks<'_>,
     ) -> Result<CompactionPlanningResult> {
         let write_version = self.options.write_version(dataset);
-        validate_write_version(
-            dataset.manifest.data_storage_format.lance_file_format(),
-            write_version,
-        )?;
+        validate_write_version(&dataset.manifest, write_version)?;
         if self.options.defer_index_remap && dataset.manifest.uses_stable_row_ids() {
             ensure_frag_reuse_recording_allowed(dataset, hooks).await?;
         }
@@ -1724,10 +1721,7 @@ impl DefaultCompactionPlanner {
         hooks: &CompactionHooks<'_>,
     ) -> Result<CompactionPlanningResult> {
         let write_version = self.options.write_version(dataset);
-        validate_write_version(
-            dataset.manifest.data_storage_format.lance_file_format(),
-            write_version,
-        )?;
+        validate_write_version(&dataset.manifest, write_version)?;
         let mut all_tasks = if self.options.scope == CompactionScope::RepackColumns {
             Vec::new()
         } else {

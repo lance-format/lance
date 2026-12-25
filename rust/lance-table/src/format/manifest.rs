@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{Feature, FeatureSet};
+use crate::feature_flags::{Feature, FeatureChange, FeatureSet, TableFeatures};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
@@ -213,6 +213,20 @@ impl Manifest {
         &self.feature_set
     }
 
+    /// The enabled features as users see them, relative to the nearest edition.
+    ///
+    /// ```
+    /// # fn show(manifest: &lance_table::format::Manifest) {
+    /// println!("{}", manifest.table_features()); // 15 +stable_row_ids
+    /// # }
+    /// ```
+    pub fn table_features(&self) -> TableFeatures {
+        TableFeatures::new(
+            self.feature_set,
+            self.data_storage_format.lance_file_format(),
+        )
+    }
+
     /// The reader features as stored in the manifest, one bit per feature.
     #[deprecated(since = "17.0.0", note = "use Manifest::feature_set instead")]
     pub fn reader_feature_flags(&self) -> u64 {
@@ -320,7 +334,7 @@ impl Manifest {
             index_section: None, // Caller should update index if they want to keep them.
             timestamp_nanos: 0,  // This will be set on commit
             tag: None,
-            feature_set: previous.feature_set.carry_forward(&[]),
+            feature_set: previous.feature_set.without_derived(),
             max_fragment_id: previous.max_fragment_id,
             max_allocated_field_id: previous.max_allocated_field_id,
             transaction_file: None,
@@ -381,25 +395,9 @@ impl Manifest {
             index_section: None, // These will be set on commit
             timestamp_nanos: self.timestamp_nanos,
             tag: None,
-            // Not derivable from the manifest, so it would be lost like any other
-            // zeroed word: a clone of a table with covering indexes would come
-            // back unfenced, and since the clone copies the index metadata
-            // wholesale -- `covering_fields` included -- a build that predates
-            // covering could then open it and read carried columns as keyed ones.
-            // Kept unconditionally rather than derived from the cloned indexes:
-            // over-fencing a clone is harmless, under-fencing one is not. The
-            // independent-layout bit goes with it, so the cloned entries are
-            // written back under the contract they were read with.
-            // Sticky capabilities are also retained because the clone keeps the
-            // source file identities that require them. So are stable row ids:
-            // they are otherwise derived from the fragments, so a clone of a table
-            // whose rows were all deleted would lose them and stop assigning ids
-            // from `next_row_id`.
-            feature_set: self.feature_set.carry_forward(&[
-                Feature::CoveredIndexMetadata,
-                Feature::IndependentCoveringFields,
-                Feature::StableRowIds,
-            ]),
+            // The clone holds the same fragments and indices, so it needs the same
+            // features. Whether to write a transaction file is decided per commit.
+            feature_set: self.feature_set,
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
             transaction_file: (!transaction_file.is_empty()).then_some(transaction_file),
@@ -1029,6 +1027,17 @@ pub struct ManifestBuildConfig {
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
     /// Physical counts from the replacement files, in transaction order.
     pub(crate) replacement_rows: Option<Arc<[u64]>>,
+    /// Features to enable or disable in this commit. Like the definitions above,
+    /// a commit-time input that is not part of the transaction.
+    feature_change: Option<RequestedFeatureChange>,
+}
+
+/// A change to the features of a table, with what is known about the versions before it.
+#[derive(Debug, Clone)]
+struct RequestedFeatureChange {
+    change: FeatureChange,
+    /// No version up to this one uses a feature that `change` disables.
+    history_checked_through: Option<u64>,
 }
 
 impl Default for ManifestBuildConfig {
@@ -1044,6 +1053,7 @@ impl Default for ManifestBuildConfig {
             replacement_rows: None,
             verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
+            feature_change: None,
         }
     }
 }
@@ -1210,6 +1220,46 @@ impl ManifestBuildConfig {
                 .iter()
                 .any(|definition| !current.contains(&definition.id))
         })
+    }
+
+    /// Change the features of the table in this commit.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::FeatureChange;
+    /// use lance_table::format::ManifestBuildConfig;
+    ///
+    /// let change = FeatureChange::parse(Some("15"), &[] as &[&str], &[] as &[&str])?;
+    /// let config = ManifestBuildConfig::new().with_feature_change(change);
+    /// assert!(config.feature_change().is_some());
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn with_feature_change(mut self, change: FeatureChange) -> Self {
+        self.feature_change = (!change.is_empty()).then_some(RequestedFeatureChange {
+            change,
+            history_checked_through: None,
+        });
+        self
+    }
+
+    /// The change to the features of the table in this commit, if any.
+    pub fn feature_change(&self) -> Option<&FeatureChange> {
+        self.feature_change.as_ref().map(|request| &request.change)
+    }
+
+    /// Like [`Self::with_feature_change`], for a caller that checked that no version up
+    /// to `version` uses a feature that `change` disables. Without that, a commit cannot
+    /// disable a feature that earlier versions may need.
+    #[doc(hidden)]
+    pub fn with_checked_feature_change(self, change: FeatureChange, version: u64) -> Self {
+        let mut config = self.with_feature_change(change);
+        if let Some(request) = &mut config.feature_change {
+            request.history_checked_through = Some(version);
+        }
+        config
+    }
+
+    pub(crate) fn feature_history_checked_through(&self) -> Option<u64> {
+        self.feature_change.as_ref()?.history_checked_through
     }
 
     /// Attach preloaded external row lineage sequences for fragments whose

@@ -582,6 +582,7 @@ pub(crate) async fn open_index_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::FeatureChange;
     use crate::dataset::WriteParams;
     use crate::dataset::transaction::{Operation, Transaction};
     use crate::index::frag_reuse::build_frag_reuse_index_metadata;
@@ -593,6 +594,7 @@ mod tests {
     use lance_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails};
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_linalg::distance::MetricType;
+    use lance_table::feature_flags::Feature;
     use rstest::rstest;
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -1127,9 +1129,19 @@ mod tests {
         )
         .unwrap();
         let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
-        let mut dataset = Dataset::write(reader, "memory://fts_covering_meta_hints", None)
-            .await
-            .unwrap();
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://fts_covering_meta_hints",
+            Some(WriteParams {
+                features: FeatureChange::enabling([
+                    Feature::ObjectMetadata,
+                    Feature::IndependentCoveringFields,
+                ]),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
 
         let fts_params =
             InvertedIndexParams::default().with_covering_columns(vec!["id".to_string()]);

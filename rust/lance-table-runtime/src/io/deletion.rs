@@ -8,6 +8,7 @@ use crate::base::TableStorage;
 use crate::caches::DeletionFileKey;
 use crate::{Table, TableView};
 use lance_core::utils::deletion::DeletionVector;
+use lance_table::feature_flags::Feature;
 use lance_table::format::{BasePath, DeletionFile};
 use lance_table::io::deletion::read_deletion_file;
 
@@ -115,22 +116,19 @@ where
     Ok(rows_then.iter().any(|row| !rows_now.contains(row)))
 }
 
-/// Table config key: the largest bitmap encoding, in bytes, of a deletion
-/// vector that writers keep in the manifest rather than in a file under
-/// `_deletions/`. Unset or `0` always writes a file.
-///
-/// A reader pays one request per deletion file it needs, so a table whose
-/// fragments each lost a few rows pays one request per fragment on its first
-/// take; inline vectors come with the manifest instead.
-pub const INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY: &str = "lance.deletions.inline_max_bytes";
+pub use lance_table::feature_flags::INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY;
 
-/// The configured maximum bytes of an inline deletion vector, or zero when unset.
+/// The configured maximum bytes of an inline deletion vector, or zero when unset or
+/// when the table has not enabled inline deletions.
 pub fn inline_deletions_max_bytes(
     manifest: &lance_table::format::Manifest,
 ) -> lance_core::Result<usize> {
     let Some(value) = manifest.config.get(INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY) else {
         return Ok(0);
     };
+    if !manifest.feature_set().is_enabled(Feature::InlineDeletions) {
+        return Ok(0);
+    }
     value.trim().parse().map_err(|err| {
         lance_core::Error::invalid_input(format!(
             "table config {INLINE_DELETIONS_MAX_BYTES_CONFIG_KEY} must be a number of bytes, got `{value}`: {err}"

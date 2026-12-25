@@ -3,6 +3,7 @@
 
 use super::support::*;
 use super::*;
+use crate::dataset::{CommitBuilder, FeatureChange};
 
 #[tokio::test]
 async fn test_drop_index() {
@@ -837,6 +838,10 @@ async fn test_staged_btree_row_domains_reject_partial_migration(
 ) {
     let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+        .await
+        .unwrap();
     assert!(dataset.manifest.uses_stable_row_ids());
     let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
     assert_eq!(legacy.len(), 2);
@@ -927,6 +932,10 @@ async fn test_staged_btree_row_domains_reject_mixed_incoming(
 ) {
     let dir = copy_test_data_to_tmp("v14.0.0-beta.15/stable_row_id_btree.lance").unwrap();
     let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    dataset
+        .update_features(&FeatureChange::enabling([Feature::RowAddrIndices]))
+        .await
+        .unwrap();
     let legacy = dataset.load_indices_by_name("value_idx").await.unwrap();
     let first = legacy
         .iter()
@@ -3170,14 +3179,12 @@ async fn test_committing_a_compaction_an_unsupported_index_covers_is_rejected() 
     assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
 }
 
-/// A commit derives the covering bits from the declarations it commits. A
-/// suffix-layout index needs only the covering bit, so its table stays open
+/// A suffix-layout index needs only the covering bit, so its table stays open
 /// to builds without the independent layout. An index keyed on `a` that
-/// carries `a` and `b` needs both bits. Either reads back as declared, an
-/// unrelated commit keeps the bits, and dropping the index clears them.
-/// On a stable-row-id table the B-tree also stores row addresses, so it
-/// sets the writer-only row-address bit too, which the unrelated commit
-/// keeps and the drop clears.
+/// carries `a` and `b` needs both bits. Either reads back as declared, and
+/// neither an unrelated commit nor dropping the index changes the bits.
+/// On a stable-row-id table the B-tree also stores row addresses, so the
+/// table has the writer-only row-address bit too.
 #[rstest]
 #[case::suffix(false, false, Feature::CoveredIndexMetadata.test_mask())]
 #[case::independent(true, false, Feature::CoveredIndexMetadata.test_mask() | Feature::IndependentCoveringFields.test_mask())]
@@ -3209,6 +3216,14 @@ async fn test_covering_bits_follow_the_committed_declarations(
         (vec![a, b], vec![b])
     };
 
+    if keys_only {
+        dataset
+            .update_features(&FeatureChange::enabling([
+                Feature::IndependentCoveringFields,
+            ]))
+            .await
+            .unwrap();
+    }
     let transaction = redeclare_covering(
         &dataset,
         &plain,
@@ -3239,8 +3254,8 @@ async fn test_covering_bits_follow_the_committed_declarations(
     assert_eq!(stored[0].keyed_field(), Some(a));
 
     dataset.drop_index(&plain.name).await.unwrap();
-    assert_eq!(covering_bits(&dataset), (0, 0));
-    assert!(!row_addr_fence(&dataset));
+    assert_eq!(covering_bits(&dataset), (expected, expected));
+    assert_eq!(row_addr_fence(&dataset), stable_row_ids);
 }
 
 /// A segment keyed on `a` and `b` that carries `a` is composite, so it
@@ -3254,7 +3269,15 @@ async fn test_commit_existing_index_segments_reads_keys_like_the_manifest(
     #[case] covering_fields: &[&str],
     #[case] commits: bool,
 ) {
-    let mut dataset = write_btree_table("memory://", &[], None).await;
+    let mut dataset = write_btree_table(
+        "memory://",
+        &[],
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await;
     let ids = |names: &[&str]| -> Vec<i32> {
         names
             .iter()
@@ -3317,6 +3340,7 @@ async fn two_btree_segments() -> (Dataset, [IndexMetadata; 2]) {
         Some(WriteParams {
             max_rows_per_file: 20,
             max_rows_per_group: 20,
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
             ..Default::default()
         }),
     )
@@ -3427,7 +3451,7 @@ async fn test_commit_existing_index_segments_retains_a_sibling_in_the_other_layo
 }
 
 /// A commit that loses a race retries against the winner's index list. The
-/// retry here needs the independent layout, so the suffix entry the winner
+/// retry here enables the independent layout, so the suffix entry the winner
 /// committed must be stored as its keys in that same manifest: the flag is
 /// never published beside a suffix-layout entry.
 #[tokio::test]
@@ -3456,8 +3480,11 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
             Feature::CoveredIndexMetadata.test_mask()
         )
     );
-    dataset
-        .apply_commit(retried, &Default::default(), &Default::default())
+    dataset = CommitBuilder::new(Arc::new(dataset))
+        .with_feature_change(FeatureChange::enabling([
+            Feature::IndependentCoveringFields,
+        ]))
+        .execute(retried)
         .await
         .unwrap();
     let covering =
@@ -3508,15 +3535,22 @@ async fn test_retry_stores_the_winners_suffix_entry_as_its_keys() {
 /// that entry reads back keys-only, so the bit outlives the independent
 /// index that set it. The committing session caches what a fresh reader
 /// decodes, so dropping that index sets the same bits warm or cold.
-/// Dropping the last covered index is the atomic reverse conversion the
-/// format asks for, so both bits clear together.
+/// The bits outlive the last covered index too, until the feature is disabled.
 #[rstest]
 #[case::warm(false)]
 #[case::cold(true)]
 #[tokio::test]
 async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool) {
     let dir = TempStrDir::default();
-    let mut dataset = write_btree_table(dir.as_str(), &["a", "c"], None).await;
+    let mut dataset = write_btree_table(
+        dir.as_str(),
+        &["a", "c"],
+        Some(WriteParams {
+            features: FeatureChange::enabling([Feature::IndependentCoveringFields]),
+            ..Default::default()
+        }),
+    )
+    .await;
     let [a, b, c] = ["a", "b", "c"].map(|name| dataset.schema().field_id(name).unwrap());
     let indices = dataset.load_indices().await.unwrap();
     let plain = |keyed: i32| {
@@ -3557,7 +3591,12 @@ async fn test_independent_bit_outlives_the_index_that_set_it(#[case] cold: bool)
     assert_eq!((suffix.fields, suffix.covering_fields), (vec![a], vec![b]));
 
     dataset.drop_index(&plain(a).name).await.unwrap();
-    assert_eq!(covering_bits(&dataset), (0, 0));
+    assert_eq!(covering_bits(&dataset), (covering, covering));
+    let disable =
+        FeatureChange::parse(None, &[] as &[&str], &["independent_covering_fields"]).unwrap();
+    dataset.update_features(&disable).await.unwrap();
+    let covered = Feature::CoveredIndexMetadata.test_mask();
+    assert_eq!(covering_bits(&dataset), (covered, covered));
 }
 
 /// `Manifest::shallow_clone` builds the clone's flags directly, and the
@@ -3569,6 +3608,12 @@ async fn test_shallow_clone_keeps_the_independent_covering_contract() {
     let a = dataset.schema().field_id("a").unwrap();
     let b = dataset.schema().field_id("b").unwrap();
     let plain = dataset.load_indices().await.unwrap()[0].clone();
+    dataset
+        .update_features(&FeatureChange::enabling([
+            Feature::IndependentCoveringFields,
+        ]))
+        .await
+        .unwrap();
     let transaction = redeclare_covering(&dataset, &plain, vec![a], vec![a, b]);
     dataset
         .apply_commit(transaction, &Default::default(), &Default::default())

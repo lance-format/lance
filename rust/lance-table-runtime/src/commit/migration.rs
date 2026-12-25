@@ -490,23 +490,24 @@ mod tests {
     }
 
     #[test]
-    fn storage_contract_finalization_derives_capability() {
+    fn storage_contract_finalization_does_not_enable_mixed_versions() {
         let mut manifest = make_storage_contract_manifest(
             ConcreteFileVersion::V2_0,
             &[ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_2],
         );
 
+        let error =
+            lance_table::format::storage_contract::finalize_manifest_storage_version(&mut manifest)
+                .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("mixed_data_file_versions"),
+            "{error}"
+        );
+
+        manifest.enable_features(&[Feature::MixedDataFileVersions]);
         lance_table::format::storage_contract::finalize_manifest_storage_version(&mut manifest)
             .unwrap();
-
-        assert_ne!(
-            manifest.reader_feature_word() & Feature::MixedDataFileVersions.test_mask(),
-            0
-        );
-        assert_ne!(
-            manifest.writer_feature_word() & Feature::MixedDataFileVersions.test_mask(),
-            0
-        );
         check_storage_version(&mut manifest).unwrap();
     }
 

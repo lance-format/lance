@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 public class UpdateTest {
@@ -98,6 +99,10 @@ public class UpdateTest {
         version == DataStorageVersion.STABLE
             ? "2.2"
             : version == DataStorageVersion.NEXT ? "2.3" : version.toRustString();
+    dataset.updateFeatures(
+        Optional.empty(),
+        Collections.singletonList("mixed_data_file_versions"),
+        Collections.emptyList());
     UpdateResult result =
         dataset.update(
             new UpdateParams(ImmutableMap.of("name", "'updated'")).withDataStorageVersion(version));

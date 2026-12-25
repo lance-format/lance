@@ -39,7 +39,7 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{
     BlobHandling, Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
-    format_field_path_minimal,
+    first_decimal32_or_decimal64_field, format_field_path_minimal,
 };
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_datafusion::utils::StreamingWriteSource;
@@ -53,6 +53,7 @@ use lance_encoding::constants::{
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_table::feature_flags::Feature;
 use lance_table::format::{
     Fragment, apply_column_metadata_alteration, overlay::TOMBSTONE_FIELD_ID,
     plan_metadata_alter_columns,
@@ -481,7 +482,14 @@ pub(super) async fn add_columns_to_fragments(
     let check_names = |output_schema: &ArrowSchema| {
         // Invalid output names can fail field-path resolution while staging
         // columns, before the manifest write boundary validates the full schema.
-        Schema::try_from(output_schema)?.validate_writable()?;
+        let new_columns = Schema::try_from(output_schema)?;
+        new_columns.validate_writable()?;
+        if first_decimal32_or_decimal64_field(&new_columns).is_some() {
+            dataset.features().ensure_enabled(
+                &[Feature::Decimal32AndDecimal64],
+                "Adding a decimal32 or decimal64 column",
+            )?;
+        }
         for field in &dataset.schema().fields {
             if let Ok(out_field) = output_schema.field_with_name(&field.name) {
                 let ds_field = ArrowField::from(field);
@@ -2099,6 +2107,8 @@ pub(super) async fn drop_columns(
 
 #[cfg(test)]
 mod test {
+    use crate::dataset::FeatureChange;
+    use lance_table::feature_flags::Feature;
     use std::{collections::HashMap, fs, num::NonZero, path::Path as StdPath, sync::Mutex};
 
     use crate::dataset::transaction::Transaction;
@@ -3997,6 +4007,7 @@ mod test {
                 data_storage_version: Some(LanceFileVersion::V2_1),
                 max_rows_per_file: 1,
                 max_rows_per_group: 1,
+                features: FeatureChange::enabling([Feature::MixedDataFileVersions]),
                 ..Default::default()
             }),
         )
@@ -6428,7 +6439,10 @@ mod test {
 
     #[tokio::test]
     async fn mixed_exact_versions_reject_ambiguous_nested_drop() -> Result<()> {
-        let dataset = prepare_dataset(LanceFileVersion::V2_0).await?;
+        let mut dataset = prepare_dataset(LanceFileVersion::V2_0).await?;
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+            .await?;
         let batch = dataset.scan().try_into_batch().await?;
         let params = WriteParams {
             mode: WriteMode::Append,
@@ -6459,7 +6473,10 @@ mod test {
         #[case] target: ConcreteFileVersion,
         #[case] preserves_people: bool,
     ) -> Result<()> {
-        let dataset = prepare_dataset(default).await?;
+        let mut dataset = prepare_dataset(default).await?;
+        dataset
+            .update_features(&FeatureChange::enabling([Feature::MixedDataFileVersions]))
+            .await?;
         let batch = dataset
             .scan()
             .project(&["people"])?
@@ -9066,11 +9083,17 @@ mod test {
     #[tokio::test]
     async fn test_alter_columns_cast_fails_with_covering_index(#[case] fields: &[&str]) {
         for (column, refused) in [("key", true), ("carried", true), ("other", false)] {
-            let dataset = lance_datagen::gen_batch()
+            let mut dataset = lance_datagen::gen_batch()
                 .col("key", lance_datagen::array::step::<Int32Type>())
                 .col("carried", lance_datagen::array::step::<Int32Type>())
                 .col("other", lance_datagen::array::step::<Int32Type>())
                 .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap();
+            dataset
+                .update_features(&FeatureChange::enabling([
+                    Feature::IndependentCoveringFields,
+                ]))
                 .await
                 .unwrap();
             let field_id = |name: &str| dataset.schema().field_id(name).unwrap();

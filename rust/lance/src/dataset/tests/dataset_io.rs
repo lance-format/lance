@@ -24,13 +24,14 @@ use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation, Transaction};
 use crate::dataset::{
-    DatasetRuntimeConfig, ReadParams, deep_clone_copy_parallelism,
+    DatasetRuntimeConfig, FeatureChange, ReadParams, deep_clone_copy_parallelism,
     parse_deep_clone_stream_concurrency, sample_row_offsets, validate_dataset_root_for_drop,
     write_manifest_file,
 };
 use crate::session::caches::ManifestKey;
 use crate::session::{Session, UnregisteredExternalBlobPolicy};
 use crate::utils::test::copy_test_data_to_tmp;
+use crate::utils::test::to_edition;
 use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_field_with_options};
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
 
@@ -86,6 +87,7 @@ use lance_io::storage::{
 use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
+use lance_table::feature_flags::Feature;
 use lance_table::io::commit::{ConditionalPutCommitHandler, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
 use rand::{SeedableRng, rngs::StdRng};
@@ -1977,9 +1979,17 @@ async fn test_write_manifest(
         manifest.data_storage_format.version.to_manifest_string(),
         "stable" | "next"
     ));
-    assert_eq!(manifest.reader_feature_word(), 0);
+    // The features of the default edition, which legacy files do not get.
+    let created = match data_storage_version {
+        LanceFileVersion::Legacy => 0,
+        _ => {
+            feature_flags::Feature::CoveredIndexMetadata.test_mask()
+                | feature_flags::Feature::MixedDataFileVersions.test_mask()
+        }
+    };
+    assert_eq!(manifest.reader_feature_word(), created);
     assert_eq!(manifest.table_uuid, None);
-    assert_eq!(manifest.writer_feature_word(), 0);
+    assert_eq!(manifest.writer_feature_word(), created);
 
     // Create one with deletions
     dataset.delete("i < 10").await.unwrap();
@@ -2004,11 +2014,11 @@ async fn test_write_manifest(
     .unwrap();
     assert_eq!(
         manifest.writer_feature_word(),
-        feature_flags::Feature::DeletionFiles.test_mask()
+        created | feature_flags::Feature::DeletionFiles.test_mask()
     );
     assert_eq!(
         manifest.reader_feature_word(),
-        feature_flags::Feature::DeletionFiles.test_mask()
+        created | feature_flags::Feature::DeletionFiles.test_mask()
     );
 
     // Write with custom manifest
@@ -2111,7 +2121,8 @@ async fn test_clone_rejects_unknown_writer_requirements() {
 async fn open_rejects_mixed_file_versions_without_capability() {
     let uri = TempStdDir::default();
     create_file(&uri, WriteMode::Create, LanceFileVersion::V2_0).await;
-    let dataset = Dataset::open(uri.to_str().unwrap()).await.unwrap();
+    let mut dataset = Dataset::open(uri.to_str().unwrap()).await.unwrap();
+    dataset.update_features(&to_edition("1")).await.unwrap();
     let mut manifest = read_manifest(
         dataset.table_state.object_store.as_ref(),
         &dataset.table_state.manifest_location.path,
@@ -2499,10 +2510,14 @@ async fn test_serialized_manifest_rejects_missing_mixed_version_capability() {
     let data = gen_batch()
         .col("i", array::step::<Int32Type>())
         .into_reader_rows(RowCount::from(1), BatchCount::from(1));
-    let dataset = Dataset::write(data, &test_uri, None).await.unwrap();
+    let params = WriteParams {
+        features: to_edition("1"),
+        ..Default::default()
+    };
+    let dataset = Dataset::write(data, &test_uri, Some(params)).await.unwrap();
 
     let mut manifest = dataset.manifest.as_ref().clone();
-    manifest.data_storage_format = DataStorageFormat::new(ConcreteFileVersion::V2_0);
+    manifest.data_storage_format = DataStorageFormat::new(ConcreteFileVersion::V2_1);
     let serialized_manifest = pb::Manifest::from(&manifest).encode_to_vec();
 
     let error = DatasetBuilder::from_uri(&test_uri)
@@ -3123,6 +3138,7 @@ async fn test_deep_clone_rejects_path_collisions_before_copying(
             ),
             target_bases: Some(vec![1]),
             data_storage_version: Some(LanceFileVersion::V2_2),
+            features: FeatureChange::enabling([Feature::DeletionFilePaths]),
             ..Default::default()
         }),
     )
@@ -5420,6 +5436,7 @@ async fn overwrite_legacy_dataset_with_decimal32_and_decimal64_files() {
         &test_uri,
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::Legacy),
+            features: FeatureChange::enabling([Feature::Decimal32AndDecimal64]),
             ..Default::default()
         }),
     )

@@ -114,7 +114,9 @@ def test_commit_index_round_trips_object_metadata(
     from lance._dataset.index import Index
 
     index_id = dataset_with_index.describe_indices()[0].segments[0].uuid
-    dataset = lance.write_dataset(test_table, tmp_path / "dataset_metadata")
+    dataset = lance.write_dataset(
+        test_table, tmp_path / "dataset_metadata", features=["object_metadata"]
+    )
     shutil.copytree(
         Path(dataset_with_index.uri) / "_indices" / index_id,
         Path(dataset.uri) / "_indices" / index_id,
@@ -168,7 +170,9 @@ def test_commit_index_round_trips_local_fragment_aliases(
     from lance._dataset.index import Index
 
     index_id = dataset_with_index.describe_indices()[0].segments[0].uuid
-    dataset = lance.write_dataset(test_table, tmp_path / "dataset_aliases")
+    dataset = lance.write_dataset(
+        test_table, tmp_path / "dataset_aliases", features=["local_fragment_aliases"]
+    )
     dataset = lance.write_dataset(test_table, dataset.uri, mode="append")
     shutil.copytree(
         Path(dataset_with_index.uri) / "_indices" / index_id,

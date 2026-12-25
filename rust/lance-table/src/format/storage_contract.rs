@@ -149,14 +149,23 @@ fn check_manifest_storage_contract(
             }
             StorageContractMode::Commit => {}
             StorageContractMode::Finalize => {
-                manifest.feature_set = manifest
-                    .feature_set
-                    .with(&[Feature::MixedDataFileVersions])?;
+                return Err(mixed_versions_error(file_version, effective_version));
             }
         }
     }
 
     Ok(())
+}
+
+/// Refuse to add files of version `requested` to a table whose default is `default`
+/// and that has not enabled mixed versions.
+pub fn mixed_versions_error(requested: ConcreteFileVersion, default: ConcreteFileVersion) -> Error {
+    Error::invalid_input(format!(
+        "Writing file version {requested} into this table needs feature mixed_data_file_versions, \
+         which it has not enabled. Enable it with \
+         update_features(enable=[\"mixed_data_file_versions\"]), or omit data_storage_version \
+         to write the table's default ({default})."
+    ))
 }
 
 /// Validate data-file column mappings independently of the manifest default version.
