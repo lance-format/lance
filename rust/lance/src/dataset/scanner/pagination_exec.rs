@@ -1769,8 +1769,13 @@ impl Scanner {
             None
         };
 
-        // Handle `max_results(0)` or already-exhausted `max_results` cleanly.
-        if page_limit == 0 {
+        // Handle `max_results(0)`, already-exhausted `max_results`, or a query that
+        // matches no row cleanly.
+        if page_limit == 0
+            || resolved_vector
+                .as_ref()
+                .is_some_and(|resolved| resolved.is_cosine_zero_query())
+        {
             let out_schema = self.paginated_output_schema(&base_scanner).await?;
             let token_slot = Arc::new(OnceLock::new());
             let stream = PaginatedStream {
