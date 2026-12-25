@@ -221,6 +221,8 @@ struct ScopedFragmentRead {
     // Physical offsets selected before coalescing reads across small holes.
     selected_offsets: Option<Arc<RoaringBitmap>>,
     ranges: Vec<Range<u64>>,
+    // Read every live row. `ranges` is then filled when the fragment is opened.
+    all_live_rows: bool,
     physical_selection: Option<Arc<RowAddrTreeMap>>,
     // The scan's projection plus the columns the filter needs
     read_projection: Arc<Projection>,
@@ -1165,6 +1167,7 @@ impl FilteredReadStream {
         Ok(FilteredReadInternalPlan {
             ranges_exclude_deletions: options.fragments.is_none() && !options.with_deleted_rows,
             rows: fragments_to_read,
+            all_live_rows: false,
             physical_selection: None,
             filters,
             scan_range_after_filter,
@@ -2095,6 +2098,28 @@ impl FilteredReadOptions {
         }
     }
 
+    /// Whether a read without an index can take every live row of the selected
+    /// fragments, so that its plan does not need to know which rows are deleted.
+    fn reads_all_live_rows(&self) -> bool {
+        self.scan_range_before_filter.is_none()
+            && self.physical_row_addr_prefilter.is_none()
+            && !self.with_deleted_rows
+            && !self.only_indexed_fragments
+    }
+
+    /// The filter of every selected fragment when no index answers a part of it.
+    fn filters_without_index(&self, dataset: &Dataset) -> HashMap<u32, Arc<Expr>> {
+        self.full_filter
+            .as_ref()
+            .map_or_else(HashMap::new, |filter| {
+                let filter = Arc::new(filter.clone());
+                self.selected_fragments(dataset)
+                    .iter()
+                    .map(|fragment| (fragment.id as u32, filter.clone()))
+                    .collect()
+            })
+    }
+
     /// Specify the fragments to read.
     ///
     /// Scan results will be returned in the order of the fragments given here.
@@ -2405,11 +2430,17 @@ pub struct FilteredReadPlan {
 /// This avoids expensive range↔bitmap conversion
 #[derive(Clone, Debug)]
 struct FilteredReadInternalPlan {
-    /// Only internal scans over manifest descriptors guarantee live physical ranges.
+    /// Only internal scans over manifest descriptors, and those that load the deletions
+    /// of a fragment as they open it, guarantee live physical ranges.
     /// Imported and row-stream plans must keep the reader's deletion check.
     ranges_exclude_deletions: bool,
     /// Fragment ID to ranges to read (BTreeMap for deterministic order with scan_range_after_filter)
     rows: BTreeMap<u32, Vec<Range<u64>>>,
+    /// Read every live row of the selected fragments; `rows` is then empty.
+    /// The deletions of a fragment are loaded when it is opened, so a scan
+    /// that stops early does not load the others, and the ranges between
+    /// scattered deletions are held only for the fragments being read.
+    all_live_rows: bool,
     /// For physical scans without an index, defer range expansion and deletion
     /// checks to each fragment's read windows.
     physical_selection: Option<Arc<RowAddrTreeMap>>,
@@ -2422,6 +2453,19 @@ struct FilteredReadInternalPlan {
 }
 
 impl FilteredReadInternalPlan {
+    /// Read every live row of the selected fragments. Which rows those are is
+    /// left to the reads of the fragments, so this plan needs no I/O.
+    fn for_all_live_rows(dataset: &Dataset, options: &FilteredReadOptions) -> Self {
+        Self {
+            ranges_exclude_deletions: true,
+            rows: BTreeMap::new(),
+            all_live_rows: true,
+            physical_selection: None,
+            filters: options.filters_without_index(dataset),
+            scan_range_after_filter: options.scan_range_after_filter.clone(),
+        }
+    }
+
     /// Convert internal plan (ranges) to external plan (bitmap) for distributed execution
     fn to_external_plan(&self, fragments: &[Fragment]) -> FilteredReadPlan {
         let mut rows = RowAddrTreeMap::new();
@@ -2799,6 +2843,7 @@ impl FilteredReadExec {
         let internal_plan = FilteredReadInternalPlan {
             ranges_exclude_deletions: false,
             rows: BTreeMap::new(),
+            all_live_rows: false,
             physical_selection: Some(Arc::new(plan.rows)),
             filters: plan.filters,
             scan_range_after_filter: plan.scan_range_after_filter,
@@ -2825,24 +2870,13 @@ impl FilteredReadExec {
                 if let Some(rows) = &options.physical_row_addr_prefilter {
                     validate_physical_rows(&dataset, rows).await?;
                     if index_input.is_none() {
-                        let filters =
-                            options
-                                .full_filter
-                                .as_ref()
-                                .map_or_else(HashMap::new, |filter| {
-                                    let filter = Arc::new(filter.clone());
-                                    options
-                                        .selected_fragments(&dataset)
-                                        .iter()
-                                        .map(|fragment| (fragment.id as u32, filter.clone()))
-                                        .collect()
-                                });
                         return Ok(FilteredReadInternalPlan {
                             ranges_exclude_deletions: false,
                             rows: BTreeMap::new(),
+                            all_live_rows: false,
                             physical_selection: (!options.only_indexed_fragments)
                                 .then(|| rows.clone()),
-                            filters,
+                            filters: options.filters_without_index(&dataset),
                             scan_range_after_filter: options.scan_range_after_filter.clone(),
                         });
                     }
@@ -2985,16 +3019,26 @@ impl FilteredReadExec {
             let inner = if let Some(running_stream) = &*running_stream {
                 running_stream.get_stream(&metrics, partition)
             } else {
-                let plan = Self::get_or_create_plan_impl(
-                    &plan_cell,
-                    dataset.clone(),
-                    &options,
-                    index_input.as_ref(),
-                    partition,
-                    context.clone(),
-                )
-                .await
-                .map_err(|e| DataFusionError::External(e.into()))?;
+                // A plan in the cell can be exported, so it lists the live rows. A read
+                // that has none yet leaves them to its fragments.
+                let plan = if plan_cell.get().is_none()
+                    && index_input.is_none()
+                    && options.reads_all_live_rows()
+                {
+                    FilteredReadInternalPlan::for_all_live_rows(&dataset, &options)
+                } else {
+                    Self::get_or_create_plan_impl(
+                        &plan_cell,
+                        dataset.clone(),
+                        &options,
+                        index_input.as_ref(),
+                        partition,
+                        context.clone(),
+                    )
+                    .await
+                    .map_err(|e| DataFusionError::External(e.into()))?
+                    .clone()
+                };
                 let scan_budget = query_read_budget(&dataset.session, &context).map(|reader| {
                     ScanBudget::new(
                         reader,
@@ -3008,7 +3052,7 @@ impl FilteredReadExec {
                     dataset,
                     options,
                     Arc::new(FilteredReadGlobalMetrics::new(&metrics)),
-                    plan.clone(),
+                    plan,
                     None,
                     None,
                     None,
@@ -3392,6 +3436,7 @@ impl RowStreamRead {
             FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3570,6 +3615,7 @@ impl RowStreamRead {
             return Ok(FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -3616,6 +3662,7 @@ impl RowStreamRead {
         Ok(FilteredReadInternalPlan {
             ranges_exclude_deletions: false,
             rows,
+            all_live_rows: false,
             physical_selection: None,
             filters: HashMap::new(),
             scan_range_after_filter: None,
@@ -7995,6 +8042,7 @@ mod tests {
             let plan = FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
@@ -8052,6 +8100,7 @@ mod tests {
             let plan = FilteredReadInternalPlan {
                 ranges_exclude_deletions: false,
                 rows,
+                all_live_rows: false,
                 physical_selection: None,
                 filters: HashMap::new(),
                 scan_range_after_filter: None,
