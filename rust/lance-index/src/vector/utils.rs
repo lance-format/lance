@@ -196,9 +196,16 @@ impl SimpleIndex {
             rq_graph_scoring: Default::default(),
         };
         let (res, _) = match &self.store {
-            SimpleStore::Float(store) => self
-                .index
-                .search_basic_with(query, 1, &params, None, visited, store)?,
+            SimpleStore::Float(store) => {
+                // Int8 vectors have Float32 centroids.
+                let query = if query.data_type() == &DataType::Int8 {
+                    cast(&query, &DataType::Float32).map_err(|e| Error::index(e.to_string()))?
+                } else {
+                    query
+                };
+                self.index
+                    .search_basic_with(query, 1, &params, None, visited, store)?
+            }
             SimpleStore::Binary(store) => {
                 let query = if query.data_type() == &DataType::UInt8 {
                     query
@@ -479,7 +486,7 @@ mod tests {
         do_prefetch(&unaligned[1..]);
     }
 
-    use arrow_array::{Float16Array, Float32Array, Float64Array, UInt8Array};
+    use arrow_array::{Float16Array, Float32Array, Float64Array, Int8Array, UInt8Array};
     use half::f16;
     use lance_arrow::FixedSizeListArrayExt;
     use num_traits::identities::Zero;
@@ -519,10 +526,16 @@ mod tests {
     fn test_simple_index_nearest_centroid(#[case] centroids: ArrayRef, #[case] query_val: f32) {
         let thread_pool = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let index = thread_pool.install(|| build_index(centroids, 16));
-        let query: ArrayRef = Arc::new(Float32Array::from(vec![query_val; 16]));
-        let (id, dist) = index.search(query, &mut index.visited_generator()).unwrap();
-        assert_eq!(id, 42);
-        assert_eq!(dist, 0.0);
+        // Int8 vectors are assigned to Float32 centroids.
+        let queries: [ArrayRef; 2] = [
+            Arc::new(Float32Array::from(vec![query_val; 16])),
+            Arc::new(Int8Array::from(vec![query_val as i8; 16])),
+        ];
+        for query in queries {
+            let (id, dist) = index.search(query, &mut index.visited_generator()).unwrap();
+            assert_eq!(id, 42);
+            assert_eq!(dist, 0.0);
+        }
     }
 
     /// A visited set reused across a thread's searches, as IVF assignment

@@ -430,6 +430,43 @@ def test_fixed_size_list_cast_without_nulls():
     assert casted.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
 
 
+def test_bf16_self_cast_and_string_target_edge_cases(monkeypatch):
+    bf16_arr = lance.arrow.cast(pa.array([1.0, None, 3.0], pa.float32()), "bf16")
+    bf16_fsl = pa.FixedSizeListArray.from_arrays(bf16_arr.slice(0, 2), 2)
+
+    # Casting bfloat16 (or FixedSizeList<bfloat16>) to itself should be a no-op
+    # and should not require ml_dtypes.
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    for target in [BFloat16Type(), "bfloat16", "bf16"]:
+        same = lance.arrow.cast(bf16_arr, target)
+        assert same == bf16_arr
+        assert same.is_null().to_pylist() == [False, True, False]
+
+    same_fsl = lance.arrow.cast(bf16_fsl, pa.list_(BFloat16Type(), 2))
+    assert same_fsl == bf16_fsl
+
+    # String target types on FixedSizeList should fall back to pyarrow instead of
+    # raising AttributeError inside pa.types.is_fixed_size_list(target_type).
+    fsl_f32 = pa.FixedSizeListArray.from_arrays(pa.array([1.0, 2.0], pa.float32()), 2)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        lance.arrow.cast(fsl_f32, "float32")
+
+    # Zero-width non-null FixedSizeList, target child field metadata, and cast kwargs.
+    fsl_zero = pa.array([[], [], []], type=pa.list_(pa.float32(), 0))
+    casted_zero = lance.arrow.cast(fsl_zero, pa.list_(pa.float64(), 0))
+    assert len(casted_zero) == 3
+    assert casted_zero.type == pa.list_(pa.float64(), 0)
+    assert casted_zero.to_pylist() == [[], [], []]
+
+    custom_type = pa.list_(pa.field("v", pa.float64(), nullable=True), 2)
+    assert lance.arrow.cast(fsl_f32, custom_type).type == custom_type
+
+    fsl_f64 = pa.FixedSizeListArray.from_arrays(pa.array([1.5, 2.5], pa.float64()), 2)
+    assert lance.arrow.cast(
+        fsl_f64, pa.list_(pa.int32(), 2), safe=False
+    ).to_pylist() == [[1, 2]]
+
+
 def test_bf16_roundtrip(tmp_path: Path):
     import numpy as np
     from ml_dtypes import bfloat16

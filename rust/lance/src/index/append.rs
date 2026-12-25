@@ -767,7 +767,8 @@ pub(super) async fn rebuild_scalar_segment_from_rows<'a>(
 /// older segments that need deletion cleanup also join the merge when a fragment
 /// they cover has a deletion vector. The deletion check is conservative for
 /// those segments because it cannot tell whether they were built after the
-/// deletions.
+/// deletions. A merge count from `segment_size_ratio` is taken as it is: a
+/// large segment with a few deleted rows waits until its size selects it.
 pub fn select_segments_to_merge<'a>(
     dataset: &Dataset,
     old_indices: &[&'a IndexMetadata],
@@ -779,9 +780,13 @@ pub fn select_segments_to_merge<'a>(
         .min(old_indices.len());
     let tail_start = old_indices.len() - num_to_merge;
 
-    // Append mode defers cleanup. Only an SRID table with segments outside
-    // the requested tail can need any additional segments.
-    if num_to_merge == 0 || tail_start == 0 || !dataset.manifest.uses_stable_row_ids() {
+    // Append mode and size tiers defer cleanup. Only an SRID table with
+    // segments outside the requested tail can need any additional segments.
+    if num_to_merge == 0
+        || options.segment_size_ratio.is_some()
+        || tail_start == 0
+        || !dataset.manifest.uses_stable_row_ids()
+    {
         return old_indices[tail_start..].to_vec();
     }
 
@@ -809,15 +814,18 @@ pub fn select_segments_to_merge<'a>(
     selected
 }
 
-/// Select the old segments for scalar optimize. With no new fragments, at
-/// least two old segments must be selected. An empty selection with new
-/// fragments is an append-only build.
+/// Select overlay owners for a default refresh, or the requested merge window.
+/// A lone segment with nothing to add, merge or refresh keeps its files.
 pub(super) fn select_scalar_segments_to_optimize<'a>(
     dataset: &Dataset,
     segments: &[&'a IndexMetadata],
     unindexed: &[Fragment],
     options: &OptimizeOptions,
+    refresh: &[&'a IndexMetadata],
 ) -> Option<Vec<&'a IndexMetadata>> {
+    if !refresh.is_empty() {
+        return Some(refresh.to_vec());
+    }
     let selected = select_segments_to_merge(dataset, segments, options);
     (!unindexed.is_empty() || selected.len() > 1).then_some(selected)
 }
@@ -828,6 +836,7 @@ async fn merge_scalar_indices<'a>(
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
     options: &OptimizeOptions,
+    refresh: &[&'a IndexMetadata],
     index_type: IndexType,
     field_path: &str,
     base_unindexed_bitmap: RoaringBitmap,
@@ -853,7 +862,7 @@ async fn merge_scalar_indices<'a>(
     let selected = if upgrade {
         Some(old_indices.to_vec())
     } else {
-        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options)
+        select_scalar_segments_to_optimize(&dataset, old_indices, unindexed, options, refresh)
     };
     let Some(mut selected_old_indices) = selected else {
         return Ok(None);
@@ -915,31 +924,14 @@ async fn merge_scalar_indices<'a>(
         let index = dataset
             .open_scalar_index_for_maintenance(field_path, &learned.uuid, &NoOpMetricsCollector)
             .await?;
-        if index
-            .as_any()
-            .downcast_ref::<json::JsonIndex>()
-            .is_some_and(json::JsonIndex::needs_type_inference)
-        {
-            // Include overlaid rows as well as appended fragments: an overlay
-            // can establish the first non-null value of an indexed path.
-            let coverage = tagged_segment_coverage(dataset.as_ref(), old_indices, None).await?;
-            let refresh = RefreshScope::from_segments(
-                &dataset,
-                old_indices,
-                coverage.as_ref(),
-                RoaringBitmap::new(),
-            )?;
-            let rows = refresh.training_rows(&dataset, unindexed);
-            super::scalar::json::needs_type_rebuild(
-                dataset.as_ref(),
-                field_path,
-                index.as_ref(),
-                rows,
-            )
-            .await?
-        } else {
-            false
-        }
+        super::scalar::json::needs_type_rebuild(
+            dataset.as_ref(),
+            field_path,
+            index.as_ref(),
+            unindexed,
+            old_indices,
+        )
+        .await?
     } else {
         false
     };
@@ -1885,6 +1877,25 @@ async fn merge_indices_impl<'a>(
             )
         };
     let unindexed = unindexed_rows.as_ref();
+    let refresh = if !first_is_vector_index
+        && verified_fts_coverage.is_none()
+        && unindexed.is_empty()
+        && options.num_indices_to_merge.is_none()
+        && super::scalar::merge::has_overlay_files(&dataset)
+        && super::optimize::covered_scalar_without_merge(&dataset, old_indices, options)
+    {
+        let indices = super::loading::load_all_indices(&dataset).await?;
+        if indices
+            .iter()
+            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
+        {
+            Vec::new()
+        } else {
+            super::scalar::merge::overlay_owners(&dataset, old_indices, None)?
+        }
+    } else {
+        Vec::new()
+    };
     let mut copied_minor_version = None;
     let (new_uuid, removed_indices, new_fragment_bitmap, created_index, new_dataset_version) =
         if first_is_vector_index {
@@ -2425,6 +2436,7 @@ async fn merge_indices_impl<'a>(
                             old_indices,
                             unindexed,
                             options,
+                            &refresh,
                         )
                     };
                     let Some(mut selected_old_indices) = selected else {
@@ -2640,6 +2652,7 @@ async fn merge_indices_impl<'a>(
                         old_indices,
                         unindexed,
                         options,
+                        &refresh,
                         it,
                         &field_path,
                         base_unindexed_bitmap,

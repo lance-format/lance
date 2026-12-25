@@ -290,15 +290,16 @@ pub(in crate::index) struct RefreshScope {
 }
 
 // Planning and execution must use the same live coverage and build watermark.
-fn visit_overlay_sources(
+fn visit_overlay_sources<'a>(
     dataset: &Dataset,
-    selected_old_indices: &[&IndexMetadata],
+    selected_old_indices: &[&'a IndexMetadata],
     live_coverage: Option<&HashMap<Uuid, RoaringBitmap>>,
-    mut visit: impl FnMut(&IndexMetadata, &HashMap<u32, &Fragment>) -> Result<()>,
+    known_overlays: Option<&HashMap<u32, &Fragment>>,
+    mut visit: impl FnMut(&'a IndexMetadata, &IndexMetadata, &HashMap<u32, &Fragment>) -> Result<()>,
 ) -> Result<()> {
-    let overlaid = LazyCell::new(|| overlaid_fragments(&dataset.manifest.fragments));
-    for &segment in selected_old_indices {
-        let mut segment = Cow::Borrowed(segment);
+    let local = LazyCell::new(|| overlaid_fragments(&dataset.manifest.fragments));
+    for &source in selected_old_indices {
+        let mut segment = Cow::Borrowed(source);
         // A foreign build watermark cannot rule out any local overlay.
         if crate::index::provenance::is_plain_address_fts(&segment)
             && crate::index::provenance::local_build_version(dataset, &segment).is_none()
@@ -308,6 +309,7 @@ fn visit_overlay_sources(
         if segment.dataset_version >= dataset.manifest.version {
             continue;
         }
+        let overlaid = known_overlays.unwrap_or_else(|| &local);
         if overlaid.is_empty() {
             break;
         }
@@ -326,9 +328,51 @@ fn visit_overlay_sources(
         if segment.fragment_bitmap.is_none() {
             continue;
         }
-        visit(segment.as_ref(), &overlaid)?;
+        visit(source, segment.as_ref(), overlaid)?;
     }
     Ok(())
+}
+
+pub(in crate::index) fn has_overlay_files(dataset: &Dataset) -> bool {
+    dataset.manifest.reader_feature_flags
+        & lance_table::feature_flags::FLAG_UNSTABLE_DATA_OVERLAY_FILES
+        != 0
+}
+
+/// Select whole source owners. The fragment list passed to a build remains
+/// reserved for genuinely uncovered data.
+pub(in crate::index) fn overlay_owners<'a>(
+    dataset: &Dataset,
+    segments: &[&'a IndexMetadata],
+    overlaid: Option<&HashMap<u32, &Fragment>>,
+) -> Result<Vec<&'a IndexMetadata>> {
+    if !has_overlay_files(dataset)
+        || segments.iter().any(|s| {
+            s.index_details.is_none()
+                || (dataset.manifest.reader_feature_flags
+                    & lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS
+                    != 0
+                    && crate::index::frag_reuse_with_stable_row_ids::is_hidden_by_frag_reuse(s))
+        })
+    {
+        return Ok(Vec::new());
+    }
+    let mut owners = Vec::new();
+    visit_overlay_sources(
+        dataset,
+        segments,
+        None,
+        overlaid,
+        |source, segment, fragments| {
+            let mut stale = RoaringBitmap::new();
+            collect_overlay_stale_frags(segment, fragments, &mut stale, dataset.schema())?;
+            if !stale.is_empty() {
+                owners.push(source);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(owners)
 }
 
 /// Scheduling needs just the fragment ids. Workers compute offsets from their pinned sources.
@@ -342,7 +386,8 @@ pub(in crate::index) fn refresh_fragments(
         dataset,
         segments,
         Some(live_coverage),
-        |segment, overlaid| {
+        None,
+        |_, segment, overlaid| {
             collect_overlay_stale_frags(segment, overlaid, &mut missing, dataset.schema())
         },
     )?;
@@ -361,7 +406,8 @@ impl RefreshScope {
             dataset,
             selected_old_indices,
             live_coverage,
-            |segment, overlaid| {
+            None,
+            |_, segment, overlaid| {
                 // Summary indices replace whole fragments. Retain only their ids.
                 if segment_has_zonemap_details(segment) || segment_has_bloomfilter_details(segment)
                 {

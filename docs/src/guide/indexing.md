@@ -146,7 +146,15 @@ dataset.insert(new_rows)
 dataset.optimize.optimize_indices(index_names=["text_idx", "vector_idx"])
 ```
 
-Omit `index_names` to optimize all indexes. For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
+Omit `index_names` to optimize all indexes.
+
+By default, a scalar or full-text index writes its newest segment again to add the new rows, and a vector index adds one more segment. If you append and optimize often, set `segment_size_ratio` to merge only the small segments. Large segments are then rarely written again, and the number of segments stays small:
+
+```python
+dataset.optimize.optimize_indices(segment_size_ratio=1.5)
+```
+
+For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
 
 ```python
 dataset.optimize.optimize_indices(index_names=["vector_idx"], retrain=True)

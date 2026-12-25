@@ -50,11 +50,10 @@ impl MergeInsertBuilder {
             primary_key
                 .iter()
                 .map(|field| {
-                    let path = schema.field_path(field.id)?;
                     if field.parent_id >= 0 {
-                        return Err(nested_key(&path));
+                        return Err(nested_key(&schema.field_path(field.id)?));
                     }
-                    Ok(path)
+                    Ok(field.name.clone())
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -63,6 +62,11 @@ impl MergeInsertBuilder {
             let mut columns = on
                 .iter()
                 .map(|path| {
+                    // A column's own name wins, as it does in a scan. As a path, a
+                    // name with a backtick is invalid or names another column.
+                    if let Some(field) = schema.fields.iter().find(|field| &field.name == path) {
+                        return Ok(field);
+                    }
                     let fields = schema.resolve_case_insensitive(path).ok_or_else(|| {
                         Error::invalid_input(format!(
                             "Merge insert key column '{path}' does not exist in schema"

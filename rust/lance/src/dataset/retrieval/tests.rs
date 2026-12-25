@@ -337,20 +337,19 @@ async fn assigned_scalar_empty_states(
 }
 
 #[rstest]
-#[case::bloom(
-    IndexType::BloomFilter,
-    lance_index::scalar::BuiltinIndexType::BloomFilter
-)]
-#[case::zonemap(IndexType::ZoneMap, lance_index::scalar::BuiltinIndexType::ZoneMap)]
+#[case::ngram(IndexType::NGram, lance_index::scalar::BuiltinIndexType::NGram)]
 #[tokio::test]
 async fn assigned_scalar_rejects_other_families(
     #[case] index_type: IndexType,
     #[case] builtin: lance_index::scalar::BuiltinIndexType,
     #[values(false, true)] empty_scope: bool,
 ) {
-    let mut ds = write_vector_dataset(4, 2, 4, false).await;
+    let batch = record_batch!(("value", Utf8, ["alpha", "beta", "gamma", "delta"])).unwrap();
+    let mut ds = Dataset::write(batch_reader(batch), "memory://", None)
+        .await
+        .unwrap();
     ds.create_index(
-        &["grp"],
+        &["value"],
         index_type,
         Some("unsupported_idx".into()),
         &ScalarIndexParams::for_builtin(builtin),
@@ -367,7 +366,7 @@ async fn assigned_scalar_rejects_other_families(
     let error = evaluate_assigned_scalar_filter(
         &ds,
         "unsupported_idx",
-        &col("grp").eq(lit(1i32)),
+        &col("value").eq(lit("alpha")),
         &scope,
         &[],
         &[],
@@ -378,7 +377,7 @@ async fn assigned_scalar_rejects_other_families(
     assert!(
         error
             .to_string()
-            .contains("only B-tree, Bitmap, and LabelList"),
+            .contains("only B-tree, Bitmap, LabelList, ZoneMap, and BloomFilter"),
         "{error}"
     );
 }
@@ -1859,6 +1858,844 @@ async fn assigned_label_list_float_zero_array_has(
             u64::from(RowAddress::new_from_parts(0, 0)),
             u64::from(RowAddress::new_from_parts(1, 0)),
         ]
+    );
+}
+
+async fn write_segmented_zonemap(
+    batch: RecordBatch,
+    rows_per_zone: u64,
+    store_null_bitmap: bool,
+    max_rows_per_file: usize,
+    stable_row_ids: bool,
+) -> Arc<Dataset> {
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params =
+        ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&serde_json::json!({
+            "rows_per_zone": rows_per_zone,
+            "store_null_bitmap": store_null_bitmap,
+        }));
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::ZoneMap, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+async fn oracle_addresses(ds: &Dataset, sql: &str) -> Vec<u64> {
+    let mut scan = ds.scan();
+    scan.filter(sql)
+        .unwrap()
+        .project(&["id"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut addrs = batch[ROW_ADDR]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .to_vec();
+    addrs.sort_unstable();
+    addrs
+}
+
+#[rstest]
+#[case::eq("value = 105", col("value").eq(lit(105i32)), 2)]
+#[case::range("value >= 200 AND value < 250", col("value").gt_eq(lit(200i32)).and(col("value").lt(lit(250i32))), 2)]
+#[case::empty_zone("value = 999", col("value").eq(lit(999i32)), 0)]
+#[tokio::test]
+async fn assigned_zonemap_pruning_ranges_and_eq(
+    #[case] sql: &str,
+    #[case] expr: datafusion_expr::Expr,
+    #[case] expected_candidates: usize,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        ("value", Int32, [0, 5, 100, 105, 200, 205, 300, 305])
+    )
+    .unwrap();
+    let ds = write_segmented_zonemap(batch, 2, true, 2, stable_row_ids).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact(), "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert_eq!(candidates.len(), expected_candidates, "{sql}");
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert!(
+        oracle.iter().all(|addr| candidates.contains(addr)),
+        "{sql}: oracle={oracle:?} candidates={candidates:?}"
+    );
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[rstest]
+#[tokio::test]
+async fn assigned_zonemap_nulls_and_mixed_and(#[values(false, true)] store_null_bitmap: bool) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [None, Some(10), Some(20), None])
+    )
+    .unwrap();
+    let ds = write_segmented_zonemap(batch, 2, store_null_bitmap, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+
+    for (sql, expr) in [
+        ("value IS NULL", col("value").is_null()),
+        ("value IS NOT NULL", col("value").is_not_null()),
+    ] {
+        let (bounds, covered) =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        let oracle = oracle_addresses(&ds, sql).await;
+        if store_null_bitmap {
+            assert!(bounds.is_exact(), "{sql}");
+            assert_eq!(covered, scope);
+            assert_eq!(assigned_mask_addresses(&ds, &bounds.lower), oracle);
+            assert_eq!(assigned_mask_addresses(&ds, &bounds.upper), oracle);
+        } else if sql == "value IS NULL" {
+            assert!(!bounds.is_exact(), "{sql}");
+            assert_eq!(covered, scope);
+            assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+            let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+            assert!(oracle.iter().all(|addr| candidates.contains(addr)));
+        } else {
+            // `NOT (IS NULL)` cannot be pushed when null positions are inexact.
+            assert_assigned_unknown(&ds, &scope, &(bounds, covered));
+        }
+    }
+
+    // Mixed conjuncts with an unindexed filter must clamp even exact IS NULL to AtMost.
+    let mixed = col("value").is_null().and(col("id").gt(lit(1i32)));
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact());
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let oracle = oracle_addresses(&ds, "value IS NULL AND id > 1").await;
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(oracle.iter().all(|addr| candidates.contains(addr)));
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[rstest]
+#[case::or_unindexed(col("value").eq(lit(5i32)).or(col("id").gt(lit(1i32))))]
+#[case::not_eq(col("value").eq(lit(5i32)).not())]
+#[tokio::test]
+async fn assigned_zonemap_or_unindexed_and_not_unknown(#[case] expr: datafusion_expr::Expr) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [Some(5), None, Some(10), Some(20)])
+    )
+    .unwrap();
+    let ds = write_segmented_zonemap(batch, 2, true, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let result = evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+        .await
+        .unwrap();
+    assert_assigned_unknown(&ds, &scope, &result);
+}
+
+#[tokio::test]
+async fn assigned_zonemap_partial_assignment_and_isolation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [0, 1, 100, 101])
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+        .with_params(&serde_json::json!({"rows_per_zone": 2}));
+    let mut staged = Vec::new();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::ZoneMap, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    let seg0 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
+        .unwrap()
+        .uuid;
+    let seg1 = segments
+        .iter()
+        .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(1))
+        .unwrap()
+        .uuid;
+    let expr = col("value").eq(lit(0i32));
+    let full_scope = ds.fragment_bitmap().as_ref().clone();
+
+    let partial = evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "value_idx",
+        &expr,
+        &full_scope,
+        &[seg0],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &full_scope, &partial);
+
+    // Hide unassigned seg1 payload and reopen to bypass caches.
+    tokio::fs::remove_dir_all(tmp.path().join("_indices").join(seg1.to_string()))
+        .await
+        .unwrap();
+    let reopened = Arc::new(Dataset::open(uri).await.unwrap());
+    let scope0 = RoaringBitmap::from_iter([0]);
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&reopened, "value_idx", &expr, &scope0, &[seg0], &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact());
+    assert_eq!(covered, scope0);
+    assert!(assigned_mask_addresses(&reopened, &bounds.lower).is_empty());
+    assert_eq!(
+        assigned_mask_addresses(&reopened, &bounds.upper),
+        vec![
+            u64::from(RowAddress::new_from_parts(0, 0)),
+            u64::from(RowAddress::new_from_parts(0, 1)),
+        ]
+    );
+}
+
+#[rstest]
+#[case::positive_zero(0.0f64)]
+#[case::negative_zero(-0.0f64)]
+#[tokio::test]
+async fn assigned_zonemap_float_signed_zero(#[case] target: f64) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Float64, [-0.0f64, 10.0f64, 0.0f64, 20.0f64])
+    )
+    .unwrap();
+    let ds = write_segmented_zonemap(batch, 1, true, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").eq(lit(target)),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!bounds.is_exact());
+    assert_eq!(covered, scope);
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert_eq!(
+        candidates,
+        vec![
+            u64::from(RowAddress::new_from_parts(0, 0)),
+            u64::from(RowAddress::new_from_parts(1, 0)),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn assigned_zonemap_null_column_with_deletion() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("value", DataType::Null, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
+            Arc::new(arrow_array::NullArray::new(4)),
+        ],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.delete("id = 1").await.unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+        .with_params(&serde_json::json!({"rows_per_zone": 2, "store_null_bitmap": true}));
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::ZoneMap, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").is_null(),
+        &fragments,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(bounds.is_exact());
+    assert_eq!(covered, fragments);
+    assert_eq!(
+        assigned_mask_addresses(&ds, &bounds.lower),
+        oracle_addresses(&ds, "value IS NULL").await
+    );
+    assert_eq!(assigned_mask_addresses(&ds, &bounds.lower).len(), 3);
+}
+
+async fn write_segmented_bloomfilter(
+    batch: RecordBatch,
+    max_rows_per_file: usize,
+    stable_row_ids: bool,
+) -> Arc<Dataset> {
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file,
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter).with_params(
+        &serde_json::json!({
+            "number_of_items": 8,
+            "probability": 0.001,
+        }),
+    );
+    let mut staged = Vec::new();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["value"], IndexType::BloomFilter, &params)
+                .name("value_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("value_idx", "value", staged)
+        .await
+        .unwrap();
+    Arc::new(ds)
+}
+
+#[rstest]
+#[case::eq("value = 105", col("value").eq(lit(105i32)))]
+#[case::in_list("value IN (5, 305)", col("value").in_list(vec![lit(5i32), lit(305i32)], false))]
+#[case::absent("value = 999", col("value").eq(lit(999i32)))]
+#[tokio::test]
+async fn assigned_bloomfilter_pruning_eq_and_in(
+    #[case] sql: &str,
+    #[case] expr: datafusion_expr::Expr,
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        ("value", Int32, [0, 5, 100, 105, 200, 205, 300, 305])
+    )
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, stable_row_ids).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact(), "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(candidates.len() < 8, "{sql}: candidates={candidates:?}");
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert!(
+        oracle.iter().all(|addr| candidates.contains(addr)),
+        "{sql}: oracle={oracle:?} candidates={candidates:?}"
+    );
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[tokio::test]
+async fn assigned_bloomfilter_nulls_mixed_and_unsupported() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [None, Some(10), Some(20), None])
+    )
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+
+    // Standalone IS NULL with modern null bitmap is exact.
+    let (null_bounds, null_covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").is_null(),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    let oracle_nulls = oracle_addresses(&ds, "value IS NULL").await;
+    assert!(null_bounds.is_exact());
+    assert_eq!(null_covered, scope);
+    assert_eq!(
+        assigned_mask_addresses(&ds, &null_bounds.lower),
+        oracle_nulls
+    );
+    assert_eq!(
+        assigned_mask_addresses(&ds, &null_bounds.upper),
+        oracle_nulls
+    );
+
+    // Mixed conjunct with unindexed filter must clamp exact IS NULL to AtMost.
+    let mixed = col("value").is_null().and(col("id").gt(lit(1i32)));
+    let (mixed_bounds, mixed_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!mixed_bounds.is_exact());
+    assert_eq!(mixed_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &mixed_bounds.lower).is_empty());
+    let oracle_mixed = oracle_addresses(&ds, "value IS NULL AND id > 1").await;
+    let mixed_candidates = assigned_mask_addresses(&ds, &mixed_bounds.upper);
+    assert!(oracle_mixed.iter().all(|a| mixed_candidates.contains(a)));
+
+    // Non-null mixed conjunct also stays pruned AtMost over the full scope.
+    let mixed_eq = col("value").eq(lit(10i32)).and(col("id").gt(lit(0i32)));
+    let (mixed_eq_bounds, mixed_eq_covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &mixed_eq, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!mixed_eq_bounds.is_exact());
+    assert_eq!(mixed_eq_covered, scope);
+    assert!(assigned_mask_addresses(&ds, &mixed_eq_bounds.lower).is_empty());
+    let oracle_mixed_eq = oracle_addresses(&ds, "value = 10 AND id > 0").await;
+    let mixed_eq_candidates = assigned_mask_addresses(&ds, &mixed_eq_bounds.upper);
+    assert!(mixed_eq_candidates.len() < 4);
+    assert!(
+        oracle_mixed_eq
+            .iter()
+            .all(|a| mixed_eq_candidates.contains(a))
+    );
+
+    // Unsupported predicates (range, NOT, IS NOT NULL, OR unindexed) remain unknown.
+    for expr in [
+        col("value").gt(lit(10i32)),
+        col("value").not_eq(lit(10i32)),
+        col("value").is_not_null(),
+        col("value").eq(lit(10i32)).or(col("id").gt(lit(1i32))),
+    ] {
+        let result =
+            evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+                .await
+                .unwrap();
+        assert_assigned_unknown(&ds, &scope, &result);
+    }
+
+    // Partial assignment remains unknown.
+    let partial = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").eq(lit(10i32)),
+        &scope,
+        &assigned[..1],
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_assigned_unknown(&ds, &scope, &partial);
+}
+
+#[rstest]
+#[case::pos_zero(0.0f64)]
+#[case::neg_zero(-0.0f64)]
+#[tokio::test]
+async fn assigned_bloomfilter_float_signed_zero(#[case] probe: f64) {
+    let values = Arc::new(Float64Array::from(vec![
+        Some(-0.0),
+        Some(1.0),
+        Some(0.0),
+        Some(2.0),
+        None,
+        Some(3.0),
+    ])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from((0..6).collect::<Vec<_>>())) as ArrayRef,
+        ),
+        ("value", values),
+    ])
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let expr = col("value").eq(lit(probe));
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact());
+    assert_eq!(covered, scope);
+    let oracle = oracle_addresses(&ds, &format!("value = {probe:?}")).await;
+    assert_eq!(oracle.len(), 2);
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(
+        oracle.iter().all(|a| candidates.contains(a)),
+        "probe={probe:?}: oracle={oracle:?} candidates={candidates:?}"
+    );
+}
+
+#[rstest]
+#[case::eq("value = 'beta'", col("value").eq(lit("beta")))]
+#[case::in_list(
+    "value IN ('alpha', 'delta')",
+    col("value").in_list(vec![lit("alpha"), lit("delta")], false)
+)]
+#[case::absent("value = 'missing'", col("value").eq(lit("missing")))]
+#[tokio::test]
+async fn assigned_bloomfilter_utf8_eq_and_in(
+    #[case] sql: &str,
+    #[case] expr: datafusion_expr::Expr,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        (
+            "value",
+            Utf8,
+            ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+        )
+    )
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, false).await;
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = ds
+        .load_indices_by_name("value_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    let (bounds, covered) =
+        evaluate_assigned_scalar_filter(&ds, "value_idx", &expr, &scope, &assigned, &[])
+            .await
+            .unwrap();
+    assert!(!bounds.is_exact(), "{sql}");
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    assert!(candidates.len() < 6, "{sql}: candidates={candidates:?}");
+    let oracle = oracle_addresses(&ds, sql).await;
+    assert!(
+        oracle.iter().all(|addr| candidates.contains(addr)),
+        "{sql}: oracle={oracle:?} candidates={candidates:?}"
+    );
+    assigned_transport_round_trip(&bounds, &covered);
+}
+
+#[tokio::test]
+async fn assigned_bloomfilter_legacy_no_null_bitmap() {
+    use lance_index::scalar::{
+        IndexStore, bloomfilter::BLOOMFILTER_FILENAME, lance_format::LanceIndexStore,
+    };
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [None, Some(10), Some(20), Some(30)])
+    )
+    .unwrap();
+    let ds = write_segmented_bloomfilter(batch, 2, false).await;
+    let segments = ds.load_indices_by_name("value_idx").await.unwrap();
+    for seg in &segments {
+        let store = LanceIndexStore::new(
+            ds.table_state.storage.clone(),
+            ds.indices_dir().join(seg.uuid.to_string()),
+            Arc::new(lance_core::cache::LanceCache::no_cache()),
+        );
+        let reader = store.open_index_file(BLOOMFILTER_FILENAME).await.unwrap();
+        let rows = reader
+            .read_record_batch(0, reader.num_rows() as u64)
+            .await
+            .unwrap();
+        let mut legacy_schema = arrow_schema::Schema::from(reader.schema());
+        drop(reader);
+        assert!(legacy_schema.metadata.remove("null_bitmap").is_some());
+        let mut writer = store
+            .new_index_file(BLOOMFILTER_FILENAME, Arc::new(legacy_schema))
+            .await
+            .unwrap();
+        writer.write_record_batch(rows).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+    // Clear stored file sizes so the reader does not seek using the old
+    // pre-strip byte length (which included the removed null_bitmap buffer).
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    for index in &mut indices {
+        if index.name == "value_idx" {
+            index.files = None;
+        }
+    }
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let scope = ds.fragment_bitmap().as_ref().clone();
+    let assigned = segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let (bounds, covered) = evaluate_assigned_scalar_filter(
+        &ds,
+        "value_idx",
+        &col("value").is_null(),
+        &scope,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!bounds.is_exact());
+    assert_eq!(bounds.domain, MaskDomain::RowAddress);
+    assert_eq!(covered, scope);
+    assert!(assigned_mask_addresses(&ds, &bounds.lower).is_empty());
+    let candidates = assigned_mask_addresses(&ds, &bounds.upper);
+    let oracle = oracle_addresses(&ds, "value IS NULL").await;
+    assert_eq!(oracle.len(), 1);
+    assert!(oracle.iter().all(|a| candidates.contains(a)));
+    assert!(candidates.len() < 4);
+}
+
+#[tokio::test]
+async fn assigned_scalar_rejects_mixed_index_families() {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [0, 5, 100, 105])
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        batch_reader(batch),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    assert_eq!(fragments.len(), 2);
+    let btree_seg = ds
+        .create_index_builder(
+            &["value"],
+            IndexType::BTree,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        )
+        .name("btree_idx".into())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    ds.commit_existing_index_segments("btree_idx", "value", vec![btree_seg])
+        .await
+        .unwrap();
+    let zonemap_seg = ds
+        .create_index_builder(
+            &["value"],
+            IndexType::ZoneMap,
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap),
+        )
+        .name("zonemap_idx".into())
+        .fragments(vec![1])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    ds.commit_existing_index_segments("zonemap_idx", "value", vec![zonemap_seg])
+        .await
+        .unwrap();
+
+    let mut indices = crate::index::loading::load_all_indices(&ds)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    assert_eq!(indices.len(), 2);
+    for index in &mut indices {
+        if index.name == "zonemap_idx" {
+            index.name = "btree_idx".to_string();
+        }
+    }
+    let mut manifest = ds.manifest.as_ref().clone();
+    manifest.version += 1;
+    let loc = crate::dataset::write_manifest_file(
+        &ds.table_state.storage,
+        ds.table_state.commit_handler.as_ref(),
+        &ds.table_state.base,
+        &mut manifest,
+        Some(indices),
+        &lance_table::format::ManifestBuildConfig::default(),
+        ds.table_state.manifest_location.naming_scheme,
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    let mutated = Arc::new(ds.checkout_version(loc.version).await.unwrap());
+    let assigned = mutated
+        .load_indices_by_name("btree_idx")
+        .await
+        .unwrap()
+        .iter()
+        .map(|s| s.uuid)
+        .collect::<Vec<_>>();
+    assert_eq!(assigned.len(), 2);
+    let error = evaluate_assigned_scalar_filter(
+        &mutated,
+        "btree_idx",
+        &col("value").eq(lit(5i32)),
+        &fragments,
+        &assigned,
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error.to_string().contains("uses incompatible index type"),
+        "{error}"
     );
 }
 

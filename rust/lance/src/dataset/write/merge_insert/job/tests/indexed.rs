@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use arrow_array::record_batch;
 use arrow_array::types::Int32Type;
+use arrow_array::{Int32Array, StructArray, record_batch};
 use lance_core::utils::address::RowAddress;
 
 #[tokio::test]
@@ -986,4 +986,127 @@ async fn test_indexed_partial_struct_retains_checked_struct_and_skips_unrelated_
         .map(|f| f.name().as_str())
         .collect();
     assert_eq!(child_names, vec!["note"]);
+}
+
+/// A key column whose name needs quoting in a field path or in SQL merges like
+/// any other: with or without a scalar index, named by the caller or taken from
+/// the primary key, on both merge engines.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_merge_on_key_name_that_needs_quoting(
+    #[values("User-ID", "user id", "a\"b", "a`b", "`a`")] name: &str,
+    #[values(true, false)] indexed: bool,
+    #[values("inferred", "name", "path")] key: &str,
+    // A partly supplied struct is only taken by the legacy engine.
+    #[values(true, false)] partial_struct: bool,
+) {
+    let batch = |keys: Vec<i32>, meta: RecordBatch| {
+        let key = Field::new(name, DataType::Int32, false).with_metadata(HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]));
+        let schema = Schema::new(vec![
+            key,
+            Field::new("meta", DataType::Struct(meta.schema().fields.clone()), true),
+        ]);
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![
+                Arc::new(Int32Array::from(keys)),
+                Arc::new(StructArray::from(meta)),
+            ],
+        )
+        .unwrap()
+    };
+    let target = batch(
+        vec![1, 2],
+        record_batch!(("a", Int32, [10, 20]), ("b", Int32, [100, 200])).unwrap(),
+    );
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let path = format_field_path(&[name]);
+    let key_id = dataset.schema().field(&path).unwrap().id;
+    if indexed {
+        dataset
+            .create_index(
+                &[path.as_str()],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let dataset = Arc::new(dataset);
+    let on = match key {
+        "inferred" => vec![],
+        "name" => vec![name.to_string()],
+        _ => vec![path],
+    };
+    let (source, when_not_matched, expected) = if partial_struct {
+        (
+            batch(vec![2, 3], record_batch!(("a", Int32, [21, 31])).unwrap()),
+            WhenNotMatched::DoNothing,
+            vec![(1, 10, 100), (2, 21, 200)],
+        )
+    } else {
+        (
+            batch(
+                vec![2, 3],
+                record_batch!(("a", Int32, [21, 31]), ("b", Int32, [201, 301])).unwrap(),
+            ),
+            WhenNotMatched::InsertAll,
+            vec![(1, 10, 100), (2, 21, 201), (3, 31, 301)],
+        )
+    };
+    let job = MergeInsertBuilder::try_new(dataset.clone(), on)
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(when_not_matched)
+        .try_build()
+        .unwrap();
+    let indexed_keys = job.indexed_join_keys().await.unwrap();
+    assert_eq!(indexed_keys.len(), usize::from(indexed));
+
+    let source = RecordBatchIterator::new([Ok(source.clone())], source.schema());
+    let merged = job
+        .execute_uncommitted(reader_to_stream(Box::new(source)))
+        .await
+        .unwrap();
+    let Operation::Update {
+        inserted_rows_filter,
+        ..
+    } = &merged.transaction.operation
+    else {
+        panic!("expected an update");
+    };
+    // Conflict detection still knows which column holds the inserted keys.
+    let filter_fields = inserted_rows_filter.as_ref().map(|f| f.field_ids.clone());
+    assert_eq!(filter_fields, (!partial_struct).then(|| vec![key_id]));
+    if let Some(filter) = inserted_rows_filter {
+        let inserted = lance_table::format::key_existence::KeyValue::Int64(3);
+        assert!(filter.might_contain(&inserted).unwrap());
+    }
+
+    let dataset = CommitBuilder::new(dataset)
+        .execute(merged.transaction)
+        .await
+        .unwrap();
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    let meta = batch["meta"].as_struct();
+    let mut rows = (0..batch.num_rows())
+        .map(|row| {
+            let value = |array: &ArrayRef| array.as_primitive::<Int32Type>().value(row);
+            (value(batch.column(0)), value(&meta["a"]), value(&meta["b"]))
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, expected);
 }

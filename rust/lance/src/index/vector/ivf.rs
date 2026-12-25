@@ -2458,15 +2458,13 @@ pub(crate) async fn remap_index_file_v3_with_budget(
             ))),
         },
         (SubIndexType::Flat, QuantizationType::Product) => {
-            remap_boxed(
-                IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_remapper(
-                    dataset, column, index_dir, index,
-                )?,
-                mapping,
-                owned_fragments,
-                shared_budget,
-            )
-            .await
+            let mut builder = IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_remapper(
+                dataset, column, index_dir, index,
+            )?;
+            // Only sources of a staging merge name their fragments. That merge
+            // reads codes row by row and transposes the merged partitions itself.
+            builder.with_transpose(owned_fragments.is_none());
+            remap_boxed(builder, mapping, owned_fragments, shared_budget).await
         }
         (SubIndexType::Flat, QuantizationType::Scalar) => {
             remap_boxed(
@@ -6351,6 +6349,7 @@ mod tests {
     use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
+    mod int8_rebalance;
     mod optimize;
     mod streaming_bounds;
 

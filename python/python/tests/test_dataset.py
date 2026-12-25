@@ -2051,6 +2051,57 @@ def test_write_dataset_enable_non_reusable_field_ids(
     assert field_ids == {"a": 0, "c": 2 if enable else 1}
 
 
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_implicit_ref_rejects_replaced_checkout(tmp_path: Path, enable_table_uuid):
+    path = tmp_path / "table"
+
+    def write(start):
+        return lance.write_dataset(
+            pa.table({"id": [start, start + 1]}),
+            path,
+            max_rows_per_file=1,
+            enable_table_uuid=enable_table_uuid,
+        )
+
+    stale = write(10)
+    path.rename(tmp_path / "old")
+    current = write(90)
+    current.tags.create("release", 1, metadata={"owner": "qa"})
+    before = current.tags.get("release")
+
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.create("candidate")
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.update("release")
+    with pytest.raises(OSError, match="snapshot"):
+        stale.create_branch("child")
+    assert current.tags.list() == {"release": before}
+    assert "child" not in current.branches.list()
+
+    # Explicit selectors still resolve at the URI.
+    stale.tags.create("candidate", 1)
+    stale.tags.update("candidate", (None, None))
+    child = stale.create_branch("child", "candidate")
+    assert child.to_table().equals(current.to_table())
+
+
+def test_implicit_ref_keeps_checked_out_version(tmp_path: Path):
+    uri = str(tmp_path / "table") + "/"
+    data = pa.table({"id": [10, 11]})
+    held = lance.write_dataset(
+        data, uri, max_rows_per_file=1, disable_transaction_file=True
+    )
+    latest = lance.write_dataset(pa.table({"id": [12]}), uri, mode="append")
+    latest.tags.create("release", 2, metadata={"owner": "qa"})
+    held.tags.create("candidate", metadata={"checked": "yes"})
+    held.tags.update("release")
+    assert latest.tags.get_version("candidate") == 1
+    assert latest.tags.get("candidate")["metadata"] == {"checked": "yes"}
+    assert latest.tags.get_version("release") == 1
+    assert latest.tags.get("release")["metadata"] == {"owner": "qa"}
+    assert held.create_branch("child").to_table().equals(data)
+
+
 def test_observed_tag_promotion():
     uri = f"shared-memory://promotion-{uuid.uuid4()}/table"
     ds = lance.write_dataset(pa.table({"value": [1]}), uri)
@@ -8992,6 +9043,35 @@ def test_merge_insert_input_kinds(tmp_path: Path, materialized: bool):
         "id": [0, 1, 2, 3, 4, 5, 6],
         "value": [0, 10, 20, 0, 0, 50, 60],
     }
+
+
+@pytest.mark.parametrize("source_kind", ["table", "reader", "dataset"])
+def test_merge_insert_source_with_long_dictionary(tmp_path: Path, source_kind: str):
+    # An int8 key counts 128 entries, and this dictionary holds two more.
+    tag_type = pa.dictionary(pa.int8(), pa.string())
+    stored = pa.array(["tag-0"] * 1000).cast(tag_type)
+    dataset = lance.write_dataset(
+        pa.table({"id": range(1000), "tag": stored}), tmp_path / "dataset"
+    )
+    # The indexed join copies the source rows of every kind of source.
+    dataset.create_scalar_index("id", "BTREE")
+    tags = pa.DictionaryArray.from_arrays(
+        pa.array(range(20), pa.int8()), pa.array([f"tag-{i}" for i in range(130)])
+    )
+    table = pa.table({"id": range(990, 1010), "tag": tags})
+    source = {
+        "table": table,
+        "reader": table.to_reader(max_chunksize=10),
+        "dataset": pa_ds.dataset(table),
+    }[source_kind]
+
+    dataset.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(source)
+
+    merged = dataset.to_table(filter="id >= 989").sort_by("id")
+    assert merged["id"].to_pylist() == list(range(989, 1010))
+    assert merged["tag"].to_pylist() == ["tag-0"] + [f"tag-{i}" for i in range(20)]
 
 
 def test_merge_insert_commit_message(tmp_path: Path):

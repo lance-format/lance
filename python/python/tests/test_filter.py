@@ -95,6 +95,11 @@ def test_simple_predicates(dataset):
         pytest.param(pc.field("i64").isin([float(2**53)]), id="int64"),
         pytest.param(pc.field("u64").isin([float(2**53)]), id="uint64"),
         pytest.param(pc.field("s", "f32").isin([0.1]), id="struct_field"),
+        pytest.param(pc.field("f32").isin([0.1, 1e300]), id="float32_overflow"),
+        pytest.param(~pc.field("f32").isin([0.1, 1e300]), id="float32_overflow_not"),
+        pytest.param(pc.field("f32").isin([0.1, 1e-300]), id="float32_underflow"),
+        pytest.param(pc.field("i64").isin([-0.0, float(2**53)]), id="int64_zero"),
+        pytest.param(pc.field("u64").isin([-0.0, float(2**53)]), id="uint64_zero"),
     ],
 )
 @pytest.mark.parametrize("use_index", [False, True])
@@ -104,12 +109,12 @@ def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
     makes 2**53 match 2**53 + 1 as well."""
     table = pa.table(
         {
-            "id": range(4),
-            "f32": pa.array([0.1, 0.5, 0.7, 1.0], pa.float32()),
-            "i64": pa.array([1, 2**53, 2**53 + 1, 5], pa.int64()),
-            "u64": pa.array([1, 2**53, 2**53 + 1, 5], pa.uint64()),
+            "id": range(6),
+            "f32": pa.array([0.1, 0.5, 0.7, 1.0, float("inf"), 0.0], pa.float32()),
+            "i64": pa.array([1, 2**53, 2**53 + 1, 5, 0, 7], pa.int64()),
+            "u64": pa.array([1, 2**53, 2**53 + 1, 5, 0, 7], pa.uint64()),
             "s": pa.array(
-                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0]],
+                [{"f32": v} for v in [0.1, 0.5, 0.7, 1.0, 2.0, 3.0]],
                 pa.struct([("f32", pa.float32())]),
             ),
         }
@@ -123,6 +128,7 @@ def test_pyarrow_isin_float_value_set(tmp_path: Path, expr, use_index):
     assert 0 < len(expected) < table.num_rows
     assert sorted(dataset.to_table(filter=expr)["id"].to_pylist()) == expected
     assert dataset.count_rows(filter=expr) == len(expected)
+    assert dataset.delete(expr)["num_deleted_rows"] == len(expected)
 
 
 @pytest.mark.parametrize("value_set", [[1, None], [None], [1], []])
@@ -359,6 +365,45 @@ def test_delete_with_float_dictionary_filter(tmp_path: Path):
     dataset = lance.write_dataset(_float_dictionary_table(), tmp_path)
     dataset.delete("encoded = 0.0")
     assert dataset.to_table(columns=["id"])["id"].to_pylist() == [0, 3, 4, 5, 6]
+
+
+@pytest.mark.parametrize(
+    "predicate,expected",
+    [
+        ("array_has({c}, 0.0)", [0, 1, 4]),
+        ("NOT array_has({c}, 0.0)", [2, 3, 5]),
+        ("array_has({c}, CAST('NaN' AS DOUBLE))", [3, 5]),
+        ("array_has_any({c}, [0.0])", [0, 1, 4]),
+        ("array_has_all({c}, [0.0, 1.0])", [4]),
+    ],
+)
+@pytest.mark.parametrize("index", [None, "LABEL_LIST"])
+def test_list_of_float_dictionaries_membership(
+    tmp_path: Path, predicate, expected, index
+):
+    negative_nan = float(np.copysign(np.nan, -1.0))
+    values = pa.array([-0.0, 0.0, 1.0, float("nan"), negative_nan])
+    items = pa.DictionaryArray.from_arrays(pa.array([0, 1, 2, 3, 2, 0, 4]), values)
+    offsets = [0, 1, 2, 3, 4, 6, 7]
+    table = pa.table(
+        {
+            "id": range(6),
+            "plain": pa.ListArray.from_arrays(offsets, items.dictionary_decode()),
+            "encoded": pa.ListArray.from_arrays(offsets, items),
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    if index is not None:
+        dataset.create_scalar_index("plain", index)
+        dataset.create_scalar_index("encoded", index)
+
+    for column in ["plain", "encoded"]:
+        scanner = dataset.scanner(columns=["id"], filter=predicate.format(c=column))
+        assert sorted(scanner.to_table()["id"].to_pylist()) == expected, column
+        if index is not None:
+            assert "ScalarIndexQuery" in scanner.explain_plan(), column
+    deleted = dataset.delete(predicate.format(c="encoded"))
+    assert deleted["num_deleted_rows"] == len(expected)
 
 
 def test_illegal_predicates(dataset):

@@ -598,6 +598,8 @@ class LanceDataset(pa.dataset.Dataset):
             path encoded twice; longer names that already exist remain
             available for lookup, checkout, metadata updates, and deletion.
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]
+            Omitting the reference uses the checked-out snapshot and fails if
+            that version has been removed or replaced.
             An integer specifies a version number in the current branch; a string
             specifies a tag name; a Tuple[Optional[str], Optional[int]] specifies
             a version number in a specified branch. (None, None) means the latest
@@ -1567,11 +1569,16 @@ class LanceDataset(pa.dataset.Dataset):
             immutable row-level expressions are accepted. Resolve query-local
             values such as ``now()`` to literals before distributing the query.
         index_name : str
-            Explicit logical B-tree, Bitmap, or LabelList index. The complete
-            predicate must have an exact native index plan; LabelList requires
-            format version 1 or newer and supports exact membership predicates
-            (such as ``array_has``, ``array_has_any``, and ``array_has_all``),
-            not whole-list equality. Other families remain unsupported.
+            Explicit logical B-tree, Bitmap, LabelList, ZoneMap, or BloomFilter
+            index. B-tree, Bitmap, and LabelList require a complete exact native
+            index plan; LabelList requires format version 1 or newer and
+            supports exact membership predicates (such as ``array_has``,
+            ``array_has_any``, and ``array_has_all``), not whole-list equality.
+            ZoneMap and BloomFilter return conservative ``AtMost`` candidate
+            bounds (requiring residual evaluation) for pruning predicates and
+            mixed conjuncts, and exact bounds for standalone ``IS NULL`` (plus
+            ZoneMap ``IS NOT NULL``) when the index stores a null bitmap. Other
+            families remain unsupported.
         expected_snapshot_identity : str
             Trusted immutable identity, required to match this handle. Numeric
             version alone is insufficient; historical handles without an identity
@@ -2548,8 +2555,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         - The split does not carry a row ID mask.
         - The worker's filters do not use scalar indices.
-        - Nothing is cached between tasks: the worker's session caches are
-          neither read nor filled.
+        - Workers that share a session cache the metadata of data files
+          between tasks, but not deletion files, row ID sequences or the
+          partial manifest.
         - The bytes are opaque, valid only for the same Lance version and
           this table, and not a stable format.
         - ``_rowoffset`` counts rows in fragments outside the state, so the
@@ -3476,10 +3484,12 @@ class LanceDataset(pa.dataset.Dataset):
                 (for example a coordinate of a GeoArrow point) cannot be renamed.
             - "nullable": bool, optional
                 Whether the column should be nullable. If not specified, the column
-                nullability is not changed. A non-nullable column can always be made
-                nullable. A nullable column can be made non-nullable only if it
-                contains no NULL values; otherwise an error is raised. A NULL
-                enclosing struct does not count as a NULL in a nested field.
+                nullability is not changed. A non-nullable column can be made
+                nullable, except for primary-key columns and a map column's
+                entries and key fields (which raise ``OSError``). A nullable column
+                can be made non-nullable only if it contains no NULL values;
+                otherwise an error is raised. A NULL enclosing struct does not
+                count as a NULL in a nested field.
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
@@ -3757,7 +3767,9 @@ class LanceDataset(pa.dataset.Dataset):
         A field under a column with an Arrow extension type (for example a
         coordinate of a GeoArrow point) cannot be dropped while the column
         stays, and the call raises ``ValueError``. Drop the whole column
-        instead.
+        instead. Dropping a map column's key, value, or the only field of a
+        key or value struct also raises ``ValueError`` while the map stays;
+        drop the whole map or its entries field instead.
 
         Parameters
         ----------
@@ -4052,7 +4064,9 @@ class LanceDataset(pa.dataset.Dataset):
             A mapping of column names to a SQL expression. A key may also name a
             field nested in struct columns, such as ``"s.x"``, which keeps the
             other fields of ``s``. In a row where ``s`` is null, ``s`` becomes a
-            struct with ``x`` set and its other fields null.
+            struct with ``x`` set and its other fields null. A JSON column takes
+            null, JSON text, or bytes that hold JSONB or JSON text. The update
+            fails on any other value. Cast a number to a string to store it.
         where : str or pa.compute.Expression, optional
             A SQL predicate or pyarrow Expression indicating which rows should
             be updated.

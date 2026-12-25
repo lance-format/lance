@@ -851,6 +851,26 @@ impl FileReader {
         Ok(Some(reader))
     }
 
+    /// Reserve caller-sized workspace from the file's payload pool.
+    #[doc(hidden)]
+    pub fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.core.scheduler.reserve_payload_workspace(bytes)
+    }
+
+    /// Reserve scratch and retained output overhead before assembling a fresh
+    /// Arrow batch for a flat admitted read. The caller keeps all source batches
+    /// live while the copy runs. The read-wide lease covers row-proportional
+    /// copies and indices.
+    #[doc(hidden)]
+    pub fn assemble_decode_batch(
+        &self,
+        inputs: usize,
+        assemble: impl FnOnce() -> Result<RecordBatch>,
+    ) -> Result<RecordBatch> {
+        let reservation = self.core.scheduler.reserve_decode_batch(inputs)?;
+        reservation.finish(assemble()?)
+    }
+
     /// Attach the read's pre-admitted decode reservation to an assembled batch.
     #[doc(hidden)]
     pub fn retain_decode_reservation(&self, batch: RecordBatch) -> Result<RecordBatch> {
@@ -2697,10 +2717,18 @@ impl DecodeEngine {
             ));
         }
         let mut selected_rows = 0u64;
+        let mut previous_end = 0;
         for range in ranges {
             if range.is_empty() {
                 continue;
             }
+            // Admission sizes the union of selected rows within each page.
+            if range.start < previous_end {
+                return Err(Error::backpressure(
+                    "admitted flat index reader requires sorted, non-overlapping ranges",
+                ));
+            }
+            previous_end = range.end;
             selected_rows = selected_rows
                 .checked_add(range.end - range.start)
                 .ok_or_else(|| {

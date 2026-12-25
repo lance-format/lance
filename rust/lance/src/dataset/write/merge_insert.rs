@@ -49,6 +49,7 @@ use inserted_rows::KeyExistenceFilter;
 use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::{
     Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
     dataset::transaction::Transaction, io::exec::Planner,
@@ -546,7 +547,8 @@ impl MergeInsertParams {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -693,6 +695,8 @@ async fn resolve_target_bases(
 /// underlying stream), so it must not be used where retries may re-scan it.
 fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableProvider>> {
     let schema = stream.schema();
+    // Not a wrapper around the provider: planning tells sources apart by their provider type.
+    let stream = trim_source_dictionaries(stream);
     let partition = Arc::new(OneShotPartitionStream::new(stream));
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }
