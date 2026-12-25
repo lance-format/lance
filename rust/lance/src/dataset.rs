@@ -1566,6 +1566,10 @@ impl Dataset {
     ///
     /// Serialize same-path drop and recreation with cleanup and version expiry.
     /// Checking the snapshot cannot fence a replacement during deletion.
+    ///
+    /// Custom commit handlers must keep cleanup resolution read-only; see the
+    /// [object store guide](https://lance.org/guide/object_store/) for handler
+    /// authors.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
