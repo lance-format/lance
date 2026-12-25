@@ -18,7 +18,8 @@ use crate::{Dataset, Result};
 use lance_file::version::LanceFileVersion;
 use lance_io::storage::Path;
 use lance_table::feature_flags::{
-    FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_ROW_ADDR_INDICES,
+    FLAG_COVERED_INDEX_METADATA, FLAG_INDEPENDENT_COVERING_FIELDS, FLAG_INDEX_MINOR_VERSIONS,
+    FLAG_ROW_ADDR_INDICES,
 };
 use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
 use lance_table::io::commit::{
@@ -4181,6 +4182,69 @@ async fn test_row_addr_index_writer_fence_survives_dataset_operations() {
     dataset.restore().await.unwrap();
     let restored = Dataset::open(dir.as_str()).await.unwrap();
     assert_fenced(&restored);
+}
+
+/// v15 knows the row-address bit but takes a full text segment for one that
+/// stores row ids, so only the minor-versions bit keeps its writers out (#13320).
+#[tokio::test]
+async fn test_row_addr_fts_index_fences_v15_writers() {
+    let dir = TempStrDir::default();
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("text", Utf8, ["hello a", "hello b", "hello c", "hello d"])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let unindexed_version = dataset.version().version;
+    let is_fenced = |dataset: &Dataset| {
+        let flag = FLAG_INDEX_MINOR_VERSIONS;
+        assert_eq!(dataset.manifest.reader_feature_flags & flag, 0);
+        dataset.manifest.writer_feature_flags & flag != 0
+    };
+    assert!(!is_fenced(&dataset));
+
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".to_string()),
+            &lance_index::scalar::InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert!(dataset.load_indices().await.unwrap()[0].results_are_row_addrs());
+    assert!(is_fenced(&dataset));
+
+    let clone_dir = TempStrDir::default();
+    let cloned = dataset
+        .shallow_clone(clone_dir.as_str(), dataset.version().version, None)
+        .await
+        .unwrap();
+    assert!(is_fenced(&cloned));
+
+    // This build still writes the table, and the bit outlives the index.
+    dataset.delete("id = 0").await.unwrap();
+    assert!(is_fenced(&dataset));
+    dataset.drop_index("text_idx").await.unwrap();
+    assert!(is_fenced(&dataset));
+
+    let mut dataset = dataset.checkout_version(unindexed_version).await.unwrap();
+    assert!(!is_fenced(&dataset));
+    dataset.restore().await.unwrap();
+    assert!(is_fenced(&dataset));
 }
 
 /// Covering redefines what `fields` means, so a build that predates it would

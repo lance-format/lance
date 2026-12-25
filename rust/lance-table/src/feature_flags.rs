@@ -195,9 +195,16 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
-/// The table records `IndexMetadata.minor_version`; set only on request
-/// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
-/// not record minor versions would drop or misstate them.
+/// The table records `IndexMetadata.minor_version`. Never cleared. Writer-only:
+/// writers that do not record minor versions would drop or misstate them.
+///
+/// Set on request ([`INDEX_MINOR_VERSIONS_KEY`]), and also whenever a table with
+/// stable row ids holds an inverted or vector segment that stores row addresses.
+/// v15 accepts [`FLAG_ROW_ADDR_INDICES`] but treats those segments as storing row
+/// ids, so its compactions and updates extend their coverage to rewritten rows
+/// without remapping them, and queries silently lose those rows. This is a bit
+/// that v15 refuses and v16 accepts, so it keeps v15 writers out without
+/// spending another one.
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The manifest has a persistent table UUID. Older writers would discard it.
 pub const FLAG_TABLE_UUID: u64 = 1 << 26;
@@ -801,6 +808,19 @@ pub fn apply_row_addr_index_feature_flag(manifest: &mut Manifest, indices: &[Ind
     if manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs) {
         manifest.writer_feature_flags |= FLAG_ROW_ADDR_INDICES;
     }
+    fence_v15_from_row_addr_indices(manifest, indices);
+}
+
+/// Set [`FLAG_INDEX_MINOR_VERSIONS`] to refuse v15 writers when it would corrupt
+/// one of `indices`; see that flag.
+fn fence_v15_from_row_addr_indices(manifest: &mut Manifest, indices: &[IndexMetadata]) {
+    if manifest.uses_stable_row_ids()
+        && indices
+            .iter()
+            .any(IndexMetadata::is_row_addr_inverted_or_vector)
+    {
+        manifest.writer_feature_flags |= FLAG_INDEX_MINOR_VERSIONS;
+    }
 }
 
 /// Set the writer-only object-metadata bit for an index section that carries a
@@ -832,9 +852,10 @@ pub fn tracks_index_minor_versions(manifest: &Manifest) -> bool {
 }
 
 /// Set [`FLAG_INDEX_MINOR_VERSIONS`] when the operation itself (`written`) sets
-/// [`INDEX_MINOR_VERSIONS_KEY`]; an inherited key is not an opt-in. Drops every
-/// minor version from a table that has not opted in. Runs beside
-/// [`apply_index_object_metadata_flag`] on every path that publishes an index section.
+/// [`INDEX_MINOR_VERSIONS_KEY`], or when `indices` need it as a fence; an
+/// inherited key is not an opt-in. Drops every minor version from a table
+/// without the flag. Runs beside [`apply_index_object_metadata_flag`] on every
+/// path that publishes an index section.
 pub fn apply_index_minor_versions(
     manifest: &mut Manifest,
     indices: &mut [crate::format::IndexMetadata],
@@ -849,6 +870,9 @@ pub fn apply_index_minor_versions(
     {
         manifest.writer_feature_flags |= FLAG_INDEX_MINOR_VERSIONS;
     }
+    // Before the check below, so that the commit that sets the fence keeps the
+    // minor versions of the segments it adds.
+    fence_v15_from_row_addr_indices(manifest, indices);
     if !tracks_index_minor_versions(manifest) {
         for index in indices {
             index.minor_version = 0;

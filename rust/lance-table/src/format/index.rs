@@ -489,6 +489,18 @@ impl IndexMetadata {
         row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
     }
 
+    /// Whether this is an inverted or vector segment that stores row addresses.
+    /// v15 treats these two types as storing row ids at every version.
+    pub(crate) fn is_row_addr_inverted_or_vector(&self) -> bool {
+        self.results_are_row_addrs()
+            && self.index_details.as_ref().is_some_and(|details| {
+                matches!(
+                    IndexDetailsType::from_url(&details.type_url),
+                    Some(IndexDetailsType::Inverted | IndexDetailsType::Vector)
+                )
+            })
+    }
+
     /// Whether this segment carries a second copy of its physical fragment
     /// membership in the manifest. Only the v4 covering FTS layout uses it.
     pub(crate) fn stores_fts_fragment_membership(&self) -> bool {
