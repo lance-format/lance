@@ -2772,6 +2772,9 @@ impl Scanner {
         if let Some(index_name) = self.fts_index_name() {
             flat_match_plan = flat_match_plan.with_index_name(index_name)?;
         }
+        if let Some(tokenizer_params) = self.flat_fts_params_for(&column)? {
+            flat_match_plan = flat_match_plan.with_tokenizer_params(tokenizer_params.clone());
+        }
         if let Some(shared_scorer) = shared_scorer {
             flat_match_plan = flat_match_plan.with_shared_scorer(shared_scorer);
         }
@@ -4222,6 +4225,121 @@ mod tests {
             rows(&normal.try_into_batch().await.unwrap()),
             rows(&normal_results)
         );
+    }
+
+    /// `MinimumShouldMatchExec` prunes a document once its current vote count
+    /// plus every clause it hasn't been checked against yet still falls short
+    /// of `minimum`. With only three immediate SHOULD clauses the prior test
+    /// never exercises that path: pruning only has somewhere to act once a
+    /// document's achievable upper bound can actually drop below `minimum`
+    /// partway through, which needs more clauses than votes required. Six
+    /// clauses with `minimum = 3` gives every row a mix of how early its fate
+    /// is decided: rows that can never reach three votes, rows that clear it
+    /// immediately, and rows that only clear it on the final clause.
+    #[tokio::test]
+    async fn test_minimum_should_match_prunes_documents_across_many_clauses() {
+        let terms = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        // Term counts per row: 1, 2, 3, 4, 5, 2, 1, 6.
+        let bodies = [
+            "alpha",
+            "alpha beta",
+            "alpha beta gamma",
+            "alpha beta gamma delta",
+            "beta gamma delta epsilon zeta",
+            "gamma delta",
+            "epsilon",
+            "alpha beta gamma delta epsilon zeta",
+        ];
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, (0..bodies.len() as i32).collect::<Vec<_>>()),
+            ("body", Utf8, bodies.to_vec())
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["body"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .with_position(false)
+                .stem(false)
+                .remove_stop_words(false),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let root = BooleanQuery::new(
+            terms
+                .iter()
+                .map(|term| {
+                    (
+                        Occur::Should,
+                        FtsQuery::Match(
+                            MatchQuery::new((*term).into()).with_column(Some("body".into())),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let query = FullTextSearchQuery::new_query(root.into());
+        // Rows with at least 3 of the 6 terms: 2 (3), 3 (4), 4 (5), 7 (6).
+        let eligible: &[i32] = &[2, 3, 4, 7];
+
+        let mut normal = ds.scan();
+        normal
+            .full_text_search(query.clone())
+            .unwrap()
+            .project(&["id", SCORE_COL])
+            .unwrap();
+        let normal_results = normal.try_into_batch().await.unwrap();
+        let rows = |result: &arrow_array::RecordBatch| {
+            result["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+                .zip(
+                    result[SCORE_COL]
+                        .as_primitive::<Float32Type>()
+                        .values()
+                        .iter()
+                        .copied(),
+                )
+                .collect::<Vec<_>>()
+        };
+        let expected = rows(&normal_results)
+            .into_iter()
+            .filter(|(id, _)| eligible.contains(id))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), eligible.len());
+
+        let mut constrained = normal.clone();
+        constrained.with_minimum_should_match(Some(3));
+        assert!(
+            constrained
+                .explain_plan(false)
+                .await
+                .unwrap()
+                .contains("MinimumShouldMatch")
+        );
+        let actual = rows(&constrained.try_into_batch().await.unwrap());
+        assert_eq!(actual.len(), expected.len());
+        for ((actual_id, actual_score), (expected_id, expected_score)) in
+            actual.iter().zip(&expected)
+        {
+            assert_eq!(actual_id, expected_id);
+            assert!((actual_score - expected_score).abs() < 1e-5);
+        }
     }
 
     #[tokio::test]

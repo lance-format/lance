@@ -49,6 +49,7 @@ use datafusion_physical_expr::{
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
@@ -80,7 +81,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::{DomainMask, RowAddrToRowId};
+use crate::dataset::rowids::{DomainMask, RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
 use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
@@ -1544,6 +1545,41 @@ impl PreFilter for SegmentPreFilter {
             None => self.mask().selected_offsets_into(row_ids.iter(), out),
         }
     }
+}
+
+/// Batch IVF and WARP have already merged the top-k across all segments.
+/// Only load row ID sequences and deletion vectors for fragments in those hits.
+async fn translate_top_k_to_row_ids(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    address_domain: bool,
+    batch: RecordBatch,
+) -> DataFusionResult<RecordBatch> {
+    if !address_domain || !dataset.manifest.uses_stable_row_ids() || batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+
+    let addresses = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::internal("vector search result has no row-id column"))?
+        .as_primitive::<UInt64Type>();
+    let fragments: RoaringBitmap = addresses
+        .values()
+        .iter()
+        .map(|&addr| RowAddress::from(addr).fragment_id())
+        .collect();
+    // Preserve the coverage restriction of vector_segments_row_addr_to_row_id.
+    // A segment without a bitmap may cover any live fragment.
+    let covered = fragments.iter().filter(|id| {
+        segments.iter().any(|segment| {
+            segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|bitmap| bitmap.contains(*id))
+        })
+    });
+    let lookup = live_row_addr_to_row_id_lookup(dataset, covered).await?;
+    translate_hits_to_row_ids(batch, &lookup)
 }
 
 /// Replace a search result's stored row addresses with row ids.
@@ -7806,6 +7842,67 @@ mod tests {
             local_fragment_aliases: Default::default(),
             minor_version: 0,
         }
+    }
+
+    #[rstest]
+    #[case::known_coverage(Some(RoaringBitmap::from_iter([2, 3])), &[4, 2, 4], &[0., 3., 4.])]
+    #[case::unknown_coverage(None, &[4, 1, 2, 4], &[0., 2., 3., 4.])]
+    #[tokio::test]
+    async fn top_k_translation_preserves_coverage_and_live_rows(
+        #[case] coverage: Option<RoaringBitmap>,
+        #[case] expected_ids: &[u64],
+        #[case] expected_distances: &[f32],
+    ) {
+        let reader = lance_datagen::gen_batch()
+            .col("i", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(2), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("i = 3").await.unwrap();
+        let segments = [
+            segment_over(&dataset, Some(RoaringBitmap::from_iter([1]))),
+            segment_over(&dataset, coverage),
+        ];
+        // Include a deletion, a live row outside the known coverage, a repeat,
+        // an out-of-bounds offset, and a fragment absent from the snapshot.
+        let addr = |id, offset| u64::from(RowAddress::new_from_parts(id, offset));
+        let hits = arrow_array::record_batch!(
+            (DIST_COL, Float32, [0., 1., 2., 3., 4., 5., 6.]),
+            (
+                ROW_ID,
+                UInt64,
+                [
+                    addr(2, 0),
+                    addr(1, 1),
+                    addr(0, 1),
+                    addr(1, 0),
+                    addr(2, 0),
+                    addr(2, 2),
+                    addr(3, 0)
+                ]
+            )
+        )
+        .unwrap();
+        let translated = translate_top_k_to_row_ids(&dataset, &segments, true, hits)
+            .await
+            .unwrap();
+        assert_eq!(
+            translated[ROW_ID].as_primitive::<UInt64Type>().values(),
+            expected_ids
+        );
+        assert_eq!(
+            translated[DIST_COL].as_primitive::<Float32Type>().values(),
+            expected_distances
+        );
     }
 
     /// The delta segments' `ef` comes from the rows the manifest records for

@@ -19,6 +19,7 @@ use arrow_array::{
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::DataType;
 use arrow_select::take::TakeOptions;
+use lance_arrow::dictionary::trim_dictionaries;
 use lance_core::{Error, Result, error::LanceOptionExt};
 
 use crate::{
@@ -33,6 +34,9 @@ fn normalize_dict_nulls_impl<K: ArrowDictionaryKeyType>(
 ) -> Result<Arc<dyn Array>> {
     // TODO: Fast path when there is only one null index? (common case)
 
+    // Below, the position of every entry is converted to the key type, so an entry that no
+    // key addresses would be an error.
+    let array = trim_dictionaries(&array);
     let dict_array = array.as_dictionary_opt::<K>().expect_ok()?;
 
     if dict_array.values().null_count() == 0 {
@@ -916,6 +920,13 @@ mod tests {
         vec![0, 1, 2],
         vec![true, true, true],
         vec!["a", "c"]
+    )]
+    // An int8 key addresses 128 of these 130 entries.
+    #[case::null_value_and_more_entries_than_keys_address(
+        [vec![None], vec![Some("a"); 126], vec![Some("b"); 3]].concat(),
+        vec![0, 1, 127],
+        vec![true, true, true],
+        vec!["a", "b"]
     )]
     fn test_encoded_dictionary_values(
         #[case] values: Vec<Option<&str>>,

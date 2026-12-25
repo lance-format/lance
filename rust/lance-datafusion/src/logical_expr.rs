@@ -125,9 +125,12 @@ pub fn resolve_column_type(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Data
                 break;
             }
             Expr::ScalarFunction(udf) if udf.name() == GetFieldFunc::default().name() => {
-                let name = get_as_string_scalar_opt(&udf.args[1])?;
-                field_path.push(name);
-                current_expr = &udf.args[0];
+                // `get_field(s, 'a', 'b')` names every step in one call.
+                let (base, names) = udf.args.split_first().filter(|(_, n)| !n.is_empty())?;
+                for name in names.iter().rev() {
+                    field_path.push(get_as_string_scalar_opt(name)?);
+                }
+                current_expr = base;
             }
             _ => return None,
         }
@@ -1124,6 +1127,16 @@ mod tests {
             resolve_column_type(&field_path_to_expr("st.`Child.With.Dot`").unwrap(), &schema),
             Some(DataType::Int32)
         );
+
+        let variadic = |names: &[&str]| {
+            let args = std::iter::once(col("st")).chain(names.iter().map(|name| lit(*name)));
+            datafusion_functions::core::get_field().call(args.collect())
+        };
+        assert_eq!(
+            resolve_column_type(&variadic(&["st", "float"]), &schema),
+            Some(DataType::Float64)
+        );
+        assert_eq!(resolve_column_type(&variadic(&[]), &schema), None);
 
         assert_eq!(resolve_column_type(&col("x"), &schema), None);
         assert_eq!(resolve_column_type(&col("str"), &schema), None);

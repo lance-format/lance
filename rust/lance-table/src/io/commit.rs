@@ -1303,6 +1303,16 @@ pub trait CommitHandler: Debug + Send + Sync {
     /// Locate an anchor, branch source or branch tip without publishing or
     /// repairing a commit. Handlers with repairing checkout paths must override
     /// this method. `None` selects the branch tip.
+    ///
+    /// # Read-only contract
+    ///
+    /// This method must not publish, finalize, register, or otherwise repair a
+    /// commit. A handler whose [`Self::resolve_version_location`] registers a
+    /// missing version must not let the default implementation delegate to it:
+    /// a dry-run `cleanup` or `expire_versions(..., explain=True)` would then
+    /// publish a version just by inspecting the table. Override this method with
+    /// a read-only lookup instead, and override [`Self::cleanup_manifest`] when
+    /// listed copies need the same treatment.
     #[doc(hidden)]
     async fn resolve_cleanup_location(
         &self,
@@ -1319,6 +1329,10 @@ pub trait CommitHandler: Debug + Send + Sync {
     /// Return the record backing a listed cleanup snapshot, without repairing
     /// or publishing a commit. A different path requires verifying both copies.
     /// Non-authoritative inventory entries cannot establish ownership.
+    ///
+    /// A handler that repairs or finalizes a version on read must override this
+    /// method too: the default consults [`Self::is_manifest_path_authoritative`],
+    /// which resolves through [`Self::resolve_cleanup_location`].
     #[doc(hidden)]
     fn cleanup_manifest<'a>(
         &'a self,

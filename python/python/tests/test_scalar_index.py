@@ -10064,6 +10064,7 @@ def test_fts_covering_scalar_value_types(tmp_path, cache_bytes):
                 pa.decimal128(12, 2),
             ),
             "signed": pa.array([-(2**63), 0, None, 2**63 - 1], pa.int64()),
+            "json": pa.array(['{"a":1}', None, "null", "[2]"], pa.json_()),
         }
     )
     fields = rows.column_names[1:]

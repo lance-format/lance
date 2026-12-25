@@ -711,7 +711,40 @@ public class DatasetTest {
           assertEquals(2, published.getVersion());
           assertEquals(Map.of("qa", "passed"), published.getMetadata());
         }
+        try (TagSnapshot release = dataset.tags().observe("release")) {
+          assertThrows(UnsupportedOperationException.class, release::delete);
+          assertThrows(IllegalStateException.class, release::delete);
+          assertEquals(2, dataset.tags().getVersion("release"));
+        }
       }
+    }
+  }
+
+  @Test
+  void testObservedTagDeletion(@TempDir Path tempDir) {
+    String uri = tempDir.resolve("retirement").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = new TestUtils.SimpleTestDataset(allocator, uri).createEmptyDataset()) {
+      dataset.tags().create("release", 1);
+      TagSnapshot old;
+      try {
+        old = dataset.tags().observe("release");
+      } catch (UnsupportedOperationException unsupportedMount) {
+        assertEquals(1, dataset.tags().getVersion("release"));
+        return;
+      }
+      try (old) {
+        dataset.tags().replaceMetadata("release", Map.of("owner", "qa"));
+        RuntimeException error = assertThrows(RuntimeException.class, old::delete);
+        assertTrue(error.getMessage().contains("release changed"));
+        assertThrows(IllegalStateException.class, old::delete);
+      }
+      try (TagSnapshot current = dataset.tags().observe("release")) {
+        assertEquals(Map.of("owner", "qa"), current.getContents().getMetadata());
+        current.delete();
+        assertThrows(IllegalStateException.class, () -> current.update(Ref.ofMain(1)));
+      }
+      assertTrue(dataset.tags().list().isEmpty());
     }
   }
 

@@ -2519,6 +2519,7 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
     for change in ["retarget", "metadata", "delete", "recreate"] {
         let observed = tags.observe("release").await.unwrap();
         let release = tags.observe("release").await.unwrap();
+        let retirement = tags.observe("release").await.unwrap();
         match change {
             "retarget" => {
                 peer.tags().update("release", 2).await.unwrap();
@@ -2552,6 +2553,11 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
             ),
             "{change}"
         );
+        if !shared_memory {
+            let err = retirement.delete().await.unwrap_err();
+            assert!(matches!(err, Error::RefConflict { .. }), "{change}: {err}");
+            assert!(err.to_string().contains("release"), "{err}");
+        }
         if change == "delete" {
             assert!(matches!(
                 peer.tags().get("release").await,
@@ -2562,6 +2568,39 @@ async fn test_observed_tag_promotion(#[case] shared_memory: bool) {
             assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
         }
     }
+
+    let first = tags.observe("release").await.unwrap();
+    if shared_memory {
+        let err = first.delete().await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("release"), "{err}");
+        assert_eq!(peer.tags().get_version("release").await.unwrap(), 1);
+        tags.delete("release").await.unwrap();
+        return;
+    }
+
+    // The exact same bytes in a replacement file are a new generation.
+    let path = temp.std_path().join("_refs/tags/release.json");
+    let original = std::fs::read(&path).unwrap();
+    peer.tags().delete("release").await.unwrap();
+    std::fs::write(&path, &original).unwrap();
+    assert!(matches!(
+        first.delete().await,
+        Err(Error::RefConflict { .. })
+    ));
+    assert_eq!(std::fs::read(path).unwrap(), original);
+
+    let a = tags.observe("release").await.unwrap();
+    let b = peer.tags().observe("release").await.unwrap();
+    let outcomes = tokio::join!(a.delete(), b.delete());
+    assert!(matches!(
+        outcomes,
+        (Ok(()), Err(Error::RefConflict { .. })) | (Err(Error::RefConflict { .. }), Ok(()))
+    ));
+    assert!(matches!(
+        tags.get("release").await,
+        Err(Error::RefNotFound { .. })
+    ));
 }
 
 /// A tag on an old version must not stop auto cleanup: the tagged version stays
@@ -8705,6 +8744,32 @@ async fn write_versions(uri: &str, count: i32, enable_v2_manifest_paths: bool) -
         dataset.append(id_rows(i, 1), None).await.unwrap();
     }
     dataset
+}
+
+#[tokio::test]
+async fn test_implicit_branch_source_replaced_after_reservation() {
+    let dir = TempDir::default();
+    let other = TempDir::default();
+    let source = Dataset::write(id_rows(0, 1), &dir.path_str(), None)
+        .await
+        .unwrap();
+    let replacement = Dataset::write(id_rows(10, 1), &other.path_str(), None)
+        .await
+        .unwrap();
+    let reservation = source
+        .table_view()
+        .reserve_branch_from_ref("child", None, HashMap::new())
+        .await
+        .unwrap();
+    std::fs::copy(
+        to_local_path(&replacement.manifest_location().path),
+        to_local_path(&source.manifest_location().path),
+    )
+    .unwrap();
+
+    let err = source.complete_branch(reservation, None).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }), "{err}");
+    assert!(source.checkout_version(("child", None)).await.is_err());
 }
 
 fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {

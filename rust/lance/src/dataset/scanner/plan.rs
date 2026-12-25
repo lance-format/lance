@@ -21,6 +21,7 @@ use arrow_select::concat::concat_batches;
 use datafusion::catalog::Session;
 use datafusion::common::{ScalarValue, exec_datafusion_err};
 use datafusion::config::ConfigOptions;
+use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{
     Expr, Operator, lit,
     utils::{conjunction, split_conjunction_owned},
@@ -33,6 +34,7 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, SendableRecordBatchStream,
     expressions,
@@ -61,6 +63,7 @@ use lance_io::stream::RecordBatchStream;
 use lance_select::MaskDomain;
 use tracing::instrument;
 
+use crate::dataset::blob::BlobV2BatchRewritePlan;
 use crate::dataset::fragment_slice::has_repeated_fragment_ids;
 use crate::datatypes::Schema;
 use crate::index::fts_covering::FtsCoveringExec;
@@ -73,6 +76,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::pagination_exec::field_contains_blob;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
 use super::{
@@ -124,6 +128,28 @@ fn claim_autoprojection_warning(warned: &AtomicBool) -> bool {
         && warned
             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+}
+
+/// Drop the children of `field` that a partial projection left out of the scan.
+fn retain_scanned_children(field: &mut Field, scanned: &ArrowField) {
+    if field.is_blob_v2() {
+        return;
+    }
+    match scanned.data_type() {
+        DataType::Struct(scanned) => field.children.retain_mut(|child| {
+            let scanned = scanned.iter().find(|field| field.name() == &child.name);
+            if let Some(scanned) = scanned {
+                retain_scanned_children(child, scanned);
+            }
+            scanned.is_some()
+        }),
+        DataType::List(item) | DataType::LargeList(item) => {
+            for child in &mut field.children {
+                retain_scanned_children(child, item);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Scanner {
@@ -383,11 +409,7 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            if self.pagination.is_some() {
-                return Err(Error::invalid_input(
-                    "paginated scans require try_into_stream_with_metadata to receive next_page_token",
-                ));
-            }
+            self.reject_pagination()?;
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
@@ -406,6 +428,135 @@ impl Scanner {
             )?))
         }
         .boxed()
+    }
+
+    /// Stream the scan with its blobs as values another dataset can be written from: the
+    /// payload bytes of every blob this dataset stores, at any depth.
+    ///
+    /// The rows and their order are those of the scan itself: the payloads are read for
+    /// the rows that it returns. Blobs that [`Self::blob_handling`] already reads as
+    /// bytes stay as they are. Only whole columns are converted. The result of an
+    /// expression, such as the Blob v2 field `meta.image` of a struct, and of an aggregate
+    /// keeps its descriptors, which another dataset refuses.
+    ///
+    /// The stream fails at an External blob. Storage options such as the endpoint or the
+    /// account also decide which object a URI finds, so the other dataset could link to
+    /// another object. [`Dataset::scan_blobs_as_logical`] returns such links.
+    ///
+    /// The scan starts when the stream is first polled. The payloads that are read for a
+    /// batch are at most 64 MiB, unless one row holds more.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.project(&["id", "image"])?.filter("id < 100")?;
+    /// let images = scan.try_into_logical_blob_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_into_logical_blob_stream(&self) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
+        self.logical_blob_stream(true)
+    }
+
+    /// [`Self::try_into_logical_blob_stream`]. Without `refuse_links`, the caller answers
+    /// for the store that each External blob's URI finds.
+    pub(crate) fn logical_blob_stream(
+        &self,
+        refuse_links: bool,
+    ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
+        const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+        async move {
+            self.reject_pagination()?;
+            let mut scan = self.clone();
+            let mut schema = self.dataset.schema().clone();
+
+            // The blob columns, under the names that the scan gives them.
+            let mut output = self.projection_plan.requested_output_expr.as_slice();
+            if self.aggregate.is_some() {
+                output = &[];
+            }
+            schema.fields = output
+                .iter()
+                .filter_map(|column| {
+                    let Expr::Column(source) = &column.expr else {
+                        return None;
+                    };
+                    let mut field = schema
+                        .fields
+                        .iter()
+                        .find(|field| field.name == source.name && field_contains_blob(field))?
+                        .clone();
+                    field.name.clone_from(&column.name);
+                    Some(field)
+                })
+                .collect();
+            let row_addr = output.iter().find(|column| column.name == ROW_ADDR);
+            if !schema.fields.is_empty() {
+                if let Some(column) = row_addr {
+                    if !matches!(&column.expr, Expr::Column(source) if source.name == ROW_ADDR) {
+                        return Err(Error::invalid_input(format!(
+                            "cannot read blob values when another column is named '{ROW_ADDR}'"
+                        )));
+                    }
+                } else {
+                    scan.with_row_address();
+                }
+            }
+
+            let plan = scan.create_native_plan().await?;
+            let scanned = plan.schema();
+            let options = scan.execution_options();
+            let batches = futures::stream::once(async move {
+                execute_plan(plan, options).map_err(|err| DataFusionError::External(Box::new(err)))
+            })
+            .try_flatten();
+            let batches = DatasetRecordBatchStream::new(Box::pin(RecordBatchStreamAdapter::new(
+                scanned, batches,
+            )));
+            if schema.fields.is_empty() {
+                return Ok(batches);
+            }
+
+            let scanned = batches.schema();
+            for field in &mut schema.fields {
+                retain_scanned_children(field, scanned.field_with_name(&field.name)?);
+            }
+            let plan = Arc::new(BlobV2BatchRewritePlan::try_new_for_copy(
+                &schema,
+                scanned.as_ref(),
+                row_addr.is_some(),
+                refuse_links,
+            )?);
+            let output_schema = plan.output_schema().clone();
+            let split = plan.clone();
+            let dataset = self.dataset.clone();
+            let batches = batches
+                .and_then(move |batch| {
+                    std::future::ready(split.split_by_payload(batch, MAX_PAYLOAD_BYTES))
+                })
+                .map_ok(|parts| futures::stream::iter(parts.into_iter().map(Ok::<_, Error>)))
+                .try_flatten()
+                .and_then(move |batch| {
+                    let (plan, dataset) = (plan.clone(), dataset.clone());
+                    async move { plan.transform_batch(&dataset, batch).await }
+                })
+                .map_err(|err| DataFusionError::External(Box::new(err)));
+            Ok(DatasetRecordBatchStream::new(Box::pin(
+                RecordBatchStreamAdapter::new(output_schema, batches),
+            )))
+        }
+        .boxed()
+    }
+
+    fn reject_pagination(&self) -> Result<()> {
+        if self.pagination.is_some() {
+            return Err(Error::invalid_input(
+                "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn try_into_dfstream(

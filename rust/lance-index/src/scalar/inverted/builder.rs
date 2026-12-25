@@ -534,8 +534,8 @@ impl InvertedIndexBuilder {
                     .extend(index.deleted_fragments().iter());
             }
             let partitions = match Arc::try_unwrap(index) {
-                Ok(owned) => owned.partitions,
-                Err(shared) => shared.partitions.clone(),
+                Ok(owned) => Arc::unwrap_or_clone(owned.partitions),
+                Err(shared) => shared.partitions.as_ref().clone(),
             };
             for partition in partitions {
                 let partition = Arc::unwrap_or_clone(partition);
@@ -4583,7 +4583,7 @@ mod tests {
         let updated =
             InvertedIndex::load(dest_store.clone(), None, &LanceCache::no_cache()).await?;
         assert_eq!(updated.partitions.len(), 1);
-        for partition in &updated.partitions {
+        for partition in updated.partitions.iter() {
             assert_eq!(
                 partition.inverted_list.posting_tail_codec(),
                 posting_tail_codec

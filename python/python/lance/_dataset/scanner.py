@@ -110,6 +110,18 @@ def _blob_paths_in_schema(schema: pa.Schema) -> list[str]:
     return [path for field in schema for path in _field_blob_paths(field)]
 
 
+def _contains_blob_field(field: pa.Field) -> bool:
+    if _is_blob_field(field):
+        return True
+    data_type = field.type
+    if isinstance(data_type, pa.ExtensionType):
+        return data_type.extension_name == "lance.blob.v2"
+    # A struct, list or map. PyArrow 14 cannot iterate over a type.
+    return any(
+        _contains_blob_field(data_type.field(i)) for i in range(data_type.num_fields)
+    )
+
+
 def _normalize_blob_pandas_mode(
     blob_mode: str,
 ) -> Literal["lazy", "bytes", "descriptions"]:
@@ -814,8 +826,9 @@ def scan_partial_state(
 
     - The split does not carry a row ID mask.
     - Filters do not use scalar indices.
-    - Nothing is cached between tasks: the session's caches are neither read
-      nor filled.
+    - Tasks that share a ``session`` cache the metadata of data files, as
+      full opens of the table do. Deletion files, row ID sequences and the
+      partial manifest are not cached.
     - The state is valid only for the same Lance version and is not a stable
       format. The caller must send it to the table it came from.
     - ``_rowoffset`` counts rows in fragments outside the state, so it is
@@ -836,7 +849,8 @@ def scan_partial_state(
     base_store_params : dict of str to dict, optional
         Object store parameters for registered bases, as in :func:`lance.dataset`.
     session : lance.Session, optional
-        Supplies the object store registry. Its caches are not used.
+        Supplies the object store registry and the data file metadata cache
+        shared with other tasks and full opens. Without it, nothing is cached.
     batch_size, batch_readahead, fragment_readahead, io_buffer_size : int, optional
         As in :meth:`LanceDataset.scanner`.
     late_materialization : bool or list of str, optional
@@ -1219,6 +1233,11 @@ def _build_vector_search_query(
         Both bounds are optional. The lower bound is inclusive and the upper
         bound is exclusive, so (0.0, 1.0) keeps distances d where
         0.0 <= d < 1.0, (None, 0.5) keeps d < 0.5, and (0.5, None) keeps d >= 0.5.
+        Without ``refine_factor``, an RQ index (such as IVF_RQ) compares and
+        returns estimated distances, which can be negative even for L2 and
+        cosine, with or without a range. For these metrics a lower bound of zero
+        or less excludes no row of an RQ index, not even one whose estimate is
+        below it, because no exact distance is.
     refine_column, refine_q, refine_metric: optional
         Supply all three to rerank ``k * refine_factor`` coarse candidates
         using another Float32 fixed-size vector column. ``refine_q`` must
@@ -3084,12 +3103,40 @@ class VectorSearchQuery:
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
-    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+    return _cast_source(_lance_scanner_source_uncast(data_obj, schema), schema)
 
 
-def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
+def _writes_blob_values(data_obj: LanceScanner, requested: Optional[pa.Schema]) -> bool:
+    """Whether a write has to read the values of the blobs in this scan.
+
+    By default a scan returns descriptors, which say where the scanned dataset
+    stores each blob. They mean nothing in another dataset. A scan that sets
+    ``blob_handling``, or a request for the descriptor type, is left alone.
+    """
+    if data_obj._snapshot is None or data_obj._snapshot["_blob_handling"] is not None:
+        return False
+    blobs = [
+        field for field in data_obj.projected_schema if _contains_blob_field(field)
+    ]
+    return bool(blobs) and not (
+        requested is not None
+        and any(
+            field.name in requested.names
+            and requested.field(field.name).type == field.type
+            for field in blobs
+        )
+    )
+
+
+def _lance_scanner_source_uncast(
+    data_obj: LanceScanner, requested: Optional[pa.Schema]
+) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
+    blob_values = _writes_blob_values(data_obj, requested)
+    open_reader = (
+        data_obj._scanner.to_logical_blobs if blob_values else data_obj.to_reader
+    )
     snapshot = data_obj._snapshot
     replayable = False
     if snapshot is not None:
@@ -3122,6 +3169,8 @@ def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
             key in stable_options or value == defaults[key]
             for key, value in snapshot.items()
         )
-    if replayable:
-        return _WriteSource(data_obj.projected_schema, data_obj.to_reader)
-    return _WriteSource.from_reader(data_obj.to_reader())
+    if not replayable:
+        return _WriteSource.from_reader(open_reader())
+    if blob_values:
+        return _WriteSource(data_obj._scanner.logical_blob_schema(), open_reader)
+    return _WriteSource(data_obj.projected_schema, open_reader)

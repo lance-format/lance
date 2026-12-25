@@ -52,9 +52,9 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
-use crate::index::vector::details::vector_index_distance_scales;
+use crate::index::vector::details::{rq_ignores_lower_bound, vector_index_distance_scales};
 use crate::index::vector::utils::{
-    default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
+    default_distance_type_for, get_vector_dim, get_vector_type, has_zero_norm, infer_vector_dim,
     validate_distance_type_for,
 };
 use crate::index::vector::vector_segments_are_address_domain;
@@ -484,6 +484,18 @@ impl Scanner {
                     self.is_batch_nearest,
                 ))));
             }
+            // A flat search returns no rows for a zero vector, whose cosine distances are
+            // all NaN. An index would rank made-up distances, so its rows are dropped.
+            let zero_queries = if index_metric == MetricType::Cosine
+                && matches!(vector_type, DataType::FixedSizeList(_, _))
+            {
+                let dim = q.key.len() / self.nearest_query_count;
+                (0..self.nearest_query_count)
+                    .filter(|i| has_zero_norm(&q.key.slice(i * dim, dim)))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             // Coverage determines whether to scan appended vectors. That scan
             // can be shared even when the index must search each key separately.
             let fallback_fragments = if self.fast_search {
@@ -510,7 +522,7 @@ impl Scanner {
                     )
                     .await?
                 {
-                    return self
+                    let plan = self
                         .batch_indexed_vector_search(
                             filter_plan,
                             &q,
@@ -518,7 +530,8 @@ impl Scanner {
                             fallback_fragments,
                             &stale_rows,
                         )
-                        .await;
+                        .await?;
+                    return self.drop_zero_queries(plan, &zero_queries);
                 }
                 if !mixed {
                     return self.batch_per_query_vector_search(filter_plan, &q).await;
@@ -590,14 +603,17 @@ impl Scanner {
                     // lists, except for the upper bound of a refined search,
                     // which the ANN node leaves to refinement. An exact
                     // re-score later uses the original bounds.
-                    let ann_query = if rescored_exactly || ann_score_scale != 1.0 {
-                        Query {
-                            lower_bound: q.lower_bound.map(|lower| lower * native_distance_scale),
-                            upper_bound: q.upper_bound.map(|upper| upper * native_distance_scale),
-                            ..ann_query
-                        }
+                    let bound_scale = if rescored_exactly || ann_score_scale != 1.0 {
+                        native_distance_scale
                     } else {
-                        ann_query
+                        1.0
+                    };
+                    let ann_query = Query {
+                        lower_bound: self
+                            .ann_lower_bound(&q, &index_segments, bound_scale)
+                            .await?,
+                        upper_bound: q.upper_bound.map(|upper| upper * bound_scale),
+                        ..ann_query
                     };
                     self.ann(
                         &ann_query,
@@ -612,6 +628,7 @@ impl Scanner {
                     // WARP and XTR scores are approximate too, so a refined
                     // search leaves the upper bound to refinement here as well.
                     let ann_query = Query {
+                        lower_bound: self.ann_lower_bound(&q, &index_segments, 1.0).await?,
                         upper_bound: q.upper_bound.filter(|_| q.refine_factor.is_none()),
                         ..ann_query
                     };
@@ -653,7 +670,7 @@ impl Scanner {
                     .await?;
             }
 
-            Ok(knn_node)
+            self.drop_zero_queries(knn_node, &zero_queries)
         } else {
             if let Some(factor) = self.quantized_refine_factor {
                 // The chosen index answers by flat search when it is still awaiting
@@ -970,6 +987,37 @@ impl Scanner {
         Ok(vector_index_distance_scales(metric, types, segments))
     }
 
+    /// The lower bound of the ANN node, whose scores are exact distances times
+    /// `scale`.
+    ///
+    /// A bound that [`rq_ignores_lower_bound`] becomes `f32::MIN`, not `None`:
+    /// a search without a range can return rows it did not score, at an
+    /// infinite distance.
+    async fn ann_lower_bound(
+        &self,
+        query: &Query,
+        segments: &[IndexMetadata],
+        scale: f32,
+    ) -> Result<Option<f32>> {
+        let scaled = query.lower_bound.map(|lower| lower * scale);
+        let Some(metric) = query.metric_type else {
+            return Ok(scaled);
+        };
+        // Look up the index types only for a bound that RQ would ignore.
+        if !rq_ignores_lower_bound(metric, query.lower_bound, [IndexType::IvfRq]) {
+            return Ok(scaled);
+        }
+        let types = self
+            .dataset
+            .vector_index_types_for_segments(&query.column, segments)
+            .await?;
+        if rq_ignores_lower_bound(metric, query.lower_bound, types) {
+            Ok(Some(f32::MIN))
+        } else {
+            Ok(scaled)
+        }
+    }
+
     // The batch ANN node cuts each query at its own k. Expand only its
     // candidate budget, keeping the original k for the exact scoring stage.
     fn batch_ann_query(q: &Query) -> Result<Query> {
@@ -999,12 +1047,18 @@ impl Scanner {
         let (native_distance_scale, ann_score_scale) =
             self.indexed_distance_scales(q, index_segments).await?;
         let mut batch_query = Self::batch_ann_query(q)?;
-        if !fallback_fragments.is_empty() || q.refine_factor.is_some() || ann_score_scale != 1.0 {
-            // The ANN scan uses native bounds. BatchRefineExec receives
-            // the original query for exact rescoring.
-            batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
-            batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
-        }
+        // The ANN scan uses native bounds. BatchRefineExec receives
+        // the original query for exact rescoring.
+        let bound_scale = if !fallback_fragments.is_empty()
+            || q.refine_factor.is_some()
+            || ann_score_scale != 1.0
+        {
+            native_distance_scale
+        } else {
+            1.0
+        };
+        batch_query.lower_bound = self.ann_lower_bound(q, index_segments, bound_scale).await?;
+        batch_query.upper_bound = q.upper_bound.map(|bound| bound * bound_scale);
         if q.refine_factor.is_some()
             && self.quantized_refine_factor.is_none()
             && q.maximum_nprobes == Some(q.minimum_nprobes)
@@ -1996,6 +2050,24 @@ impl Scanner {
         )))
     }
 
+    /// Drop the rows of `zero_queries` from a finished search plan. The schema stays that
+    /// of `plan`, so it can be combined with the plans of other queries.
+    fn drop_zero_queries(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        zero_queries: &[usize],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if zero_queries.is_empty() {
+            return Ok(plan);
+        }
+        if zero_queries.len() == self.nearest_query_count {
+            return Ok(Arc::new(EmptyExec::new(plan.schema())));
+        }
+        let zero_queries = zero_queries.iter().map(|i| lit(*i as i32)).collect();
+        let keep = col(QUERY_INDEX_COL).in_list(zero_queries, true);
+        Ok(Arc::new(LanceFilterExec::try_new(keep, plan)?))
+    }
+
     // Create an Execution plan to do ANN over multivectors
     async fn multivec_ann(
         &self,
@@ -2015,6 +2087,11 @@ impl Scanner {
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
 
         let num_queries = q.key.len() / dim;
+        if q.metric_type == Some(MetricType::Cosine)
+            && (0..num_queries).any(|i| has_zero_norm(&q.key.slice(i * dim, dim)))
+        {
+            return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
+        }
         let new_queries = (0..num_queries)
             .map(|i| q.key.slice(i * dim, dim))
             .map(|query_vec| {

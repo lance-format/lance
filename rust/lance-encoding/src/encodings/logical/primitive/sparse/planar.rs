@@ -22,6 +22,7 @@ use crate::format::{pb23, planar::sparse_values_from_execution};
 use arrow_array::{cast::AsArray, new_null_array};
 use arrow_buffer::ArrowNativeType;
 use arrow_data::transform::MutableArrayData;
+use lance_arrow::dictionary::trim_dictionaries;
 
 pub(in crate::encodings::logical::primitive) fn materialize_sparse_values(
     arrays: &[ArrayRef],
@@ -35,9 +36,10 @@ pub(in crate::encodings::logical::primitive) fn materialize_sparse_values(
 }
 
 fn gather_materialized_values(arrays: &[ArrayRef], positions: &LeafPositions) -> Result<ArrayRef> {
+    // A packed struct can hold a dictionary with entries no key addresses, which panics below.
     let data = arrays
         .iter()
-        .map(|array| array.to_data())
+        .map(|array| trim_dictionaries(array).to_data())
         .collect::<Vec<_>>();
     let mut selected = MutableArrayData::new(
         data.iter().collect(),
@@ -2668,6 +2670,22 @@ mod tests {
     use arrow_schema::Field as ArrowField;
     use std::collections::HashMap;
     use std::sync::Mutex;
+
+    #[test]
+    fn gathers_a_packed_struct_of_a_dictionary_with_more_entries_than_its_keys_address() {
+        let entries = StringArray::from_iter_values((0..130).map(|i| format!("tag-{i}")));
+        let tags = DictionaryArray::new(Int8Array::from(vec![0, 1]), Arc::new(entries));
+        let field = ArrowField::new("tag", tags.data_type().clone(), true);
+        let array: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            vec![field].into(),
+            vec![Arc::new(tags)],
+            None,
+        ));
+
+        let all = LeafPositions::Set(SparsePositionPlan::all(2));
+        let gathered = gather_materialized_values(std::slice::from_ref(&array), &all).unwrap();
+        assert_eq!(gathered.as_ref(), array.as_ref());
+    }
 
     #[derive(Debug)]
     struct RecordingIo {

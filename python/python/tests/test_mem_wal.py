@@ -379,6 +379,37 @@ def test_lsm_scanner_order_by(tmp_path):
         assert scanner.order_by(first).limit(2).to_table()["id"].to_pylist() == [6, 8]
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_shard_writer_takes_a_dictionary_with_unreachable_entries(tmp_path, nested):
+    def rows(ids, entries):
+        tags = pa.DictionaryArray.from_arrays(
+            pa.array([i % 10 for i in ids], pa.int8()),
+            pa.array([f"tag-{i}" for i in range(entries)]),
+        )
+        if nested:
+            tags = pa.ListArray.from_arrays(range(len(ids) + 1), tags)
+        blobs = lance.blob_array([b"blob"] * len(ids))
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+                pa.field("tag", tags.type),
+                lance.blob_field("blob"),
+            ]
+        )
+        return pa.Table.from_arrays(
+            [pa.array(ids, pa.int64()), tags, blobs], schema=schema
+        )
+
+    ds = lance.write_dataset(rows([0], 10), tmp_path, data_storage_version="2.2")
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        # An int8 key addresses 128 entries.
+        writer.put(rows([11, 12], 130))
+        read = writer.lsm_scanner().filter("id >= 12").project(["tag"]).to_table()
+    expected = [["tag-2"]] if nested else ["tag-2"]
+    assert read["tag"].to_pylist() == expected
+
+
 def test_lsm_scanner_order_by_validation(tmp_path):
     ds = _mem_wal_dataset(tmp_path)
     scanner = LsmScanner.from_snapshots(ds, []).project(["id"])
