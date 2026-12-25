@@ -242,6 +242,12 @@ pub struct Branches<'a> {
     refs: &'a Refs,
 }
 
+enum DeleteMode<'a> {
+    Normal,
+    Force,
+    IfMatches(&'a BranchIdentifier),
+}
+
 /// References observed by [`Branches::deletion_blockers`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct BranchDeletionBlockers {
@@ -1045,7 +1051,10 @@ impl Branches<'_> {
 
     // Flat and nested keys can decode to the same branch name. Choosing the
     // last completed read could hide a dependency on the other lineage.
-    async fn deletion_lineage(&self) -> Result<HashMap<String, BranchContents>> {
+    async fn deletion_lineage(
+        &self,
+        checked: Option<&str>,
+    ) -> Result<HashMap<String, BranchContents>> {
         let entries = self.fetch().await?;
         let mut branches = HashMap::with_capacity(entries.len());
         for (name, contents) in entries {
@@ -1054,6 +1063,12 @@ impl Branches<'_> {
                     entry.insert(contents);
                 }
                 Entry::Occupied(entry) => {
+                    // Removing just the canonical key would leave the alias live.
+                    if checked == Some(entry.key().as_str()) {
+                        return Err(Error::RefConflict {
+                            message: format!("Multiple branch records for {}", entry.key()),
+                        });
+                    }
                     let other = entry.get();
                     if other.identifier != contents.identifier
                         || other.parent_branch != contents.parent_branch
@@ -1083,15 +1098,35 @@ impl Branches<'_> {
     /// # }
     /// ```
     pub async fn deletion_blockers(&self, branch: &str) -> Result<BranchDeletionBlockers> {
+        Ok(self.inspect_deletion(branch).await?.1)
+    }
+
+    /// Read the branch generation and deletion blockers in one inspection.
+    /// Like [`Self::deletion_blockers`], this is advisory and holds no lock.
+    /// Pass the identifier to [`Self::delete_if_matches`] to protect a replacement.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let (generation, blockers) = refs.branches().inspect_deletion("dev").await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn inspect_deletion(
+        &self,
+        branch: &str,
+    ) -> Result<(BranchIdentifier, BranchDeletionBlockers)> {
         check_valid_branch(branch)?;
-        let branches = {
-            let all = self.deletion_lineage().await?;
+        let (identifier, branches) = {
+            let all = self.deletion_lineage(None).await?;
             let target = all.get(branch).ok_or_else(|| branch_not_found(branch))?;
-            target.identifier.collect_referenced_versions(&all)
+            (
+                target.identifier.clone(),
+                target.identifier.collect_referenced_versions(&all),
+            )
         };
         let mut tags = self.referencing_tags(branch).await?;
         tags.sort_unstable();
-        Ok(BranchDeletionBlockers { branches, tags })
+        Ok((identifier, BranchDeletionBlockers { branches, tags }))
     }
 
     async fn referencing_tags(&self, branch: &str) -> Result<Vec<(String, u64)>> {
@@ -1113,23 +1148,77 @@ impl Branches<'_> {
     /// If the `BranchContents` does not exist, it will return an error directly unless `force` is true.
     /// If `force` is true, it will try to delete the branch directories no matter `BranchContents` exists or not.
     pub async fn delete(&self, branch: &str, force: bool) -> Result<()> {
+        let mode = if force {
+            DeleteMode::Force
+        } else {
+            DeleteMode::Normal
+        };
+        self.delete_with_mode(branch, mode).await
+    }
+
+    /// Delete only the generation returned by [`Self::inspect_deletion`] or
+    /// [`Self::get`]. A missing or recreated branch returns [`Error::RefConflict`].
+    /// An identifier synthesized for a legacy branch cannot distinguish a
+    /// recreation and returns [`Error::NotSupported`].
+    ///
+    /// Commits and metadata changes preserve the generation. Coordinate with
+    /// writers separately if they must also stop. Tags and descendants are
+    /// checked again. As with [`Self::delete`], cleanup can fail after the ref
+    /// has been removed. Inspect the current state before retrying.
+    ///
+    /// ```
+    /// # async fn example(refs: &lance_table_runtime::refs::Refs) -> lance_core::Result<()> {
+    /// let branches = refs.branches();
+    /// let (id, blockers) = branches.inspect_deletion("dev").await?;
+    /// if blockers.branches.is_empty() && blockers.tags.is_empty() {
+    ///     branches.delete_if_matches("dev", &id).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_if_matches(&self, branch: &str, expected: &BranchIdentifier) -> Result<()> {
+        self.delete_with_mode(branch, DeleteMode::IfMatches(expected))
+            .await
+    }
+
+    async fn delete_with_mode(&self, branch: &str, mode: DeleteMode<'_>) -> Result<()> {
         check_valid_branch(branch)?;
 
         let mut intent = BranchIntent::acquire(self.refs, branch, Operation::Delete).await?;
-        let result = self.delete_inner(branch, force, &mut intent).await;
+        let result = self.delete_inner(branch, mode, &mut intent).await;
         intent.finish(result).await
     }
 
     async fn delete_inner(
         &self,
         branch: &str,
-        force: bool,
+        mode: DeleteMode<'_>,
         intent: &mut BranchIntent<'_>,
     ) -> Result<()> {
-        let all_branches = self.deletion_lineage().await?;
+        let force = matches!(mode, DeleteMode::Force);
+        let checked = matches!(mode, DeleteMode::IfMatches(_));
+        let all_branches = self.deletion_lineage(checked.then_some(branch)).await?;
         let branch_id = all_branches
             .get(branch)
-            .map(|contents| contents.identifier.clone());
+            .map(|contents| &contents.identifier);
+        if let DeleteMode::IfMatches(expected) = mode {
+            if branch_id != Some(expected) {
+                return Err(Error::RefConflict {
+                    message: format!("branch {branch} no longer matches the inspected generation"),
+                });
+            }
+            // Only the last hop identifies this branch. A modern child can
+            // have a legacy ancestor with a synthetic (version zero) hop.
+            if expected
+                .version_mapping
+                .last()
+                .is_none_or(|(version, _)| *version == 0)
+            {
+                return Err(Error::not_supported(format!(
+                    "branch {branch} has no stored generation for checked deletion"
+                )));
+            }
+        }
         if let Some(branch_id) = branch_id {
             let referenced_versions = branch_id.collect_referenced_versions(&all_branches);
             if !referenced_versions.is_empty() {
@@ -1160,7 +1249,11 @@ impl Branches<'_> {
 
         let root_location = self.refs.root()?;
         let branch_file = self.contents_path(&root_location.path, branch);
-        if self.storage().exists(&branch_file).await? {
+        let exists = self.storage().exists(&branch_file).await?;
+        if checked && !exists {
+            return Err(branch_conflict(branch));
+        }
+        if exists {
             if self.storage().is_local() || self.storage().scheme() == "file-object-store" {
                 let remaining = all_branches
                     .keys()
@@ -2540,6 +2633,15 @@ mod tests {
             .put(&nested, &serde_json::to_vec(&parent).unwrap())
             .await
             .unwrap();
+        let error = branches
+            .delete_if_matches("a/b", &parent.identifier)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }));
+        assert!(
+            error.to_string().contains("Multiple branch records"),
+            "{error}"
+        );
         assert_eq!(
             branches.deletion_blockers("a/b").await.unwrap().branches,
             [("child".to_string(), 7)]

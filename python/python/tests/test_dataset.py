@@ -18721,6 +18721,37 @@ def test_branch_deletion_blockers(tmp_path: Path):
         ds.branches.deletion_blockers("main")
 
 
+def test_delete_branch_if_matches(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    old = ds.create_branch("dev")
+    old.insert(pa.table({"id": [3]}))
+    plan = ds.branches.inspect_deletion("dev")
+    assert plan == {
+        "branch_identifier": ds.branches.get("dev")["branch_identifier"],
+        "tags": [],
+        "branches": [],
+    }
+
+    peer = lance.dataset(tmp_path)
+    peer.branches.delete("dev")
+    current = peer.create_branch("dev")
+    current.insert(pa.table({"id": [4]}))
+    assert old.version == current.version
+    with pytest.raises(ValueError, match="dev no longer matches"):
+        ds.branches.delete_if_matches("dev", plan["branch_identifier"])
+    reopened = ds.checkout_version(("dev", None))
+    assert sorted(reopened.to_table()["id"].to_pylist()) == [1, 2, 4]
+
+    fresh = ds.branches.inspect_deletion("dev")
+    peer.tags.create("release", ("dev", 2))
+    with pytest.raises(ValueError, match="release"):
+        ds.branches.delete_if_matches("dev", fresh["branch_identifier"])
+    peer.tags.delete("release")
+    current.insert(pa.table({"id": [5]}))
+    ds.branches.delete_if_matches("dev", fresh["branch_identifier"])
+    assert "dev" not in peer.branches.list()
+
+
 def test_branch_get_reads_only_requested_ref(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
     ds.create_branch("feature/dev")
