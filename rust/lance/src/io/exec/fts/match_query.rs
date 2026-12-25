@@ -497,8 +497,8 @@ impl MatchQueryExec {
     }
 
     /// Exclude rows whose indexed text was superseded by a newer data overlay.
-    /// The mask uses the index's row-id domain, including stable row IDs when
-    /// enabled. Preserve it separately from the candidate prefilter.
+    /// Supply dataset row IDs, including stable IDs when enabled.
+    /// Preserve it separately from the candidate prefilter.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
         self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
         self
@@ -538,12 +538,12 @@ impl MatchQueryExec {
         self.base_scorer.as_ref()
     }
 
-    /// Overlay exclusion in the index's row-id domain; `None` adds no exclusion.
+    /// Overlay exclusion by dataset row ID in an exported plan, if present.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
         self.masks.row_id_overlay_block()
     }
 
-    /// Additional candidate restriction in the index's row-id domain, or `None`.
+    /// Additional candidate restriction by dataset row ID, or `None`.
     /// This mask does not narrow the statistics corpus.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
         self.masks.external_mask.as_ref().map(|mask| &mask.mask)

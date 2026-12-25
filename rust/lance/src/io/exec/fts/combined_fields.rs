@@ -199,10 +199,8 @@ impl CombinedFieldsQueryExec {
     /// partial `tf'`/`dl'`. The planner routes those fragments to the flat scan and
     /// passes the remainder here.
     ///
-    /// This has to be an allow list rather than a fragment block list: the inverted
-    /// index trains with `_rowid`, which is a logical stable row id when the dataset
-    /// uses stable row ids, so a fragment-address block list would match nothing and
-    /// both sides of the union would emit the same row.
+    /// The prefilter resolves this fragment scope in the posting domain, so it
+    /// also restricts legacy segments that store stable row IDs.
     pub fn with_covered_fragments(mut self, fragments: roaring::RoaringBitmap) -> Self {
         self.covered_fragments = Some(fragments);
         self
@@ -210,8 +208,8 @@ impl CombinedFieldsQueryExec {
 
     /// Exclude the rows whose indexed text a newer data overlay superseded in any
     /// target column. The flat sibling scores them from their current values.
-    /// The mask uses the index's row-id domain, including stable row IDs when
-    /// enabled. See [`Self`] for an example preserving it during reconstruction.
+    /// Supply dataset row IDs, including stable IDs when enabled.
+    /// See [`Self`] for an example preserving it during reconstruction.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
         self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
         self
@@ -279,14 +277,13 @@ impl CombinedFieldsQueryExec {
         self.covered_fragments.as_ref()
     }
 
-    /// Overlay-stale rows excluded from indexed results, in the index's row-id
-    /// domain. `None` means no additional overlay exclusion.
+    /// Overlay exclusion by dataset row ID in an exported plan, if present.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
         self.masks.row_id_overlay_block()
     }
 
     /// Additional candidate mask, or `None` for no external restriction.
-    /// It uses the index's row-id domain and does not narrow the statistics corpus.
+    /// It uses dataset row IDs and does not narrow the statistics corpus.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
         self.masks.external_mask.as_ref().map(|mask| &mask.mask)
     }
