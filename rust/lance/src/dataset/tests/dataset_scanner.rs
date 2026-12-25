@@ -570,7 +570,8 @@ async fn test_vector_filter_fts_search() {
     let mut case1_vector_query = vector_query.clone();
     case1_vector_query.refine_factor = Some(1);
 
-    // Case 1: search with prefilter=true, query_filter=vector([300,300,300,300])
+    // Case 1: search with prefilter=true, query_filter=vector([300,300,300,300]).
+    // Both rows have the same BM25 score, so the row address orders them.
     let mut scanner = dataset.scan();
     let stream = scanner
         .full_text_search(FullTextSearchQuery::new("text".to_string()))
@@ -584,7 +585,7 @@ async fn test_vector_filter_fts_search() {
     check_results(
         stream,
         schema.try_with_column(SCORE_FIELD.clone()).unwrap().into(),
-        &[300, 299],
+        &[299, 300],
     )
     .await;
 
@@ -751,6 +752,115 @@ async fn test_vector_filter_fts_search() {
         .await
         .unwrap();
     assert_eq!(batch.num_rows(), 0);
+}
+
+/// Rows the flat scorer reads come back in score order, so a limit keeps the
+/// best ones: candidates of a vector filter, and text without an index.
+#[rstest]
+#[tokio::test]
+async fn test_flat_fts_results_ranked_by_score(
+    #[values(false, true)] indexed: bool,
+    #[values(None, Some(2))] limit: Option<i64>,
+) {
+    // Every document has six words, so the ones that repeat "lance" more often
+    // score higher. Row 5 does not match.
+    let texts = [1, 3, 2, 5, 4, 0].map(|matches| {
+        [vec!["lance"; matches], vec!["filler"; 6 - matches]]
+            .concat()
+            .join(" ")
+    });
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..6).flat_map(|i| [i as f32; 2])),
+        2,
+    )
+    .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("vector", vectors.data_type().clone(), false),
+        ArrowField::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..6)),
+            Arc::new(vectors),
+            Arc::new(StringArray::from_iter_values(texts)),
+        ],
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default().with_position(true),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    // The four vectors nearest to the origin belong to rows 0 to 3.
+    let vector_filter = Query {
+        column: "vector".to_string(),
+        key: Arc::new(Float32Array::from(vec![0.0, 0.0])),
+        k: 4,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: None,
+        search_effort: 0.5,
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(MetricType::L2),
+        use_index: true,
+        query_parallelism: DEFAULT_QUERY_PARALLELISM,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+        segment_ef: Default::default(),
+        rq_graph_scoring: Default::default(),
+    };
+    let match_query =
+        FtsQuery::Match(MatchQuery::new("lance".to_string()).with_column(Some("text".to_string())));
+    // Only documents with at least two adjacent matches hold the phrase.
+    let phrase_query = FtsQuery::Phrase(
+        PhraseQuery::new("lance lance".to_string()).with_column(Some("text".to_string())),
+    );
+    let cases: [(FtsQuery, bool, &[i32]); 4] = [
+        (match_query.clone(), false, &[3, 4, 1, 2, 0]),
+        (match_query, true, &[3, 1, 2, 0]),
+        (phrase_query.clone(), false, &[3, 4, 1, 2]),
+        (phrase_query, true, &[3, 1, 2]),
+    ];
+    for (query, filtered, ranked) in cases {
+        let mut scanner = dataset.scan();
+        scanner
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap()
+            .prefilter(true)
+            .limit(limit, None)
+            .unwrap();
+        if filtered {
+            scanner
+                .filter_query(QueryFilter::Vector(vector_filter.clone()))
+                .unwrap();
+        }
+        let result = scanner.try_into_batch().await.unwrap();
+        let count = limit.map_or(ranked.len(), |limit| limit as usize);
+        assert_eq!(
+            result["id"].as_primitive::<Int32Type>().values(),
+            &ranked[..count],
+            "query={query:?}, vector filter={filtered}"
+        );
+    }
 }
 
 #[tokio::test]

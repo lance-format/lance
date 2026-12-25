@@ -2666,7 +2666,8 @@ impl Scanner {
                 UnionExec::try_new(vec![indexed_plan, flat_plan])?
             }
             (Some(indexed_plan), None) => return Ok(indexed_plan),
-            (None, Some(flat_plan)) if params.limit.is_none() => return Ok(flat_plan),
+            // The flat scorer emits rows in the order it reads them, so its rows
+            // are ranked here even when there is no limit to apply.
             (None, Some(flat_plan)) => flat_plan,
             (None, None) => {
                 return Err(Error::internal(
@@ -3450,7 +3451,8 @@ impl Scanner {
                 if let Some(index_name) = self.fts_index_name() {
                     exec = exec.with_index_name(index_name)?;
                 }
-                Ok(Arc::new(exec))
+                // The scan's limit slices this plan, so it has to be ranked first.
+                Self::combine_fts_leaf_plans(None, Some(Arc::new(exec)), &q.params())
             }
             _ => {
                 let default_filter = ExprFilterPlan::default();
