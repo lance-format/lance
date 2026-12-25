@@ -169,8 +169,12 @@ impl DatasetBuilder {
         self
     }
 
-    /// Sets `version` for the builder using a branch and optional version number
-    /// If version_number is null, checkout the latest version
+    /// Selects a branch and a version to load. Pass `None` for the latest version.
+    ///
+    /// When [`Self::from_namespace`] uses a catalog to locate the manifest,
+    /// the SDK also needs the reference under `_refs/branches/` at the table
+    /// root to identify a non-main branch. This applies to both pinned and
+    /// latest versions.
     pub fn with_branch(mut self, branch: &str, version_number: Option<u64>) -> Self {
         self.table = self.table.with_branch(branch, version_number);
         self
