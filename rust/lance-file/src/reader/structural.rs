@@ -391,19 +391,23 @@ fn is_marked(child: &Field) -> bool {
 /// decoding by position. The marker alone cannot tell which of the two is
 /// meant: a schema whose child names were swapped before the projection was
 /// built and a projected schema whose ids were reassigned can record the same
-/// name and id for different stored children.
+/// name and id for different stored children. That holds whatever the recorded
+/// parent id is: swapping the child names and giving the parent a new id
+/// records what reassigning ids that overlap the stored ones records, so a
+/// parent id other than `stored`'s does not make the name authoritative.
 fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field> {
     let mut parts = marker.splitn(3, ':');
     let parent_id = parts.next()?.parse::<i32>().ok()?;
     let id = parts.next()?.parse::<i32>().ok()?;
     let name = parts.next()?;
     let by_name = stored.child(name);
-    let by_id = (parent_id >= 0 && parent_id == stored.id && id >= 0)
+    let by_id = (id >= 0)
         .then(|| stored.children.iter().find(|source| source.id == id))
         .flatten();
     match (by_name, by_id) {
         (Some(by_name), Some(by_id)) if !std::ptr::eq(by_name, by_id) => None,
-        (by_name, by_id) => by_name.or(by_id),
+        (by_name, by_id) if parent_id >= 0 && parent_id == stored.id => by_name.or(by_id),
+        (by_name, _) => by_name,
     }
 }
 

@@ -2568,9 +2568,6 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
 /// written as `a` whether the read takes both children in order, only `b`, or
 /// both in reverse order. With reassigned ids and unchanged names, the ids say
 /// nothing about the file, so a reversed read matches the children by name.
-/// The same holds when the reassigned ids overlap the stored ones: with `s`,
-/// `a` and `b` renumbered from 0, 1, 2 to 1, 2, 3, `a` has the stored id of `b`,
-/// and reading only `s.a` must still return `a`.
 ///
 /// Changing ids after the projection is built must not change which stored
 /// child a projected child reads either: neither giving only the renamed
@@ -2583,7 +2580,11 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
 /// swapping the names of `s.a` and `s.b` (keeping their ids) before building
 /// the projection, and projecting the schema to `s.b` (or `s.b, s.a`) and
 /// reassigning its ids (which gives `b` the stored id of `a`) record the same
-/// name and id for different stored children.
+/// name and id for different stored children. So do the same name swap
+/// followed by a new id for the parent, and reassigned ids that overlap the
+/// stored ones (`s`, `a` and `b` renumbered from 0, 1, 2 to 1, 2, 3 gives `a`
+/// the stored id of `b`): a parent id other than the stored one does not tell
+/// these apart.
 #[rstest]
 #[tokio::test]
 async fn test_project_packed_struct_after_swapping_child_names(
@@ -2609,7 +2610,10 @@ async fn test_project_packed_struct_after_swapping_child_names(
         "schema_first_reassigned_reversed",
         "renamed_first",
         "renamed_first_only_b",
-        "renamed_first_reversed"
+        "renamed_first_reversed",
+        "renamed_first_new_parent_id",
+        "renamed_first_new_parent_id_only_b",
+        "renamed_first_new_parent_id_reversed"
     )]
     case: &str,
 ) {
@@ -2689,6 +2693,17 @@ async fn test_project_packed_struct_after_swapping_child_names(
         let fields = &mut schema.fields[0].children;
         fields[0].name = "b".into();
         fields[1].name = "a".into();
+        let variant = match variant.strip_prefix("_new_parent_id") {
+            Some(variant) => {
+                let parent = &mut schema.fields[0];
+                parent.id = 100;
+                for child in &mut parent.children {
+                    child.parent_id = 100;
+                }
+                variant
+            }
+            None => variant,
+        };
         schema.validate().unwrap();
         let columns: &[&str] = match variant {
             "_only_b" => &["s.b"],
@@ -2757,14 +2772,14 @@ async fn test_project_packed_struct_after_swapping_child_names(
             Err(err) => Err(err.to_string()),
         }
     };
-    if matches!(
-        case,
-        "renamed_first"
-            | "renamed_first_only_b"
-            | "renamed_first_reversed"
-            | "schema_first_reassigned_only_b"
-            | "schema_first_reassigned_reversed"
-    ) {
+    if case.starts_with("renamed_first")
+        || matches!(
+            case,
+            "shifted_ids_only_a"
+                | "schema_first_reassigned_only_b"
+                | "schema_first_reassigned_reversed"
+        )
+    {
         let err = batches.expect_err("an ambiguous packed struct child must not be read");
         assert!(
             err.contains("do not match the children stored"),
@@ -2802,10 +2817,6 @@ async fn test_project_packed_struct_after_swapping_child_names(
             assert_eq!(names, ["a", "b"]);
             assert_eq!(values("b"), [100, 101]);
             assert_eq!(values("a"), [200, 201]);
-        }
-        "shifted_ids_only_a" => {
-            assert_eq!(names, ["a"]);
-            assert_eq!(values("a"), [100, 101]);
         }
         "reassigned_only_b" | "schema_first_only_b" => {
             assert_eq!(names, ["b"]);
