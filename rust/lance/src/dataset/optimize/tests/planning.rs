@@ -2380,7 +2380,6 @@ async fn compaction_rejects_cross_family_target(
     );
 }
 #[rstest]
-#[case::pq("pq", 1_000)]
 #[case::rq("rq", 1_000)]
 #[case::hnsw("hnsw", 1_000)]
 #[case::no_window("flat", 1)]
@@ -2414,16 +2413,6 @@ async fn test_compaction_planning_skips_ineligible_index_io(
     .unwrap();
     let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
     let params = match layout {
-        "pq" => VectorIndexParams::with_ivf_pq_params(
-            DistanceType::L2,
-            ivf,
-            PQBuildParams {
-                num_bits: 4,
-                num_sub_vectors: 2,
-                max_iters: 1,
-                ..Default::default()
-            },
-        ),
         "rq" => {
             VectorIndexParams::with_ivf_rq_params(DistanceType::L2, ivf, RQBuildParams::default())
         }

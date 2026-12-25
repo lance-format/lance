@@ -3,18 +3,19 @@
 
 //! JSON path extraction around the existing scalar segment mergers.
 
-use datafusion::execution::SendableRecordBatchStream;
 use lance_core::error::LanceOptionExt;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, ScalarIndex};
-use lance_table::format::{IndexDetailsType, IndexMetadata};
+use lance_index::scalar::{CreatedIndex, ScalarIndex};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use prost::Message;
+use roaring::RoaringBitmap;
 
-use super::segment_merge::{SegmentMerge, empty_value_row_addr_stream};
+use super::merge::{RefreshScope, RowMergePlan};
+use super::segment_merge::empty_value_row_addr_stream;
 use super::{TrainingRows, TrainingScanOptions, scan_training_data};
 use crate::index::frag_reuse::{OpenPurpose, StagedRemappingPlans};
 use crate::index::loading::DatasetIndexInternalExt;
@@ -25,7 +26,8 @@ pub(in crate::index) async fn needs_type_rebuild(
     dataset: &Dataset,
     field_path: &str,
     index: &dyn ScalarIndex,
-    rows: TrainingRows,
+    fragments: &[Fragment],
+    overlay_sources: &[&IndexMetadata],
 ) -> Result<bool> {
     let Some(json) = index
         .as_any()
@@ -33,6 +35,20 @@ pub(in crate::index) async fn needs_type_rebuild(
         .filter(|json| json.needs_type_inference())
     else {
         return Ok(false);
+    };
+    let rows = if overlay_sources.is_empty() {
+        TrainingRows::Fragments(fragments.to_vec())
+    } else {
+        // An overlay may supply the first non-null value of this path.
+        let live =
+            crate::index::append::tagged_segment_coverage(dataset, overlay_sources, None).await?;
+        RefreshScope::from_segments(
+            dataset,
+            overlay_sources,
+            live.as_ref(),
+            RoaringBitmap::new(),
+        )?
+        .training_rows(dataset, fragments)
     };
     let data = scan_training_data(
         dataset,
@@ -92,7 +108,7 @@ pub(in crate::index) fn merge_target_type(details: &prost_types::Any) -> Option<
 }
 
 /// Check that target payloads can share one physical segment.
-fn validate_merge_segments(segments: &[&prost_types::Any]) -> Result<()> {
+pub(in crate::index) fn validate_merge_segments(segments: &[&prost_types::Any]) -> Result<()> {
     let details = segments
         .iter()
         .map(|details| JsonIndexDetails::decode(details.value.as_slice()).map_err(Error::from))
@@ -149,9 +165,8 @@ pub(in crate::index) async fn open_and_merge_segments(
     dataset: &Dataset,
     field_path: &str,
     segments: &[&IndexMetadata],
-    new_data: Option<SendableRecordBatchStream>,
+    plan: &mut RowMergePlan,
     new_store: &LanceIndexStore,
-    old_data_filters: &[Option<OldIndexDataFilter>],
     staged: Option<&StagedRemappingPlans>,
 ) -> Result<CreatedIndex> {
     let reference = segments
@@ -178,6 +193,10 @@ pub(in crate::index) async fn open_and_merge_segments(
         &NoOpMetricsCollector,
     )
     .await?;
+    let new_data = plan
+        .take_training_stream(dataset, field_path, &index.update_criteria().data_criteria)
+        .await?;
+    let old_data_filters = &plan.source_filters;
     let json = index.as_any().downcast_ref::<JsonIndex>().ok_or_else(|| {
         Error::invalid_input(format!(
             "JSON merge expected a JSON segment, got {}",
@@ -250,52 +269,6 @@ pub(in crate::index) async fn open_and_merge_segments(
         }
     };
     json.wrap_target(created)
-}
-
-pub(in crate::index) async fn merge_segments(
-    dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
-    staged: Option<&StagedRemappingPlans>,
-) -> Result<(IndexMetadata, bool)> {
-    let merge = SegmentMerge::new(dataset, "JSON", &segments)?;
-    let details = segments
-        .iter()
-        .filter_map(|segment| segment.index_details.as_deref())
-        .collect::<Vec<_>>();
-    validate_merge_segments(&details)?;
-
-    // Delegate NGram's remap handling and source-version accounting to its lifecycle.
-    if segments[0]
-        .index_details
-        .as_deref()
-        .and_then(merge_target_type)
-        == Some(IndexType::NGram)
-    {
-        return super::ngram::merge_segments(dataset, segments, staged).await;
-    }
-    merge.reject_legacy_segments_on_stable(dataset, "JSON")?;
-    let (fragment_bitmap, old_data_filters) =
-        merge.per_segment_filters(dataset, staged, true).await?;
-    let (uuid, store) = merge.new_store(dataset)?;
-    let created = open_and_merge_segments(
-        dataset,
-        merge.field_path(),
-        merge.segments(),
-        None,
-        &store,
-        &old_data_filters,
-        staged,
-    )
-    .await?;
-    Ok((
-        merge.build_metadata(
-            uuid,
-            merge.dataset_version(),
-            fragment_bitmap,
-            super::BuiltScalarIndex::from_created(created, &store),
-        ),
-        false,
-    ))
 }
 
 #[cfg(test)]

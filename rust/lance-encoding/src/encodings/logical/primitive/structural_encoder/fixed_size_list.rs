@@ -103,7 +103,7 @@ pub(in crate::encodings::logical::primitive) enum FixedSizeListFallback {
 
 pub(in crate::encodings::logical::primitive) struct FixedSizeListRequest {
     pub(in crate::encodings::logical::primitive) column_idx: u32,
-    pub(in crate::encodings::logical::primitive) field: Field,
+    pub(in crate::encodings::logical::primitive) field: Arc<Field>,
     pub(in crate::encodings::logical::primitive) compression_strategy: Arc<dyn CompressionStrategy>,
     pub(in crate::encodings::logical::primitive) data_block: DataBlock,
     pub(in crate::encodings::logical::primitive) compact: Option<DataBlock>,

@@ -2297,10 +2297,16 @@ impl RepDefUnraveler {
         if let Some(sparse) = self.sparse.as_mut() {
             return sparse.unravel_offsets(offsets, validity);
         }
-        let rep_levels = self
-            .rep_levels
-            .as_mut()
-            .expect("Expected repetition level but data didn't contain repetition");
+        // A page that declares a list layer can only be decoded with its
+        // repetition levels. A malformed page can omit that buffer while the
+        // layout still names the layer; report it as corruption.
+        let meaning = self.def_meaning[self.current_layer];
+        let rep_levels = self.rep_levels.as_mut().ok_or_else(|| {
+            Error::corrupt_file_named(
+                "repdef",
+                format!("page declares layer {meaning:?} but has no repetition levels"),
+            )
+        })?;
         let valid_level = self.current_def_cmp;
         let (null_level, empty_level) = match self.def_meaning[self.current_layer] {
             DefinitionInterpretation::NullableList => {
@@ -2482,6 +2488,15 @@ impl RepDefUnraveler {
         // each level yields one validity bit and we can build them in bulk.  Slicing up to the
         // max def level keeps the out-of-range panic of the per-level lookup below.
         let max_def = def_levels.iter().fold(0u16, |acc, &x| acc.max(x));
+        if usize::from(max_def) >= self.levels_to_rep.len() {
+            return Err(Error::corrupt_file_named(
+                "repdef",
+                format!(
+                    "definition level {max_def} exceeds the {} declared levels",
+                    self.levels_to_rep.len() - 1
+                ),
+            ));
+        }
         let current_rep_cmp = self.current_rep_cmp;
         if self.levels_to_rep[..=max_def as usize]
             .iter()
@@ -2666,6 +2681,10 @@ impl CompositeRepDefUnraveler {
             || self.comparisons.iter().any(Self::has_sparse)
     }
 
+    fn is_only_sparse(&self) -> bool {
+        self.unravelers.iter().all(RepDefUnraveler::is_sparse)
+    }
+
     pub(crate) fn ensure_exhausted(&self) -> Result<()> {
         for unraveler in &self.unravelers {
             unraveler.ensure_exhausted()?;
@@ -2719,6 +2738,23 @@ impl CompositeRepDefUnraveler {
     ///
     /// Returns None if there are no null items in this layer
     pub fn unravel_validity(&mut self, num_values: usize) -> Result<Option<NullBuffer>> {
+        self.unravel_validity_in_fsl(num_values, false)
+    }
+
+    /// Like [`Self::unravel_validity`], for a layer whose slots a null fixed-size list
+    /// may hide when `in_nullable_fsl` is true.
+    ///
+    /// Such a list keeps its items. A dense page can mark them null, because their
+    /// definition level is the one of the null list, while a sparse page stores the
+    /// validity the items were written with. Pages of both kinds then disagree about
+    /// slots that no reader sees, so only siblings without a dense page are compared.
+    /// If this unraveler has a dense page itself, no sibling is compared at the layer.
+    /// The layers above the list are compared as usual.
+    pub(crate) fn unravel_validity_in_fsl(
+        &mut self,
+        num_values: usize,
+        in_nullable_fsl: bool,
+    ) -> Result<Option<NullBuffer>> {
         let is_all_valid = self
             .unravelers
             .iter()
@@ -2736,9 +2772,11 @@ impl CompositeRepDefUnraveler {
             }
             Some(NullBuffer::new(validity.finish()))
         };
+        let only_sparse = self.is_only_sparse();
         for comparison in &mut self.comparisons {
-            let other = comparison.unravel_validity(num_values)?;
-            if !Self::null_buffers_equal(&validity, &other, num_values) {
+            let comparable = !in_nullable_fsl || (only_sparse && comparison.is_only_sparse());
+            let other = comparison.unravel_validity_in_fsl(num_values, in_nullable_fsl)?;
+            if comparable && !Self::null_buffers_equal(&validity, &other, num_values) {
                 return Err(Error::invalid_input_source(
                     format!(
                         "Structural sibling fields have incompatible validity metadata for {num_values} values"
@@ -2755,8 +2793,19 @@ impl CompositeRepDefUnraveler {
         num_values: usize,
         dimension: usize,
     ) -> Result<Option<NullBuffer>> {
+        self.unravel_nested_fsl_validity(num_values, dimension, false)
+    }
+
+    /// Like [`Self::unravel_fsl_validity`], for a list that may itself sit in the items
+    /// of a null fixed-size list. See [`Self::unravel_validity_in_fsl`].
+    pub(crate) fn unravel_nested_fsl_validity(
+        &mut self,
+        num_values: usize,
+        dimension: usize,
+        in_nullable_fsl: bool,
+    ) -> Result<Option<NullBuffer>> {
         self.decimate(dimension)?;
-        self.unravel_validity(num_values)
+        self.unravel_validity_in_fsl(num_values, in_nullable_fsl)
     }
 
     /// Unravels a layer of offsets (and the validity for that layer)
@@ -3678,6 +3727,14 @@ mod tests {
 
         let err = repdef.unravel_validity(2).unwrap_err();
         assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+        assert!(err.to_string().contains("incompatible validity metadata"));
+
+        // Sparse pages keep the written validity below a null fixed-size list as well.
+        let mut repdef = CompositeRepDefUnraveler::new(vec![sparse(SparsePositionPlan::Empty)]);
+        repdef.add_compatibility_check(CompositeRepDefUnraveler::new(vec![sparse(
+            SparsePositionPlan::Explicit(vec![0]),
+        )]));
+        let err = repdef.unravel_validity_in_fsl(2, true).unwrap_err();
         assert!(err.to_string().contains("incompatible validity metadata"));
     }
 
@@ -5395,5 +5452,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unravel_offsets_requires_repetition_levels_for_a_list_layer() {
+        let def_meaning: Arc<[DefinitionInterpretation]> =
+            Arc::from([DefinitionInterpretation::NullableList]);
+        let mut unraveler = RepDefUnraveler::new(None, Some(vec![0]), def_meaning, 1);
+        let mut offsets = Vec::<i32>::new();
+        let error = unraveler
+            .unravel_offsets(&mut offsets, None)
+            .expect_err("a list layer without repetition levels is corrupt");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("repetition levels"), "{error}");
+    }
+
+    #[test]
+    fn unravel_validity_rejects_out_of_range_definition_levels() {
+        let def_meaning: Arc<[DefinitionInterpretation]> =
+            Arc::from([DefinitionInterpretation::NullableItem]);
+        let mut unraveler = RepDefUnraveler::new(None, Some(vec![7]), def_meaning, 1);
+        let mut validity = BooleanBufferBuilder::new(1);
+        let error = unraveler
+            .unravel_validity(&mut validity)
+            .expect_err("a definition level above the declared levels is corrupt");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("definition level 7"), "{error}");
     }
 }

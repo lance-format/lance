@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
@@ -25,6 +26,19 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from . import LanceDataset
+
+
+def _whole_dataset(dataset: LanceDataset) -> LanceDataset:
+    """The dataset without its default scan options.
+
+    An index covers every row, so reading through a saved filter, limit or
+    fragment selection would leave the other rows out of the index while it
+    still reports them as indexed.
+    """
+    if getattr(dataset, "_default_scan_options", None):
+        dataset = copy.copy(dataset)
+        dataset._default_scan_options = None
+    return dataset
 
 
 def _normalize_vectors(vectors, ndim):
@@ -267,6 +281,7 @@ def train_ivf_centroids_on_accelerator(
     from .torch.data import LanceDataset as TorchDataset
     from .torch.kmeans import KMeans
 
+    dataset = _whole_dataset(dataset)
     metric_type = _normalize_metric_type(metric_type)
     vector_value_type = dataset.schema.field(column).type.value_type
 
@@ -496,6 +511,7 @@ def compute_partitions(
     if torch.device(kmeans.device).type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
+    dataset = _whole_dataset(dataset)
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
@@ -696,6 +712,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     if torch.device(ivf_kmeans.device).type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
+    dataset = _whole_dataset(dataset)
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:

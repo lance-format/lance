@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import os
+import pickle
 import platform
 import random
 import shutil
@@ -991,6 +992,25 @@ def test_batch_indexed_query_matches_repeated_single_queries(
         k=k,
         nearest_kwargs=nearest_kwargs,
     )
+
+
+@pytest.mark.parametrize("index_type", ["IVF_SQ", "IVF_HNSW_SQ"])
+def test_cosine_zero_query_matches_flat_scan(tmp_path, index_type):
+    rng = np.random.default_rng(7)
+    vecs = (np.abs(rng.standard_normal((200, 16))) + 0.01).astype(np.float32)
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array(vecs.ravel(), pa.float32()), 16)
+    ds = lance.write_dataset(pa.table({"id": range(200), "vec": fsl}), tmp_path / "ds")
+    extra = {"m": 8, "ef_construction": 32} if "HNSW" in index_type else {}
+    ds.create_index("vec", index_type, metric="cosine", num_partitions=2, **extra)
+    ds = lance.dataset(tmp_path / "ds")
+    q0 = np.zeros(16, dtype=np.float32)
+    q = {"column": "vec", "q": q0, "k": 5, "metric": "cosine", "nprobes": 2}
+    res = ds.to_table(columns=["id"], nearest={**q, "distance_range": (0.0, 2.0)})
+    assert res.num_rows == 0
+    mixed = ds.to_table(
+        columns=["query_index", "id"], nearest={**q, "q": np.stack([q0, vecs[0]])}
+    )
+    assert mixed["query_index"].to_pylist() == [1] * 5
 
 
 @pytest.mark.parametrize("query_count", [1, 2])
@@ -5274,9 +5294,10 @@ def test_vector_search_filter_matches_column_element_type(tmp_path, dtype, prefi
 
 
 @pytest.mark.parametrize("prefilter", [True, False])
-@pytest.mark.parametrize("dtype", ["float32", "float64"])
-def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter):
-    # A flat query holding two vectors is valid for a multivector column.
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+@pytest.mark.parametrize("shape", ["flat", "numpy", "list", "arrow", "sliced-fsl"])
+def test_vector_search_filter_multivector_query(tmp_path, shape, dtype, prefilter):
+    # A query of two vectors, flat or 2-D, is valid for a multivector column.
     rng = np.random.default_rng(11)
     docs = [rng.standard_normal((1 + i % 3, 2)).astype(dtype) for i in range(30)]
     query = np.array([[1.0, 0.0], [0.0, 1.0]])
@@ -5285,7 +5306,8 @@ def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter)
             {
                 "id": pa.array(range(30), pa.int64()),
                 "vector": pa.array(
-                    [doc.tolist() for doc in docs],
+                    # PyArrow 14 takes float16 values only as NumPy scalars.
+                    [[list(vector) for vector in doc] for doc in docs],
                     pa.list_(pa.list_(pa.from_numpy_dtype(np.dtype(dtype)), 2)),
                 ),
                 "text": ["match" if i % 2 == 0 else "other" for i in range(30)],
@@ -5309,13 +5331,97 @@ def test_vector_search_filter_flat_multivector_query(tmp_path, dtype, prefilter)
     else:
         expected = [i for i in nearest if i % 2 == 0][:5]
 
+    flat = query.reshape(-1)
+    q = {
+        "flat": flat,
+        "numpy": query,
+        "list": query.tolist(),
+        "arrow": pa.array(query.tolist()),
+        "sliced-fsl": pa.FixedSizeListArray.from_arrays(
+            pa.array([9.0, 9.0, *flat], pa.float32()), 2
+        )[1:],
+    }[shape]
     result = ds.to_table(
         columns=["id"],
-        filter=VectorSearchQuery("vector", query.reshape(-1), k=5, metric="cosine"),
+        filter=VectorSearchQuery("vector", q, k=5, metric="cosine"),
         full_text_query=MatchQuery("match", column="text"),
         prefilter=prefilter,
     )
     assert sorted(result["id"].to_pylist()) == sorted(expected)
+
+
+@pytest.mark.parametrize("make_query", [np.array, pa.array, list])
+def test_vector_search_filter_multivector_query_keeps_float64(tmp_path, make_query):
+    # Float32 cannot tell 1e7 from 1e7 + 0.4, and turns 1e40 into infinity.
+    vectors = [[[1e7, 0.0]], [[1e7 + 0.4, 0.0]], [[0.0, 1e40]]]
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["match"] * 3,
+                "vector": pa.array(vectors, pa.list_(pa.list_(pa.float64(), 2))),
+            }
+        ),
+        tmp_path / "test.lance",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+    for expected in (1, 2):
+        q = make_query(vectors[expected])
+        # A cosine similarity ignores the length, so the sizes need the L2 distance.
+        nearest = {"column": "vector", "q": q, "k": 1, "metric": "l2"}
+        result = ds.to_table(columns=["id"], nearest=nearest)
+        filtered = ds.to_table(
+            columns=["id"],
+            filter=VectorSearchQuery("vector", q, k=1, metric="l2"),
+            full_text_query=MatchQuery("match", column="text"),
+        )
+        assert result["id"].to_pylist() == [expected]
+        assert filtered["id"].to_pylist() == [expected]
+
+
+@pytest.mark.parametrize("prefilter", [True, False])
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("multivector", [True, False])
+def test_vector_search_filter_rejects_unusable_query(
+    tmp_path, multivector, dtype, prefilter
+):
+    vector_type = pa.list_(pa.from_numpy_dtype(np.dtype(dtype)), 2)
+    vectors = [np.array(v, dtype=dtype) for v in ([1.0, 0.0], [0.0, 1.0])]
+    rows = [[list(v)] for v in vectors] if multivector else [list(v) for v in vectors]
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1],
+                "text": ["match"] * 2,
+                "vector": pa.array(
+                    rows, pa.list_(vector_type) if multivector else vector_type
+                ),
+            }
+        ),
+        tmp_path / "test.lance",
+    )
+    ds.create_scalar_index("text", "INVERTED")
+    pairs = pa.list_(pa.float32())
+    queries = [
+        (pa.array([1.0, None], pa.float32()), "non-null"),
+        (pa.array([[1.0, None], [0.0, 1.0]], pairs), "non-null"),
+        (pa.array([[1.0, 0.0], None], pairs), "non-null"),
+    ]
+    if not multivector:
+        # `nearest` runs one search per vector here, which a filter cannot do.
+        queries.append((np.eye(2), "single query vector"))
+    for query, message in queries:
+        if message == "non-null":
+            with pytest.raises(ValueError, match=message):
+                nearest = {"column": "vector", "q": query, "k": 2}
+                ds.to_table(columns=["id"], nearest=nearest)
+        with pytest.raises(ValueError, match=message):
+            ds.to_table(
+                columns=["id"],
+                filter=VectorSearchQuery("vector", query, k=2),
+                full_text_query=MatchQuery("match", column="text"),
+                prefilter=prefilter,
+            )
 
 
 @pytest.mark.parametrize("prefilter", [True, False])
@@ -5344,19 +5450,25 @@ def test_vector_search_filter_rejects_partial_multivector_query(
     if index_type is not None:
         ds = ds.create_index("vector", index_type, metric="cosine", num_partitions=2)
 
-    query = [1.0, 0.0, 999.0]
-    with pytest.raises(ValueError, match="size 3"):
-        ds.to_table(
-            columns=["id"],
-            nearest={"column": "vector", "q": query, "k": 5, "metric": "cosine"},
-        )
-    with pytest.raises(ValueError, match="positive multiple"):
-        ds.to_table(
-            columns=["id"],
-            filter=VectorSearchQuery("vector", query, k=5, metric="cosine"),
-            full_text_query=MatchQuery("match", column="text"),
-            prefilter=prefilter,
-        )
+    partial = [1.0, 0.0, 999.0]
+    # The four values of the last query would fit two vectors of the column.
+    for query, nearest_message, message in [
+        (partial, "size 3", "positive multiple"),
+        ([partial], r"dim\(3\)", "size 3 does not match"),
+        ([partial + [0.0]], r"dim\(4\)", "size 4 does not match"),
+    ]:
+        with pytest.raises(ValueError, match=nearest_message):
+            ds.to_table(
+                columns=["id"],
+                nearest={"column": "vector", "q": query, "k": 5, "metric": "cosine"},
+            )
+        with pytest.raises(ValueError, match=message):
+            ds.to_table(
+                columns=["id"],
+                filter=VectorSearchQuery("vector", query, k=5, metric="cosine"),
+                full_text_query=MatchQuery("match", column="text"),
+                prefilter=prefilter,
+            )
 
 
 def test_scanner_rejects_unknown_index_segments(tmp_path):
@@ -5997,6 +6109,78 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
 
     q = np.random.rand(dim).astype(np.float32)
     results = reopened.to_table(nearest={"column": "vector", "q": q, "k": 5})
+    assert 0 < len(results) <= 5
+
+
+def test_plan_index_segment_merge_ivf_rq(tmp_path: Path) -> None:
+    """Plan disjoint merge tasks, run them, and commit every output at once.
+
+    The plan and results are pickled to mimic the driver/executor boundary,
+    and the second round consumes the packed outputs of the first, so IVF_RQ
+    merges must compose.
+    """
+    from lance.lance import indices
+
+    dim = 32
+    ds = _make_sample_dataset_base(
+        tmp_path, "plan_segment_merge", n_rows=1024, dim=dim, max_rows_per_file=256
+    )
+    frags = ds.get_fragments()
+    assert len(frags) == 4
+
+    ivf_model = IndicesBuilder(ds, "vector").train_ivf(
+        num_partitions=2,
+        distance_type="l2",
+        sample_rate=8,
+    )
+    rabitq_model = indices.build_rq_model(dimension=dim, num_bits=1)
+    base_kwargs = {
+        "column": "vector",
+        "index_type": "IVF_RQ",
+        "num_partitions": 2,
+        "num_bits": 1,
+        "ivf_centroids": ivf_model.centroids,
+        "rabitq_model": rabitq_model,
+    }
+    segments = [
+        ds.create_index_uncommitted(**base_kwargs, fragment_ids=[frag.fragment_id])
+        for frag in frags
+    ]
+    ds = ds.commit_existing_index_segments("vector_idx", "vector", segments)
+
+    with pytest.raises(ValueError, match="segments_per_task"):
+        ds.plan_index_segment_merge("vector_idx", 1)
+
+    plan = ds.plan_index_segment_merge("vector_idx", 2)
+    assert [len(task["sources"]) for task in plan.tasks] == [2, 2]
+    assert plan.index_name == "vector_idx"
+    assert plan.read_version == ds.version
+
+    newest = ds.plan_index_segment_merge("vector_idx", 2, max_segments_to_merge=2)
+    assert [len(task["sources"]) for task in newest.tasks] == [2]
+
+    plan = pickle.loads(pickle.dumps(plan))
+    results = [
+        pickle.loads(pickle.dumps(ds.execute_index_merge_task(plan, task_id)))
+        for task_id in plan.task_ids
+    ]
+    assert sorted(result.task_id for result in results) == [0, 1]
+    assert len({result.output_id for result in results}) == 2
+    ds = ds.commit_index_merge_results(plan, results)
+
+    # Committing the same round again must fail: its sources are gone, so the
+    # caller has to re-plan rather than re-derive what to replace.
+    with pytest.raises(ValueError, match="Re-plan the merge"):
+        ds.commit_index_merge_results(plan, results)
+
+    second_round = ds.plan_index_segment_merge("vector_idx", 2)
+    assert [len(task["sources"]) for task in second_round.tasks] == [2]
+    final = ds.execute_index_merge_task(second_round, 0)
+    ds = ds.commit_index_merge_results(second_round, [final])
+    assert ds.plan_index_segment_merge("vector_idx", 2).tasks == []
+
+    q = np.random.rand(dim).astype(np.float32)
+    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
     assert 0 < len(results) <= 5
 
 
@@ -6650,6 +6834,33 @@ def test_hnsw_returns_k_rows_with_many_duplicate_vectors(tmp_path):
         )["id"].to_numpy()
         assert len(ids) == k
         assert len(np.unique(ids)) == k
+
+
+@pytest.mark.parametrize(
+    "element_type", [pa.float32(), pa.float64()], ids=["f32", "f64"]
+)
+def test_vector_filter_arrow_half_query(tmp_path, element_type):
+    table = pa.table(
+        {
+            "id": range(6),
+            "vector": pa.array(
+                [[0, 0], [1, 0], [2, 0], [6, 0], None, [8, 0]],
+                type=pa.list_(element_type, 2),
+            ),
+            "text": ["match", "match", "match", "match", None, "other"],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    ds.create_scalar_index("text", "INVERTED")
+
+    query = pa.array(np.array([2, 0], dtype=np.float16))
+    result = ds.to_table(
+        columns=["id"],
+        filter=VectorSearchQuery("vector", query, k=2, metric="l2", use_index=False),
+        full_text_query=MatchQuery("match", column="text"),
+        prefilter=True,
+    )
+    assert sorted(result["id"].to_pylist()) == [1, 2]
 
 
 def test_vector_search_query_reads_one_shot_iterables(tmp_path: Path):

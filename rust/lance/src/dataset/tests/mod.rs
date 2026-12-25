@@ -37,6 +37,7 @@ mod dataset_scanner_rows;
 mod dataset_scanner_scalar_index;
 mod dataset_scanner_segments;
 mod dataset_schema_evolution;
+mod dataset_schema_evolution_indexed_cast;
 #[cfg(feature = "substrait")]
 mod dataset_substrait_map;
 mod dataset_take_deletions;
@@ -54,5 +55,6 @@ mod seed_commit_io;
 mod seed_versions;
 mod stable_row_ids_compat;
 
+pub(super) use dataset_overlay_index_masking::create_vector_overlay_dataset;
 #[cfg(target_os = "linux")]
 pub(super) use dataset_versioning::pause_initial_deep_clone;

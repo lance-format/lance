@@ -586,7 +586,7 @@ impl LanceCache {
         &self,
         operation: impl Future<Output = T>,
     ) -> T {
-        if ScopedPrewarm::current(&self.state.backend).is_some() {
+        if ScopedPrewarm::is_active(&self.state.backend) {
             self.without_admission(operation).await
         } else {
             operation.await
@@ -660,6 +660,20 @@ impl LanceCache {
     #[doc(hidden)]
     pub fn namespace(&self) -> CacheNamespace {
         self.namespace
+    }
+
+    /// Return whether `self` matches `parent.with_key_prefix(prefix)` in cache
+    /// state and handle metadata without allocating a child handle.
+    pub fn matches_child_handle(&self, parent: &Self, prefix: &str) -> bool {
+        Arc::ptr_eq(&self.state, &parent.state)
+            && self.namespace == parent.namespace.child(prefix)
+            && self.origin == parent.origin
+            && self.owner == parent.owner
+            && match (&self.index_file, &parent.index_file) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
     }
 
     /// Derive a child namespace for all keys in the returned cache handle.
@@ -824,6 +838,20 @@ impl LanceCache {
         })
     }
 
+    fn try_get_immediate_hit(
+        &self,
+        key: &InternalCacheKey,
+        codec: Option<CacheCodec>,
+    ) -> Option<CacheEntry> {
+        if self.admission_disabled() || ScopedPrewarm::is_active(&self.state.backend) {
+            return None;
+        }
+        match self.state.backend.get_immediate(key, codec) {
+            ImmediateCacheRead::Ready(Some(entry)) => Some(entry),
+            ImmediateCacheRead::Ready(None) | ImmediateCacheRead::Deferred => None,
+        }
+    }
+
     async fn load_entry(
         &self,
         key: &InternalCacheKey,
@@ -832,29 +860,42 @@ impl LanceCache {
         context: CacheOperationContext,
     ) -> Result<(CacheEntry, CacheLoadOutcome)> {
         if self.admission_disabled() {
-            return match self.state.backend.get_resident(key).await {
-                Some(value) => Ok((value, CacheLoadOutcome::ResidentHit)),
-                None => load
-                    .await
-                    .map(|(value, _)| (value, CacheLoadOutcome::Loaded)),
+            let deferred = match self.state.backend.get_resident_immediate(key) {
+                ImmediateCacheRead::Ready(Some(value)) => {
+                    return Ok((value, CacheLoadOutcome::ResidentHit));
+                }
+                ImmediateCacheRead::Ready(None) => false,
+                ImmediateCacheRead::Deferred => true,
             };
+            if deferred && let Some(value) = self.state.backend.get_resident(key).await {
+                return Ok((value, CacheLoadOutcome::ResidentHit));
+            }
+            return load
+                .await
+                .map(|(value, _)| (value, CacheLoadOutcome::Loaded));
         }
         if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
             scope.check_error()?;
-            let result = if let Some(value) = self.state.backend.get_resident(key).await {
-                Ok((value, CacheLoadOutcome::ResidentHit))
-            } else {
-                let (value, size) = load.await?;
-                self.state
-                    .backend
-                    .admit_prewarm(key, value, size, codec, context, &scope.policy)
-                    .await
-                    .map(|value| (value, CacheLoadOutcome::Loaded))
+            let deferred = match self.state.backend.get_resident_immediate(key) {
+                ImmediateCacheRead::Ready(Some(value)) => {
+                    scope.record_resident(*key);
+                    return Ok((value, CacheLoadOutcome::ResidentHit));
+                }
+                ImmediateCacheRead::Ready(None) => false,
+                ImmediateCacheRead::Deferred => true,
             };
-            if result.is_ok() {
+            if deferred && let Some(value) = self.state.backend.get_resident(key).await {
                 scope.record_resident(*key);
+                return Ok((value, CacheLoadOutcome::ResidentHit));
             }
-            result
+            let (value, size) = load.await?;
+            let value = self
+                .state
+                .backend
+                .admit_prewarm(key, value, size, codec, context, &scope.policy)
+                .await?;
+            scope.record_resident(*key);
+            Ok((value, CacheLoadOutcome::Loaded))
         } else {
             self.state
                 .backend
@@ -1059,6 +1100,10 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(cache_key);
+        if let ImmediateCacheRead::Ready(entry) = self.state.backend.get_resident_immediate(&key) {
+            self.record_prewarm_hit(key, entry.is_some());
+            return self.lookup_result(entry, by_type, K::stable_type_id(), false);
+        }
         let entry = self.state.backend.get_resident(&key).await;
         self.record_prewarm_hit(key, entry.is_some());
         self.lookup_result(entry, by_type, K::stable_type_id(), false)
@@ -1346,12 +1391,20 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(&cache_key);
-        let mut context = self.operation_context(K::stable_type_id());
-        context.expected_size_bytes = expected_size_bytes;
-        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
-        let result = self
-            .load_entry(&key, load, cache_key.codec_for_key(), context)
-            .await;
+        let codec = cache_key.codec_for_key();
+        drop(cache_key);
+        if let Some(entry) = self.try_get_immediate_hit(&key, codec) {
+            return self
+                .finish_sized_lookup::<K>(Ok((entry, CacheLoadOutcome::ResidentHit)), by_type)
+                .map(|(value, _)| value);
+        }
+        let result = {
+            let mut context = self.operation_context(K::stable_type_id());
+            context.expected_size_bytes = expected_size_bytes;
+            let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+            self.load_entry(&key, load, codec, context)
+        }
+        .await;
         self.finish_sized_lookup::<K>(result, by_type)
             .map(|(value, _)| value)
     }
@@ -1440,11 +1493,18 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(&cache_key);
-        let context = self.operation_context(K::stable_type_id());
-        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
-        let result = self
-            .load_entry(&key, load, cache_key.codec_for_key(), context)
-            .await;
+        let codec = cache_key.codec_for_key();
+        drop(cache_key);
+        if let Some(entry) = self.try_get_immediate_hit(&key, codec) {
+            return self
+                .finish_sized_lookup::<K>(Ok((entry, CacheLoadOutcome::ResidentHit)), by_type);
+        }
+        let result = {
+            let context = self.operation_context(K::stable_type_id());
+            let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+            self.load_entry(&key, load, codec, context)
+        }
+        .await;
         self.finish_sized_lookup::<K>(result, by_type)
     }
 
@@ -1606,42 +1666,60 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.unsized_key(&cache_key);
-        let state = &self.state;
-        let origin = self.origin;
-        let typed_loader = async move {
-            #[cfg(feature = "metrics")]
-            state
-                .type_activity
-                .note_event(by_type, state.cache_kind, state.backend_kind);
-            let guard = state.activity.start_load(
-                state.type_activity.activity(by_type),
-                state.type_activity.event_metric_keys(by_type),
-                origin,
-            );
-            let result = loader().await;
-            guard.finish(result.is_ok());
-            let value = result?;
-            let size = state.entry_size(&value);
-            if origin == CacheLoadOrigin::Warm {
-                state.activity.record_warm_load_bytes(
+        drop(cache_key);
+        if let Some(entry) = self.try_get_immediate_hit(&key, None) {
+            return self
+                .finish_unsized_lookup::<K>(Ok((entry, CacheLoadOutcome::ResidentHit)), by_type);
+        }
+        let result = {
+            let state = &self.state;
+            let origin = self.origin;
+            let typed_loader = async move {
+                #[cfg(feature = "metrics")]
+                state
+                    .type_activity
+                    .note_event(by_type, state.cache_kind, state.backend_kind);
+                let guard = state.activity.start_load(
                     state.type_activity.activity(by_type),
                     state.type_activity.event_metric_keys(by_type),
-                    size.try_into().unwrap_or(u64::MAX),
+                    origin,
                 );
-            }
-            Ok((Arc::new(value) as CacheEntry, size))
-        };
+                let result = loader().await;
+                guard.finish(result.is_ok());
+                let value = result?;
+                let size = state.entry_size(&value);
+                if origin == CacheLoadOrigin::Warm {
+                    state.activity.record_warm_load_bytes(
+                        state.type_activity.activity(by_type),
+                        state.type_activity.event_metric_keys(by_type),
+                        size.try_into().unwrap_or(u64::MAX),
+                    );
+                }
+                Ok((Arc::new(value) as CacheEntry, size))
+            };
 
-        let context = self
-            .operation_context(K::stable_type_id())
-            .with_holder_probe(unsized_holder_probe::<K::ValueType>);
-        let load = self.source_loader(key, typed_loader, context);
-        let (entry, outcome) = self
-            .load_entry(&key, load, None, context)
-            .await
-            .inspect_err(|_| {
-                self.state.record_lookup_error(by_type, "load", self.origin);
-            })?;
+            let context = self
+                .operation_context(K::stable_type_id())
+                .with_holder_probe(unsized_holder_probe::<K::ValueType>);
+            let load = self.source_loader(key, typed_loader, context);
+            self.load_entry(&key, load, None, context)
+        }
+        .await;
+        self.finish_unsized_lookup::<K>(result, by_type)
+    }
+
+    fn finish_unsized_lookup<K>(
+        &self,
+        result: Result<(CacheEntry, CacheLoadOutcome)>,
+        by_type: diagnostics::TypeActivityHandle,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: UnsizedCacheKey,
+        K::ValueType: Send + Sync + 'static,
+    {
+        let (entry, outcome) = result.inspect_err(|_| {
+            self.state.record_lookup_error(by_type, "load", self.origin);
+        })?;
         let entry = entry.downcast::<Arc<K::ValueType>>().map_err(|_| {
             self.state.record_miss(by_type);
             self.state.record_type_mismatch(by_type, self.origin);
@@ -1659,25 +1737,17 @@ impl LanceCache {
         Ok((entry.as_ref().clone(), outcome))
     }
 
-    pub async fn get_unsized_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    fn finish_unsized_get<K>(
+        &self,
+        key: InternalCacheKey,
+        entry: Option<CacheEntry>,
+        by_type: diagnostics::TypeActivityHandle,
+    ) -> Option<Arc<K::ValueType>>
     where
         K: UnsizedCacheKey,
-        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        K::ValueType: Send + Sync + 'static,
     {
-        let by_type = self.state.type_activity.get(K::stable_type_id());
-        self.state.record_warm_attempt(by_type, self.origin);
-        let key = self.unsized_key(cache_key);
-        let Some(entry) = self
-            .state
-            .backend
-            .get_with_context(
-                &key,
-                None,
-                CacheOperationContext::new(K::stable_type_id(), self.origin)
-                    .with_holder_probe(unsized_holder_probe::<K::ValueType>),
-            )
-            .await
-        else {
+        let Some(entry) = entry else {
             self.state.record_miss(by_type);
             return None;
         };
@@ -1701,6 +1771,30 @@ impl LanceCache {
                 None
             }
         }
+    }
+
+    pub async fn get_unsized_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: UnsizedCacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.unsized_key(cache_key);
+        if let ImmediateCacheRead::Ready(entry) = self.state.backend.get_immediate(&key, None) {
+            return self.finish_unsized_get::<K>(key, entry, by_type);
+        }
+        let entry = self
+            .state
+            .backend
+            .get_with_context(
+                &key,
+                None,
+                CacheOperationContext::new(K::stable_type_id(), self.origin)
+                    .with_holder_probe(unsized_holder_probe::<K::ValueType>),
+            )
+            .await;
+        self.finish_unsized_get::<K>(key, entry, by_type)
     }
 
     /// Remove a single entry from the cache by its exact logical key.
@@ -1798,6 +1892,26 @@ impl WeakLanceCache {
             owner: self.owner,
             index_file: self.index_file.clone(),
         }
+    }
+
+    /// Return whether this weak handle refers to the exact same cache wrapper
+    /// state and handle metadata (namespace, origin, owner, index file) as
+    /// `other`.
+    ///
+    /// Performs no atomic refcount RMW: `Weak::as_ptr` is compared directly
+    /// against `Arc::as_ptr(&other.state)`, which is ABA-safe because `self`
+    /// keeps its `ArcInner` allocation reserved while `other` holds a live
+    /// strong reference to `other.state`.
+    pub fn same_handle(&self, other: &LanceCache) -> bool {
+        std::ptr::eq(self.state.as_ptr(), Arc::as_ptr(&other.state))
+            && self.namespace == other.namespace
+            && self.origin == other.origin
+            && self.owner == other.owner
+            && match (&self.index_file, &other.index_file) {
+                (None, None) => true,
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                _ => false,
+            }
     }
 
     /// Return whether this weak handle refers to the same cache state or backend
@@ -4164,5 +4278,576 @@ mod tests {
         assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
         assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
         assert_eq!(wrapper_a.backend_clear_epoch(), None);
+    }
+
+    #[derive(Debug, Default)]
+    struct ImmediateTrackingBackend {
+        entries: std::sync::Mutex<HashMap<InternalCacheKey, (CacheEntry, usize)>>,
+        immediate_enabled: std::sync::atomic::AtomicBool,
+        wrong_type_immediate: std::sync::atomic::AtomicBool,
+        fail_prewarm: std::sync::atomic::AtomicBool,
+        get_immediate_calls: AtomicUsize,
+        get_resident_immediate_calls: AtomicUsize,
+        get_resident_calls: AtomicUsize,
+        peek_resident_calls: AtomicUsize,
+        get_with_context_calls: AtomicUsize,
+        get_or_insert_calls: AtomicUsize,
+        last_immediate_priority: std::sync::atomic::AtomicU8,
+    }
+
+    impl ImmediateTrackingBackend {
+        fn new(immediate_enabled: bool) -> Self {
+            Self {
+                immediate_enabled: std::sync::atomic::AtomicBool::new(immediate_enabled),
+                ..Self::default()
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.get_immediate_calls.store(0, Ordering::SeqCst);
+            self.get_resident_immediate_calls.store(0, Ordering::SeqCst);
+            self.get_resident_calls.store(0, Ordering::SeqCst);
+            self.peek_resident_calls.store(0, Ordering::SeqCst);
+            self.get_with_context_calls.store(0, Ordering::SeqCst);
+            self.get_or_insert_calls.store(0, Ordering::SeqCst);
+            self.last_immediate_priority.store(0, Ordering::SeqCst);
+        }
+    }
+
+    #[lance_derive::async_trait]
+    impl CacheBackend for ImmediateTrackingBackend {
+        fn get_immediate(
+            &self,
+            key: &InternalCacheKey,
+            codec: Option<CacheCodec>,
+        ) -> ImmediateCacheRead {
+            self.get_immediate_calls.fetch_add(1, Ordering::SeqCst);
+            self.last_immediate_priority.store(
+                codec.map(|c| c.memory_priority()).unwrap_or(0),
+                Ordering::SeqCst,
+            );
+            if !self.immediate_enabled.load(Ordering::SeqCst) {
+                return ImmediateCacheRead::Deferred;
+            }
+            if self.wrong_type_immediate.load(Ordering::SeqCst) {
+                return ImmediateCacheRead::Ready(Some(Arc::new(String::from("wrong type"))));
+            }
+            let entry = self
+                .entries
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|(entry, _)| entry.clone());
+            ImmediateCacheRead::Ready(entry)
+        }
+
+        fn get_resident_immediate(&self, key: &InternalCacheKey) -> ImmediateCacheRead {
+            self.get_resident_immediate_calls
+                .fetch_add(1, Ordering::SeqCst);
+            if !self.immediate_enabled.load(Ordering::SeqCst) {
+                return ImmediateCacheRead::Deferred;
+            }
+            let entry = self
+                .entries
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|(entry, _)| entry.clone());
+            ImmediateCacheRead::Ready(entry)
+        }
+
+        async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+            self.get_resident_calls.fetch_add(1, Ordering::SeqCst);
+            self.entries
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|(entry, _)| entry.clone())
+        }
+
+        async fn peek_resident(&self, key: &InternalCacheKey) -> bool {
+            self.peek_resident_calls.fetch_add(1, Ordering::SeqCst);
+            self.entries.lock().unwrap().contains_key(key)
+        }
+
+        async fn get(
+            &self,
+            key: &InternalCacheKey,
+            _codec: Option<CacheCodec>,
+        ) -> Option<CacheEntry> {
+            self.entries
+                .lock()
+                .unwrap()
+                .get(key)
+                .map(|(entry, _)| entry.clone())
+        }
+
+        async fn get_with_context(
+            &self,
+            key: &InternalCacheKey,
+            codec: Option<CacheCodec>,
+            _context: CacheOperationContext,
+        ) -> Option<CacheEntry> {
+            self.get_with_context_calls.fetch_add(1, Ordering::SeqCst);
+            self.get(key, codec).await
+        }
+
+        async fn insert(
+            &self,
+            key: &InternalCacheKey,
+            entry: CacheEntry,
+            size_bytes: usize,
+            _codec: Option<CacheCodec>,
+        ) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(*key, (entry, size_bytes));
+        }
+
+        async fn get_or_insert<'a>(
+            &self,
+            key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            codec: Option<CacheCodec>,
+        ) -> Result<(CacheEntry, bool)> {
+            let (entry, outcome) = self
+                .get_or_insert_with_context_outcome(
+                    key,
+                    loader,
+                    codec,
+                    CacheOperationContext::default(),
+                )
+                .await?;
+            Ok((entry, outcome.was_loader_skipped()))
+        }
+
+        async fn get_or_insert_with_context_outcome<'a>(
+            &self,
+            key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            codec: Option<CacheCodec>,
+            _context: CacheOperationContext,
+        ) -> Result<(CacheEntry, CacheLoadOutcome)> {
+            self.get_or_insert_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(entry) = self.get(key, codec).await {
+                return Ok((entry, CacheLoadOutcome::ResidentHit));
+            }
+            let (entry, size_bytes) = loader.await?;
+            self.insert(key, entry.clone(), size_bytes, codec).await;
+            Ok((entry, CacheLoadOutcome::Loaded))
+        }
+
+        fn supports_scoped_prewarm(&self) -> bool {
+            true
+        }
+
+        async fn admit_prewarm(
+            &self,
+            key: &InternalCacheKey,
+            entry: CacheEntry,
+            size_bytes: usize,
+            _codec: Option<CacheCodec>,
+            _context: CacheOperationContext,
+            _policy: &CachePrewarmPolicy,
+        ) -> Result<CacheEntry> {
+            if self.fail_prewarm.load(Ordering::SeqCst) {
+                return Err(Error::invalid_input("prewarm admission rejected"));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(*key, (entry.clone(), size_bytes));
+            Ok(entry)
+        }
+
+        async fn invalidate(&self, key: &InternalCacheKey) {
+            self.entries.lock().unwrap().remove(key);
+        }
+
+        async fn clear(&self) {
+            self.entries.lock().unwrap().clear();
+        }
+
+        async fn num_entries(&self) -> usize {
+            self.entries.lock().unwrap().len()
+        }
+
+        async fn size_bytes(&self) -> usize {
+            self.entries
+                .lock()
+                .unwrap()
+                .values()
+                .map(|(_, size_bytes)| size_bytes)
+                .sum()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct PriorityKey(u64);
+
+    impl CacheKey for PriorityKey {
+        type ValueType = Vec<u32>;
+
+        fn key(&self) -> Cow<'_, str> {
+            Cow::Owned(self.0.to_string())
+        }
+
+        fn type_name() -> &'static str {
+            "test.PriorityKey"
+        }
+
+        fn codec_for_key(&self) -> Option<CacheCodec> {
+            Some(
+                CacheCodec::new("test.priority", 1, |_, _| Ok(()), |_| unreachable!())
+                    .with_memory_priority(7),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_fast_paths_cover_get_or_insert_unsized_and_resident_lookups() {
+        let backend = Arc::new(ImmediateTrackingBackend::new(true));
+        let cache = LanceCache::with_backend(backend.clone());
+        let warm = cache.with_load_origin(CacheLoadOrigin::Warm);
+
+        // 1. Cold miss on sized get_or_insert_with_key_outcome forwards codec and falls through.
+        let (val, outcome) = cache
+            .get_or_insert_with_key_outcome(PriorityKey(1), || async { Ok(vec![10, 20]) })
+            .await
+            .unwrap();
+        assert_eq!(val.as_slice(), &[10, 20]);
+        assert_eq!(outcome, CacheLoadOutcome::Loaded);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.last_immediate_priority.load(Ordering::SeqCst), 7);
+
+        // 2. Warm hit on Demand origin takes get_immediate fast path and preserves Demand telemetry.
+        backend.reset_counts();
+        let before = cache.diagnostics().activity;
+        let (val, outcome) = cache
+            .get_or_insert_with_key_outcome(PriorityKey(1), || async {
+                panic!("resident loader must not run")
+            })
+            .await
+            .unwrap();
+        assert_eq!(val.as_slice(), &[10, 20]);
+        assert_eq!(outcome, CacheLoadOutcome::ResidentHit);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.last_immediate_priority.load(Ordering::SeqCst), 7);
+        let after = cache.diagnostics().activity;
+        assert_eq!(after.hits, before.hits + 1);
+        assert_eq!(after.loads_started, before.loads_started);
+        assert_eq!(after.warm.attempts, before.warm.attempts);
+        assert_eq!(after.warm.hits, before.warm.hits);
+
+        // 3. Warm hit on Warm origin increments warm.attempts and warm.hits.
+        backend.reset_counts();
+        let before = cache.diagnostics().activity;
+        let val = warm
+            .get_or_insert_with_key_and_size(PriorityKey(1), Some(64), || async {
+                panic!("resident loader must not run")
+            })
+            .await
+            .unwrap();
+        assert_eq!(val.as_slice(), &[10, 20]);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.last_immediate_priority.load(Ordering::SeqCst), 7);
+        let after = cache.diagnostics().activity;
+        assert_eq!(after.hits, before.hits + 1);
+        assert_eq!(after.warm.attempts, before.warm.attempts + 1);
+        assert_eq!(after.warm.hits, before.warm.hits + 1);
+
+        // 4. Unsized get_or_insert_unsized_with_key_outcome + get_unsized_with_key fast paths.
+        backend.reset_counts();
+        let missing_before = cache.diagnostics().activity;
+        assert!(
+            cache
+                .get_unsized_with_key(&LegacyUnsizedBridgeKey("missing"))
+                .await
+                .is_none()
+        );
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_with_context_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            cache.diagnostics().activity.misses,
+            missing_before.misses + 1
+        );
+
+        backend.reset_counts();
+        let (unsized_val, outcome) = cache
+            .get_or_insert_unsized_with_key_outcome(LegacyUnsizedBridgeKey("u1"), || async {
+                Ok(Arc::new(vec![7_u32, 8]) as Arc<dyn TestDynValue>)
+            })
+            .await
+            .unwrap();
+        assert_eq!(unsized_val.values(), &[7, 8]);
+        assert_eq!(outcome, CacheLoadOutcome::Loaded);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 1);
+
+        backend.reset_counts();
+        let (unsized_hit, outcome) = cache
+            .get_or_insert_unsized_with_key_outcome(LegacyUnsizedBridgeKey("u1"), || async {
+                panic!("resident unsized loader must not run")
+            })
+            .await
+            .unwrap();
+        assert_eq!(unsized_hit.values(), &[7, 8]);
+        assert_eq!(outcome, CacheLoadOutcome::ResidentHit);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 0);
+
+        backend.reset_counts();
+        let unsized_read = cache
+            .get_unsized_with_key(&LegacyUnsizedBridgeKey("u1"))
+            .await
+            .unwrap();
+        assert_eq!(unsized_read.values(), &[7, 8]);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_with_context_calls.load(Ordering::SeqCst), 0);
+
+        // 5. get_resident_with_key uses get_resident_immediate on both misses and hits.
+        backend.reset_counts();
+        let legacy_before = cache.stats().await;
+        let native_before = cache.diagnostics().activity;
+        assert!(
+            cache
+                .get_resident_with_key(&PriorityKey(999))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            backend.get_resident_immediate_calls.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(backend.get_resident_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(cache.stats().await.misses, legacy_before.misses);
+        assert_eq!(
+            cache.diagnostics().activity.misses,
+            native_before.misses + 1
+        );
+
+        backend.reset_counts();
+        let res_hit = cache.get_resident_with_key(&PriorityKey(1)).await.unwrap();
+        assert_eq!(res_hit.as_slice(), &[10, 20]);
+        assert_eq!(
+            backend.get_resident_immediate_calls.load(Ordering::SeqCst),
+            1
+        );
+        assert_eq!(backend.get_resident_calls.load(Ordering::SeqCst), 0);
+
+        // 6. without_admission bypasses get_immediate and uses get_resident_immediate
+        //    on both resident hits and misses (loading without admitting on miss).
+        backend.reset_counts();
+        let (val, outcome) = cache
+            .without_admission(
+                cache.get_or_insert_with_key_outcome(PriorityKey(1), || async {
+                    panic!("resident loader must not run under without_admission")
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val.as_slice(), &[10, 20]);
+        assert_eq!(outcome, CacheLoadOutcome::ResidentHit);
+        let (loaded, outcome) = cache
+            .without_admission(
+                cache.get_or_insert_with_key_outcome(PriorityKey(888), || async { Ok(vec![88]) }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loaded.as_slice(), &[88]);
+        assert_eq!(outcome, CacheLoadOutcome::Loaded);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            backend.get_resident_immediate_calls.load(Ordering::SeqCst),
+            2
+        );
+        assert_eq!(backend.get_resident_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            cache
+                .get_resident_with_key(&PriorityKey(888))
+                .await
+                .is_none()
+        );
+
+        // 7. with_scoped_prewarm bypasses get_immediate on the scoped backend, records
+        //    resident keys for verify(), keeps unrelated backends on the immediate path,
+        //    and surfaces prior errors before checking residency.
+        let policy = || CachePrewarmPolicy {
+            collection: InternalCacheKey::from_bytes([1; 16]),
+            reclaim_before: None,
+            protected_segments: std::collections::HashSet::new(),
+        };
+        let other_backend = Arc::new(ImmediateTrackingBackend::new(true));
+        let other_cache = LanceCache::with_backend(other_backend.clone());
+        other_cache
+            .insert_with_key(&PriorityKey(1), Arc::new(vec![42]))
+            .await;
+        other_backend.reset_counts();
+
+        backend.reset_counts();
+        cache
+            .with_scoped_prewarm(policy(), async {
+                let (hit, outcome) = cache
+                    .get_or_insert_with_key_outcome(PriorityKey(1), || async {
+                        panic!("resident loader must not run during prewarm")
+                    })
+                    .await?;
+                assert_eq!(hit.as_slice(), &[10, 20]);
+                assert_eq!(outcome, CacheLoadOutcome::ResidentHit);
+                let (loaded, outcome) = cache
+                    .get_or_insert_with_key_outcome(PriorityKey(2), || async { Ok(vec![30]) })
+                    .await?;
+                assert_eq!(loaded.as_slice(), &[30]);
+                assert_eq!(outcome, CacheLoadOutcome::Loaded);
+                // Unrelated backend inside the same task must still use get_immediate.
+                let (other_hit, other_outcome) = other_cache
+                    .get_or_insert_with_key_outcome(PriorityKey(1), || async {
+                        panic!("other cache resident loader must not run")
+                    })
+                    .await?;
+                assert_eq!(other_hit.as_slice(), &[42]);
+                assert_eq!(other_outcome, CacheLoadOutcome::ResidentHit);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            backend.get_resident_immediate_calls.load(Ordering::SeqCst),
+            2
+        );
+        assert_eq!(backend.get_resident_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.peek_resident_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(other_backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other_backend.get_or_insert_calls.load(Ordering::SeqCst), 0);
+
+        // Inject a prior scoped-prewarm error via insert_with_key and ensure a subsequent
+        // get_or_insert on an already-resident key short-circuits inside load_entry
+        // before probing residency (check_error not bypassed).
+        backend.fail_prewarm.store(true, Ordering::SeqCst);
+        backend.reset_counts();
+        let prewarm_err = cache
+            .with_scoped_prewarm(policy(), async {
+                cache
+                    .insert_with_key(&PriorityKey(3), Arc::new(vec![99]))
+                    .await;
+                let err = cache
+                    .get_or_insert_with_key_outcome(PriorityKey(1), || async {
+                        panic!("loader must not run after prior prewarm error")
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("prewarm admission rejected"),
+                    "unexpected get_or_insert error: {err}"
+                );
+                assert_eq!(
+                    backend.get_resident_immediate_calls.load(Ordering::SeqCst),
+                    0
+                );
+                Err::<(), _>(err)
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            prewarm_err
+                .to_string()
+                .contains("prewarm admission rejected"),
+            "unexpected error: {prewarm_err}"
+        );
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 0);
+        backend.fail_prewarm.store(false, Ordering::SeqCst);
+
+        // 8. Deferred immediate reads fall through cleanly to async backend methods.
+        backend.immediate_enabled.store(false, Ordering::SeqCst);
+        backend.reset_counts();
+        let (val, outcome) = cache
+            .get_or_insert_with_key_outcome(PriorityKey(1), || async {
+                panic!("deferred hit should not run loader")
+            })
+            .await
+            .unwrap();
+        assert_eq!(val.as_slice(), &[10, 20]);
+        assert_eq!(outcome, CacheLoadOutcome::ResidentHit);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 1);
+
+        let sized_val = cache
+            .get_or_insert_with_key_and_size(PriorityKey(1), Some(64), || async {
+                panic!("deferred hit should not run loader")
+            })
+            .await
+            .unwrap();
+        assert_eq!(sized_val.as_slice(), &[10, 20]);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 2);
+
+        let (unsized_val, _) = cache
+            .get_or_insert_unsized_with_key_outcome(LegacyUnsizedBridgeKey("u1"), || async {
+                panic!("deferred unsized hit should not run loader")
+            })
+            .await
+            .unwrap();
+        assert_eq!(unsized_val.values(), &[7, 8]);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 3);
+
+        assert!(
+            cache
+                .get_unsized_with_key(&LegacyUnsizedBridgeKey("u1"))
+                .await
+                .is_some()
+        );
+        assert_eq!(backend.get_with_context_calls.load(Ordering::SeqCst), 1);
+
+        assert!(cache.get_resident_with_key(&PriorityKey(1)).await.is_some());
+        assert_eq!(backend.get_resident_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            backend.get_resident_immediate_calls.load(Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_fast_path_reports_type_mismatch_without_calling_loader() {
+        let backend = Arc::new(ImmediateTrackingBackend::new(true));
+        backend.wrong_type_immediate.store(true, Ordering::SeqCst);
+        let cache = LanceCache::with_backend(backend.clone());
+
+        let before = cache.diagnostics().activity;
+        let sized_err = cache
+            .get_or_insert_with_key_outcome(TestKey::new(1), || async {
+                panic!("loader must not run on immediate type mismatch")
+            })
+            .await
+            .unwrap_err();
+        assert!(sized_err.to_string().contains("wrong concrete type"));
+
+        let sized_est_err = cache
+            .get_or_insert_with_key_and_size(TestKey::new(1), Some(16), || async {
+                panic!("loader must not run on immediate type mismatch")
+            })
+            .await
+            .unwrap_err();
+        assert!(sized_est_err.to_string().contains("wrong concrete type"));
+
+        let Err(unsized_err) = cache
+            .get_or_insert_unsized_with_key_outcome(LegacyUnsizedBridgeKey("bad"), || async {
+                panic!("unsized loader must not run on immediate type mismatch")
+            })
+            .await
+        else {
+            panic!("expected type mismatch error");
+        };
+        assert!(unsized_err.to_string().contains("wrong concrete type"));
+
+        assert_eq!(backend.get_immediate_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(backend.get_or_insert_calls.load(Ordering::SeqCst), 0);
+        let after = cache.diagnostics().activity;
+        assert_eq!(after.misses, before.misses + 3);
+        assert_eq!(after.type_mismatches, before.type_mismatches + 3);
     }
 }

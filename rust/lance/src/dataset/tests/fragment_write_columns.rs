@@ -1214,7 +1214,7 @@ async fn count_files(dataset: &Dataset) -> usize {
     dataset
         .table_state
         .storage
-        .read_dir_all(&dataset.data_dir(), None)
+        .list(Some(&dataset.data_dir()))
         .try_fold(0usize, |count, _| async move { Ok(count + 1) })
         .await
         .unwrap()

@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString, JValue};
 use jni::sys::jlong;
-use lance::dataset::refs::{Ref, TagContents, TagSnapshot};
+use lance::dataset::refs::{BranchIdentifier, Ref, TagContents, TagSnapshot};
 use lance::io::StorageParams;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -737,6 +737,50 @@ fn transform_jstorage_options(
             })
         })
         .unwrap_or(None))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeDeleteBranchIfMatches(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    branch: JString,
+    identifier: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_delete_branch_if_matches(&mut env, java_dataset, branch, identifier)
+    )
+}
+
+fn inner_delete_branch_if_matches(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    branch: JString,
+    identifier: JObject,
+) -> Result<()> {
+    let branch: String = branch.extract(env)?;
+    let list = env.get_list(&identifier)?;
+    let mut iter = list.iter(env)?;
+    let mut version_mapping = Vec::with_capacity(list.size(env)? as usize);
+    while let Some(hop) = iter.next(env)? {
+        let hop = env.auto_local(hop);
+        let version = env.call_method(&hop, "getVersion", "()J", &[])?.j()?;
+        let uuid = env
+            .call_method(&hop, "getUuid", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let uuid = env.auto_local(JString::from(uuid));
+        version_mapping.push((version as u64, env.get_string(&uuid)?.into()));
+    }
+    let expected = BranchIdentifier { version_mapping };
+    let dataset =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(
+        dataset
+            .inner
+            .branches()
+            .delete_if_matches(&branch, &expected),
+    )?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

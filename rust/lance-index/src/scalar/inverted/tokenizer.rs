@@ -1055,6 +1055,54 @@ impl InvertedIndexParams {
         self.block_size
     }
 
+    /// Return the explicit FTS memory setting in MiB, before environment defaults.
+    /// `None` means the caller did not specify this setting.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
+    /// let params = InvertedIndexParams::default().memory_limit_mb(2);
+    /// assert_eq!(params.explicit_memory_limit_mb(), Some(2));
+    /// ```
+    pub fn explicit_memory_limit_mb(&self) -> Option<u64> {
+        self.memory_limit_mb
+    }
+
+    /// Conservative workspace for cloning the configuration or constructing one
+    /// audited text analyzer. Reserve this before copying custom stop words.
+    /// The estimate includes collection growth and fixed analyzer state.
+    ///
+    /// ```
+    /// # use lance_index::scalar::inverted::InvertedIndexParams;
+    /// let bytes = InvertedIndexParams::default().build_configuration_bytes()?;
+    /// assert!(bytes >= 64 * 1024);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn build_configuration_bytes(&self) -> Result<usize> {
+        let initial = self
+            .base_tokenizer
+            .len()
+            .checked_add(self.lance_tokenizer.as_ref().map_or(0, String::len))
+            .and_then(|bytes| bytes.checked_mul(16))
+            .and_then(|bytes| bytes.checked_add(64 * 1024))
+            .ok_or_else(|| Error::invalid_input("FTS analyzer configuration size overflow"))?;
+        self.custom_stop_words
+            .iter()
+            .flatten()
+            .chain(&self.covering_columns)
+            .try_fold(initial, |bytes, value| {
+                value
+                    .len()
+                    .checked_mul(16)
+                    .and_then(|text| text.checked_add(256))
+                    .and_then(|value| bytes.checked_add(value))
+                    .ok_or_else(|| {
+                        Error::invalid_input(
+                            "FTS stop-word or covering-column configuration size overflow",
+                        )
+                    })
+            })
+    }
+
     pub fn memory_limit_mb(mut self, memory_limit_mb: u64) -> Self {
         self.memory_limit_mb = Some(memory_limit_mb);
         self
@@ -1290,7 +1338,12 @@ impl InvertedIndexParams {
         let limited = self.limit_token_length(base);
         // Check the byte limit on the source spelling. Compose words before stemming
         // and folding so both spellings of an accented word pass through the same filters.
-        if self.ascii_folding && matches!(self.base_tokenizer.as_str(), "simple" | "code") {
+        if self.ascii_folding
+            && matches!(
+                self.base_tokenizer.as_str(),
+                "simple" | "code" | "icu/split"
+            )
+        {
             self.apply_term_filters(ComposeWordMarks.transform(limited))
         } else {
             self.apply_term_filters(limited)
@@ -2093,6 +2146,18 @@ mod tests {
             tokens,
             vec!["hello", "world", "こんにちは", "世界", "alpha", "beta"]
         );
+    }
+
+    #[rstest]
+    #[case::hindi("हिन्दी_गीत", &["हिन्दी", "गीत"])]
+    #[case::precomposed("naïve_parser", &["naive", "parser"])]
+    #[case::decomposed("nai\u{308}ve_parser", &["naive", "parser"])]
+    fn test_icu_split_combining_marks(#[case] text: &str, #[case] expected: &[&str]) {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer("icu/split".to_string())
+            .stem(false)
+            .remove_stop_words(false);
+        assert_eq!(tokenize(&params, text).unwrap(), expected);
     }
 
     #[test]

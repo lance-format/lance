@@ -38,6 +38,12 @@ class BranchDeletionBlockers(TypedDict):
     tags: list[tuple[str, int]]
 
 
+class BranchDeletionInspection(BranchDeletionBlockers):
+    """Blockers and the branch generation observed in the same lineage scan."""
+
+    branch_identifier: list[tuple[int, str]]
+
+
 class Version(TypedDict):
     version: int
     timestamp: int | datetime
@@ -267,6 +273,8 @@ class Tags:
             The name of the tag to create. This name must be unique among all tag
             names for the dataset.
         reference : int, str or Tuple[Optional[str], Optional[int]]
+            Omitting the reference uses the checked-out snapshot and fails if
+            that version has been removed or replaced.
             An integer specifies a version number in the current branch; a string
             specifies a tag name; a Tuple[Optional[str], Optional[int]] specifies
             a version number in a specified branch. (None, None) means the latest
@@ -308,6 +316,8 @@ class Tags:
         tag: str,
             The name of the tag to update.
         reference : int, str or Tuple[Optional[str], Optional[int]]
+            Omitting the reference uses the checked-out snapshot and fails if
+            that version has been removed or replaced.
             An integer specifies a version number in the current branch; a string
             specifies a tag name; a Tuple[Optional[str], Optional[int]] specifies
             a version number in a specified branch. (None, None) means the latest
@@ -443,6 +453,49 @@ class Branches:
         {'branches': [], 'tags': [('release', 1)]}
         """
         return self._ds.branch_deletion_blockers(branch)
+
+    def inspect_deletion(self, branch: str) -> BranchDeletionInspection:
+        """Read the branch identifier and :meth:`deletion_blockers` together.
+
+        Inspection holds no lock. Use :meth:`delete_if_matches` to avoid
+        deleting a replacement that reuses the name.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            plan = ds.branches.inspect_deletion("dev")
+            if not plan["tags"] and not plan["branches"]:
+                ds.branches.delete_if_matches("dev", plan["branch_identifier"])
+        """
+        return self._ds.inspect_branch_deletion(branch)
+
+    def delete_if_matches(
+        self, branch: str, branch_identifier: list[tuple[int, str]]
+    ) -> None:
+        """Delete the inspected generation, checking live dependencies again.
+
+        Pass the full identifier from :meth:`inspect_deletion` or :meth:`get`.
+        Commits and metadata edits keep the same identifier. Coordinate with
+        writers separately to prevent deleting their newer commits.
+
+        Raises
+        ------
+        ValueError
+            If the branch is missing, replaced, blocked, or invalid.
+        NotImplementedError
+            If the branch has only a synthetic legacy identifier.
+        OSError
+            If cleanup fails. Inspect the current state before retrying as
+            the branch ref may already be gone.
+
+        Examples
+        --------
+        .. code-block:: python
+
+            ds.branches.delete_if_matches("dev", inspected["branch_identifier"])
+        """
+        self._ds.delete_branch_if_matches(branch, branch_identifier)
 
     def delete(self, branch: str) -> None:
         """

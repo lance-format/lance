@@ -24,6 +24,7 @@ from typing import (
 )
 
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import lance
 from lance._dataset.cache import CachedDataset
@@ -115,6 +116,32 @@ def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
     return tensor
 
 
+def _numeric_to_numpy(arr: pa.Array) -> np.ndarray:
+    values = arr.to_numpy(zero_copy_only=False)
+    # Arrow promotes nullable integer arrays to float64 to represent nulls as
+    # NaN. Only int64 and uint64 can contain integers that do not fit exactly.
+    if (pa.types.is_int64(arr.type) or pa.types.is_uint64(arr.type)) and (
+        0 < arr.null_count < len(arr)
+    ):
+        bounds = pc.min_max(arr).as_py()
+        minimum, maximum = bounds["min"], bounds["max"]
+        if minimum < -(2**53) or maximum > 2**53:
+            # Check the bounds before casting back: a rounded integer maximum
+            # can lie outside its original type, where casts may saturate.
+            exact_bounds = (
+                int(float(minimum)) == minimum and int(float(maximum)) == maximum
+            )
+            if not exact_bounds or not arr.equals(
+                pa.array(values, from_pandas=True).cast(arr.type)
+            ):
+                raise ValueError(
+                    "The default tensor converter cannot represent nullable "
+                    "integer values without losing precision. Use to_tensor_fn=None "
+                    "to read Arrow batches or provide a custom to_tensor_fn."
+                )
+    return values
+
+
 # Convert an Arrow FSL array into a 2D torch tensor
 def _fsl_to_tensor(arr: pa.FixedSizeListArray, dimension: int) -> torch.Tensor:
     has_null_rows = arr.null_count > 0
@@ -129,7 +156,7 @@ def _fsl_to_tensor(arr: pa.FixedSizeListArray, dimension: int) -> torch.Tensor:
     if _is_bfloat16_type(values.type):
         tensor = _bf16_to_tensor(values).view(-1, dimension)
     else:
-        nparr = values.to_numpy(zero_copy_only=False).reshape(-1, dimension)
+        nparr = _numeric_to_numpy(values).reshape(-1, dimension)
         tensor = torch.from_numpy(nparr)
     if has_null_rows:
         # Child validity does not include the list's parent validity.
@@ -194,7 +221,7 @@ def _to_tensor(
             or pa.types.is_floating(arr.type)
             or pa.types.is_boolean(arr.type)
         ):
-            tensor = torch.from_numpy(arr.to_numpy(zero_copy_only=False))
+            tensor = torch.from_numpy(_numeric_to_numpy(arr))
 
             if uint64_as_int64 and tensor.dtype == torch.uint64:
                 tensor = tensor.to(torch.int64)
@@ -364,6 +391,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
             argument, plus optional keyword arguments ``hf_converter`` and
             ``use_blob_api``. The default converter fills null rows in floating
             point vectors with NaNs and rejects null rows in integer vectors.
+            Integer arrays containing null elements are promoted to float64
+            with NaNs only if the non-null values are exactly representable.
             Pass None to yield Arrow batches with their original validity.
         auto_detect_rank: bool = True, optional
             If set true, the rank and world_size will be detected automatically.

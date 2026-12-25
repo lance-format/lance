@@ -7,7 +7,7 @@ import copy
 import os
 import pickle
 import sqlite3
-from contextlib import closing
+from contextlib import closing, suppress
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Union
 
 import pyarrow as pa
@@ -202,12 +202,21 @@ class BatchUDFCheckpoint:
 
     def __init__(self, path):
         self.path = path
+        self._connect().close()
+
+    def _connect(self) -> sqlite3.Connection:
+        """Open the database, creating its tables if they are missing.
+
+        They are missing on first use, and when the UDF is applied again after
+        :meth:`cleanup` removed the file.
+        """
         # We don't re-use the connection because it's not thread safe.
         # Each method creates and closes its own connection.
         # Note: sqlite3's context manager only handles transactions, not connection
         # closing. We use closing() to ensure connections are closed, which is
         # required on Windows to avoid file locking issues.
-        with closing(sqlite3.connect(path)) as conn:
+        conn = sqlite3.connect(self.path)
+        try:
             # One table to store the results for each batch.
             conn.execute(
                 """
@@ -227,12 +236,18 @@ class BatchUDFCheckpoint:
                 "CREATE INDEX IF NOT EXISTS fragments_lookup ON fragments(fragment_id)"
             )
             conn.commit()
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def cleanup(self):
-        os.remove(self.path)
+        # An update without fragments never opens the database.
+        with suppress(FileNotFoundError):
+            os.remove(self.path)
 
     def get_batch(self, info: BatchInfo) -> Optional[pa.RecordBatch]:
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "SELECT result FROM batches WHERE fragment_id = ? AND batch_index = ?",
                 (info.fragment_id, info.batch_index),
@@ -243,7 +258,7 @@ class BatchUDFCheckpoint:
             return None
 
     def insert_batch(self, info: BatchInfo, batch: pa.RecordBatch):
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._connect()) as conn:
             conn.execute(
                 "INSERT INTO batches (fragment_id, batch_index, result) "
                 "VALUES (?, ?, ?)",
@@ -253,7 +268,7 @@ class BatchUDFCheckpoint:
 
     def get_fragment(self, fragment_id: int) -> Optional[str]:
         """Retrieves a fragment as a JSON string."""
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._connect()) as conn:
             cursor = conn.execute(
                 "SELECT data FROM fragments WHERE fragment_id = ?", (fragment_id,)
             )
@@ -264,7 +279,7 @@ class BatchUDFCheckpoint:
 
     def insert_fragment(self, fragment_id: int, fragment: str):
         """Save a JSON string of a fragment to the cache."""
-        with closing(sqlite3.connect(self.path)) as conn:
+        with closing(self._connect()) as conn:
             conn.execute(
                 "INSERT INTO fragments (fragment_id, data) VALUES (?, ?)",
                 (fragment_id, fragment),

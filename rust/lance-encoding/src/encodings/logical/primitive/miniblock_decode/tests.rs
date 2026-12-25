@@ -70,6 +70,7 @@ use super::{
 mod dictionary_and_bitpacking;
 mod scheduling_and_levels;
 mod single_fixed;
+mod variable_bridge;
 
 #[rstest]
 fn test_fsl_value_plane_stored_allocations(
@@ -441,6 +442,7 @@ fn test_miniblock_decode_uses_exact_fixed_width_output_size() {
             chunk_idx: 0,
         }],
         has_large_chunk: false,
+        variable_plan: Default::default(),
     };
 
     let decoded = Box::new(task).decode().unwrap();
@@ -489,6 +491,7 @@ fn sparse_task(
             })
             .collect(),
         has_large_chunk: false,
+        variable_plan: Default::default(),
     }
 }
 
@@ -889,6 +892,7 @@ fn test_miniblock_single_binary_value_retains_only_compact_owned_input(
             chunk_idx: 0,
         }],
         has_large_chunk: large_header,
+        variable_plan: Default::default(),
     };
     let decoded = Box::new(task).decode().unwrap();
     let values = decoded.data.as_variable_width_ref().unwrap();

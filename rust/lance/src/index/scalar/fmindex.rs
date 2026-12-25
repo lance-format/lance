@@ -1,97 +1,95 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use datafusion::execution::SendableRecordBatchStream;
-use lance_index::progress::{NoopIndexBuildProgress, noop_progress};
+use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::fmindex::FMIndexScalarIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::{BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndexParams};
+use lance_index::scalar::{
+    BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndexParams, TrainingCriteria,
+    TrainingOrdering,
+};
 use lance_table::format::IndexMetadata;
-use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
+use super::merge::RowMergePlan;
+use super::segment_merge::{MergeSources, downcast_sources, open_dyn_sources};
 use crate::index::frag_reuse::{SegmentRemappingPlan, StagedRemappingPlans};
-use crate::{Dataset, Error, Result};
+use crate::{Dataset, Result};
 
 /// Merge existing partitions and optional newly appended text without rebuilding BWTs.
 pub(in crate::index) async fn open_and_merge_segments(
     dataset: &Dataset,
     field_path: &str,
     segments: &[&IndexMetadata],
-    new_data: Option<SendableRecordBatchStream>,
+    plan: &mut RowMergePlan,
     new_store: &LanceIndexStore,
-    old_data_filters: &[Option<OldIndexDataFilter>],
     staged: Option<&StagedRemappingPlans>,
+    progress: &dyn IndexBuildProgress,
 ) -> Result<CreatedIndex> {
-    let sources = open_dyn_sources(dataset, field_path, segments, staged).await?;
-    let indices = downcast_sources::<FMIndexScalarIndex>(&sources, segments, "FMIndex")?;
-    FMIndexScalarIndex::merge_segments(
-        &indices,
-        new_data,
-        new_store,
-        old_data_filters,
-        &NoopIndexBuildProgress,
-    )
-    .await
+    let (segments, filters): (Vec<_>, Vec<_>) = segments
+        .iter()
+        .copied()
+        .zip(std::mem::take(&mut plan.source_filters))
+        .filter(|(_, filter)| {
+            !filter
+                .as_ref()
+                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
+        })
+        .unzip();
+    let sources = open_dyn_sources(dataset, field_path, &segments, staged).await?;
+    let indices = downcast_sources::<FMIndexScalarIndex>(&sources, &segments, "FMIndex")?;
+    let criteria = sources.first().map_or_else(
+        || TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
+        |source| source.update_criteria().data_criteria,
+    );
+    let new_data = plan
+        .take_training_stream(dataset, field_path, &criteria)
+        .await?;
+    FMIndexScalarIndex::merge_segments(&indices, new_data, new_store, &filters, progress).await
 }
 
-/// Merge one caller-defined group after the lifecycle has reconciled its coverage.
-///
-/// Also returns whether the segment was built from the dataset's rows.
-pub(in crate::index) async fn merge_segments(
+/// A staged FMIndex can sometimes keep its UUID or require a full rebuild.
+pub(in crate::index) async fn try_reuse_or_rebuild(
     dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
-    dataset_version: u64,
+    merge: &MergeSources<'_>,
+    refresh: &super::merge::RefreshScope,
     has_remapped_coverage: bool,
     staged: Option<&StagedRemappingPlans>,
-) -> Result<(IndexMetadata, bool)> {
-    let merge = SegmentMerge::new(dataset, "FMIndex", &segments)?;
+    progress: std::sync::Arc<dyn IndexBuildProgress>,
+) -> Result<Option<IndexMetadata>> {
+    lance_index::resources::admission::check_unscoped_index_build("FM index segment merge")?;
+    let segments = merge.segments();
     let live_fragments = &dataset.table_state.fragment_bitmap;
-    let mut fragment_bitmap = RoaringBitmap::new();
-    let mut sources = Vec::with_capacity(segments.len());
-    let mut filters = Vec::with_capacity(segments.len());
-    let mut needs_tagged_translation = false;
-    for &segment in merge.segments() {
-        let effective = segment
-            .effective_fragment_bitmap(live_fragments)
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "FMIndex segment {} is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
-        if effective.is_empty() {
-            continue;
-        }
-        fragment_bitmap |= &effective;
-        needs_tagged_translation |= matches!(
-            staged.and_then(|plans| plans.get(&segment.uuid)),
-            Some(SegmentRemappingPlan::Translate { .. })
-        );
-        sources.push(segment);
-        // Pure merges preserve values from the source snapshot. A deletion
-        // in a still-live fragment can be undone before committing this segment.
-        filters.push(Some(OldIndexDataFilter::Fragments {
-            to_keep: effective,
-            to_remove: segment
-                .deleted_fragment_bitmap(live_fragments)
-                .unwrap_or_default(),
-        }));
-    }
-
     // Returning the staged UUID is safe only if the lifecycle never touched
     // its provenance and every covered fragment still exists.
-    if segments.len() == 1
+    if let &[segment] = segments
+        && refresh.is_empty()
         && staged.is_none()
         && !has_remapped_coverage
-        && !fragment_bitmap.is_empty()
-        && segments[0].fragment_bitmap.as_ref() == Some(&fragment_bitmap)
+        && segment
+            .fragment_bitmap
+            .as_ref()
+            .is_some_and(|coverage| !coverage.is_empty() && coverage.is_subset(live_fragments))
     {
-        return Ok((segments[0].clone(), false));
+        let mut reused = segment.clone();
+        reused.minor_version = crate::index::segment::copied_minor_version(segment);
+        return Ok(Some(reused));
     }
 
-    let (uuid, created, dataset_version, built_from_rows) = if needs_tagged_translation {
+    let needs_tagged_translation = staged.is_some_and(|plans| {
+        segments.iter().any(|segment| {
+            matches!(
+                plans.get(&segment.uuid),
+                Some(SegmentRemappingPlan::Translate { .. })
+            ) && segment
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|coverage| !coverage.is_disjoint(live_fragments))
+        })
+    });
+    if needs_tagged_translation {
+        let fragment_bitmap = (merge.stored_coverage_union()? & live_fragments.as_ref())
+            | refresh.affected_fragments();
         let uuid = Uuid::new_v4();
         // The FMIndex reader cannot translate tagged addresses yet. Preserve
         // the staged build API's ability to merge this derived coverage by
@@ -104,31 +102,16 @@ pub(in crate::index) async fn merge_segments(
             true,
             Some(fragment_bitmap.iter().collect()),
             None,
-            noop_progress(),
+            progress,
         )
         .await?;
-        (uuid, created, dataset.manifest.version, true)
-    } else {
-        let (uuid, store) = merge.new_store(dataset)?;
-        let created = open_and_merge_segments(
-            dataset,
-            merge.field_path(),
-            &sources,
-            None,
-            &store,
-            &filters,
-            staged,
-        )
-        .await?;
-        (
+        return Ok(Some(merge.build_metadata(
             uuid,
-            super::BuiltScalarIndex::from_created(created, &store),
-            dataset_version,
-            false,
-        )
-    };
-    Ok((
-        merge.build_metadata(uuid, dataset_version, fragment_bitmap, created),
-        built_from_rows,
-    ))
+            fragment_bitmap,
+            created,
+            None,
+        )));
+    }
+
+    Ok(None)
 }

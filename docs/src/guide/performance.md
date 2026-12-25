@@ -368,6 +368,10 @@ the scan:
   across regions or over the public internet.
 * `io_buffer_size` limits buffered I/O bytes and applies backpressure when decoding falls behind.
 * `batch_readahead` limits concurrent batch decoding. It does not control the size of storage range requests.
+  An ordered scan also reads the columns it fetches after the filter this many batches at a time, and at least 4.
+  The default follows the number of CPU cores, so such reads hold more memory on larger machines, even if you
+  configure nothing. If they use too much, lower `batch_readahead` or `batch_size`, or set `read_memory_limit` on the
+  session. On a machine with few cores, raise `batch_readahead` if such reads from object storage are slow.
 
 For a bandwidth-constrained remote connection, start with conservative settings and tune upward:
 
@@ -555,20 +559,23 @@ dataset.optimize.compact_files(defer_index_remap=True)
 
 #### Tables with stable row IDs
 
-On a table with [stable row IDs](row_ids.md), the FRI translates row addresses, so every index must
-store row addresses rather than stable row IDs. If any index does not, `compact_files` fails with
-`Cannot compact with defer_index_remap` and lists each index it cannot confirm, with the reason.
-Indices fail this check when they:
+On a table with [stable row IDs](row_ids.md), every index must store row addresses **and** apply
+the FRI when loaded. The [`results_are_row_addrs` flag](indexing.md#inspect-indexes-and-index-coverage) in each segment's statistics
+checks only the first requirement. If Lance cannot verify both, `compact_files` fails with
+`Cannot compact with defer_index_remap` and lists the blocking indices and reasons.
 
-- store stable row IDs, which is the default for a vector index built on a table with stable row IDs;
-- were written before index details were recorded, or by a Lance version this build does not know;
-- are JSON indices or another type that does not apply the FRI.
+- Current BTree, Bitmap, LabelList, ListElement, NGram, RTree, ZoneMap, BloomFilter and
+  inverted (full-text) indices support deferred remapping when they store row addresses.
+- JSON (including JSON over BTree), FM and MinHash LSH indices block deferred remapping
+  even when every segment reports `results_are_row_addrs=True`. Rebuilding the same index type
+  does not change this.
+- Older segments may store stable row IDs or lack index details. For a supported scalar type,
+  rebuild the index with its original options and `replace=True`. Lance also rejects index
+  types and versions it cannot read.
+- Vector indices on these tables store stable row IDs by default.
 
-To see which indices store row addresses, read `results_are_row_addrs` for each entry in the
-`segment_formats` list that `dataset.stats.index_stats(name)` returns. Rebuild a scalar index that
-fails with `dataset.create_scalar_index(column, index_type, replace=True)`. There is currently no
-supported way to build a vector index that stores row addresses on a table with stable row IDs, so
-compact such a table without `defer_index_remap`.
+If an index blocks deferred remapping, use `dataset.optimize.compact_files(defer_index_remap=False)`
+only when the FRI has no pending remaps from an earlier compaction.
 
 Deferred compaction on a table with stable row IDs also changes which readers can open it. The
 first such compaction sets a [feature flag](../format/index/system/frag_reuse.md#stable-row-ids),

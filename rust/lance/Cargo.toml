@@ -291,6 +291,10 @@ name = "fts_search"
 harness = false
 
 [[bench]]
+name = "minimum_should_match"
+harness = false
+
+[[bench]]
 name = "scalar_prefilter"
 harness = false
 
