@@ -98,12 +98,7 @@ use lance_index::{
     vector::{
         Query, VectorIndex,
         hnsw::{HNSW, HNSWIndex, builder::HnswBuildParams},
-        ivf::{
-            IvfBuildParams,
-            builder::load_precomputed_partitions,
-            shuffler::shuffle_dataset,
-            storage::{IVF_VECTOR_NORM_STATS_KEY, VectorNormStats, reconcile_vector_norm_stats},
-        },
+        ivf::{IvfBuildParams, builder::load_precomputed_partitions, shuffler::shuffle_dataset},
         pq::{PQBuildParams, ProductQuantizer},
         quantizer::{Quantization, Quantizer, QuantizerStorage},
         sq::{
@@ -153,6 +148,7 @@ pub(crate) mod compatibility;
 mod coreset_algo;
 pub(crate) mod descriptor;
 pub mod io;
+mod norm_stats;
 mod partition_serde;
 mod retention;
 pub(crate) use retention::{
@@ -3323,22 +3319,16 @@ pub(crate) async fn write_root_vector_index_from_auxiliary(
         v2_writer.write_batch(&empty_batch).await?;
     }
 
-    // Propagate vector norm stats onto the synthesized root `index.idx` (both
-    // HNSW and flat-based variants) ONLY when `auxiliary.idx` carries valid
-    // stats AND every source shard `index.idx` verifies matching bounds/moments.
-    if idx_meta.distance_type.eq_ignore_ascii_case("dot")
-        && let Some(aux_stats) = VectorNormStats::try_parse_metadata(&meta.file_schema.metadata)
-        && verify_root_norm_stats_against_sources(
-            storage,
-            &scheduler,
-            centroid_source_index_paths,
-            &aux_stats,
-            ivf_model.num_rows(),
-        )
-        .await?
-    {
-        v2_writer.add_schema_metadata(IVF_VECTOR_NORM_STATS_KEY, aux_stats.to_metadata_json()?);
-    }
+    norm_stats::propagate_root_norm_stats(
+        storage,
+        &scheduler,
+        centroid_source_index_paths,
+        &idx_meta.distance_type,
+        &meta.file_schema.metadata,
+        ivf_model.num_rows(),
+        &mut v2_writer,
+    )
+    .await?;
 
     let result = v2_writer.finish_with_metadata_size().await?;
     progress.stage_progress("write_root_index", 1).await?;
@@ -3349,91 +3339,6 @@ pub(crate) async fn write_root_vector_index_from_auxiliary(
         size_bytes: result.summary().size_bytes,
         file_metadata_size_bytes: Some(result.metadata_size_bytes()),
     })
-}
-
-async fn verify_root_norm_stats_against_sources(
-    storage: &Storage,
-    scheduler: &Arc<ScanScheduler>,
-    source_index_paths: &[Path],
-    aux_stats: &VectorNormStats,
-    final_rows: u64,
-) -> Result<bool> {
-    if source_index_paths.is_empty() || final_rows == 0 {
-        return Ok(false);
-    }
-    let mut source_stats: Vec<Option<VectorNormStats>> =
-        Vec::with_capacity(source_index_paths.len());
-    for partial_index_path in source_index_paths {
-        let partial_aux_path = partial_index_path
-            .parent()
-            .unwrap_or_default()
-            .join(INDEX_AUXILIARY_FILE_NAME);
-        if !storage.exists(&partial_aux_path).await? {
-            return Ok(false);
-        }
-        let aux_fh = scheduler
-            .open_file(&partial_aux_path, &CachedFileSize::unknown())
-            .await?;
-        let partial_aux_reader = V2Reader::try_open(
-            aux_fh,
-            None,
-            Arc::default(),
-            &LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
-        let Some(aux_ivf_idx) = partial_aux_reader
-            .metadata()
-            .file_schema
-            .metadata
-            .get(IVF_METADATA_KEY)
-        else {
-            return Ok(false);
-        };
-        let aux_ivf_idx: u32 = aux_ivf_idx
-            .parse()
-            .map_err(|_| Error::index("IVF index parse error".to_string()))?;
-        let aux_ivf_bytes = partial_aux_reader.read_global_buffer(aux_ivf_idx).await?;
-        let aux_pb_ivf: lance_index::pb::Ivf = Message::decode(aux_ivf_bytes)?;
-        let shard_rows: u64 = aux_pb_ivf.lengths.iter().map(|&l| u64::from(l)).sum();
-        if shard_rows == 0 {
-            continue;
-        }
-        if !storage.exists(partial_index_path).await? {
-            return Ok(false);
-        }
-        let fh = scheduler
-            .open_file(partial_index_path, &CachedFileSize::unknown())
-            .await?;
-        let partial_reader = V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
-        let idx_stats =
-            VectorNormStats::try_parse_metadata(&partial_reader.metadata().file_schema.metadata);
-        let partial_aux_stats = VectorNormStats::try_parse_metadata(
-            &partial_aux_reader.metadata().file_schema.metadata,
-        );
-        let verified = match (idx_stats, partial_aux_stats) {
-            (Some(s_idx), Some(s_aux))
-                if s_idx.approx_eq(&s_aux) && s_idx.count.is_none_or(|c| c == shard_rows) =>
-            {
-                Some(s_idx)
-            }
-            _ => None,
-        };
-        source_stats.push(verified);
-    }
-    let Some(expected) =
-        reconcile_vector_norm_stats(&source_stats, final_rows, aux_stats.count.is_some())
-    else {
-        return Ok(false);
-    };
-    Ok(expected.approx_eq(aux_stats))
 }
 
 async fn read_hnsw_index_metadata_from_sources(
