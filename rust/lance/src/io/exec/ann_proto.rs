@@ -299,19 +299,24 @@ pub async fn ann_ivf_partition_exec_from_proto(
     let metadata = dataset.load_indices().await?;
     let mut indices_by_uuid = metadata
         .iter()
-        .map(|index| (index.uuid, index))
+        .map(|index| (index.uuid, Some(index)))
         .collect::<HashMap<_, _>>();
     let indices = index_uuids
         .into_iter()
         .map(|uuid| {
-            indices_by_uuid.remove(&uuid).cloned().ok_or_else(|| {
+            let entry = indices_by_uuid.get_mut(&uuid).ok_or_else(|| {
                 Error::not_found(format!(
                     "ANNIvfPartitionExec index metadata for UUID {uuid}"
+                ))
+            })?;
+            entry.take().ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "Duplicate index UUID {uuid} in AnnIvfPartitionExecProto"
                 ))
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    ANNIvfPartitionExec::try_new_with_metadata(dataset, &indices, query)
+    ANNIvfPartitionExec::try_new_with_metadata(dataset, indices, query)
 }
 
 // =============================================================================
@@ -706,8 +711,21 @@ mod tests {
         let error = ann_ivf_partition_exec_from_proto(duplicate, Some(dataset.clone()))
             .await
             .unwrap_err();
-        assert!(matches!(error, Error::NotFound { .. }));
-        assert!(error.to_string().contains(&proto.index_uuids[0]));
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Duplicate index UUID {}", proto.index_uuids[0]))
+        );
+
+        let mut missing = proto.clone();
+        let missing_uuid = Uuid::new_v4();
+        missing.index_uuids[0] = missing_uuid.to_string();
+        let error = ann_ivf_partition_exec_from_proto(missing, Some(dataset.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::NotFound { .. }), "{error}");
+        assert!(error.to_string().contains(&missing_uuid.to_string()));
 
         let back = ann_ivf_partition_exec_from_proto(proto, Some(dataset.clone()))
             .await

@@ -4806,7 +4806,7 @@ mod tests {
             .iter()
             .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
             .collect::<RoaringBitmap>();
-        let expected_merged_details = compatible_tail
+        let mut expected_merged_details = compatible_tail
             .last()
             .unwrap()
             .index_details
@@ -4820,8 +4820,9 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .to_msg::<VectorIndexDetails>()
-                .unwrap(),
-            expected_merged_details,
+                .unwrap()
+                .runtime_hints,
+            expected_merged_details.runtime_hints,
             "test setup must distinguish base and suffix metadata"
         );
         let mut segments = vec![independent_segment];
@@ -4858,7 +4859,12 @@ mod tests {
             merged.fragment_bitmap.as_ref().unwrap(),
             &expected_merged_fragments
         );
-        // Protobuf map ordering can change when the fingerprint is rewritten.
+        // The merged segment keeps the suffix model but owns a new UUID.
+        expected_merged_details
+            .coarse_routing_identity
+            .as_mut()
+            .unwrap()
+            .segment_uuid = merged.uuid.as_bytes().to_vec();
         assert_eq!(
             merged
                 .index_details

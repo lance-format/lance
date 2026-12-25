@@ -504,6 +504,12 @@ async fn cold_opens_are_bounded_and_emit_before_the_group_finishes(
         .await
         .unwrap();
     assert_eq!(batches.len(), 3);
+    // The first and last segments use the same model in every case.
+    for column in [PART_ID_COLUMN, DIST_Q_C_COLUMN] {
+        let first = batches[0][column].as_list::<i32>().values().to_data();
+        let last = batches[2][column].as_list::<i32>().values().to_data();
+        assert!(first.buffers()[0].ptr_eq(&last.buffers()[0]), "{column}");
+    }
     assert_eq!(metric(&exec, PARTITIONS_RANKED_METRIC), 2 * ranked);
     assert_recall(&fixture.dataset, 3, ranked, 2).await;
 }

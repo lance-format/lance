@@ -10,14 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
-use arrow::array::Float32Builder;
 use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, UInt32Array, UInt64Array};
-use arrow_array::{
-    ArrayRef, BooleanArray, RecordBatch, StringArray,
-    builder::{ListBuilder, UInt32Builder},
-    cast::AsArray,
-};
+use arrow_array::{ArrayRef, BooleanArray, ListArray, RecordBatch, StringArray, cast::AsArray};
+use arrow_buffer::OffsetBuffer;
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
@@ -298,21 +294,20 @@ fn partition_batch(
     partitions: &UInt32Array,
     dist_q_c: &Float32Array,
 ) -> DataFusionResult<RecordBatch> {
-    let mut part_list_builder = ListBuilder::new(UInt32Builder::new()).with_field(Field::new(
-        "item",
-        DataType::UInt32,
-        false,
-    ));
-    part_list_builder.append_value(partitions.iter());
-    let partition_col = part_list_builder.finish();
-
-    let mut dist_q_c_list_builder = ListBuilder::new(Float32Builder::new()).with_field(Field::new(
-        "item",
-        DataType::Float32,
-        false,
-    ));
-    dist_q_c_list_builder.append_value(dist_q_c.iter());
-    let dist_q_c_col = dist_q_c_list_builder.finish();
+    // Keep the ranked buffers shared across segments with the same routing.
+    let offsets = OffsetBuffer::from_lengths([partitions.len()]);
+    let partition_col = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::UInt32, false)),
+        offsets.clone(),
+        Arc::new(partitions.clone()),
+        None,
+    )?;
+    let dist_q_c_col = ListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, false)),
+        offsets,
+        Arc::new(dist_q_c.clone()),
+        None,
+    )?;
 
     let uuid_col = StringArray::from(vec![uuid.to_string()]);
     Ok(RecordBatch::try_new(
@@ -620,19 +615,22 @@ impl ANNIvfPartitionExec {
         })
     }
 
-    pub(super) fn try_new_with_metadata(
+    pub(super) fn try_new_with_metadata<'a>(
         dataset: Arc<Dataset>,
-        indices: &[IndexMetadata],
+        indices: impl IntoIterator<Item = &'a IndexMetadata>,
         query: Query,
     ) -> Result<Self> {
-        let index_uuids = indices.iter().map(|index| index.uuid).collect();
+        let indices = indices.into_iter();
+        let mut index_uuids = Vec::with_capacity(indices.size_hint().0);
+        let mut routing_fingerprints = HashMap::new();
+        for index in indices {
+            index_uuids.push(index.uuid);
+            if let Some(fingerprint) = CoarseQuantizerFingerprint::from_metadata(index) {
+                routing_fingerprints.insert(index.uuid, fingerprint);
+            }
+        }
         let mut exec = Self::try_new(dataset, index_uuids, query)?;
-        exec.routing_fingerprints = indices
-            .iter()
-            .filter_map(|index| {
-                CoarseQuantizerFingerprint::from_metadata(index).map(|fp| (index.uuid, fp))
-            })
-            .collect();
+        exec.routing_fingerprints = routing_fingerprints;
         Ok(exec)
     }
 }
