@@ -16,8 +16,11 @@ package org.lance.memwal;
 import org.lance.Dataset;
 import org.lance.LanceConstants;
 import org.lance.index.DistanceType;
+import org.lance.index.IndexBuildProgress;
+import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.vector.VectorIndexParams;
 import org.lance.ipc.LanceScanner;
 import org.lance.merge.MergeInsertParams;
@@ -53,6 +56,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
@@ -61,6 +65,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -74,6 +79,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -1118,6 +1124,64 @@ public class MemWalTest {
         }
       } finally {
         dataset.close();
+      }
+    }
+  }
+
+  /** A plan result can be read inside an index progress callback, which runs on the runtime. */
+  @Test
+  void testReadPlanResultInIndexProgressCallback(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {1, 2}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (LsmPointLookupPlanner planner =
+              new LsmPointLookupPlanner(dataset, Collections.emptyList());
+          BigIntVector key = new BigIntVector("id", allocator)) {
+        key.allocateNew(1);
+        key.set(0, 1L);
+        key.setValueCount(1);
+        try (ExecutionPlan plan = planner.planLookup(key);
+            ArrowReader reader = plan.toReader()) {
+          AtomicBoolean started = new AtomicBoolean();
+          List<Long> idsRead = Collections.synchronizedList(new ArrayList<>());
+          IndexBuildProgress progress =
+              new IndexBuildProgress() {
+                @Override
+                public void stageStart(String stage, Optional<Long> total, String unit) {
+                  if (!started.compareAndSet(false, true)) {
+                    return;
+                  }
+                  try {
+                    while (reader.loadNextBatch()) {
+                      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                      BigIntVector ids = (BigIntVector) root.getVector("id");
+                      for (int i = 0; i < root.getRowCount(); i++) {
+                        idsRead.add(ids.get(i));
+                      }
+                    }
+                  } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                  }
+                }
+
+                @Override
+                public void stageProgress(String stage, long completed) {}
+
+                @Override
+                public void stageComplete(String stage) {}
+              };
+          IndexParams params =
+              IndexParams.builder()
+                  .setScalarIndexParams(ScalarIndexParams.create("btree", "{}"))
+                  .build();
+          dataset.createIndex(
+              IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, params)
+                  .withIndexName("id_btree")
+                  .build(),
+              progress);
+          assertEquals(Collections.singletonList(1L), idsRead);
+        }
       }
     }
   }

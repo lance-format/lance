@@ -22,8 +22,11 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, collect, displayable};
+use datafusion::physical_plan::{
+    ExecutionPlan, SendableRecordBatchStream, displayable, execute_stream,
+};
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use jni::JNIEnv;
 use jni::objects::{JClass, JMap, JObject, JString, JValueGen};
 use jni::sys::{jdouble, jint, jlong};
@@ -779,21 +782,22 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
         }?;
         guard.plan.clone()
     };
-    let schema = plan.schema();
-    let batches = block_on(async move {
+    // Convert while collecting, so that reading the result needs no runtime. Java may read it from
+    // a progress callback, which already runs inside the runtime.
+    let (schema, batches) = block_on(async move {
         let ctx = SessionContext::new();
-        collect(plan, ctx.task_ctx()).await
+        let stream = DatasetRecordBatchStream::new(execute_stream(plan, ctx.task_ctx())?);
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await?;
+        Ok::<_, lance::Error>((schema, batches))
     })
     .map_err(|e| Error::io_error(format!("Plan execution failed: {}", e)))?;
 
-    let collected: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+    let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+        batches.into_iter().map(Ok),
         schema,
-        futures::stream::iter(batches.into_iter().map(Ok)),
     ));
-    let ffi_stream = to_ffi_arrow_array_stream(
-        widen_stream_for_java(DatasetRecordBatchStream::new(collected)),
-        RT.handle().clone(),
-    )?;
+    let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
 }
