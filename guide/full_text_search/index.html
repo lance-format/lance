@@ -669,6 +669,18 @@ Python, use a typed query and pass the logical index name explicitly:</p>
 <p>The payload is opaque bytes. Keep it associated with the original query,
 dataset version, and snapshot identity when passing it between processes.
 Exporting statistics does not run a distributed search.</p>
+<h3 id="reconstruct-indexed-searches-across-processes">Reconstruct indexed searches across processes<a class="headerlink" href="#reconstruct-indexed-searches-across-processes" title="Permanent link">&para;</a></h3>
+<p>Pin the same snapshot on the coordinator and executors. With stable row IDs,
+the first row of a second fragment might have logical ID <code>4</code> and physical
+address <code>4294967296</code> (fragment <code>1</code>, offset <code>0</code>). Treating one as the other
+can silently discard a match.</p>
+<p>When rebuilding a Rust FTS plan, preserve the scalar mask's <code>mask_domain</code> tag
+and the identity column names of filtered batches. Pass dataset row IDs to
+<code>with_external_mask</code> and <code>with_overlay_block</code>. Indexed search nodes return
+scores with physical <code>_rowaddr</code> values. Leave those addresses intact so the
+scanner can derive <code>_rowid</code> on request. See the
+<a href="https://github.com/lance-format/lance/blob/main/rust/lance/src/io/exec/fts.rs">FTS execution contract</a>
+for per-input rules and rolling upgrades.</p>
 <h2 id="phrase-queries">Phrase Queries<a class="headerlink" href="#phrase-queries" title="Permanent link">&para;</a></h2>
 <p>Phrase queries require an index built with <code>with_position=True</code>:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="7:3"><input checked="checked" id="__tabbed_7_1" name="__tabbed_7" type="radio" /><input id="__tabbed_7_2" name="__tabbed_7" type="radio" /><input id="__tabbed_7_3" name="__tabbed_7" type="radio" /><div class="tabbed-labels"><label for="__tabbed_7_1">Python</label><label for="__tabbed_7_2">Rust</label><label for="__tabbed_7_3">Java</label></div>
@@ -1044,6 +1056,7 @@ total-hit metadata and list-element document granularity are not supported.</p>
       <a class="ld-toc__h2" href="#select-a-named-index">Select a Named Index</a>
       <a class="ld-toc__h3" href="#search-memwal-tables-from-java">Search MemWAL tables from Java</a>
       <a class="ld-toc__h3" href="#export-global-bm25-statistics">Export global BM25 statistics</a>
+      <a class="ld-toc__h3" href="#reconstruct-indexed-searches-across-processes">Reconstruct indexed searches across processes</a>
       <a class="ld-toc__h2" href="#phrase-queries">Phrase Queries</a>
       <a class="ld-toc__h2" href="#boolean-and-fuzzy-queries">Boolean and Fuzzy Queries</a>
       <a class="ld-toc__h3" href="#minimum-optional-clause-matches">Minimum optional-clause matches</a>
