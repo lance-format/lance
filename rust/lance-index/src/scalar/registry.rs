@@ -474,13 +474,6 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         None
     }
 
-    /// Return true if remap reads through the translation installed at open,
-    /// so the caller must skip applying local fragment aliases a second time.
-    /// For example, a wrapper around LabelList reads translated bitmap postings.
-    fn remap_uses_loaded_addresses(&self) -> bool {
-        false
-    }
-
     /// Whether uncommitted v0 staged builds of this plugin can translate retired
     /// source fragments via the compact fragment-reuse index.
     fn supports_staged_v0_translation(&self) -> bool {

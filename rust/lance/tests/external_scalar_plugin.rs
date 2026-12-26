@@ -751,6 +751,26 @@ async fn merge_external_segments(#[case] append: bool) {
             .unwrap();
         segments.push(segment);
     }
+    if !append {
+        // The staged path must not reinterpret a legacy segment's stable IDs
+        // as addresses, even if it belongs to a mergeable plugin.
+        let mut legacy = segments.clone();
+        legacy[0].index_version =
+            lance_index::scalar::label_list::LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32;
+        let err = ds.merge_existing_index_segments(legacy).await.unwrap_err();
+        assert!(
+            err.to_string().contains("same supported index type"),
+            "{err}"
+        );
+        let merged = ds
+            .merge_existing_index_segments(segments.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            merged.index_details.unwrap().type_url,
+            TagsIndexDetails::type_url()
+        );
+    }
     ds.commit_existing_index_segments("tags_idx", "tags", segments)
         .await
         .unwrap();

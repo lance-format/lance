@@ -1100,6 +1100,21 @@ pub trait ScalarIndex: Send + Sync + std::fmt::Debug + Index + DeepSizeOf {
         None
     }
 
+    /// Whether [`Self::remap_streaming`] reads postings through the translation
+    /// installed at open. Such indices already see local fragment aliases and
+    /// must receive the rewrite translator without those aliases prepended.
+    /// Wrappers that delegate remapping should forward this to the wrapped index.
+    ///
+    /// ```
+    /// # use lance_index_core::scalar::ScalarIndex;
+    /// fn needs_fragment_aliases(index: &dyn ScalarIndex) -> bool {
+    ///     !index.remap_uses_loaded_addresses()
+    /// }
+    /// ```
+    fn remap_uses_loaded_addresses(&self) -> bool {
+        matches!(self.index_type(), IndexType::Bitmap | IndexType::LabelList)
+    }
+
     /// Remap the row ids through a translator whose payload may need reads,
     /// creating a new remapped version of this index in `dest_store`.
     ///
