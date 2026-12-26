@@ -126,7 +126,7 @@ impl PartialEq for NullableRowAddrSet {
         // Kleene state on every row. Comparing raw `selected` would be wrong
         // because a NULL row can be represented either inside or outside the
         // `selected` bitmap.
-        if self.nulls != other.nulls && !maps_equal_except_nulls(&self.nulls, &other.nulls, None) {
+        if !maps_equal_except_nulls(&self.nulls, &other.nulls, None) {
             return false;
         }
         maps_equal_except_nulls(&self.selected, &other.selected, Some(&self.nulls))
@@ -193,6 +193,27 @@ fn selections_equal_except_nulls(
         (Some(Full), Some(Full)) | (None, None) => true,
         (Some(Partial(left)), Some(Partial(right))) => {
             if let Some(nulls) = nulls {
+                if nulls.is_empty() {
+                    return bitmap_eq(left, right);
+                }
+                let left_len = left.len();
+                let right_len = right.len();
+                if left_len == right_len && bitmap_eq(left, right) {
+                    return true;
+                }
+                // Comparing non-null cardinalities uses u64 subtraction that cannot
+                // underflow (intersection_len <= len) and avoids XOR allocation when
+                // one bitmap is a subset of the other or cardinalities differ.
+                if left_len - left.intersection_len(nulls)
+                    != right_len - right.intersection_len(nulls)
+                {
+                    return false;
+                }
+                if (right_len < left_len && right.is_subset(left))
+                    || (left_len < right_len && left.is_subset(right))
+                {
+                    return true;
+                }
                 // Only differences outside NULL rows matter. Limit scratch space
                 // to one fragment instead of cloning both complete TRUE sets.
                 (left ^ right).is_subset(nulls)
@@ -1381,7 +1402,100 @@ mod tests {
         }
     }
 
+    #[test]
+    fn selections_equal_except_nulls_covers_all_subset_and_null_branches() {
+        let map = |frag: u32, bitmap: RoaringBitmap| {
+            let mut m = RowAddrTreeMap::new();
+            m.insert_bitmap(frag, bitmap);
+            m
+        };
+        let eq = |left: RoaringBitmap, right: RoaringBitmap, nulls: RoaringBitmap| {
+            let a = NullableRowAddrSet::new(map(0, left), map(0, nulls.clone()));
+            let b = NullableRowAddrSet::new(map(0, right), map(0, nulls));
+            a == b
+        };
+        let bm = |vals: &[u32]| vals.iter().copied().collect::<RoaringBitmap>();
+
+        // left == right with non-empty nulls
+        assert!(eq(bm(&[1, 2, 3]), bm(&[1, 2, 3]), bm(&[2, 9])));
+
+        // nulls.is_empty() (including an explicit empty fragment entry in nulls)
+        assert!(eq(bm(&[1, 2, 3]), bm(&[1, 2, 3]), RoaringBitmap::new()));
+        assert!(!eq(bm(&[1, 2, 3]), bm(&[1, 2, 4]), RoaringBitmap::new()));
+
+        // right ⊂ left: equal-except-nulls and unequal-except-nulls
+        assert!(eq(bm(&[1, 2, 3, 4]), bm(&[1, 3]), bm(&[2, 4, 8])));
+        assert!(!eq(bm(&[1, 2, 3, 4]), bm(&[1, 3]), bm(&[2, 8])));
+
+        // left ⊂ right: equal-except-nulls and unequal-except-nulls
+        assert!(eq(bm(&[1, 3]), bm(&[1, 2, 3, 4]), bm(&[2, 4, 8])));
+        assert!(!eq(bm(&[1, 3]), bm(&[1, 2, 3, 4]), bm(&[4, 8])));
+
+        // Incomparable (neither subset): equal-except-nulls
+        assert!(eq(bm(&[1, 2, 5]), bm(&[1, 3, 5]), bm(&[2, 3])));
+        // Incomparable: unequal with same non-null cardinality
+        assert!(!eq(bm(&[1, 2, 5]), bm(&[1, 3, 5]), bm(&[9])));
+        // Incomparable: unequal with different non-null cardinality
+        assert!(!eq(bm(&[1, 2, 5]), bm(&[1, 3, 4, 5]), bm(&[2])));
+
+        // Dense bitset + sparse array + run container mix across multiple fragments
+        let dense_sel: RoaringBitmap = (0..1_u32 << 18).step_by(2).collect();
+        let dense_nulls: RoaringBitmap = (0..1_u32 << 18).step_by(8).collect();
+        let mut run_sel: RoaringBitmap = (0..8192_u32).collect();
+        run_sel.optimize();
+        let run_nulls = bm(&[0, 1, 100, 8191]);
+        let sparse_sel = bm(&[10, 20, 30, 40]);
+        let sparse_nulls = bm(&[20, 40]);
+
+        let mut sel_a = RowAddrTreeMap::new();
+        let mut sel_b = RowAddrTreeMap::new();
+        let mut nulls_map = RowAddrTreeMap::new();
+        for (frag, s, n) in [
+            (0_u32, dense_sel, dense_nulls),
+            (1, run_sel, run_nulls),
+            (2, sparse_sel, sparse_nulls),
+        ] {
+            sel_a.insert_bitmap(frag, s.clone());
+            sel_b.insert_bitmap(frag, &s - &n);
+            nulls_map.insert_bitmap(frag, n);
+        }
+        let set_a = NullableRowAddrSet::new(sel_a, nulls_map.clone());
+        let set_b = NullableRowAddrSet::new(sel_b, nulls_map);
+        assert_eq!(set_a, set_b);
+        assert_eq!(set_b, set_a);
+
+        // Dense nulls inequality on a late fragment must return false.
+        let mut other_nulls = set_a.null_rows().clone();
+        other_nulls.remove(16);
+        let set_c = set_a.clone().with_nulls(other_nulls);
+        assert_ne!(set_a, set_c);
+        assert_ne!(set_c, set_a);
+    }
+
     proptest! {
+        #[test]
+        fn nullable_set_eq_matches_true_rows_differential_oracle(
+            selected_left in prop::collection::btree_set(0_u64..48, 0..48),
+            selected_right in prop::collection::btree_set(0_u64..48, 0..48),
+            nulls_left in prop::collection::btree_set(0_u64..48, 0..48),
+            nulls_right in prop::collection::btree_set(0_u64..48, 0..48),
+        ) {
+            let address = |id: &u64| ((*id / 12) << 32) | (*id % 12);
+            let a = NullableRowAddrSet::new(
+                selected_left.iter().map(address).collect(),
+                nulls_left.iter().map(address).collect(),
+            );
+            let b = NullableRowAddrSet::new(
+                selected_right.iter().map(address).collect(),
+                nulls_right.iter().map(address).collect(),
+            );
+            let expected = (a.selected_rows().clone() - a.null_rows())
+                == (b.selected_rows().clone() - b.null_rows())
+                && a.null_rows() == b.null_rows();
+            prop_assert_eq!(a == b, expected);
+            prop_assert_eq!(b == a, expected);
+        }
+
         #[test]
         fn borrowed_rhs_matches_owned_kleene_across_fragments(
             lhs_is_block in any::<bool>(),
