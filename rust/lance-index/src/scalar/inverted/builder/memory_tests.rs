@@ -984,13 +984,6 @@ impl SlowStore {
             opened_paths: Arc::new(Mutex::new(Vec::new())),
         }
     }
-
-    fn unwrap_dest(dest: &dyn IndexStore) -> &dyn IndexStore {
-        dest.as_any()
-            .downcast_ref::<Self>()
-            .map(|s| s.inner.as_ref())
-            .unwrap_or(dest)
-    }
 }
 
 impl DeepSizeOf for SlowStore {
@@ -1002,7 +995,7 @@ impl DeepSizeOf for SlowStore {
 #[async_trait]
 impl IndexStore for SlowStore {
     fn as_any(&self) -> &dyn Any {
-        self
+        self.inner.as_any()
     }
 
     fn clone_arc(&self) -> Arc<dyn IndexStore> {
@@ -1049,9 +1042,7 @@ impl IndexStore for SlowStore {
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
         self.copy_count.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .copy_index_file(name, Self::unwrap_dest(dest_store))
-            .await
+        self.inner.copy_index_file(name, dest_store).await
     }
 
     async fn copy_index_file_to(
@@ -1062,7 +1053,7 @@ impl IndexStore for SlowStore {
     ) -> Result<IndexFile> {
         self.copy_count.fetch_add(1, Ordering::SeqCst);
         self.inner
-            .copy_index_file_to(name, new_name, Self::unwrap_dest(dest_store))
+            .copy_index_file_to(name, new_name, dest_store)
             .await
     }
 
@@ -1383,7 +1374,7 @@ impl DeepSizeOf for SameNameOnlyCopyStore {
 #[async_trait]
 impl IndexStore for SameNameOnlyCopyStore {
     fn as_any(&self) -> &dyn Any {
-        self
+        self.inner.as_any()
     }
 
     fn clone_arc(&self) -> Arc<dyn IndexStore> {

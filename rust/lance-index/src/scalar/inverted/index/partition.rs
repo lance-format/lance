@@ -1950,6 +1950,35 @@ impl InvertedPartition {
                 self.id
             )));
         }
+        if let Some(budget) = strict_budget_bytes {
+            let tokens_old = self.tokens.deep_size_of();
+            let est_dict = self
+                .tokens
+                .total_token_bytes()
+                .saturating_add(self.tokens.len().saturating_mul(40));
+            let (est_docs, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
+            let est_doc_load_peak = est_docs
+                .saturating_mul(doc_row_bytes)
+                .saturating_mul(2)
+                .saturating_add(est_docs.saturating_mul(32));
+            let est_postings_vec = self
+                .inverted_list
+                .len()
+                .saturating_mul(std::mem::size_of::<PostingListBuilder>());
+            let pre_load_peak = tokens_old
+                .saturating_add(est_dict)
+                .saturating_add(est_doc_load_peak)
+                .saturating_add(self.inverted_list.deep_size_of())
+                .saturating_add(est_postings_vec);
+            if pre_load_peak > budget {
+                return Err(Error::backpressure(format!(
+                    "FTS legacy partition {} pre-load decode estimate ({pre_load_peak} bytes) \
+                     exceeds strict budget {budget} bytes",
+                    self.id
+                )));
+            }
+        }
+
         let mut builder = InnerBuilder::new_with_format_version_and_block_size(
             self.id,
             self.inverted_list.has_positions(),
@@ -1966,7 +1995,7 @@ impl InvertedPartition {
 
         let mut live_bytes = builder
             .tokens
-            .deep_size_of()
+            .memory_size()
             .saturating_add(builder.docs.deep_size_of())
             .saturating_add(self.inverted_list.deep_size_of())
             .saturating_add(
@@ -2021,8 +2050,16 @@ impl InvertedPartition {
                         }
                     }
                     let pb = posting_list.into_builder(&builder.docs);
-                    if strict_budget_bytes.is_some() {
-                        live_bytes = live_bytes.saturating_add(estimated_decoded);
+                    if let Some(budget) = strict_budget_bytes {
+                        let actual_pb_bytes = usize::try_from(pb.size()).unwrap_or(usize::MAX);
+                        live_bytes = live_bytes.saturating_add(actual_pb_bytes);
+                        if live_bytes > budget {
+                            return Err(Error::backpressure(format!(
+                                "FTS legacy partition {} accumulated decoded postings ({live_bytes} bytes) \
+                                 exceed strict budget {budget} bytes",
+                                self.id
+                            )));
+                        }
                     }
                     builder.posting_lists.push(pb);
                     Ok(())

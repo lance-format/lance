@@ -163,6 +163,11 @@ impl PostingList {
     /// Estimate peak decoded heap bytes required by [`Self::into_builder`]
     /// without decoding position streams.
     pub(crate) fn estimated_builder_bytes(&self) -> usize {
+        let positional_overflow = if self.has_position() {
+            std::mem::size_of::<super::posting_builder::PostingListOverflow>().saturating_add(64)
+        } else {
+            0
+        };
         match self {
             Self::Plain(posting) => {
                 let base = posting.len().saturating_mul(16);
@@ -171,6 +176,7 @@ impl PostingList {
                     .as_ref()
                     .map_or(0, |p| p.values().len().saturating_mul(8));
                 base.saturating_add(pos_bytes)
+                    .saturating_add(positional_overflow)
             }
             Self::Compressed(posting) => {
                 let base = (posting.length as usize).saturating_mul(16);
@@ -191,8 +197,9 @@ impl PostingList {
                     max_doc_positions = max_doc_positions.max(f);
                 }
                 // `PostingListBuilder` stores `total_positions` u32s plus
-                // `positions_buf` holds up to `max_doc_positions` u32s.
-                base.saturating_add(
+                // `positions_buf` holds up to `max_doc_positions` u32s and
+                // allocates `Box<PostingListOverflow>` + position tail buffer.
+                base.saturating_add(positional_overflow).saturating_add(
                     total_positions
                         .saturating_add(max_doc_positions)
                         .saturating_mul(std::mem::size_of::<u32>()),

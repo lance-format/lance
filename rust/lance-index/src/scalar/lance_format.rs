@@ -143,6 +143,7 @@ fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64
 fn legacy_array_encoding_uncompressed_bound(
     encoding: &lance_encoding::format::pb::ArrayEncoding,
     stored: u64,
+    page_rows: u64,
 ) -> Option<u64> {
     match encoding.array_encoding.as_ref()? {
         ArrayEncoding::Flat(flat) if flat.compression.is_none() => Some(stored),
@@ -159,16 +160,40 @@ fn legacy_array_encoding_uncompressed_bound(
                 .is_some_and(|e| matches!(e, ArrayEncoding::Flat(f) if f.compression.is_none()));
             (indices_plain && bytes_plain).then_some(stored)
         }
+        ArrayEncoding::List(list) => {
+            legacy_array_encoding_uncompressed_bound(list.offsets.as_deref()?, stored, page_rows)
+        }
+        ArrayEncoding::FixedSizeList(fsl) => legacy_array_encoding_uncompressed_bound(
+            fsl.items.as_deref()?,
+            stored,
+            page_rows.saturating_mul(u64::from(fsl.dimension.max(1))),
+        ),
+        ArrayEncoding::FixedSizeBinary(fsb) => {
+            legacy_array_encoding_uncompressed_bound(fsb.bytes.as_deref()?, stored, page_rows)
+        }
+        ArrayEncoding::Bitpacked(bp) if bp.uncompressed_bits_per_value > 0 => {
+            let width = bp.uncompressed_bits_per_value.div_ceil(8).max(1);
+            Some(stored.max(page_rows.saturating_mul(width)))
+        }
+        ArrayEncoding::BitpackedForNonNeg(bp) if bp.uncompressed_bits_per_value > 0 => {
+            let width = bp.uncompressed_bits_per_value.div_ceil(8).max(1);
+            Some(stored.max(page_rows.saturating_mul(width)))
+        }
+        ArrayEncoding::Struct(_) => Some(stored),
         ArrayEncoding::Fsst(fsst) => {
-            let inner = legacy_array_encoding_uncompressed_bound(fsst.binary.as_deref()?, stored)?;
+            let inner = legacy_array_encoding_uncompressed_bound(
+                fsst.binary.as_deref()?,
+                stored,
+                page_rows,
+            )?;
             Some(inner.saturating_mul(8))
         }
         ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
             Nullability::NoNulls(nn) => {
-                legacy_array_encoding_uncompressed_bound(nn.values.as_deref()?, stored)
+                legacy_array_encoding_uncompressed_bound(nn.values.as_deref()?, stored, page_rows)
             }
             Nullability::SomeNulls(sn) => {
-                legacy_array_encoding_uncompressed_bound(sn.values.as_deref()?, stored)
+                legacy_array_encoding_uncompressed_bound(sn.values.as_deref()?, stored, page_rows)
             }
             Nullability::AllNulls(_) => Some(0),
         },
@@ -225,7 +250,9 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
         .iter()
         .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
     match &page.encoding {
-        PageEncoding::Legacy(enc) => legacy_array_encoding_uncompressed_bound(enc, stored),
+        PageEncoding::Legacy(enc) => {
+            legacy_array_encoding_uncompressed_bound(enc, stored, page.num_rows)
+        }
         PageEncoding::Structural(layout) => match layout.layout.as_ref()? {
             Layout::ConstantLayout(constant) => {
                 let items = page

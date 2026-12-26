@@ -878,6 +878,29 @@ impl InvertedIndexBuilder {
                     let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
                         || self.params.memory_limit_mb.is_some()
                         || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+                    let stream_budget_bytes =
+                        base_stream_budget_bytes.saturating_sub(other_live_resident_bytes as u64);
+                    let (stream_dest_store, applied_stream_write_buffer) = {
+                        let explicit = self.params.memory_limit_mb.map(|_| {
+                            let limit = stream_budget_bytes.max(1);
+                            (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
+                        });
+                        let requested = match (policy.write_buffer_bytes, explicit) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        if let Some(bytes) = requested {
+                            match dest_store.with_write_buffer_size(bytes.max(1)) {
+                                Ok(bounded) => (bounded, Some(bytes.max(1))),
+                                Err(Error::NotSupported { .. }) => (dest_store.clone(), None),
+                                Err(err) => return Err(err),
+                            }
+                        } else {
+                            (dest_store.clone(), None)
+                        }
+                    };
                     let format_matches = partition.format_version().ok()
                         == Some(self.format_version)
                         && partition.inverted_list.block_size() == self.params.block_size
@@ -963,41 +986,29 @@ impl InvertedIndexBuilder {
                                                 field.data_type(),
                                             )?)
                                         });
-                                    let refresh_batch_bytes = match fixed_extra_row_bytes {
-                                        Some(extra) => batch_rows.saturating_mul(
-                                            doc_row_bytes.saturating_mul(2).saturating_add(extra),
-                                        ),
-                                        None => {
-                                            batch_rows.saturating_mul(doc_row_bytes).saturating_add(
-                                                usize::try_from(
-                                                    cov_budget
-                                                        .unwrap_or(POSTING_BATCH_BYTES as u64),
-                                                )
-                                                .unwrap_or(usize::MAX),
-                                            )
-                                        }
+                                    let Some(extra) = fixed_extra_row_bytes else {
+                                        return Err(Error::backpressure(format!(
+                                            "FTS unchanged partition {old_id} covering refresh \
+                                             contains variable-width dataset covering columns \
+                                             whose gather size cannot be bounded under strict \
+                                             memory budget of {budget_usize} bytes"
+                                        )));
                                     };
+                                    let refresh_batch_bytes = batch_rows.saturating_mul(
+                                        doc_row_bytes.saturating_mul(2).saturating_add(extra),
+                                    );
                                     let surviving_docs = reader.num_rows() as u64;
                                     let base_doc_bytes =
                                         file_sizes.get(&src_path).copied().unwrap_or(0).max(
                                             surviving_docs.saturating_mul(doc_row_bytes as u64),
                                         );
-                                    let doc_upload = match fixed_extra_row_bytes {
-                                        Some(extra) => index_file_write_upload_bound_bytes(
-                                            dest_store.as_ref(),
-                                            Some(base_doc_bytes.saturating_add(
-                                                surviving_docs.saturating_mul(extra as u64),
-                                            )),
-                                        ),
-                                        None => {
-                                            index_file_write_unknown_covering_upload_bound_bytes(
-                                                dest_store.as_ref(),
-                                                base_doc_bytes,
-                                            )
-                                        }
-                                    };
-                                    let doc_writer_retained = policy
-                                        .write_buffer_bytes
+                                    let doc_upload = index_file_write_upload_bound_bytes(
+                                        stream_dest_store.as_ref(),
+                                        Some(base_doc_bytes.saturating_add(
+                                            surviving_docs.saturating_mul(extra as u64),
+                                        )),
+                                    );
+                                    let doc_writer_retained = applied_stream_write_buffer
                                         .and_then(|b| usize::try_from(b).ok())
                                         .unwrap_or_else(|| {
                                             full_schema.fields.len().saturating_mul(8 << 20)
@@ -1047,7 +1058,7 @@ impl InvertedIndexBuilder {
                             // Unchanged postings can be copied. Covering values are
                             // gathered against the pinned merge snapshot.
                             if suffix == DOCS_FILE
-                                && let Some(columns) = document_columns(dest_store.as_ref())
+                                && let Some(columns) = document_columns(stream_dest_store.as_ref())
                             {
                                 let reader =
                                     source_store.open_index_file(&doc_file_path(old_id)).await?;
@@ -1056,7 +1067,7 @@ impl InvertedIndexBuilder {
                                         reader.as_ref(),
                                         partition.docs.identity_column(),
                                         columns,
-                                        dest_store.as_ref(),
+                                        stream_dest_store.as_ref(),
                                         &doc_file_path(new_id),
                                     )
                                     .await?,
@@ -1139,29 +1150,6 @@ impl InvertedIndexBuilder {
                                  exceeds strict memory budget of {base_stream_budget_bytes} bytes"
                             )));
                         }
-                        let stream_budget_bytes = base_stream_budget_bytes
-                            .saturating_sub(other_live_resident_bytes as u64);
-                        let (stream_dest_store, applied_stream_write_buffer) = {
-                            let explicit = self.params.memory_limit_mb.map(|_| {
-                                let limit = stream_budget_bytes.max(1);
-                                (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
-                            });
-                            let requested = match (policy.write_buffer_bytes, explicit) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (Some(a), None) => Some(a),
-                                (None, Some(b)) => Some(b),
-                                (None, None) => None,
-                            };
-                            if let Some(bytes) = requested {
-                                match dest_store.with_write_buffer_size(bytes.max(1)) {
-                                    Ok(bounded) => (bounded, Some(bytes.max(1))),
-                                    Err(Error::NotSupported { .. }) => (dest_store.clone(), None),
-                                    Err(err) => return Err(err),
-                                }
-                            } else {
-                                (dest_store.clone(), None)
-                            }
-                        };
                         if let Some(rewritten_files) = partition
                             .stream_filter_rewrite_to_with_budget(
                                 stream_dest_store.as_ref(),
@@ -4756,9 +4744,10 @@ pub(super) fn estimate_doc_write_batch_bytes(
                     .saturating_mul(2)
                     .saturating_add(extra_per_row),
             ),
-            None => batch_rows.saturating_mul(doc_row_bytes).saturating_add(
-                usize::try_from(budget.unwrap_or(POSTING_BATCH_BYTES as u64)).unwrap_or(usize::MAX),
-            ),
+            // Dataset covering gathers (`FtsDocumentColumns::append`) have no
+            // per-row byte cap on variable-width columns; fail closed under
+            // strict memory accounting.
+            None => usize::MAX,
         }
     } else {
         docs.len().min(65_536).saturating_mul(doc_row_bytes)
