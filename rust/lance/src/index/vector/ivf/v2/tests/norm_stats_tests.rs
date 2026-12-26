@@ -843,7 +843,7 @@ async fn test_norm_stats_four_way_cache_reconstruction_parity() {
     );
     assert!(cold_idx.is_certified_unit_norm_dot());
 
-    let dists: Vec<f32> = (0..256).map(|i| 0.2 + (i as f32) * 0.003).collect();
+    let dists: Vec<f32> = (0..256).map(|i| 0.2 + (i as f32) * 0.0018).collect();
     let make_query = || Query {
         column: "vector".to_string(),
         key: Arc::new(Float32Array::from(vec![1.0_f32, 0.0])),
@@ -888,8 +888,20 @@ async fn test_norm_stats_four_way_cache_reconstruction_parity() {
             .with_mean_centroid_sim(expected_stats.as_ref().and_then(|s| s.mean_centroid_sim)),
     )
     .unwrap();
-    // Must use exact r_bar-adjusted L2-equivalent budget (> r=1.0 budget 20, < shipped Dot 144).
-    assert!(expected_budget > 20 && expected_budget < 144);
+    let r1_budget = crate::dataset::retrieval::compute_auto_probe_nprobes_with_geometry(
+        &make_query(),
+        &dists,
+        DistanceType::Dot,
+        None,
+        crate::dataset::retrieval::AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0)),
+    )
+    .unwrap();
+    // Must use exact r_bar-adjusted L2-equivalent budget strictly above both the k=10 floor (24)
+    // and the r=1.0 budget, while remaining below shipped Dot (144).
+    assert!(
+        r1_budget > 24 && expected_budget > r1_budget && expected_budget < 144,
+        "expected 24 < r1_budget ({r1_budget}) < expected_budget ({expected_budget}) < 144"
+    );
     for (label, b) in budgets {
         assert_eq!(b, expected_budget, "{label}: budget mismatch");
     }

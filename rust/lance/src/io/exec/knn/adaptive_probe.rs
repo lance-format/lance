@@ -60,6 +60,11 @@ const PROFILE_ENDPOINTS: [usize; 8] = [
     PREVIOUS_CALIBRATED_K,
     LAST_CALIBRATED_K,
 ];
+/// Monotone initial probe floor for certified unit-norm `Dot` segments across
+/// `PROFILE_ENDPOINTS`. Chosen so both default (`effort = 0.5`) and scaled
+/// (`0.1` / `0.25`) floor budgets are non-decreasing across endpoints while
+/// staying well below shipped `Dot` defaults and within `Cosine` caps.
+const UNIT_NORM_DOT_MIN_INITIAL_NPROBES: [usize; 8] = [16, 24, 32, 40, 44, 48, 104, 738];
 const MARGIN_ENV: &str = "LANCE_AUTO_PROBE_MARGIN";
 const MIN_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MIN_INITIAL_NPROBES";
 const MAX_INITIAL_NPROBES_ENV: &str = "LANCE_AUTO_MAX_INITIAL_NPROBES";
@@ -350,12 +355,19 @@ impl AutoProbePolicy {
             && allow_unit_norm_dot
             && let Some(mean_centroid_sim) = geometry.validated_unit_norm_dot_centroid_sim()
         {
-            let Some(cosine) = read_config(query, DistanceType::Cosine)? else {
+            let Some(mut cosine) = read_config(query, DistanceType::Cosine)? else {
                 return Ok(Self::Fixed);
             };
             let Some(fallback_dot) = read_config(query, DistanceType::Dot)? else {
                 return Ok(Self::Fixed);
             };
+            let bucket = PROFILE_ENDPOINTS
+                .partition_point(|&k| k < query.k)
+                .min(PROFILE_ENDPOINTS.len() - 1);
+            cosine.min_initial_nprobes = cosine
+                .min_initial_nprobes
+                .max(UNIT_NORM_DOT_MIN_INITIAL_NPROBES[bucket])
+                .min(cosine.max_initial_nprobes.unwrap_or(usize::MAX));
             return Ok(Self::AdaptiveUnitNormDot {
                 cosine,
                 fallback_dot,
@@ -484,6 +496,13 @@ pub(super) struct FilteredProbeBudget {
     demand: f64,
     lower: (usize, AutoProbePolicy),
     upper: (usize, AutoProbePolicy),
+    /// For certified unit-norm `Dot` segments (`Some((upper_idx, mean_centroid_sim))`),
+    /// `apply` evaluates the running cumulative-max envelope across `0..=upper_idx`
+    /// when `unit_norm_dot_query_valid` holds so crossing an interval boundary
+    /// under non-default `search_effort` or explicit `maximum_nprobes` caps can
+    /// never decrease the budget. Queries that hit runtime fallback evaluate the
+    /// exact adjacent `(lower, upper)` pair to match shipped `Dot` bit-for-bit.
+    monotone_unit_norm_dot: Option<(usize, f64)>,
 }
 
 impl FilteredProbeBudget {
@@ -573,10 +592,17 @@ impl FilteredProbeBudget {
             )?;
             Ok::<_, DataFusionError>((profile_query.k, policy))
         };
+        let lower = policy_at(upper - 1)?;
+        let upper_endpoint = policy_at(upper)?;
+        let monotone_unit_norm_dot = (metric == DistanceType::Dot)
+            .then(|| geometry.validated_unit_norm_dot_centroid_sim())
+            .flatten()
+            .map(|mean_centroid_sim| (upper, mean_centroid_sim));
         Ok(Some(Self {
             demand,
-            lower: policy_at(upper - 1)?,
-            upper: policy_at(upper)?,
+            lower,
+            upper: upper_endpoint,
+            monotone_unit_norm_dot,
         }))
     }
 
@@ -590,7 +616,32 @@ impl FilteredProbeBudget {
             policy.apply(&mut profile_query, distances, metric);
             profile_query.minimum_nprobes
         };
-        let lower = budget_of(self.lower);
+        let mut lower = budget_of(self.lower);
+        if let Some((upper_idx, mean_centroid_sim)) = self.monotone_unit_norm_dot
+            && unit_norm_dot_query_valid(query, distances)
+        {
+            for (bucket, &k) in PROFILE_ENDPOINTS.iter().enumerate().take(upper_idx - 1) {
+                let mut profile_query = query.clone();
+                profile_query.k = k;
+                profile_query.minimum_nprobes = 1;
+                if let Ok(Some(mut cosine)) =
+                    AutoProbeConfig::parse(&profile_query, DistanceType::Cosine, None, None, None)
+                    && let Ok(Some(fallback_dot)) =
+                        AutoProbeConfig::parse(&profile_query, DistanceType::Dot, None, None, None)
+                {
+                    cosine.min_initial_nprobes = cosine
+                        .min_initial_nprobes
+                        .max(UNIT_NORM_DOT_MIN_INITIAL_NPROBES[bucket])
+                        .min(cosine.max_initial_nprobes.unwrap_or(usize::MAX));
+                    let policy = AutoProbePolicy::AdaptiveUnitNormDot {
+                        cosine,
+                        fallback_dot,
+                        mean_centroid_sim,
+                    };
+                    lower = lower.max(budget_of((k, policy)));
+                }
+            }
+        }
         // Neighboring profiles can cross for a single query.
         let upper = budget_of(self.upper).max(lower);
         let budget = interpolate_budget(
@@ -1004,6 +1055,22 @@ fn query_l2_norm(key: &dyn Array) -> Option<f64> {
     };
     let norm = norm_sq.sqrt();
     (norm.is_finite() && norm > 0.0).then_some(norm)
+}
+
+/// Return whether `query` and `distances` satisfy the runtime validity
+/// preconditions for certified unit-norm `Dot` alignment (positive finite
+/// float query norm and `|dot_0| <= ||q|| * 1.01` when `distances[0]` is finite).
+fn unit_norm_dot_query_valid(query: &Query, distances: &[f32]) -> bool {
+    let Some(q_norm) = query_l2_norm(query.key.as_ref()) else {
+        return false;
+    };
+    match distances.first().copied() {
+        Some(nearest) if nearest.is_finite() => {
+            let dot_0 = 1.0 - f64::from(nearest);
+            dot_0.abs() <= q_norm * 1.01
+        }
+        _ => true,
+    }
 }
 
 /// Apply `Cosine`-aligned adaptive probing on a certified unit-norm `Dot`
@@ -2610,8 +2677,8 @@ mod tests {
         let budget =
             compute_auto_probe_nprobes_with_geometry(&q, &distances, DistanceType::Dot, None, geom)
                 .unwrap();
-        // dot_0 = 1.0003 <= 1.01, r = 1.0 => scale = (1.0 - 1.0003).max(0.0) = 0.0 -> Cosine floor (8).
-        assert_eq!(budget, 8);
+        // dot_0 = 1.0003 <= 1.01, r = 1.0 => scale = (1.0 - 1.0003).max(0.0) = 0.0 -> unit-norm Dot floor (24).
+        assert_eq!(budget, UNIT_NORM_DOT_MIN_INITIAL_NPROBES[1]);
 
         // Exact q -> lambda*q scale invariance across lambda in {0.1, 1.0, 10.0, 100.0},
         // matching Cosine's exact squared-L2 budget on unnormalized L2 centroids of radius r_bar
@@ -2659,6 +2726,13 @@ mod tests {
                 "{name}: fixture must distinguish Cosine L2-centroid budget from shipped Dot"
             );
 
+            let expected_unit_norm_dot = expected_cos.max(UNIT_NORM_DOT_MIN_INITIAL_NPROBES[1]);
+            if name == "positive_cos_r060" {
+                assert!(
+                    expected_cos > UNIT_NORM_DOT_MIN_INITIAL_NPROBES[1],
+                    "{name}: must exercise above-floor scale invariance"
+                );
+            }
             let geom_r = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(r_bar));
             for &lambda in &[0.1_f32, 1.0, 10.0, 100.0] {
                 let mut q_scaled = query();
@@ -2677,8 +2751,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    got, expected_cos,
-                    "{name}: certified unit-norm Dot at lambda={lambda} must match Cosine L2-centroid budget"
+                    got, expected_unit_norm_dot,
+                    "{name}: certified unit-norm Dot at lambda={lambda} must match floor-adjusted Cosine L2-centroid budget"
                 );
             }
         }
@@ -2872,25 +2946,48 @@ mod tests {
             AutoProbePolicy::AdaptiveUnitNormDot { .. }
         ));
 
-        let cos_vals: Vec<f64> = (0..256).map(|i| 0.80 - (i as f64) * 0.005).collect();
-        let cos_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
-        let expected_cos =
-            compute_auto_probe_nprobes(&batch_q, &cos_dists, DistanceType::Cosine, None).unwrap();
+        // Floor-clamped fixture (expected_cos = 12 < 24) and above-floor fixture
+        // (expected_cos > 24 && < 77) that genuinely distinguishes per-slice norms.
+        for (fixture, step) in [("floor_clamped", 0.005_f64), ("above_floor", 0.0018_f64)] {
+            let cos_vals: Vec<f64> = (0..256).map(|i| 0.80 - (i as f64) * step).collect();
+            let cos_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - c) as f32).collect();
+            let expected_cos =
+                compute_auto_probe_nprobes(&batch_q, &cos_dists, DistanceType::Cosine, None)
+                    .unwrap();
+            let expected = expected_cos.max(UNIT_NORM_DOT_MIN_INITIAL_NPROBES[1]);
+            if fixture == "above_floor" {
+                assert!(
+                    expected_cos > UNIT_NORM_DOT_MIN_INITIAL_NPROBES[1] && expected_cos < 77,
+                    "above_floor batch fixture must sit strictly between floor and cap, got {expected_cos}"
+                );
+            }
 
-        for (qi, &norm) in [0.5_f64, 10.0_f64].iter().enumerate() {
-            let mut single = batch_q.clone();
-            single.key = Arc::new(batch_key.slice(qi * dim, dim));
-            let dot_dists: Vec<f32> = cos_vals.iter().map(|&c| (1.0 - norm * c) as f32).collect();
-            policy.apply(&mut single, &dot_dists, DistanceType::Dot);
-            assert_eq!(
-                single.minimum_nprobes, expected_cos,
-                "batch slice {qi} (||q||={norm}) must use its own sliced norm, not batch norm"
-            );
+            for (qi, &norm) in [0.5_f64, 10.0_f64].iter().enumerate() {
+                let mut single = batch_q.clone();
+                single.key = Arc::new(batch_key.slice(qi * dim, dim));
+                let dot_dists: Vec<f32> =
+                    cos_vals.iter().map(|&c| (1.0 - norm * c) as f32).collect();
+                policy.apply(&mut single, &dot_dists, DistanceType::Dot);
+                assert_eq!(
+                    single.minimum_nprobes, expected,
+                    "{fixture}: batch slice {qi} (||q||={norm}) must use its own sliced norm"
+                );
+                if fixture == "above_floor" {
+                    // Applying the other slice's norm to these dot distances must yield a different budget.
+                    let mut wrong_norm = batch_q.clone();
+                    wrong_norm.key = Arc::new(batch_key.slice((1 - qi) * dim, dim));
+                    policy.apply(&mut wrong_norm, &dot_dists, DistanceType::Dot);
+                    assert_ne!(
+                        wrong_norm.minimum_nprobes, expected,
+                        "{fixture}: wrong slice norm must be distinguishable from slice {qi}"
+                    );
+                }
+            }
         }
     }
 
     #[rstest]
-    #[case::no_overrides(None, None, None, 20)]
+    #[case::no_overrides(None, None, None, 24)]
     #[case::min_100_above_cosine_cap(None, Some("100"), None, 100)]
     #[case::margin_dot_default(Some("0.055"), None, None, 144)]
     #[case::min_dot_default(None, Some("144"), None, 144)]
@@ -3134,5 +3231,261 @@ mod tests {
             "1.6M vector count gives demand=16,000 between k=10k (447) and k=100k (958), got {}",
             q_vec.minimum_nprobes
         );
+    }
+
+    #[test]
+    fn test_unit_norm_dot_min_initial_nprobes_buckets_and_large_k_extrapolation() {
+        // Separated distances so the floor determines the initial budget at every endpoint.
+        let sep_dists: Vec<f32> = (0..4096)
+            .map(|i| {
+                if i == 0 {
+                    0.0
+                } else {
+                    0.5 + (i as f32) * 0.001
+                }
+            })
+            .collect();
+        let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0));
+        let cosine_caps = [50, 77, 106, 156, 192, 248, 447, 958];
+        let dot_mins = [56, 144, 200, 211, 244, 279, 517, 1_009];
+
+        let mut prev_floor = 0;
+        for (idx, (&k, &expected_floor)) in PROFILE_ENDPOINTS
+            .iter()
+            .zip(UNIT_NORM_DOT_MIN_INITIAL_NPROBES.iter())
+            .enumerate()
+        {
+            assert!(expected_floor >= prev_floor, "floors must be monotone");
+            assert!(
+                expected_floor <= cosine_caps[idx],
+                "floor {expected_floor} exceeds cosine cap {} at k={k}",
+                cosine_caps[idx]
+            );
+            assert!(
+                expected_floor < dot_mins[idx],
+                "floor {expected_floor} must remain below shipped Dot min {} at k={k}",
+                dot_mins[idx]
+            );
+            prev_floor = expected_floor;
+
+            let mut q = query();
+            q.k = k;
+            let got = compute_auto_probe_nprobes_with_geometry(
+                &q,
+                &sep_dists,
+                DistanceType::Dot,
+                None,
+                geom,
+            )
+            .unwrap();
+            assert_eq!(got, expected_floor, "bucket floor mismatch at k={k}");
+        }
+
+        // k > 100_000 extrapolation remains identical to Cosine (>= 738).
+        let mut q_large = query();
+        q_large.k = 200_000;
+        let got_large = compute_auto_probe_nprobes_with_geometry(
+            &q_large,
+            &sep_dists,
+            DistanceType::Dot,
+            None,
+            geom,
+        )
+        .unwrap();
+        let expected_cos_large =
+            compute_auto_probe_nprobes(&q_large, &sep_dists, DistanceType::Cosine, None).unwrap();
+        assert_eq!(got_large, expected_cos_large);
+        assert!(got_large > UNIT_NORM_DOT_MIN_INITIAL_NPROBES[7]);
+
+        // Unrelated metrics are untouched at k=10 (Cosine floor remains 8).
+        let mut q10 = query();
+        q10.k = 10;
+        assert_eq!(
+            compute_auto_probe_nprobes(&q10, &sep_dists, DistanceType::Cosine, None).unwrap(),
+            8
+        );
+        assert_eq!(
+            compute_auto_probe_nprobes(&q10, &sep_dists, DistanceType::Dot, None).unwrap(),
+            144
+        );
+    }
+
+    #[test]
+    fn test_unit_norm_dot_filtered_monotonicity_across_all_boundaries_efforts_and_caps() {
+        let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(1.0));
+        let sep_dists: Vec<f32> = (0..2048)
+            .map(|i| {
+                if i == 0 {
+                    0.0
+                } else {
+                    0.8 + (i as f32) * 0.001
+                }
+            })
+            .collect();
+
+        // Exact Gate 1 R1 counterexample: k=10, effort=0.25, r=1.0, crossing demand=200
+        // (allowed=50_000 -> 49_000 out of 1_000_000 rows) must never decrease.
+        let mut q_ce = query();
+        q_ce.k = 10;
+        q_ce.search_effort = 0.25;
+        let b_50k = compute_auto_probe_nprobes_with_geometry(
+            &q_ce,
+            &sep_dists,
+            DistanceType::Dot,
+            Some(selective_filter(1_000_000, 50_000)),
+            geom,
+        )
+        .unwrap();
+        let b_49k = compute_auto_probe_nprobes_with_geometry(
+            &q_ce,
+            &sep_dists,
+            DistanceType::Dot,
+            Some(selective_filter(1_000_000, 49_000)),
+            geom,
+        )
+        .unwrap();
+        assert_eq!(b_50k, 17);
+        assert!(
+            b_49k >= b_50k,
+            "crossing demand=200 decreased filtered budget: {b_50k} -> {b_49k}"
+        );
+
+        // Exhaustive sweep across all endpoint boundaries, non-default efforts, explicit caps,
+        // and three distance regimes (floor-bound, interior, cap-bound).
+        let interior_dists: Vec<f32> = (0..2048).map(|i| 0.2 + (i as f32) * 0.0012).collect();
+        let cap_dists = vec![0.2_f32; 2048];
+        let allowed_counts: &[u64] = &[
+            900_000, 500_000, 200_000, 100_000, 99_000, 50_000, 49_000, 20_000, 19_500, 10_000,
+            9_900, 2_000, 1_000, 990, 200, 100, 50,
+        ];
+
+        for (regime, dists) in [
+            ("floor", sep_dists.as_slice()),
+            ("interior", interior_dists.as_slice()),
+            ("cap", cap_dists.as_slice()),
+        ] {
+            for max_np in [
+                None,
+                Some(16),
+                Some(32),
+                Some(40),
+                Some(64),
+                Some(128),
+                Some(300),
+            ] {
+                for effort in [0.0, 0.05, 0.1, 0.25, 0.35, 0.5, 0.75, 1.0] {
+                    let mut q = query();
+                    q.k = 10;
+                    q.search_effort = effort;
+                    q.maximum_nprobes = max_np;
+
+                    let mut prev = compute_auto_probe_nprobes_with_geometry(
+                        &q,
+                        dists,
+                        DistanceType::Dot,
+                        None,
+                        geom,
+                    )
+                    .unwrap();
+                    let upper = dists.len().min(max_np.unwrap_or(dists.len()));
+                    assert!(prev <= upper);
+
+                    for &allowed in allowed_counts {
+                        let got = compute_auto_probe_nprobes_with_geometry(
+                            &q,
+                            dists,
+                            DistanceType::Dot,
+                            Some(selective_filter(1_000_000, allowed)),
+                            geom,
+                        )
+                        .unwrap();
+                        assert!(
+                            got >= prev,
+                            "non-monotone filtered budget: regime={regime} max_np={max_np:?} effort={effort} allowed={allowed} prev={prev} got={got}"
+                        );
+                        assert!(
+                            got <= upper,
+                            "exceeded cap: regime={regime} max_np={max_np:?} effort={effort} allowed={allowed} got={got} upper={upper}"
+                        );
+                        prev = got;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_unit_norm_dot_filtered_runtime_fallback_matches_shipped_dot_bit_for_bit() {
+        let geom = AutoProbeGeometry::new(true).with_mean_centroid_sim(Some(0.75));
+        let dists: Vec<f32> = (0..2048).map(|i| 0.2 + (i as f32) * 0.0015).collect();
+        let oob_dists: Vec<f32> = (0..2048).map(|i| -0.7856 + (i as f32) * 0.005).collect();
+
+        for effort in [0.1, 0.25, 0.5, 0.75] {
+            for max_np in [None, Some(40), Some(400)] {
+                for allowed in [50_000_u64, 20_000, 10_000, 1_000] {
+                    let filter = Some(selective_filter(1_000_000, allowed));
+                    let mut base_q = query();
+                    base_q.k = 10;
+                    base_q.search_effort = effort;
+                    base_q.maximum_nprobes = max_np;
+
+                    // Zero-norm, NaN-norm, and UInt8 fallback queries
+                    for (label, key) in [
+                        (
+                            "zero",
+                            Arc::new(Float32Array::from(vec![0.0_f32, 0.0]))
+                                as arrow_array::ArrayRef,
+                        ),
+                        (
+                            "nan",
+                            Arc::new(Float32Array::from(vec![f32::NAN, 1.0]))
+                                as arrow_array::ArrayRef,
+                        ),
+                        (
+                            "u8",
+                            Arc::new(arrow_array::UInt8Array::from(vec![1u8, 0]))
+                                as arrow_array::ArrayRef,
+                        ),
+                    ] {
+                        let mut q = base_q.clone();
+                        q.key = key;
+                        let shipped =
+                            compute_auto_probe_nprobes(&q, &dists, DistanceType::Dot, filter)
+                                .unwrap();
+                        let got = compute_auto_probe_nprobes_with_geometry(
+                            &q,
+                            &dists,
+                            DistanceType::Dot,
+                            filter,
+                            geom,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            got, shipped,
+                            "filtered runtime fallback mismatch ({label}) effort={effort} max_np={max_np:?} allowed={allowed}"
+                        );
+                    }
+
+                    // Out-of-bounds |dot_0| > ||q|| * 1.01 fallback query
+                    let mut q_oob = base_q.clone();
+                    q_oob.key = Arc::new(Float32Array::from(vec![0.5_f32, 0.8660254]));
+                    let shipped_oob =
+                        compute_auto_probe_nprobes(&q_oob, &oob_dists, DistanceType::Dot, filter)
+                            .unwrap();
+                    let got_oob = compute_auto_probe_nprobes_with_geometry(
+                        &q_oob,
+                        &oob_dists,
+                        DistanceType::Dot,
+                        filter,
+                        geom,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        got_oob, shipped_oob,
+                        "filtered OOB fallback mismatch effort={effort} max_np={max_np:?} allowed={allowed}"
+                    );
+                }
+            }
+        }
     }
 }
