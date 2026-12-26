@@ -20,7 +20,6 @@ use std::{
     collections::{BinaryHeap, HashMap},
     fmt::Debug,
     future::Future,
-    ops::Range,
     pin::Pin,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -30,15 +29,18 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
 use bytes::Bytes;
 use lance_core::{Error, Result};
+#[cfg(test)]
+use std::ops::Range;
 
 use super::{
-    BACKPRESSURE_DEBOUNCE, BACKPRESSURE_MIN, IoStats, SCHEDULER_STATE_EVENT_TARGET,
+    BACKPRESSURE_DEBOUNCE, BACKPRESSURE_MIN, IoStats, ReadBatch, SCHEDULER_STATE_EVENT_TARGET,
     SchedulerStateEvent, emit_scheduler_state_event,
 };
 
-type RunFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<Bytes>> + Send>> + Send>;
+type RunFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<ReadBatch>> + Send>> + Send>;
 
 /// The state of an I/O task
 ///
@@ -62,11 +64,11 @@ enum TaskState {
     },
     Running {
         backpressure_reservation: BackpressureReservation,
-        inner: Pin<Box<dyn Future<Output = Result<Bytes>> + Send>>,
+        inner: Pin<Box<dyn Future<Output = Result<ReadBatch>> + Send>>,
     },
     Finished {
         backpressure_reservation: BackpressureReservation,
-        data: Result<Bytes>,
+        data: Result<ReadBatch>,
     },
 }
 
@@ -221,7 +223,7 @@ impl IoTask {
         }
     }
 
-    fn consume(self) -> Result<(Result<Bytes>, BackpressureReservation)> {
+    fn consume(self) -> Result<(Result<ReadBatch>, BackpressureReservation)> {
         let TaskState::Finished {
             data,
             backpressure_reservation,
@@ -584,6 +586,17 @@ impl IoQueue {
         f()
     }
 
+    #[cfg(test)]
+    pub(super) fn backpressure_counts(&self) -> (i64, i64, u64) {
+        let state = self.state.lock().unwrap();
+        let bp = state.backpressure_throttle.state();
+        (
+            bp.bytes_available,
+            bp.max_bytes as i64,
+            bp.priorities_in_flight,
+        )
+    }
+
     fn push(&self, mut task: IoTask, mut state: MutexGuard<IoQueueState>) -> Result<()> {
         let task_id = task.id;
         let maybe_reservation = if task.bypass_backpressure {
@@ -615,6 +628,7 @@ impl IoQueue {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn submit(
         self: Arc<Self>,
         range: Range<u64>,
@@ -622,9 +636,24 @@ impl IoQueue {
         run_fn: RunFn,
         bypass_backpressure: bool,
     ) -> Result<TaskHandle> {
+        self.submit_batch(
+            range.end - range.start,
+            priority,
+            run_fn,
+            bypass_backpressure,
+        )
+    }
+
+    pub(super) fn submit_batch(
+        self: Arc<Self>,
+        num_bytes: u64,
+        priority: u128,
+        run_fn: RunFn,
+        bypass_backpressure: bool,
+    ) -> Result<TaskHandle> {
         log::trace!(
-            "Submitting I/O task with range {:?}, priority {:?}",
-            range,
+            "Submitting I/O task with {} bytes, priority {:?}",
+            num_bytes,
             priority
         );
         let mut state = self.state.lock().unwrap();
@@ -633,7 +662,7 @@ impl IoQueue {
 
         let task = IoTask {
             id: task_id,
-            num_bytes: range.end - range.start,
+            num_bytes,
             priority,
             bypass_backpressure,
             state: TaskState::Initial {
@@ -688,7 +717,7 @@ impl IoQueue {
         result
     }
 
-    fn poll(&self, task_id: u64, cx: &mut Context<'_>) -> Poll<Result<Bytes>> {
+    fn poll(&self, task_id: u64, cx: &mut Context<'_>) -> Poll<Result<ReadBatch>> {
         let mut state = self.state.lock().unwrap();
         let Some(task) = state.tasks.get_mut(&task_id) else {
             // This should never happen and indicates a bug
@@ -750,7 +779,7 @@ pub(super) struct TaskHandle {
 }
 
 impl Future for TaskHandle {
-    type Output = Result<Bytes>;
+    type Output = Result<ReadBatch>;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.queue.poll(self.task_id, cx)
     }
@@ -782,7 +811,7 @@ mod tests {
             |prio: u128, rx: oneshot::Receiver<Bytes>, order: Arc<Mutex<Vec<u128>>>| -> RunFn {
                 Box::new(move || {
                     order.lock().unwrap().push(prio);
-                    Box::pin(async move { Ok(rx.await.unwrap()) })
+                    Box::pin(async move { Ok(smallvec::smallvec![rx.await.unwrap()]) })
                 })
             };
 
@@ -885,7 +914,7 @@ mod tests {
             |prio: u128, rx: oneshot::Receiver<Bytes>, order: Arc<Mutex<Vec<u128>>>| -> RunFn {
                 Box::new(move || {
                     order.lock().unwrap().push(prio);
-                    Box::pin(async move { Ok(rx.await.unwrap()) })
+                    Box::pin(async move { Ok(smallvec::smallvec![rx.await.unwrap()]) })
                 })
             };
 
@@ -927,7 +956,7 @@ mod tests {
             |prio: u128, rx: oneshot::Receiver<Bytes>, order: Arc<Mutex<Vec<u128>>>| -> RunFn {
                 Box::new(move || {
                     order.lock().unwrap().push(prio);
-                    Box::pin(async move { Ok(rx.await.unwrap()) })
+                    Box::pin(async move { Ok(smallvec::smallvec![rx.await.unwrap()]) })
                 })
             };
 

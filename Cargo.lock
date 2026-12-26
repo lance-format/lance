@@ -5283,6 +5283,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serial_test",
+ "smallvec",
  "tempfile",
  "test-log",
  "thiserror 2.0.18",

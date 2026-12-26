@@ -935,6 +935,70 @@ impl Reader for PermitGuardedReader {
         .boxed()
     }
 
+    fn max_batched_ranges(&self) -> usize {
+        self.inner.max_batched_ranges()
+    }
+
+    fn max_batched_read_bytes(&self) -> u64 {
+        self.inner.max_batched_read_bytes()
+    }
+
+    fn get_ranges_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_ranges_u64(ranges);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_ranges_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_ranges_after_sync_miss_u64(ranges);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_ranges_with_stats_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self.inner.get_ranges_with_stats_u64(ranges, stats);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
+    fn get_ranges_with_stats_after_sync_miss_u64(
+        &self,
+        ranges: Vec<Range<u64>>,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+        let permit = Arc::clone(&self.permit);
+        let fut = self
+            .inner
+            .get_ranges_with_stats_after_sync_miss_u64(ranges, stats);
+        async move {
+            let _permit = permit;
+            fut.await
+        }
+        .boxed()
+    }
+
     fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
         self.inner.get_all()
     }
@@ -5330,5 +5394,168 @@ mod tests {
             "short file_metadata_size_bytes hint must not regress open+read_global_buffer IOPs"
         );
         Ok(())
+    }
+
+    #[derive(Debug)]
+    struct BatchPermitProbe {
+        path: Path,
+        data: Bytes,
+        batches: std::sync::Mutex<Vec<Vec<Range<u64>>>>,
+        after_sync_batches: std::sync::Mutex<Vec<Vec<Range<u64>>>>,
+        stats_batches: std::sync::Mutex<Vec<Vec<Range<u64>>>>,
+        stats_after_sync_batches: std::sync::Mutex<Vec<Vec<Range<u64>>>>,
+    }
+
+    impl BatchPermitProbe {
+        fn slice_all(&self, ranges: &[Range<u64>]) -> lance_io::storage::Result<Vec<Bytes>> {
+            Ok(ranges
+                .iter()
+                .map(|range| self.data.slice(range.start as usize..range.end as usize))
+                .collect())
+        }
+    }
+
+    impl lance_core::deepsize::DeepSizeOf for BatchPermitProbe {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for BatchPermitProbe {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn max_batched_ranges(&self) -> usize {
+            4
+        }
+        fn max_batched_read_bytes(&self) -> u64 {
+            1024
+        }
+        fn size(&self) -> BoxFuture<'_, lance_io::storage::Result<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, lance_io::storage::Result<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(
+            &self,
+            range: Range<usize>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
+            self.get_range_u64(range.start as u64..range.end as u64)
+        }
+        fn get_range_u64(
+            &self,
+            range: Range<u64>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Bytes>> {
+            let bytes = self.data.slice(range.start as usize..range.end as usize);
+            Box::pin(async move { Ok(bytes) })
+        }
+        fn get_ranges_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.batches.lock().unwrap().push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.after_sync_batches.lock().unwrap().push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_with_stats_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.stats_batches.lock().unwrap().push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_ranges_with_stats_after_sync_miss_u64(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+        ) -> BoxFuture<'static, lance_io::storage::Result<Vec<Bytes>>> {
+            self.stats_after_sync_batches
+                .lock()
+                .unwrap()
+                .push(ranges.clone());
+            let result = self.slice_all(&ranges);
+            Box::pin(async move { result })
+        }
+        fn get_all(&self) -> BoxFuture<'_, lance_io::storage::Result<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    #[derive(Debug)]
+    struct BatchPermitStats;
+
+    impl lance_core::utils::io_stats::IoStatsRecorder for BatchPermitStats {
+        fn record_request(&self, _ranges: &[Range<u64>]) {}
+    }
+
+    #[tokio::test]
+    async fn permit_guarded_reader_forwards_batch_methods_and_keeps_permit() {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().unwrap();
+        let inner = Arc::new(BatchPermitProbe {
+            path: Path::from("guarded-batch"),
+            data: Bytes::from_static(b"0123456789abcdef"),
+            batches: std::sync::Mutex::default(),
+            after_sync_batches: std::sync::Mutex::default(),
+            stats_batches: std::sync::Mutex::default(),
+            stats_after_sync_batches: std::sync::Mutex::default(),
+        });
+        let guarded = PermitGuardedReader {
+            inner: inner.clone(),
+            permit: Arc::new(permit),
+        };
+        assert_eq!(guarded.max_batched_ranges(), 4);
+        assert_eq!(guarded.max_batched_read_bytes(), 1024);
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let bytes = guarded.get_ranges_u64(vec![0..2, 4..7]).await.unwrap();
+        assert_eq!(
+            bytes,
+            vec![Bytes::from_static(b"01"), Bytes::from_static(b"456")]
+        );
+        assert_eq!(*inner.batches.lock().unwrap(), vec![vec![0..2, 4..7]]);
+        assert_eq!(semaphore.available_permits(), 0);
+
+        let stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder> =
+            Arc::new(BatchPermitStats);
+        guarded
+            .get_ranges_after_sync_miss_u64(vec![1..3])
+            .await
+            .unwrap();
+        guarded
+            .get_ranges_with_stats_u64(vec![2..4], stats.clone())
+            .await
+            .unwrap();
+        guarded
+            .get_ranges_with_stats_after_sync_miss_u64(vec![3..5], stats)
+            .await
+            .unwrap();
+        assert_eq!(*inner.after_sync_batches.lock().unwrap(), vec![vec![1..3]]);
+        assert_eq!(*inner.stats_batches.lock().unwrap(), vec![vec![2..4]]);
+        assert_eq!(
+            *inner.stats_after_sync_batches.lock().unwrap(),
+            vec![vec![3..5]]
+        );
+        assert_eq!(semaphore.available_permits(), 0);
+        drop(guarded);
+        assert_eq!(semaphore.available_permits(), 1);
     }
 }
