@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::assign_action::{
-    condition_reads_target, merge_insert_action, parse_delete_condition, parse_update_condition,
+    condition_reads_target, merge_insert_action, parse_delete_condition, parse_matched_condition,
 };
 use super::inserted_rows::KeyExistenceFilterBuilder;
 
@@ -1162,7 +1162,7 @@ impl MergeInsertJob {
         //       indexed vs non-indexed cases. That should be handled by optimizer rules.
         let dataset_schema: Schema = self.dataset.schema().into();
         // Parse conditions before probing a reader that can only be consumed once.
-        let update_condition = parse_update_condition(&self.params, &dataset_schema)?;
+        let matched_condition = parse_matched_condition(&self.params, &dataset_schema)?;
         let delete_condition = parse_delete_condition(&self.params)?;
         // Every source build keeps join reordering off; whether it may fall
         // back to the target does not change its budget.
@@ -1222,7 +1222,7 @@ impl MergeInsertJob {
             source_skipped_duplicates,
             target: target_provider,
             route,
-            update_condition,
+            matched_condition,
             delete_condition,
         };
 
@@ -1356,7 +1356,14 @@ impl MergeInsertJob {
             }
             condition => (condition, None),
         };
-        let (update_condition, mut deferred_update_if) = split(inputs.update_condition.clone());
+        // Keep rejected matched deletes visible to duplicate detection, including
+        // when the predicate only reads the source.
+        let (update_condition, mut deferred_matched_if) = if self.params.matched_delete_if.is_some()
+        {
+            (None, inputs.matched_condition.clone())
+        } else {
+            split(inputs.matched_condition.clone())
+        };
         let (delete_condition, mut deferred_delete_if) = split(inputs.delete_condition.clone());
         let delete_unmatched = join_type == JoinType::RightAnti;
         let mut df = if budget.build_side == BuildSide::Source {
@@ -1407,7 +1414,7 @@ impl MergeInsertJob {
                 };
             let action = merge_insert_action(
                 &self.params,
-                prepare(update_condition, &mut deferred_update_if)?,
+                prepare(update_condition, &mut deferred_matched_if)?,
                 prepare(delete_condition, &mut deferred_delete_if)?,
             )?;
             DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
@@ -1424,10 +1431,10 @@ impl MergeInsertJob {
         // Only an update writes back a row that already exists, so only it
         // needs the stored values. Every other row written is an insert, whose
         // target side the join leaves NULL, so without an update the columns are
-        // filled with NULL and not scanned. A deferred `DeleteIf` reads its
+        // filled with NULL and not scanned. Deferred deletes read their
         // columns through the fill (`MergeConditionExec`), so those are still
         // filled from the target.
-        if write != MergeInsertWriteStrategy::RewriteColumns && !delete_unmatched {
+        if write == MergeInsertWriteStrategy::RewriteRows {
             // Exhaustive, so a new variant has to decide whether it updates.
             let updates = match self.params.when_matched {
                 WhenMatched::UpdateAll
@@ -1437,6 +1444,7 @@ impl MergeInsertJob {
             };
             let delete_if_columns = deferred_delete_if
                 .iter()
+                .chain(deferred_matched_if.iter())
                 .flat_map(|condition| condition.column_refs())
                 .map(|column| column.name.as_str())
                 .collect::<HashSet<_>>();
@@ -1457,7 +1465,7 @@ impl MergeInsertJob {
             self.spill_execution_options.clone(),
             source_blob_columns,
             logical_plan::DeferredConditions {
-                update_if: deferred_update_if,
+                matched_if: deferred_matched_if,
                 delete_if: deferred_delete_if,
             },
         );
@@ -2901,7 +2909,7 @@ struct MergePlanInputs {
     source_skipped_duplicates: Arc<AtomicU64>,
     target: Arc<dyn TableProvider>,
     route: PlanRoute,
-    update_condition: Option<Expr>,
+    matched_condition: Option<Expr>,
     delete_condition: Option<Expr>,
 }
 

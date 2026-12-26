@@ -475,12 +475,19 @@ impl PartialOrd for PlanFileVersion {
     }
 }
 
+// Keep the public WhenMatched enum exhaustive for downstream callers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
+enum MatchedDeleteCondition {
+    Sql(String),
+    Expr(Expr),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
 struct MergeInsertParams {
     // The column(s) to join on
     on: Vec<String>,
-    // If true, then update all columns of the old data to the new data when there is a match
     when_matched: WhenMatched,
+    matched_delete_if: Option<MatchedDeleteCondition>,
     // If true, then insert all columns of the new data when there is no match in the old data
     insert_not_matched: bool,
     // Controls whether data that is not matched by the source is deleted or not

@@ -35,8 +35,8 @@ use super::{
 /// into `__action`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd)]
 pub struct DeferredConditions {
-    /// `UpdateIf`, on the matched rows.
-    pub update_if: Option<Expr>,
+    /// Update or delete predicate, on the matched rows.
+    pub matched_if: Option<Expr>,
     /// `DeleteIf`, on the target-only rows.
     pub delete_if: Option<Expr>,
 }
@@ -182,6 +182,9 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
             crate::dataset::WhenMatched::UpdateIf(_) => "UpdateIf",
             crate::dataset::WhenMatched::UpdateIfExpr(_) => "UpdateIfExpr",
             crate::dataset::WhenMatched::Fail => "Fail",
+            crate::dataset::WhenMatched::Delete if self.params.matched_delete_if.is_some() => {
+                "DeleteIf"
+            }
             crate::dataset::WhenMatched::Delete => "Delete",
         };
         let when_not_matched = if self.params.insert_not_matched {
@@ -255,7 +258,14 @@ impl UserDefinedLogicalNodeCore for MergeInsertWriteNode {
                 // to write, and the exec looks up every dataset column by name even when it
                 // writes nothing. A source column the dataset lacks is never read.
                 Some(qualifier) if qualifier.table() == "source" => {
-                    if delete_only {
+                    if self.deferred.matched_if.as_ref().is_some_and(|condition| {
+                        condition.column_refs().iter().any(|col| {
+                            col.name == *field.name()
+                                && col.relation.as_ref().is_none_or(|r| r.table() == "source")
+                        })
+                    }) {
+                        true
+                    } else if delete_only {
                         self.params.on.iter().any(|k| k == field.name())
                             || field.name() == MERGE_SOURCE_SENTINEL
                     } else {
@@ -343,13 +353,18 @@ impl ExtensionPlanner for MergeInsertPlanner {
                 assert_eq!(physical_inputs.len(), 1, "Inconsistent number of inputs");
 
                 let mut input = physical_inputs[0].clone();
-                let update_if_deferred = write_node.deferred.update_if.is_some();
+                let update_if_deferred = write_node.deferred.matched_if.is_some();
                 if write_node.deferred != DeferredConditions::default() {
                     input = Arc::new(MergeConditionExec::try_new(
                         input,
                         logical_inputs[0].schema(),
                         write_node.dataset.clone(),
-                        write_node.deferred.update_if.clone(),
+                        write_node.deferred.matched_if.clone(),
+                        if write_node.params.matched_delete_if.is_some() {
+                            super::assign_action::Action::Delete
+                        } else {
+                            super::assign_action::Action::UpdateAll
+                        },
                         write_node.deferred.delete_if.clone(),
                         session,
                     )?);

@@ -31,6 +31,8 @@ pub enum Action {
     Delete = 3,
     /// Fail the operation if a match is found
     Fail = 4,
+    /// A rejected conditional delete still counts as a match for duplicate detection.
+    KeepMatched = 5,
 }
 
 impl TryFrom<u8> for Action {
@@ -43,6 +45,7 @@ impl TryFrom<u8> for Action {
             2 => Ok(Self::Insert),
             3 => Ok(Self::Delete),
             4 => Ok(Self::Fail),
+            5 => Ok(Self::KeepMatched),
             _ => Err(crate::Error::invalid_input(format!(
                 "Invalid action code: {}",
                 value
@@ -130,22 +133,32 @@ pub fn null_fields_of_null_structs(expr: Expr) -> Result<Expr> {
     .map_err(crate::Error::from)
 }
 
-/// The `UpdateIf` condition, parsed against the dataset schema with the
+/// The matched condition, parsed against the dataset schema with the
 /// `source` / `target` qualifiers enabled.
-pub fn parse_update_condition(
+pub fn parse_matched_condition(
     params: &MergeInsertParams,
     schema: &arrow_schema::Schema,
 ) -> Result<Option<Expr>> {
-    match &params.when_matched {
-        WhenMatched::UpdateIf(condition_str) => {
+    use super::MatchedDeleteCondition;
+    match (&params.when_matched, &params.matched_delete_if) {
+        (WhenMatched::UpdateIf(condition_str), _)
+        | (_, Some(MatchedDeleteCondition::Sql(condition_str))) => {
             let planner = lance_datafusion::planner::Planner::new(Arc::new(schema.clone()))
                 .with_enable_relations(true);
             let condition = planner.parse_filter(condition_str).map_err(|e| {
-                crate::Error::invalid_input(format!("Failed to parse UpdateIf condition: {}", e))
+                let clause = if params.matched_delete_if.is_some() {
+                    "DeleteIf"
+                } else {
+                    "UpdateIf"
+                };
+                crate::Error::invalid_input(format!(
+                    "Failed to parse {clause} condition '{condition_str}': {e}"
+                ))
             })?;
             null_fields_of_null_structs(condition).map(Some)
         }
-        WhenMatched::UpdateIfExpr(condition) => {
+        (WhenMatched::UpdateIfExpr(condition), _)
+        | (_, Some(MatchedDeleteCondition::Expr(condition))) => {
             null_fields_of_null_structs(condition.clone()).map(Some)
         }
         _ => Ok(None),

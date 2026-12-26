@@ -101,6 +101,7 @@ impl MergeInsertBuilder {
             params: MergeInsertParams {
                 on: resolved_on,
                 when_matched: WhenMatched::DoNothing,
+                matched_delete_if: None,
                 insert_not_matched: true,
                 delete_not_matched_by_source: WhenNotMatchedBySource::Keep,
                 conflict_retries: 10,
@@ -130,7 +131,38 @@ impl MergeInsertBuilder {
     /// of its item fields. Partial list item schemas are rejected because their
     /// offsets and validity cannot safely be updated independently.
     pub fn when_matched(&mut self, behavior: WhenMatched) -> &mut Self {
+        self.params.matched_delete_if = None;
         self.params.when_matched = behavior;
+        self
+    }
+
+    /// Delete a matched target row only when the SQL condition is true.
+    /// False and NULL keep the row. A later [`Self::when_matched`] replaces this clause.
+    ///
+    /// ```
+    /// # use lance::dataset::MergeInsertBuilder;
+    /// # fn configure(builder: &mut MergeInsertBuilder) {
+    /// builder.when_matched_delete_if("source.seq > target.seq");
+    /// # }
+    /// ```
+    pub fn when_matched_delete_if(&mut self, condition: impl Into<String>) -> &mut Self {
+        self.params.when_matched = WhenMatched::Delete;
+        self.params.matched_delete_if = Some(super::MatchedDeleteCondition::Sql(condition.into()));
+        self
+    }
+
+    /// Like [`Self::when_matched_delete_if`] with a DataFusion expression.
+    ///
+    /// ```
+    /// # use lance::dataset::MergeInsertBuilder;
+    /// # use datafusion_expr::col;
+    /// # fn configure(builder: &mut MergeInsertBuilder) {
+    /// builder.when_matched_delete_if_expr(col("source.seq").gt(col("target.seq")));
+    /// # }
+    /// ```
+    pub fn when_matched_delete_if_expr(&mut self, condition: datafusion_expr::Expr) -> &mut Self {
+        self.params.when_matched = WhenMatched::Delete;
+        self.params.matched_delete_if = Some(super::MatchedDeleteCondition::Expr(condition));
         self
     }
 

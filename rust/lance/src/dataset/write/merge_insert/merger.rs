@@ -134,7 +134,7 @@ pub(super) struct Merger {
     delete_expr: Option<Arc<dyn PhysicalExpr>>,
     // User statistics for merging
     pub(super) merge_stats: Arc<Mutex<MergeStats>>,
-    // Only set if params.when_matched is UpdateIf
+    // Evaluated only on matched rows for conditional updates and deletes.
     match_filter: Option<MatchFilter>,
     // The parameters controlling the merge
     params: MergeInsertParams,
@@ -210,7 +210,7 @@ impl Merger {
                 let data_type = match_expr.data_type(combined_schema.as_ref())?;
                 if data_type != DataType::Boolean {
                     return Err(Error::invalid_input(format!(
-                        "Merge insert conditions must be expressions that return a boolean value, received a 'when matched update if' expression ({}) which has data type {}",
+                        "Merge insert conditions must be expressions that return a boolean value, received a 'when matched' expression ({}) which has data type {}",
                         expr, data_type
                     )));
                 }
@@ -419,12 +419,29 @@ impl Merger {
                 // skipped and counted once (`FirstSeen`) — the commit deletes
                 // the row a single time regardless.
                 let matched = arrow::compute::filter_record_batch(&batch, &in_both)?;
+                let verdict = match_filter
+                    .map(|filter| {
+                        let input = unzip_batch(&matched, &filter.schema)?;
+                        filter
+                            .expr
+                            .evaluate(&input)?
+                            .into_array(matched.num_rows())
+                            .map_err(Error::from)
+                    })
+                    .transpose()?;
                 let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
                 let row_addrs = matched.column(deleted_row_col).as_primitive::<UInt64Type>();
 
                 let mut processed_row_ids = self.processed_row_ids.lock().unwrap();
                 for (row_idx, &row_id) in row_ids.values().iter().enumerate() {
                     if processed_row_ids.insert(row_id) {
+                        // A false or NULL predicate keeps the target but still
+                        // consumes the match under the source duplicate policy.
+                        if verdict.as_ref().is_some_and(|mask| {
+                            mask.is_null(row_idx) || !mask.as_boolean().value(row_idx)
+                        }) {
+                            continue;
+                        }
                         merge_statistics.num_deleted_rows += 1;
                         deleted_row_addrs.push(row_addrs.value(row_idx));
                     } else {
@@ -721,8 +738,10 @@ impl MergerCondition {
         dataset_schema: &lance_core::datatypes::Schema,
         source: &Schema,
     ) -> Result<Option<Self>> {
-        let expr = match &params.when_matched {
-            WhenMatched::UpdateIf(condition) => {
+        use super::MatchedDeleteCondition;
+        let expr = match (&params.when_matched, &params.matched_delete_if) {
+            (WhenMatched::UpdateIf(condition), _)
+            | (_, Some(MatchedDeleteCondition::Sql(condition))) => {
                 let parse_schema = condition_parse_schema(source, &Schema::from(dataset_schema));
                 // The outer join makes every field nullable, which a primary key
                 // does not allow, so primary keys are not validated here.
@@ -737,7 +756,8 @@ impl MergerCondition {
                 // resolved again so that `target.x` written out and `x` coerce the same.
                 coerce_filter_type_to_boolean(resolve_expr(&expr, &parse_schema_lance)?)
             }
-            WhenMatched::UpdateIfExpr(condition) => {
+            (WhenMatched::UpdateIfExpr(condition), _)
+            | (_, Some(MatchedDeleteCondition::Expr(condition))) => {
                 bind_struct_columns(condition.clone(), dataset_schema, source)?
             }
             _ => return Ok(None),

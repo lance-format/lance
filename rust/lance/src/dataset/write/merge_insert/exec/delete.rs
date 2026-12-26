@@ -133,8 +133,13 @@ impl DisplayAs for DeleteOnlyMergeInsertExec {
                 }
                 write!(
                     f,
-                    "DeleteOnlyMergeInsert: on=[{}], when_matched=Delete, when_not_matched=DoNothing",
-                    on_keys
+                    "DeleteOnlyMergeInsert: on=[{}], when_matched={}, when_not_matched=DoNothing",
+                    on_keys,
+                    if self.params.matched_delete_if.is_some() {
+                        "DeleteIf(MergeCondition)"
+                    } else {
+                        "Delete"
+                    }
                 )
             }
             datafusion::physical_plan::DisplayFormatType::TreeRender => {

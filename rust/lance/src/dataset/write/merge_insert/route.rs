@@ -214,6 +214,9 @@ pub(super) fn resolve_route(
     // partially indexed composite key and would under-match (e.g. a delete
     // silently no-ops), so those take the full path.
     let probes_index = may_probe_index(params)
+        // A source-only tombstone field has no counterpart in the index
+        // probe's target projection. The plan can evaluate it after the join.
+        && !(shape == SourceShape::KeysUsable && params.matched_delete_if.is_some())
         && !is_partial_delete_with_insert
         && !write_mode_needs_plan
         && params
@@ -757,6 +760,7 @@ mod tests {
         MergeInsertParams {
             on: vec!["key".to_string()],
             when_matched,
+            matched_delete_if: None,
             insert_not_matched,
             delete_not_matched_by_source,
             conflict_retries: 10,
