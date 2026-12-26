@@ -777,20 +777,23 @@ pub(crate) async fn check_index_file_variable_read_budget(
                         }
                     };
                     let (start_off, end_off) = if rel_start == 0 {
-                        let pos = usize::try_from(
-                            buf_off.saturating_add(((rel_end - 1) as u64).saturating_mul(width)),
-                        )
-                        .map_err(|_| Error::backpressure("offset range overflow"))?;
-                        let w = width as usize;
-                        let end_bytes = file_reader.get_range(pos..pos + w).await?;
+                        let pos = buf_off
+                            .checked_add(((rel_end - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let end_pos = pos
+                            .checked_add(width)
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let end_bytes = file_reader.get_range_u64(pos..end_pos).await?;
                         (0u64, normalize(read_offset(&end_bytes)?))
                     } else if rel_end == rel_start + 1 {
-                        let pos = usize::try_from(
-                            buf_off.saturating_add(((rel_start - 1) as u64).saturating_mul(width)),
-                        )
-                        .map_err(|_| Error::backpressure("offset range overflow"))?;
+                        let pos = buf_off
+                            .checked_add(((rel_start - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let end_pos = pos
+                            .checked_add(width.saturating_mul(2))
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
                         let w = width as usize;
-                        let pair = file_reader.get_range(pos..pos + 2 * w).await?;
+                        let pair = file_reader.get_range_u64(pos..end_pos).await?;
                         if pair.len() < 2 * w {
                             return Err(Error::backpressure("truncated V2.0 binary offset pair"));
                         }
@@ -799,17 +802,20 @@ pub(crate) async fn check_index_file_variable_read_budget(
                             normalize(read_offset(&pair[w..2 * w])?),
                         )
                     } else {
-                        let s_pos = usize::try_from(
-                            buf_off.saturating_add(((rel_start - 1) as u64).saturating_mul(width)),
-                        )
-                        .map_err(|_| Error::backpressure("offset range overflow"))?;
-                        let e_pos = usize::try_from(
-                            buf_off.saturating_add(((rel_end - 1) as u64).saturating_mul(width)),
-                        )
-                        .map_err(|_| Error::backpressure("offset range overflow"))?;
-                        let w = width as usize;
-                        let s_bytes = file_reader.get_range(s_pos..s_pos + w).await?;
-                        let e_bytes = file_reader.get_range(e_pos..e_pos + w).await?;
+                        let s_pos = buf_off
+                            .checked_add(((rel_start - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let s_end = s_pos
+                            .checked_add(width)
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let e_pos = buf_off
+                            .checked_add(((rel_end - 1) as u64).saturating_mul(width))
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let e_end = e_pos
+                            .checked_add(width)
+                            .ok_or_else(|| Error::backpressure("offset range overflow"))?;
+                        let s_bytes = file_reader.get_range_u64(s_pos..s_end).await?;
+                        let e_bytes = file_reader.get_range_u64(e_pos..e_end).await?;
                         (
                             normalize(read_offset(&s_bytes)?),
                             normalize(read_offset(&e_bytes)?),

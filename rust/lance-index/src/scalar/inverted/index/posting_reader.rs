@@ -176,7 +176,7 @@ impl PostingReader {
         }
     }
 
-    pub(super) fn file_size_bytes(&self) -> Option<u64> {
+    pub(in crate::scalar::inverted) fn file_size_bytes(&self) -> Option<u64> {
         match self {
             Self::Opened { reader, .. } => reader.file_size_bytes(),
             Self::Deferred { metadata, .. } => metadata.file_size,
