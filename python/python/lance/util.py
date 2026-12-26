@@ -9,6 +9,8 @@ import uuid
 from datetime import datetime, timedelta
 from typing import (
     TYPE_CHECKING,
+    Any,
+    Callable,
     Iterable,
     Iterator,
     List,
@@ -48,6 +50,25 @@ def _whole_dataset(dataset: LanceDataset) -> LanceDataset:
         dataset = copy.copy(dataset)
         dataset._default_scan_options = None
     return dataset
+
+
+def _take_batches(
+    take: Callable[[Any], pa.RecordBatch], rows: Any
+) -> List[pa.RecordBatch]:
+    """Take ``rows``, in order, as one batch where possible.
+
+    The rows of one batch share a dictionary per column, and the values of several
+    fragments can be more than its keys address. The rows are then halved until
+    each part fits.
+    """
+    try:
+        return [take(rows)]
+    except (OSError, ValueError) as error:
+        overflows = "Dictionary key bigger than the key type" in str(error)
+        if not overflows or len(rows) < 2:
+            raise
+    middle = len(rows) // 2
+    return _take_batches(take, rows[:middle]) + _take_batches(take, rows[middle:])
 
 
 def _check_take_indices(indices, name: str = "indices") -> None:

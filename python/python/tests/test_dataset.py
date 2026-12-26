@@ -2665,6 +2665,41 @@ def test_take(tmp_path: Path):
     assert table2 == table1
 
 
+@pytest.mark.parametrize("data_storage_version", ["2.0", "2.1", "2.2"])
+@pytest.mark.parametrize("to_rows", [list, pa.array], ids=["list", "arrow"])
+def test_take_more_dictionary_values_than_keys(
+    tmp_path: Path, data_storage_version, to_rows
+):
+    # What a pandas categorical becomes. An int8 key addresses 128 values, and
+    # every fragment has 100 of its own.
+    tag_type = pa.dictionary(pa.int8(), pa.string())
+    for start in range(0, 400, 100):
+        ids = range(start, start + 100)
+        tags = pa.array([f"tag-{i}" for i in ids]).dictionary_encode().cast(tag_type)
+        dataset = lance.write_dataset(
+            pa.table({"id": ids, "tag": tags}),
+            tmp_path / "test",
+            mode="append",
+            data_storage_version=data_storage_version,
+        )
+
+    positions = [i * 7 % 400 for i in range(400)] + [3, 3]
+    addresses = [(i // 100 << 32) + i % 100 for i in positions]
+    for table in (
+        dataset.take(to_rows(positions)),
+        dataset.take_row_ids(to_rows(addresses)),
+        dataset.take_row_addrs(to_rows(addresses)),
+    ):
+        assert table.schema == dataset.schema
+        assert table["id"].to_pylist() == positions
+        assert table["tag"].to_pylist() == [f"tag-{i}" for i in positions]
+
+    sampled = dataset.sample(300)
+    assert sampled["tag"].to_pylist() == [f"tag-{i}" for i in sampled["id"].to_pylist()]
+    # Values that fit are returned as one batch.
+    assert dataset.take(to_rows(positions[:100]))["tag"].num_chunks == 1
+
+
 class _RowIdList(list):
     # A list's contents are its row ids, whatever its other attributes are.
     chunks = [pa.array([0], pa.uint64())]

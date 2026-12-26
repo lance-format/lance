@@ -16,7 +16,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, RecordBatch, StructArray, UInt64Array};
 use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer};
-use arrow_schema::{DataType, Field};
+use arrow_schema::{ArrowError, DataType, Field, SchemaRef};
 use arrow_select::concat::concat_batches;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture};
 use lance_arrow::RecordBatchExt;
@@ -24,6 +24,7 @@ use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
+use lance_encoding::data::concat_decoded_arrays;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
@@ -674,7 +675,31 @@ impl<'a> TableView<'a> {
         let first = batches
             .first()
             .ok_or_else(|| Error::internal("No fragments resolved for a nonempty take"))?;
-        Ok(concat_batches(first.schema_ref(), &batches)?)
+        concat_fragments(first.schema_ref(), &batches)
+    }
+}
+
+/// Combines the rows read from several fragments, each with its own dictionaries.
+///
+/// Arrow merges dictionaries without finding every duplicate, so it can report more
+/// distinct values than the key type addresses when the values do fit. They are
+/// merged exactly then. Values that do not fit keep Arrow's error.
+fn concat_fragments(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<RecordBatch> {
+    match concat_batches(schema, batches) {
+        Err(ArrowError::DictionaryKeyOverflowError) => {
+            let columns = (0..schema.fields().len())
+                .map(|index| {
+                    let arrays = batches
+                        .iter()
+                        .map(|batch| batch.column(index).as_ref())
+                        .collect::<Vec<_>>();
+                    concat_decoded_arrays(&arrays)
+                })
+                .collect::<Result<Vec<_>>>()
+                .map_err(|_| ArrowError::DictionaryKeyOverflowError)?;
+            Ok(RecordBatch::try_new(schema.clone(), columns)?)
+        }
+        result => Ok(result?),
     }
 }
 

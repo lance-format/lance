@@ -2919,7 +2919,8 @@ fn concat_keys_of_equal_dictionaries(arrays: &[&dyn Array]) -> Option<ArrayRef> 
 /// whose dictionaries fit the key type together can still report an overflow.
 /// On overflow the dictionaries are merged exactly instead.  A null stored as a
 /// dictionary value (the 2.0 layout) becomes a null key in the merged array.
-pub(crate) fn concat_decoded_arrays(arrays: &[&dyn Array]) -> Result<ArrayRef> {
+#[doc(hidden)]
+pub fn concat_decoded_arrays(arrays: &[&dyn Array]) -> Result<ArrayRef> {
     // A host can supply the destination buffer for large fixed-size-list batches, see
     // `crate::output_pool`.
     if arrays.len() > 1

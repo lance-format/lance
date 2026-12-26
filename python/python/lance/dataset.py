@@ -119,6 +119,7 @@ from .util import (
     _check_io_parallelism,
     _check_take_indices,
     _normalize_index_segment_ids,
+    _take_batches,
     _target_partition_size_to_num_partitions,
     sanitize_ts,
     td_to_micros,
@@ -2969,14 +2970,15 @@ class LanceDataset(pa.dataset.Dataset):
             columns_with_transform = list(columns.items())
             columns = None
         return pa.Table.from_batches(
-            [
-                self._ds.take(
-                    indices,
+            _take_batches(
+                lambda part: self._ds.take(
+                    part,
                     columns,
                     columns_with_transform,
                     io_parallelism=io_parallelism,
-                )
-            ]
+                ),
+                indices,
+            )
         )
 
     def take_row_ids(
@@ -3057,15 +3059,16 @@ class LanceDataset(pa.dataset.Dataset):
             columns_with_transform = list(columns.items())
             columns = None
         return pa.Table.from_batches(
-            [
-                self._ds.take_rows(
-                    row_ids,
+            _take_batches(
+                lambda part: self._ds.take_rows(
+                    part,
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
                     missing_row_policy=missing_row_policy,
-                )
-            ]
+                ),
+                row_ids,
+            )
         )
 
     def take_row_addrs(
@@ -3134,15 +3137,16 @@ class LanceDataset(pa.dataset.Dataset):
             columns_with_transform = list(columns.items())
             columns = None
         return pa.Table.from_batches(
-            [
-                self._ds.take_row_addrs(
-                    row_addrs,
+            _take_batches(
+                lambda part: self._ds.take_row_addrs(
+                    part,
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
                     missing_row_policy=missing_row_policy,
-                )
-            ]
+                ),
+                row_addrs,
+            )
         )
 
     def _take_rows(

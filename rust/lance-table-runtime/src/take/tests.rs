@@ -7,10 +7,11 @@ mod offset_deletions;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::record_batch;
-use arrow_array::types::{Int32Type, UInt64Type};
+use arrow_array::types::{Int8Type, Int32Type, UInt64Type};
+use arrow_array::{ArrayRef, DictionaryArray, RecordBatch, StringArray};
+use arrow_schema::DataType;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{
@@ -366,6 +367,67 @@ async fn test_take_duplicates_with_system_and_empty_projections() {
             .iter()
             .all(|request| !request.path.parts().any(|part| part.as_ref() == "data"))
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_take_merges_dictionaries_that_fit_the_key_type(
+    #[values(ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1)] version: ConcreteFileVersion,
+) {
+    // An `Int8` key addresses 128 values. Every fragment has the same 120, in an
+    // order of its own, for which Arrow's merge reports an overflow.
+    const FRAGMENTS: u64 = 4;
+    const VALUES: u64 = 120;
+    let tag = |fragment: u64, offset: u64| format!("tag-{}", (offset * 7 + fragment * 13) % VALUES);
+    let dir = tempfile::tempdir().unwrap();
+    let base = Path::from_absolute_path(dir.path()).unwrap();
+    let store = Storage::local();
+    let mut fragments = Vec::new();
+    let mut schema = None;
+    for fragment in 0..FRAGMENTS {
+        let tags = (0..VALUES)
+            .map(|offset| tag(fragment, offset))
+            .collect::<Vec<_>>();
+        let tags = tags
+            .iter()
+            .map(|tag| tag.as_str())
+            .collect::<DictionaryArray<Int8Type>>();
+        let batch = RecordBatch::try_from_iter([("tag", Arc::new(tags) as ArrayRef)]).unwrap();
+        let name = format!("{fragment}.lance");
+        let data_file = write_file(&store, &base, &name, &batch, version).await;
+        fragments.push(Fragment {
+            files: vec![data_file],
+            physical_rows: Some(VALUES as usize),
+            ..Fragment::new(fragment)
+        });
+        schema = Some(batch.schema());
+    }
+    let mut manifest = Manifest::new(
+        Schema::try_from(schema.unwrap().as_ref()).unwrap(),
+        Arc::new(fragments),
+        DataStorageFormat::new(version),
+        Default::default(),
+    );
+    publish_manifest(&store, &base, &mut manifest).await;
+    let table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
+
+    let sorted = (0..FRAGMENTS * VALUES).collect::<Vec<_>>();
+    let reversed = sorted.iter().rev().copied().collect::<Vec<_>>();
+    for indices in [sorted, reversed] {
+        let batch = table.take(&indices, table.schema()).await.unwrap();
+        assert_eq!(
+            batch["tag"].data_type(),
+            &DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8))
+        );
+        let tags = batch["tag"].as_dictionary::<Int8Type>();
+        let tags = tags.downcast_dict::<StringArray>().unwrap();
+        let tags = tags.into_iter().flatten().collect::<Vec<_>>();
+        let expected = indices
+            .iter()
+            .map(|index| tag(index / VALUES, index % VALUES))
+            .collect::<Vec<_>>();
+        assert_eq!(tags, expected);
+    }
 }
 
 #[tokio::test]
