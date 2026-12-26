@@ -906,12 +906,9 @@ where
             )),
         );
         if !Arc::ptr_eq(&previous, &binding)
-            && previous
-                .index_store
-                .upgrade()
-                .is_some_and(|cached_store| {
-                    index_store.is_same_storage_binding(cached_store.as_ref())
-                })
+            && previous.index_store.upgrade().is_some_and(|cached_store| {
+                index_store.is_same_storage_binding(cached_store.as_ref())
+            })
             && previous.cache_handle.same_handle(cache)
             && let Some(index) = previous.live_index()
         {

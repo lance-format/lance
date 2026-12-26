@@ -238,7 +238,8 @@ impl AwsStoreProvider {
         // Reuse the same transport settings for the completion client, including
         // settings that with_config would otherwise apply only to this builder.
         let mut client_options = storage_options.client_options()?;
-        let mut has_proxy = crate::storage::physical_id::has_custom_headers_or_proxy(&storage_options.0);
+        let mut has_proxy =
+            crate::storage::physical_id::has_custom_headers_or_proxy(&storage_options.0);
         for (key, value) in &resolved_s3_options.options {
             if let AmazonS3ConfigKey::Client(key) = key {
                 if matches!(

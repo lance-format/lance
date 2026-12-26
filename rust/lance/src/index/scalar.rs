@@ -1288,7 +1288,12 @@ async fn scalar_cache_scope(
     if !super::segment::segment_has_inverted_details(index) {
         return Ok(ScalarCacheScope::Mapping);
     }
-    if dataset.storage_for_index(index).await?.physical_store_id().is_none() {
+    if dataset
+        .storage_for_index(index)
+        .await?
+        .physical_store_id()
+        .is_none()
+    {
         return Ok(ScalarCacheScope::UnverifiedFts);
     }
     if index.base_id.is_some() {

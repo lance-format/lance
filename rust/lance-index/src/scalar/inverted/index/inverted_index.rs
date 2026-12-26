@@ -3,9 +3,7 @@
 
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
-use crate::scalar::inverted::documents::{
-    DocumentRemapping, PartitionDocumentsSharedState,
-};
+use crate::scalar::inverted::documents::{DocumentRemapping, PartitionDocumentsSharedState};
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes};
 use crate::scalar::lance_format::{
     PhysicalStoreIdentity, admitted_index_path_len, index_payload_budget, physical_store_identity,
@@ -74,10 +72,9 @@ impl DeepSizeOf for PhysicalInvertedPartition {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         self.tokens.deep_size_of_children(context)
             + self.posting_file_metadata.deep_size_of_children(context)
-            + self
-                .modern_doc_id_validations
-                .as_ref()
-                .map_or(0, |v| v.len().saturating_mul(std::mem::size_of::<AtomicBool>()))
+            + self.modern_doc_id_validations.as_ref().map_or(0, |v| {
+                v.len().saturating_mul(std::mem::size_of::<AtomicBool>())
+            })
             + self.docs_path.capacity()
     }
 }
@@ -100,11 +97,7 @@ impl CacheKey for FtsPhysicalIndexCacheKey {
         match &self.partition_ids {
             None => format!("fts-physical-{domain}-all").into(),
             Some(ids) => {
-                let joined = ids
-                    .iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(",");
+                let joined = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
                 format!("fts-physical-{domain}-parts-{joined}").into()
             }
         }
@@ -125,11 +118,9 @@ pub(super) struct FtsMappingSnapshot {
 
 impl DeepSizeOf for FtsMappingSnapshot {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        let key_bytes = self
-            .physical_key
-            .partition_ids
-            .as_ref()
-            .map_or(0, |ids| ids.len().saturating_mul(std::mem::size_of::<u64>()));
+        let key_bytes = self.physical_key.partition_ids.as_ref().map_or(0, |ids| {
+            ids.len().saturating_mul(std::mem::size_of::<u64>())
+        });
         let identity_bytes = self.physical_identity.index_dir.capacity();
         let parts_vec_bytes = std::mem::size_of::<Vec<FtsMappingSnapshotPartition>>()
             .saturating_add(
@@ -1078,7 +1069,10 @@ impl InvertedIndex {
                 return Ok(None);
             };
             let phys_cache = index_cache.map(|cache| {
-                cache.with_key_prefix(&format!("phys/{}/{}", caller_id.store_id, caller_id.index_dir))
+                cache.with_key_prefix(&format!(
+                    "phys/{}/{}",
+                    caller_id.store_id, caller_id.index_dir
+                ))
             });
             let payload_cache = phys_cache
                 .as_ref()
@@ -1183,7 +1177,10 @@ impl InvertedIndex {
                 return Ok(None);
             }
             index_cache.map(|cache| {
-                cache.with_key_prefix(&format!("phys/{}/{}", caller_id.store_id, caller_id.index_dir))
+                cache.with_key_prefix(&format!(
+                    "phys/{}/{}",
+                    caller_id.store_id, caller_id.index_dir
+                ))
             })
         } else {
             None
@@ -1200,9 +1197,7 @@ impl InvertedIndex {
                 return Err(Error::internal("modern FTS partition has legacy documents"));
             };
             let part_cache = match (&phys_cache, index_cache) {
-                (Some(phys), _) => {
-                    Some(phys.with_key_prefix(format!("part-{}", part.id).as_str()))
-                }
+                (Some(phys), _) => Some(phys.with_key_prefix(format!("part-{}", part.id).as_str())),
                 (None, Some(cache)) => {
                     Some(cache.with_key_prefix(format!("part-{}", part.id).as_str()))
                 }
@@ -1661,9 +1656,7 @@ impl InvertedIndex {
         }
     }
 
-    fn normalize_requested_partitions(
-        requested: Option<Arc<[u64]>>,
-    ) -> Result<Option<Arc<[u64]>>> {
+    fn normalize_requested_partitions(requested: Option<Arc<[u64]>>) -> Result<Option<Arc<[u64]>>> {
         let Some(requested) = requested else {
             return Ok(None);
         };
@@ -1703,9 +1696,7 @@ impl InvertedIndex {
                     requested_partitions.as_ref(),
                 )
                 .await?;
-                return Err(Error::not_supported(
-                    PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL,
-                ));
+                return Err(Error::not_supported(PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL));
             }
         };
         let IndexOpenSettings {
@@ -1917,12 +1908,12 @@ impl InvertedIndex {
 
         // Subset sliced from a whole-segment handle uses its own `corpus_stats`
         // so it never shares whole-segment totals with a partition subset.
-        let corpus_stats =
-            if requested_partitions.is_some() && physical_key.partition_ids.is_none() {
-                Arc::new(OnceCell::new())
-            } else {
-                physical.corpus_stats.clone()
-            };
+        let corpus_stats = if requested_partitions.is_some() && physical_key.partition_ids.is_none()
+        {
+            Arc::new(OnceCell::new())
+        } else {
+            physical.corpus_stats.clone()
+        };
 
         Ok(Arc::new(Self {
             params: physical.params.clone(),
@@ -1984,15 +1975,19 @@ impl InvertedIndex {
             && let Some(identity) = physical_store_identity(store.as_ref())
         {
             let normalized_requested = Self::normalize_requested_partitions(requested_partitions)?;
-            let phys_cache = index_cache
-                .with_key_prefix(&format!("phys/{}/{}", identity.store_id, identity.index_dir));
+            let phys_cache = index_cache.with_key_prefix(&format!(
+                "phys/{}/{}",
+                identity.store_id, identity.index_dir
+            ));
             let exact_key = FtsPhysicalIndexCacheKey {
                 results_are_row_addresses,
                 partition_ids: normalized_requested.clone(),
             };
 
-            let mut cached_physical: Option<(Arc<PhysicalInvertedIndex>, FtsPhysicalIndexCacheKey)> =
-                None;
+            let mut cached_physical: Option<(
+                Arc<PhysicalInvertedIndex>,
+                FtsPhysicalIndexCacheKey,
+            )> = None;
             if phys_cache.capacity_bytes() != Some(0) {
                 if let Some(hit) = phys_cache.get_with_key(&exact_key).await {
                     cached_physical = Some((hit, exact_key.clone()));
@@ -2063,7 +2058,11 @@ impl InvertedIndex {
                     )
                     .await;
                 }
-                Err(err) if err.to_string().contains(PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL) => {
+                Err(err)
+                    if err
+                        .to_string()
+                        .contains(PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL) =>
+                {
                     let token_reader = store.open_index_file(TOKENS_FILE).await?;
                     return Self::load_legacy_for_remapping(
                         store,
@@ -2104,8 +2103,7 @@ impl InvertedIndex {
             &no_cache
         } else if unverified_physical_store {
             // Unconditional per-open prefix (independent of current cache capacity).
-            isolated_cache =
-                index_cache.with_key_prefix(&format!("unverified/{}", Uuid::new_v4()));
+            isolated_cache = index_cache.with_key_prefix(&format!("unverified/{}", Uuid::new_v4()));
             &isolated_cache
         } else {
             index_cache
@@ -2640,7 +2638,9 @@ impl InvertedIndex {
         let physical_ok = match (&self.physical_handle, &self.physical_key) {
             (Some(live_physical), Some(physical_key)) if self.payload_cache.is_enabled() => {
                 if passive_only {
-                    self.payload_cache.peek_resident_with_key(physical_key).await
+                    self.payload_cache
+                        .peek_resident_with_key(physical_key)
+                        .await
                 } else {
                     fetch_active_warm_ram_entry(&self.payload_cache, physical_key)
                         .await

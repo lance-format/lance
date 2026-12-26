@@ -726,8 +726,8 @@ async fn prepare_exact_bm25_admitted(
         indices[0].live_store()?.as_ref(),
     )
     .ok_or_else(|| {
-                lance_core::Error::internal("admitted FTS segment is missing its budget identity")
-            })?;
+        lance_core::Error::internal("admitted FTS segment is missing its budget identity")
+    })?;
     if let Some(scorer) = base_scorer {
         for term in &query_tokens {
             if !scorer.token_docs.contains_key(term.as_str()) {

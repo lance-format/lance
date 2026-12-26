@@ -246,9 +246,9 @@ pub async fn build_combined_bm25_scorer(
         .iter()
         .flat_map(|column| &column.indices)
         .any(|index| {
-            index
-                .store_ref()
-                .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
+            index.store_ref().is_some_and(|store| {
+                crate::scalar::lance_format::index_payload_budget(store).is_some()
+            })
         })
     {
         return Err(Error::backpressure(

@@ -1670,7 +1670,10 @@ mod concurrent_scoped_prewarm {
         // Copy dataset A to dir_b so both share the exact same relative layout
         // and index UUID, then overwrite dir_b's FTS index files in place with
         // a brand-new index containing "onlyb" under the SAME UUID.
-        copy_dir_all(std::path::Path::new(dir_a.as_str()), std::path::Path::new(dir_b.as_str()));
+        copy_dir_all(
+            std::path::Path::new(dir_a.as_str()),
+            std::path::Path::new(dir_b.as_str()),
+        );
         let data_b = gen_batch()
             .col("id", array::step::<Int32Type>())
             .col("text", array::fill_utf8("onlyb shared".to_string()))
@@ -1787,7 +1790,10 @@ mod concurrent_scoped_prewarm {
             )
             .await
             .unwrap();
-        assert!(!rows_b_whole.is_empty(), "whole open after A->B flip must see B");
+        assert!(
+            !rows_b_whole.is_empty(),
+            "whole open after A->B flip must see B"
+        );
         let (rows_a_after_flip, _) = inv_b
             .bm25_search(
                 Arc::new(lance_index::scalar::inverted::query::Tokens::new(
@@ -1802,7 +1808,10 @@ mod concurrent_scoped_prewarm {
             )
             .await
             .unwrap();
-        assert!(rows_a_after_flip.is_empty(), "whole open after A->B flip must NOT see stale A");
+        assert!(
+            rows_a_after_flip.is_empty(),
+            "whole open after A->B flip must NOT see stale A"
+        );
 
         let sub_b = scalar::open_inverted_index_partitions(
             &ds,
@@ -1827,7 +1836,10 @@ mod concurrent_scoped_prewarm {
             )
             .await
             .unwrap();
-        assert!(!rows_b_sub.is_empty(), "subset open after A->B flip must see B");
+        assert!(
+            !rows_b_sub.is_empty(),
+            "subset open after A->B flip must see B"
+        );
         drop((whole_a, sub_a));
     }
 }

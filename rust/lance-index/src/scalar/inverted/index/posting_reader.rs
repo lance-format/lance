@@ -653,14 +653,18 @@ impl PostingListReader {
         }
     }
 
-    pub(super) fn shared_v2_metadata_handle(&self) -> Option<Arc<ArcSwapWeak<LoadedPostingMetadata>>> {
+    pub(super) fn shared_v2_metadata_handle(
+        &self,
+    ) -> Option<Arc<ArcSwapWeak<LoadedPostingMetadata>>> {
         match &self.metadata {
             PostingMetadata::V2 { shared, .. } => Some(shared.clone()),
             PostingMetadata::LegacyV1 { .. } => None,
         }
     }
 
-    pub(in crate::scalar::inverted) fn loaded_v2_metadata(&self) -> Option<Arc<LoadedPostingMetadata>> {
+    pub(in crate::scalar::inverted) fn loaded_v2_metadata(
+        &self,
+    ) -> Option<Arc<LoadedPostingMetadata>> {
         match &self.metadata {
             PostingMetadata::LegacyV1 { .. } => None,
             PostingMetadata::V2 { local, shared } => {
@@ -1125,7 +1129,9 @@ impl PostingListReader {
             return Ok(Some(loaded));
         }
         let loaded = local
-            .get_or_try_init(|| async { Ok::<_, Error>(Arc::new(self.read_v2_bulk_metadata().await?)) })
+            .get_or_try_init(|| async {
+                Ok::<_, Error>(Arc::new(self.read_v2_bulk_metadata().await?))
+            })
             .await?;
         Ok(Some(loaded.clone()))
     }
@@ -1159,7 +1165,9 @@ impl PostingListReader {
             return Ok(Some(loaded));
         }
         let loaded = local
-            .get_or_try_init(|| async { Ok::<_, Error>(Arc::new(self.read_v2_bulk_metadata().await?)) })
+            .get_or_try_init(|| async {
+                Ok::<_, Error>(Arc::new(self.read_v2_bulk_metadata().await?))
+            })
             .await?;
         Ok(Some(loaded.clone()))
     }

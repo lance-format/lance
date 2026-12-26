@@ -246,23 +246,23 @@ impl StorageProvider for FileStoreProvider {
             storage_options.local_bool("local_tag_external_coordination")?;
 
         #[cfg(windows)]
-        let (inner, local_dir_operations, unc_root_id) = match windows::extract_unc_path(&base_path)?
-        {
-            Some(unc_path) => {
-                let inner = LocalFileSystem::new_with_prefix(unc_path.root)
-                    .map_err(crate::storage::backend::object_store::from_error)?
-                    .with_fsync(local_fsync);
-                let operations = FileSystemDirOperations {
-                    local_file_system: inner.clone(),
-                };
-                (
-                    inner,
-                    Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
-                    Some(unc_path.store_prefix),
-                )
-            }
-            None => (LocalFileSystem::new().with_fsync(local_fsync), None, None),
-        };
+        let (inner, local_dir_operations, unc_root_id) =
+            match windows::extract_unc_path(&base_path)? {
+                Some(unc_path) => {
+                    let inner = LocalFileSystem::new_with_prefix(unc_path.root)
+                        .map_err(crate::storage::backend::object_store::from_error)?
+                        .with_fsync(local_fsync);
+                    let operations = FileSystemDirOperations {
+                        local_file_system: inner.clone(),
+                    };
+                    (
+                        inner,
+                        Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
+                        Some(unc_path.store_prefix),
+                    )
+                }
+                None => (LocalFileSystem::new().with_fsync(local_fsync), None, None),
+            };
         #[cfg(not(windows))]
         let inner = LocalFileSystem::new().with_fsync(local_fsync);
         #[cfg(not(windows))]

@@ -1568,9 +1568,7 @@ impl ResidentAddressProjection {
                         partition_id: binding.partition_id,
                     };
                     if let Some(actual) = fetch_active_warm_ram_entry(cache, &key).await {
-                        binding
-                            .shared_reverse_lookup
-                            .store(Arc::downgrade(&actual));
+                        binding.shared_reverse_lookup.store(Arc::downgrade(&actual));
                         return Ok(actual);
                     }
                     cache.insert_with_key(&key, lookup.clone()).await;
@@ -1594,9 +1592,7 @@ impl ResidentAddressProjection {
                         .await
                     })
                     .await?;
-                binding
-                    .shared_reverse_lookup
-                    .store(Arc::downgrade(&lookup));
+                binding.shared_reverse_lookup.store(Arc::downgrade(&lookup));
                 return Ok(lookup);
             }
         }
@@ -2432,11 +2428,9 @@ impl PartitionDocuments {
             return;
         }
         if self.shared_lengths.load().strong_count() == 0
-            && let Some(lengths) = self
-                .index_cache
-                .try_get_immediate_with_key(&DocLengthsKey {
-                    partition_id: self.partition_id,
-                })
+            && let Some(lengths) = self.index_cache.try_get_immediate_with_key(&DocLengthsKey {
+                partition_id: self.partition_id,
+            })
         {
             self.shared_lengths.store(Arc::downgrade(&lengths));
         }
@@ -2461,11 +2455,9 @@ impl PartitionDocuments {
             self.shared_reverse_lookup.store(Arc::downgrade(&lookup));
         }
         if self.shared_addresses.load().strong_count() == 0
-            && let Some(row_ids) = self
-                .index_cache
-                .try_get_immediate_with_key(&DocRowIdsKey {
-                    partition_id: self.partition_id,
-                })
+            && let Some(row_ids) = self.index_cache.try_get_immediate_with_key(&DocRowIdsKey {
+                partition_id: self.partition_id,
+            })
         {
             self.shared_addresses
                 .store(Arc::downgrade(&row_ids.row_ids));
@@ -2819,9 +2811,9 @@ impl PartitionDocuments {
             .await;
         }
 
-        let ascending_addresses_ready = CachedRowAddressOrder::from_raw(
-            self.ordered_validation.load(AtomicOrdering::Acquire),
-        ) != CachedRowAddressOrder::Unknown;
+        let ascending_addresses_ready =
+            CachedRowAddressOrder::from_raw(self.ordered_validation.load(AtomicOrdering::Acquire))
+                != CachedRowAddressOrder::Unknown;
         let projection_resident = match self.projection.get() {
             Some(projection) => match &projection.addresses {
                 AddressValues::Owned(_) => true,
@@ -2969,14 +2961,14 @@ impl PartitionDocuments {
             }
             None => false,
         };
-        let reverse_lookup_ready = match fetch_active_warm_ram_entry(index_cache, &reverse_key).await
-        {
-            Some(actual) => {
-                shared.shared_reverse_lookup.store(Arc::downgrade(&actual));
-                true
-            }
-            None => false,
-        };
+        let reverse_lookup_ready =
+            match fetch_active_warm_ram_entry(index_cache, &reverse_key).await {
+                Some(actual) => {
+                    shared.shared_reverse_lookup.store(Arc::downgrade(&actual));
+                    true
+                }
+                None => false,
+            };
 
         FtsPrewarmDocumentStatus {
             prewarm_complete: shared.prewarm_complete.initialized(),
@@ -3434,9 +3426,7 @@ impl PartitionDocuments {
                     let cached = match index_cache.get_resident_with_key(&key).await {
                         Some(existing) => existing,
                         None => {
-                            index_cache
-                                .insert_with_key(&key, local_proj.clone())
-                                .await;
+                            index_cache.insert_with_key(&key, local_proj.clone()).await;
                             local_proj.clone()
                         }
                     };
@@ -4203,15 +4193,17 @@ impl PartitionDocuments {
 
                     if cache_backed {
                         let cached_lengths = warm_cache
-                            .get_or_insert_with_key(lengths_key.clone(), || async move {
-                                Ok(lengths)
-                            })
+                            .get_or_insert_with_key(
+                                lengths_key.clone(),
+                                || async move { Ok(lengths) },
+                            )
                             .await?;
                         self.shared_lengths.store(Arc::downgrade(&cached_lengths));
                         let cached_proj = warm_cache
-                            .get_or_insert_with_key(proj_key.clone(), || async move {
-                                Ok(projection)
-                            })
+                            .get_or_insert_with_key(
+                                proj_key.clone(),
+                                || async move { Ok(projection) },
+                            )
                             .await?;
                         self.shared_projection.store(Arc::downgrade(&cached_proj));
                     } else {
@@ -4283,7 +4275,9 @@ impl PartitionDocuments {
                             })
                             .await?;
                         }
-                        warm_cache.insert_with_key(&lengths_key, pinned.clone()).await;
+                        warm_cache
+                            .insert_with_key(&lengths_key, pinned.clone())
+                            .await;
                         self.shared_lengths.store(Arc::downgrade(&pinned));
                     } else {
                         let reloaded = self.lengths_with_cache(&warm_cache, None).await?;
@@ -5076,7 +5070,7 @@ mod tests {
                 "docs",
                 Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             )
-                .expect("valid projection"),
+            .expect("valid projection"),
         );
         let projection = projection.resident(None).unwrap();
 
@@ -5167,7 +5161,7 @@ mod tests {
                 "docs",
                 Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             )
-                .expect("valid projection"),
+            .expect("valid projection"),
         );
         let projection = projection.resident(None).unwrap();
 
@@ -5385,9 +5379,14 @@ mod tests {
         .unwrap_err();
         assert!(mismatch.to_string().contains("sums to 10"));
 
-        let unquantized =
-            DocLengths::try_new(ScalarBuffer::from(vec![2, 3, 5]), 3, Some(10), false, "docs")
-                .unwrap();
+        let unquantized = DocLengths::try_new(
+            ScalarBuffer::from(vec![2, 3, 5]),
+            3,
+            Some(10),
+            false,
+            "docs",
+        )
+        .unwrap();
         let lengths =
             DocLengths::try_new(ScalarBuffer::from(vec![2, 3, 5]), 3, Some(10), true, "docs")
                 .unwrap();

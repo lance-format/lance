@@ -2042,7 +2042,9 @@ impl InvertedPartition {
                 Some(read_chunk_target_bytes),
                 pinned_v2.as_deref(),
             )?;
-        let state = self.inverted_list.chunk_build_state_with_metadata(pinned_v2);
+        let state = self
+            .inverted_list
+            .chunk_build_state_with_metadata(pinned_v2);
 
         let mut writer = dest_store
             .new_index_file(posting_path, schema.clone())

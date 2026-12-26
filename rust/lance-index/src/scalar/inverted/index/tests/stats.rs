@@ -1867,10 +1867,12 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
 async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
     let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
     counter.docs_opened.store(0, Ordering::Relaxed);
-    let frequencies =
-        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &["t0", "T0", "absent"])
-        .await
-        .unwrap();
+    let frequencies = read_inverted_term_frequencies(
+        index.live_store().unwrap().as_ref(),
+        &["t0", "T0", "absent"],
+    )
+    .await
+    .unwrap();
     assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
     assert_eq!(counter.read_range_calls(), 1);
     assert_eq!(counter.rows_read(), 1);

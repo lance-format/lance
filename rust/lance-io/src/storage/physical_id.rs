@@ -493,10 +493,7 @@ pub(crate) fn azure_physical_store_id(
         return None;
     }
 
-    let container = url_target
-        .container
-        .as_deref()
-        .or(configured_container)?;
+    let container = url_target.container.as_deref().or(configured_container)?;
     let account = url_target.account.as_deref().or(configured_account)?;
     let use_fabric_endpoint = url_target.use_fabric_endpoint || configured_use_fabric_endpoint;
     let effective_endpoint = url_target.endpoint.as_deref().or(configured_endpoint);
@@ -571,7 +568,10 @@ pub(crate) fn opendal_physical_store_id(
         }
     }
 
-    let bucket = normalized.get("bucket").copied().filter(|b| !b.is_empty())?;
+    let bucket = normalized
+        .get("bucket")
+        .copied()
+        .filter(|b| !b.is_empty())?;
     let endpoint = normalized.get("endpoint").copied()?;
     let canonical_endpoint = canonicalize_endpoint_url(endpoint)?;
     let normalized_root = normalized.get("root").copied().unwrap_or("");
@@ -603,12 +603,12 @@ pub(crate) fn opendal_physical_store_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    use crate::storage::StorageOptionsAccessor;
     use crate::storage::{
         BackendWrapper, Storage, StorageBackend, StorageParams, StorageProvider, StorageRegistry,
         providers::BackendConfig,
     };
-    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-    use crate::storage::StorageOptionsAccessor;
     use crate::utils::tracking_store::IOTracker;
     use std::sync::Arc;
 
@@ -715,13 +715,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let (sm3, _) = Storage::from_uri_and_params(
-            reg2,
-            "shared-memory://beta/",
-            &StorageParams::default(),
-        )
-        .await
-        .unwrap();
+        let (sm3, _) =
+            Storage::from_uri_and_params(reg2, "shared-memory://beta/", &StorageParams::default())
+                .await
+                .unwrap();
         assert!(sm1.physical_store_id().is_some());
         assert_eq!(sm1.physical_store_id(), sm2.physical_store_id());
         assert_ne!(sm1.physical_store_id(), sm3.physical_store_id());
@@ -772,13 +769,10 @@ mod tests {
 
         let reg = Arc::new(StorageRegistry::empty());
         reg.insert("custom", Arc::new(DelegatingProvider));
-        let (store, _) = Storage::from_uri_and_params(
-            reg,
-            "custom:///tmp/test",
-            &StorageParams::default(),
-        )
-        .await
-        .unwrap();
+        let (store, _) =
+            Storage::from_uri_and_params(reg, "custom:///tmp/test", &StorageParams::default())
+                .await
+                .unwrap();
         assert!(store.physical_store_id().is_none());
     }
 
@@ -788,8 +782,7 @@ mod tests {
         let non_ascii = HashMap::from([("abcdefgé".to_string(), "v".to_string())]);
         assert!(!has_custom_headers_or_proxy(&non_ascii));
 
-        let mixed_case_header =
-            HashMap::from([("HeAdErS.x-custom".to_string(), "1".to_string())]);
+        let mixed_case_header = HashMap::from([("HeAdErS.x-custom".to_string(), "1".to_string())]);
         assert!(has_custom_headers_or_proxy(&mixed_case_header));
     }
 
@@ -855,7 +848,10 @@ mod tests {
 
         // Virtual hosted style sensitivity
         let mut vh_opts = base_opts("http://127.0.0.1:9000", "AK1", "TOK1");
-        vh_opts.insert("virtual_hosted_style_request".to_string(), "true".to_string());
+        vh_opts.insert(
+            "virtual_hosted_style_request".to_string(),
+            "true".to_string(),
+        );
         let s1_vh = make_s3("s3://shared-bucket/idx", vh_opts).await;
         assert_ne!(s1.physical_store_id(), s1_vh.physical_store_id());
 
@@ -930,19 +926,14 @@ mod tests {
         let reg = Arc::new(StorageRegistry::default());
         let params = StorageParams {
             backend_wrappers: vec![Arc::new(crate::storage::test_utils::prefix::PrefixWrapper)],
-            storage_options_accessor: Some(Arc::new(
-                StorageOptionsAccessor::with_static_options(base_opts(
-                    "http://127.0.0.1:9000",
-                    "AK1",
-                    "TOK1",
-                )),
-            )),
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                base_opts("http://127.0.0.1:9000", "AK1", "TOK1"),
+            ))),
             ..Default::default()
         };
-        let (wrapped, _) =
-            Storage::from_uri_and_params(reg, "s3://shared-bucket/idx", &params)
-                .await
-                .unwrap();
+        let (wrapped, _) = Storage::from_uri_and_params(reg, "s3://shared-bucket/idx", &params)
+            .await
+            .unwrap();
         assert!(wrapped.physical_store_id().is_none());
     }
 
@@ -1189,10 +1180,7 @@ mod tests {
         assert_ne!(id_a, id_b);
 
         // Unset BaseUrl + service account JSON -> None (gcs_base_url risk)
-        let sa_opts = HashMap::from([(
-            GoogleConfigKey::ServiceAccountKey,
-            "{}".to_string(),
-        )]);
+        let sa_opts = HashMap::from([(GoogleConfigKey::ServiceAccountKey, "{}".to_string())]);
         assert!(gcs_physical_store_id("bucket", &sa_opts, &HashMap::new()).is_none());
 
         // Explicit BaseUrl overrides service account JSON ambiguity
@@ -1215,7 +1203,10 @@ mod tests {
         let base = |style: Option<&str>| {
             let mut m = HashMap::from([
                 ("bucket".to_string(), "b".to_string()),
-                ("endpoint".to_string(), "https://oss.example.com".to_string()),
+                (
+                    "endpoint".to_string(),
+                    "https://oss.example.com".to_string(),
+                ),
                 ("root".to_string(), "/".to_string()),
                 ("access_key_id".to_string(), "ak1".to_string()),
                 ("access_key_secret".to_string(), "sk1".to_string()),

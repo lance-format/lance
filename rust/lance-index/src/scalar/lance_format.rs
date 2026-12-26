@@ -1842,11 +1842,7 @@ impl LanceIndexStore {
         let metadata_key = IndexFileMetadataKey { path: &path };
 
         // Fast path: metadata already cached -> zero I/O, no extra scheduler.
-        if let Some(metadata) = self
-            .scoped_metadata_cache
-            .get_with_key(&metadata_key)
-            .await
-        {
+        if let Some(metadata) = self.scoped_metadata_cache.get_with_key(&metadata_key).await {
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
                 .scheduler
@@ -1974,10 +1970,7 @@ impl LanceIndexStore {
         // same (immutable) file. Build the reader from it directly so that no
         // footer/schema/column-metadata bytes are fetched again.
         if self.payload_read_budget.is_none()
-            && let Some(metadata) = self
-                .scoped_metadata_cache
-                .get_with_key(&metadata_key)
-                .await
+            && let Some(metadata) = self.scoped_metadata_cache.get_with_key(&metadata_key).await
         {
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler

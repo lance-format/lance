@@ -622,7 +622,9 @@ impl CacheBackend for SimulatedTieredBackend {
             if codec.serialize(&entry, &mut buf).is_ok() {
                 self.disk.lock().unwrap().insert(key.clone(), (buf, size));
             }
-            self.ram_persistent.insert(key, entry, size, Some(codec)).await;
+            self.ram_persistent
+                .insert(key, entry, size, Some(codec))
+                .await;
         } else {
             self.ram_only
                 .lock()
@@ -1200,8 +1202,20 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
         .await
         .unwrap();
     let inv_b = idx_b.as_any().downcast_ref::<InvertedIndex>().unwrap();
-    assert!(inv_b.partitions[0].inverted_list.loaded_v2_metadata().is_some());
-    assert!(inv_b.partitions[0].docs.modern().unwrap().cached_lengths().is_some());
+    assert!(
+        inv_b.partitions[0]
+            .inverted_list
+            .loaded_v2_metadata()
+            .is_some()
+    );
+    assert!(
+        inv_b.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .cached_lengths()
+            .is_some()
+    );
     assert_eq!(search_term(inv_b, "beta").await, vec![10, 20]);
     assert_eq!(
         reads.load(Ordering::Relaxed),
@@ -1454,7 +1468,12 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
             .is_none(),
         "second replacement must leave shared weak pointer dead before snapshot active readiness"
     );
-    assert!(snapshot.prewarm_residency_result(false).await.fully_resident);
+    assert!(
+        snapshot
+            .prewarm_residency_result(false)
+            .await
+            .fully_resident
+    );
     let rebound_from_snap = InvertedIndexPlugin
         .rebind_with_remapping(snapshot.as_ref(), store.clone(), None)
         .unwrap()
@@ -1691,7 +1710,10 @@ async fn test_pin_proof_replacement_races_and_ordered_validation_rebind() {
         .rebind_with_remapping(snapshot_dyn.as_ref(), store.clone(), None)
         .unwrap()
         .expect("snapshot rebinds while physical handle is resident");
-    let rebound = rebound_dyn.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let rebound = rebound_dyn
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .unwrap();
     let proj = rebound.partitions[0]
         .docs
         .modern()
@@ -1754,8 +1776,8 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             legacy_obj_path,
             Arc::new(LanceCache::no_cache()),
         ));
-        let details = prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails::default())
-            .unwrap();
+        let details =
+            prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails::default()).unwrap();
         let cache = LanceCache::with_capacity(8 * 1024 * 1024);
 
         let t1 = tokio::spawn({
@@ -1824,11 +1846,21 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
         );
         let dir = lance_core::utils::tempfile::TempStrDir::default();
         let dir_path = std::path::Path::new(dir.as_str());
-        std::fs::copy(legacy_src.join("tokens.lance"), dir_path.join("part_0_tokens.lance"))
-            .unwrap();
-        std::fs::copy(legacy_src.join("invert.lance"), dir_path.join("part_0_invert.lance"))
-            .unwrap();
-        std::fs::copy(legacy_src.join("docs.lance"), dir_path.join("part_0_docs.lance")).unwrap();
+        std::fs::copy(
+            legacy_src.join("tokens.lance"),
+            dir_path.join("part_0_tokens.lance"),
+        )
+        .unwrap();
+        std::fs::copy(
+            legacy_src.join("invert.lance"),
+            dir_path.join("part_0_invert.lance"),
+        )
+        .unwrap();
+        std::fs::copy(
+            legacy_src.join("docs.lance"),
+            dir_path.join("part_0_docs.lance"),
+        )
+        .unwrap();
 
         let obj_path = lance_io::storage::Path::from_filesystem_path(dir_path).unwrap();
         let writer_store = Arc::new(LanceIndexStore::new(
@@ -1844,7 +1876,10 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             .await
             .unwrap();
         let metadata = HashMap::from([
-            ("partitions".to_owned(), serde_json::to_string(&vec![0_u64]).unwrap()),
+            (
+                "partitions".to_owned(),
+                serde_json::to_string(&vec![0_u64]).unwrap(),
+            ),
             (
                 "params".to_owned(),
                 serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
@@ -2125,7 +2160,10 @@ async fn test_mapping_snapshot_deep_size_accounting() {
         .cache_snapshot(inv_one)
         .unwrap()
         .expect("1-partition verified snapshot");
-    let snap_one = snap_one_dyn.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let snap_one = snap_one_dyn
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .unwrap();
 
     let idx_two = InvertedIndexPlugin
         .load_index(
@@ -2142,7 +2180,10 @@ async fn test_mapping_snapshot_deep_size_accounting() {
         .cache_snapshot(inv_two)
         .unwrap()
         .expect("2-partition verified snapshot");
-    let snap_two = snap_two_dyn.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let snap_two = snap_two_dyn
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .unwrap();
 
     let mut ctx = lance_core::deepsize::Context::default();
     let snap_one_children = snap_one.deep_size_of_children(&mut ctx);

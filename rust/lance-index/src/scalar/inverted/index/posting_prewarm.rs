@@ -624,25 +624,25 @@ impl PostingListReader {
                 max_bytes: *max_bytes,
                 token_count,
             };
-            let directory =
-                match probe_cached_value(&warm_cache, &key, &mut local_reads_left).await {
-                    Some(dir) => Some(dir),
-                    None => {
-                        // Pin-proof recovery: if an active query still pins evicted
-                        // boundaries, re-insert them into `warm_cache` with 0 source I/O.
-                        if let Some(pinned) = self.grouping.pinned_weak_boundaries()
-                            && pinned.ends.last().copied().map(|n| n as usize) == Some(token_count)
-                        {
-                            warm_cache.insert_with_key(&key, pinned.clone()).await;
-                            self.grouping
-                                .publish_for_cache(pinned.clone(), &warm_cache, token_count)
-                                .await;
-                            Some(pinned)
-                        } else {
-                            None
-                        }
+            let directory = match probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
+            {
+                Some(dir) => Some(dir),
+                None => {
+                    // Pin-proof recovery: if an active query still pins evicted
+                    // boundaries, re-insert them into `warm_cache` with 0 source I/O.
+                    if let Some(pinned) = self.grouping.pinned_weak_boundaries()
+                        && pinned.ends.last().copied().map(|n| n as usize) == Some(token_count)
+                    {
+                        warm_cache.insert_with_key(&key, pinned.clone()).await;
+                        self.grouping
+                            .publish_for_cache(pinned.clone(), &warm_cache, token_count)
+                            .await;
+                        Some(pinned)
+                    } else {
+                        None
                     }
-                };
+                }
+            };
             let Some(directory) = directory else {
                 return Ok(false);
             };
@@ -657,7 +657,10 @@ impl PostingListReader {
         } else {
             None
         };
-        let Some(loaded) = self.ensure_v2_metadata_cached_and_pinned(&warm_cache).await? else {
+        let Some(loaded) = self
+            .ensure_v2_metadata_cached_and_pinned(&warm_cache)
+            .await?
+        else {
             return Ok(false);
         };
         let mut start = 0;
@@ -1566,11 +1569,8 @@ impl PostingListReader {
             let mut list_children = 0u64;
             let mut chunk_bytes = 0u64;
             while tok_end < self.len() && tok_end - tok_start < max_tokens {
-                let next_children = self.max_list_children_for_token(
-                    tok_end,
-                    with_position,
-                    pinned_v2_metadata,
-                );
+                let next_children =
+                    self.max_list_children_for_token(tok_end, with_position, pinned_v2_metadata);
                 if next_children > max_list_children {
                     return Err(Error::index(format!(
                         "posting token {tok_end} requires {next_children} List child values, exceeding the per-batch limit {max_list_children}"

@@ -231,9 +231,9 @@ async fn combined_fields_search_impl(
         .iter()
         .flat_map(|column| &column.indices)
         .any(|index| {
-            index
-                .store_ref()
-                .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
+            index.store_ref().is_some_and(|store| {
+                crate::scalar::lance_format::index_payload_budget(store).is_some()
+            })
         })
     {
         return Err(Error::backpressure(
