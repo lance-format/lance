@@ -3916,6 +3916,10 @@ class LanceDataset(pa.dataset.Dataset):
         This marks rows as deleted, but does not physically remove them from the
         files. This keeps the existing indexes still valid.
 
+        If a predicate scan finds no matches, the delete does not create a
+        version unless you supply a ``commit_message``. Use ``delete("false")``
+        to explicitly commit a new version without removing rows.
+
         Parameters
         ----------
         predicate : str or pa.compute.Expression

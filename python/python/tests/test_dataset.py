@@ -9026,6 +9026,16 @@ def test_delete_commit_message(tmp_path: Path, predicate):
     assert reopened.read_transaction(reopened.version).transaction_properties == {
         LANCE_COMMIT_MESSAGE_KEY: "Remove row 1"
     }
+    version = reopened.version
+    assert reopened.delete(predicate) == {"num_deleted_rows": 0}
+    assert reopened.version == version
+    assert reopened.delete(predicate, commit_message="Already deleted") == {
+        "num_deleted_rows": 0
+    }
+    assert reopened.version == version + 1
+    assert reopened.read_transaction(reopened.version).transaction_properties == {
+        LANCE_COMMIT_MESSAGE_KEY: "Already deleted"
+    }
 
 
 def test_delete_rejects_trailing_clause(tmp_path: Path):
@@ -17653,8 +17663,9 @@ def test_commit_message_and_get_properties(tmp_path):
         == "first commit"
     )
     # 3. Test case: Transaction with no properties at all
-    # A delete operation creates a new version that may have no properties.
-    dataset.delete("a > 100")  # A no-op delete
+    dataset.delete("a > 100")
+    assert len(dataset.get_transactions()) == 2
+    dataset.delete("false")  # Explicitly commit without changing the rows.
     transactions = dataset.get_transactions()
     assert len(transactions) == 3
     # The latest transaction from delete should have no properties.
