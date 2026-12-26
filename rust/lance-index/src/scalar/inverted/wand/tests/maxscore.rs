@@ -845,6 +845,88 @@ fn maxscore_first_required_keeps_winners_on_the_buffer() {
     assert!(wand.maxscore_single_essential_windows > 0);
 }
 
+fn maxscore_frequency_rows<const N: usize>(
+    rows: &[[u32; N]],
+    bounds: [f32; N],
+    n: usize,
+) -> (DocSet, Vec<PostingIterator>) {
+    let mut docs = DocSet::default();
+    for doc in 0..n {
+        docs.append(doc as u64, 16);
+    }
+    let postings = bounds
+        .into_iter()
+        .enumerate()
+        .map(|(term, bound)| {
+            let (ids, freqs) = (0..n)
+                .filter_map(|doc| {
+                    let freq = rows[doc % rows.len()][term];
+                    (freq != 0).then_some((doc as u32, freq))
+                })
+                .unzip();
+            PostingIterator::with_query_weight(
+                format!("t{term}"),
+                term as u32,
+                term as u32,
+                1.0,
+                generate_posting_list_with_freqs(ids, freqs, bound, None, true),
+                n,
+            )
+        })
+        .collect();
+    (docs, postings)
+}
+
+#[rstest]
+#[case::keep_shared_tie(3, 10.0)]
+#[case::raise_local_floor(2, 11.0)]
+fn maxscore_scalar_probes_follow_the_local_floor(
+    #[case] limit: usize,
+    #[case] expected_floor: f32,
+) {
+    // Three optional bounds sum to six. The first hits tie the shared
+    // floor, then the heap fills and the floor becomes local. A miss on
+    // term 3 rules out doc 4 even though it passed the full-prefix test.
+    let rows = [
+        [4, 1, 2, 3],
+        [4, 1, 2, 3],
+        [4, 1, 2, 3],
+        [1, 1, 2, 3],
+        [6, 1, 2, 0],
+        [5, 1, 2, 3],
+        [6, 1, 2, 3],
+    ];
+    let (docs, postings) = maxscore_frequency_rows(&rows, [6.0, 1.0, 2.0, 3.0], rows.len());
+    let mut wand = Wand::new(Operator::Or, postings.into_iter(), &docs, UnitScorer)
+        .with_shared_threshold(Arc::new(AtomicU32::new(10.0_f32.to_bits())));
+    let mut hits = wand
+        .maxscore_search(
+            &FtsSearchParams::default().with_limit(Some(limit)),
+            &NoOpMetricsCollector,
+        )
+        .unwrap();
+    assert_eq!(wand.maxscore_single_essential_windows, 1);
+    assert_eq!(wand.threshold, expected_floor);
+    assert!(!wand.floor_mode.is_inclusive());
+    hits.sort_unstable_by_key(|hit| hit.document);
+    assert_eq!(hits.len(), limit);
+    assert_eq!(hits[limit - 1].document, 6);
+    assert_eq!(hits[limit - 2].document, 5);
+    if limit == 3 {
+        assert!(hits[0].document < 3);
+    }
+    for hit in hits {
+        let row = rows[hit.document as usize];
+        assert_eq!(hit.score, row.iter().sum::<u32>() as f32);
+        assert!(
+            hit.freqs.iter().copied().eq(row
+                .into_iter()
+                .enumerate()
+                .map(|(term, freq)| (term as u32, freq)))
+        );
+    }
+}
+
 #[rstest]
 #[case::driver_alone_can_win(9.5, false)]
 #[case::first_probe_required(12.5, false)]
@@ -869,30 +951,8 @@ fn maxscore_keeps_optional_frequencies_aligned_after_pruning(
         [9, 2, 3],
     ];
     let n = 2 * MAX_POSTING_BLOCK_SIZE + 5;
-    let mut docs = DocSet::default();
-    for doc in 0..n {
-        docs.append(doc as u64, 16);
-    }
-    let postings = [10.0, 2.0, 4.0]
-        .into_iter()
-        .enumerate()
-        .map(|(term, bound)| {
-            let (ids, freqs) = (0..n)
-                .filter_map(|doc| {
-                    let freq = rows[doc % rows.len()][term];
-                    (freq != 0).then_some((doc as u32, freq))
-                })
-                .unzip();
-            PostingIterator::with_query_weight(
-                format!("t{term}"),
-                term as u32,
-                term as u32,
-                1.0,
-                generate_posting_list_with_freqs(ids, freqs, bound, None, true),
-                n,
-            )
-        });
-    let mut wand = Wand::new(Operator::Or, postings, &docs, UnitScorer);
+    let (docs, postings) = maxscore_frequency_rows(&rows, [10.0, 2.0, 4.0], n);
+    let mut wand = Wand::new(Operator::Or, postings.into_iter(), &docs, UnitScorer);
     if shared {
         wand = wand.with_shared_threshold(Arc::new(AtomicU32::new(floor.to_bits())));
     } else {

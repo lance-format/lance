@@ -18,8 +18,8 @@ use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_smallvec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
 use super::bounds::{
-    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
-    score_sum_upper_bound_factor,
+    CompetitiveFloorMode, exclusive_partial_score_limit, score_sum_cannot_compete,
+    score_sum_upper_bound, score_sum_upper_bound_factor,
 };
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
@@ -529,7 +529,25 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 let essential_term = posting.term_index();
                 let essential_weight = posting.query_weight;
-                let sole_query_clause = non_essential.is_empty();
+                // With three or more optionals the scalar loop tests the same
+                // suffix against many essential hits. Invert that test once
+                // per floor, including changes of tie mode at the same score.
+                let score_limit = |floor: f32, mode: CompetitiveFloorMode| {
+                    let cutoff = match mode {
+                        CompetitiveFloorMode::Exclusive => floor,
+                        CompetitiveFloorMode::Inclusive => floor.next_down(),
+                    };
+                    if floor.is_finite() && cutoff > 0.0 {
+                        exclusive_partial_score_limit(
+                            total_non_essential_bound,
+                            cutoff,
+                            total_sum_upper_bound_factor,
+                        )
+                    } else {
+                        None
+                    }
+                };
+                let mut limit = score_limit(self.threshold, self.floor_mode);
                 let scores_by_query_rank = soa_scratch.scores_by_query_rank.as_mut_slice();
 
                 macro_rules! consider_candidate {
@@ -553,27 +571,28 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     )
                             }
                         };
-                        if !(self.threshold > 0.0
-                            && score_sum_cannot_compete(
+                        let skip = match limit {
+                            Some(max_rejected) => score <= max_rejected,
+                            None => cannot_compete(
                                 score,
                                 total_non_essential_bound,
                                 self.threshold,
                                 total_sum_upper_bound_factor,
                                 self.floor_mode,
-                            ))
-                        {
+                            ),
+                        };
+                        if !skip {
                             if let Some(document_key) =
                                 self.documents.document_key_for_doc_id(doc as u32)
                             {
                                 let mut total = score;
-                                if !sole_query_clause {
-                                    scores_by_query_rank.fill(0.0);
-                                    scores_by_query_rank[essential_query_rank] = score;
-                                }
+                                scores_by_query_rank.fill(0.0);
+                                scores_by_query_rank[essential_query_rank] = score;
                                 let mut rejected = false;
                                 for i in (0..non_essential.len()).rev() {
-                                    if self.threshold > 0.0
-                                        && score_sum_cannot_compete(
+                                    // The entry test already covers the full prefix.
+                                    if i + 1 < non_essential.len()
+                                        && cannot_compete(
                                             total,
                                             non_essential[i].prefix_bound,
                                             self.threshold,
@@ -614,14 +633,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                 // Apply the caller's floor mode only after the
                                 // canonical query-order score is available.
                                 if !rejected {
-                                    let canonical_score = if sole_query_clause {
-                                        score
-                                    } else {
-                                        scores_by_query_rank
-                                            .iter()
-                                            .copied()
-                                            .fold(0.0_f32, |sum, contribution| sum + contribution)
-                                    };
+                                    let canonical_score = scores_by_query_rank
+                                        .iter()
+                                        .copied()
+                                        .fold(0.0_f32, |sum, contribution| sum + contribution);
                                     if self.threshold <= 0.0
                                         || self
                                             .floor_mode
@@ -648,6 +663,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                         )? && let Some(kth) = candidates.kth_score_if_full()
                                         {
                                             self.update_threshold(kth, params.wand_factor);
+                                            limit = score_limit(self.threshold, self.floor_mode);
                                         }
                                     }
                                 }
