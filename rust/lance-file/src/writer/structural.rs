@@ -43,7 +43,7 @@ use lance_io::{
     storage::Storage,
     traits::Writer as ObjectWriter,
 };
-use log::{debug, warn};
+use log::debug;
 use prost::Message;
 use prost_types::Any;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -52,10 +52,7 @@ use tracing::instrument;
 use crate::{
     datatypes::FieldsWithMeta,
     format::{pb, pbfile},
-    writer::{
-        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriterOptions,
-        PAGE_BUFFER_ALIGNMENT,
-    },
+    writer::{ExpectedTypes, FileWriterOptions, PAGE_BUFFER_ALIGNMENT, read_env_max_page_bytes},
 };
 
 use super::{
@@ -68,10 +65,6 @@ mod page_buffer_tail;
 use page_buffer_tail::{DEFERRED_BUFFER_OFFSET, PageBufferTail};
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
-
-// V2.1+ splits large pages on read instead of write. This write-time limit is
-// retained as a best-effort memory bound and is not a grammar decision.
-const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
 // Pages encoded ahead of the writer, about 512 MiB at the default page size. Large
 // pages also split their compression across the CPU pool, so more slots add memory
@@ -912,19 +905,7 @@ fn field_has_non_nullable(field: &Field) -> bool {
 
 fn default_max_page_bytes() -> u64 {
     static MAX_PAGE: OnceLock<u64> = OnceLock::new();
-    *MAX_PAGE.get_or_init(|| {
-        std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
-            .map(|value| {
-                value.parse::<u64>().unwrap_or_else(|error| {
-                    warn!(
-                        "Failed to parse {}: {}, using default",
-                        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, error
-                    );
-                    MAX_PAGE_BYTES as u64
-                })
-            })
-            .unwrap_or(MAX_PAGE_BYTES as u64)
-    })
+    *MAX_PAGE.get_or_init(read_env_max_page_bytes)
 }
 
 /// Runs field encoders and row accounting without selecting a file grammar.
