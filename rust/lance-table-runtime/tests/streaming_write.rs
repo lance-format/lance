@@ -9,16 +9,16 @@ use std::sync::{
 };
 
 use arrow_array::types::{Int32Type, UInt64Type};
-use arrow_array::{Array, LargeListArray, ListArray, StructArray};
+use arrow_array::{Array, Int32Array, LargeListArray, ListArray, StructArray};
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, cast::AsArray, record_batch};
 use arrow_buffer::OffsetBuffer;
-use arrow_schema::{Field, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use bytes::Bytes;
 use futures::{TryStreamExt, stream};
 use lance_core::cache::LanceCache;
-use lance_core::datatypes::BlobHandling;
+use lance_core::datatypes::{BlobHandling, LANCE_UNENFORCED_PRIMARY_KEY_POSITION};
 use lance_core::{
-    Error, ROW_ADDR, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema,
+    Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, Result, datatypes::BlobKind, datatypes::Schema,
     utils::address::RowAddress,
 };
 use lance_derive::async_trait;
@@ -645,6 +645,65 @@ async fn write_and_read_blob_storage_kinds() {
             .iter()
             .all(|fields| fields.len() == 1 && fields.values().all(|objects| objects.is_empty()))
     );
+}
+
+#[rstest]
+#[case::plain(false)]
+#[case::with_primary_key_metadata(true)]
+#[tokio::test]
+async fn overlay_validates_primary_key_values(#[case] preserve_metadata: bool) -> Result<()> {
+    let id = Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+        LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+        "1".to_string(),
+    )]));
+    let schema = ArrowSchema::new(vec![Field::new("value", DataType::Int32, true), id.clone()]);
+    let initial = RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(Int32Array::from(vec![10])),
+            Arc::new(Int32Array::from(vec![1])),
+        ],
+    )?;
+    let table = InsertBuilder::new("memory://")
+        .execute(vec![initial])
+        .await?;
+    let fragment = &table.get_fragments()[0];
+
+    // The batch may declare id nullable, but its values must still be non-null.
+    let mut writer = fragment.write_overlay(table.schema()).await?;
+    let mut update = record_batch!((ROW_ADDR, UInt64, [0]), ("id", Int32, [2]))?;
+    if preserve_metadata {
+        update = update.with_schema(Arc::new(ArrowSchema::new(vec![
+            ROW_ADDR_FIELD.clone(),
+            id.with_nullable(true),
+        ])))?;
+    }
+    writer.write_batch(&update).await?;
+    let group = writer.finish().await?.unwrap();
+    let updated = CommitBuilder::new(&table)
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            None,
+        ))
+        .await?;
+    let row = updated.take(&[0], updated.schema()).await?;
+    assert_eq!(row["id"].as_primitive::<Int32Type>().value(0), 2);
+    assert_eq!(values(&row), &[10]);
+
+    let mut writer = fragment.write_overlay(table.schema()).await?;
+    let invalid = record_batch!((ROW_ADDR, UInt64, [0]), ("id", Int32, [None::<i32>]))?
+        .with_schema(update.schema())?;
+    let err = Error::from(writer.write_batch(&invalid).await.unwrap_err());
+    writer.abort().await;
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(
+        err.to_string().contains("`id` contained null values"),
+        "{err}"
+    );
+    Ok(())
 }
 
 #[rstest]
