@@ -1845,11 +1845,17 @@ impl StructuralCompositeDecodeArrayTask {
                 Error::invalid_input(format!("Decode buffer length {len} exceeds usize"))
             })?;
             let mut buffer = Vec::new();
-            buffer.try_reserve_exact(capacity).map_err(|err| {
+            let reserve_err = |err| {
                 Error::invalid_input(format!(
                     "Cannot reserve {capacity} decode buffer elements: {err}"
                 ))
-            })?;
+            };
+            if let Err(first_err) = buffer.try_reserve_exact(capacity) {
+                if crate::output_pool::drain_var_buffer_pool() == 0 {
+                    return Err(reserve_err(first_err));
+                }
+                buffer.try_reserve_exact(capacity).map_err(reserve_err)?;
+            }
             Ok(buffer)
         }
 
@@ -1865,7 +1871,13 @@ impl StructuralCompositeDecodeArrayTask {
             page_plans.len(),
             plan.decompressed_bytes
         );
-        let mut data = reserve(plan.decompressed_bytes)?;
+        let data_capacity = usize::try_from(plan.decompressed_bytes).map_err(|_| {
+            Error::invalid_input(format!(
+                "Decode buffer length {} exceeds usize",
+                plan.decompressed_bytes
+            ))
+        })?;
+        let mut data = crate::output_pool::checkout_var_buffer(data_capacity)?;
         let num_offsets = plan.num_values.checked_add(1).ok_or_else(|| {
             Error::invalid_input(format!(
                 "Offset count overflowed for {} values",
@@ -1925,7 +1937,7 @@ impl StructuralCompositeDecodeArrayTask {
         };
         let data = DataBlock::VariableWidth(VariableWidthBlock {
             bits_per_offset: plan.bits_per_offset,
-            data: LanceBuffer::from(data),
+            data: data.into_pooled_buffer(),
             offsets,
             num_values: plan.num_values,
             block_info: BlockInfo::new(),
@@ -2886,6 +2898,8 @@ mod tests {
 
     use crate::EncodingsIo;
     use crate::buffer::LanceBuffer;
+    #[cfg(feature = "zstd")]
+    use crate::compression::VariablePerValueDecompressor;
     use crate::compression::VariableWidthOffsets;
     use crate::constants::PACKED_STRUCT_META_KEY;
     use crate::data::{BlockInfo, DataBlock, DictionaryDataBlock, FixedWidthDataBlock};
@@ -2904,6 +2918,8 @@ mod tests {
     use crate::encodings::physical::binary::VariableDecoder;
     #[cfg(any(feature = "zstd", feature = "lz4"))]
     use crate::encodings::physical::block::CompressionScheme;
+    #[cfg(feature = "zstd")]
+    use crate::encodings::physical::block::{CompressedBufferEncoder, CompressionConfig};
     use crate::format::metadata;
     use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
     use crate::testing::SimulatedScheduler;
@@ -3092,6 +3108,50 @@ mod tests {
         );
         assert_eq!(views.data_buffers().len(), 2);
         assert_eq!([views.value(0).as_ptr(), views.value(2).as_ptr()], pointers);
+    }
+
+    /// Byte views keep a page payload only if `Buffer::into_mutable` accepts it, which never
+    /// holds for a pooled (custom) allocation. A compressed page above the pool threshold must
+    /// therefore still decode into a standard allocation and be retained zero-copy.
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn compressed_byte_view_page_above_pool_threshold_is_retained() {
+        // A value above the 1 MiB pool threshold plus an inline-sized one. A retained page keeps
+        // the inline bytes in its data buffer; a copied page holds only the referenced bytes.
+        let large = vec![b'v'; 3 << 19];
+        let small = b"tiny";
+        let mut raw = large.clone();
+        raw.extend_from_slice(small);
+        let value_offsets = [0_u64, large.len() as u64, raw.len() as u64];
+        let compressor = CompressedBufferEncoder::try_new(CompressionConfig::new(
+            CompressionScheme::Zstd,
+            Some(0),
+        ))
+        .unwrap();
+        let mut compressed = Vec::new();
+        let offsets = compressor
+            .per_value_compress(&raw, &value_offsets, &mut compressed)
+            .unwrap();
+        let decompressor: Arc<dyn VariablePerValueDecompressor> = Arc::new(compressor);
+        let task = variable_bridge_raw_task(decompressor, compressed, offsets, 64, 2, vec![0, 0]);
+
+        let decoded = Box::new(ByteViewTask {
+            tasks: vec![task],
+            data_type: DataType::LargeBinary,
+            should_validate: true,
+            num_rows: 2,
+        })
+        .decode()
+        .unwrap();
+        let views = decoded.array.as_binary_view();
+        assert_eq!(views.value(0), large.as_slice());
+        assert_eq!(views.value(1), small);
+        assert_eq!(views.data_buffers().len(), 1);
+        assert_eq!(
+            views.data_buffers()[0].len(),
+            raw.len(),
+            "the decompressed page payload was copied instead of retained"
+        );
     }
 
     #[derive(Debug)]
