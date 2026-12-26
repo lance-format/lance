@@ -2114,6 +2114,72 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn resolved_fts_plan_only_admits_indexed_column_output(
+        #[values(false, true)] stable_row_ids: bool,
+    ) -> Result<()> {
+        use lance_index::scalar::FullTextSearchQuery;
+        use lance_index::scalar::inverted::query::{
+            BooleanQuery, FtsQuery, MatchQuery, Occur, PhraseQuery,
+        };
+
+        let mut data = TestVectorDataset::new(LanceFileVersion::Stable, stable_row_ids).await?;
+        data.make_fts_index().await?;
+        let term =
+            |s: &str| FtsQuery::Match(MatchQuery::new(s.to_owned()).with_column(Some("s".into())));
+        let query = |q| FullTextSearchQuery::new_query(q).limit(Some(10));
+        for q in [
+            term("s"),
+            FtsQuery::Phrase(PhraseQuery::new("s 1".into()).with_column(Some("s".into()))),
+            FtsQuery::Boolean(BooleanQuery::new([
+                (Occur::Must, term("s")),
+                (Occur::Should, term("1")),
+            ])),
+        ] {
+            let mut scan = data.dataset.scan();
+            scan.empty_project()?
+                .with_row_id()
+                .fast_search()
+                .full_text_search(query(q))?
+                .limit(Some(10), None)?
+                .batch_size(17);
+            let plan = scan.create_native_plan().await?;
+            assert!(
+                is_resolved_fts_plan(plan.as_ref()),
+                "{}",
+                DisplayableExecutionPlan::new(plan.as_ref()).indent(false)
+            );
+            assert_eq!(plan.properties().output_partitioning().partition_count(), 1);
+            let expected = execute_plan(plan.clone(), scan.execution_options())?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert!(!expected.is_empty());
+            let actual = scan
+                .try_into_stream()
+                .await?
+                .try_collect::<Vec<_>>()
+                .await?;
+            assert_eq!(actual, expected);
+
+            // Even a computed projection over an eligible subtree stays on
+            // the full context path, as does a prefilter subplan.
+            let computed = DFProjectionExec::try_new(
+                [(
+                    Arc::new(Literal::new(ScalarValue::Int32(Some(1)))) as Arc<dyn PhysicalExpr>,
+                    "one".to_owned(),
+                )],
+                plan,
+            )?;
+            assert!(!is_resolved_fts_plan(&computed));
+            scan.prefilter(true).filter("lower(s) = 's-1'")?;
+            let filtered = scan.create_native_plan().await?;
+            assert!(!is_resolved_fts_plan(filtered.as_ref()));
+            assert_eq!(scan.try_into_batch().await?.num_rows(), 1);
+        }
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_vector_overlay_mask_domain(
         #[values(MaskDomain::RowId, MaskDomain::RowAddress)] index_domain: MaskDomain,
     ) -> Result<()> {

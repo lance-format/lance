@@ -1393,6 +1393,38 @@ mod tests {
     }
 
     #[test]
+    fn resolved_task_context_keeps_execution_state_but_skips_function_maps() {
+        let options = LanceExecutionOptions {
+            batch_size: Some(17),
+            execution_stats_callback: Some(Arc::new(|_: &ExecutionSummaryCounts| {})),
+            ..Default::default()
+        };
+        let session = get_session_context(&options);
+        let first = get_task_context_for_resolved_plan(&session, &options).unwrap();
+        let second = get_task_context_for_resolved_plan(&session, &options).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(first.session_id(), session.session_id());
+        assert_eq!(first.session_config().batch_size(), 17);
+        assert_eq!(
+            first.session_config().target_partitions(),
+            session.copied_config().target_partitions()
+        );
+        assert!(first.scalar_functions().is_empty());
+        assert!(first.higher_order_functions().is_empty());
+        assert!(first.aggregate_functions().is_empty());
+        assert!(first.window_functions().is_empty());
+        assert!(PeakRecordingPool::from_pool(first.memory_pool().as_ref()).is_some());
+        assert!(!Arc::ptr_eq(first.memory_pool(), second.memory_pool()));
+        let full = get_task_context(&session, &options).unwrap();
+        assert!(full.scalar_functions().contains_key("contains_tokens"));
+        let invalid = LanceExecutionOptions {
+            batch_size: Some(0),
+            ..Default::default()
+        };
+        assert!(get_task_context_for_resolved_plan(&session, &invalid).is_err());
+    }
+
+    #[test]
     fn test_task_context_per_execution() {
         let default_options = LanceExecutionOptions::default();
         let session_ctx = get_session_context(&default_options);
