@@ -1902,6 +1902,23 @@ def test_blob_column_paths(tmp_path, version, sharded):
             next(iter(LanceDataset(ds, batch_size=4, columns=[column])))
 
 
+def test_blob_column_name_in_other_case(tmp_path):
+    """SQL also finds a column by a name in another case."""
+    blobs = lance.blob_array([b"a", b"b"])
+    meta = pa.StructArray.from_arrays([blobs], fields=[lance.blob_field("image")])
+    fields = [pa.field("Meta", meta.type), lance.blob_field("Image")]
+    table = pa.table([meta, blobs], schema=pa.schema(fields))
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+    (batch,) = LanceDataset(
+        ds,
+        batch_size=2,
+        columns={"a": "meta.image", "b": "IMAGE"},
+        to_tensor_fn=lambda batch, **_: batch,
+    )
+    for name in "ab":
+        assert [file.read() for file in batch[name]] == [b"a", b"b"]
+
+
 def test_nested_blob_column_with_filtered_samples(tmp_path):
     blobs = lance.blob_array([b"a", b"b", b"c", b"d"])
     meta = pa.StructArray.from_arrays([blobs], fields=[lance.blob_field("image")])

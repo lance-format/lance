@@ -20,6 +20,7 @@ from typing import (
     Literal,
     Optional,
     Protocol,
+    Tuple,
     Union,
 )
 
@@ -31,7 +32,7 @@ from lance._dataset.cache import CachedDataset
 from lance.dependencies import _check_for_numpy, torch
 from lance.dependencies import numpy as np
 
-from ..lance import _parse_field_path
+from ..lance import _format_field_path, _parse_field_path
 from ..sampler import (
     FullScanSampler,
     Sampler,
@@ -70,27 +71,36 @@ def _is_blob_column(field: pa.Field) -> bool:
     )
 
 
-def _field_at_path(schema: pa.Schema, path: str) -> Optional[pa.Field]:
-    """The field of a column path such as ``a.b`` or ``` `my column` ```, or None if
-    *path* is no such path."""
+def _field_at_path(
+    schema: pa.Schema, path: str
+) -> Tuple[Optional[pa.Field], Optional[str]]:
+    """The field of a column path such as ``a.b`` or ``` `my column` ```, and its path
+    with the stored names. Both are None if *path* is no such path.
+
+    Like SQL, this ignores the case of a name if only one field matches then."""
     index = schema.get_field_index(path)
     if index >= 0:
-        return schema.field(index)
+        return schema.field(index), path
     try:
         names = _parse_field_path(path)
     except ValueError:
-        return None
-    parent, field = schema, None
+        return None, None
+    parent, field, stored = schema, None, []
     for name in names:
         if field is not None:
             if not pa.types.is_struct(field.type):
-                return None
+                return None, None
             parent = field.type
         index = parent.get_field_index(name)
-        if index < 0:
-            return None
-        field = parent.field(index)
-    return field
+        if index >= 0:
+            field = parent.field(index)
+        else:
+            matches = [f for f in parent if f.name.lower() == name.lower()]
+            if len(matches) != 1:
+                return None, None
+            (field,) = matches
+        stored.append(field.name)
+    return field, _format_field_path(stored)
 
 
 def _is_bfloat16_type(t: pa.DataType) -> bool:
@@ -763,7 +773,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
             # expression that is the path of a column can select a blob column.
-            field = _field_at_path(schema, source)
+            field, stored = _field_at_path(schema, source)
             if field is None or not _is_blob_column(field):
                 continue
             if (
@@ -773,7 +783,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
             ):
                 continue
             logging.debug("Column %s is a Blob column", col)
-            blob_cols[col] = source
+            blob_cols[col] = stored
         return blob_cols
 
     def _sql_selects_blob(self, path: str) -> bool:
