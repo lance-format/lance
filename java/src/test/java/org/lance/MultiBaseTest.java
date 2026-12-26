@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.fragment.DataFile;
+import org.lance.namespace.DirectoryNamespace;
 import org.lance.operation.Append;
 
 import org.apache.arrow.memory.BufferAllocator;
@@ -481,5 +482,51 @@ public class MultiBaseTest {
         assertEquals(2, committed.countRows("id >= 2"));
       }
     }
+  }
+
+  @Test
+  public void testBaseStoreParamsBeforeReadOptions() {
+    String uri = tempDir.resolve("table.lance").toString();
+    String base = "memory://ext-base";
+    Map<String, Map<String, String>> params = Map.of(base, Map.of());
+    WriteParams writeParams =
+        new WriteParams.Builder()
+            .withInitialBases(List.of(new BasePath(0, Optional.of("ext"), base, true)))
+            .withBaseStoreParams(params)
+            .build();
+    try (VectorSchemaRoot root = makeRoot(0, 0)) {
+      Dataset.create(allocator, uri, root.getSchema(), writeParams).close();
+    }
+    ReadOptions plain = new ReadOptions.Builder().setVersion(1).build();
+    ReadOptions withParams = new ReadOptions.Builder().setBaseStoreParams(params).build();
+    ReadOptions withOtherParams =
+        new ReadOptions.Builder().setBaseStoreParams(Map.of("memory://other", Map.of())).build();
+    DirectoryNamespace namespace = new DirectoryNamespace();
+    namespace.initialize(Map.of("root", tempDir.toString()), allocator);
+
+    open(uri).baseStoreParams(params).readOptions(plain).build().close();
+    open(uri).readOptions(plain).baseStoreParams(params).build().close();
+    open(uri).baseStoreParams(Map.of()).readOptions(withParams).build().close();
+    Dataset.open()
+        .allocator(allocator)
+        .namespaceClient(namespace)
+        .tableId(List.of("table"))
+        .baseStoreParams(params)
+        .readOptions(plain)
+        .build()
+        .close();
+
+    // Parameters that are replaced, in either order, are not used.
+    for (OpenDatasetBuilder builder :
+        List.of(
+            open(uri).baseStoreParams(params).readOptions(withOtherParams),
+            open(uri).readOptions(withParams).baseStoreParams(Map.of()),
+            open(uri).readOptions(withParams).readOptions(plain))) {
+      assertThrows(IllegalArgumentException.class, builder::build);
+    }
+  }
+
+  private OpenDatasetBuilder open(String uri) {
+    return Dataset.open().allocator(allocator).uri(uri);
   }
 }

@@ -1394,9 +1394,9 @@ fn stored_type<'a>(expr: &Expr, schema: &'a ArrowSchema) -> Option<&'a DataType>
 /// A float from an `is_in` value set as a value of the column's type, or `None`
 /// if that type does not hold it.
 ///
-/// An integer column holds a whole number in its range. A `float32` column takes
-/// the nearest `float32`, but not when that turns a finite value into an infinity
-/// or a nonzero value into zero.
+/// An integer column holds a whole number in its range, and reads `-0.0` as 0. A
+/// `float32` column takes the nearest `float32`, which is an infinity or zero for a
+/// value outside its range.
 fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<ScalarValue> {
     let float = match value {
         ScalarValue::Float32(Some(value)) => f64::from(*value),
@@ -1404,10 +1404,7 @@ fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<Sca
         _ => return None,
     };
     if *column_type == DataType::Float32 {
-        let nearest = float as f32;
-        let same_kind =
-            nearest.is_finite() == float.is_finite() && (nearest == 0.0) == (float == 0.0);
-        return same_kind.then_some(ScalarValue::Float32(Some(nearest)));
+        return Some(ScalarValue::Float32(Some(float as f32)));
     }
     if !column_type.is_integer() {
         return None;
@@ -1416,8 +1413,12 @@ fn narrow_is_in_value(value: &ScalarValue, column_type: &DataType) -> Option<Sca
     let whole = ScalarValue::Float64(Some(float))
         .cast_to(column_type)
         .ok()?;
-    let round_trip = whole.cast_to(&DataType::Float64).ok()?;
-    (round_trip == ScalarValue::Float64(Some(float))).then_some(whole)
+    // Compare as numbers. `ScalarValue` compares floats by their bits, and would
+    // find that 0 is not -0.0.
+    match whole.cast_to(&DataType::Float64).ok()? {
+        ScalarValue::Float64(Some(round_trip)) if round_trip == float => Some(whole),
+        _ => None,
+    }
 }
 
 /// Compare each PyArrow `is_in` value set in the type of its column.
@@ -1692,7 +1693,58 @@ pub async fn parse_aggregate_rel_with_extensions(
     let group_by = parse_groupings(aggregate_rel, &df_schema, &consumer.inner).await?;
     let aggregates = parse_measures(aggregate_rel, &df_schema, &consumer).await?;
 
-    Ok(Aggregate::new(group_by, aggregates))
+    let aggregate = Aggregate::new(group_by, aggregates);
+    match aggregate_rel
+        .common
+        .as_ref()
+        .and_then(|c| c.emit_kind.as_ref())
+    {
+        Some(EmitKind::Emit(emit)) => apply_aggregate_emit(aggregate, &emit.output_mapping),
+        _ => Ok(aggregate),
+    }
+}
+
+// Aggregate emits all grouping keys before its measures. We can fold a
+// projection into those expressions only if it preserves the grouping itself.
+fn apply_aggregate_emit(aggregate: Aggregate, mapping: &[i32]) -> Result<Aggregate> {
+    let key_count = aggregate.group_by.len();
+    let field_count = key_count + aggregate.aggregates.len();
+    if mapping.is_empty() || mapping.len() < key_count {
+        return Err(Error::not_supported(
+            "Substrait aggregate output mapping must retain all grouping keys and at least one output",
+        ));
+    }
+    if mapping
+        .iter()
+        .map(|&field| field as usize)
+        .eq(0..field_count)
+    {
+        return Ok(aggregate);
+    }
+    let mut fields = aggregate
+        .group_by
+        .into_iter()
+        .chain(aggregate.aggregates)
+        .map(Some)
+        .collect::<Vec<_>>();
+    let mut output = Vec::with_capacity(mapping.len());
+    for (position, &index) in mapping.iter().enumerate() {
+        let Some(field) = fields.get_mut(index as usize) else {
+            return Err(Error::invalid_input(format!(
+                "Substrait aggregate output mapping index {index} is outside {field_count} output fields"
+            )));
+        };
+        if (position < key_count) != ((index as usize) < key_count) {
+            return Err(Error::not_supported(
+                "Substrait aggregate output mapping must retain all grouping keys before the measures",
+            ));
+        }
+        output.push(field.take().ok_or_else(|| Error::not_supported(format!(
+            "Substrait aggregate output mapping repeats field {index}; this requires a post-aggregate projection"
+        )))?);
+    }
+    let measures = output.split_off(key_count);
+    Ok(Aggregate::new(output, measures))
 }
 
 /// Parse an AggregateRel proto with default extensions.
@@ -2652,10 +2704,25 @@ mod tests {
     #[case::float32_infinity(DataType::Float32, vec![f64::INFINITY], Some(vec![
         ScalarValue::Float32(Some(f32::INFINITY)),
     ]))]
-    #[case::float32_overflow(DataType::Float32, vec![0.1, 1e300], None)]
-    #[case::float32_underflow(DataType::Float32, vec![1e-50], None)]
+    #[case::float32_overflow(DataType::Float32, vec![0.1, 1e300, -1e300], Some(vec![
+        ScalarValue::Float32(Some(0.1_f64 as f32)),
+        ScalarValue::Float32(Some(f32::INFINITY)),
+        ScalarValue::Float32(Some(f32::NEG_INFINITY)),
+    ]))]
+    #[case::float32_underflow(DataType::Float32, vec![0.1, 1e-50, -1e-50], Some(vec![
+        ScalarValue::Float32(Some(0.1_f64 as f32)),
+        ScalarValue::Float32(Some(0.0)),
+        ScalarValue::Float32(Some(-0.0)),
+    ]))]
     #[case::int64(DataType::Int64, vec![9_007_199_254_740_992.0], Some(vec![
         ScalarValue::Int64(Some(1 << 53)),
+    ]))]
+    #[case::int64_negative_zero(DataType::Int64, vec![-0.0, 9_007_199_254_740_992.0], Some(vec![
+        ScalarValue::Int64(Some(0)),
+        ScalarValue::Int64(Some(1 << 53)),
+    ]))]
+    #[case::uint64_negative_zero(DataType::UInt64, vec![-0.0], Some(vec![
+        ScalarValue::UInt64(Some(0)),
     ]))]
     #[case::int64_fraction(DataType::Int64, vec![1.0, 1.5], None)]
     #[case::int64_out_of_range(DataType::Int64, vec![9_223_372_036_854_775_808.0], None)]

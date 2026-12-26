@@ -188,15 +188,15 @@ impl Dataset {
 /// [`Dataset::serialize_partial_state`] without loading the full manifest.
 ///
 /// `builder` supplies the table URI, storage options and an optional session.
-/// The scan never reads or writes that session's caches, because the partial
-/// manifest must not be mistaken for the table's full version. The output
-/// follows [`super::Scanner::project`], [`super::Scanner::filter`] and
-/// [`super::Scanner::with_fragment_slices`].
+/// The output follows [`super::Scanner::project`], [`super::Scanner::filter`]
+/// and [`super::Scanner::with_fragment_slices`].
 ///
 /// Known limits:
 ///
 /// - Filters do not use scalar indices.
-/// - Nothing is cached between tasks.
+/// - Tasks that share a session cache the metadata of data files, as full
+///   opens of the table do. Deletion files, row ID sequences and the partial
+///   manifest are not cached. Without a session, nothing is cached.
 /// - The bytes are valid only for the same Lance version. They are not a
 ///   stable format.
 /// - The caller is responsible for sending the bytes to the table they were
@@ -298,6 +298,10 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
         })
         .collect::<Result<Vec<_>>>()?;
 
+    let metadata_cache = builder
+        .session
+        .as_ref()
+        .map(|session| session.metadata_cache().clone());
     let session = builder
         .session
         .clone()
@@ -314,11 +318,17 @@ pub async fn scan_partial_state_with_options<T: AsRef<str>>(
     } else {
         ManifestNamingScheme::V1
     };
-    let dataset = builder
+    let mut dataset = builder
         .with_session(Arc::new(session))
         .with_serialized_manifest_naming_scheme(&state.manifest, naming_scheme)?
         .load()
         .await?;
+    // Only data file metadata uses the caller's cache: its keys name the store
+    // and the object path, while other entries are scoped by the table URI alone.
+    if let Some(cache) = metadata_cache {
+        let cache = cache.for_dataset(&dataset.table_state.uri);
+        dataset.table_state.metadata_cache = Arc::new(cache.data_files_only());
+    }
     let mut scanner = dataset.scan();
     scanner.project(columns)?;
     if let Some(filter) = filter {
@@ -624,6 +634,108 @@ mod tests {
             .unwrap();
         assert_eq!(full.load_indices().await.unwrap().len(), 1);
         assert_eq!(full.count_rows(None).await.unwrap(), 29);
+    }
+
+    #[tokio::test]
+    async fn partial_scans_reuse_session_file_metadata() {
+        let (dir, dataset) = fixture(false).await;
+        // Both slices of fragment 0, which has no deletion file.
+        let [head, tail] = slices(&dataset)[..2] else {
+            unreachable!()
+        };
+        let tracker = Arc::new(IOTracker::default());
+        let scan = async |session: &Arc<Session>, slice| {
+            let state = dataset.serialize_partial_state(&[slice]).unwrap();
+            // Below the data file size, metadata and pages are read separately.
+            let builder = DatasetBuilder::from_uri(&dir)
+                .with_session(session.clone())
+                .with_store_params(StorageParams {
+                    backend_wrappers: vec![tracker.clone()],
+                    block_size: Some(64),
+                    ..Default::default()
+                });
+            let ids = scan_ids(builder, &state, None).await;
+            (ids, tracker.incremental_stats().requests)
+        };
+        let session = Arc::new(Session::default());
+        let (cold_ids, cold) = scan(&session, head).await;
+        let (warm_ids, warm) = scan(&session, head).await;
+        assert_eq!(cold_ids, [0, 1, 2, 3]);
+        assert_eq!(warm_ids, cold_ids);
+        assert!(warm.len() < cold.len(), "{warm:?} >= {cold:?}");
+
+        let (_, shared) = scan(&session, tail).await;
+        let (_, fresh) = scan(&Arc::new(Session::default()), tail).await;
+        assert!(shared.len() < fresh.len(), "{shared:?} >= {fresh:?}");
+
+        // Fragment 1 has a deletion file, which every task reads again.
+        for _ in 0..2 {
+            let (ids, requests) = scan(&session, slices(&dataset)[2]).await;
+            assert_eq!(ids, [10, 11, 13]);
+            assert!(
+                requests
+                    .iter()
+                    .any(|request| request.path.as_ref().contains("_deletions/")),
+                "{requests:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_scan_after_full_open_returns_only_its_slices() {
+        let (dir, dataset) = fixture(false).await;
+        let session = Arc::new(Session::default());
+        let full = DatasetBuilder::from_uri(&dir)
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(full.load_indices().await.unwrap().len(), 1);
+        assert_eq!(full_scan_ids(&full, Some(FILTER)).await.len(), 17);
+
+        let state = dataset
+            .serialize_partial_state(&slices(&dataset)[1..2])
+            .unwrap();
+        let builder = DatasetBuilder::from_uri(&dir).with_session(session);
+        assert_eq!(scan_ids(builder, &state, Some(FILTER)).await, [7, 8, 9]);
+    }
+
+    #[rstest]
+    #[case::address_row_ids(false)]
+    #[case::stable_row_ids(true)]
+    #[tokio::test]
+    async fn partial_scan_keeps_its_version_after_newer_full_open(#[case] stable_row_ids: bool) {
+        let (dir, mut dataset) = fixture(stable_row_ids).await;
+        let state = dataset.serialize_partial_state(&slices(&dataset)).unwrap();
+        let filters = [None, Some(FILTER)];
+        let mut expected = Vec::new();
+        for filter in filters {
+            expected.push(full_scan_ids(&dataset, filter).await);
+        }
+        // Gives every fragment a newer deletion file.
+        let deleted = [3, 13, 25];
+        dataset.delete("id IN (3, 13, 25)").await.unwrap();
+
+        let session = Arc::new(Session::default());
+        let latest = DatasetBuilder::from_uri(&dir)
+            .with_session(session.clone())
+            .load()
+            .await
+            .unwrap();
+        for (filter, expected) in filters.into_iter().zip(expected) {
+            let newer = expected
+                .iter()
+                .copied()
+                .filter(|id| !deleted.contains(id))
+                .collect::<Vec<_>>();
+            assert_eq!(full_scan_ids(&latest, filter).await, newer, "{filter:?}");
+            let builder = DatasetBuilder::from_uri(&dir).with_session(session.clone());
+            assert_eq!(
+                scan_ids(builder, &state, filter).await,
+                expected,
+                "{filter:?}"
+            );
+        }
     }
 
     #[tokio::test]

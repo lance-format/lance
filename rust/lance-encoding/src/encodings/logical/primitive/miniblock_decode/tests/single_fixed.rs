@@ -323,6 +323,7 @@ fn test_decode_single_fixed_dispatches_and_matches_legacy_path_and_partial_fallb
             chunks: task_chunks.clone(),
             instructions,
             has_large_chunk,
+            variable_plan: Default::default(),
         });
         let mut decoded = task.decode().unwrap();
         let DataBlock::FixedWidth(fw) = decoded.data else {
@@ -371,6 +372,7 @@ fn test_decode_single_fixed_dispatches_and_matches_legacy_path_and_partial_fallb
             chunks: task_chunks.clone(),
             instructions: make_instructions(),
             has_large_chunk,
+            variable_plan: Default::default(),
         });
         let mut legacy_decoded = legacy_task.decode().unwrap();
         let DataBlock::FixedWidth(legacy_fw) = legacy_decoded.data else {
@@ -414,6 +416,7 @@ fn test_decode_single_fixed_dispatches_and_matches_legacy_path_and_partial_fallb
             chunks: task_chunks,
             instructions: make_instructions(),
             has_large_chunk,
+            variable_plan: Default::default(),
         });
         let mut fb_decoded = fb_task.decode().unwrap();
         let DataBlock::FixedWidth(fb_fw) = fb_decoded.data else {
@@ -451,6 +454,7 @@ fn test_decode_single_fixed_dispatches_and_matches_legacy_path_and_partial_fallb
         chunks: vec![chunk],
         instructions: vec![drain_inst(0, 11, 1)],
         has_large_chunk: false,
+        variable_plan: Default::default(),
     });
     let decoded = task.decode().unwrap();
     let DataBlock::FixedWidth(fw) = decoded.data else {
@@ -562,6 +566,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
                 chunks: vec![chunk.clone()],
                 instructions: make_inst(),
                 has_large_chunk: false,
+                variable_plan: Default::default(),
             });
             let fast_decoded = fast_task.decode().unwrap();
             let DataBlock::FixedWidth(fast_fw) = fast_decoded.data else {
@@ -590,6 +595,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
                 chunks: vec![chunk],
                 instructions: make_inst(),
                 has_large_chunk: false,
+                variable_plan: Default::default(),
             });
             let legacy_decoded = legacy_task.decode().unwrap();
             let DataBlock::FixedWidth(legacy_fw) = legacy_decoded.data else {
@@ -661,6 +667,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
             chunks: vec![chunk.clone()],
             instructions: make_inst(),
             has_large_chunk: true,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();
@@ -683,6 +690,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
             chunks: vec![chunk],
             instructions: make_inst(),
             has_large_chunk: true,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();
@@ -751,6 +759,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
             chunks: vec![chunk],
             instructions: vec![drain_inst(0, 3, 1), drain_inst(0, 59, 1)],
             has_large_chunk: false,
+            variable_plan: Default::default(),
         });
         let decoded = task.decode().unwrap();
         let DataBlock::Dictionary(dict) = decoded.data else {
@@ -797,6 +806,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
             drain_inst(0, 6, 1),
         ],
         has_large_chunk: false,
+        variable_plan: Default::default(),
     });
     assert!(huge_flat_task.decode().is_err());
 
@@ -824,6 +834,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
         chunks: vec![empty_chunk],
         instructions: (0..8u64).map(|row| drain_inst(0, row, 1)).collect(),
         has_large_chunk: false,
+        variable_plan: Default::default(),
     });
     let layout_err = layout_task.decode().unwrap_err();
     assert!(
@@ -847,6 +858,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
         chunks: vec![chunk],
         instructions: vec![drain_inst(0, 0, 1), drain_inst(0, 8, 1)],
         has_large_chunk: false,
+        variable_plan: Default::default(),
     });
     let oob_err = oob_task.decode().unwrap_err();
     assert!(
@@ -872,6 +884,7 @@ fn test_decode_single_fixed_alp_wrapped_levels_dictionary_and_corrupt_guards() {
         chunks: vec![truncated_chunk],
         instructions: vec![drain_inst(0, 0, 1)],
         has_large_chunk: false,
+        variable_plan: Default::default(),
     });
     let err = trunc_task.decode().unwrap_err();
     assert!(
@@ -948,6 +961,7 @@ fn test_decode_single_fixed_delta_chunks_fallback_on_multi_row() {
             chunks: vec![chunk.clone()],
             instructions: vec![drain_inst(0, 513, 1)],
             has_large_chunk: false,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();
@@ -988,6 +1002,7 @@ fn test_decode_single_fixed_delta_chunks_fallback_on_multi_row() {
             chunks: vec![chunk.clone()],
             instructions: make_multi(),
             has_large_chunk: false,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();
@@ -1009,6 +1024,7 @@ fn test_decode_single_fixed_delta_chunks_fallback_on_multi_row() {
             chunks: vec![chunk],
             instructions: make_multi(),
             has_large_chunk: false,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();
@@ -1090,6 +1106,7 @@ fn test_decode_single_fixed_delta_chunks_fallback_on_multi_row() {
             chunks: vec![chunk.clone()],
             instructions: vec![drain_inst(0, 513, 1)],
             has_large_chunk: false,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();
@@ -1126,6 +1143,7 @@ fn test_decode_single_fixed_delta_chunks_fallback_on_multi_row() {
                 drain_inst(0, 506, 1),
             ],
             has_large_chunk: false,
+            variable_plan: Default::default(),
         })
         .decode()
         .unwrap();

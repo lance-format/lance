@@ -69,6 +69,12 @@ fn extension_ancestor(schema: &Schema, field_id: i32) -> Option<(&Field, &'stati
     })
 }
 
+/// Whether a map has both a key and a value. Older versions could drop one of them.
+fn is_complete_map(field: &Field) -> bool {
+    field.logical_type.is_map()
+        && matches!(field.children.as_slice(), [e] if e.logical_type.is_struct() && e.children.len() == 2)
+}
+
 #[doc(hidden)]
 pub fn apply_column_metadata_alteration<'a>(
     new_schema: &'a mut Schema,
@@ -84,6 +90,23 @@ pub fn apply_column_metadata_alteration<'a>(
         return Err(Error::invalid_input(format!(
             "Cannot rename column \"{}\" because field \"{ancestor_path}\" has metadata key \"{key}\": \
              renaming a child field would break the extension type's storage layout",
+            alteration.path
+        )));
+    }
+    if alteration.nullable == Some(true)
+        && let Some(ancestry) = new_schema.field_ancestry_by_id(field_id)
+        && let Some((map_id, role)) = match ancestry.as_slice() {
+            [.., m, e] if m.logical_type.is_map() && !e.nullable => Some((m.id, "entries child")),
+            [.., m, e, k] if is_complete_map(m) && e.children[0].id == k.id && !k.nullable => {
+                Some((m.id, "key field"))
+            }
+            _ => None,
+        }
+    {
+        let map_path = new_schema.field_path(map_id)?;
+        return Err(Error::invalid_input(format!(
+            "Cannot make column \"{}\" nullable because map field \"{map_path}\" {role} \
+             must be non-nullable according to Arrow Map specification",
             alteration.path
         )));
     }
@@ -221,16 +244,17 @@ pub fn validate_packed_struct_drop(manifest: &Manifest, schema: &Schema) -> Resu
             .zip(file.column_indices.iter())
             .find(|&(id, &index)| index >= 0 && partial_drops.contains(id))
         {
-            let version = file.file_version()?;
-            if matches!(
-                version,
-                ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2
-            ) {
-                let path = manifest.schema.field_path(id)?;
-                return Err(Error::not_supported(format!(
-                    "Cannot drop part of packed struct '{}' in Lance {} data file '{}'. Drop the entire packed struct instead.",
-                    path, version, file.path
-                )));
+            match file.file_version()? {
+                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 => {}
+                version @ (ConcreteFileVersion::V2_1
+                | ConcreteFileVersion::V2_2
+                | ConcreteFileVersion::V2_3) => {
+                    let path = manifest.schema.field_path(id)?;
+                    return Err(Error::not_supported(format!(
+                        "Cannot drop part of packed struct '{}' in Lance {} data file '{}'. Drop the entire packed struct instead.",
+                        path, version, file.path
+                    )));
+                }
             }
         }
     }
@@ -323,6 +347,19 @@ pub fn plan_drop_columns(manifest: &Manifest, columns: &[&str]) -> Result<Schema
                  dropping a child field would break the extension type's storage layout. \
                  Drop the extension column instead"
             )));
+        }
+        let ancestry = manifest.schema.field_ancestry_by_id(id).unwrap_or_default();
+        for ancestor in ancestry.into_iter().rev().skip(1) {
+            if is_complete_map(ancestor)
+                && let Some(remaining) = new_schema.field_by_id(ancestor.id)
+                && !is_complete_map(remaining)
+            {
+                let map_path = manifest.schema.field_path(ancestor.id)?;
+                return Err(Error::invalid_input(format!(
+                    "Cannot drop column \"{col}\" because map field \"{map_path}\" must keep \
+                     an entries struct with both key and value fields. Drop the map column instead"
+                )));
+            }
         }
     }
     validate_packed_struct_drop(manifest, &new_schema)?;
@@ -758,4 +795,98 @@ mod tests {
         .unwrap();
         assert!(unchanged.field("point.x").is_some());
     }
+
+    fn packed_struct_schema(meta_key: &str) -> Schema {
+        let arrow = ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, false),
+                    ArrowField::new("b", DataType::Int32, false),
+                ])),
+                false,
+            )
+            .with_metadata(HashMap::from([(meta_key.into(), "true".into())])),
+        ]);
+        Schema::try_from(&arrow).unwrap()
+    }
+
+    #[rstest]
+    #[case::v2_1(ConcreteFileVersion::V2_1, "packed")]
+    #[case::v2_2(ConcreteFileVersion::V2_2, "packed")]
+    #[case::v2_3_legacy_key(ConcreteFileVersion::V2_3, "packed")]
+    #[case::v2_3_encoding_key(ConcreteFileVersion::V2_3, "lance-encoding:packed")]
+    fn test_packed_struct_partial_drop_rejected_for_v2_1_through_v2_3(
+        #[case] version: ConcreteFileVersion,
+        #[case] meta_key: &str,
+    ) {
+        let schema = packed_struct_schema(meta_key);
+        let id_col = schema.field("id").unwrap().id;
+        let packed_id = schema.field("s").unwrap().id;
+        let mut manifest = Manifest::new(
+            schema.clone(),
+            Arc::new(vec![
+                Fragment {
+                    files: vec![DataFile::new(
+                        "older.lance",
+                        vec![id_col, packed_id],
+                        vec![0, 1],
+                        ConcreteFileVersion::V2_0,
+                        None,
+                        None,
+                    )],
+                    ..Fragment::new(0)
+                },
+                Fragment {
+                    files: vec![DataFile::new(
+                        "packed.lance",
+                        vec![id_col, packed_id],
+                        vec![0, 1],
+                        version,
+                        None,
+                        None,
+                    )],
+                    ..Fragment::new(1)
+                },
+            ]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        // Partial drop is rejected both during planning and commit validation.
+        let plan_err = plan_drop_columns(&manifest, &["s.a"]).unwrap_err();
+        assert!(matches!(plan_err, Error::NotSupported { .. }), "{plan_err}");
+        assert!(
+            plan_err
+                .to_string()
+                .contains(&format!("in Lance {version} data file 'packed.lance'")),
+            "{plan_err}"
+        );
+
+        let partial_schema =
+            exclude_schema(version, &schema, &schema.project(&["s.a"]).unwrap()).unwrap();
+        let commit_err = crate::transaction::validate_operation(
+            Some(&manifest),
+            &crate::transaction::Operation::Project {
+                schema: partial_schema,
+                preserves_nullability: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(commit_err.to_string(), plan_err.to_string());
+
+        // Dropping the entire packed struct remains supported.
+        let full_drop = plan_drop_columns(&manifest, &["s"]).unwrap();
+        assert!(full_drop.field("s").is_none());
+        assert!(full_drop.field("id").is_some());
+
+        // Without the V2.1+ packed file (V2.0 only), partial drop succeeds.
+        Arc::make_mut(&mut manifest.fragments).truncate(1);
+        let v20_drop = plan_drop_columns(&manifest, &["s.a"]).unwrap();
+        assert!(v20_drop.field("s.a").is_none());
+        assert!(v20_drop.field("s.b").is_some());
+    }
 }
+
+#[cfg(test)]
+mod map_tests;

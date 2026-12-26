@@ -44,7 +44,7 @@ If you already computed IVF partition assignments and packed PQ codes outside La
 
 Each batch needs three columns by name: `_rowid` (`UInt64`, from a scan of the same dataset snapshot and vector column), `__ivf_part_id` (`UInt32`, in `[0, num_partitions)`), and `__pq_code` (`FixedSizeList<UInt8, pq_code_width>`, no nulls, row-major before Lance transposition). For 4-bit PQ, pack two codeword IDs per byte with the even sub-vector in the low nibble and the odd sub-vector in the high nibble. Skip deleted, null, and non-finite vectors, and repeat `_rowid` for each eligible child of a multivector row.
 
-Pin the same Lance version, dataset snapshot, column, metric, centroids, and codebook across encoding and finalization. `grouped_partitions=True` groups adjacent partition IDs inside temporary bucket files without changing the manifest or index format. Callers own deleting the scratch directory after index creation finishes or after abandoning an attempt.
+Pin the same Lance version, dataset snapshot, column, metric, centroids, and codebook across encoding and finalization. `grouped_partitions=True` groups adjacent partition IDs inside temporary bucket files without changing the manifest or index format. `bucket_buffer_rows` sets the rows staged per bucket before flushing. The default is 32,768, or a smaller value that keeps total staging near 128 MiB when `grouped_partitions=True`; an explicit value overrides either default. Larger values write larger contiguous ranges, so the merge reads fewer, larger ranges, at a staging cost of about `bucket_buffer_rows * min(num_partitions, 256) * (12 + pq_code_width)` bytes. Callers own deleting the scratch directory after index creation finishes or after abandoning an attempt.
 
 In Python, pass `batches` (an iterable of `pyarrow.RecordBatch`), NumPy `centroids` (`[P, D]`) and `codebook` (`[M, 2**bits, D/M]`), and optional `opts` storage options for the artifact store:
 
@@ -146,7 +146,15 @@ dataset.insert(new_rows)
 dataset.optimize.optimize_indices(index_names=["text_idx", "vector_idx"])
 ```
 
-Omit `index_names` to optimize all indexes. For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
+Omit `index_names` to optimize all indexes.
+
+By default, a scalar or full-text index writes its newest segment again to add the new rows, and a vector index adds one more segment. If you append and optimize often, set `segment_size_ratio` to merge only the small segments. Large segments are then rarely written again, and the number of segments stays small:
+
+```python
+dataset.optimize.optimize_indices(segment_size_ratio=1.5)
+```
+
+For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
 
 ```python
 dataset.optimize.optimize_indices(index_names=["vector_idx"], retrain=True)

@@ -132,9 +132,6 @@ pub struct FullSchemaMergeInsertExec {
     /// The caller's write parameters for the data files this node writes.
     write_params: Arc<WriteParams>,
     update_if_deferred: bool,
-    /// Whether the ON columns match the schema's unenforced primary key.
-    /// If true, inserted_rows_filter will be included in the transaction for conflict detection.
-    is_primary_key: bool,
     /// Optional collector for deferred single-PUT uploads on eligible
     /// committed merge-insert attempts.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
@@ -157,9 +154,6 @@ impl FullSchemaMergeInsertExec {
             Boundedness::Bounded,
         ));
 
-        // Check if ON columns match the schema's unenforced primary key
-        let is_primary_key = params.primary_key_field_ids(dataset.schema()).is_some();
-
         Ok(Self {
             input,
             dataset,
@@ -172,7 +166,6 @@ impl FullSchemaMergeInsertExec {
             source_blob_columns,
             write_params,
             update_if_deferred: false,
-            is_primary_key,
             pending_data_uploads: None,
         })
     }
@@ -854,7 +847,6 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             source_blob_columns: self.source_blob_columns.clone(),
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
-            is_primary_key: self.is_primary_key,
             pending_data_uploads: self.pending_data_uploads.clone(),
         }))
     }
@@ -950,14 +942,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         );
         // Inserted keys only reach the transaction when the ON columns are the
         // primary key, so other merges skip collecting them.
-        if self.is_primary_key {
-            // Field IDs for the ON columns from the dataset schema.
-            let field_ids: Vec<i32> = self
-                .params
-                .on
-                .iter()
-                .filter_map(|name| self.dataset.schema().field(name).map(|f| f.id))
-                .collect();
+        if let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema()) {
             ledger = ledger.with_inserted_rows_filter(field_ids);
         }
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));

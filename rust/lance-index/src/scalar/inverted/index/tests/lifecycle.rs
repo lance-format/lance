@@ -111,7 +111,7 @@ async fn test_posting_data_size_bytes_uses_file_length() {
         Arc::new(LanceCache::no_cache()),
     ));
     let (index, _cache) = build_multi_partition_index(&store, 3).await;
-    for part in &index.partitions {
+    for part in index.partitions.iter() {
         // File length is reported by object metadata at open time; it must be
         // non-trivial for a partition that actually holds postings.
         let est = part.inverted_list.posting_data_size_bytes();
@@ -243,7 +243,7 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
     assert_eq!(updated.index_version(), INVERTED_INDEX_VERSION_V2);
     // Consolidating the two tiny partitions must preserve their V2 format.
     assert_eq!(updated.partitions.len(), 1);
-    for partition in &updated.partitions {
+    for partition in updated.partitions.iter() {
         assert_eq!(
             partition.inverted_list.posting_tail_codec(),
             posting_tail_codec
@@ -488,7 +488,7 @@ async fn test_maintenance_preserves_format_version(
         Some(reopened.format_version().index_version())
     );
 
-    for partition in &reopened.partitions {
+    for partition in reopened.partitions.iter() {
         let reader = dest_store
             .open_index_file(&posting_file_path(partition.id()))
             .await?;
@@ -746,7 +746,9 @@ async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result
         Some(5)
     );
     let mut overlapping = index.as_ref().clone();
-    overlapping.partitions.push(part.clone());
+    let mut parts = index.partitions.as_ref().clone();
+    parts.push(part.clone());
+    overlapping.partitions = Arc::new(parts);
     assert_eq!(
         overlapping
             .try_count_term_rows(&terms, &RowAddrMask::default(), 6)
@@ -821,7 +823,7 @@ async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -
     assert_eq!(index.index_version(), expected_version);
     // Read the column off the file rather than the loaded index, whose own
     // name is derived from the declared version and so would agree either way.
-    for partition in &index.partitions {
+    for partition in index.partitions.iter() {
         let reader = store
             .open_index_file(&crate::scalar::inverted::builder::doc_file_path(
                 partition.id(),

@@ -330,8 +330,9 @@ async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
 
 fn set_test_posting_group_size(index: &mut Arc<InvertedIndex>, group_size: u32) {
     let index = Arc::get_mut(index).expect("test index should have one owner");
-    let partition =
-        Arc::get_mut(&mut index.partitions[0]).expect("test partition should have one owner");
+    let partitions =
+        Arc::get_mut(&mut index.partitions).expect("test partitions should have one owner");
+    let partition = Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
     let inverted_list = Arc::get_mut(&mut partition.inverted_list)
         .expect("test posting reader should have one owner");
     inverted_list.grouping = PostingGrouping::SyntheticFixed { group_size };
@@ -695,8 +696,10 @@ async fn test_loaded_bm25_stats_reports_invalid_loaded_token_id() {
 
     {
         let index = Arc::get_mut(&mut index).expect("test index should have one owner");
+        let partitions =
+            Arc::get_mut(&mut index.partitions).expect("test partitions should have one owner");
         let partition =
-            Arc::get_mut(&mut index.partitions[0]).expect("test partition should have one owner");
+            Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
         let posting_reader = Arc::get_mut(&mut partition.inverted_list)
             .expect("test posting reader should have one owner");
         let PostingMetadata::V2 { metadata } = &mut posting_reader.metadata else {

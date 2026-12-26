@@ -1217,6 +1217,41 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
     assert_eq!(people.count_rows(None).await.unwrap(), 3);
 }
 
+// The working directory is process-wide. Even a lock shared by the tests that
+// change it would leave other tests free to resolve paths against the wrong root.
+#[must_use]
+fn rerun_in_child_process() -> bool {
+    const CHILD: &str = "LANCE_NAMESPACE_CHDIR_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names test threads");
+    if std::env::var_os(CHILD).is_some_and(|value| value == name) {
+        return false;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest also exits successfully when the filter matches no tests.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "child run of {name} exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+struct RestoreDir(std::path::PathBuf);
+
+impl Drop for RestoreDir {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.0).unwrap();
+    }
+}
+
 /// With a relative root, a change of directory before the first write must not
 /// make the drop check a catalog under the new directory: the directory it
 /// deletes stays under the build-time root, where a table registered under
@@ -1225,11 +1260,8 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
 async fn test_drop_table_missing_from_manifest_checks_build_time_catalog() {
     use lance_namespace::models::RegisterTableRequest;
 
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let temp_dir = TempStdDir::default();
@@ -1484,11 +1516,8 @@ impl StorageProvider for ChdirOnFirstExtractProvider {
 /// would still match the root prefix and drop `a/db/nested/db/t.lance`.
 #[tokio::test]
 async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let temp_dir = TempStdDir::default();
@@ -1532,11 +1561,8 @@ async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
 /// holds a table of the same name.
 #[tokio::test]
 async fn test_relative_root_stays_put_after_chdir_before_first_write() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let id = Some(vec!["t".to_string()]);
@@ -2017,6 +2043,114 @@ async fn test_alter_table_alter_columns_rename() {
         "Old column 'name' should not exist, got: {:?}",
         field_names
     );
+}
+
+/// `data_type` is a JSON Arrow type object, as in a table schema. A string that
+/// names a type without parameters is accepted too.
+#[rstest]
+#[tokio::test]
+async fn test_alter_table_alter_columns_data_type(#[values(false, true)] manifest_enabled: bool) {
+    use arrow::array::{Int64Array, ListArray, StringArray};
+    use arrow::datatypes::Float32Type;
+    use lance_namespace::models::{AlterColumnsEntry, AlterTableAlterColumnsRequest};
+
+    let temp_dir = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp_dir.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .build()
+        .await
+        .unwrap();
+
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, true),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("vector", DataType::List(item.clone()), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+            Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(vec![
+                Some(vec![Some(1.0), Some(2.0)]),
+                Some(vec![Some(3.0), Some(4.0)]),
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut request = CreateTableRequest::new();
+    request.id = Some(vec!["t".to_string()]);
+    let location = namespace
+        .create_table(
+            request,
+            Bytes::from(create_ipc_data_from_batches(schema, vec![batch])),
+        )
+        .await
+        .unwrap()
+        .location
+        .unwrap();
+
+    let alter = async |alterations: Vec<(&'static str, serde_json::Value)>| {
+        let entries = alterations
+            .into_iter()
+            .map(|(path, data_type)| {
+                let mut entry = AlterColumnsEntry::new(path.to_string());
+                entry.data_type = Some(data_type);
+                entry
+            })
+            .collect();
+        let mut request = AlterTableAlterColumnsRequest::new(entries);
+        request.id = Some(vec!["t".to_string()]);
+        namespace.alter_table_alter_columns(request).await
+    };
+
+    alter(vec![
+        ("id", serde_json::json!({"type": "int64"})),
+        ("name", serde_json::json!("large_utf8")),
+        (
+            "vector",
+            serde_json::json!({
+                "type": "fixed_size_list",
+                "length": 2,
+                "fields": [{"name": "item", "nullable": true, "type": {"type": "float32"}}],
+            }),
+        ),
+    ])
+    .await
+    .unwrap();
+
+    let dataset = Dataset::open(&location).await.unwrap();
+    let data = dataset.scan().try_into_batch().await.unwrap();
+    let types = data
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.data_type().clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        types,
+        vec![
+            DataType::Int64,
+            DataType::LargeUtf8,
+            DataType::FixedSizeList(item, 2),
+        ]
+    );
+    assert_eq!(data["id"].as_ref(), &Int64Array::from(vec![1, 2]));
+    let vectors = data["vector"].as_fixed_size_list();
+    assert_eq!(
+        vectors.values().as_ref(),
+        &Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])
+    );
+
+    for invalid in [serde_json::json!({"length": 2}), serde_json::json!(64)] {
+        let error = alter(vec![("id", invalid)]).await.unwrap_err();
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("column 'id'"), "{error}");
+    }
 }
 
 #[rstest]

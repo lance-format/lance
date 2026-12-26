@@ -40,6 +40,7 @@ use datafusion_physical_expr::{PhysicalExpr, PhysicalSortExpr};
 use datafusion_physical_plan::joins::SortMergeJoinExec;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_arrow::deepcopy::deep_copy_batch;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::memory::{RetainedBatchMemory, batch_reference_bytes};
 use lance_arrow::{FieldExt, SchemaExt, interleave_batches};
 use lance_core::datatypes::{
@@ -788,6 +789,12 @@ pub(super) async fn update_columns_with_options(
     let right_reader = canonicalize_blob_reader(right_reader)?;
     let right_schema = right_reader.schema();
     validate_key_types(fragment, left_on, &right_schema, right_on)?;
+    // Arrow panics on a dictionary with more entries than its keys address when the filter
+    // or the join below rebuilds the rows.
+    let right_reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+        right_reader.map(|batch| batch.map(trim_batch_dictionaries)),
+        right_schema.clone(),
+    ));
     let right_reader = if options.skip_null {
         drop_all_null_rows(right_reader, right_on)?
     } else {

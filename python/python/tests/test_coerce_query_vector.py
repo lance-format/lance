@@ -225,6 +225,37 @@ def test_nearest_series_with_integer_labels(vector_dataset, values):
     assert actual.equals(expected)
 
 
+@pytest.mark.parametrize("query_type", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize("kind", ["array", "chunked", "scalar", "series"])
+@pytest.mark.parametrize("column_type", [pa.float16(), pa.float32(), pa.float64()])
+def test_nearest_casts_single_query_to_column(tmp_path, column_type, query_type, kind):
+    vectors = np.array([[0, 0], [1, 3], [4, 0], [2, 2]], np.float64)
+    values = np.array([1.5, 2], query_type.to_pandas_dtype())
+    storage = pa.array(vectors.ravel().astype(column_type.to_pandas_dtype()))
+    dataset = lance.write_dataset(
+        pa.table({"vector": pa.FixedSizeListArray.from_arrays(storage, 2)}), tmp_path
+    )
+    query = pa.array(values)
+    if kind == "chunked":
+        query = pa.chunked_array([query.slice(0, 1), query.slice(1)])
+    elif kind == "scalar":
+        query = pa.FixedSizeListArray.from_arrays(query, 2)[0]
+    elif kind == "series":
+        query = pytest.importorskip("pandas").Series(values)
+
+    result = dataset.to_table(
+        columns=["_distance"],
+        nearest={"column": "vector", "q": query, "k": 4, "use_index": False},
+        with_row_id=True,
+    )
+
+    # All values are exact in every float type, so NumPy gives the exact answer.
+    expected = ((vectors - values) ** 2).sum(axis=1)
+    order = np.argsort(expected)
+    assert result["_rowid"].to_pylist() == order.tolist()
+    assert result["_distance"].to_pylist() == expected[order].tolist()
+
+
 @pytest.mark.parametrize(
     "query_type",
     [pa.list_(pa.float32()), pa.large_list(pa.float32()), pa.list_(pa.float32(), 2)],

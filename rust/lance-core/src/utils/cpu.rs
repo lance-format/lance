@@ -401,7 +401,7 @@ fn detect_host_features() -> CpuFeatures {
     CpuFeatures::empty()
 }
 
-/// A level of SIMD support for some feature.
+/// A diagnostic SIMD tier derived from CPU features.
 ///
 /// `#[non_exhaustive]` so future tiers (e.g. AVX-512 BF16, AMX) can be added
 /// without breaking external `match` consumers.
@@ -409,6 +409,7 @@ fn detect_host_features() -> CpuFeatures {
 #[non_exhaustive]
 pub enum SimdSupport {
     None,
+    /// AArch64 Advanced SIMD (NEON), regardless of FP16 support.
     Neon,
     Sse,
     /// AVX (256-bit float ops) without FMA.
@@ -421,9 +422,6 @@ pub enum SimdSupport {
     /// AMD Piledriver / Steamroller / FX-7500.
     AvxFma,
     /// AVX2 + FMA. Intel Haswell / AMD Excavator and later.
-    ///
-    /// Selecting this tier asserts FMA is present: the kernels it dispatches to
-    /// are `#[target_feature(enable = "avx,fma")]`.
     Avx2,
     Avx512,
     Avx512FP16,
@@ -451,15 +449,10 @@ impl fmt::Display for SimdSupport {
     }
 }
 
-/// Snapshot of the SIMD tier lance dispatches to on the current host, plus the
-/// raw CPU features detected for diagnostic purposes.
-///
-/// Mirrors the role of `pyarrow.runtime_info()`: a single, cheap call users can
-/// make to verify which SIMD tier the runtime selected and what underlying
-/// features the host advertises. Obtain one with [`simd_info()`].
+/// SIMD diagnostics for the current host, as reported by [`simd_info()`].
 #[derive(Debug, Clone)]
 pub struct SimdInfo {
-    /// The SIMD tier lance dispatches to at runtime on this host.
+    /// The SIMD tier reported for the host's CPU features.
     pub tier: SimdSupport,
     /// The architecture name (e.g. "x86_64", "aarch64", "loongarch64").
     pub target_arch: &'static str,
@@ -469,12 +462,10 @@ pub struct SimdInfo {
     pub host_features: Vec<&'static str>,
 }
 
-/// Returns a snapshot of the SIMD tier lance is using on this host along with
-/// the raw CPU feature flags that drove the decision.
+/// Reports the host's diagnostic SIMD tier and available CPU feature names.
 ///
-/// Useful for performance debugging and giving users a way to verify which
-/// dispatch tier they are hitting without rebuilding lance. See [`SimdInfo`]
-/// for the meaning of each field and [`SimdSupport`] for the tier values.
+/// Individual operations can select kernels based on their own CPU feature
+/// requirements.
 ///
 /// # Examples
 ///
@@ -482,7 +473,7 @@ pub struct SimdInfo {
 /// use lance_core::utils::cpu::simd_info;
 ///
 /// let info = simd_info();
-/// println!("dispatching to {} on {}", info.tier, info.target_arch);
+/// println!("SIMD tier: {} on {}", info.tier, info.target_arch);
 /// ```
 pub fn simd_info() -> SimdInfo {
     SimdInfo {
@@ -512,7 +503,7 @@ impl SimdSupport {
             // This includes a possible AVX2 host without FMA because the Avx2
             // tier above requires both features.
             Self::Avx
-        } else if features.contains(F::FP16) {
+        } else if features.contains(F::NEON) {
             Self::Neon
         } else if features.contains(F::LASX) {
             Self::Lasx
@@ -524,7 +515,7 @@ impl SimdSupport {
     }
 }
 
-/// Support for SIMD operations, derived from [`CpuFeatures::host`].
+/// The host's diagnostic SIMD tier, derived from [`CpuFeatures::host`].
 pub static SIMD_SUPPORT: LazyLock<SimdSupport> =
     LazyLock::new(|| SimdSupport::from_features(CpuFeatures::host()));
 
@@ -598,6 +589,8 @@ mod tests {
         assert_eq!(info.target_arch, std::env::consts::ARCH);
         // Tier should match the detected SIMD support.
         assert_eq!(info.tier, *SIMD_SUPPORT);
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(info.tier, SimdSupport::Neon);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -689,8 +682,9 @@ mod tests {
     #[case::avx2(&["avx2", "fma"], SimdSupport::Avx2)]
     #[case::avx512(&["avx512f"], SimdSupport::Avx512)]
     #[case::avx512_fp16(&["avx512fp16"], SimdSupport::Avx512FP16)]
-    #[case::neon_without_fp16(&["neon"], SimdSupport::None)]
-    #[case::neon(&["fp16"], SimdSupport::Neon)]
+    #[case::neon_without_fp16(&["neon"], SimdSupport::Neon)]
+    #[case::neon_with_fp16(&["neon", "fp16"], SimdSupport::Neon)]
+    #[case::neon_with_dotprod(&["neon", "dotprod"], SimdSupport::Neon)]
     #[case::lsx(&["lsx"], SimdSupport::Lsx)]
     #[case::lasx(&["lasx"], SimdSupport::Lasx)]
     fn simd_support_is_derived_from_features(

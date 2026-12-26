@@ -14,6 +14,7 @@ use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer}
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
 use lance_arrow::deepcopy::deep_copy_nulls;
+use lance_arrow::dictionary::trim_dictionaries;
 use lance_core::{Error, Result};
 
 use crate::{
@@ -73,7 +74,9 @@ impl FieldEncoder for FixedSizeListStructuralEncoder {
             if needs_garbage_filtering(values.data_type()) {
                 let is_garbage =
                     expand_garbage_mask(&fsl_validity_to_garbage_mask(fsl_validity), dimension);
-                filter_fsl_child_garbage(values, &is_garbage)
+                // This takes from the values of lists and maps, which arrow cannot do
+                // when a dictionary there has entries no key addresses.
+                filter_fsl_child_garbage(trim_dictionaries(&values), &is_garbage)
             } else {
                 values
             }

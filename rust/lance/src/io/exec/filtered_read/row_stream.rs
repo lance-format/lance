@@ -1275,6 +1275,7 @@ impl RowStreamRead {
         self: Arc<Self>,
         input: SendableRecordBatchStream,
         fixed_row_limit: Option<usize>,
+        target_partitions: Option<usize>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let batch_target_rows = self
             .source
@@ -1443,13 +1444,21 @@ impl RowStreamRead {
                         .flatten_unordered(active_batches)
                         .boxed()
                 } else {
+                    // A batch of nearby rows may need only one request, so a
+                    // fixed shallow window would leave the I/O pipe mostly idle
+                    let concurrent_batches =
+                        capped_cpu_pool_size(self.decode_parallelism(), target_partitions)
+                            .max(ROW_STREAM_CONCURRENT_BATCHES);
+                    // Scattered rows also fan out within each batch. Keep that
+                    // narrow, or the two would multiply into lock contention
+                    let decode_parallelism =
+                        self.decode_parallelism().min(ROW_STREAM_CONCURRENT_BATCHES);
                     batches
                         .enumerate()
                         .map(move |(batch_index, batch)| {
                             let batch = batch?;
                             let this = self.clone();
                             let admission = this.materialization_context.admission(None);
-                            let decode_parallelism = this.decode_parallelism();
                             DataFusionResult::Ok(
                                 // SpawnedTask aborts on drop: cancelling the query
                                 // cancels in-flight batches
@@ -1471,7 +1480,7 @@ impl RowStreamRead {
                             )
                         })
                         .boxed()
-                        .try_buffered(ROW_STREAM_CONCURRENT_BATCHES)
+                        .try_buffered(concurrent_batches)
                         .map_ok(|batches| futures::stream::iter(batches.into_iter().map(Ok)))
                         .try_flatten()
                         .boxed()

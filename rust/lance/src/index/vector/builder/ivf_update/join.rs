@@ -53,7 +53,11 @@ pub(super) async fn update(
     let (_, element_type) = get_vector_type(dataset.schema(), column)?;
     if !matches!(
         element_type,
-        DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::UInt8
+        DataType::Float16
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Int8
+            | DataType::UInt8
     ) {
         return Err(Error::invalid_input(format!(
             "unsupported join vector element type {element_type}"
@@ -501,47 +505,66 @@ impl JoinAssignment {
         let sorted = sorted.map_err(Error::from).boxed();
         let assignment = self.clone();
         let room = self.room.clone();
-        let reassigned =
-            stream::try_unfold((sorted, room), move |(mut batches, room)| {
-                let assignment = assignment.clone();
-                let transformer = reference_transformer.clone();
-                let distances = distances.clone();
-                let mapping = old_to_new.clone();
-                async move {
-                    let Some(batch) = batches.try_next().await? else {
-                        return Ok(None);
+        let reassigned = stream::try_unfold((sorted, room), move |(mut batches, room)| {
+            let assignment = assignment.clone();
+            let transformer = reference_transformer.clone();
+            let distances = distances.clone();
+            let mapping = old_to_new.clone();
+            async move {
+                let Some(batch) = batches.try_next().await? else {
+                    return Ok(None);
+                };
+                let (batch, room) = spawn_cpu(move || {
+                    let batch = assignment.prepare(&batch, &transformer)?;
+                    let mut room = room;
+                    let parts = {
+                        let raw_vectors = batch
+                            .column_by_name(RAW_VECTOR)
+                            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
+                            .as_fixed_size_list();
+                        match raw_vectors.value_type() {
+                            DataType::Float16 => assignment.route::<Float16Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Float32 => assignment.route::<Float32Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Float64 => assignment.route::<Float64Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            DataType::Int8 => {
+                                let widened = raw_vectors.convert_to_floating_point()?;
+                                assignment
+                                    .route::<Float32Type>(&batch, &widened, &mut room, &mapping)?
+                            }
+                            DataType::UInt8 => assignment.route::<UInt8Type>(
+                                &batch,
+                                raw_vectors,
+                                &mut room,
+                                &mapping,
+                            )?,
+                            dt => {
+                                return Err(Error::invalid_input(format!(
+                                    "unsupported join vector type {dt}"
+                                )));
+                            }
+                        }
                     };
-                    let (batch, room) =
-                        spawn_cpu(move || {
-                            let batch = assignment.prepare(&batch, &transformer)?;
-                            let mut room = room;
-                            let parts =
-                                match batch
-                                    .column_by_name(&assignment.column)
-                                    .ok_or_else(|| Error::internal("join input has no vectors"))?
-                                    .as_fixed_size_list()
-                                    .value_type()
-                                {
-                                    DataType::Float16 => assignment
-                                        .route::<Float16Type>(&batch, &mut room, &mapping)?,
-                                    DataType::Float32 => assignment
-                                        .route::<Float32Type>(&batch, &mut room, &mapping)?,
-                                    DataType::Float64 => assignment
-                                        .route::<Float64Type>(&batch, &mut room, &mapping)?,
-                                    DataType::UInt8 => assignment
-                                        .route::<UInt8Type>(&batch, &mut room, &mapping)?,
-                                    dt => {
-                                        return Err(Error::invalid_input(format!(
-                                            "unsupported join vector type {dt}"
-                                        )));
-                                    }
-                                };
-                            Ok((assignment.finish(batch, parts, &distances)?, room))
-                        })
-                        .await?;
-                    Ok(Some((batch, (batches, room))))
-                }
-            });
+                    Ok((assignment.finish(batch, parts, &distances)?, room))
+                })
+                .await?;
+                Ok(Some((batch, (batches, room))))
+            }
+        });
         Ok(new.chain(reassigned).boxed())
     }
 
@@ -633,16 +656,13 @@ impl JoinAssignment {
     fn route<T: ArrowPrimitiveType>(
         &self,
         batch: &RecordBatch,
+        vectors: &FixedSizeListArray,
         room: &mut [usize],
         mapping: &[Option<u32>],
     ) -> Result<Vec<u32>>
     where
         T::Native: Dot + L2 + Normalize,
     {
-        let vectors = batch
-            .column_by_name(RAW_VECTOR)
-            .ok_or_else(|| Error::internal("join routing has no raw vectors"))?
-            .as_fixed_size_list();
         let owners = batch
             .column_by_name(OWNER)
             .ok_or_else(|| Error::internal("join routing has no owners"))?

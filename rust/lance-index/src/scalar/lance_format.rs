@@ -40,6 +40,7 @@ use lance_io::{ReadBatchParams, storage::Storage};
 use lance_table::format::SelfDescribingFileReader;
 use lance_table::format::list_index_files_with_sizes;
 use std::any::Any;
+use std::borrow::Cow;
 use std::cmp::min;
 use std::collections::HashMap;
 use std::num::{NonZero, NonZeroU32};
@@ -47,6 +48,9 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+mod page_expansion;
+use page_expansion::{PageExpansion, workspace_overflow};
 
 /// Cache key for the decoded metadata (footer, schema, column metadata) of an
 /// index file.
@@ -142,11 +146,6 @@ pub struct LanceIndexStore {
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
-    /// Bounds speculative metadata prefetches to at most one in-flight physical
-    /// request per shared backend (identified by [`Storage::backend_identity`])
-    /// so independent cold opens (including `open_index_store(..., None)`) cannot
-    /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
-    prefetch_permits: Arc<Semaphore>,
 }
 
 pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn PayloadReadBudget> {
@@ -313,7 +312,6 @@ impl LanceIndexStore {
     ) -> Self {
         let scheduler =
             ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
-        let prefetch_permits = prefetch_permits_for(&storage);
         Self {
             storage,
             index_dir,
@@ -331,8 +329,29 @@ impl LanceIndexStore {
             read_batch_size_bytes: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
-            prefetch_permits,
         }
+    }
+
+    /// Return whether this store has the default request-free binding for
+    /// `(storage, index_dir, metadata_cache, format_version)` so a warm cached
+    /// index can be reused before constructing a new [`LanceIndexStore`].
+    pub(crate) fn matches_warm_cache_binding(
+        &self,
+        storage: &Arc<Storage>,
+        index_dir: &Path,
+        metadata_cache: &LanceCache,
+        format_version: ConcreteFileVersion,
+    ) -> bool {
+        self.payload_read_budget.is_none()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && self.admitted_file_roster.is_none()
+            && Arc::ptr_eq(&self.storage, storage)
+            && self.index_dir == *index_dir
+            && self.format_version == format_version
+            && self
+                .metadata_cache
+                .matches_child_handle(metadata_cache, index_dir.as_ref())
     }
 
     /// Open another index directory on the same backend and read scheduler.
@@ -385,6 +404,15 @@ impl LanceIndexStore {
     /// so cold opens can expand their initial tail read to fetch metadata in one request.
     pub fn with_file_metadata_sizes(mut self, file_metadata_sizes: HashMap<String, u64>) -> Self {
         self.file_metadata_sizes = Arc::new(file_metadata_sizes);
+        self
+    }
+
+    /// Bind this index store's file reads to a caller-supplied [`ScanScheduler`]
+    /// so index reads share the caller's request concurrency and read-ahead budgets.
+    #[doc(hidden)]
+    pub fn with_scheduler(mut self, scheduler: Arc<ScanScheduler>) -> Self {
+        self.scheduler = scheduler;
+        self.has_custom_io_budget = true;
         self
     }
 
@@ -1220,37 +1248,37 @@ impl CurrentIndexReader {
         batch_size: u64,
         columns: Option<&[&str]>,
     ) -> Result<Vec<RecordBatch>> {
+        if batch_numbers.is_empty() {
+            return Ok(Vec::new());
+        }
         if let [batch_number] = batch_numbers {
             let range = self.batch_range(*batch_number, batch_size);
             return Ok(vec![self.read_range(range, columns).await?]);
         }
 
         let projection = self.resolve_projection(columns)?;
-        let mut runs: Vec<Range<u64>> = Vec::with_capacity(batch_numbers.len());
+        let mut runs: Vec<Range<usize>> = Vec::with_capacity(batch_numbers.len());
         let mut page_rows = Vec::with_capacity(batch_numbers.len());
         for &batch_number in batch_numbers {
             let range = self.batch_range(batch_number, batch_size);
             page_rows.push(range.len());
-            if range.is_empty() {
-                continue;
-            }
-            let start = range.start as u64;
-            let end = range.end as u64;
             if let Some(last) = runs.last_mut()
-                && last.end == start
+                && last.end == range.start
             {
-                last.end = end;
+                last.end = range.end;
             } else {
-                runs.push(start..end);
+                runs.push(range);
             }
         }
+        let admitted_reader = self.0.admit_flat_index_ranges(&runs, &projection).await?;
+        let reader = admitted_reader.as_ref().unwrap_or(&self.0);
         let params = match runs.as_slice() {
-            [] => {
-                let schema = Arc::new(projection.schema.as_ref().into());
-                return Ok(vec![RecordBatch::new_empty(schema); batch_numbers.len()]);
-            }
-            [run] => ReadBatchParams::Range(run.start as usize..run.end as usize),
-            _ => ReadBatchParams::Ranges(runs.into()),
+            [run] => ReadBatchParams::Range(run.clone()),
+            _ => ReadBatchParams::Ranges(
+                runs.into_iter()
+                    .map(|run| run.start as u64..run.end as u64)
+                    .collect(),
+            ),
         };
 
         // Small fixed-width requests (including ids-only reads) can decode in
@@ -1277,8 +1305,7 @@ impl CurrentIndexReader {
             };
         // Short cold reads can decode page-sized batches inline without a
         // separate task for each page or a larger variable-width allocation.
-        let batches = self
-            .0
+        let batches = reader
             .read_stream_projected_with_inline_decode(
                 params,
                 u32::try_from(rows_per_decode).unwrap_or(u32::MAX),
@@ -1287,7 +1314,7 @@ impl CurrentIndexReader {
                 FilterExpression::no_filter(),
             )
             .await?;
-        collect_index_batches(&self.0, batches, page_rows).await
+        collect_index_batches(reader, batches, page_rows).await
     }
 }
 
@@ -1299,15 +1326,10 @@ async fn collect_index_batches(
     page_rows: Vec<usize>,
 ) -> Result<Vec<RecordBatch>> {
     let schema = batches.schema();
-    let empty = RecordBatch::new_empty(schema.clone());
-    let mut decoded = empty.clone();
+    let mut decoded = RecordBatch::new_empty(schema.clone());
     let mut offset = 0;
     let mut pages = Vec::with_capacity(page_rows.len());
     for mut remaining in page_rows {
-        if remaining == 0 {
-            pages.push(empty.clone());
-            continue;
-        }
         let mut pieces = Vec::new();
         loop {
             if offset == decoded.num_rows() {
@@ -1325,7 +1347,7 @@ async fn collect_index_batches(
             let piece = if take == decoded.num_rows() {
                 decoded.clone()
             } else {
-                decoded.slice(offset, take)
+                reader.assemble_decode_batch(1, || Ok(decoded.slice(offset, take)))?
             };
             remaining -= take;
             offset += take;
@@ -1334,8 +1356,9 @@ async fn collect_index_batches(
                     pages.push(piece);
                 } else {
                     pieces.push(piece);
-                    let page = arrow_select::concat::concat_batches(&schema, &pieces)?;
-                    pages.push(reader.retain_decode_reservation(page)?);
+                    pages.push(reader.assemble_decode_batch(pieces.len(), || {
+                        Ok(arrow_select::concat::concat_batches(&schema, &pieces)?)
+                    })?);
                 }
                 break;
             }
@@ -1414,29 +1437,45 @@ impl IndexReader for CurrentIndexReader {
         if batch_numbers.is_empty() {
             return Ok(Vec::new());
         }
-        if batch_numbers.windows(2).all(|pair| pair[0] < pair[1]) {
+        let is_sorted = batch_numbers.windows(2).all(|pair| pair[0] < pair[1]);
+        // The scheduler needs disjoint ascending ranges. Out-of-bounds pages
+        // form a suffix in that order and share a single empty source batch.
+        let _sort_hold;
+        let ordered = if is_sorted {
+            Cow::Borrowed(batch_numbers)
+        } else {
+            let bytes = batch_numbers
+                .len()
+                .checked_mul(size_of::<u64>())
+                .ok_or_else(workspace_overflow)?;
+            _sort_hold = self.0.reserve_payload_workspace(bytes as u64)?;
+            let mut ordered = batch_numbers.to_vec();
+            ordered.sort_unstable();
+            ordered.dedup();
+            Cow::Owned(ordered)
+        };
+        let populated =
+            ordered.partition_point(|&number| !self.batch_range(number, batch_size).is_empty());
+        let unique = &ordered[..populated];
+        let has_empty = populated != ordered.len();
+        if is_sorted && !has_empty {
             return self
-                .read_sorted_batches(batch_numbers, batch_size, projection)
+                .read_sorted_batches(unique, batch_size, projection)
                 .await;
         }
 
-        // The scheduler needs disjoint ascending ranges. Read each unique
-        // page once and restore the caller's order and multiplicity.
-        let mut unique = batch_numbers.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
+        let projected = self.resolve_projection(projection)?;
+        let expansion = PageExpansion::reserve(
+            &self.0,
+            Arc::new(projected.schema.as_ref().into()),
+            batch_numbers.len(),
+            unique.len(),
+            has_empty,
+        )?;
         let batches = self
-            .read_sorted_batches(&unique, batch_size, projection)
+            .read_sorted_batches(unique, batch_size, projection)
             .await?;
-        batch_numbers
-            .iter()
-            .map(|number| {
-                let index = unique.binary_search(number).map_err(|_| {
-                    Error::internal(format!("batch {number} missing from index page request"))
-                })?;
-                Ok(batches[index].clone())
-            })
-            .collect()
+        expansion.expand(batch_numbers, unique, batches)
     }
 
     async fn read_global_buffer(&self, n: u32) -> Result<Bytes> {
@@ -1484,14 +1523,16 @@ impl IndexReader for CurrentIndexReader {
         while let Some(batch) = batches.try_next().await? {
             pieces.push(batch);
         }
-        let batch = arrow_select::concat::concat_batches(&schema, &pieces)?;
-        if batch.num_rows() != rows {
-            return Err(Error::internal(format!(
-                "index range read returned {} rows, expected {rows}",
-                batch.num_rows()
-            )));
-        }
-        reader.retain_decode_reservation(batch)
+        reader.assemble_decode_batch(pieces.len(), || {
+            let batch = arrow_select::concat::concat_batches(&schema, &pieces)?;
+            if batch.num_rows() != rows {
+                return Err(Error::internal(format!(
+                    "index range read returned {} rows, expected {rows}",
+                    batch.num_rows()
+                )));
+            }
+            Ok(batch)
+        })
     }
 
     async fn estimate_read(
@@ -1558,8 +1599,11 @@ impl IndexReader for CurrentIndexReader {
             1 => batches.into_iter().next().unwrap(),
             _ => {
                 let schema = batches[0].schema();
-                let batch = arrow_select::concat::concat_batches(&schema, &batches)?;
-                reader.retain_decode_reservation(batch)?
+                let batch = reader.assemble_decode_batch(batches.len(), || {
+                    Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+                })?;
+                drop(batches);
+                batch
             }
         };
         if already_sorted {
@@ -1586,8 +1630,9 @@ impl IndexReader for CurrentIndexReader {
             }
         }
         let take_arr = arrow_array::UInt32Array::from(take_indices);
-        let batch = arrow_select::take::take_record_batch(&merged, &take_arr)?;
-        reader.retain_decode_reservation(batch)
+        reader.assemble_decode_batch(1, || {
+            Ok(arrow_select::take::take_record_batch(&merged, &take_arr)?)
+        })
     }
 
     async fn read_range_stream(
@@ -1740,9 +1785,9 @@ impl LanceIndexStore {
     }
 
     /// Speculatively open a current-format index file's metadata on an isolated
-    /// single-slot `ScanScheduler` bounded by `self.prefetch_permits`, so
-    /// speculative I/O consumes zero slots of `self.scheduler` and holds at most
-    /// one in-flight physical request per store. Legacy V1 files return `Ok(None)`
+    /// single-slot `ScanScheduler` bounded by `prefetch_permits_for(&self.storage)`,
+    /// so speculative I/O consumes zero slots of `self.scheduler` and holds at most
+    /// one in-flight physical request per backend. Legacy V1 files return `Ok(None)`
     /// immediately to preserve existing lazy opening.
     pub(crate) async fn prefetch_index_file(
         &self,
@@ -1768,9 +1813,9 @@ impl LanceIndexStore {
             return Ok(Some(reader));
         }
 
-        // Non-blocking permit: skip speculation if another prefetch (including an
-        // in-flight stalled request from a cancelled load) is already active.
-        let Ok(permit) = self.prefetch_permits.clone().try_acquire_owned() else {
+        // Non-blocking permit: resolve lazily only on cold metadata cache miss
+        // so normal store construction avoids touching the global registry mutex.
+        let Ok(permit) = prefetch_permits_for(&self.storage).try_acquire_owned() else {
             return Ok(None);
         };
 
@@ -2324,14 +2369,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::budget(false)]
-    #[case::budget_then_io_buffer_size(true)]
+    #[case::budget(false, false)]
+    #[case::budget_then_io_buffer_size(true, false)]
+    #[case::whole_page_budget(false, true)]
     #[tokio::test]
     async fn admitted_index_reader_keeps_decode_reservation_with_the_result(
         #[case] resize_io_buffer: bool,
+        #[case] whole_page_reads: bool,
     ) {
         let store = LanceIndexStore::with_format_version(
-            Arc::new(Storage::memory()),
+            Arc::new(Storage::memory().with_whole_page_reads_for_test(whole_page_reads)),
             Path::from("reserved-decode"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,
@@ -2508,6 +2555,244 @@ mod tests {
         );
         drop((drain, tight_reader, tight_store));
         assert_eq!(tight_pool.reserved(), 0);
+    }
+
+    async fn nullable_assembly_fixture() -> (LanceIndexStore, RecordBatch) {
+        let store = LanceIndexStore::with_format_version(
+            Arc::new(Storage::memory()),
+            Path::from(""),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("a", Int64, [None, Some(11)]),
+            ("b", Int64, [Some(22), None]),
+            ("c", Int64, [None, Some(33)]),
+            ("d", Int64, [Some(44), None])
+        )
+        .unwrap();
+        let mut writer = store
+            .new_index_file("assembly.lance", batch.schema())
+            .await
+            .unwrap();
+        writer.write_record_batch(batch.clone()).await.unwrap();
+        writer.finish().await.unwrap();
+        (store, batch)
+    }
+
+    #[tokio::test]
+    async fn repeated_index_pages_reserve_result_expansion() {
+        let (store, original) = nullable_assembly_fixture().await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+
+        let oversized = [1, 0].repeat(16_384);
+        let error = reader.read_record_batches(&oversized, 1).await.unwrap_err();
+        assert!(FtsSearchMemory::is_budget_error(&error), "{error}");
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let order = [1, u64::MAX, 0, 1];
+        let first = reader.read_record_batches(&order, 1).await.unwrap();
+        let first_reserved = pool.reserved() - open_reserved;
+        drop(first);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let repeated = order.repeat(64);
+        let pages = reader.read_record_batches(&repeated, 1).await.unwrap();
+        let expected = [
+            original.slice(1, 1),
+            original.slice(0, 0),
+            original.slice(0, 1),
+            original.slice(1, 1),
+        ];
+        for (page, expected) in pages.iter().zip(expected.iter().cycle()) {
+            assert_eq!(page, expected);
+        }
+        assert!(Arc::ptr_eq(pages[0].column(0), pages[3].column(0)));
+        let extra_occurrences = repeated.len() - order.len();
+        let occurrence_bytes =
+            size_of::<RecordBatch>() + original.num_columns() * size_of::<arrow_array::ArrayRef>();
+        assert!(
+            pool.reserved() - open_reserved - first_reserved
+                >= extra_occurrences * occurrence_bytes
+        );
+        drop((pages, reader, store));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn sorted_index_pages_reserve_empty_batches() {
+        let (store, original) = nullable_assembly_fixture().await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+
+        let oversized: Vec<u64> = (0..32_768).collect();
+        let error = reader.read_record_batches(&oversized, 1).await.unwrap_err();
+        assert!(FtsSearchMemory::is_budget_error(&error), "{error}");
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let requested: Vec<u64> = (0..256).collect();
+        let pages = reader.read_record_batches(&requested, 1).await.unwrap();
+        assert_eq!(pages.len(), requested.len());
+        assert_eq!(pages[0], original.slice(0, 1));
+        assert_eq!(pages[1], original.slice(1, 1));
+        let empty = original.slice(0, 0);
+        assert!(pages[2..].iter().all(|page| page == &empty));
+        let occurrence_bytes =
+            size_of::<RecordBatch>() + original.num_columns() * size_of::<arrow_array::ArrayRef>();
+        assert!(pool.reserved() >= open_reserved + requested.len() * occurrence_bytes);
+        drop(pages);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let pages = reader
+            .read_record_batches(&requested[2..], 1)
+            .await
+            .unwrap();
+        assert_eq!(pages.len(), requested.len() - 2);
+        assert!(pages.iter().all(|page| page == &empty));
+        drop((pages, reader, store));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn index_page_slice_releases_result_metadata() {
+        let (store, original) = nullable_assembly_fixture().await;
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+
+        let control = reader.read_record_batches(&[0, 1], 1).await.unwrap();
+        let control_slice = control[1].slice(0, 1);
+        drop(control);
+        let decoded_reserved = pool.reserved();
+        assert!(decoded_reserved > open_reserved);
+        drop(control_slice);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let order = [1, 0].repeat(8_192);
+        let pages = reader.read_record_batches(&order, 1).await.unwrap();
+        assert_eq!(pages.len(), order.len());
+        let page = &pages[0];
+        let value = page
+            .column(0)
+            .as_primitive::<arrow_array::types::Int64Type>();
+        assert_eq!(value.value(0), 11);
+        let slice = page.slice(0, 1);
+        let empty_independent_slice = page.column(0).slice(0, 0);
+        drop(pages);
+        assert_eq!(slice, original.slice(1, 1));
+        assert_eq!(pool.reserved(), decoded_reserved);
+
+        let retry = reader.read_record_batches(&order, 1).await.unwrap();
+        assert_eq!(retry.len(), order.len());
+        drop((retry, slice, empty_independent_slice));
+        assert_eq!(pool.reserved(), open_reserved);
+        drop((reader, store));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::normal(false)]
+    #[case::byte_limited(true)]
+    #[tokio::test]
+    async fn admitted_index_assembly_keeps_fresh_batch_lease(#[case] is_byte_limited: bool) {
+        let (store, original) = nullable_assembly_fixture().await;
+        let store = if is_byte_limited {
+            store.with_read_batch_size_bytes(1)
+        } else {
+            store
+        };
+        if is_byte_limited {
+            let mut writer = store
+                .new_index_file("assembly-pages.lance", original.schema())
+                .await
+                .unwrap();
+            writer.write_record_batch(original.clone()).await.unwrap();
+            writer.write_record_batch(original.clone()).await.unwrap();
+            writer.finish().await.unwrap();
+        }
+        let ordinary = store.open_index_file("assembly.lance").await.unwrap();
+        let decoded: Vec<_> = ordinary
+            .read_range_stream(0..2, None, 2, 1)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(decoded.len(), if is_byte_limited { 2 } else { 1 });
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 << 20));
+        let store = store.with_payload_read_budget(FtsSearchMemory::for_pool(&pool).unwrap());
+        let reader = store.open_index_file("assembly.lance").await.unwrap();
+        let open_reserved = pool.reserved();
+        let lease = lance_encoding::decoder::batch_decode_workspace(
+            original
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.data_type().clone()),
+        )
+        .unwrap()
+        .retained as usize;
+        let contiguous = reader.read_range(0..2, None).await.unwrap();
+        assert_eq!(contiguous, original);
+        assert!(pool.reserved() >= open_reserved + lease);
+        drop(contiguous);
+        if is_byte_limited {
+            let page_reader = store.open_index_file("assembly-pages.lance").await.unwrap();
+            let page_open_reserved = pool.reserved();
+            let pages = page_reader.read_record_batches(&[0, 1], 2).await.unwrap();
+            assert_eq!(pages, [original.clone(), original.clone()]);
+            assert!(pool.reserved() >= page_open_reserved + 2 * lease);
+            drop((pages, page_reader));
+            assert_eq!(pool.reserved(), open_reserved);
+        }
+        let pages = reader.read_record_batches(&[1, 0], 1).await.unwrap();
+        assert_eq!(pages, [original.slice(1, 1), original.slice(0, 1)]);
+        assert!(pool.reserved() >= open_reserved + 2 * lease);
+        drop(pages);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let sorted = reader.read_ranges(&[0..1, 1..2], None).await.unwrap();
+        assert_eq!(sorted, original);
+        let sorted_bytes = pool.reserved() - open_reserved;
+        assert!(sorted_bytes >= lease);
+        drop(sorted);
+        assert_eq!(pool.reserved(), open_reserved);
+
+        let expected = arrow_select::take::take_record_batch(
+            &original,
+            &arrow_array::UInt32Array::from(vec![1, 0]),
+        )
+        .unwrap();
+        let mut outputs = Vec::new();
+        loop {
+            let before = pool.reserved();
+            match reader.read_ranges(&[1..2, 0..1], None).await {
+                Ok(batch) => {
+                    assert_eq!(batch, expected);
+                    assert_eq!(pool.reserved() - before, sorted_bytes);
+                    outputs.push(batch);
+                }
+                Err(error) if FtsSearchMemory::is_budget_error(&error) => {
+                    assert_eq!(pool.reserved(), before);
+                    break;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert!(outputs.len() > 1);
+        let slice = outputs.last().unwrap().column(0).slice(0, 1);
+        assert_eq!(slice.as_ref(), expected.column(0).slice(0, 1).as_ref());
+        drop((outputs, reader, store));
+        assert_eq!(pool.reserved(), open_reserved + sorted_bytes);
+        drop(slice);
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

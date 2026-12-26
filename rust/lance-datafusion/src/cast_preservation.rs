@@ -19,7 +19,7 @@ use arrow_schema::{DataType, Field, FieldRef, Fields};
 use datafusion::common::internal_err;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, DFSchema};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::expr::ScalarFunction;
 use datafusion::logical_expr::interval_arithmetic::NullableInterval;
 use datafusion::logical_expr::{
@@ -36,6 +36,7 @@ use crate::timestamp_coercion::{is_utc, units_per_second};
 pub struct CastPreservingSimplifier {
     context: SimplifyContext,
     guarantees: Vec<(Expr, NullableInterval)>,
+    canonicalize: bool,
 }
 
 impl CastPreservingSimplifier {
@@ -43,7 +44,14 @@ impl CastPreservingSimplifier {
         Self {
             context,
             guarantees: Vec::new(),
+            canonicalize: true,
         }
+    }
+
+    /// See [`ExprSimplifier::with_canonicalize`].
+    pub fn with_canonicalize(mut self, canonicalize: bool) -> Self {
+        self.canonicalize = canonicalize;
+        self
     }
 
     /// See [`ExprSimplifier::with_guarantees`].
@@ -74,20 +82,41 @@ impl CastPreservingSimplifier {
         }
         // The column that stands for `casts[i]` is named `{prefix}{i}`.
         let mut casts: Vec<Expr> = Vec::new();
+        let mut cast_errors: Vec<Option<DataFusionError>> = Vec::new();
         let mut fields = Vec::new();
         let expr = expr
             .transform_down(|node| {
                 let Some(cast) = value_changing_cast(&node, schema) else {
                     return Ok(Transformed::no(node));
                 };
-                // The simplifier will not see the input of the cast.
+                // The simplifier will not see the input of the cast. Defer any
+                // error from speculative folding until restore, so a
+                // short-circuited outer predicate can eliminate this cast while
+                // a surviving cast still reports the original error.
+                let mut deferred_error = None;
                 let cast = match cast {
                     Expr::Cast(Cast { expr, field }) => {
-                        Expr::Cast(Cast::new_from_field(Box::new(self.simplify(*expr)?), field))
+                        let fallback = (*expr).clone();
+                        let inner = match self.simplify(*expr) {
+                            Ok(inner) => inner,
+                            Err(err) => {
+                                deferred_error = Some(err);
+                                fallback
+                            }
+                        };
+                        Expr::Cast(Cast::new_from_field(Box::new(inner), field))
                     }
-                    Expr::TryCast(TryCast { expr, field }) => Expr::TryCast(
-                        TryCast::new_from_field(Box::new(self.simplify(*expr)?), field),
-                    ),
+                    Expr::TryCast(TryCast { expr, field }) => {
+                        let fallback = (*expr).clone();
+                        let inner = match self.simplify(*expr) {
+                            Ok(inner) => inner,
+                            Err(err) => {
+                                deferred_error = Some(err);
+                                fallback
+                            }
+                        };
+                        Expr::TryCast(TryCast::new_from_field(Box::new(inner), field))
+                    }
                     other => other,
                 };
                 let field = Field::new(
@@ -99,6 +128,7 @@ impl CastPreservingSimplifier {
                 // gets its own placeholder, which is volatile too.
                 if cast.is_volatile() {
                     casts.push(cast);
+                    cast_errors.push(deferred_error);
                     let placeholder = CastPlaceholder::volatile(field);
                     return Ok(Transformed::yes(Expr::ScalarFunction(
                         ScalarFunction::new_udf(
@@ -113,8 +143,15 @@ impl CastPreservingSimplifier {
                 // by comparing items as expressions, which drops matches when an
                 // item is not a literal. Those rules leave functions alone, and
                 // the column keeps the function from being evaluated as a
-                // constant.
-                let known = casts.iter().position(|other| *other == cast);
+                // constant. Never deduplicate an entry carrying a deferred error.
+                let known = if deferred_error.is_none() {
+                    casts
+                        .iter()
+                        .zip(&cast_errors)
+                        .position(|(other, err)| err.is_none() && *other == cast)
+                } else {
+                    None
+                };
                 let index = known.unwrap_or(casts.len());
                 let placeholder = CastPlaceholder::opaque(Field::new(
                     format!("{prefix}{index}"),
@@ -124,6 +161,7 @@ impl CastPreservingSimplifier {
                 if known.is_none() {
                     fields.push(field);
                     casts.push(cast);
+                    cast_errors.push(deferred_error);
                 }
                 Ok(Transformed::yes(Expr::ScalarFunction(
                     ScalarFunction::new_udf(
@@ -135,28 +173,34 @@ impl CastPreservingSimplifier {
             .data;
 
         let hidden = DFSchema::from_unqualified_fields(Fields::from(fields), HashMap::new())?;
+        let mut merged = schema.as_ref().clone();
+        merged.merge(&hidden);
         let context = SimplifyContext::builder()
-            .with_schema(Arc::new(schema.join(&hidden)?))
+            .with_schema(Arc::new(merged))
             .with_config_options(self.context.config_options().clone())
             .with_query_execution_start_time(self.context.query_execution_start_time())
             .build();
         let expr = self.simplify_in(context, expr)?;
 
-        let hidden_cast = |name: &str| {
-            let index = name.strip_prefix(&prefix)?;
-            casts.get(index.parse::<usize>().ok()?).cloned()
-        };
         Ok(expr
             .transform_up(|node| {
-                let cast = match &node {
+                let index = match &node {
                     Expr::ScalarFunction(ScalarFunction { func, .. })
                         if func.inner().is::<CastPlaceholder>() =>
                     {
-                        hidden_cast(func.name())
+                        func.name()
+                            .strip_prefix(&prefix)
+                            .and_then(|s| s.parse::<usize>().ok())
                     }
                     _ => None,
                 };
-                Ok(match cast {
+                let Some(index) = index else {
+                    return Ok(Transformed::no(node));
+                };
+                if let Some(err) = cast_errors.get_mut(index).and_then(Option::take) {
+                    return Err(err);
+                }
+                Ok(match casts.get(index).cloned() {
                     Some(cast) => Transformed::yes(cast),
                     None => Transformed::no(node),
                 })
@@ -166,6 +210,7 @@ impl CastPreservingSimplifier {
 
     fn simplify_in(&self, context: SimplifyContext, expr: Expr) -> Result<Expr> {
         ExprSimplifier::new(context)
+            .with_canonicalize(self.canonicalize)
             .with_guarantees(self.guarantees.clone())
             .simplify(expr)
     }
@@ -404,5 +449,40 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(changes_values(&source, &target, is_try), expected);
+    }
+
+    #[test]
+    fn test_deferred_inner_cast_error_dropped_when_eliminated_and_raised_when_surviving() {
+        use arrow_schema::Schema;
+        use datafusion::prelude::{cast, col, lit};
+
+        let schema = Arc::new(
+            DFSchema::try_from(Schema::new(vec![Field::new("big", DataType::Int64, true)]))
+                .unwrap(),
+        );
+        let ctx = SimplifyContext::builder().with_schema(schema).build();
+        let simplifier = CastPreservingSimplifier::new(ctx);
+
+        let bad_coalesce = datafusion_functions::core::coalesce().call(vec![lit("abc"), lit("x")]);
+        let bad_cast = cast(
+            col("big") + cast(bad_coalesce, DataType::Int64),
+            DataType::Int32,
+        )
+        .eq(lit(1));
+
+        let eliminated = simplifier
+            .simplify(lit(false).and(bad_cast.clone()))
+            .unwrap();
+        assert_eq!(eliminated, lit(false));
+
+        let err = simplifier
+            .simplify(bad_cast)
+            .unwrap_err()
+            .to_string()
+            .to_ascii_lowercase();
+        assert!(
+            err.contains("abc") && err.contains("int64") && !err.contains("coalesce"),
+            "{err}"
+        );
     }
 }

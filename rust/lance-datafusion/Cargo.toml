@@ -10,6 +10,7 @@ repository.workspace = true
 version.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 arrow = {workspace = true, features = ["ffi"]}
 arrow-array = {workspace = true, features = ["ffi"]}
 arrow-buffer.workspace = true

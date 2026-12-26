@@ -144,29 +144,25 @@ fn contains_query_support(pattern: &str) -> ContainsQuerySupport {
 const SA_SAMPLE_RATE: usize = 32;
 
 static LANCE_FMINDEX_NUM_WORKERS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_NUM_WORKERS")
-        .unwrap_or_else(|_| get_global_num_compute_intensive_cpus().to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_NUM_WORKERS")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_FMINDEX_NUM_WORKERS",
+        get_global_num_compute_intensive_cpus(),
+        0,
+    )
 });
 static LANCE_FMINDEX_PARTITION_ROWS: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_PARTITION_ROWS")
-        .unwrap_or_else(|_| PARTITION_SIZE.to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_PARTITION_ROWS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_PARTITION_ROWS", PARTITION_SIZE, 0)
 });
 static LANCE_FMINDEX_PARTITION_BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_FMINDEX_PARTITION_BYTES")
-        .unwrap_or_else(|_| DEFAULT_PARTITION_SIZE_BYTES.to_string())
-        .parse()
-        .expect("failed to parse LANCE_FMINDEX_PARTITION_BYTES")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_FMINDEX_PARTITION_BYTES",
+        DEFAULT_PARTITION_SIZE_BYTES,
+        0,
+    )
 });
 static LANCE_FMINDEX_WRITE_QUEUE_SIZE: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_WRITE_QUEUE_SIZE")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_WRITE_QUEUE_SIZE")
+        lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_WRITE_QUEUE_SIZE", 1, 0)
     });
 static LANCE_FMINDEX_RESUME_EXISTING_PARTITIONS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| {
@@ -176,17 +172,15 @@ static LANCE_FMINDEX_RESUME_EXISTING_PARTITIONS: std::sync::LazyLock<bool> =
     });
 static LANCE_FMINDEX_PREWARM_CHUNK_BYTES: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_PREWARM_CHUNK_BYTES")
-            .unwrap_or_else(|_| DEFAULT_PREWARM_CHUNK_TARGET_BYTES.to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_PREWARM_CHUNK_BYTES")
+        lance_core::utils::parse::parse_env_int_or(
+            "LANCE_FMINDEX_PREWARM_CHUNK_BYTES",
+            DEFAULT_PREWARM_CHUNK_TARGET_BYTES,
+            0,
+        )
     });
 static LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY: std::sync::LazyLock<usize> =
     std::sync::LazyLock::new(|| {
-        std::env::var("LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY")
-            .unwrap_or_else(|_| "1".to_string())
-            .parse()
-            .expect("failed to parse LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY")
+        lance_core::utils::parse::parse_env_int_or("LANCE_FMINDEX_PREWARM_CHUNK_CONCURRENCY", 1, 0)
     });
 
 static GLOBAL_FM_BUDGET: LazyLock<Arc<FMWorkingSetBudget>> =

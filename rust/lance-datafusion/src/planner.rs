@@ -15,7 +15,7 @@ use crate::logical_expr::{
     ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
 };
 use crate::membership::protect_memberships;
-use crate::numeric_coercion::unwrap_widening_casts;
+use crate::numeric_coercion::{fold_decimal_casts, unwrap_widening_casts};
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
 use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
@@ -26,7 +26,7 @@ use arrow_buffer::{OffsetBuffer, i256};
 use arrow_cast::cast_with_options;
 use arrow_cast::parse::string_to_datetime;
 use arrow_schema::{
-    DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType as ArrowDataType, Field,
+    DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType as ArrowDataType, Field, Fields,
     SchemaRef, TimeUnit,
 };
 use arrow_select::concat::concat;
@@ -390,6 +390,32 @@ fn json_path_key(key: &str) -> Cow<'_, str> {
     }
 }
 
+/// Find a top-level column by name: the exact match, or else the first one that
+/// matches ignoring ASCII case.
+///
+/// ```
+/// use arrow_schema::{DataType, Field, Fields};
+/// use lance_datafusion::planner::resolve_column;
+///
+/// let columns = Fields::from(vec![
+///     Field::new("userid", DataType::Int64, true),
+///     Field::new("UserId", DataType::Int64, true),
+/// ]);
+/// assert_eq!(resolve_column(&columns, "UserId").unwrap().name(), "UserId");
+/// assert_eq!(resolve_column(&columns, "USERID").unwrap().name(), "userid");
+/// assert!(resolve_column(&columns, "user_id").is_none());
+/// ```
+pub fn resolve_column<'a>(columns: &'a Fields, name: &str) -> Option<&'a Field> {
+    // Try exact match first. Avoid listing every field on a miss.
+    if let Some((_, field)) = columns.find(name) {
+        return Some(field);
+    }
+    columns
+        .iter()
+        .find(|field| field.name().eq_ignore_ascii_case(name))
+        .map(|field| field.as_ref())
+}
+
 pub struct Planner {
     schema: SchemaRef,
     context_provider: LanceContextProvider,
@@ -431,18 +457,11 @@ impl Planner {
     /// Resolve a column name using case-insensitive matching against the schema.
     /// Returns the actual field name if found, otherwise returns the original name.
     fn resolve_column_name(&self, name: &str) -> String {
-        // Try exact match first. Avoid listing every field on a miss.
-        if self.schema.fields().find(name).is_some() {
-            return name.to_string();
+        match resolve_column(self.schema.fields(), name) {
+            Some(field) => field.name().clone(),
+            // Not found in schema - return original (might be computed column, system column, etc.)
+            None => name.to_string(),
         }
-        // Fall back to case-insensitive match
-        for field in self.schema.fields() {
-            if field.name().eq_ignore_ascii_case(name) {
-                return field.name().clone();
-            }
-        }
-        // Not found in schema - return original (might be computed column, system column, etc.)
-        name.to_string()
     }
 
     fn column(&self, idents: &[Ident]) -> Expr {
@@ -624,12 +643,15 @@ impl Planner {
         match expr {
             Expr::Column(column) => self.schema.field_with_name(&column.name).ok(),
             Expr::ScalarFunction(function) if function.name() == GetFieldFunc::default().name() => {
-                let ArrowDataType::Struct(fields) = self.field(function.args.first()?)?.data_type()
-                else {
-                    return None;
-                };
-                let name = get_as_string_scalar_opt(function.args.get(1)?)?;
-                Some(fields.find(name)?.1)
+                let (base, names) = function.args.split_first().filter(|(_, n)| !n.is_empty())?;
+                let mut field = self.field(base)?;
+                for name in names {
+                    let ArrowDataType::Struct(fields) = field.data_type() else {
+                        return None;
+                    };
+                    field = fields.find(get_as_string_scalar_opt(name)?)?.1;
+                }
+                Some(field)
             }
             _ => None,
         }
@@ -777,19 +799,14 @@ impl Planner {
             }
 
             UnaryOperator::Minus => {
-                use datafusion::logical_expr::lit;
                 match expr {
-                    SQLExpr::Value(ValueWithSpan { value: Value::Number(n, _), ..}) => match n.parse::<i64>() {
-                        Ok(n) => lit(-n),
-                        Err(_) => lit(-n
-                            .parse::<f64>()
-                            .map_err(|_e| {
-                                Error::invalid_input(format!("negative operator can be only applied to integer and float operands, got: {n}"))
-                            })?),
-                    },
-                    _ => {
-                        Expr::Negative(Box::new(self.parse_sql_expr(expr)?))
-                    }
+                    // Parse the sign with the digits: 9223372036854775808 does
+                    // not fit `i64`, but -9223372036854775808 is `i64::MIN`.
+                    SQLExpr::Value(ValueWithSpan {
+                        value: Value::Number(n, _),
+                        ..
+                    }) => self.number(n, true)?,
+                    _ => Expr::Negative(Box::new(self.parse_sql_expr(expr)?)),
                 }
             }
 
@@ -1580,6 +1597,20 @@ impl Planner {
     /// Optimize the filter expression and coerce data types.
     pub fn optimize_expr(&self, expr: Expr) -> Result<Expr> {
         let df_schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
+        let simplify_context = SimplifyContext::builder()
+            .with_schema(df_schema)
+            .with_query_execution_start_time(Some(Utc::now()))
+            .build();
+        Self::optimize_expr_with_context(expr, simplify_context)
+    }
+
+    /// Like [`Self::optimize_expr`], using an existing [`SimplifyContext`] to
+    /// preserve its schema qualifiers, configuration options, and query start time.
+    pub fn optimize_expr_with_context(
+        expr: Expr,
+        simplify_context: SimplifyContext,
+    ) -> Result<Expr> {
+        let df_schema = simplify_context.schema().clone();
 
         // DataFusion rewrites arrow_cast to Expr::Cast, whose Arrow kernel does not support
         // integer-to-Time32 casts. Convert literal values with Lance's scalar coercion first.
@@ -1620,10 +1651,6 @@ impl Planner {
 
         // DataFusion needs the coerce and simplify passes to be applied before
         // expressions can be handled by the physical planner.
-        let simplify_context = SimplifyContext::builder()
-            .with_schema(df_schema.clone())
-            .with_query_execution_start_time(Some(Utc::now()))
-            .build();
         let simplifier = CastPreservingSimplifier::new(simplify_context);
         // Simplify a part of the filter with the same membership protection the
         // whole filter gets below. The passes before it fold operands, such as the
@@ -1637,6 +1664,10 @@ impl Planner {
 
         // Coerce before simplify to match DataFusion's analyzer-before-optimizer pipeline.
         let expr = simplifier.coerce(expr, &df_schema)?;
+
+        // After coercion, which casts the default in `coalesce(price, 8.05)`, and
+        // before `simplify`, which folds the cast.
+        let expr = fold_decimal_casts(expr, &df_schema, &|part| simplifier.simplify(part))?;
 
         // After coercion, which is what casts a `Float32` column compared with a
         // `Float64` literal, and before the float comparison rewrite, which would
@@ -3281,6 +3312,78 @@ mod tests {
         );
     }
 
+    /// One `get_field` call can name every step to a nested field.
+    #[rstest]
+    #[case::float("st.a.f > 0.3", "get_field(st, 'a', 'f') > 0.3", [false, true])]
+    #[case::long_decimal(
+        "st.a.d = 0.10000000000000000001",
+        "get_field(st, 'a', 'd') = 0.10000000000000000001",
+        [true, false]
+    )]
+    fn test_get_field_with_several_names(
+        #[case] path: &str,
+        #[case] variadic: &str,
+        #[case] expected: [bool; 2],
+    ) {
+        fn parent(children: Vec<(&str, ArrayRef)>) -> ArrayRef {
+            let children = children.into_iter().map(|(name, array)| {
+                let field = Field::new(name, array.data_type().clone(), true);
+                (Arc::new(field), array)
+            });
+            Arc::new(StructArray::from(children.collect::<Vec<_>>()))
+        }
+        let decimals = Decimal128Array::from(vec![10_000_000_000_000_000_001, 10_i128.pow(19)])
+            .with_precision_and_scale(38, 20)
+            .unwrap();
+        let a = parent(vec![
+            (
+                "f",
+                Arc::new(Float32Array::from(vec![0.3, 0.5])) as ArrayRef,
+            ),
+            ("d", Arc::new(decimals) as ArrayRef),
+        ]);
+        let batch = RecordBatch::try_from_iter([("st", parent(vec![("a", a)]))]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        for sql in [path, variadic] {
+            let expr = planner.parse_filter(sql).unwrap();
+            let expr = planner.optimize_expr(expr).unwrap();
+            let matches = planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                matches.as_boolean(),
+                &BooleanArray::from(expected.to_vec()),
+                "{sql}"
+            );
+        }
+    }
+
+    /// Too few arguments used to panic instead of returning an error.
+    #[rstest]
+    #[case::no_arguments("get_field() = 1", &[])]
+    #[case::no_name("get_field(st) IS NULL", &["st"])]
+    #[case::decimal_without_name("get_field(d) = 1e200", &["d"])]
+    fn test_get_field_without_name(#[case] filter: &str, #[case] columns: &[&str]) {
+        let children = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+        let schema = Schema::new(vec![
+            Field::new("st", DataType::Struct(children), true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+        ]);
+        let planner = Planner::new(Arc::new(schema));
+
+        let result = planner.parse_filter(filter).and_then(|expr| {
+            assert_eq!(Planner::column_names_in_expr(&expr), columns);
+            planner.optimize_expr(expr)
+        });
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("get_field requires"), "{message}");
+    }
+
     #[test]
     fn test_parse_filter_with_schema_matches_parse_filter() {
         let schema = Arc::new(Schema::new(vec![
@@ -4306,6 +4409,29 @@ mod tests {
             &BooleanArray::from(vec![
                 false, false, false, true, true, true, true, false, false, false
             ])
+        );
+    }
+
+    /// As a float, the literal would equal `i64::MIN + 1` cast to `Float64`,
+    /// and the filter would drop that row.
+    #[test]
+    fn test_negative_literal_i64_min() {
+        let batch = arrow_array::record_batch!(("x", Int64, [i64::MIN, i64::MIN + 1, 0])).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        assert_eq!(
+            planner.parse_expr("-9223372036854775808").unwrap(),
+            lit(i64::MIN)
+        );
+
+        let expr = planner
+            .parse_filter("x + 0 > -9223372036854775808")
+            .unwrap();
+        let physical_expr = planner.create_physical_expr(&expr).unwrap();
+        let predicates = physical_expr.evaluate(&batch).unwrap();
+        assert_eq!(
+            predicates.into_array(0).unwrap().as_ref(),
+            &BooleanArray::from(vec![false, true, true])
         );
     }
 
@@ -5724,6 +5850,11 @@ mod tests {
         let mut expected = vec!["s0", child, nested];
         expected.sort_unstable();
         assert_eq!(columns, expected);
+
+        // A call that names several fields reads all of the first one.
+        let args = vec![Expr::Column(Column::from_name(root)), lit("s1"), lit("s2")];
+        let several = datafusion_functions::core::get_field().call(args);
+        assert_eq!(Planner::column_names_in_expr(&several.field("s3")), [child]);
     }
 
     #[test]

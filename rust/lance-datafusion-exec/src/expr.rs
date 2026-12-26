@@ -81,8 +81,8 @@ fn nearest_finite_f16(value: f64) -> f16 {
 /// where it is harmless, and an error the caller reports beats a wrong row set.
 /// An infinite or NaN input converts faithfully and is kept.
 ///
-/// `Float64` to `Float32` still saturates. Reaching that takes a literal above
-/// 1e38, while `f16` overflows at 65520, which an ordinary literal passes.
+/// `Float64` to `Float32` still saturates. A filter does not narrow a literal
+/// that this would turn into zero or infinity.
 fn coerce_to_f16(value: f64) -> Option<f16> {
     if value.is_nan() {
         return Some(f16::NAN);
@@ -696,7 +696,12 @@ impl TreeNodeVisitor<'_> for ColumnCapturingVisitor {
                 self.current_path.clear();
             }
             Expr::ScalarFunction(udf) if udf.name() == GetFieldFunc::default().name() => {
-                if let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = &udf.args[1] {
+                // One call can name several fields. Stop at the first, which covers
+                // the rest and any field an outer call takes from the result.
+                if udf.args.len() > 2 {
+                    self.current_path.clear();
+                }
+                if let Some(Expr::Literal(ScalarValue::Utf8(Some(name)), _)) = udf.args.get(1) {
                     self.current_path.push_front(name.clone())
                 } else {
                     self.current_path.clear();

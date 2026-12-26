@@ -81,6 +81,7 @@ impl Scanner {
             full_text_query: None,
             minimum_should_match: None,
             fts_index_selection: None,
+            flat_fts_params: None,
             minhash_query: None,
             batch_size: None,
             batch_size_bytes: None,
@@ -179,6 +180,9 @@ impl Scanner {
     /// scan with [`Self::try_into_stream_with_metadata`] to observe
     /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
     /// at successful end-of-stream.
+    ///
+    /// A zero vector has no cosine distance. A cosine search leaves out rows that
+    /// store one, and a zero query returns one empty page with no next page token.
     pub fn paginate(&mut self, request: super::PageRequest) -> &mut Self {
         self.pagination = Some(request);
         self
@@ -379,7 +383,7 @@ impl Scanner {
         Ok(self.set_projection_plan(plan))
     }
 
-    pub(in crate::dataset) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
+    pub(crate) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
         self.explicit_projection = true;
         self.projection_plan = plan;
         if self.legacy_with_row_id {
@@ -1130,6 +1134,13 @@ impl Scanner {
     }
 
     /// Set the distance thresholds for the nearest neighbor search.
+    ///
+    /// Keeps the rows whose distance is at least `lower_bound` and below
+    /// `upper_bound`. Without [`Self::refine`], an RQ index compares and
+    /// returns estimated distances, which can be negative even for L2 and
+    /// cosine, with or without a range. For these metrics a `lower_bound` of
+    /// zero or less excludes no row of an RQ index, not even one whose estimate
+    /// is below it, because no exact distance is.
     pub fn distance_range(
         &mut self,
         lower_bound: Option<f32>,

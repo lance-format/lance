@@ -87,6 +87,10 @@ impl ExpectedTypes {
         }
     }
 
+    pub(super) fn clear_batch(&mut self) {
+        self.accepted = None;
+    }
+
     /// Check every column of `batch` that the file schema writes, returning
     /// each expected field's resolved column index in `batch` (`None` if missing).
     ///

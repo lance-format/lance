@@ -114,6 +114,12 @@ To recover, upgrade the writers, then rebuild the index with its original option
   language also selects exact matching. See
   [Boolean and fuzzy queries](full_text_search.md#boolean-and-fuzzy-queries).
 
+* In Python, an exception raised by a UDF passed to `add_columns` or
+  `LanceFragment.merge_columns` now reaches the caller as that exception,
+  instead of `OSError` (`add_columns`) or `ValueError` (`merge_columns`).
+  Code that catches `OSError`/`ValueError` around these calls to handle UDF
+  failures needs to catch the UDF's exception type instead.
+
 ## Unreleased: Rust Storage API
 
 This is a source-level breaking change with no deprecated aliases. Update

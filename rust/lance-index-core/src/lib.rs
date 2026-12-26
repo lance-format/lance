@@ -27,7 +27,7 @@ pub const VECTOR_ROW_ADDR_DOMAIN_VERSION: u32 = 4;
 /// Generic methods common across all types of secondary indices
 ///
 #[async_trait]
-pub trait Index: Send + Sync + DeepSizeOf {
+pub trait Index: Any + Send + Sync + DeepSizeOf {
     /// Cast to [Any].
     fn as_any(&self) -> &dyn Any;
 

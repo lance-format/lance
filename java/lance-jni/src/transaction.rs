@@ -1790,9 +1790,13 @@ fn convert_schema_from_operation(
         .j()?;
     let c_schema_ptr = schema_ptr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
-    let arrow_schema = Schema::try_from(&c_schema)?;
+    let arrow_schema = Schema::try_from(&c_schema);
+    drop(c_schema);
+    // `from_raw` emptied the schema that the operation caches. Release it, so that
+    // committing the operation again exports a new one.
+    env.call_method(java_operation, "release", "()V", &[])?;
 
-    convert_arrow_schema(&arrow_schema, manifest, operation_name)
+    convert_arrow_schema(&arrow_schema?, manifest, operation_name)
 }
 
 type DataFileIdentity = (Option<u32>, String);

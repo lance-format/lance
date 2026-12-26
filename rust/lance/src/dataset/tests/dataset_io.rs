@@ -3232,9 +3232,10 @@ async fn test_deep_clone_allows_repeated_source_paths() {
     fragments.push(repeated);
 
     let paths = source
-        .collect_paths(&source.table_state.storage)
+        .plan_deep_clone(&source.table_state.storage)
         .await
-        .unwrap();
+        .unwrap()
+        .paths;
     assert_eq!(paths.len(), 2);
     assert_eq!(paths[0], paths[1]);
 }
@@ -6307,15 +6308,8 @@ async fn test_get_fragment_by_id() {
 fn install_fragments(dataset: &mut Dataset, fragments: Vec<Fragment>) {
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.fragments = Arc::new(fragments);
-    dataset.manifest = Arc::new(manifest);
-    dataset.table_state.fragment_bitmap = Arc::new(
-        dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
-    );
+    let location = dataset.manifest_location().clone();
+    dataset.set_manifest(Arc::new(manifest), location);
 }
 
 /// Manifests written before fragments were forced into id order (Lance 0.10 and
@@ -6397,7 +6391,7 @@ async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest
     install_fragments(&mut dataset, fragments);
 
     let rank_misses = ids.iter().any(|id| {
-        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        let index = dataset.fragment_bitmap().rank(*id as u32) as usize - 1;
         dataset
             .manifest
             .fragments

@@ -1027,6 +1027,10 @@ pub(crate) fn optimize_options_from_java(
     if !java_options.is_null() {
         options.num_indices_to_merge =
             env.get_optional_usize_from_method(java_options, "getNumIndicesToMerge")?;
+        options.segment_size_ratio =
+            env.get_optional_from_method(java_options, "getSegmentSizeRatio", |env, value| {
+                env.get_f32_from_method(&value, "floatValue")
+            })?;
         options.enable_partition_rebalancing = env
             .call_method(java_options, "isEnablePartitionRebalancing", "()Z", &[])?
             .z()?;

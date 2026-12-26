@@ -27,6 +27,7 @@ pub(crate) mod loading;
 pub(crate) mod local_fragment_aliases;
 pub mod mem_wal;
 pub(crate) mod memory_progress;
+pub(crate) mod merge;
 pub mod optimize;
 pub mod prefilter;
 mod prewarm;
@@ -37,6 +38,7 @@ pub(crate) mod scalar_logical;
 mod scan_statistics;
 pub(crate) mod segment;
 pub(crate) mod segment_coverage;
+pub(crate) mod segment_merge;
 mod statistics;
 pub mod vector;
 pub(crate) mod visibility;
@@ -46,6 +48,10 @@ pub use crate::index::api::{
 };
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};
+pub use crate::index::segment_merge::{
+    INDEX_MERGE_CONTRACT_VERSION, IndexMergeFile, IndexMergeFingerprint, IndexMergeOutput,
+    IndexMergePlan, IndexMergeResult, IndexMergeSource, IndexMergeTask,
+};
 pub use crate::index::vector::{LogicalIvfView, LogicalVectorIndex};
 pub use create::{CreateIndexBuilder, IndexSegmentBuilder};
 pub use lance_index::IndexDescription;

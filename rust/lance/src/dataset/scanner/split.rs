@@ -4017,9 +4017,8 @@ mod tests {
         let mut dataset = pruned_fragments().await;
         let mut manifest = dataset.manifest.as_ref().clone();
         Arc::make_mut(&mut manifest.fragments)[2].id = 1;
-        dataset.table_state.fragment_bitmap =
-            Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect());
-        dataset.manifest = Arc::new(manifest);
+        let location = dataset.manifest_location().clone();
+        dataset.set_manifest(Arc::new(manifest), location);
         let err = dataset
             .scan()
             .plan_splits(&SplitOptions::default())
