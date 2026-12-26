@@ -2890,7 +2890,8 @@ class LanceDataset(pa.dataset.Dataset):
         then read only the selected rows. The result has the schema of the
         saved scan, so options such as ``columns`` or ``with_row_id`` change the
         columns returned. Sampling the whole dataset uses the ``random`` module
-        and :meth:`take`.
+        and :meth:`take`, and still applies saved ``columns``, ``with_row_id``,
+        and ``with_row_address`` options.
 
         Parameters
         ----------
@@ -2900,7 +2901,8 @@ class LanceDataset(pa.dataset.Dataset):
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
-            All columns are fetched if None or unspecified.
+            Uses the dataset's saved ``columns`` if set, or all columns
+            otherwise, when None or unspecified.
         randomize_order: bool, default True
             If False, return the sampled rows in dataset order, or in scan
             order when sampling a saved scan.
@@ -2912,7 +2914,11 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         table : Table
         """
-        from .sampler import _has_saved_row_selection, _sample_saved_scan
+        from .sampler import (
+            _has_saved_row_selection,
+            _sample_saved_scan,
+            _take_columns,
+        )
 
         defaults = self._default_scan_options or {}
         if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
@@ -2928,6 +2934,7 @@ class LanceDataset(pa.dataset.Dataset):
             # Sort the indices in order to increase the locality and thus reduce
             # the number of random reads.
             indices = sorted(indices)
+        columns = _take_columns(self, columns, None)
         return self.take(indices, columns, **kwargs)
 
     def take(
