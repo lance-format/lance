@@ -76,7 +76,7 @@ impl DeepSizeOf for PhysicalStoreId {
     }
 }
 
-pub(crate) struct PhysicalStoreIdHasher {
+pub struct PhysicalStoreIdHasher {
     hasher: Sha256,
 }
 
@@ -87,22 +87,22 @@ impl PhysicalStoreIdHasher {
         Self { hasher }
     }
 
-    pub(crate) fn update_field(&mut self, tag: u8, bytes: &[u8]) {
+    pub fn update_field(&mut self, tag: u8, bytes: &[u8]) {
         self.hasher.update([tag]);
         self.hasher.update((bytes.len() as u64).to_le_bytes());
         self.hasher.update(bytes);
     }
 
-    pub(crate) fn update_str(&mut self, tag: u8, value: &str) {
+    pub fn update_str(&mut self, tag: u8, value: &str) {
         self.update_field(tag, value.as_bytes());
     }
 
     #[cfg(any(feature = "aws", feature = "azure"))]
-    pub(crate) fn update_bool(&mut self, tag: u8, value: bool) {
+    pub fn update_bool(&mut self, tag: u8, value: bool) {
         self.update_field(tag, &[u8::from(value)]);
     }
 
-    pub(crate) fn update_opt_str(&mut self, tag: u8, value: Option<&str>) {
+    pub fn update_opt_str(&mut self, tag: u8, value: Option<&str>) {
         match value {
             Some(v) => {
                 self.hasher.update([tag, 1]);
@@ -137,7 +137,7 @@ impl PhysicalStoreIdHasher {
     )),
     allow(dead_code)
 )]
-pub(crate) fn canonicalize_endpoint_url(raw: &str) -> Option<String> {
+pub fn canonicalize_endpoint_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -178,7 +178,7 @@ pub(crate) fn canonicalize_endpoint_url(raw: &str) -> Option<String> {
 
 /// Returns `true` when raw storage options include default HTTP headers
 /// (`headers.*`) or proxy routing options that can alter physical routing.
-pub(crate) fn has_custom_headers_or_proxy(options: &HashMap<String, String>) -> bool {
+pub fn has_custom_headers_or_proxy(options: &HashMap<String, String>) -> bool {
     options.keys().any(|key| {
         key.as_bytes()
             .get(..8)
@@ -202,14 +202,14 @@ pub(crate) fn has_custom_headers_or_proxy(options: &HashMap<String, String>) -> 
     })
 }
 
-pub(crate) fn local_physical_store_id(root: Option<&str>) -> PhysicalStoreId {
+pub fn local_physical_store_id(root: Option<&str>) -> PhysicalStoreId {
     PhysicalStoreId::from_canonical_target(|h| {
         h.update_str(1, "local");
         h.update_opt_str(2, root);
     })
 }
 
-pub(crate) fn memory_physical_store_id() -> PhysicalStoreId {
+pub fn memory_physical_store_id() -> PhysicalStoreId {
     let nonce = Uuid::new_v4();
     PhysicalStoreId::from_canonical_target(|h| {
         h.update_str(1, "memory");
@@ -217,7 +217,7 @@ pub(crate) fn memory_physical_store_id() -> PhysicalStoreId {
     })
 }
 
-pub(crate) fn shared_memory_physical_store_id(authority: &str) -> PhysicalStoreId {
+pub fn shared_memory_physical_store_id(authority: &str) -> PhysicalStoreId {
     PhysicalStoreId::from_canonical_target(|h| {
         h.update_str(1, "shared-memory");
         h.update_field(2, &*SHARED_MEMORY_SALT);
@@ -227,7 +227,7 @@ pub(crate) fn shared_memory_physical_store_id(authority: &str) -> PhysicalStoreI
 
 #[cfg(feature = "aws")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn aws_physical_store_id(
+pub fn aws_physical_store_id(
     base_path: &Url,
     configured_bucket: Option<&str>,
     region: &str,
@@ -268,7 +268,7 @@ pub(crate) fn aws_physical_store_id(
 }
 
 #[cfg(feature = "gcp")]
-pub(crate) fn gcs_physical_store_id(
+pub fn gcs_physical_store_id(
     bucket: &str,
     gcs_options: &HashMap<GoogleConfigKey, String>,
     raw_options: &HashMap<String, String>,
@@ -433,7 +433,7 @@ fn parse_azure_url_target(parsed: &Url) -> Option<ParsedAzureUrlTarget> {
 
 #[cfg(feature = "azure")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn azure_physical_store_id(
+pub fn azure_physical_store_id(
     base_path: &Url,
     configured_container: Option<&str>,
     configured_account: Option<&str>,
@@ -550,7 +550,7 @@ fn is_allowed_opendal_key(key: &str, allow_addressing_style: bool) -> bool {
 }
 
 #[cfg(any(feature = "oss", feature = "tencent", feature = "tos"))]
-pub(crate) fn opendal_physical_store_id(
+pub fn opendal_physical_store_id(
     kind: &str,
     config: &HashMap<String, String>,
     allow_addressing_style: bool,
