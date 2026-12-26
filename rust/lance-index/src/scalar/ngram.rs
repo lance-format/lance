@@ -1403,7 +1403,7 @@ impl NGramIndexBuilder {
     fn from_state(state: NGramIndexBuildState, options: NGramIndexBuilderOptions) -> Result<Self> {
         let tokenizer = NGRAM_TOKENIZER.clone();
 
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(
             LanceIndexStore::new(
                 Arc::new(Storage::local()),
