@@ -269,20 +269,20 @@ fn contains_dictionary(data_type: &ArrowDataType) -> bool {
 const DEFAULT_REWRITE_BATCH_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Rows that keep a batch near `target_bytes` when `default_batch_size` rows
-/// of the widest fragment would exceed it, going by the bytes per row the
-/// manifest records. `None` leaves the default alone: for narrow rows and for
-/// fragments with an unrecorded file size.
+/// of `fragment` would exceed it, going by the bytes per row the manifest
+/// records. `None` leaves the default alone: for narrow rows and for a
+/// fragment with an unrecorded row count or file size.
 ///
 /// Only files that still store a column of `schema` count. A file that holds
 /// a dropped wide column next to live ones counts in full, and gets smaller
 /// batches than it needs until it is rewritten. Compressed rows weigh less
 /// here than they decode to.
 fn wide_row_batch_size(
-    fragments: &[Fragment],
+    fragment: &Fragment,
     schema: &Schema,
-    default_batch_size: usize,
+    default_batch_size: u32,
     target_bytes: u64,
-) -> Option<usize> {
+) -> Option<u32> {
     let live_fields: HashSet<i32> = schema.field_ids().into_iter().collect();
     let stores_live_column = |file: &DataFile| {
         file.fields.iter().enumerate().any(|(position, id)| {
@@ -293,36 +293,17 @@ fn wide_row_batch_size(
                     .is_none_or(|&column| column >= 0)
         })
     };
-    let bytes_per_row = fragments
+    let rows = fragment.physical_rows.filter(|&rows| rows > 0)? as u64;
+    let bytes = fragment
+        .files
         .iter()
-        .filter_map(|fragment| {
-            let rows = fragment.physical_rows.filter(|&rows| rows > 0)? as u64;
-            let bytes = fragment
-                .files
-                .iter()
-                .filter(|file| stores_live_column(file))
-                .try_fold(0_u64, |bytes, file| {
-                    Some(bytes.saturating_add(file.file_size_bytes.get()?.get()))
-                })?;
-            Some(bytes / rows)
-        })
-        .max()?
-        .max(1);
-    let batch_size = usize::try_from(target_bytes / bytes_per_row).unwrap_or(usize::MAX);
+        .filter(|file| stores_live_column(file))
+        .try_fold(0_u64, |bytes, file| {
+            Some(bytes.saturating_add(file.file_size_bytes.get()?.get()))
+        })?;
+    let bytes_per_row = (bytes / rows).max(1);
+    let batch_size = u32::try_from(target_bytes / bytes_per_row).unwrap_or(u32::MAX);
     (batch_size < default_batch_size).then_some(batch_size.max(1))
-}
-
-/// Ask the decoder for batches near `bytes`, learned from the batches it has
-/// decoded, as automatic scans do.
-fn with_automatic_batch_bytes(
-    mut options: FileReaderOptions,
-    bytes: Option<u64>,
-) -> FileReaderOptions {
-    if let Some(bytes) = bytes {
-        options.batch_size_bytes = Some(bytes);
-        options.decoder_config.batch_size_bytes_mode = BatchSizeBytesMode::Feedback;
-    }
-    options
 }
 
 /// Read the task's fragments in order with the fragment reader, which applies
@@ -368,26 +349,17 @@ pub(super) fn prepare_reader(
     let is_legacy = file_version == ConcreteFileVersion::V1;
     let has_dictionary = schema_contains_dictionary(&schema);
     let base_batch_size = (store.block_size() / 4).max(BATCH_SIZE_FALLBACK);
-    // A row count alone lets one batch of wide rows hold a whole fragment.
-    // Nothing changes when the caller or the environment chose the rows, or
-    // when a full batch of these rows is already small.
-    let wide_row_batch_size = (constrained_policy.is_none()
+    // A row count alone lets one batch of wide rows hold a whole fragment, so
+    // each wide fragment gets fewer rows a batch. Nothing changes when the
+    // caller or the environment chose the rows.
+    let size_wide_fragments = constrained_policy.is_none()
         && batch_size.is_none()
         && get_default_batch_size().is_none()
         && !has_dictionary
         // A byte target the caller set on the reader already sizes batches.
         && table
             .file_reader_options()
-            .is_none_or(|options| options.batch_size_bytes.is_none()))
-    .then(|| {
-        wide_row_batch_size(
-            fragments,
-            table.schema(),
-            base_batch_size,
-            DEFAULT_REWRITE_BATCH_BYTES,
-        )
-    })
-    .flatten();
+            .is_none_or(|options| options.batch_size_bytes.is_none());
     let default_batch_size = || {
         get_default_batch_size().unwrap_or_else(|| match constrained_policy {
             Some(policy)
@@ -403,19 +375,21 @@ pub(super) fn prepare_reader(
                     policy.batch_size_bytes,
                 )
             }
-            _ => wide_row_batch_size.unwrap_or(base_batch_size),
+            _ => base_batch_size,
         })
     };
     // Decoders from V2.1 on can also size batches from what they decode, which
     // covers rows much wider than the fragment's average.
-    let automatic_batch_bytes = wide_row_batch_size
-        .filter(|_| {
-            !matches!(
-                file_version,
-                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
-            )
-        })
-        .map(|_| DEFAULT_REWRITE_BATCH_BYTES);
+    let wide_fragment_reader_options = (!matches!(
+        file_version,
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0
+    ))
+    .then(|| {
+        let mut options = table.file_reader_options().cloned().unwrap_or_default();
+        options.batch_size_bytes = Some(DEFAULT_REWRITE_BATCH_BYTES);
+        options.decoder_config.batch_size_bytes_mode = BatchSizeBytesMode::Feedback;
+        options
+    });
     let batch_size = if is_legacy {
         get_default_batch_size()
             .or(batch_size)
@@ -490,10 +464,7 @@ pub(super) fn prepare_reader(
                         config = config.with_file_reader_options(opts);
                     }
                 } else {
-                    config = config.with_file_reader_options(with_automatic_batch_bytes(
-                        file_options.clone(),
-                        automatic_batch_bytes,
-                    ));
+                    config = config.with_file_reader_options(file_options.clone());
                 }
             }
             None => {
@@ -506,11 +477,6 @@ pub(super) fn prepare_reader(
                         };
                         config = config.with_file_reader_options(opts);
                     }
-                } else if automatic_batch_bytes.is_some() {
-                    config = config.with_file_reader_options(with_automatic_batch_bytes(
-                        FileReaderOptions::default(),
-                        automatic_batch_bytes,
-                    ));
                 }
             }
         }
@@ -523,9 +489,23 @@ pub(super) fn prepare_reader(
         .map({
             let table = table.clone();
             move |(priority, fragment)| {
+                let mut config = config.clone().with_reader_priority(priority as u32);
+                let mut batch_size = batch_size;
+                if size_wide_fragments
+                    && let Some(rows) = wide_row_batch_size(
+                        &fragment,
+                        table.schema(),
+                        batch_size,
+                        DEFAULT_REWRITE_BATCH_BYTES,
+                    )
+                {
+                    batch_size = rows;
+                    if let Some(options) = &wide_fragment_reader_options {
+                        config = config.with_file_reader_options(options.clone());
+                    }
+                }
                 let fragment = FileFragment::new(table.clone(), fragment);
                 let projection = projection.clone();
-                let config = config.clone().with_reader_priority(priority as u32);
                 // Taken here, in fragment order, the order the rewrite consumes them.
                 // For budgeted V1 rewrites, give each fragment a sibling reader
                 // (same `QueryId`, independent queue) so keeping earlier buffered
@@ -695,18 +675,17 @@ mod tests {
             ArrowField::new("payload", ArrowDataType::Binary, false),
         ]))
         .unwrap();
-        let cap = |fragments: &[Fragment]| wide_row_batch_size(fragments, &schema, 8192, 16 * MIB);
+        let cap = |fragment: &Fragment| wide_row_batch_size(fragment, &schema, 8192, 16 * MIB);
         let narrow = fragment(0, 100_000, &[(vec![0, 1], vec![0, 1], Some(10 * MIB))]);
         let wide = fragment(1, 100, &[(vec![0, 1], vec![0, 1], Some(100 * MIB))]);
 
         // 104 bytes a row: a full batch is under a MiB, so nothing changes.
-        assert_eq!(cap(std::slice::from_ref(&narrow)), None);
-        // 1 MiB a row, and the widest fragment of a task decides.
-        assert_eq!(cap(std::slice::from_ref(&wide)), Some(16));
-        assert_eq!(cap(&[narrow.clone(), wide]), Some(16));
+        assert_eq!(cap(&narrow), None);
+        // 1 MiB a row.
+        assert_eq!(cap(&wide), Some(16));
         // Rows wider than the target still read one at a time.
         let huge = fragment(2, 4, &[(vec![0, 1], vec![0, 1], Some(256 * MIB))]);
-        assert_eq!(cap(&[huge]), Some(1));
+        assert_eq!(cap(&huge), Some(1));
 
         // A file left with only dropped or unstored columns weighs nothing.
         let dropped = fragment(
@@ -719,11 +698,12 @@ mod tests {
                 (vec![1], vec![-1], Some(4096 * MIB)),
             ],
         );
-        assert_eq!(cap(&[dropped]), None);
+        assert_eq!(cap(&dropped), None);
         // An unrecorded size or row count leaves the fragment out.
         let unsized_file = fragment(4, 100, &[(vec![0, 1], vec![0, 1], None)]);
         let mut uncounted = fragment(5, 100, &[(vec![0, 1], vec![0, 1], Some(100 * MIB))]);
         uncounted.physical_rows = None;
-        assert_eq!(cap(&[unsized_file, uncounted, narrow]), None);
+        assert_eq!(cap(&unsized_file), None);
+        assert_eq!(cap(&uncounted), None);
     }
 }

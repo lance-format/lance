@@ -223,6 +223,19 @@ async fn test_default_rewrite_batch_rows_follow_row_width(#[case] version: Lance
     let narrow = vec![make_random_binary_batch(0, 10_000, 64)];
     let narrow = write_fragments_table(narrow_dir.as_str(), narrow, version, false).await;
     assert_eq!(rewrite_batch_rows(&narrow, None).await, vec![8192, 1808]);
+
+    // A wide fragment does not shrink the batches of a narrow one next to it.
+    let mixed_dir = TempStrDir::default();
+    let mixed = vec![
+        make_random_binary_batch(0, 24, 1024 * 1024),
+        make_random_binary_batch(24, 10_000, 64),
+    ];
+    let mixed = write_fragments_table(mixed_dir.as_str(), mixed, version, false).await;
+    let rows = rewrite_batch_rows(&mixed, None).await;
+    let (wide_rows, narrow_rows) = rows.split_last_chunk::<2>().unwrap();
+    assert_eq!(narrow_rows, &[8192, 1808]);
+    assert_eq!(wide_rows.iter().sum::<usize>(), 24);
+    assert!(wide_rows.iter().all(|&rows| rows <= 16), "{wide_rows:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
