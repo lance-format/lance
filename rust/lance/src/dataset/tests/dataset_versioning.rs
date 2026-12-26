@@ -9014,9 +9014,8 @@ async fn merge_branch_appends_rejects_replaced_main_during_copy(
         }),
     );
     let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
-    let target = main.with_backend_wrappers([
-        Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>
-    ]);
+    let target = main
+        .with_backend_wrappers([Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let result = target.merge_appends(&child, 1, "release").await;
     let reopened = Dataset::open(&dir.path_str()).await.unwrap();
     assert_eq!(reopened.version_id(), 1);
@@ -9061,9 +9060,8 @@ async fn merge_branch_appends_reclaims_copies_after_failed_validation() {
         }),
     );
     let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
-    let target = main.with_backend_wrappers([
-        Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>
-    ]);
+    let target = main
+        .with_backend_wrappers([Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>]);
     let files = || {
         std::fs::read_dir(to_local_path(&main.data_dir()))
             .unwrap()
