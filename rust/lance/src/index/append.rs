@@ -1150,6 +1150,12 @@ async fn merge_scalar_indices<'a>(
         false
     };
 
+    let json_zonemap_requires_rebuild = super::scalar::json::zone_map_keeps_refreshed_rows(
+        reference_index.as_ref(),
+        frag_reuse_index.as_deref(),
+        &base_unindexed_bitmap,
+    )?;
+
     let bloomfilter_requires_rebuild = index_type == IndexType::BloomFilter
         && (zone_has_stale_claim
             || selected_old_indices
@@ -1230,6 +1236,7 @@ async fn merge_scalar_indices<'a>(
         && !legacy_domain_mismatch
         && !needs_remap_rebuild
         && !zonemap_requires_rebuild
+        && !json_zonemap_requires_rebuild
         && !bloomfilter_requires_rebuild
         && !label_list_requires_rebuild
         && (overlay.is_empty()
@@ -8281,6 +8288,155 @@ mod tests {
                 sorted_ids(&dataset, &format!("value = {id}"), true).await,
                 vec![id]
             );
+        }
+    }
+
+    /// An in-place rewrite takes fragment 1 out of a JSON segment whose zone
+    /// map file keeps the fragment's zones and null positions. Indexing the
+    /// fragment into the same segment again must not bring them back, also
+    /// when a deferred compaction moved the rewritten row in between.
+    #[rstest]
+    #[case::address_row_ids(false, false)]
+    #[case::stable_row_ids(true, false)]
+    #[case::deferred_compaction(false, true)]
+    #[tokio::test]
+    async fn test_optimize_json_zonemap_drops_null_rows_of_a_rewritten_fragment(
+        #[case] enable_stable_row_ids: bool,
+        #[case] compact_after_rewrite: bool,
+    ) {
+        let doc_field = Field::new("doc", DataType::Utf8, true).with_metadata(HashMap::from([(
+            lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+            lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+        )]));
+        let source_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            doc_field.clone(),
+        ]));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            doc_field,
+            Field::new("tag", DataType::Int32, false),
+        ]));
+        // Three fragments of 10 rows; the path is missing where `id % 5 == 3`.
+        let docs = (0..30).map(|id| {
+            if id % 5 == 3 {
+                "{}".to_string()
+            } else {
+                format!(r#"{{"x":{id}}}"#)
+            }
+        });
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..30)),
+                Arc::new(StringArray::from_iter_values(docs)),
+                Arc::new(Int32Array::from_iter_values(0..30)),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 10,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index_builder(&["doc"], IndexType::Scalar, &json_wrapped_params("zonemap"))
+            .name("doc_idx".into())
+            .await
+            .unwrap();
+
+        // Row 13 has no value in fragment 1. The source omits `tag`, so the
+        // merge gives it one in place.
+        let source = RecordBatch::try_new(
+            source_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![13])),
+                Arc::new(StringArray::from(vec![r#"{"x":1300}"#])),
+            ],
+        )
+        .unwrap();
+        let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(crate::dataset::MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_reader(RecordBatchIterator::new([Ok(source)], source_schema))
+            .await
+            .unwrap();
+        let mut dataset = dataset.as_ref().clone();
+        assert_eq!(dataset.get_fragments().len(), 3, "the rewrite is in place");
+        let segment = &dataset.load_indices_by_name("doc_idx").await.unwrap()[0];
+        assert_eq!(
+            segment.fragment_bitmap.as_ref().unwrap(),
+            &RoaringBitmap::from_iter([0, 2])
+        );
+
+        if compact_after_rewrite {
+            dataset.delete("id >= 17 AND id < 20").await.unwrap();
+            compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    target_rows_per_fragment: 10,
+                    defer_index_remap: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                dataset
+                    .load_index_by_name(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(dataset.get_fragment(1).is_none());
+        }
+
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        let plan = dataset
+            .scan()
+            .filter("json_get_int(doc, 'x') IS NULL")
+            .unwrap()
+            .explain_plan(false)
+            .await
+            .unwrap();
+        assert!(plan.contains("ScalarIndex"), "{plan}");
+
+        let live = |id: &i32| !compact_after_rewrite || !(17..20).contains(id);
+        let is_null = |id: &i32| id % 5 == 3 && *id != 13;
+        for (filter, expected) in [
+            (
+                "json_get_int(doc, 'x') IS NULL",
+                (0..30).filter(is_null).filter(live).collect::<Vec<_>>(),
+            ),
+            (
+                "json_get_int(doc, 'x') IS NOT NULL",
+                (0..30).filter(|id| !is_null(id)).filter(live).collect(),
+            ),
+            ("json_get_int(doc, 'x') = 1300", vec![13]),
+            ("json_get_int(doc, 'x') = 11", vec![11]),
+            ("json_get_int(doc, 'x') = 21", vec![21]),
+        ] {
+            for use_index in [false, true] {
+                assert_eq!(
+                    sorted_ids(&dataset, filter, use_index).await,
+                    expected,
+                    "{filter}, use_index={use_index}"
+                );
+            }
         }
     }
 

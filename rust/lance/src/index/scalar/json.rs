@@ -5,10 +5,12 @@
 
 use lance_core::error::LanceOptionExt;
 use lance_index::IndexType;
+use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::zonemap::ZoneMapIndex;
 use lance_index::scalar::{CreatedIndex, ScalarIndex};
 use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use prost::Message;
@@ -59,6 +61,33 @@ pub(in crate::index) async fn needs_type_rebuild(
     )
     .await?;
     json.needs_type_rebuild(data).await
+}
+
+/// Whether updating a JSON segment over a zone map would keep entries of rows
+/// that are scanned again.
+///
+/// The update adds to the target's stored zones and null positions without
+/// removing any. A rewritten fragment leaves the segment's coverage while its
+/// entries stay in the file, so covering it again would bring them back.
+pub(in crate::index) fn zone_map_keeps_refreshed_rows(
+    index: &dyn ScalarIndex,
+    reuse: Option<&CompactFragReuseIndex>,
+    refreshed: &RoaringBitmap,
+) -> Result<bool> {
+    let Some(json) = index.as_any().downcast_ref::<JsonIndex>() else {
+        return Ok(false);
+    };
+    let target: &dyn ScalarIndex = json.target_index().as_ref();
+    let Some(zone_map) = target.as_any().downcast_ref::<ZoneMapIndex>() else {
+        return Ok(false);
+    };
+    if !zone_map.stored_fragment_ids()?.is_disjoint(refreshed) {
+        return Ok(true);
+    }
+    match reuse {
+        Some(reuse) => super::zonemap::refresh_overlaps_remapped_zones(target, reuse, refreshed),
+        None => Ok(false),
+    }
 }
 
 /// Prefer a learned type over a null-only Utf8 delta that looks like a fallback.
