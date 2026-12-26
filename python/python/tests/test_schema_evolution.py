@@ -20,6 +20,7 @@ from lance import LanceDataset
 from lance.commit import CommitConflictError
 from lance.file import LanceFileReader, LanceFileWriter
 from lance.fragment import write_fragments
+from lance.schema import LanceSchema
 
 
 def test_drop_columns(tmp_path: Path):
@@ -151,6 +152,267 @@ def test_add_columns_udf_infers_schema_for_each_dataset(tmp_path, use_fragments)
     expected = pa.table({"a": [1.5, 2.5], "double_a": [3.0, 5.0]})
     check_add_columns(floats, expected, use_fragments, double_a)
     assert double_a.output_schema is None
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize(
+    "options",
+    [{"columns": ["a"]}, {"filter": "a > 100"}, {"offset": 100}],
+    ids=["columns", "filter", "offset"],
+)
+def test_add_columns_udf_infers_schema_without_scan_defaults(
+    tmp_path, options, decorated
+):
+    lance.write_dataset(pa.table({"a": [1, 2, 3], "b": [10, 20, 30]}), tmp_path)
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def double_b(batch):
+        seen.append(batch.schema.names)
+        return pa.record_batch([pc.multiply(batch["b"], 2)], ["b2"])
+
+    dataset.add_columns(lance.batch_udf()(double_b) if decorated else double_b)
+
+    # The batch used for inference looks like the batches of the update.
+    assert seen == [["a", "b"]] * 2
+    assert lance.dataset(tmp_path).to_table().to_pydict() == {
+        "a": [1, 2, 3],
+        "b": [10, 20, 30],
+        "b2": [20, 40, 60],
+    }
+    # The dataset keeps its own defaults.
+    assert dataset._default_scan_options == options
+
+
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
+@pytest.mark.parametrize("version", ["2.1", "2.2"])
+def test_add_columns_udf_infers_schema_from_blobs(
+    tmp_path, version, options, decorated
+):
+    if version == "2.1":
+        blob = pa.field(
+            "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+        )
+        data = pa.table({"blob": [b"abc"]}, schema=pa.schema([blob]))
+    else:
+        data = pa.table({"blob": lance.blob_array([b"abc"])})
+    lance.write_dataset(data, tmp_path, data_storage_version=version)
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.schema.field("blob").type)
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(lance.batch_udf()(one) if decorated else one)
+
+    # Legacy blobs arrive as bytes and Blob v2 columns as descriptions.
+    assert len(seen) == 2
+    assert seen[0] == seen[1]
+    assert (seen[0] == pa.large_binary()) == (version == "2.1")
+
+
+@pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
+@pytest.mark.parametrize("shape", ["list", "struct_list", "list_struct"])
+def test_add_columns_udf_infers_schema_from_nested_blobs(tmp_path, shape, options):
+    metadata = {"lance-encoding:blob": "true"}
+    blob = pa.field("item", pa.large_binary(), metadata=metadata)
+    struct = pa.struct([blob.with_name("x"), ("n", pa.int64())])
+    data_type, value = {
+        "list": (pa.list_(blob), [b"abc", None]),
+        "struct_list": (pa.struct([("x", pa.list_(blob))]), {"x": [b"abc"]}),
+        "list_struct": (pa.list_(struct), [{"x": b"abc", "n": 1}]),
+    }[shape]
+    data = pa.table({"id": [0], "blob": pa.array([value], data_type)})
+    lance.write_dataset(data, tmp_path, data_storage_version="2.0")
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch)
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one)
+
+    sample, first = seen
+    assert sample.equals(first)
+    assert sample.column("blob").to_pylist() == [value]
+
+
+@pytest.mark.parametrize("all_binary", [False, True])
+def test_add_columns_udf_infers_schema_from_blob_list_next_to_blob_v2(
+    tmp_path, all_binary
+):
+    """Reading such a list can open the file of the Blob v2, here a missing one."""
+    file = tmp_path / "files" / "external.bin"
+    file.parent.mkdir()
+    file.write_bytes(b"external")
+    bases = [lance.DatasetBasePath(path=str(file.parent), name="files")]
+
+    metadata = {"lance-encoding:blob": "true"}
+    blob = pa.field("new", pa.large_binary(), metadata=metadata)
+    nested = pa.struct([("old", pa.list_(blob.with_name("item"))), blob])
+    row = {"s": {"old": [b"abc"], "new": b"de"}}
+    lance.write_dataset(
+        pa.Table.from_pylist([row], pa.schema([("s", nested)])),
+        tmp_path / "table",
+        data_storage_version="2.0",
+        initial_bases=bases,
+    )
+    external = lance.blob_array([lance.Blob.from_uri(file.as_uri())])
+    lance.write_dataset(
+        pa.table({"s": pa.StructArray.from_arrays([external], names=["new"])}),
+        tmp_path / "table",
+        mode="append",
+        data_storage_version="2.2",
+    )
+    file.unlink()
+    options = {"blob_handling": "all_binary"} if all_binary else None
+    dataset = lance.dataset(tmp_path / "table", default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.column("s").to_pylist()[0]["old"])
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one)
+
+    description = [{"position": 0, "size": 3}]
+    assert seen[:2] == [[b"abc"] if all_binary else description, [b"abc"]]
+
+
+@pytest.mark.parametrize(
+    "read_columns", [None, ["old"], ["s"], ["s.new.size", "s.old"]]
+)
+@pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
+def test_add_columns_udf_infers_schema_from_mixed_blobs(
+    tmp_path, options, read_columns
+):
+    def legacy_blob(name):
+        metadata = {"lance-encoding:blob": "true"}
+        return pa.field(name, pa.large_binary(), metadata=metadata)
+
+    nested = pa.struct([legacy_blob("old"), legacy_blob("new")])
+    schema = pa.schema([legacy_blob("old"), pa.field("s", nested)])
+    rows = [{"old": b"abc", "s": {"old": b"defg", "new": b"hi"}}]
+    lance.write_dataset(
+        pa.Table.from_pylist(rows, schema), tmp_path, data_storage_version="2.1"
+    )
+    # Appending only "s.new" with 2.2 turns that column into Blob v2.
+    schema = pa.schema([pa.field("s", pa.struct([legacy_blob("new")]))])
+    lance.write_dataset(
+        pa.Table.from_pylist([{"s": {"new": b"j"}}], schema),
+        tmp_path,
+        mode="append",
+        data_storage_version="2.2",
+    )
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one, read_columns=read_columns)
+
+    sample, first, _ = seen
+    assert sample.equals(first)
+    row = sample.to_pylist()[0]
+    if "old" in row:
+        assert row["old"] == b"abc"
+    if "s" in row:
+        assert row["s"]["old"] == b"defg"
+        assert row["s"]["new"]["size"] == 2
+
+
+@pytest.mark.parametrize("use_fragments", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize(
+    "read_columns",
+    [
+        ["s.x"],
+        ["s.in.`p.q`", "id", "s.x"],
+        ["s.in.r", "s", "s.x"],
+        ["`id`", "_rowid", "s.in"],
+    ],
+)
+@pytest.mark.parametrize("first", [None, {"x": 1, "y": 2, "in": None}])
+def test_add_columns_udf_infers_schema_from_nested_columns(
+    tmp_path, first, read_columns, decorated, use_fragments
+):
+    structs = [first, {"x": 3, "y": 4, "in": {"p.q": 5, "r": 6}}]
+    dataset = lance.write_dataset(pa.table({"id": [1, 2], "s": structs}), tmp_path)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    udf = lance.batch_udf()(one) if decorated else one
+    if use_fragments:
+        dataset.get_fragments()[0].merge_columns(udf, columns=read_columns)
+    else:
+        dataset.add_columns(udf, read_columns=read_columns)
+
+    sample, batch = seen
+    assert sample.equals(batch)
+
+
+def test_add_columns_udf_infers_schema_without_read_columns(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [1, 2]}), tmp_path)
+
+    def rows(batch):
+        return pa.record_batch([pa.array([batch.num_rows] * batch.num_rows)], ["rows"])
+
+    dataset.add_columns(rows, read_columns=[])
+    assert dataset.to_table()["rows"].to_pylist() == [2, 2]
+
+
+def test_add_columns_udf_schema_reads_only_legacy_blobs(tmp_path):
+    """The sample must not open the file of a Blob v2 next to a legacy blob."""
+
+    def legacy_blob(name):
+        metadata = {"lance-encoding:blob": "true"}
+        return pa.field(name, pa.large_binary(), metadata=metadata)
+
+    file = tmp_path / "files" / "external.bin"
+    file.parent.mkdir()
+    file.write_bytes(b"external")
+    bases = [lance.DatasetBasePath(path=str(file.parent), name="files")]
+
+    # Not a blob, but with the fields of a blob description.
+    span = pa.struct([("position", pa.int64()), ("size", pa.int64())])
+    nested = pa.struct([legacy_blob("old"), legacy_blob("new"), ("span", span)])
+    schema = pa.schema([("id", pa.int64()), ("*", nested)])
+    row = {"old": b"abc", "new": b"de", "span": {"position": 1, "size": 2}}
+    lance.write_dataset(
+        pa.Table.from_pylist([{"id": 0, "*": row}], schema),
+        tmp_path / "table",
+        data_storage_version="2.1",
+        initial_bases=bases,
+    )
+    external = lance.blob_array([lance.Blob.from_uri(file.as_uri())])
+    column = pa.StructArray.from_arrays([external], names=["new"])
+    dataset = lance.write_dataset(
+        pa.table({"id": [1], "*": column}),
+        tmp_path / "table",
+        mode="append",
+        data_storage_version="2.2",
+    )
+    file.unlink()
+    seen = []
+
+    def one(batch):
+        seen.append(batch)
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one)
+
+    sample, first, _ = seen
+    assert sample.equals(first)
+    value = sample.column("*").to_pylist()[0]
+    assert (value["old"], value["span"]) == (row["old"], row["span"])
 
 
 def test_add_columns_from_rbr(tmp_path):
@@ -1113,6 +1375,68 @@ def test_alter_columns_representable_downcast(tmp_path: Path, values, data_type)
     assert dataset.to_table()["x"].combine_chunks() == expected
 
 
+def test_alter_columns_map_children(tmp_path: Path):
+    ms_t = pa.map_(pa.string(), pa.struct([("k", pa.int32()), ("v", pa.string())]))
+    mk_k = pa.field("key", pa.struct([("a", pa.int32()), ("b", pa.string())]), False)
+    mk_t = pa.map_(mk_k, pa.field("value", pa.int32()))
+    lsm_t = pa.list_(pa.struct([("a", pa.int32()), ("m", ms_t)]))
+    tbl = pa.table(
+        {
+            "id": pa.array([0, 1], pa.int64()),
+            "mf": pa.array(
+                [[("a", 1.5)], [("b", 1e100)]], pa.map_(pa.string(), pa.float64())
+            ),
+            "m_sv": pa.array([[("a", 1)], []], pa.map_(pa.string(), pa.int32())),
+            "m_ik": pa.array([[(1, "a")], None], pa.map_(pa.int32(), pa.string())),
+            "ms": pa.array([[("a", {"k": 1, "v": "x"})], []], ms_t),
+            "mk": pa.array([[({"a": 1, "b": "x"}, 10)], []], mk_t),
+            "lsm": pa.array([[{"a": 7, "m": [("a", {"k": 1, "v": "x"})]}], []], lsm_t),
+        }
+    )
+    ds = lance.write_dataset(
+        tbl, tmp_path, data_storage_version="2.2", max_rows_per_file=1
+    )
+    k_alt = {"path": "mf.entries.key", "data_type": pa.large_string()}
+    v_alt = {"path": "mf.entries.value", "data_type": pa.float32()}
+    for alts in [[k_alt, v_alt], [v_alt]]:
+        with pytest.raises(OSError, match="cannot be represented in the new type"):
+            ds.alter_columns(*alts)
+        assert lance.dataset(tmp_path).version == 1
+        assert lance.dataset(tmp_path).to_table().equals(tbl)
+
+    ds.alter_columns(
+        {"path": "ms.entries.key", "data_type": pa.large_string()},
+        {"path": "ms.entries.value.k", "data_type": pa.int64()},
+        {"path": "mk.entries.key.a", "data_type": pa.int64()},
+        {"path": "mk.entries.value", "data_type": pa.int64()},
+        {"path": "m_sv.entries.value", "data_type": pa.int64()},
+        {"path": "m_ik.entries.key", "data_type": pa.int64()},
+        {"path": "lsm.item.m.entries.value.k", "data_type": pa.int64()},
+    )
+    reopened = lance.dataset(tmp_path)
+    reopened.validate()
+    out = reopened.to_table()
+    assert out.to_pydict() == tbl.to_pydict()
+    assert reopened.take([0])["ms"].to_pylist() == [[("a", {"k": 1, "v": "x"})]]
+    sql_b = reopened.sql("SELECT id, ms FROM dataset ORDER BY id").build()
+    assert (
+        pa.Table.from_batches(sql_b.to_batch_records())["ms"].to_pylist()
+        == out["ms"].to_pylist()
+    )
+    s = out.schema
+    assert (
+        s.field("ms").type.key_type,
+        s.field("ms").type.item_type.field("k").type,
+        s.field("mk").type.key_type.field("a").type,
+        s.field("mk").type.item_type,
+        s.field("m_sv").type.item_type,
+        s.field("m_ik").type.key_type,
+        s.field("lsm").type.value_type.field("m").type.item_type.field("k").type,
+    ) == (pa.large_string(),) + (pa.int64(),) * 6
+    reopened.optimize.compact_files()
+    assert lance.dataset(tmp_path).to_table().equals(out)
+
+
 def _add_list_child(dataset, source, new_child, batch_size=None):
     if source == "reader":
         reader = pa.table({"s": new_child}).to_reader()
@@ -1523,6 +1847,242 @@ def test_add_columns_list_child_kept_in_another_form(tmp_path, child, value, rea
     (fragment,) = dataset.get_fragments()
     assert len(fragment.data_files()) == 1
     assert rows(dataset.to_table()) == merged[1:]
+
+
+def _structs(name, values, required=False):
+    field = pa.field(name, pa.int64(), nullable=not required)
+    rows = [None if value is None else {name: value} for value in values]
+    return pa.array(rows, pa.struct([field]))
+
+
+# A struct is stored in each file that has a child of it, with its own nulls. A read
+# shows the row if one of them does, and a required child of the other has no value.
+@pytest.mark.parametrize("batch_size", [None, 1])
+@pytest.mark.parametrize("source", ["reader", "udf", "fragments"])
+@pytest.mark.parametrize("null_side", ["stored", "new"])
+def test_add_columns_rejects_struct_child_that_hides_a_required_field(
+    tmp_path, null_side, source, batch_size
+):
+    stored_is_null = null_side == "stored"
+    p = [1, None, 3] if stored_is_null else [1, 2, 3]
+    z = [1, 2, 3] if stored_is_null else [1, None, 3]
+    column = _structs("p", p, required=stored_is_null)
+    stored = pa.table({"id": [0, 1, 2], "s": column})
+    dataset = lance.write_dataset(stored, tmp_path)
+    data_files = sorted(os.listdir(tmp_path / "data"))
+    new_child = _structs("z", z, required=not stored_is_null)
+
+    field = "s.p" if stored_is_null else "s.z"
+    message = (
+        rf"the {null_side} struct `s` is null in row 1 of fragment 0 .* "
+        rf"the {null_side} field `{field}` is not nullable"
+    )
+    error = ValueError if source == "fragments" else OSError
+    with pytest.raises(error, match=message):
+        _add_list_child(dataset, source, new_child, batch_size)
+
+    # Nothing was committed, the rejected file is gone and the table still reads.
+    dataset = lance.dataset(tmp_path)
+    assert dataset.version == 1
+    assert sorted(os.listdir(tmp_path / "data")) == data_files
+    assert dataset.to_table() == stored
+
+
+@pytest.mark.parametrize("way_out", ["null_in_the_same_rows", "nullable_field"])
+def test_add_columns_sql_struct_child_beside_a_null_struct(tmp_path, way_out):
+    stored = pa.table({"id": [0, 1], "s": _structs("p", [1, None], required=True)})
+    dataset = lance.write_dataset(stored, tmp_path)
+    child = "named_struct('z', id)"
+    with pytest.raises(OSError, match="make `s.p` nullable first"):
+        dataset.add_columns({"s": child})
+    assert lance.dataset(tmp_path).version == 1
+
+    if way_out == "nullable_field":
+        dataset.alter_columns({"path": "s.p", "nullable": True})
+        expected = [{"p": 1, "z": 0}, {"p": None, "z": 1}]
+    else:
+        child = f"CASE WHEN s IS NULL THEN NULL ELSE {child} END"
+        expected = [{"p": 1, "z": 0}, None]
+    dataset.add_columns({"s": child})
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.to_table()["s"].to_pylist() == expected
+    dataset.optimize.compact_files()
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == expected
+
+
+@pytest.mark.parametrize("container", ["list", "large_list", "fixed_size_list"])
+def test_add_columns_struct_child_beside_a_null_item(tmp_path, container):
+    def column(structs):
+        if container == "fixed_size_list":
+            return pa.FixedSizeListArray.from_arrays(structs, 2)
+        if container == "large_list":
+            offsets = pa.array([0, 2, 4], pa.int64())
+            return pa.LargeListArray.from_arrays(offsets, structs)
+        return pa.ListArray.from_arrays(pa.array([0, 2, 4], pa.int32()), structs)
+
+    items = _structs("p", [1, 2, None, 4], required=True)
+    dataset = lance.write_dataset(pa.table({"s": column(items)}), tmp_path)
+    message = (
+        r"`s.item` is null in row 1 of fragment 0 .* make `s.item.p` nullable first"
+    )
+    with pytest.raises(OSError, match=message):
+        _add_list_child(dataset, "reader", column(_structs("z", [1, 2, 3, 4])))
+    assert lance.dataset(tmp_path).version == 1
+
+    # The path in the message can be passed on as it is.
+    dataset.alter_columns({"path": "s.item.p", "nullable": True})
+    _add_list_child(dataset, "reader", column(_structs("z", [1, 2, 3, 4])))
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged[1] == [{"p": None, "z": 3}, {"p": 4, "z": 4}]
+
+
+def test_add_columns_beside_a_required_struct_in_both_files(tmp_path):
+    # `s` is null in row 0. The new file has the required `sub` too, with a value.
+    def required(name, data_type):
+        return pa.field(name, data_type, nullable=False)
+
+    int32 = pa.int32()
+    x, y = pa.struct([("x", int32)]), pa.struct([("y", int32)])
+    old = pa.struct([("a", int32), required("sub", x)])
+    new = pa.struct([required("sub", y), required("z", int32)])
+    stored = pa.array([None, {"a": 6, "sub": {"x": 2}}], old)
+    added = pa.array([{"sub": {"y": i}, "z": i + 10} for i in range(2)], new)
+    dataset = lance.write_dataset(
+        pa.table({"s": stored}), tmp_path, data_storage_version="2.2"
+    )
+
+    _add_list_child(dataset, "reader", added)
+
+    table = lance.dataset(tmp_path).to_table()
+    table.validate(full=True)
+    assert table["s"].to_pylist() == [
+        {"a": None, "sub": {"x": None, "y": 0}, "z": 10},
+        {"a": 6, "sub": {"x": 2, "y": 1}, "z": 11},
+    ]
+
+
+def test_add_columns_names_the_physical_row_of_a_null_struct(tmp_path):
+    # Fragment 1 holds the rows 4 to 7. Row 5 is deleted and null, row 6 is only null.
+    p = [0, 1, 2, 3, 4, None, None, 7]
+    stored = pa.table({"id": range(8), "s": _structs("p", p, required=True)})
+    dataset = lance.write_dataset(stored, tmp_path, max_rows_per_file=4)
+    dataset.delete("id = 5")
+
+    def reader(values):
+        column = _structs("z", values)
+        batches = [
+            pa.record_batch([column.slice(offset, length)], ["s"])
+            for offset, length in [(0, 3), (3, 0), (3, 3), (6, 1)]
+        ]
+        return pa.RecordBatchReader.from_batches(batches[0].schema, batches)
+
+    with pytest.raises(OSError, match=r"is null in row 2 of fragment 1 \(deleted rows"):
+        dataset.add_columns(reader([0, 1, 2, 3, 4, 6, 7]))
+    assert lance.dataset(tmp_path).version == 2
+
+    # The deleted row differs as well, and is no reason to refuse the values.
+    dataset.add_columns(reader([0, 1, 2, 3, 4, None, 7]))
+    rows = [0, 1, 2, 3, 4, None, 7]
+    expected = [row if row is None else {"p": row, "z": row} for row in rows]
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == expected
+    dataset.optimize.compact_files()
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "p, z",
+    [
+        pytest.param([1, 2], [1, 2], id="no_nulls"),
+        pytest.param([1, None], [1, None], id="same_nulls"),
+        pytest.param([None, None], [None, None], id="all_null"),
+        pytest.param([], [], id="no_rows"),
+    ],
+)
+def test_add_columns_struct_child_with_required_fields_on_both_sides(tmp_path, p, z):
+    stored = pa.table({"s": _structs("p", p, required=True)})
+    dataset = lance.write_dataset(stored, tmp_path)
+
+    _add_list_child(dataset, "reader", _structs("z", z, required=True))
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    pairs = zip(p, z)
+    assert merged == [None if a is None else {"p": a, "z": b} for a, b in pairs]
+
+
+@pytest.mark.parametrize("deleted", ["id < 2", "true"])
+def test_add_columns_struct_child_beside_a_fully_deleted_fragment(tmp_path, deleted):
+    # The null structs are all in fragment 0, which has no live row.
+    column = _structs("p", [None, None, 3, 4], required=True)
+    stored = pa.table({"id": range(4), "s": column})
+    dataset = lance.write_dataset(stored, tmp_path, max_rows_per_file=2)
+    dataset.delete(deleted)
+    values = dataset.to_table()["id"].to_pylist()
+
+    _add_list_child(dataset, "reader", _structs("z", values))
+
+    merged = lance.dataset(tmp_path).to_table()["s"].to_pylist()
+    assert merged == [{"p": value + 1, "z": value} for value in values]
+
+
+@pytest.mark.parametrize("deleted", [None, "id = 0", "id = 1"])
+@pytest.mark.parametrize("child", ["p", "z"])
+def test_cast_struct_child_beside_a_required_field(tmp_path, child, deleted):
+    fields = [pa.field("p", pa.int32(), nullable=False), pa.field("z", pa.int32())]
+    rows = [{"p": 1, "z": 1}, None, None, {"p": 4, "z": None}]
+    stored = pa.table({"id": range(4), "s": pa.array(rows, pa.struct(fields))})
+    dataset = lance.write_dataset(stored, tmp_path)
+    if deleted is not None:
+        dataset.delete(deleted)
+    expected = dataset.to_table()["s"].to_pylist()
+
+    dataset.alter_columns({"path": f"s.{child}", "data_type": pa.int64()})
+
+    dataset = lance.dataset(tmp_path)
+    assert dataset.schema.field("s").type.field(child).type == pa.int64()
+    assert dataset.to_table()["s"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    "way_out", ["nullable", "drop_new", "drop_stored", "delete", "restore"]
+)
+def test_struct_that_lacks_a_required_value_can_be_repaired(tmp_path, way_out):
+    # Versions that did not check the new values could commit such a table.
+    rows = pa.table({"id": [0, 1, 2], "s": _structs("p", [1, None, 3])})
+    dataset = lance.write_dataset(rows, tmp_path)
+    _add_list_child(dataset, "reader", _structs("z", [1, 2, 3]))
+    fields = [pa.field("p", pa.int64(), nullable=False), pa.field("z", pa.int64())]
+    schema = pa.schema([pa.field("id", pa.int64()), pa.field("s", pa.struct(fields))])
+    project = lance.LanceOperation.Project(LanceSchema.from_pyarrow(schema))
+    dataset = lance.LanceDataset.commit(dataset, project, read_version=2)
+    with pytest.raises(Exception, match="Cannot merge non-nullable field 'p'"):
+        dataset.to_table()
+
+    # A new column and a child from a schema alone do not read the struct.
+    dataset.add_columns({"k": "id + 1"})
+    all_null = pa.struct([pa.field("w", pa.int64())])
+    dataset.add_columns(pa.schema([pa.field("s", all_null)]))
+    # One more child with values does, because it could not be read either.
+    with pytest.raises(OSError, match="Cannot merge non-nullable field 'p'"):
+        _add_list_child(dataset, "reader", _structs("y", [1, None, 3]))
+
+    full = [{"p": p, "z": z, "w": None} for p, z in [(1, 1), (None, 2), (3, 3)]]
+    if way_out == "nullable":
+        dataset.alter_columns({"path": "s.p", "nullable": True})
+        expected = full
+    elif way_out == "drop_new":
+        dataset.drop_columns(["s.z"])
+        expected = [{"p": 1, "w": None}, None, {"p": 3, "w": None}]
+    elif way_out == "drop_stored":
+        dataset.drop_columns(["s.p"])
+        expected = [{"z": row["z"], "w": None} for row in full]
+    elif way_out == "delete":
+        dataset.delete("id = 1")
+        expected = [full[0], full[2]]
+    else:
+        dataset.checkout_version(1).restore()
+        expected = [{"p": 1}, None, {"p": 3}]
+    assert lance.dataset(tmp_path).to_table()["s"].to_pylist() == expected
 
 
 def test_merge_columns(tmp_path: Path):

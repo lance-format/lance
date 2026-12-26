@@ -243,18 +243,37 @@ def test_iter_over_dataset_fixed_shape_tensor(tmp_path):
 
 
 @pytest.mark.parametrize("permutation", [None, [1, 0]], ids=["row_major", "permuted"])
-def test_to_tensor_keeps_fixed_shape_tensor_dimensions(tmp_path, permutation):
-    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=permutation)
-    storage = pa.FixedSizeListArray.from_arrays(
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_to_tensor_keeps_fixed_shape_tensor_dimensions(tmp_path, permutation, dtype):
+    float_storage = pa.FixedSizeListArray.from_arrays(
         pa.array(np.arange(4 * 6, dtype=np.float32)), 6
     )
-    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
-    ds = lance.write_dataset(pa.table({"t": tensors}), tmp_path / "data.lance")
+    expected = pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=permutation),
+        float_storage,
+    ).to_numpy_ndarray()
+    if dtype == "bfloat16":
+        from lance.arrow import BFloat16Type, bfloat16_array
 
-    batch = next(iter(LanceDataset(ds, batch_size=4, columns=["t"])))
-    expected = tensors.to_numpy_ndarray()
-    assert batch.shape == expected.shape
-    assert batch.numpy().tolist() == expected.tolist()
+        value_type = BFloat16Type()
+        storage = pa.FixedSizeListArray.from_arrays(
+            bfloat16_array([float(i) for i in range(4 * 6)]), 6
+        )
+    else:
+        value_type = pa.float32()
+        storage = float_storage
+    tensor_type = pa.fixed_shape_tensor(value_type, [2, 3], permutation=permutation)
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+    meta = pa.StructArray.from_arrays([tensors], names=["t"])
+    ds = lance.write_dataset(
+        pa.table({"t": tensors, "meta": meta}), tmp_path / "data.lance"
+    )
+
+    for col in ("t", "meta.t"):
+        batch = next(iter(LanceDataset(ds, batch_size=4, columns=[col])))
+        assert batch.dtype == getattr(torch, dtype)
+        assert batch.shape == expected.shape
+        assert batch.tolist() == expected.tolist()
 
 
 def test_iter_over_dataset_fixed_size_lists(tmp_path):
@@ -272,17 +291,26 @@ def test_iter_over_dataset_fixed_size_lists(tmp_path):
 
 @pytest.mark.parametrize("storage_version", ["2.1", "2.2"])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
-def test_iter_masks_null_vector_rows_and_elements(tmp_path, storage_version, dtype):
+@pytest.mark.parametrize("shaped_tensor", [False, True], ids=["list", "tensor"])
+def test_iter_masks_null_vector_rows_and_elements(
+    tmp_path, storage_version, dtype, shaped_tensor
+):
     if dtype == "bfloat16":
-        from lance.arrow import bfloat16_array
+        from lance.arrow import BFloat16Type, bfloat16_array
 
+        value_type = BFloat16Type()
         values = bfloat16_array([99, 99, 73, 911, 3, None, 0, 0])
     else:
+        value_type = pa.float32()
         values = pa.array([99, 99, 73, 911, 3, None, 0, 0], type=pa.float32())
     # Arrow permits non-null child values underneath a null vector.
     vectors = pa.FixedSizeListArray.from_arrays(
         values, 2, mask=pa.array([False, True, False, False])
     )
+    if shaped_tensor:
+        vectors = pa.ExtensionArray.from_storage(
+            pa.fixed_shape_tensor(value_type, [1, 2]), vectors
+        )
     ds = lance.write_dataset(
         pa.table({"id": range(4), "vec": vectors}),
         tmp_path,
@@ -292,7 +320,8 @@ def test_iter_masks_null_vector_rows_and_elements(tmp_path, storage_version, dty
     options = dict(batch_size=2, filter="id > 0", with_row_id=True)
     raw = pa.Table.from_batches(list(LanceDataset(ds, to_tensor_fn=None, **options)))
     assert raw["vec"].is_null().to_pylist() == [True, False, False]
-    assert not raw["vec"][1].values[1].is_valid
+    row = raw["vec"][1].value if shaped_tensor else raw["vec"][1]
+    assert not row.values[1].is_valid
     batches = list(LanceDataset(ds, **options))
     assert torch.cat([b["id"] for b in batches]).tolist() == [1, 2, 3]
     assert (
@@ -300,19 +329,27 @@ def test_iter_masks_null_vector_rows_and_elements(tmp_path, storage_version, dty
     )
     actual = torch.cat([b["vec"] for b in batches])
     assert actual.dtype == getattr(torch, dtype)
-    torch.testing.assert_close(
-        actual,
-        torch.tensor(
-            [[torch.nan, torch.nan], [3, torch.nan], [0, 0]], dtype=actual.dtype
-        ),
-        equal_nan=True,
+    expected = torch.tensor(
+        [[torch.nan, torch.nan], [3, torch.nan], [0, 0]], dtype=actual.dtype
     )
+    if shaped_tensor:
+        expected = expected.reshape(3, 1, 2)
+    torch.testing.assert_close(actual, expected, equal_nan=True)
 
 
-def test_iter_masks_null_permuted_tensor_at_array_offset(tmp_path):
-    tensor_type = pa.fixed_shape_tensor(pa.float32(), [2, 3], permutation=[1, 0])
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_iter_masks_null_permuted_tensor_at_array_offset(tmp_path, dtype):
+    if dtype == "bfloat16":
+        from lance.arrow import BFloat16Type, bfloat16_array
+
+        value_type = BFloat16Type()
+        values = bfloat16_array([float(i) for i in range(4 * 6)])
+    else:
+        value_type = pa.float32()
+        values = pa.array(np.arange(4 * 6, dtype=np.float32))
+    tensor_type = pa.fixed_shape_tensor(value_type, [2, 3], permutation=[1, 0])
     storage = pa.FixedSizeListArray.from_arrays(
-        pa.array(np.arange(4 * 6, dtype=np.float32)),
+        values,
         6,
         mask=pa.array([False, True, False, False]),
     )
@@ -328,12 +365,20 @@ def test_iter_masks_null_permuted_tensor_at_array_offset(tmp_path):
 
     first, second = list(LanceDataset(ds, batch_size=2, sampler=sampler))
     assert first["id"].tolist() == [1, 2]
+    assert first["vec"].dtype == getattr(torch, dtype)
     assert first["vec"].shape == (2, 3, 2)
     assert torch.isnan(first["vec"][0]).all()
     assert first["vec"][1].tolist() == [[12, 15], [13, 16], [14, 17]]
     assert second["id"].tolist() == [3]
     assert second["vec"][0].tolist() == [[18, 21], [19, 22], [20, 23]]
-    assert storage.values.slice(6, 6).to_pylist() == [6, 7, 8, 9, 10, 11]
+    assert [float(x) for x in storage.values.slice(6, 6).to_pylist()] == [
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+    ]
 
 
 @pytest.mark.parametrize("shaped_tensor", [False, True], ids=["list", "tensor"])
@@ -1550,6 +1595,43 @@ def test_bf16_to_tensor_clones_when_nulls_present():
     assert tensor[0].to(torch.float32).item() == pytest.approx(1.0)
     assert torch.isnan(tensor[1])
     assert tensor[2].to(torch.float32).item() == pytest.approx(3.0)
+
+
+def test_empty_bfloat16_batches(tmp_path):
+    from lance.arrow import BFloat16Type, bfloat16_array
+
+    for arr in (bfloat16_array([]), bfloat16_array([1.0, 2.0]).slice(2, 0)):
+        tensor = _bf16_to_tensor(arr)
+        assert tensor.dtype == torch.bfloat16
+        assert tensor.shape == (0,)
+
+    empty_fsl = pa.FixedSizeListArray.from_arrays(bfloat16_array([]), 6)
+    empty_fst = pa.ExtensionArray.from_storage(
+        pa.fixed_shape_tensor(BFloat16Type(), [2, 3], permutation=[1, 0]),
+        empty_fsl,
+    )
+    empty_batch = pa.record_batch(
+        {
+            "scalar": bfloat16_array([]),
+            "sliced": bfloat16_array([1.0, 2.0]).slice(2, 0),
+            "fsl": empty_fsl,
+            "fst": empty_fst,
+        }
+    )
+    ds = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    (batch,) = list(
+        LanceDataset(
+            ds, batch_size=2, sampler=lambda dataset, **kw: iter([empty_batch])
+        )
+    )
+    assert batch["scalar"].dtype == torch.bfloat16
+    assert batch["scalar"].shape == (0,)
+    assert batch["sliced"].dtype == torch.bfloat16
+    assert batch["sliced"].shape == (0,)
+    assert batch["fsl"].dtype == torch.bfloat16
+    assert batch["fsl"].shape == (0, 6)
+    assert batch["fst"].dtype == torch.bfloat16
+    assert batch["fst"].shape == (0, 3, 2)
 
 
 def test_safe_lance_dataset_worker_uses_dataset_options(tmp_path: Path):

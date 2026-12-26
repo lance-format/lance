@@ -34,6 +34,7 @@ use pyo3::types::{PyDict, PyMapping};
 use crate::Scanner;
 use crate::dataset::commit::PyCommitLock;
 use crate::error::PythonErrorExt;
+use crate::executor::attach_callback;
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
 use crate::session::Session;
@@ -66,7 +67,7 @@ pub fn transforms_from_python(
 
         let udf_obj = transforms.into_py_any(py)?;
         let mapper = move |batch: &RecordBatch| -> lance::Result<RecordBatch> {
-            Python::attach(|py| {
+            attach_callback(|py| {
                 let py_batch: PyArrowType<RecordBatch> = PyArrowType(batch.clone());
                 let result = udf_obj
                     .call_method1(py, "_call", (py_batch,))
@@ -466,7 +467,7 @@ impl WriteFragmentProgress for PyWriteProgress {
     async fn begin(&self, fragment: &Fragment) -> lance::Result<()> {
         let json_str = serde_json::to_string(fragment)?;
 
-        Python::attach(|py| -> PyResult<()> {
+        attach_callback(|py| -> PyResult<()> {
             self.py_obj
                 .call_method(py, "_do_begin", (json_str,), None)?;
             Ok(())
@@ -483,7 +484,7 @@ impl WriteFragmentProgress for PyWriteProgress {
     async fn complete(&self, fragment: &Fragment) -> lance::Result<()> {
         let json_str = serde_json::to_string(fragment)?;
 
-        Python::attach(|py| -> PyResult<()> {
+        attach_callback(|py| -> PyResult<()> {
             self.py_obj
                 .call_method(py, "_do_complete", (json_str,), None)?;
             Ok(())
@@ -526,7 +527,7 @@ impl PyBatchUDFCheckpointWrapper {
 
 impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
     fn get_batch(&self, info: &BatchInfo) -> lance::Result<Option<RecordBatch>> {
-        Python::attach(|py| {
+        attach_callback(|py| {
             let info = self.batch_info_to_py(info, py)?;
             let batch = self.inner.call_method1(py, "get_batch", (info,))?;
             let batch: Option<PyArrowType<RecordBatch>> = batch.extract(py)?;
@@ -541,7 +542,7 @@ impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
     }
 
     fn get_fragment(&self, fragment_id: u32) -> lance::Result<Option<Fragment>> {
-        let fragment_data = Python::attach(|py| {
+        let fragment_data = attach_callback(|py| {
             let fragment = self
                 .inner
                 .call_method1(py, "get_fragment", (fragment_id,))?;
@@ -567,7 +568,7 @@ impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
     }
 
     fn insert_batch(&self, info: BatchInfo, batch: RecordBatch) -> lance::Result<()> {
-        Python::attach(|py| {
+        attach_callback(|py| {
             let info = self.batch_info_to_py(&info, py)?;
             let batch = PyArrowType(batch);
             self.inner.call_method1(py, "insert_batch", (info, batch))?;
@@ -585,7 +586,7 @@ impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
         let data = serde_json::to_string(&fragment).map_err(|err| {
             lance_core::Error::io(format!("Failed to serialize fragment data: {}", err))
         })?;
-        Python::attach(|py| {
+        attach_callback(|py| {
             self.inner
                 .call_method1(py, "insert_fragment", (fragment.id, data))?;
             Ok(())

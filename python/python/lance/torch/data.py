@@ -83,6 +83,8 @@ def _bf16_to_tensor(arr: pa.Array) -> torch.Tensor:
     Null values are replaced with NaN.
     """
     storage = arr.storage if isinstance(arr.type, pa.ExtensionType) else arr
+    if len(storage) == 0:
+        return torch.empty(0, dtype=torch.bfloat16)
     buf = storage.buffers()[1]
     offset = storage.offset * 2  # 2 bytes per bf16 value
     try:
@@ -195,9 +197,10 @@ def _to_tensor(
 
         tensor: torch.Tensor = None
         tensor_type: Optional[pa.FixedShapeTensorType] = None
-        if (isinstance(arr.type, pa.FixedShapeTensorType)) and (
+        if isinstance(arr.type, pa.FixedShapeTensorType) and (
             pa.types.is_floating(arr.type.value_type)
             or pa.types.is_integer(arr.type.value_type)
+            or _is_bfloat16_type(arr.type.value_type)
         ):
             tensor_type = arr.type
             arr = arr.storage

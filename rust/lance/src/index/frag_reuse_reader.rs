@@ -288,7 +288,7 @@ impl FragmentReuseIndex {
         }
         Ok(Arc::new(Self {
             ledger,
-            live_fragments: dataset.table_state.fragment_bitmap.clone(),
+            live_fragments: dataset.fragment_bitmap().clone(),
             readers,
         }))
     }
@@ -296,6 +296,30 @@ impl FragmentReuseIndex {
     /// The live fragments of the snapshot this history was opened for.
     pub(super) fn live_fragments(&self) -> &RoaringBitmap {
         &self.live_fragments
+    }
+
+    /// Retired transition source fragments recorded with zero live rows.
+    pub(super) fn empty_source_fragments(&self) -> RoaringBitmap {
+        self.ledger
+            .transitions()
+            .iter()
+            .flat_map(|transition| transition.sources())
+            .filter(|source| source.physical_rows <= source.num_deleted_rows)
+            .map(|source| source.id as u32)
+            .collect()
+    }
+
+    /// Project stored fragment IDs forward through lifted legacy v0 compactions,
+    /// whose destination IDs may already appear in a segment's manifest bitmap.
+    pub(super) fn extend_lifted_legacy_destinations(&self, valid: &mut RoaringBitmap) {
+        for t in self.ledger.transitions() {
+            if t.legacy_dataset_version().is_some()
+                && !t.sources().is_empty()
+                && t.sources().iter().all(|s| valid.contains(s.id as u32))
+            {
+                valid.extend(t.destinations().iter().map(|d| d.id as u32));
+            }
+        }
     }
 
     /// Whether segment metadata could require translation. V1 may have projected
@@ -1021,18 +1045,14 @@ pub mod tests {
             minor_version: 0,
         };
         indices.push(fri.clone());
-        let manifest = Arc::make_mut(&mut dataset.manifest);
+        let mut manifest = dataset.manifest.as_ref().clone();
         manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
         manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
-        Arc::make_mut(&mut dataset.manifest).fragments = destinations.into();
-        dataset.table_state.fragment_bitmap = Arc::new(
-            dataset
-                .manifest
-                .fragments
-                .iter()
-                .map(|f| f.id as u32)
-                .collect(),
-        );
+        manifest.fragments = destinations.into();
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
         dataset.index_cache.clear().await;
         let key = IndexMetadataKey {
             version: dataset.manifest.version,
@@ -1349,8 +1369,7 @@ pub mod tests {
             .unwrap();
         assert!(result[0].is_some_and(|a| {
             dataset
-                .table_state
-                .fragment_bitmap
+                .fragment_bitmap()
                 .contains(RowAddress::from(a).fragment_id())
         }));
         assert_eq!(
@@ -1464,14 +1483,13 @@ pub mod tests {
         assert!(Arc::ptr_eq(&first.readers[0], &current.readers[0]));
         assert!(Arc::ptr_eq(
             &first.live_fragments,
-            &previous.table_state.fragment_bitmap
+            previous.fragment_bitmap()
         ));
         assert!(Arc::ptr_eq(
             &current.live_fragments,
-            &dataset.table_state.fragment_bitmap
+            dataset.fragment_bitmap()
         ));
-        let added = (&*dataset.table_state.fragment_bitmap
-            - &*previous.table_state.fragment_bitmap)
+        let added = (dataset.fragment_bitmap().as_ref() - previous.fragment_bitmap().as_ref())
             .min()
             .unwrap();
         let added = u64::from(RowAddress::new_from_parts(added, 0));

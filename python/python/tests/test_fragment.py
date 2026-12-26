@@ -25,6 +25,7 @@ from lance import (
     LanceOperation,
     write_dataset,
 )
+from lance.dataset import ColumnOrdering
 from lance.debug import format_fragment
 from lance.file import LanceFileReader, LanceFileWriter
 from lance.fragment import DeletionFile, RowIdMeta, RowIdSequence, write_fragments
@@ -2417,6 +2418,51 @@ def test_fragment_scanner_matches_dataset_scanner(tmp_path: Path, use_scalar_ind
         use_scalar_index=use_scalar_index,
     ).explain_plan(True)
     assert frag_plan == dataset_plan
+
+
+def test_fragment_scanner_order_by_column_name(tmp_path: Path):
+    data = pa.table({"a": [3, 1, 2], "b": ["c", "a", "b"]})
+    dataset = write_dataset(data, tmp_path)
+    fragment = dataset.get_fragments()[0]
+    expected = data.sort_by("a")
+
+    assert dataset.to_table(order_by=["a"]) == expected
+    assert fragment.scanner(order_by=["a"]).to_table() == expected
+    assert fragment.to_table(order_by=["a"]) == expected
+    assert pa.Table.from_batches(fragment.to_batches(order_by=["a"])) == expected
+    descending = [ColumnOrdering("a", ascending=False), "b"]
+    assert fragment.to_table(order_by=descending)["a"].to_pylist() == [3, 2, 1]
+    with pytest.raises(TypeError, match="must be a list"):
+        fragment.scanner(order_by="a")
+
+
+@pytest.mark.parametrize(
+    ("options", "mode"),
+    [
+        ({}, "replayable"),
+        ({"columns": ["b"], "limit": 2, "offset": 1}, "replayable"),
+        ({"with_row_id": True, "strict_batch_size": True}, "replayable"),
+        ({"filter": "a > 1"}, "streaming"),
+        ({"order_by": ["a"]}, "streaming"),
+    ],
+)
+def test_fragment_scanner_is_replayed_like_dataset_scanner(
+    tmp_path: Path, options, mode
+):
+    from lance.types import _coerce_source
+
+    data = pa.table({"a": range(6), "b": range(6)})
+    dataset = write_dataset(data, tmp_path, max_rows_per_file=3)
+    fragment = dataset.get_fragments()[1]
+
+    of_dataset = _coerce_source(dataset.scanner(fragments=[fragment], **options))
+    of_fragment = _coerce_source(fragment.scanner(**options))
+    assert of_dataset.mode == mode
+    assert of_fragment.mode == mode
+    expected = of_dataset.open_reader().read_all()
+    assert of_fragment.open_reader().read_all() == expected
+    if mode == "replayable":
+        assert of_fragment.open_reader().read_all() == expected
 
 
 def _fragment_with_deletions(tmp_path: Path) -> LanceFragment:

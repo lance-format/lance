@@ -310,7 +310,7 @@ mod tests {
     }
 
     async fn create_index_segments(dataset: &mut Dataset, fragments_per_segment: usize) {
-        let fragments: Vec<_> = dataset.table_state.fragment_bitmap.iter().collect();
+        let fragments: Vec<_> = dataset.fragment_bitmap().iter().collect();
         let groups = fragments.chunks(fragments_per_segment);
         let mut staged = Vec::with_capacity(groups.len());
         for group in groups {
@@ -516,7 +516,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             merged.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert!(
             merged
@@ -706,7 +706,7 @@ mod tests {
                 .iter()
                 .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
                 .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
+            **dataset.fragment_bitmap()
         );
         for id in (0..8 + added).filter(|&id| id != 1) {
             assert_eq!(
@@ -873,7 +873,7 @@ mod tests {
                 .iter()
                 .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
                 .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
+            **dataset.fragment_bitmap()
         );
         for id in 0..append_end {
             let mut scan = dataset.scan();
@@ -960,7 +960,7 @@ mod tests {
         assert!(segments[0].base_id.is_none());
         assert_eq!(
             segments[0].fragment_bitmap.as_ref(),
-            Some(dataset.table_state.fragment_bitmap.as_ref())
+            Some(dataset.fragment_bitmap().as_ref())
         );
         for id in (0..8).filter(|&id| id != 1) {
             assert_eq!(
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(
             segments[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         for id in [0, 3, 5] {
             assert_eq!(search_ids(&dataset, id, 1).await, vec![id]);

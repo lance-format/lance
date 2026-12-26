@@ -477,6 +477,10 @@ public class WriteDatasetBuilder {
     if (mode == WriteParams.WriteMode.CREATE) {
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       declareRequest.setId(tableId);
+      if (!ignoreNamespaceStorageOptions) {
+        // The namespace spec lets a server skip credentials unless they are requested.
+        declareRequest.setVendCredentials(true);
+      }
       if (properties != null && !properties.isEmpty()) {
         declareRequest.setProperties(properties);
       }
@@ -495,6 +499,9 @@ public class WriteDatasetBuilder {
       // For APPEND/OVERWRITE modes, call namespaceClient.describeTable()
       DescribeTableRequest request = new DescribeTableRequest();
       request.setId(tableId);
+      if (!ignoreNamespaceStorageOptions) {
+        request.setVendCredentials(true);
+      }
 
       DescribeTableResponse response = namespaceClient.describeTable(request);
 

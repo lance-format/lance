@@ -14,6 +14,7 @@ and a CustomNamespace wrapper to verify Python-Rust binding works correctly for
 custom namespace implementations.
 """
 
+import copy
 import pickle
 import posixpath
 import shutil
@@ -1225,6 +1226,81 @@ def test_external_manifest_store_invokes_namespace_apis(use_custom):
             _get_ops_metric(inner_ns_client, "describe_table_version")
             == describe_count_before_v1 + 1
         ), "describe_table_version should be called once when opening version 1"
+
+
+@pytest.mark.parametrize("access", ["fields", "mapping"])
+def test_managed_namespace_reads_version_requests(tmp_path, access):
+    """A catalog can read version requests by field, as typed, or by key."""
+
+    class Catalog(CustomNamespace):
+        detached = []
+
+        def list_table_versions(self, request):
+            assert request["id"] == request.get("id") == ["t"]
+            for copied in (
+                copy.copy(request),
+                copy.deepcopy(request),
+                pickle.loads(pickle.dumps(request)),
+            ):
+                assert copied == request
+                assert copied.id == ["t"]
+            if access == "fields":
+                assert request.id == ["t"]
+                request = ListTableVersionsRequest(
+                    id=request.id,
+                    branch=request.branch,
+                    page_token=request.page_token,
+                    limit=request.limit,
+                    descending=request.descending,
+                )
+            response = super().list_table_versions(request)
+            # A catalog may list detached versions too.
+            response.versions = [*self.detached, *response.versions]
+            return response
+
+        def create_table_version(self, request):
+            if access == "fields":
+                request = CreateTableVersionRequest(
+                    id=request.id,
+                    version=request.version,
+                    branch=request.branch,
+                    manifest_path=request.manifest_path,
+                    manifest_size=request.manifest_size,
+                    e_tag=request.e_tag,
+                    naming_scheme=request.naming_scheme,
+                )
+            else:
+                request = dict(request)
+            response = super().create_table_version(request)
+            if response.version.version >= 2**63:
+                self.detached.append(response.version)
+            return response
+
+    client = Catalog(
+        lance.namespace.DirectoryNamespace(
+            root=str(tmp_path), table_version_tracking_enabled="true"
+        )
+    )
+    table = {"namespace_client": client, "table_id": ["t"]}
+    lance.write_dataset(pa.table({"a": [1]}), **table)
+    dataset = lance.write_dataset(pa.table({"a": [2]}), mode="append", **table)
+
+    fragments = lance.fragment.write_fragments(pa.table({"a": [3]}), dataset)
+    detached = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append(fragments),
+        read_version=dataset.version,
+        detached=True,
+    )
+    assert [record.version for record in client.detached] == [detached.version]
+    described = client.describe_table_version(
+        DescribeTableVersionRequest(id=["t"], version=detached.version)
+    )
+    assert described.version.version == detached.version
+
+    latest = lance.dataset(**table)
+    assert latest.version == 2
+    assert latest.to_table()["a"].to_pylist() == [1, 2]
 
 
 @pytest.fixture

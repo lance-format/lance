@@ -26,6 +26,10 @@ use crate::error::*;
 use crate::extension::Date;
 use crate::extension::ExtensionValue;
 use crate::extension::Interval;
+use crate::extension::MAX_DATE_DAYS;
+use crate::extension::MAX_TZ_OFFSET_SECS;
+use crate::extension::MIN_DATE_DAYS;
+use crate::extension::MIN_TZ_OFFSET_SECS;
 use crate::extension::Timestamp;
 use crate::extension::TimestampTz;
 use crate::number::Decimal64;
@@ -563,6 +567,9 @@ impl ExtensionValue<'_> {
                     return Err(Error::InvalidJsonbNumber);
                 }
                 let value = i32::from_be_bytes(bytes[1..5].try_into().unwrap());
+                if !(MIN_DATE_DAYS..=MAX_DATE_DAYS).contains(&value) {
+                    return Err(Error::InvalidJsonbExtension);
+                }
 
                 ExtensionValue::Date(Date { value })
             }
@@ -581,10 +588,13 @@ impl ExtensionValue<'_> {
                 let value = i64::from_be_bytes(bytes[1..9].try_into().unwrap());
                 let offset = if len == 9 {
                     let hours = i8::from_be_bytes(bytes[9..10].try_into().unwrap());
-                    (hours as i32) * 3_600
+                    i32::from(hours) * 3_600
                 } else {
                     i32::from_be_bytes(bytes[9..13].try_into().unwrap())
                 };
+                if !(MIN_TZ_OFFSET_SECS..=MAX_TZ_OFFSET_SECS).contains(&offset) {
+                    return Err(Error::InvalidJsonbExtension);
+                }
 
                 ExtensionValue::TimestampTz(TimestampTz { offset, value })
             }

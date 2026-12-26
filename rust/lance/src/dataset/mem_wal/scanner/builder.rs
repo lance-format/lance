@@ -29,7 +29,7 @@ use super::point_lookup::LsmPointLookupPlanner;
 use super::projection::{SystemColumns, validate_projection_names};
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
-use super::{SearchQuery, SearchState, validate_nearest_query};
+use super::{SearchQuery, SearchState, unload_blob_v2_schema, validate_nearest_query};
 use crate::dataset::Dataset;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
@@ -271,16 +271,17 @@ impl LsmScanner {
         pk_columns: Vec<String>,
     ) -> Self {
         let lance_schema = base_table.schema();
-        let arrow_schema: arrow_schema::Schema = lance_schema.into();
+        let arrow_schema = unload_blob_v2_schema(&arrow_schema::Schema::from(lance_schema));
+        let identity_schema = Arc::new(unload_blob_v2_schema(
+            &crate::dataset::mem_wal::arrow_schema_with_field_ids(lance_schema),
+        ));
         // Default the session to the base table's so the common path reuses
         // the shared index / metadata caches without extra wiring. An
         // explicit `with_session` still overrides this.
         let session = Some(base_table.session());
         let store_params = base_table.store_params().map(derived_store_params);
         Self {
-            identity_schema: Arc::new(crate::dataset::mem_wal::arrow_schema_with_field_ids(
-                base_table.schema(),
-            )),
+            identity_schema,
             base: BaseSource::Table(base_table),
             schema: Arc::new(arrow_schema),
             shard_snapshots,
@@ -354,6 +355,7 @@ impl LsmScanner {
         shard_snapshots: Vec<ShardSnapshot>,
         pk_columns: Vec<String>,
     ) -> Self {
+        let schema = Arc::new(unload_blob_v2_schema(&schema));
         Self {
             // Name matching until the caller supplies ids, as it was before
             // ids existed. See [`Self::with_identity_schema`].
@@ -406,7 +408,7 @@ impl LsmScanner {
     ///
     /// Set for you by [`Self::new`], which has the dataset to read them from.
     pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
-        self.identity_schema = identity_schema;
+        self.identity_schema = Arc::new(unload_blob_v2_schema(&identity_schema));
         self
     }
 

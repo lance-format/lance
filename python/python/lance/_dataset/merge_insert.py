@@ -7,37 +7,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, TypedDict
 
-import pyarrow as pa
-
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
-from .scanner import _check_non_negative
+from .scanner import _check_non_negative, _contains_blob_field
 
 if TYPE_CHECKING:
     from datetime import timedelta
 
+    import pyarrow as pa
+
     from .. import mem_wal
     from ..types import ReaderLike
     from .transaction import Transaction
-
-
-def _type_contains_blob_v2(data_type: pa.DataType) -> bool:
-    if isinstance(data_type, pa.ExtensionType):
-        return data_type.extension_name == "lance.blob.v2"
-    if pa.types.is_struct(data_type):
-        return any(
-            _type_contains_blob_v2(data_type.field(index).type)
-            for index in range(data_type.num_fields)
-        )
-    if (
-        pa.types.is_list(data_type)
-        or pa.types.is_large_list(data_type)
-        or pa.types.is_fixed_size_list(data_type)
-    ):
-        return _type_contains_blob_v2(data_type.value_type)
-    if pa.types.is_map(data_type):
-        return _type_contains_blob_v2(data_type.item_type)
-    return False
 
 
 def _is_native_dataset_source(
@@ -53,7 +34,8 @@ def _is_native_dataset_source(
         schema is None
         and type(data_obj) is LanceDataset
         and not data_obj._default_scan_options
-        and not any(_type_contains_blob_v2(field.type) for field in data_obj._ds.schema)
+        # The native handle would read where each blob is stored, not its value.
+        and not any(_contains_blob_field(field) for field in data_obj._ds.schema)
     )
 
 

@@ -67,7 +67,7 @@ impl FilteredReadStream {
                     RowAddrSelection::Partial(bitmap) => !bitmap.is_empty(),
                 })
             });
-            if ranges.is_some() || selection.is_some() {
+            if plan.all_live_rows || ranges.is_some() || selection.is_some() {
                 let (read_projection, physical_filter) = match plan.filters.get(&fragment_id) {
                     None => (projection.clone(), None),
                     Some(filter) => {
@@ -143,6 +143,7 @@ impl FilteredReadStream {
                         fragment.clone(),
                     )),
                     ranges,
+                    all_live_rows: plan.all_live_rows,
                     physical_selection: selection.cloned(),
                     selected_offsets,
                     read_projection,

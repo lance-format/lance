@@ -3,8 +3,13 @@
 
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::record_batch;
-use arrow_array::{Int32Array, Int64Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::types::{Int32Type, Int64Type};
+use arrow_array::{
+    ArrayRef, Decimal128Array, Int32Array, Int64Array, RecordBatch, RecordBatchIterator,
+    StringArray, TimestampSecondArray,
+};
 use arrow_schema::Schema;
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::SessionContext;
@@ -823,5 +828,152 @@ async fn failure_to_list_tables_is_an_error() -> DFResult<()> {
         );
     }
     server.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn namespace_sql_preserves_finer_unit_timestamps_casts_and_in_lists() -> DFResult<()> {
+    let root_dir = TempDir::new()?;
+    let d = Decimal128Array::from(vec![Some(0), Some(100), Some(150), Some(199), Some(200)])
+        .with_precision_and_scale(10, 2)?;
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])) as ArrayRef,
+        ),
+        (
+            "ts",
+            Arc::new(TimestampSecondArray::from(vec![0, 1, 2, 3, 4])),
+        ),
+        ("d", Arc::new(d)),
+        (
+            "big",
+            Arc::new(Int64Array::from(vec![
+                Some(0),
+                Some(5),
+                Some(1_i64 << 40),
+                Some(7),
+                None,
+            ])),
+        ),
+        (
+            "x",
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(3),
+                Some(5),
+                None,
+                Some(2),
+            ])),
+        ),
+    ])?;
+    let schema = batch.schema();
+    write_table(&root_dir, "retail$sales$events.lance", schema, batch).await?;
+
+    let root_path = root_dir.path().to_string_lossy().to_string();
+    let root_dir_ns = DirectoryNamespaceBuilder::new(root_path)
+        .manifest_enabled(true)
+        .dir_listing_enabled(true)
+        .build()
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+
+    for id in [vec!["retail"], vec!["retail", "sales"]] {
+        let mut req = CreateNamespaceRequest::new();
+        req.id = Some(id.into_iter().map(str::to_string).collect());
+        root_dir_ns
+            .create_namespace(req)
+            .await
+            .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+    }
+
+    let mut reg = RegisterTableRequest::new("retail$sales$events.lance".to_string());
+    reg.id = Some(vec![
+        "retail".to_string(),
+        "sales".to_string(),
+        "events".to_string(),
+    ]);
+    root_dir_ns
+        .register_table(reg)
+        .await
+        .map_err(|e| DataFusionError::Execution(e.to_string()))?;
+
+    let ctx = SessionBuilder::new()
+        .with_root(NamespaceLevel::from_root(Arc::new(root_dir_ns)))
+        .build()
+        .await?;
+
+    let ids = |batches: &[RecordBatch]| -> Vec<i32> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    };
+
+    let ts_eq = ctx
+        .sql("SELECT id FROM retail.sales.events WHERE ts = TIMESTAMP '1970-01-01 00:00:01.5'")
+        .await?
+        .collect()
+        .await?;
+    assert!(ids(&ts_eq).is_empty(), "got {:?}", ids(&ts_eq));
+
+    let ts_having = ctx
+        .sql(
+            "SELECT id FROM retail.sales.events \
+             GROUP BY id, ts HAVING ts = TIMESTAMP '1970-01-01 00:00:01.5'",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert!(ids(&ts_having).is_empty(), "got {:?}", ids(&ts_having));
+
+    let ts_lt = ctx
+        .sql(
+            "SELECT COUNT(*) FROM retail.sales.events WHERE ts < TIMESTAMP '1970-01-01 00:00:01.5'",
+        )
+        .await?
+        .collect()
+        .await?;
+    let count = ts_lt[0].column(0).as_primitive::<Int64Type>().value(0);
+    assert_eq!(count, 2);
+
+    let cast_eq = ctx
+        .sql("SELECT id FROM retail.sales.events WHERE CAST(d AS INT) = 1 ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(ids(&cast_eq), vec![1, 2, 3]);
+
+    let try_cast_ne = ctx
+        .sql("SELECT id FROM retail.sales.events WHERE TRY_CAST(big AS INT) != 5 ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(ids(&try_cast_ne), vec![0, 3]);
+
+    let combined_not_in = ctx
+        .sql(
+            "SELECT id FROM retail.sales.events \
+             WHERE x NOT IN (1, 2) OR x NOT IN (3, 4) ORDER BY id",
+        )
+        .await?
+        .collect()
+        .await?;
+    assert_eq!(ids(&combined_not_in), vec![0, 1, 2, 4]);
+
+    let plan = ctx
+        .sql("SELECT SUM(big + 1), SUM(big + 2) FROM retail.sales.events")
+        .await?
+        .into_optimized_plan()?
+        .display_indent()
+        .to_string();
+    assert!(plan.contains("count("), "{plan}");
+
     Ok(())
 }

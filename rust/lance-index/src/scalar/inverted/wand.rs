@@ -169,13 +169,16 @@ static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(|| {
 //
 // `LANCE_FTS_WIDE_WINDOW` is the single process-wide migration switch and
 // accepts `auto` (default), `on`/`1`, or `off`/`0`:
-// - `auto`: keeps the V3 density and span gate (`wide_auto_gate`).
+// - `auto`: opens wide windows whenever the densest physical follower has at
+//   least 4x the lead's postings and a lead block spans multiple follower
+//   blocks (`wide_auto_gate`).
 // - `off`/`0`: single-parameter legacy narrow-window fallback; disables wide
 //   windows for all queries so callers can roll back without code changes.
 // - `on`/`1`: opens wide windows for every wide-eligible query while preserving
-//   every safety boundary (`2..=16` logical clauses, no `search_after`
-//   pagination, no memory reservation, no grouped terms, and compressed
-//   postings only). Ineligible queries stay on the legacy narrow path.
+//   every safety boundary (`2..=16` logical clauses with `>= 2` distinct
+//   physical postings, no `search_after` pagination, no memory reservation, no
+//   grouped terms, and compressed postings only). Ineligible queries stay on
+//   the legacy narrow path.
 //
 // Migration and cleanup plan (1-2 releases):
 // 1. Ship `LANCE_FTS_WIDE_WINDOW` with default `auto` while wide-window
@@ -489,7 +492,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
 /// bit-max) so it stays correct for negative scores -- BM25 idf can go negative.
-fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+pub(in crate::scalar::inverted) fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+    if !val.is_finite() {
+        return;
+    }
     let mut cur = slot.load(Ordering::Relaxed);
     while val > f32::from_bits(cur) {
         match slot.compare_exchange_weak(cur, val.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {

@@ -88,6 +88,7 @@ import org.apache.arrow.vector.util.DictionaryUtility;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -124,6 +125,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -711,7 +713,40 @@ public class DatasetTest {
           assertEquals(2, published.getVersion());
           assertEquals(Map.of("qa", "passed"), published.getMetadata());
         }
+        try (TagSnapshot release = dataset.tags().observe("release")) {
+          assertThrows(UnsupportedOperationException.class, release::delete);
+          assertThrows(IllegalStateException.class, release::delete);
+          assertEquals(2, dataset.tags().getVersion("release"));
+        }
       }
+    }
+  }
+
+  @Test
+  void testObservedTagDeletion(@TempDir Path tempDir) {
+    String uri = tempDir.resolve("retirement").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = new TestUtils.SimpleTestDataset(allocator, uri).createEmptyDataset()) {
+      dataset.tags().create("release", 1);
+      TagSnapshot old;
+      try {
+        old = dataset.tags().observe("release");
+      } catch (UnsupportedOperationException unsupportedMount) {
+        assertEquals(1, dataset.tags().getVersion("release"));
+        return;
+      }
+      try (old) {
+        dataset.tags().replaceMetadata("release", Map.of("owner", "qa"));
+        RuntimeException error = assertThrows(RuntimeException.class, old::delete);
+        assertTrue(error.getMessage().contains("release changed"));
+        assertThrows(IllegalStateException.class, old::delete);
+      }
+      try (TagSnapshot current = dataset.tags().observe("release")) {
+        assertEquals(Map.of("owner", "qa"), current.getContents().getMetadata());
+        current.delete();
+        assertThrows(IllegalStateException.class, () -> current.update(Ref.ofMain(1)));
+      }
+      assertTrue(dataset.tags().list().isEmpty());
     }
   }
 
@@ -1137,6 +1172,17 @@ public class DatasetTest {
       assertFalse(fieldNames.contains("id"));
       assertTrue(fieldNames.contains("id_long"));
       assertEquals(new ArrowType.Int(64, true), dataset.getSchema().findField("id_long").getType());
+
+      ArrowType i64 = new ArrowType.Int(64, true);
+      for (List<ColumnAlteration> alts :
+          List.of(
+              List.of(
+                  new ColumnAlteration.Builder("id_long").castTo(i64).build(),
+                  new ColumnAlteration.Builder(null).rename("x").build()),
+              List.of(new ColumnAlteration.Builder("missing").castTo(i64).build()))) {
+        assertThrows(RuntimeException.class, () -> dataset.alterColumns(alts));
+        assertEquals(0, allocator.getAllocatedMemory());
+      }
     }
   }
 
@@ -1181,6 +1227,17 @@ public class DatasetTest {
           }
           assertEquals(5, rows);
         }
+
+        DictionaryEncoding enc = new DictionaryEncoding(1L, false, new ArrowType.Int(16, true));
+        Field cat = new Field("cat", new FieldType(true, ArrowType.Utf8.INSTANCE, enc), null);
+        Schema dictOut =
+            new Schema(List.of(Field.nullable("plain", new ArrowType.Int(32, true)), cat));
+        IllegalArgumentException err =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> dataset.addColumns(in -> null, dictOut, Optional.empty(), Optional.of(-1L)));
+        assertTrue(err.getMessage().contains("Batch size"), err.getMessage());
+        assertEquals(0, allocator.getAllocatedMemory());
       }
     }
   }
@@ -1477,6 +1534,40 @@ public class DatasetTest {
             }
           }
         }
+      }
+    }
+  }
+
+  @Test
+  void testMissingFragmentAndClosedDataset(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("missing_fragment").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        ArrowArrayStream source = ArrowArrayStream.allocateNew(allocator)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      testDataset.createEmptyDataset().close();
+      Dataset written = testDataset.write(1, 5);
+      assertEquals(0, written.getFragment(0).getId());
+      for (Executable missing :
+          List.<Executable>of(() -> written.getFragment(7), () -> new Fragment(written, 7))) {
+        assertEquals(
+            "Fragment 7 does not exist",
+            assertThrows(NullPointerException.class, missing).getMessage());
+      }
+
+      written.close();
+      List<String> columns = List.of("id");
+      MergeInsertParams merge = new MergeInsertParams(columns);
+      for (Executable call :
+          List.<Executable>of(
+              () -> written.getFragment(0),
+              () -> written.take(List.of(0L), columns),
+              () -> written.takeRows(List.of(0L), columns),
+              () -> written.sample(1, columns, Optional.empty()),
+              () -> written.mergeInsert(merge, source),
+              () -> written.analyzeMergeInsert(merge, source))) {
+        assertEquals(
+            "Dataset is closed", assertThrows(IllegalArgumentException.class, call).getMessage());
       }
     }
   }
@@ -1978,6 +2069,62 @@ public class DatasetTest {
   private static Field fixedSizeList(String name, Field item) {
     return new Field(
         name, FieldType.nullable(new ArrowType.FixedSizeList(2)), Collections.singletonList(item));
+  }
+
+  private static Field keyField(String name, String key, String value) {
+    ArrowType int64 = new ArrowType.Int(64, true);
+    Map<String, String> metadata = Map.of("lance-schema:unenforced-" + key, value);
+    return new Field(name, new FieldType(false, int64, null, metadata), null);
+  }
+
+  @Test
+  void testUnenforcedKeysIncludeNestedFields(@TempDir Path tempDir) {
+    // Field ids follow this order: unpositioned 0, a 1, a.id 2, a.ts 3, id 4, tags 5, item 6,
+    // other 7.
+    Field unpositioned = keyField("unpositioned", "primary-key", "true");
+    Field id = keyField("id", "primary-key:position", "1");
+    Field other = keyField("other", "primary-key", "true");
+    Schema schema =
+        new Schema(
+            List.of(
+                unpositioned,
+                new Field(
+                    "a",
+                    FieldType.notNullable(ArrowType.Struct.INSTANCE),
+                    List.of(
+                        keyField("id", "primary-key:position", "2"),
+                        keyField("ts", "clustering-key:position", "2"))),
+                id,
+                new Field(
+                    "tags",
+                    FieldType.notNullable(ArrowType.List.INSTANCE),
+                    List.of(keyField("item", "clustering-key:position", "1"))),
+                other));
+    String uri = tempDir.resolve("nested_keys").toString();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset = Dataset.write().allocator(allocator).uri(uri).schema(schema).execute()) {
+      LanceSchema lanceSchema = dataset.getLanceSchema();
+      assertArrayEquals(
+          new int[] {4, 2, 0, 7},
+          lanceSchema.getUnenforcedPrimaryKey().stream().mapToInt(LanceField::getId).toArray());
+      assertArrayEquals(
+          new int[] {6, 3},
+          lanceSchema.getUnenforcedClusteringKey().stream().mapToInt(LanceField::getId).toArray());
+
+      Schema reordered = new Schema(List.of(other, unpositioned, id));
+      try (SourcedTransaction txn =
+              dataset
+                  .newTransactionBuilder()
+                  .operation(Project.builder().schema(reordered).build())
+                  .build();
+          Dataset projected = txn.commit()) {
+        assertArrayEquals(
+            new int[] {4, 0, 7},
+            projected.getLanceSchema().getUnenforcedPrimaryKey().stream()
+                .mapToInt(LanceField::getId)
+                .toArray());
+      }
+    }
   }
 
   private static void writeDictionaryDataset(BufferAllocator allocator, String path)
@@ -4334,6 +4481,71 @@ public class DatasetTest {
       blobs.get(1).close();
       assertThrows(RuntimeException.class, () -> Dataset.setBlobReadBufferSize(blobs, 1024L));
       assertThrows(RuntimeException.class, () -> blobs.get(0).readUpTo(1));
+    }
+  }
+
+  @Test
+  void testBlobFileCloseAndConcurrentUse(@TempDir Path tempDir) throws Exception {
+    try (Dataset ds = TestUtils.createBlobDataset(tempDir.resolve("blob").toString(), 64, 4)) {
+      BlobFile blob = ds.takeBlobsByIndices(List.of(2L), "blobs").get(0);
+      byte[] expected = blob.readRange(0, 16);
+      blob.close();
+      blob.close();
+      assertThrows(IllegalStateException.class, blob::read);
+      assertThrows(IllegalStateException.class, () -> blob.readUpTo(1));
+      assertThrows(IllegalStateException.class, () -> blob.readRange(0, 1));
+      assertThrows(IllegalStateException.class, () -> blob.seek(0));
+      assertThrows(IllegalStateException.class, () -> blob.setReadBufferSize(16));
+      assertThrows(IllegalStateException.class, blob::tell);
+      assertEquals(
+          "BlobFile is closed", assertThrows(IllegalStateException.class, blob::size).getMessage());
+      raceClose(
+          () -> ds.takeBlobsByIndices(List.of(2L), "blobs").get(0),
+          b -> {
+            b.size();
+            assertArrayEquals(expected, b.readRange(0, 16));
+          },
+          IllegalStateException.class,
+          "BlobFile is closed");
+    }
+  }
+
+  interface CheckedConsumer<T> {
+    void accept(T value) throws Throwable;
+  }
+
+  static <T extends AutoCloseable> void raceClose(
+      Callable<T> open, CheckedConsumer<T> use, Class<? extends Throwable> err, String msg)
+      throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(6);
+    try {
+      for (int round = 0; round < 40; round++) {
+        T res = open.call();
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>(6);
+        for (int i = 0; i < 6; i++) {
+          boolean closer = i >= 4;
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    if (closer) {
+                      res.close();
+                      return null;
+                    }
+                    try {
+                      for (int n = 0; n < 200; n++) use.accept(res);
+                    } catch (Throwable t) {
+                      assertEquals(msg, assertInstanceOf(err, t).getMessage());
+                    }
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) f.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
     }
   }
 

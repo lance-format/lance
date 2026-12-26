@@ -136,7 +136,10 @@ impl Branches<'_> {
             is_shallow: true,
             ref_name: reservation.source_branch().map(ToOwned::to_owned),
             ref_version: reservation.source_version(),
-            ref_path: source.uri,
+            ref_path: reservation
+                .checkout
+                .as_deref()
+                .map_or(source.uri, |table| table.uri().to_owned()),
             branch_name: Some(branch.to_owned()),
         };
         let transaction = Transaction::new(reservation.source_version(), clone, None);
@@ -151,8 +154,14 @@ impl Branches<'_> {
                 });
             }
             destination
-                .execute_with_publication(transaction, lifecycle, Some(&mut publication))
+                .execute_commit(
+                    transaction,
+                    lifecycle,
+                    Some(&mut publication),
+                    reservation.checkout.as_deref(),
+                )
                 .await
+                .map(|(table, _)| table)
         }
         .await;
         // An ordinary I/O error or timeout can leave a manifest PUT in flight

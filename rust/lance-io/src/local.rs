@@ -410,12 +410,38 @@ impl LocalObjectReader {
         io_parallelism: usize,
         expected_etag: Option<&str>,
     ) -> Result<Box<dyn Reader>> {
-        let path = path.clone();
-        let local_path = to_local_path(&path);
+        let local_path = to_local_path(path);
+        Self::open_at_local_path_with_tracker(
+            path,
+            std::path::Path::new(local_path.as_str()),
+            block_size,
+            known_size,
+            io_tracker,
+            io_parallelism,
+            expected_etag,
+        )
+        .await
+    }
+
+    /// Open a local object reader from an explicit physical path while keeping
+    /// `storage_path` as the logical path exposed by the returned reader.
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(level = "debug", skip(local_fs_path, io_tracker))]
+    pub(crate) async fn open_at_local_path_with_tracker(
+        storage_path: &Path,
+        local_fs_path: &std::path::Path,
+        block_size: usize,
+        known_size: Option<u64>,
+        io_tracker: Arc<IOTracker>,
+        io_parallelism: usize,
+        expected_etag: Option<&str>,
+    ) -> Result<Box<dyn Reader>> {
+        let storage_path = storage_path.clone();
+        let local_fs_path = local_fs_path.to_path_buf();
         let expected_etag = expected_etag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let file = File::open(&local_path).map_err(|e| match e.kind() {
-                ErrorKind::NotFound => Error::not_found(path.to_string()),
+            let file = File::open(&local_fs_path).map_err(|e| match e.kind() {
+                ErrorKind::NotFound => Error::not_found(storage_path.to_string()),
                 _ => e.into(),
             })?;
             if let Some(expected_etag) = expected_etag {
@@ -430,7 +456,7 @@ impl LocalObjectReader {
                     || (etag != expected_etag && bare_etag != expected_etag)
                 {
                     return Err(StorageError::Precondition {
-                        path: path.to_string(),
+                        path: storage_path.to_string(),
                         source: "local object generation changed before read".into(),
                     }
                     .into());
@@ -444,7 +470,7 @@ impl LocalObjectReader {
                 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                 nowait_unsupported: Arc::default(),
                 size,
-                path,
+                path: storage_path,
                 io_tracker,
             }) as Box<dyn Reader>)
         })

@@ -9,6 +9,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
+/// Transaction property marking a `CreateIndex` commit whose `removed_indices`
+/// are an exact compare-and-swap source set.
+///
+/// The conflict resolver re-validates such removals against the manifest each
+/// commit attempt publishes onto, failing with a re-plan request when any
+/// source moved. Without the property a `CreateIndex` keeps its historical
+/// prune-and-proceed behavior.
+pub const EXACT_SOURCE_CAS_PROPERTY: &str = "lance.index.merge.exact_source_cas";
+
 /// A change to a dataset that can be retried
 ///
 /// This contains enough information to be able to build the next manifest,
