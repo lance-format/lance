@@ -83,7 +83,6 @@ from .blob import DEFAULT_BLOB_BUFFER_SIZE, BlobFile, _validate_buffer_size
 from .cuvs import is_cuvs_accelerator
 from .dependencies import (
     _check_for_numpy,
-    _check_for_torch,
     _is_pydantic_base_model_class,
     _validate_pydantic_list,
     model_to_dict,
@@ -120,6 +119,7 @@ from .util import (
     _check_take_indices,
     _normalize_index_segment_ids,
     _target_partition_size_to_num_partitions,
+    _torch_to_numpy,
     sanitize_ts,
     td_to_micros,
 )
@@ -5668,10 +5668,20 @@ class LanceDataset(pa.dataset.Dataset):
         replace: bool = False,
         num_partitions: Optional[int] = None,
         ivf_centroids: Optional[
-            Union[np.ndarray, pa.FixedSizeListArray, pa.FixedShapeTensorArray]
+            Union[
+                np.ndarray,
+                pa.FixedSizeListArray,
+                pa.FixedShapeTensorArray,
+                torch.Tensor,
+            ]
         ] = None,
         pq_codebook: Optional[
-            Union[np.ndarray, pa.FixedSizeListArray, pa.FixedShapeTensorArray]
+            Union[
+                np.ndarray,
+                pa.FixedSizeListArray,
+                pa.FixedShapeTensorArray,
+                torch.Tensor,
+            ]
         ] = None,
         num_sub_vectors: Optional[int] = None,
         accelerator: Optional[Union[str, "torch.Device"]] = None,
@@ -5843,6 +5853,9 @@ class LanceDataset(pa.dataset.Dataset):
             )
             accelerator = None
 
+        ivf_centroids = _torch_to_numpy(ivf_centroids)
+        pq_codebook = _torch_to_numpy(pq_codebook)
+
         # IMPORTANT: Distributed indexing is CPU-only. Enforce single-node when
         # accelerator or torch-related paths are detected.
         torch_detected = False
@@ -5853,14 +5866,10 @@ class LanceDataset(pa.dataset.Dataset):
                 impl = kwargs.get("implementation")
                 use_torch_flag = kwargs.get("use_torch") is True
                 one_pass_flag = kwargs.get("one_pass_ivfpq") is True
-                torch_centroids = _check_for_torch(ivf_centroids)
-                torch_codebook = _check_for_torch(pq_codebook)
                 if (
                     (isinstance(impl, str) and impl.lower() == "torch")
                     or use_torch_flag
                     or one_pass_flag
-                    or torch_centroids
-                    or torch_codebook
                 ):
                     torch_detected = True
         except Exception:
@@ -6230,10 +6239,20 @@ class LanceDataset(pa.dataset.Dataset):
         replace: bool = False,
         num_partitions: Optional[int] = None,
         ivf_centroids: Optional[
-            Union[np.ndarray, pa.FixedSizeListArray, pa.FixedShapeTensorArray]
+            Union[
+                np.ndarray,
+                pa.FixedSizeListArray,
+                pa.FixedShapeTensorArray,
+                torch.Tensor,
+            ]
         ] = None,
         pq_codebook: Optional[
-            Union[np.ndarray, pa.FixedSizeListArray, pa.FixedShapeTensorArray]
+            Union[
+                np.ndarray,
+                pa.FixedSizeListArray,
+                pa.FixedShapeTensorArray,
+                torch.Tensor,
+            ]
         ] = None,
         num_sub_vectors: Optional[int] = None,
         accelerator: Optional[Union[str, "torch.Device"]] = None,
@@ -6288,8 +6307,9 @@ class LanceDataset(pa.dataset.Dataset):
             Deprecated. Use target_partition_size instead.
         ivf_centroids : optional
             It can be either :py:class:`np.ndarray`,
-            :py:class:`pyarrow.FixedSizeListArray` or
-            :py:class:`pyarrow.FixedShapeTensorArray`.
+            :py:class:`pyarrow.FixedSizeListArray`,
+            :py:class:`pyarrow.FixedShapeTensorArray` or
+            :py:class:`torch.Tensor`.
             A ``num_clusters x dimension`` array of existing K-mean centroids
             for IVF clustering. The row count determines the number of IVF
             partitions. If not provided, a new KMeans model will be trained.
@@ -6300,7 +6320,7 @@ class LanceDataset(pa.dataset.Dataset):
             it is an error.
         pq_codebook : optional,
             It can be :py:class:`np.ndarray`, :py:class:`pyarrow.FixedSizeListArray`,
-            or :py:class:`pyarrow.FixedShapeTensorArray`.
+            :py:class:`pyarrow.FixedShapeTensorArray` or :py:class:`torch.Tensor`.
             A ``num_sub_vectors x (2 ^ num_bits) x
             (dimensions // num_sub_vectors)`` array of K-mean centroids for PQ
             codebook. ``num_bits`` defaults to 8.
@@ -6566,10 +6586,20 @@ class LanceDataset(pa.dataset.Dataset):
         replace: bool = False,
         num_partitions: Optional[int] = None,
         ivf_centroids: Optional[
-            Union[np.ndarray, pa.FixedSizeListArray, pa.FixedShapeTensorArray]
+            Union[
+                np.ndarray,
+                pa.FixedSizeListArray,
+                pa.FixedShapeTensorArray,
+                torch.Tensor,
+            ]
         ] = None,
         pq_codebook: Optional[
-            Union[np.ndarray, pa.FixedSizeListArray, pa.FixedShapeTensorArray]
+            Union[
+                np.ndarray,
+                pa.FixedSizeListArray,
+                pa.FixedShapeTensorArray,
+                torch.Tensor,
+            ]
         ] = None,
         num_sub_vectors: Optional[int] = None,
         accelerator: Optional[Union[str, "torch.Device"]] = None,

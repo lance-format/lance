@@ -20,7 +20,13 @@ from typing import (
 
 import pyarrow as pa
 
-from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
+from .dependencies import (
+    _PANDAS_AVAILABLE,
+    _check_for_numpy,
+    _check_for_pandas,
+    _check_for_torch,
+    torch,
+)
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .lance import _Hnsw, _KMeans, _parse_field_path
@@ -104,6 +110,13 @@ def _check_io_parallelism(io_parallelism) -> Optional[int]:
     if io_parallelism <= 0:
         raise ValueError("io_parallelism must be greater than 0")
     return io_parallelism
+
+
+def _torch_to_numpy(values):
+    """Convert a PyTorch tensor on any device to NumPy. Return other values as is."""
+    if _check_for_torch(values) and isinstance(values, torch.Tensor):
+        return values.detach().cpu().numpy()
+    return values
 
 
 def _normalize_metric_type(metric_type: str) -> MetricType:
