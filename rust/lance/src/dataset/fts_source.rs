@@ -22,6 +22,10 @@ use crate::{Error, Result};
 type Lookup =
     dyn Fn(StringArray) -> BoxFuture<'static, Result<HashMap<String, String>>> + Send + Sync;
 
+// Keep unbound handles allocation-free and share bindings across scan clones.
+// Binding another field copies only the map of handles.
+pub(super) type FtsSources = HashMap<i32, Arc<FtsSource>>;
+
 pub(super) struct FtsSource {
     snapshot: SnapshotIdentity,
     lookup: Box<Lookup>,
@@ -43,8 +47,11 @@ impl Dataset {
     /// and must return the text of every key from a consistent external snapshot.
     /// The caller is responsible for matching this snapshot to the dataset.
     /// Missing keys are errors, including during flat search of unindexed rows.
-    /// Fully indexed search needs no callback. Rebind after a commit or reopen
-    /// before training, updating, or scanning uncovered rows.
+    /// Fully indexed search needs no callback. Total-hit metadata can still
+    /// require the source when postings cannot establish a distinct count,
+    /// for example after partitions are reordered or coverage overlaps.
+    /// Rebind after a commit or reopen before training, updating, scanning
+    /// uncovered rows or requesting counts that need this fallback.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -81,7 +88,7 @@ impl Dataset {
                 "FTS field '{column}' requires {FTS_SOURCE_KEY}=key-v1 at table creation"
             )));
         }
-        self.fts_sources.insert(
+        Arc::make_mut(self.fts_sources.get_or_insert_default()).insert(
             field.final_field_id,
             Arc::new(FtsSource {
                 snapshot: snapshot.clone(),
@@ -108,7 +115,7 @@ impl Dataset {
         if !self.is_external_fts_field(id) {
             return Ok(input);
         }
-        let source = self.fts_sources.get(&id)
+        let source = self.fts_sources.as_ref().and_then(|sources| sources.get(&id))
             .filter(|s| self.snapshot_identity().as_ref() == Some(&s.snapshot))
             .cloned()
             .ok_or_else(|| Error::invalid_input(format!(
