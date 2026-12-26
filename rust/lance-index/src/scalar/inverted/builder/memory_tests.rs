@@ -4446,14 +4446,25 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
         inner: store.clone(),
         token_read_calls: token_read_calls.clone(),
     });
-    // Non-cloud / opaque wrapper stores must fail closed for unknown-width covering uploads.
+    // Opaque wrapper and non-cloud in-memory stores must fail closed for
+    // unknown-width covering uploads, while local direct-I/O `LocalWriter`
+    // stays bounded at 256 KiB BufWriter + 2 MiB Tokio copy buffer.
     assert_eq!(
         index_file_write_unknown_covering_upload_bound_bytes(opaque.as_ref(), 1024),
         usize::MAX
     );
+    let mem_store = LanceIndexStore::new(
+        Arc::new(Storage::memory()),
+        lance_io::storage::Path::from("mem_unknown_covering"),
+        Arc::new(LanceCache::no_cache()),
+    );
+    assert_eq!(
+        index_file_write_unknown_covering_upload_bound_bytes(&mem_store, 1024),
+        usize::MAX
+    );
     assert_eq!(
         index_file_write_unknown_covering_upload_bound_bytes(store.as_ref(), 1024),
-        usize::MAX
+        (256 << 10) + (2 << 20)
     );
 
     let err = InvertedIndex::load_with_dictionary_budget_for_test(

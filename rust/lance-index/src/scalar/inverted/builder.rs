@@ -2198,17 +2198,7 @@ impl InvertedIndexBuilder {
                 // Lightweight doc-only working set needed to check whether
                 // Fast Path 1 (copy-only) or Fast Path 2 (all-deleted) applies
                 // without charging a full token/posting rewrite upfront.
-                // `doc_load_chunk_bytes` is dropped before `write_docs_inner`
-                // runs, so doc rewrite takes the max of load peak and write peak.
                 let doc_check_bytes = doc_load_peak_bytes.saturating_add(scratch_overhead_bytes);
-                let doc_rewrite_bytes = doc_load_peak_bytes
-                    .max(
-                        doc_resident_bytes
-                            .saturating_add(removed_docs_bytes)
-                            .saturating_add(doc_write_phase_bytes)
-                            .saturating_add(covering_bytes),
-                    )
-                    .saturating_add(scratch_overhead_bytes);
 
                 // Pre-admission strict budget enforcement: on the common path
                 // (`needed_bytes <= available_budget_bytes`) reserve the full
@@ -2654,9 +2644,17 @@ impl InvertedIndexBuilder {
                 if docs.is_empty() {
                     if !reserved_full_rewrite {
                         // Writing an empty docs.lance invokes neither carried
-                        // covering reads nor `FtsDocumentColumns::append`.
-                        let empty_doc_rewrite_bytes = doc_load_peak_bytes
+                        // covering reads nor `FtsDocumentColumns::append`, but
+                        // each empty file write still needs writer + upload buffers.
+                        let empty_writer_peak = writer_retained_bytes
+                            .max(token_writer_retained_bytes)
                             .max(doc_writer_retained_bytes)
+                            .saturating_add(index_file_write_upload_bound_bytes(
+                                write_store,
+                                Some(4096),
+                            ));
+                        let empty_doc_rewrite_bytes = doc_load_peak_bytes
+                            .max(empty_writer_peak)
                             .saturating_add(scratch_overhead_bytes);
                         if empty_doc_rewrite_bytes > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
@@ -3656,19 +3654,23 @@ impl InvertedIndexBuilder {
                         .posting_lists
                         .capacity()
                         .saturating_mul(std::mem::size_of::<PostingListBuilder>());
-                    let post_remap_posting_heap =
-                        builder.posting_lists.iter().fold(0usize, |acc, pb| {
-                            acc.saturating_add(usize::try_from(pb.size()).unwrap_or(usize::MAX))
-                        });
+                    let mut post_remap_posting_heap = 0usize;
+                    let mut max_single_pb_size = 0usize;
                     let mut max_pb_scratch = 0usize;
                     for pb in &builder.posting_lists {
+                        let pb_size = usize::try_from(pb.size()).unwrap_or(usize::MAX);
+                        post_remap_posting_heap = post_remap_posting_heap.saturating_add(pb_size);
+                        max_single_pb_size = max_single_pb_size.max(pb_size);
                         let scratch =
                             usize::try_from(pb.merge_scratch_bytes()?).unwrap_or(usize::MAX);
                         max_pb_scratch = max_pb_scratch.max(scratch);
                     }
                     let posting_batch_bound =
                         if builder.format_version.uses_shared_position_stream() {
-                            output_pipeline_bytes
+                            output_pipeline_bytes.max(
+                                max_single_pb_size
+                                    .saturating_mul(write_queue_size.saturating_add(2)),
+                            )
                         } else {
                             post_remap_posting_heap.saturating_mul(2)
                         };
@@ -3680,9 +3682,17 @@ impl InvertedIndexBuilder {
                         .saturating_add(posting_batch_bound)
                         .saturating_add(writer_retained_bytes)
                         .saturating_add(posting_upload_bound);
+                    let dict_fst_workspace = if token_set_format == TokenSetFormat::Fst {
+                        fst_builder_workspace_bytes(builder.tokens.len(), tokens_bytes)
+                    } else {
+                        0
+                    };
+                    let dict_write_phase = tokens_bytes
+                        .saturating_add(dict_fst_workspace)
+                        .saturating_add(token_writer_retained_bytes);
                     let phase2_tokens = docs_bytes
                         .saturating_add(tokens_bytes)
-                        .saturating_add(token_phase_bytes)
+                        .saturating_add(token_phase_bytes.max(dict_write_phase))
                         .saturating_add(token_upload_bound);
                     let fallback_doc_batch = if covered.is_empty() {
                         estimate_doc_write_batch_bytes(write_store, &builder.docs, doc_row_bytes)
