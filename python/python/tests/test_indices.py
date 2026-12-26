@@ -865,10 +865,19 @@ def test_indices_builder_nested_vector_column(tmpdir):
     ds = lance.dataset(str(tmpdir / "dataset"))
     assert ds.stats.index_stats("item_idx")["num_indexed_rows"] == SMALL_NUM_ROWS
     query = vectors[42].values.to_numpy()
-    result = ds.to_table(
+    # Training is randomized, so refine every row before asserting an exact match.
+    scanner = ds.scanner(
         columns=["item"],
-        nearest={"column": "item.vectors", "q": query, "k": 1, "refine_factor": 50},
+        nearest={
+            "column": "item.vectors",
+            "q": query,
+            "k": 1,
+            "nprobes": ivf.num_partitions,
+            "refine_factor": SMALL_NUM_ROWS,
+        },
     )
+    assert "ANNSubIndex" in scanner.explain_plan()
+    result = scanner.to_table()
     assert result["item"].combine_chunks().field("id").to_pylist() == [42]
 
 
