@@ -147,9 +147,11 @@ pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;
 #[cfg(test)]
-pub(in crate::scalar::inverted) use token_set::DictionaryOpenBudget;
 use token_set::TokenBacking;
 pub use token_set::*;
+pub(in crate::scalar::inverted) use token_set::{
+    DictionaryOpenBudget, FST_BUILDER_WORKSPACE_BYTES,
+};
 
 /// Walk `posting` as `(row_id, frequency)` over the rows that still exist,
 /// translating each posting's key into a row id.

@@ -245,6 +245,11 @@ impl TokenSet {
     }
 }
 
+/// Conservative construction workspace for `fst 0.4.7`'s `fst::MapBuilder`
+/// (`Registry::new(10_000, 2)` allocates 20,000 `RegistryCell` entries plus
+/// transition vectors and unfinished-node stack before emitting output bytes).
+pub(in crate::scalar::inverted) const FST_BUILDER_WORKSPACE_BYTES: usize = 1_280 << 10;
+
 /// Shared dictionary memory budget enforced while opening an `InvertedIndex`
 /// under a cgroup memory limit (or test override) so multi-partition dictionary
 /// decoding cannot OOM before remap/merge admission begins.
@@ -425,29 +430,52 @@ impl TokenSet {
         reader: Arc<dyn IndexReader>,
         format: TokenSetFormat,
         dict_budget: Option<&Arc<DictionaryOpenBudget>>,
-        uncompressed_bound: Option<u64>,
+        uncompressed_bound: Option<Option<u64>>,
     ) -> Result<Self> {
         let Some(budget) = dict_budget else {
             return Self::load(reader, format).await;
         };
         let file_bytes = reader.file_size_bytes();
-        let est_uncompressed = match (file_bytes, uncompressed_bound) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) if reader.num_rows() == 0 => 0,
-            (None, None) => {
-                return Err(Error::backpressure(
-                    "FTS index open dictionary size unavailable under strict dictionary budget",
-                ));
+        let exact_fst_bytes = if format == TokenSetFormat::Fst && reader.num_rows() == 1 {
+            match reader
+                .try_prepare_binary_value(TOKEN_FST_BYTES_COL, 0)
+                .await
+            {
+                Ok(Some(value)) => Some(value.len()),
+                Ok(None) | Err(_) => None,
             }
+        } else {
+            None
+        };
+        let est_uncompressed = if reader.num_rows() == 0 {
+            0
+        } else if let Some(exact) = exact_fst_bytes {
+            match uncompressed_bound {
+                Some(Some(bound)) => exact.max(bound),
+                _ => exact,
+            }
+        } else if let Some(Some(bound)) = uncompressed_bound {
+            file_bytes.map_or(bound, |f| f.max(bound))
+        } else {
+            return Err(Error::backpressure(
+                "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
+            ));
+        };
+        let fst_workspace = if format == TokenSetFormat::Arrow {
+            FST_BUILDER_WORKSPACE_BYTES
+        } else {
+            0
         };
         let transient_peak = usize::try_from(est_uncompressed)
             .unwrap_or(usize::MAX)
-            .saturating_mul(2);
+            .saturating_mul(2)
+            .saturating_add(fst_workspace);
         let mut reservation = budget.try_reserve(transient_peak)?;
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        let batch_peak = batch.get_array_memory_size().saturating_mul(2);
+        let batch_peak = batch
+            .get_array_memory_size()
+            .saturating_mul(2)
+            .saturating_add(fst_workspace);
         reservation.expand_to(batch_peak)?;
         let tokens = Self::decode_batch(batch, format).await?;
         reservation.commit(tokens.deep_size_of())?;
@@ -503,7 +531,7 @@ impl TokenSet {
         // A one-row FST file can expose its logical value length using bounded
         // metadata reads. Zero-capacity caches (such as maintenance no_cache)
         // skip the sizing read unless a strict dictionary budget is active.
-        let payload_bytes = if format == TokenSetFormat::Fst
+        let exact_fst_bytes = if format == TokenSetFormat::Fst
             && (dict_budget.is_some() || index_cache.capacity_bytes() != Some(0))
             && reader.num_rows() == 1
         {
@@ -512,38 +540,48 @@ impl TokenSet {
                 .await
             {
                 Ok(Some(value)) => Some(value.len()),
-                Ok(None) | Err(_) => file_bytes,
+                Ok(None) | Err(_) => None,
             }
         } else {
-            file_bytes
+            None
         };
+        let payload_bytes = exact_fst_bytes.or(file_bytes);
         // Cache admission keeps the exact 2x payload estimate expected by
         // `LanceCache` sizing tests; strict dictionary open budgeting
-        // separately incorporates page-metadata uncompressed upper bounds.
+        // requires a reliable decoded upper bound (exact FST value length or
+        // bounded page-metadata uncompressed size) before calling `read_range`.
         let cache_estimated_bytes = payload_bytes
             .and_then(|bytes| usize::try_from(bytes).ok())
             .and_then(|bytes| bytes.checked_mul(2));
+        let fst_workspace = if format == TokenSetFormat::Arrow {
+            FST_BUILDER_WORKSPACE_BYTES
+        } else {
+            0
+        };
         let reservation = match dict_budget {
             Some(budget) => {
                 let meta_uncompressed =
                     crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
                         store, token_path,
-                    )
-                    .flatten();
-                let preflight_base = match (payload_bytes, meta_uncompressed) {
-                    (Some(a), Some(b)) => a.max(b),
-                    (Some(a), None) => a,
-                    (None, Some(b)) => b,
-                    (None, None) if reader.num_rows() == 0 => 0,
-                    (None, None) => {
-                        return Err(Error::backpressure(
-                            "FTS index open dictionary size unavailable under strict dictionary budget",
-                        ));
+                    );
+                let preflight_base = if reader.num_rows() == 0 {
+                    0
+                } else if let Some(exact) = exact_fst_bytes {
+                    match meta_uncompressed {
+                        Some(Some(bound)) => exact.max(bound),
+                        _ => exact,
                     }
+                } else if let Some(Some(bound)) = meta_uncompressed {
+                    file_bytes.map_or(bound, |f| f.max(bound))
+                } else {
+                    return Err(Error::backpressure(
+                        "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
+                    ));
                 };
                 let reserve_bytes = usize::try_from(preflight_base)
                     .unwrap_or(usize::MAX)
-                    .saturating_mul(2);
+                    .saturating_mul(2)
+                    .saturating_add(fst_workspace);
                 Some(Arc::new(std::sync::Mutex::new(Some(
                     budget.try_reserve(reserve_bytes)?,
                 ))))
@@ -558,7 +596,10 @@ impl TokenSet {
             async move { reader.read_range(0..reader.num_rows(), None).await },
             move |batch| async move {
                 if let Some(res_slot) = &reservation_for_decode {
-                    let batch_peak = batch.get_array_memory_size().saturating_mul(2);
+                    let batch_peak = batch
+                        .get_array_memory_size()
+                        .saturating_mul(2)
+                        .saturating_add(fst_workspace);
                     if let Some(res) = res_slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                         res.expand_to(batch_peak)?;
                     }

@@ -681,6 +681,15 @@ impl InvertedIndexBuilder {
             .iter()
             .map(|index| index.partitions.len() as u64)
             .sum();
+        let all_segments_resident_bytes: usize = old_segments
+            .iter()
+            .flat_map(|seg| seg.partitions.iter())
+            .map(|p| {
+                p.tokens
+                    .deep_size_of()
+                    .saturating_add(p.inverted_list.deep_size_of())
+            })
+            .sum();
         let sources = futures::stream::iter(
             old_segments
                 .iter()
@@ -688,8 +697,14 @@ impl InvertedIndexBuilder {
                 .zip(old_data_filters.iter().cloned())
                 .map(Ok),
         );
-        self.update_from_source_stream(new_data, dest_store, sources.boxed(), Some(total))
-            .await
+        self.update_from_source_stream_with_resident_bytes(
+            new_data,
+            dest_store,
+            sources.boxed(),
+            Some(total),
+            all_segments_resident_bytes,
+        )
+        .await
     }
 
     pub(super) async fn update_from_source_stream(
@@ -701,6 +716,27 @@ impl InvertedIndexBuilder {
             Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
         >,
         total_partitions: Option<u64>,
+    ) -> Result<Vec<IndexFile>> {
+        self.update_from_source_stream_with_resident_bytes(
+            new_data,
+            dest_store,
+            sources,
+            total_partitions,
+            0,
+        )
+        .await
+    }
+
+    async fn update_from_source_stream_with_resident_bytes(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+        retained_segments_resident_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
         crate::resources::admission::check_unscoped_index_build("FTS source update")?;
         self.validate_build()?;
@@ -714,7 +750,12 @@ impl InvertedIndexBuilder {
         }
 
         let (mut files, packed_partitions) = self
-            .merge_existing_segments(dest_store, sources, total_partitions)
+            .merge_existing_segments(
+                dest_store,
+                sources,
+                total_partitions,
+                retained_segments_resident_bytes,
+            )
             .await?;
         let post_merge_partitions = self.new_partitions.len();
 
@@ -748,6 +789,7 @@ impl InvertedIndexBuilder {
             Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
         >,
         total_partitions: Option<u64>,
+        retained_segments_resident_bytes: usize,
     ) -> Result<(Vec<IndexFile>, BTreeSet<u64>)> {
         let num_workers = resolve_num_workers(&self.params);
         let policy = resolve_build_memory_policy(&self.params, num_workers);
@@ -803,8 +845,9 @@ impl InvertedIndexBuilder {
                     .saturating_add(partition.inverted_list.deep_size_of());
                 let this_uniquely_owned =
                     index_exclusively_owned && Arc::strong_count(&partition) == 1;
-                let other_live_resident_bytes =
-                    live_sibling_resident_bytes.saturating_sub(this_resident_bytes);
+                let other_live_resident_bytes = retained_segments_resident_bytes
+                    .max(live_sibling_resident_bytes)
+                    .saturating_sub(this_resident_bytes);
                 let partition = Arc::unwrap_or_clone(partition);
                 let estimated_incoming = estimate_partition_decoded_bytes(&partition);
 
@@ -1877,6 +1920,11 @@ impl InvertedIndexBuilder {
                 } else {
                     (0, 0)
                 };
+                let fst_rebuild_workspace_bytes = if token_set_format == TokenSetFormat::Fst {
+                    FST_BUILDER_WORKSPACE_BYTES
+                } else {
+                    0
+                };
                 let mut token_phase_bytes = existing_token_set
                     .as_ref()
                     .map(|t| {
@@ -1887,6 +1935,7 @@ impl InvertedIndexBuilder {
                         t.estimated_remapped_batch_bytes(token_set_format)
                     })
                     .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4))
+                    .saturating_add(fst_rebuild_workspace_bytes)
                     .saturating_add(token_writer_retained_bytes);
                 let doc_write_phase_bytes =
                     doc_load_chunk_bytes.saturating_add(doc_writer_retained_bytes);
@@ -2572,6 +2621,7 @@ impl InvertedIndexBuilder {
                                 t.estimated_remapped_batch_bytes(token_set_format)
                             })
                             .unwrap_or_else(|| refined_tokens_bytes.saturating_mul(4))
+                            .saturating_add(fst_rebuild_workspace_bytes)
                             .saturating_add(refined_token_writer_retained);
                         let (refined_posting_upload, refined_token_upload, refined_doc_upload) =
                             if need_upload_sizes {
@@ -2741,6 +2791,7 @@ impl InvertedIndexBuilder {
                         tokens_file_bytes = actual_token_bytes;
                         token_phase_bytes = actual_token_bytes
                             .saturating_mul(4)
+                            .saturating_add(fst_rebuild_workspace_bytes)
                             .saturating_add(actual_token_writer_retained);
                     }
 
@@ -3003,11 +3054,7 @@ impl InvertedIndexBuilder {
                                 let token_uncompressed = crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
                                     src_store.as_ref(),
                                     &token_src,
-                                )
-                                .flatten();
-                                let size_known = token_reader.num_rows() == 0
-                                    || token_reader.file_size_bytes().is_some()
-                                    || token_uncompressed.is_some();
+                                );
                                 let active_load_budget = if exclusive_mode {
                                     exclusive_available_budget_bytes
                                 } else {
@@ -3021,6 +3068,10 @@ impl InvertedIndexBuilder {
                                     .saturating_add(scratch_overhead_bytes);
                                 let allowed_for_dict =
                                     active_load_budget.saturating_sub(pre_load_fixed);
+                                let has_reliable_size = token_reader.num_rows() == 0
+                                    || matches!(token_uncompressed, Some(Some(_)))
+                                    || (token_set_format == TokenSetFormat::Fst
+                                        && token_reader.num_rows() == 1);
                                 let dict_budget = DictionaryOpenBudget::new(allowed_for_dict);
                                 match TokenSet::load_with_budget(
                                     token_reader,
@@ -3032,7 +3083,7 @@ impl InvertedIndexBuilder {
                                 {
                                     Ok(tokens) => Arc::new(tokens),
                                     Err(Error::Backpressure { .. })
-                                        if !exclusive_mode && size_known =>
+                                        if !exclusive_mode && has_reliable_size =>
                                     {
                                         return Result::Ok(
                                             PartitionRemapResult::NeedsExclusiveRetry,
@@ -3058,9 +3109,17 @@ impl InvertedIndexBuilder {
                         removed_token_ids.len(),
                         tokens_arc.len(),
                     );
+                    let active_fst_workspace_bytes = if token_set_format == TokenSetFormat::Fst
+                        && !removed_token_ids.is_empty()
+                    {
+                        FST_BUILDER_WORKSPACE_BYTES
+                    } else {
+                        0
+                    };
                     if strict_memory_limit {
                         let actual_token_phase = additional_tokens_bytes
                             .saturating_add(rank_scratch_bytes)
+                            .saturating_add(active_fst_workspace_bytes)
                             .saturating_add(
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
                             )
@@ -3098,6 +3157,7 @@ impl InvertedIndexBuilder {
                             .saturating_add(removed_docs_bytes)
                             .saturating_add(removed_ids_live_bytes)
                             .saturating_add(rank_scratch_bytes)
+                            .saturating_add(active_fst_workspace_bytes)
                             .saturating_add(additional_tokens_bytes)
                             .saturating_add(scratch_overhead_bytes);
                         if build_fixed > active_token_budget {

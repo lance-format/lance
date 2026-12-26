@@ -813,8 +813,7 @@ impl InvertedIndex {
             crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
                 store.as_ref(),
                 TOKENS_FILE,
-            )
-            .flatten();
+            );
         let tokens_fut = lance_core::utils::tokio::spawn(async move {
             let tokenizer = token_reader
                 .schema()
@@ -903,8 +902,7 @@ impl InvertedIndex {
             crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
                 store.as_ref(),
                 TOKENS_FILE,
-            )
-            .flatten();
+            );
         let tokens_fut = lance_core::utils::tokio::spawn(async move {
             let tokenizer = token_reader
                 .schema()

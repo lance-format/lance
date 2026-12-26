@@ -1638,93 +1638,133 @@ struct PostingChunkPlan {
     is_oversized_stage1: bool,
 }
 
-/// Stream-plan `(tok_start, tok_end)` chunks by reading `LENGTH_COL` in
-/// 65,536-row windows (256 KiB RAM) without calling `ensure_metadata_loaded`.
-async fn plan_posting_chunks(
-    reader: &dyn IndexReader,
+/// Incrementally stream `(tok_start, tok_end)` chunk plans by reading
+/// `LENGTH_COL` in 65,536-row windows (<= 256 KiB RAM) without calling
+/// `ensure_metadata_loaded` or collecting a partition-wide `Vec<PostingChunkPlan>`.
+struct PostingChunkPlanner<'a> {
+    reader: &'a dyn IndexReader,
+    total_tokens: usize,
     block_size: usize,
-    with_position: bool,
     max_chunk_tokens: usize,
+    max_children: u64,
+    target_entries: u64,
     target_chunk_bytes: usize,
-) -> Result<Vec<PostingChunkPlan>> {
-    let total_tokens = reader.num_rows();
-    if total_tokens == 0 {
-        return Ok(Vec::new());
-    }
-    let max_chunk_tokens = max_chunk_tokens.max(1);
-    let max_children = POSTING_READ_MAX_LIST_CHILDREN.max(1);
-    // Posting columns average <= ~8 B per posting entry; preserve the exact
-    // normal multi-token chunk boundaries while flagging single-token chunks
-    // whose Stage 1 payload exceeds `target_chunk_bytes`.
-    let target_entries = (target_chunk_bytes / 8).max(block_size) as u64;
-    let block_overhead = if with_position { 36usize } else { 32usize };
-    let token_overhead = if with_position { 20usize } else { 12usize };
+    block_overhead: usize,
+    token_overhead: usize,
+    next_tok: usize,
+    win_start: usize,
+    win_end: usize,
+    win_batch: Option<RecordBatch>,
+}
 
-    let mut chunks = Vec::new();
-    let mut cur_start = 0usize;
-    let mut cur_tokens = 0usize;
-    let mut cur_children = 0u64;
-    let mut cur_entries = 0u64;
-    let mut cur_stage1_bytes = 0usize;
-
-    for win_start in (0..total_tokens).step_by(LENGTH_SCAN_WINDOW_ROWS) {
-        let win_end = (win_start + LENGTH_SCAN_WINDOW_ROWS).min(total_tokens);
-        let batch = reader
-            .read_range(win_start..win_end, Some(&[LENGTH_COL]))
-            .await?;
-        let lengths = batch
-            .column_by_name(LENGTH_COL)
-            .and_then(|c| c.as_primitive_opt::<UInt32Type>())
-            .ok_or_else(|| Error::index("FTS posting file missing UInt32 length column"))?;
-
-        for i in 0..lengths.len() {
-            let tok = win_start + i;
-            let len = lengths.value(i) as u64;
-            let blocks = len.div_ceil(block_size as u64).max(1);
-            // Conservative upper bound on materialized Stage 1 bytes:
-            // posting blocks (<= 8 B/posting for doc_id + freq) plus list/binary
-            // offsets, length column, and (when positional) block-offset column.
-            let tok_stage1_bytes = usize::try_from(len)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(8)
-                .saturating_add(
-                    usize::try_from(blocks)
-                        .unwrap_or(usize::MAX)
-                        .saturating_mul(block_overhead),
-                )
-                .saturating_add(token_overhead);
-            if cur_tokens > 0
-                && (cur_tokens >= max_chunk_tokens
-                    || cur_children.saturating_add(blocks) > max_children
-                    || cur_entries.saturating_add(len) > target_entries)
-            {
-                chunks.push(PostingChunkPlan {
-                    tok_start: cur_start,
-                    tok_end: tok,
-                    est_stage1_bytes: cur_stage1_bytes,
-                    is_oversized_stage1: cur_tokens == 1 && cur_stage1_bytes > target_chunk_bytes,
-                });
-                cur_start = tok;
-                cur_tokens = 0;
-                cur_children = 0;
-                cur_entries = 0;
-                cur_stage1_bytes = 0;
-            }
-            cur_tokens += 1;
-            cur_children = cur_children.saturating_add(blocks);
-            cur_entries = cur_entries.saturating_add(len);
-            cur_stage1_bytes = cur_stage1_bytes.saturating_add(tok_stage1_bytes);
+impl<'a> PostingChunkPlanner<'a> {
+    fn new(
+        reader: &'a dyn IndexReader,
+        block_size: usize,
+        with_position: bool,
+        max_chunk_tokens: usize,
+        target_chunk_bytes: usize,
+    ) -> Self {
+        Self {
+            reader,
+            total_tokens: reader.num_rows(),
+            block_size,
+            max_chunk_tokens: max_chunk_tokens.max(1),
+            max_children: POSTING_READ_MAX_LIST_CHILDREN.max(1),
+            // Posting columns average <= ~8 B per posting entry; preserve the exact
+            // normal multi-token chunk boundaries while flagging single-token chunks
+            // whose Stage 1 payload exceeds `target_chunk_bytes`.
+            target_entries: (target_chunk_bytes / 8).max(block_size) as u64,
+            target_chunk_bytes,
+            block_overhead: if with_position { 36usize } else { 32usize },
+            token_overhead: if with_position { 20usize } else { 12usize },
+            next_tok: 0,
+            win_start: 0,
+            win_end: 0,
+            win_batch: None,
         }
     }
-    if cur_tokens > 0 {
-        chunks.push(PostingChunkPlan {
+
+    async fn next_chunk(&mut self) -> Result<Option<PostingChunkPlan>> {
+        if self.next_tok >= self.total_tokens {
+            self.win_batch = None;
+            return Ok(None);
+        }
+        let cur_start = self.next_tok;
+        let mut cur_tokens = 0usize;
+        let mut cur_children = 0u64;
+        let mut cur_entries = 0u64;
+        let mut cur_stage1_bytes = 0usize;
+
+        while self.next_tok < self.total_tokens {
+            if self.win_batch.is_none() || self.next_tok >= self.win_end {
+                // Drop the previous 65,536-row length window before loading the next.
+                self.win_batch = None;
+                let win_start = (self.next_tok / LENGTH_SCAN_WINDOW_ROWS) * LENGTH_SCAN_WINDOW_ROWS;
+                let win_end = (win_start + LENGTH_SCAN_WINDOW_ROWS).min(self.total_tokens);
+                let batch = self
+                    .reader
+                    .read_range(win_start..win_end, Some(&[LENGTH_COL]))
+                    .await?;
+                self.win_start = win_start;
+                self.win_end = win_end;
+                self.win_batch = Some(batch);
+            }
+            let lengths = self
+                .win_batch
+                .as_ref()
+                .expect("window batch loaded above")
+                .column_by_name(LENGTH_COL)
+                .and_then(|c| c.as_primitive_opt::<UInt32Type>())
+                .ok_or_else(|| Error::index("FTS posting file missing UInt32 length column"))?;
+
+            for tok in self.next_tok..self.win_end {
+                let len = lengths.value(tok - self.win_start) as u64;
+                let blocks = len.div_ceil(self.block_size as u64).max(1);
+                // Conservative upper bound on materialized Stage 1 bytes:
+                // posting blocks (<= 8 B/posting for doc_id + freq) plus list/binary
+                // offsets, length column, and (when positional) block-offset column.
+                let tok_stage1_bytes = usize::try_from(len)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(8)
+                    .saturating_add(
+                        usize::try_from(blocks)
+                            .unwrap_or(usize::MAX)
+                            .saturating_mul(self.block_overhead),
+                    )
+                    .saturating_add(self.token_overhead);
+                if cur_tokens > 0
+                    && (cur_tokens >= self.max_chunk_tokens
+                        || cur_children.saturating_add(blocks) > self.max_children
+                        || cur_entries.saturating_add(len) > self.target_entries)
+                {
+                    self.next_tok = tok;
+                    return Ok(Some(PostingChunkPlan {
+                        tok_start: cur_start,
+                        tok_end: tok,
+                        est_stage1_bytes: cur_stage1_bytes,
+                        is_oversized_stage1: cur_tokens == 1
+                            && cur_stage1_bytes > self.target_chunk_bytes,
+                    }));
+                }
+                cur_tokens += 1;
+                cur_children = cur_children.saturating_add(blocks);
+                cur_entries = cur_entries.saturating_add(len);
+                cur_stage1_bytes = cur_stage1_bytes.saturating_add(tok_stage1_bytes);
+                self.next_tok = tok + 1;
+            }
+            if self.next_tok >= self.win_end {
+                self.win_batch = None;
+            }
+        }
+        self.win_batch = None;
+        Ok(Some(PostingChunkPlan {
             tok_start: cur_start,
-            tok_end: total_tokens,
+            tok_end: self.total_tokens,
             est_stage1_bytes: cur_stage1_bytes,
-            is_oversized_stage1: cur_tokens == 1 && cur_stage1_bytes > target_chunk_bytes,
-        });
+            is_oversized_stage1: cur_tokens == 1 && cur_stage1_bytes > self.target_chunk_bytes,
+        }))
     }
-    Ok(chunks)
 }
 
 async fn send_batch_to_writer(
@@ -1816,14 +1856,13 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
     );
     let has_impacts = schema.field_with_name(IMPACT_COL).is_ok();
     let raw_reader = posting_reader.reader.get().await?.clone();
-    let chunks = plan_posting_chunks(
+    let mut chunk_planner = PostingChunkPlanner::new(
         raw_reader.as_ref(),
         block_size,
         with_position,
         config.max_chunk_tokens,
         config.target_chunk_bytes,
-    )
-    .await?;
+    );
 
     let mut writer = dest_store
         .new_index_file(posting_path, schema.clone())
@@ -1921,7 +1960,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
         let mut tmp_doc_ids = Vec::with_capacity(block_size);
         let mut tmp_freqs = Vec::with_capacity(block_size);
 
-        for chunk in chunks {
+        while let Some(chunk) = chunk_planner.next_chunk().await? {
             let tok_start = chunk.tok_start;
             let tok_end = chunk.tok_end;
 

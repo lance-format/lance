@@ -2069,6 +2069,11 @@ impl InvertedPartition {
             && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
             && self.inverted_list.block_size() == block_size;
         let tokens_resident_bytes = self.tokens.deep_size_of();
+        let retained_tokens_after_drop = if Arc::strong_count(&self.tokens) > 1 {
+            tokens_resident_bytes
+        } else {
+            0
+        };
         let posting_reader_resident_bytes = self.inverted_list.deep_size_of();
         let retained_reader_after_drop = if Arc::strong_count(&self.inverted_list) > 1 {
             posting_reader_resident_bytes
@@ -2272,18 +2277,42 @@ impl InvertedPartition {
                 );
                 (token_upload, doc_upload)
             } else {
-                (0, 0)
+                // Local writer buffers (`256 KiB` BufWriter + `min(file_size, 2 MiB)`
+                // Tokio copy buffer) are still resident during posting, token, and
+                // document writes.
+                posting_upload_bound =
+                    crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                        dest_store,
+                        posting_size,
+                    );
+                let token_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    token_size.or(Some(tokens_resident_bytes as u64)),
+                );
+                let doc_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    Some((docs.len() as u64).saturating_mul(doc_row_bytes as u64)),
+                );
+                (token_upload, doc_upload)
             };
             let remapped_token_batch_bytes = self
                 .tokens
                 .estimated_remapped_batch_bytes(self.token_set_format);
+            let fst_rebuild_workspace_bytes =
+                if self.token_set_format == TokenSetFormat::Fst && old_data_filter.is_some() {
+                    FST_BUILDER_WORKSPACE_BYTES
+                } else {
+                    0
+                };
             let token_phase_peak = docs_resident_bytes
                 .saturating_add(tokens_resident_bytes)
                 .saturating_add(retained_reader_after_drop)
+                .saturating_add(fst_rebuild_workspace_bytes)
                 .saturating_add(remapped_token_batch_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(token_upload_bound);
             let doc_phase_peak = docs_resident_bytes
+                .saturating_add(retained_tokens_after_drop)
                 .saturating_add(retained_reader_after_drop)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(doc_upload_bound);
@@ -2595,11 +2624,18 @@ impl InvertedPartition {
                 .saturating_mul(std::mem::size_of::<u32>());
             let rank_scratch_bytes =
                 TokenSet::remapped_rank_scratch_bytes(removed_token_ids.len(), tokens.len());
+            let fst_workspace_bytes =
+                if token_set_format == TokenSetFormat::Fst && !removed_token_ids.is_empty() {
+                    FST_BUILDER_WORKSPACE_BYTES
+                } else {
+                    0
+                };
             let build_fixed = docs_resident_bytes
                 .saturating_add(tokens_resident_bytes)
                 .saturating_add(retained_reader_after_drop)
                 .saturating_add(removed_ids_bytes)
-                .saturating_add(rank_scratch_bytes);
+                .saturating_add(rank_scratch_bytes)
+                .saturating_add(fst_workspace_bytes);
             if build_fixed > raw_budget {
                 return Err(Error::backpressure(format!(
                     "FTS filtered rewrite for partition {} token rebuild working set requires \
@@ -2630,6 +2666,8 @@ impl InvertedPartition {
                     Some((actual_batch_bytes as u64).saturating_add(4096)),
                 );
             let actual_token_write_peak = docs_resident_bytes
+                .saturating_add(retained_tokens_after_drop)
+                .saturating_add(retained_reader_after_drop)
                 .saturating_add(actual_batch_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(actual_token_upload_bound);
