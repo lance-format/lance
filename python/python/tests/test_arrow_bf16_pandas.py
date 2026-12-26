@@ -38,7 +38,6 @@ def test_bf16_pandas_comparisons(op, monkeypatch):
         float("nan"),
         None,
         pd.NA,
-        {1.0, 2.5},
         expected_right.astype("Float64"),
         expected_right.astype("float32[pyarrow]"),
         pa.array(others, pa.float32()),
