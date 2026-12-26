@@ -2536,7 +2536,7 @@ impl InvertedIndexBuilder {
     /// sequentially keeps remap sequential. Sizing is best-effort: a layout it
     /// cannot measure remaps one at a time.
     #[cfg(test)]
-    async fn remap_concurrency(
+    pub(super) async fn remap_concurrency(
         &self,
         src_store: &Arc<dyn IndexStore>,
         policy: &FtsBuildMemoryPolicy,

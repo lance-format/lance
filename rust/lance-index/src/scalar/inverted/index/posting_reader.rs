@@ -176,7 +176,7 @@ impl PostingReader {
         }
     }
 
-    pub(in crate::scalar::inverted) fn file_size_bytes(&self) -> Option<u64> {
+    pub(super) fn file_size_bytes(&self) -> Option<u64> {
         match self {
             Self::Opened { reader, .. } => reader.file_size_bytes(),
             Self::Deferred { metadata, .. } => metadata.file_size,
@@ -328,6 +328,10 @@ impl DeepSizeOf for PostingListReader {
 }
 
 impl PostingListReader {
+    pub(in crate::scalar::inverted) fn file_size_bytes(&self) -> Option<u64> {
+        self.reader.file_size_bytes()
+    }
+
     /// Peak transient bytes allocated for `modern_doc_id_validations` while
     /// constructing a modern `PostingListReader` with `num_rows` tokens.
     pub(crate) fn validation_roster_peak_bytes(num_rows: usize) -> usize {
