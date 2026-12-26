@@ -270,11 +270,11 @@ fn resolve_segment_target(
     };
     let lookup_column = resolved_fts_field
         .as_ref()
-        .map(|resolved| resolved.root_column.as_str())
-        .unwrap_or(column_input);
+        .map(|resolved| format_field_path(&[&resolved.root_column]))
+        .unwrap_or_else(|| column_input.to_string());
     // Use case-insensitive lookup for both simple and nested paths.
     // resolve_case_insensitive tries exact match first, then falls back to case-insensitive.
-    let Some(field_path) = schema.resolve_case_insensitive(lookup_column) else {
+    let Some(field_path) = schema.resolve_case_insensitive(&lookup_column) else {
         return Err(Error::index(format!(
             "CreateIndex: column '{column_input}' does not exist"
         )));
@@ -1646,6 +1646,7 @@ mod tests {
         DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount, copy_test_data_to_tmp,
     };
     use arrow::datatypes::{Float32Type, Int32Type, Int64Type};
+    use arrow_array::builder::{ListBuilder, StringBuilder};
     use arrow_array::cast::AsArray;
     use arrow_array::{
         Array, FixedSizeListArray, ListArray, RecordBatchIterator, RecordBatchReader,
@@ -2211,6 +2212,92 @@ mod tests {
             assert!(plan.contains("ScalarIndexQuery"), "{plan}");
             let batch = scan.try_into_batch().await.unwrap();
             assert_eq!(batch.num_rows(), expected, "{path} {filter}");
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_index_next_to_column_named_like_its_quoted_path(
+        #[values(IndexType::BTree, IndexType::Bitmap)] index_type: IndexType,
+        #[values(("a", "`a`"), ("`a`", "a"))] (indexed, other): (&str, &str),
+    ) {
+        // `a` in backticks can mean the column `a`, or be the whole name of
+        // another column. The index must hold the values of the right one.
+        let batch = RecordBatch::try_from_iter([
+            (
+                indexed,
+                Arc::new(Int32Array::from(vec![3, 1, 4, 2])) as arrow_array::ArrayRef,
+            ),
+            (other, Arc::new(Int32Array::from(vec![101, 104, 102, 103]))),
+        ])
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let path = format_field_path(&[indexed]);
+        let params = ScalarIndexParams::default();
+        dataset
+            .create_index(&[path.as_str()], index_type, None, &params, false)
+            .await
+            .unwrap();
+
+        let mut scan = dataset.scan();
+        scan.filter(&format!("{path} = 2")).unwrap();
+        let plan = scan.explain_plan(true).await.unwrap();
+        assert!(plan.contains("ScalarIndexQuery"), "{plan}");
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+
+        dataset.delete(&format!("{path} >= 100")).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
+    }
+
+    #[rstest]
+    #[case("tags", "`tags`")]
+    #[case("`tags`", "tags")]
+    #[case("t`ags", "tags")]
+    #[tokio::test]
+    async fn test_fts_index_on_list_next_to_similar_name(
+        #[case] indexed: &str,
+        #[case] other: &str,
+    ) {
+        let list = |word: &str| {
+            let mut builder = ListBuilder::new(StringBuilder::new());
+            builder.append_value([Some(word), Some("both")]);
+            Arc::new(builder.finish()) as arrow_array::ArrayRef
+        };
+        let batch =
+            RecordBatch::try_from_iter([(other, list("wrong")), (indexed, list("right"))]).unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let path = format_field_path(&[indexed]);
+        let params = InvertedIndexParams::default();
+        dataset
+            .create_index(&[path.as_str()], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+
+        for (word, expected) in [("right", 1), ("wrong", 0)] {
+            let query = FullTextSearchQuery::new(word.to_string())
+                .with_column(path.clone())
+                .unwrap();
+            let mut scan = dataset.scan();
+            scan.full_text_search(query).unwrap();
+            let batch = scan.try_into_batch().await.unwrap();
+            assert_eq!(batch.num_rows(), expected, "{path} {word}");
         }
     }
 
