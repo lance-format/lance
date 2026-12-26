@@ -19,6 +19,7 @@ from lance.util import validate_vector_index  # noqa: E402
 from lance.vector import (  # noqa: E402
     compute_partitions,
     one_pass_assign_ivf_pq_on_accelerator,
+    one_pass_train_ivf_pq_on_accelerator,
     train_ivf_centroids_on_accelerator,
 )
 
@@ -478,6 +479,89 @@ def test_kmeans_random_init_skips_non_finite_rows():
     all_bad = torch.tensor([[float("nan"), 1.0], [float("inf"), 0.0]])
     with pytest.raises(ValueError, match="no finite vectors"):
         KMeans(2, seed=0, max_iters=2, device="cpu").fit(all_bad)
+
+
+@pytest.mark.parametrize("rows", [12, 40])
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_kmeans_fit_skips_infinite_rows(metric, rows):
+    # Torch computes the L2 distances of small and large batches differently.
+    clean = torch.from_numpy(
+        np.random.default_rng(0).standard_normal((rows, 4)).astype(np.float32)
+    )
+    bad = clean[:3].clone()
+    bad[0, 1] = float("inf")
+    bad[1, 2] = float("-inf")
+    bad[2] = torch.tensor([float("inf"), float("-inf"), 0.0, float("nan")])
+
+    def fit(data):
+        model = KMeans(
+            2, metric=metric, centroids=clean[:2].clone(), max_iters=5, device="cpu"
+        )
+        model.fit(data)
+        return model
+
+    expected = fit(clean)
+    actual = fit(torch.cat([bad, clean]))
+    torch.testing.assert_close(actual.centroids, expected.centroids)
+    assert actual.total_distance == pytest.approx(expected.total_distance)
+
+
+def test_kmeans_fit_keeps_finite_rows_with_infinite_distance():
+    # The squared distance does not fit in float16, but the row is valid.
+    data = torch.tensor([[1000.0, 0.0], [1004.0, 0.0]], dtype=torch.float16)
+    centroids = torch.zeros((1, 2), dtype=torch.float16)
+    model = KMeans(1, centroids=centroids, max_iters=1, device="cpu")
+
+    model.fit(data)
+    assert model.centroids.tolist() == [[1002.0, 0.0]]
+
+
+@pytest.mark.parametrize("accelerator", [None, torch.device("cpu")])
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_ivf_pq_leaves_out_infinite_rows(tmp_path: Path, metric, accelerator):
+    values = np.random.default_rng(0).standard_normal((300, 4)).astype(np.float32)
+    values[:5, 0] = np.inf
+    values[5:10, 0] = -np.inf
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 4)
+    ds = lance.write_dataset(
+        pa.table({"id": range(300), "vector": vectors}), tmp_path / "source"
+    )
+    if accelerator is not None:
+        ivf_centroids, _, pq_codebook, _ = one_pass_train_ivf_pq_on_accelerator(
+            ds, "vector", 2, metric, accelerator, num_sub_vectors=2
+        )
+        assert np.isfinite(ivf_centroids).all()
+        assert np.isfinite(pq_codebook).all()
+
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        metric=metric,
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=accelerator,
+    )
+    hits = ds.to_table(
+        nearest={"column": "vector", "q": values[10], "k": 300, "nprobes": 2},
+        columns=["id"],
+    )
+    assert sorted(hits["id"].to_pylist()) == list(range(10, 300))
+
+
+@pytest.mark.parametrize("value", [np.inf, np.nan])
+def test_ivf_pq_assignment_skips_batch_without_finite_rows(tmp_path: Path, value):
+    values = np.ones((24, 4), dtype=np.float32)
+    values[8:16, 0] = value
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 4)
+    ds = lance.write_dataset(pa.table({"vector": vectors}), tmp_path / "source")
+    ivf = KMeans(1, metric="dot", centroids=torch.ones(1, 4), device="cpu")
+    pq = [KMeans(1, centroids=torch.ones(1, 2), device="cpu")] * 2
+
+    uri, _ = one_pass_assign_ivf_pq_on_accelerator(
+        ds, "vector", "dot", "cpu", ivf, pq, tmp_path / "codes", batch_size=8
+    )
+    row_ids = lance.dataset(uri).to_table()["row_id"].to_pylist()
+    assert sorted(row_ids) == [*range(8), *range(16, 24)]
 
 
 @pytest.mark.gpu

@@ -568,8 +568,9 @@ def compute_partitions(
                 # this is expected to be true, so just assert
                 assert vecs.shape[0] == ids.shape[0]
 
-                # Ignore any invalid vectors.
-                mask_gpu = partitions.isfinite() & (partitions >= 0)
+                # Ignore any invalid vectors. Like the CPU build, leave out rows
+                # with infinite values, which can still get a partition here.
+                mask_gpu = (partitions >= 0) & vecs.isfinite().all(dim=1)
                 mask = mask_gpu.cpu()
                 ids = ids[mask]
                 partitions = partitions[mask_gpu]
@@ -793,8 +794,11 @@ def one_pass_assign_ivf_pq_on_accelerator(
                 # this is expected to be true, so just assert
                 assert vecs.shape[0] == ids.shape[0]
 
-                # Ignore any invalid vectors.
-                mask_gpu = partitions.isfinite() & (partitions >= 0)
+                # Ignore any invalid vectors. Like the CPU build, leave out rows
+                # with infinite values, which can still get a partition here.
+                mask_gpu = (partitions >= 0) & vecs.isfinite().all(dim=1)
+                if not mask_gpu.any():
+                    continue
                 ids = ids.to(ivf_kmeans.device)[mask_gpu].cpu().reshape(-1)
                 partitions = partitions[mask_gpu].cpu()
                 vecs = vecs[mask_gpu]
