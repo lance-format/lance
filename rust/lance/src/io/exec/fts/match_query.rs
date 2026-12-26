@@ -18,6 +18,7 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning
 use futures::StreamExt;
 use futures::stream::{self};
 use lance_core::{Error, Result, utils::tracing::StreamTracingExt};
+use lance_datafusion::utils::ExecutionPlanMetricsSetExt;
 use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
@@ -26,7 +27,9 @@ use crate::dataset::rowids::DomainMask;
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
 use lance_index::prefilter::PreFilter;
-use lance_index::scalar::inverted::query::{FtsSearchParams, MatchQuery, try_collect_query_tokens};
+use lance_index::scalar::inverted::query::{
+    FtsSearchParams, FtsStableRowIdResolver, MatchQuery, try_collect_query_tokens,
+};
 use lance_index::scalar::inverted::{
     DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, MemBM25Scorer, PreparedBm25Query,
     fts_schema,
@@ -949,21 +952,75 @@ impl ExecutionPlan for MatchQueryExec {
                     .await
                     .map_err(native_search_error)?
                 } else {
+                    let bounded_address_retry = completing_ties
+                        && address_domain
+                        && requested_limit.is_some()
+                        && document_granularity == DocumentGranularity::Row
+                        && query.boost == 1.0
+                        && prepared.params.wand_factor == 1.0
+                        && !prepared.params.expands_vocabulary()
+                        && indices.iter().all(|index| !index.is_legacy());
                     let mut documents = search_with_tie_completion(
-                        prepared,
+                        prepared.clone(),
                         completing_ties,
                         query.boost,
                         memory.as_deref(),
-                        |prepared| {
-                            search_prepared_segments(
-                                &indices,
-                                prepared,
-                                pre_filter.clone(),
-                                metrics.clone(),
-                                None,
-                                unordered_results,
-                                memory.clone(),
-                            )
+                        |search| {
+                            let indices = &indices;
+                            let pre_filter = pre_filter.clone();
+                            let metrics = metrics.clone();
+                            let memory = memory.clone();
+                            let original = prepared.clone();
+                            let pool = context.memory_pool().clone();
+                            let metrics_set = &metrics_set;
+                            async move {
+                                if bounded_address_retry && search.params.limit.is_none() {
+                                    // The widened attempt still had a tie at its limit.
+                                    // Query-open projects the current physical addresses, so
+                                    // select the exact top K using those addresses as rank keys.
+                                    metrics_set
+                                        .new_count("fts_bounded_address_retries", partition)
+                                        .add(1);
+                                    let fallback_count = metrics_set.new_count(
+                                        "fts_bounded_address_retry_fallbacks",
+                                        partition,
+                                    );
+                                    match search_prepared_segments_with_stable_row_ids(
+                                        indices,
+                                        original,
+                                        pre_filter.clone(),
+                                        metrics.clone(),
+                                        1.0,
+                                        FtsStableRowIdResolver::StoredIds,
+                                        pool,
+                                        memory.clone(),
+                                    )
+                                    .await
+                                    {
+                                        Err(Error::External { source })
+                                            if matches!(
+                                                source.downcast_ref::<DataFusionError>(),
+                                                Some(DataFusionError::ResourcesExhausted(_))
+                                            ) =>
+                                        {
+                                            // The exact heap needs a resident address projection.
+                                            // The original search can read addresses sparsely.
+                                            fallback_count.add(1);
+                                        }
+                                        result => return result,
+                                    }
+                                }
+                                search_prepared_segments(
+                                    indices,
+                                    search,
+                                    pre_filter,
+                                    metrics,
+                                    None,
+                                    unordered_results,
+                                    memory,
+                                )
+                                .await
+                            }
                         },
                         |document| document,
                     )
