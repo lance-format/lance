@@ -2336,7 +2336,7 @@ async fn test_the_index_probe_pays_by_keys_segments_and_covered_rows() {
     let id = base.schema().field("id").unwrap().id;
     let mut keys = BatchKeys::new(&base, &[id]).unwrap();
     for key in 0..100u32 {
-        keys.keys.insert(key.to_be_bytes().into());
+        keys.keys.insert(key.to_be_bytes().into(), 0);
     }
     // 100 four-byte keys: a lookup per segment costs 3,300, a scan 20 per row.
     assert!(index_probe_pays(&keys, 1, 1_000));
@@ -3338,6 +3338,9 @@ async fn test_a_retried_task_pass_falls_back_to_the_committer() {
     );
     assert_eq!(stats.attempts, 2);
     assert!(stats.committer_fallback);
+    // Only the appended fragment's vector is written again.
+    assert_eq!(stats.rejoined_fragments, 1);
+    assert_eq!(stats.dv_rewritten_fragments, 1);
     assert_eq!(stats.deleted_base_rows, 2);
     assert_eq!(
         fixture.rows().await,
@@ -3608,5 +3611,478 @@ fn test_base64_round_trips() {
     assert_eq!(base64_text::decode("TWE="), Some(b"Ma".to_vec()));
     for invalid in ["TWE", "TW=u", "T===", "TWE=TWFu", "TW!u"] {
         assert_eq!(base64_text::decode(invalid), None, "{invalid}");
+    }
+}
+
+/// The passes of a round over `shards`, each with its SSTables.
+fn round_passes(
+    fixture: &Fixture,
+    base: Arc<Dataset>,
+    shards: &[(Uuid, Vec<SsTable>)],
+) -> Vec<CompactSsTablesByReference> {
+    shards
+        .iter()
+        .map(|(shard_id, sstables)| {
+            CompactSsTablesByReference::new(
+                base.clone(),
+                &fixture.dir_id,
+                *shard_id,
+                sstables.clone(),
+            )
+            .split_rows(30)
+        })
+        .collect()
+}
+
+async fn plan_round(
+    fixture: &Fixture,
+    shards: &[(Uuid, Vec<SsTable>)],
+) -> ByReferenceCompactionPlan {
+    plan_compaction_round(round_passes(fixture, fixture.base().await, shards))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Plan, run and commit a round over `shards` as a coordinator does.
+async fn compact_round(
+    fixture: &Fixture,
+    shards: &[(Uuid, Vec<SsTable>)],
+) -> CompactByReferenceStats {
+    let plan = plan_round(fixture, shards).await;
+    let results = run_as_json(fixture, &plan).await;
+    plan.register_bases(fixture.base().await.as_ref())
+        .await
+        .unwrap();
+    committed(
+        commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap(),
+    )
+}
+
+/// The offsets each of the base fragments `ids` deletes.
+async fn deleted_offsets(base: &Dataset, ids: &[usize]) -> Vec<Vec<u32>> {
+    let mut deleted = Vec::new();
+    for id in ids {
+        let vector = base
+            .get_fragment(*id)
+            .unwrap()
+            .get_deletion_vector()
+            .await
+            .unwrap();
+        deleted.push(
+            vector
+                .map(|vector| RoaringBitmap::from(vector.as_ref()).iter().collect())
+                .unwrap_or_default(),
+        );
+    }
+    deleted
+}
+
+/// The watermark of each of `shards`.
+async fn watermarks(base: &Dataset, dir_id: &str, shards: &[Uuid]) -> Vec<Option<u64>> {
+    let details = mem_wal_details(base, dir_id).await.unwrap();
+    shards
+        .iter()
+        .map(|shard| compacted_generation(&details, shard))
+        .collect()
+}
+
+/// A round of one shard adopts, deletes and indexes what a pass does.
+#[rstest::rstest]
+#[case::inserts_only(Batch::InsertsOnly)]
+#[case::upserts_and_tombstones(Batch::UpsertsAndTombstones)]
+#[case::superseded_by_a_newer_generation(Batch::SupersededByANewerGeneration)]
+#[case::removes_a_base_fragment(Batch::RemovesABaseFragment)]
+#[tokio::test]
+async fn test_a_round_of_one_shard_matches_a_pass(#[case] batch: Batch) {
+    let mut outcomes = Vec::new();
+    for round in [false, true] {
+        let (fixture, generations) = equivalence_case(batch).await;
+        let mut sstables = Vec::new();
+        for (index, rows) in generations.iter().enumerate() {
+            sstables.push(fixture.recorded_sstable(index as u64 + 1, rows).await);
+        }
+        let stats = if round {
+            compact_round(&fixture, &[(fixture.shard_id, sstables)]).await
+        } else {
+            compact_with(
+                &fixture,
+                fixture.shard_id,
+                sstables,
+                ByReferenceCommitWork::Tasks,
+            )
+            .await
+        };
+        assert_eq!(stats.attempts, 1);
+        assert_eq!(
+            stats.compacted_sstables,
+            vec![CompactedSsTable::new(
+                fixture.shard_id,
+                generations.len() as u64
+            )]
+        );
+        let base = fixture.base().await;
+        let rows = fixture.rows().await;
+        let names: Vec<String> = rows.iter().filter_map(|(_, name)| name.clone()).collect();
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        assert_lookups(&base, &rows, &ids, &names).await;
+        outcomes.push((
+            rows,
+            (
+                stats.batch_keys,
+                stats.adopted_fragments,
+                stats.adopted_rows,
+                stats.deleted_base_rows,
+                stats.deleted_sstable_rows,
+                stats.adopted_index_segments,
+            ),
+        ));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// Two generations of each of four shards whose keys interleave in every
+/// base fragment: upserts, tombstones, inserts, and rows a newer generation
+/// supersedes.
+async fn interleaved_shards(fixture: &Fixture) -> Vec<(Uuid, Vec<SsTable>)> {
+    let base = fixture.base().await;
+    let mut shards = Vec::new();
+    for s in 0..4i32 {
+        let shard = if s == 0 {
+            fixture.shard_id
+        } else {
+            Uuid::new_v4()
+        };
+        let gen1: Vec<(i32, Option<String>)> = vec![
+            (s + 4, Some(format!("s{s}g1_{}", s + 4))),
+            (s + 12, None),
+            (s + 28, Some(format!("s{s}g1_{}", s + 28))),
+            (s + 52, Some(format!("s{s}g1_{}", s + 52))),
+            (s + 76, Some(format!("s{s}g1_{}", s + 76))),
+            (200 + s, Some(format!("s{s}g1_{}", 200 + s))),
+        ];
+        let gen2: Vec<(i32, Option<String>)> = vec![
+            (s + 4, Some(format!("s{s}g2_{}", s + 4))),
+            (s + 28, None),
+            (204 + s, Some(format!("s{s}g2_{}", 204 + s))),
+        ];
+        let mut sstables = Vec::new();
+        for (generation, rows) in [gen1, gen2].iter().enumerate() {
+            let rows: Vec<(i32, Option<&str>)> = rows
+                .iter()
+                .map(|(id, name)| (*id, name.as_deref()))
+                .collect();
+            sstables.push(flush_recorded(&base, shard, generation as u64 + 1, ops(&rows)).await);
+        }
+        shards.push((shard, sstables));
+    }
+    shards
+}
+
+/// A round of four shards and four passes, one per shard, leave the same
+/// table: the same rows, base deletion vectors, watermarks and lookups. The
+/// round scans the base once, commits once, and adopts every shard's index
+/// segments in one commit, which a merge of the segments then consolidates.
+#[tokio::test]
+async fn test_a_round_matches_sequential_passes() {
+    let mut outcomes = Vec::new();
+    for round in [false, true] {
+        let params = WriteParams {
+            max_rows_per_file: 25,
+            ..Default::default()
+        };
+        let fixture = Fixture::new_with(&(1..=100).collect::<Vec<_>>(), Some(params)).await;
+        fixture.index_names().await;
+        let shards = interleaved_shards(&fixture).await;
+        let shard_ids: Vec<Uuid> = shards.iter().map(|(shard, _)| *shard).collect();
+        if round {
+            let before = fixture.base().await.manifest().version;
+            let stats = compact_round(&fixture, &shards).await;
+            assert_eq!(stats.attempts, 1);
+            assert!(!stats.committer_fallback);
+            assert!(stats.dropped_shards.is_empty());
+            assert_eq!(stats.compacted_sstables.len(), 4);
+            assert_eq!(stats.batch_sstables, 8);
+            assert_eq!(stats.adopted_fragments, 8);
+            assert_eq!(stats.scanned_base_rows, 100);
+            assert_eq!(stats.adopted_index_segments, 8);
+            assert_eq!(stats.index_adoption.adopted, 1);
+            // Bases, the update, and the adoption.
+            assert_eq!(stats.index_version, Some(before + 3));
+        } else {
+            for (shard, sstables) in &shards {
+                compact_with(
+                    &fixture,
+                    *shard,
+                    sstables.clone(),
+                    ByReferenceCommitWork::Tasks,
+                )
+                .await;
+            }
+        }
+        let base = fixture.base().await;
+        let rows = fixture.rows().await;
+        assert_eq!(rows.len(), 100 - 8 + 8);
+        let names: Vec<String> = rows.iter().filter_map(|(_, name)| name.clone()).collect();
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        assert_lookups(&base, &rows, &ids, &names).await;
+        if round {
+            let mut merged = (*base).clone();
+            let segments = merged.load_indices_by_name("name_idx").await.unwrap();
+            assert_eq!(segments.len(), 9);
+            let consolidated = merged
+                .merge_existing_index_segments(segments.clone())
+                .await
+                .unwrap();
+            let transaction = Transaction::new(
+                merged.manifest().version,
+                Operation::CreateIndex {
+                    new_indices: vec![consolidated],
+                    removed_indices: segments,
+                },
+                None,
+            );
+            merged = CommitBuilder::new(Arc::new(merged.clone()))
+                .execute(transaction)
+                .await
+                .unwrap();
+            let segments = merged.load_indices_by_name("name_idx").await.unwrap();
+            assert_eq!(segments.len(), 1);
+            assert!(segments[0].local_fragment_aliases.is_empty());
+            assert_lookups(&merged, &rows, &ids, &names).await;
+        }
+        outcomes.push((
+            rows,
+            deleted_offsets(&base, &[0, 1, 2, 3]).await,
+            watermarks(&base, &fixture.dir_id, &shard_ids).await,
+        ));
+    }
+    assert_eq!(outcomes[0].2, vec![Some(2); 4]);
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// Two shards holding one key break the MemWAL's sharding: the tasks refuse
+/// the round, and nothing is committed.
+#[tokio::test]
+async fn test_a_key_in_two_shards_fails_the_round() {
+    let fixture = Fixture::new(&(1..=10).collect::<Vec<_>>()).await;
+    let other = Uuid::new_v4();
+    let base = fixture.base().await;
+    let gen_a = flush_recorded(&base, fixture.shard_id, 1, ops(&[(5, Some("a_5"))])).await;
+    let gen_b = flush_recorded(&base, other, 1, ops(&[(5, Some("b_5"))])).await;
+    let plan = plan_round(
+        &fixture,
+        &[(fixture.shard_id, vec![gen_a]), (other, vec![gen_b])],
+    )
+    .await;
+    let before = fixture.base().await.manifest().version;
+    let worker = fixture.base().await;
+    for task in plan.tasks() {
+        let error = task.execute(&worker).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    }
+    assert_eq!(fixture.base().await.manifest().version, before);
+}
+
+/// A round writes one deletion vector per base fragment, holding every
+/// shard's deletions, and two rounds over disjoint shards commit
+/// concurrently: the later one rebases onto the earlier one's vectors.
+#[tokio::test]
+async fn test_rounds_over_disjoint_shards_share_fragments() {
+    let fixture = Fixture::new(&(1..=12).collect::<Vec<_>>()).await;
+    let base = fixture.base().await;
+    let shard_ids = [
+        fixture.shard_id,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let mut shards = Vec::new();
+    for (s, shard) in shard_ids.iter().enumerate() {
+        let id = s as i32 + 1;
+        let rows = [(id, Some(format!("s{s}_{id}"))), (id + 4, None)];
+        let rows: Vec<(i32, Option<&str>)> = rows
+            .iter()
+            .map(|(id, name)| (*id, name.as_deref()))
+            .collect();
+        shards.push((
+            *shard,
+            vec![flush_recorded(&base, *shard, 1, ops(&rows)).await],
+        ));
+    }
+    let first = plan_round(&fixture, &shards[..2]).await;
+    let second = plan_round(&fixture, &shards[2..]).await;
+    let first_results = run_as_json(&fixture, &first).await;
+    let second_results = run_as_json(&fixture, &second).await;
+    for (plan, results) in [(second, second_results), (first, first_results)] {
+        let stats = committed(
+            commit_compaction_by_reference(fixture.base().await, plan, results)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(stats.attempts, 1);
+        assert!(!stats.committer_fallback);
+        assert_eq!(stats.compacted_sstables.len(), 2);
+        assert_eq!(stats.deleted_base_rows, 4);
+    }
+    let base = fixture.base().await;
+    assert_eq!(
+        deleted_offsets(&base, &[0]).await,
+        vec![(0..8).collect::<Vec<u32>>()]
+    );
+    assert_eq!(
+        fixture.rows().await,
+        named(&[
+            (1, "s0_1"),
+            (2, "s1_2"),
+            (3, "s2_3"),
+            (4, "s3_4"),
+            (9, "base_9"),
+            (10, "base_10"),
+            (11, "base_11"),
+            (12, "base_12"),
+        ])
+    );
+    assert_eq!(
+        watermarks(&base, &fixture.dir_id, &shard_ids).await,
+        vec![Some(1); 4]
+    );
+}
+
+/// A round retried after a concurrent append and delete joins only the
+/// appended fragment again and writes only the vectors that changed: the
+/// appended fragment's and the one the delete changed. The tasks' vectors of
+/// the other fragments are kept.
+#[tokio::test]
+async fn test_a_retried_round_rewrites_only_the_vectors_that_changed() {
+    let params = WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    };
+    let fixture = Fixture::new_with(&(1..=8).collect::<Vec<_>>(), Some(params)).await;
+    let other = Uuid::new_v4();
+    let base = fixture.base().await;
+    let gen_a = flush_recorded(
+        &base,
+        fixture.shard_id,
+        1,
+        ops(&[(2, Some("a_2")), (7, Some("a_7"))]),
+    )
+    .await;
+    let gen_b = flush_recorded(&base, other, 1, ops(&[(4, Some("b_4"))])).await;
+    let plan = plan_round(
+        &fixture,
+        &[(fixture.shard_id, vec![gen_a]), (other, vec![gen_b])],
+    )
+    .await;
+    let results = run_as_json(&fixture, &plan).await;
+    let mut base = (*fixture.base().await).clone();
+    base.delete("id = 8").await.unwrap();
+    fixture.append_unindexed(&[4]).await;
+
+    let stats = committed(
+        commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stats.attempts, 2);
+    assert_eq!(stats.rejoined_fragments, 1);
+    assert_eq!(stats.dv_rewritten_fragments, 2);
+    assert!(stats.committer_fallback);
+    assert_eq!(stats.deleted_base_rows, 4);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[
+            (1, "base_1"),
+            (2, "a_2"),
+            (3, "base_3"),
+            (4, "b_4"),
+            (5, "base_5"),
+            (6, "base_6"),
+            (7, "a_7"),
+        ])
+    );
+}
+
+/// A shard that another compactor covers, or whose watermark it moves, while
+/// the round's tasks run leaves the round; the other shard commits, with the
+/// base rows only its keys replaced, and the shard's batch stays for its next
+/// pass.
+#[rstest::rstest]
+#[case::covered(true)]
+#[case::moved(false)]
+#[tokio::test]
+async fn test_a_shard_changed_concurrently_leaves_the_round(#[case] covered: bool) {
+    let fixture = Fixture::new(&(1..=10).collect::<Vec<_>>()).await;
+    let other = Uuid::new_v4();
+    let base = fixture.base().await;
+    let gen_a = flush_recorded(&base, fixture.shard_id, 1, ops(&[(2, Some("a_2"))])).await;
+    let b1 = flush_recorded(&base, other, 1, ops(&[(7, Some("b1_7"))])).await;
+    let b2 = flush_recorded(&base, other, 2, ops(&[(8, None), (9, Some("b2_9"))])).await;
+    let plan = plan_round(
+        &fixture,
+        &[
+            (fixture.shard_id, vec![gen_a]),
+            (other, vec![b1.clone(), b2.clone()]),
+        ],
+    )
+    .await;
+    let results = run_as_json(&fixture, &plan).await;
+    // Another compactor compacts shard B: all of it, or its first generation.
+    let concurrent = CompactSsTablesByReference::new(
+        fixture.base().await,
+        &fixture.dir_id,
+        other,
+        vec![b1, b2.clone()],
+    )
+    .max_batch_sstables(if covered { 2 } else { 1 });
+    committed(concurrent.execute().await.unwrap());
+
+    let stats = committed(
+        commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stats.attempts, 2);
+    assert_eq!(stats.dropped_shards, vec![other]);
+    assert_eq!(
+        stats.compacted_sstables,
+        vec![CompactedSsTable::new(fixture.shard_id, 1)]
+    );
+    assert_eq!(stats.deleted_base_rows, 1);
+    assert!(stats.rejoined_fragments >= 1);
+    let expected_b = if covered {
+        vec![(7, "b1_7"), (9, "b2_9")]
+    } else {
+        vec![(7, "b1_7"), (8, "base_8"), (9, "base_9")]
+    };
+    let mut expected = vec![(1, "base_1"), (2, "a_2")];
+    expected.extend([(3, "base_3"), (4, "base_4"), (5, "base_5"), (6, "base_6")]);
+    expected.extend(expected_b);
+    expected.push((10, "base_10"));
+    assert_eq!(fixture.rows().await, named(&expected));
+    let base = fixture.base().await;
+    assert_eq!(
+        watermarks(&base, &fixture.dir_id, &[fixture.shard_id, other]).await,
+        vec![Some(1), Some(if covered { 2 } else { 1 })]
+    );
+    if !covered {
+        compact_with(&fixture, other, vec![b2], ByReferenceCommitWork::Tasks).await;
+        assert_eq!(
+            fixture.rows().await,
+            named(&[
+                (1, "base_1"),
+                (2, "a_2"),
+                (3, "base_3"),
+                (4, "base_4"),
+                (5, "base_5"),
+                (6, "base_6"),
+                (7, "b1_7"),
+                (9, "b2_9"),
+                (10, "base_10"),
+            ])
+        );
     }
 }

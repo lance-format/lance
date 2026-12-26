@@ -112,7 +112,7 @@ use log::{info, warn};
 use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use rustc_hash::{FxHashSet, FxHasher};
+use rustc_hash::{FxHashMap, FxHasher};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -160,7 +160,9 @@ pub struct CompactByReferenceStats {
     /// this version, or a commit planned on [`Self::version`] can conflict
     /// with the adoption.
     pub index_version: Option<u64>,
-    /// Generation the shard's compaction watermark now covers.
+    /// Generation the shard's compaction watermark now covers; for a round,
+    /// the highest of its shards', each listed in
+    /// [`Self::compacted_sstables`].
     pub compacted_generation: u64,
     /// SSTables in the pass's batch.
     pub batch_sstables: usize,
@@ -198,12 +200,26 @@ pub struct CompactByReferenceStats {
     /// Which process did the pass's per-key and per-fragment work.
     pub commit_work: ByReferenceCommitWork,
     /// [`ByReferenceCommitWork::Tasks`]: a commit retried after a concurrent
-    /// rewrite, so the committer joined the rewritten fragments again and
-    /// wrote the pass's deletion vectors itself.
+    /// change, for which the committer wrote some deletion vectors itself;
+    /// see [`Self::dv_rewritten_fragments`].
     pub committer_fallback: bool,
     /// [`ByReferenceCommitWork::Tasks`]: the commit registered a base path the
     /// plan's caller had not, instead of finding them all registered.
     pub bases_registered_in_commit: bool,
+    /// Per shard the commit advanced, the generation its watermark now covers.
+    pub compacted_sstables: Vec<CompactedSsTable>,
+    /// Shards of a round that left it before its commit, because another
+    /// compactor covered or changed them or one of their base paths was lost.
+    /// Their batches stay for a later pass.
+    pub dropped_shards: Vec<Uuid>,
+    /// Base fragments joined again before a retried commit: fragments added or
+    /// rewritten since the plan, and, when a shard left the round, the
+    /// fragments holding rows the round replaced.
+    pub rejoined_fragments: usize,
+    /// [`ByReferenceCommitWork::Tasks`]: base fragments whose deletion vector
+    /// the committer wrote instead of keeping the tasks', because they were
+    /// joined again or a concurrent delete changed them. 0 on a first attempt.
+    pub dv_rewritten_fragments: usize,
     /// Wall-clock time of each step of the pass.
     pub timings: CompactByReferenceTimings,
 }
@@ -474,8 +490,9 @@ impl LoadedSsTable {
 /// The keys of a batch, in the row encoding of the primary key.
 struct BatchKeys {
     converter: RowConverter,
-    /// Row-format bytes of each key, looked up without allocating a row.
-    keys: FxHashSet<Box<[u8]>>,
+    /// Row-format bytes of each key, looked up without allocating a row, with
+    /// the shard group of the plan whose SSTable holds it.
+    keys: FxHashMap<Box<[u8]>, u32>,
     /// Hashes of the keys for the commit's exact key set; empty unless asked for.
     hashes: HashSet<u64>,
     io_ms: u64,
@@ -496,7 +513,7 @@ impl BatchKeys {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             converter: RowConverter::new(fields)?,
-            keys: FxHashSet::default(),
+            keys: FxHashMap::default(),
             hashes: HashSet::new(),
             io_ms: 0,
             build_ms: 0,
@@ -508,7 +525,7 @@ impl BatchKeys {
         let parser = self.converter.parser();
         let mut columns = self
             .converter
-            .convert_rows(self.keys.iter().map(|key| parser.parse(key)))?;
+            .convert_rows(self.keys.keys().map(|key| parser.parse(key)))?;
         Ok(columns.swap_remove(0))
     }
 
@@ -542,6 +559,9 @@ struct PlannedSsTable {
     /// Whether the SSTable stores Managed blobs, so its base binds its root.
     #[serde(default)]
     managed: bool,
+    /// Index of the SSTable's shard among the plan's shards.
+    #[serde(default)]
+    shard: usize,
 }
 
 impl PlannedSsTable {
@@ -557,8 +577,32 @@ impl PlannedSsTable {
     }
 }
 
+/// One shard of a plan: a pass plans one, a round
+/// ([`plan_compaction_round`]) several.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedShard {
+    shard_id: Uuid,
+    /// The shard's compaction watermark at the plan's read version.
+    start_watermark: Option<u64>,
+    /// Requested SSTables of the shard left for later batches.
+    remaining_sstables: usize,
+}
+
+impl PlannedShard {
+    pub fn shard_id(&self) -> Uuid {
+        self.shard_id
+    }
+
+    /// Requested SSTables of the shard left for later batches.
+    pub fn remaining_sstables(&self) -> usize {
+        self.remaining_sstables
+    }
+}
+
 /// The plan of one batch: its SSTables, the bases registered for them, and
-/// the join tasks the base is split into.
+/// the join tasks the base is split into. A round's plan holds a batch of
+/// each of several shards, joined with the base in one split and committed
+/// together.
 ///
 /// Serializable, like its tasks and their results: a plan, its tasks and the
 /// results may cross processes as JSON. The plan does not carry the batch's
@@ -570,11 +614,10 @@ pub struct ByReferenceCompactionPlan {
     plan_id: Uuid,
     read_version: u64,
     dir_id: String,
-    shard_id: Uuid,
-    start_watermark: Option<u64>,
+    shards: Vec<PlannedShard>,
     key_field_ids: Vec<i32>,
+    /// The shards' batches, each shard's in generation order.
     sstables: Vec<PlannedSsTable>,
-    remaining_sstables: usize,
     batch_keys: u64,
     tasks: Vec<ByReferenceCompactionTask>,
     adopt_indexes: bool,
@@ -599,12 +642,34 @@ impl ByReferenceCompactionPlan {
         self.read_version
     }
 
-    /// The generation the shard's watermark covers once the plan commits.
+    /// The generation the shard's watermark covers once the plan commits; for
+    /// a round, the highest of its shards', each listed by
+    /// [`Self::compacted_sstables`].
     pub fn compacted_generation(&self) -> u64 {
         self.sstables
-            .last()
+            .iter()
             .map(|sstable| sstable.sstable.generation)
+            .max()
             .unwrap_or_default()
+    }
+
+    /// Per shard of the plan, the generation its watermark covers once the
+    /// plan commits.
+    pub fn compacted_sstables(&self) -> Vec<CompactedSsTable> {
+        let mut last = vec![0u64; self.shards.len()];
+        for sstable in &self.sstables {
+            last[sstable.shard] = last[sstable.shard].max(sstable.sstable.generation);
+        }
+        self.shards
+            .iter()
+            .zip(last)
+            .map(|(shard, generation)| CompactedSsTable::new(shard.shard_id, generation))
+            .collect()
+    }
+
+    /// The plan's shards.
+    pub fn shards(&self) -> &[PlannedShard] {
+        &self.shards
     }
 
     /// SSTables of the plan's batch.
@@ -612,9 +677,12 @@ impl ByReferenceCompactionPlan {
         self.sstables.len()
     }
 
-    /// Requested SSTables left for later batches.
+    /// Requested SSTables left for later batches, over the plan's shards.
     pub fn remaining_sstables(&self) -> usize {
-        self.remaining_sstables
+        self.shards
+            .iter()
+            .map(|shard| shard.remaining_sstables)
+            .sum()
     }
 
     /// Distinct primary keys of the batch.
@@ -648,6 +716,7 @@ impl ByReferenceCompactionPlan {
                 resolve_batch(
                     &dataset,
                     &self.sstable_uris(),
+                    &self.sstable_groups(),
                     &self.key_field_ids,
                     self.tasks.len(),
                     &partitions,
@@ -720,7 +789,11 @@ impl ByReferenceCompactionPlan {
             .iter()
             .map(|sstable| {
                 (sstable.visible_rows() > 0).then(|| WantedBase {
-                    name: mem_wal_base_name(&self.dir_id, &self.shard_id, &sstable.sstable.path),
+                    name: mem_wal_base_name(
+                        &self.dir_id,
+                        &self.shards[sstable.shard].shard_id,
+                        &sstable.sstable.path,
+                    ),
                     root: sstable.uri.trim_end_matches('/').to_string(),
                     managed: sstable.managed,
                 })
@@ -733,6 +806,46 @@ impl ByReferenceCompactionPlan {
             .iter()
             .map(|sstable| sstable.uri.clone())
             .collect()
+    }
+
+    /// The shard group of each SSTable, as the tasks resolve the batch.
+    fn sstable_groups(&self) -> Vec<u32> {
+        self.sstables
+            .iter()
+            .map(|sstable| sstable.shard as u32)
+            .collect()
+    }
+
+    /// Take the shards at `leaving` out of the plan, with their SSTables and
+    /// what the tasks prepared for those SSTables.
+    fn drop_shards(&mut self, leaving: &HashSet<usize>, prepared: Option<&mut PreparedTaskWork>) {
+        let keep: Vec<bool> = self
+            .sstables
+            .iter()
+            .map(|sstable| !leaving.contains(&sstable.shard))
+            .collect();
+        if let Some(prepared) = prepared {
+            let mut keep = keep.iter();
+            prepared.sstables.retain(|_| *keep.next().unwrap_or(&false));
+        }
+        let mut keep = keep.iter();
+        self.sstables.retain(|_| *keep.next().unwrap_or(&false));
+        let mut renumbered = vec![0usize; self.shards.len()];
+        let mut next = 0;
+        for (index, slot) in renumbered.iter_mut().enumerate() {
+            if !leaving.contains(&index) {
+                *slot = next;
+                next += 1;
+            }
+        }
+        let mut index = 0;
+        self.shards.retain(|_| {
+            index += 1;
+            !leaving.contains(&(index - 1))
+        });
+        for sstable in &mut self.sstables {
+            sstable.shard = renumbered[sstable.shard];
+        }
     }
 }
 
@@ -753,6 +866,9 @@ pub struct ByReferenceCompactionTask {
     fragment_ids: Vec<u64>,
     key_field_ids: Vec<i32>,
     sstable_uris: Vec<String>,
+    /// The shard group of each of `sstable_uris`; empty for one shard.
+    #[serde(default)]
+    sstable_groups: Vec<u32>,
     #[serde(default)]
     join_strategy: ByReferenceJoinStrategy,
     #[serde(default)]
@@ -883,6 +999,7 @@ impl ByReferenceCompactionTask {
             let resolved = resolve_batch(
                 &dataset,
                 &self.sstable_uris,
+                &self.sstable_groups,
                 &self.key_field_ids,
                 self.task_count,
                 &[self.task_index],
@@ -1308,7 +1425,7 @@ impl CompactSsTablesByReference {
                     });
                 }
             };
-            let remaining_sstables = plan.remaining_sstables;
+            let remaining_sstables = plan.remaining_sstables();
             let step = Instant::now();
             let results = match &keys {
                 // The tasks read the keys themselves; register the bases while
@@ -1401,40 +1518,21 @@ impl CompactSsTablesByReference {
 
         let details = self.details(&dataset).await?;
         let location = MemWalLocation::resolve(&dataset, &details).await?;
-        let watermark = compacted_generation(&details, &self.shard_id);
-        let mut sstables = self.sstables.clone();
-        sstables.sort_by_key(|sstable| sstable.generation);
-        sstables.dedup_by_key(|sstable| sstable.generation);
-        sstables.retain(|sstable| watermark.is_none_or(|w| sstable.generation > w));
-        if sstables.is_empty() {
-            return Ok(Some(Planned::Skipped(watermark.unwrap_or(0))));
-        }
-        check_consecutive(&sstables, watermark)?;
-
-        let pk_ids: Vec<i32> = dataset
-            .schema()
-            .unenforced_primary_key()
-            .iter()
-            .map(|field| field.id)
-            .collect();
+        let pk_ids = primary_key_ids(&dataset);
         let mut timings = CompactByReferenceTimings::default();
-        if self.commit_work == ByReferenceCommitWork::Tasks
-            && let Some(batch) = self.choose_recorded(&sstables, !pk_ids.is_empty())
+        let tasks = self.commit_work == ByReferenceCommitWork::Tasks;
+        let (watermark, sstables) = match self
+            .pick(&dataset, &details, &location, &pk_ids, tasks)
+            .await?
         {
-            let loaded = self.load_batch(&dataset, &location, batch, &pk_ids).await?;
-            let remaining_sstables = sstables.len() - loaded.len();
-            timings.read_keys_ms = elapsed_ms(started);
-            let plan = self.tasks_plan(
-                &dataset,
-                watermark,
-                pk_ids,
-                loaded,
-                remaining_sstables,
-                timings,
-                started,
-            );
-            return Ok(Some(Planned::Plan(Box::new(plan), None)));
-        }
+            ShardPick::Compacted(watermark) => return Ok(Some(Planned::Skipped(watermark))),
+            ShardPick::Batch(batch) => {
+                timings.read_keys_ms = elapsed_ms(started);
+                let plan = self.tasks_plan(&dataset, pk_ids, vec![batch], timings, started);
+                return Ok(Some(Planned::Plan(Box::new(plan), None)));
+            }
+            ShardPick::Unrecorded(watermark, sstables) => (watermark, sstables),
+        };
         let (loaded, keys) = self
             .choose_batch(&dataset, &location, &sstables, &pk_ids)
             .await?;
@@ -1483,6 +1581,7 @@ impl CompactSsTablesByReference {
                     fragment_ids,
                     key_field_ids: pk_ids.clone(),
                     sstable_uris: sstable_uris.clone(),
+                    sstable_groups: Vec::new(),
                     join_strategy: self.join_strategy,
                     commit_work: ByReferenceCommitWork::Committer,
                     owned_sstables: Vec::new(),
@@ -1509,6 +1608,7 @@ impl CompactSsTablesByReference {
                     hidden_rows: sstable.hidden.len(),
                     base_id,
                     managed: sstable.dataset.manifest().has_managed_blobs(),
+                    shard: 0,
                 }
             })
             .collect();
@@ -1516,11 +1616,13 @@ impl CompactSsTablesByReference {
             plan_id,
             read_version,
             dir_id: self.dir_id.clone(),
-            shard_id: self.shard_id,
-            start_watermark: watermark,
+            shards: vec![PlannedShard {
+                shard_id: self.shard_id,
+                start_watermark: watermark,
+                remaining_sstables,
+            }],
             key_field_ids: pk_ids,
             sstables: planned,
-            remaining_sstables,
             batch_keys: keys.as_ref().map(|k| k.keys.len() as u64).unwrap_or(0),
             tasks,
             adopt_indexes: self.adopt_indexes,
@@ -1677,29 +1779,89 @@ impl CompactSsTablesByReference {
         Ok(loaded)
     }
 
-    /// The plan of a batch the tasks resolve: base splits for the join, and
-    /// each SSTable assigned to one task, which writes its deletion vector and
-    /// copies its index segments. No key is read and nothing is committed.
-    #[allow(clippy::too_many_arguments)]
+    /// What the shard has to compact at `dataset`. With `recorded`, the oldest
+    /// batch is chosen from the sizes the MemWAL records, and opened.
+    async fn pick(
+        &self,
+        dataset: &Dataset,
+        details: &MemWalIndexDetails,
+        location: &MemWalLocation,
+        pk_ids: &[i32],
+        recorded: bool,
+    ) -> Result<ShardPick> {
+        let watermark = compacted_generation(details, &self.shard_id);
+        let mut sstables = self.sstables.clone();
+        sstables.sort_by_key(|sstable| sstable.generation);
+        sstables.dedup_by_key(|sstable| sstable.generation);
+        sstables.retain(|sstable| watermark.is_none_or(|w| sstable.generation > w));
+        if sstables.is_empty() {
+            return Ok(ShardPick::Compacted(watermark.unwrap_or(0)));
+        }
+        check_consecutive(&sstables, watermark)?;
+        if recorded && let Some(batch) = self.choose_recorded(&sstables, !pk_ids.is_empty()) {
+            let loaded = self.load_batch(dataset, location, batch, pk_ids).await?;
+            return Ok(ShardPick::Batch(ShardBatch {
+                shard_id: self.shard_id,
+                watermark,
+                remaining_sstables: sstables.len() - loaded.len(),
+                loaded,
+            }));
+        }
+        Ok(ShardPick::Unrecorded(watermark, sstables))
+    }
+
+    /// The shard's batch in a round, `None` when every requested generation is
+    /// compacted. When only reading their keys bounds the batch, they are read
+    /// here and the tasks resolve the batch again.
+    async fn round_batch(
+        &self,
+        dataset: &Dataset,
+        details: &MemWalIndexDetails,
+        location: &MemWalLocation,
+        pk_ids: &[i32],
+    ) -> Result<Option<ShardBatch>> {
+        Ok(
+            match self.pick(dataset, details, location, pk_ids, true).await? {
+                ShardPick::Compacted(_) => None,
+                ShardPick::Batch(batch) => Some(batch),
+                ShardPick::Unrecorded(watermark, sstables) => {
+                    let (loaded, _) = self
+                        .choose_batch(dataset, location, &sstables, pk_ids)
+                        .await?;
+                    Some(ShardBatch {
+                        shard_id: self.shard_id,
+                        watermark,
+                        remaining_sstables: sstables.len() - loaded.len(),
+                        loaded,
+                    })
+                }
+            },
+        )
+    }
+
+    /// The plan of batches the tasks resolve, one per shard: base splits for
+    /// the join, made once for every shard, and each SSTable assigned to one
+    /// task, which writes its deletion vector and copies its index segments.
+    /// No key is read and nothing is committed.
     fn tasks_plan(
         &self,
         dataset: &Dataset,
-        watermark: Option<u64>,
         pk_ids: Vec<i32>,
-        loaded: Vec<LoadedSsTable>,
-        remaining_sstables: usize,
+        batches: Vec<ShardBatch>,
         timings: CompactByReferenceTimings,
         started: Instant,
     ) -> ByReferenceCompactionPlan {
         let plan_id = Uuid::new_v4();
         let read_version = dataset.manifest().version;
-        let sstable_uris: Vec<String> = loaded
-            .iter()
-            .map(|sstable| sstable.dataset.uri().to_string())
-            .collect();
-        let planned: Vec<PlannedSsTable> = loaded
-            .iter()
-            .map(|sstable| {
+        let mut shards = Vec::with_capacity(batches.len());
+        let mut planned: Vec<PlannedSsTable> = Vec::new();
+        for (shard, batch) in batches.into_iter().enumerate() {
+            shards.push(PlannedShard {
+                shard_id: batch.shard_id,
+                start_watermark: batch.watermark,
+                remaining_sstables: batch.remaining_sstables,
+            });
+            planned.extend(batch.loaded.iter().map(|sstable| {
                 let mut masked = RoaringBitmap::new();
                 masked.insert_range(0..sstable.physical_rows as u32);
                 masked -= &sstable.live;
@@ -1713,9 +1875,16 @@ impl CompactSsTablesByReference {
                     hidden_rows: 0,
                     base_id: None,
                     managed: sstable.dataset.manifest().has_managed_blobs(),
+                    shard,
                 }
-            })
-            .collect();
+            }));
+        }
+        let sstable_uris: Vec<String> = planned.iter().map(|sstable| sstable.uri.clone()).collect();
+        let sstable_groups: Vec<u32> = if shards.len() > 1 {
+            planned.iter().map(|sstable| sstable.shard as u32).collect()
+        } else {
+            Vec::new()
+        };
         let mut splits = if pk_ids.is_empty() {
             Vec::new()
         } else {
@@ -1746,6 +1915,7 @@ impl CompactSsTablesByReference {
                     fragment_ids,
                     key_field_ids: pk_ids.clone(),
                     sstable_uris: sstable_uris.clone(),
+                    sstable_groups: sstable_groups.clone(),
                     join_strategy: self.join_strategy,
                     commit_work: ByReferenceCommitWork::Tasks,
                     owned_sstables,
@@ -1758,11 +1928,9 @@ impl CompactSsTablesByReference {
             plan_id,
             read_version,
             dir_id: self.dir_id.clone(),
-            shard_id: self.shard_id,
-            start_watermark: watermark,
+            shards,
             key_field_ids: pk_ids,
             sstables: planned,
-            remaining_sstables,
             batch_keys: 0,
             tasks,
             adopt_indexes: self.adopt_indexes,
@@ -1875,6 +2043,127 @@ impl CompactSsTablesByReference {
             dataset,
         })
     }
+}
+
+/// A shard's pending batch, opened at a plan's read version.
+struct ShardBatch {
+    shard_id: Uuid,
+    watermark: Option<u64>,
+    loaded: Vec<LoadedSsTable>,
+    remaining_sstables: usize,
+}
+
+/// What a shard has to compact at a version.
+enum ShardPick {
+    /// Every requested generation is compacted; the shard's watermark.
+    Compacted(u64),
+    /// The oldest batch, chosen from the sizes the MemWAL records.
+    Batch(ShardBatch),
+    /// The pending generations, consecutive after the watermark, when the
+    /// batch is not chosen from recorded sizes.
+    Unrecorded(Option<u64>, Vec<SsTable>),
+}
+
+fn primary_key_ids(dataset: &Dataset) -> Vec<i32> {
+    dataset
+        .schema()
+        .unenforced_primary_key()
+        .iter()
+        .map(|field| field.id)
+        .collect()
+}
+
+/// Plan one round over several shards of a table: each shard's oldest batch,
+/// chosen as [`CompactSsTablesByReference::plan`] chooses it, at one read
+/// version, joined with the base in one split of join tasks, and committed by
+/// [`commit_compaction_by_reference`] in one `Update` and one adoption of
+/// index segments. Each task joins its fragments with the keys of every
+/// shard, so the base is scanned once per round rather than once per shard.
+///
+/// Every row of a primary key must map to one shard, as the MemWAL requires;
+/// the tasks refuse a key that two shards' batches hold. The passes must
+/// compact one table's MemWAL with [`ByReferenceCommitWork::Tasks`], and the
+/// first pass's settings -- split, join strategy, index adoption, retry
+/// budget -- apply to the round. Shards whose requested generations are all
+/// compacted are left out; `None` when that is every shard.
+pub async fn plan_compaction_round(
+    passes: Vec<CompactSsTablesByReference>,
+) -> Result<Option<ByReferenceCompactionPlan>> {
+    let started = Instant::now();
+    let Some(first) = passes.first() else {
+        return Ok(None);
+    };
+    let mut shard_ids = HashSet::new();
+    for pass in &passes {
+        if pass.dir_id != first.dir_id || pass.dataset.uri() != first.dataset.uri() {
+            return Err(Error::invalid_input(
+                "the passes of a compaction round must compact one table's MemWAL",
+            ));
+        }
+        if pass.commit_work != ByReferenceCommitWork::Tasks {
+            return Err(Error::invalid_input(
+                "a compaction round's join tasks do its per-key work: plan its passes with \
+                 ByReferenceCommitWork::Tasks",
+            ));
+        }
+        if !shard_ids.insert(pass.shard_id) {
+            return Err(Error::invalid_input(format!(
+                "shard {} appears twice in one compaction round",
+                pass.shard_id
+            )));
+        }
+    }
+    let mut dataset = (*first.dataset).clone();
+    dataset.checkout_latest().await?;
+    if dataset.manifest().uses_stable_row_ids() {
+        return Err(Error::not_supported(
+            "compaction by reference does not support tables with stable row ids",
+        ));
+    }
+    let details = first.details(&dataset).await?;
+    let location = MemWalLocation::resolve(&dataset, &details).await?;
+    let pk_ids = primary_key_ids(&dataset);
+    let picks = futures::future::try_join_all(
+        passes
+            .iter()
+            .map(|pass| pass.round_batch(&dataset, &details, &location, &pk_ids)),
+    )
+    .await?;
+    let batches: Vec<ShardBatch> = picks.into_iter().flatten().collect();
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    let timings = CompactByReferenceTimings {
+        read_keys_ms: elapsed_ms(started),
+        ..Default::default()
+    };
+    Ok(Some(
+        first.tasks_plan(&dataset, pk_ids, batches, timings, started),
+    ))
+}
+
+/// Plan, run and commit one compaction round in this process; see
+/// [`plan_compaction_round`]. `None` when nothing is left to compact.
+pub async fn execute_compaction_round(
+    passes: Vec<CompactSsTablesByReference>,
+) -> Result<Option<CompactByReferenceOutcome>> {
+    let Some(first) = passes.first() else {
+        return Ok(None);
+    };
+    let (dataset, concurrency) = (first.dataset.clone(), first.split_concurrency);
+    let Some(plan) = plan_compaction_round(passes).await? else {
+        return Ok(None);
+    };
+    let step = Instant::now();
+    let (registered, results) = futures::join!(
+        plan.register_bases(&dataset),
+        plan.execute_tasks(&dataset, &plan.tasks, concurrency),
+    );
+    registered?;
+    let results = results?;
+    commit_plan(dataset, plan, results, None, elapsed_ms(step))
+        .await
+        .map(Some)
 }
 
 fn compacted_generation(details: &MemWalIndexDetails, shard_id: &Uuid) -> Option<u64> {
@@ -2072,15 +2361,18 @@ fn in_step(step: &str, error: Error) -> Error {
 /// Commit a planned batch with the results of every one of its join tasks:
 /// one `Update` that adopts the batch's SSTables, deletes the base rows the
 /// tasks found, carries the batch's keys as an exact key set and advances the
-/// shard's watermark. Then, best effort, adopt the SSTables' index segments.
+/// watermark of each of the plan's shards. Then, best effort, adopt the
+/// SSTables' index segments in one commit.
 ///
 /// When the commit conflicts, only the base fragments added or rewritten
-/// since the plan's read version are joined again, in this process. It
-/// returns [`Error::RetryableCommitConflict`], for the caller to plan the
-/// batch again, when the shard's watermark moved, a base of the plan was
-/// removed, a concurrent writer may have inserted a key of the batch, or a
-/// transaction since the plan is missing. An error reading the plan's version
-/// or those transactions is returned as it is.
+/// since the plan's read version are joined again, in this process, and the
+/// tasks' deletion vectors are kept for the fragments that did not change. A
+/// shard of a round whose watermark moved or one of whose bases was removed
+/// leaves the round, and the rest commits. It returns
+/// [`Error::RetryableCommitConflict`], for the caller to plan the batch
+/// again, when that leaves no shard, a concurrent writer may have inserted a
+/// key of the batch, or a transaction since the plan is missing. An error
+/// reading the plan's version or those transactions is returned as it is.
 pub async fn commit_compaction_by_reference(
     dataset: Arc<Dataset>,
     plan: ByReferenceCompactionPlan,
@@ -2148,6 +2440,8 @@ async fn commit_plan(
     } else {
         dataset.checkout_version(plan.read_version).await?
     };
+    // The version the tasks' deletion vectors describe.
+    let read = dataset.clone();
     // The tasks' plan registers no base: look each up at the latest version,
     // registering any its caller left unregistered. The adoption still
     // commits at the tasks' read version, so concurrent deletions rebase.
@@ -2181,14 +2475,21 @@ async fn commit_plan(
         )),
         None => None,
     };
-    let filter = match &prepared {
+    let mut filter = match &prepared {
         Some(prepared) => prepared.filter.clone(),
         None => keys.as_ref().map(|keys| keys.filter(&plan.key_field_ids)),
     };
-    let last = plan.compacted_generation();
 
     let mut attempts = 0u32;
-    let mut committer_fallback = false;
+    // Fragments whose deletion vectors from the tasks still hold: every one
+    // until a conflict.
+    let mut kept: Option<HashSet<u64>> = None;
+    // Fragments joined again on any retry: the tasks' vectors no longer hold
+    // for them, even if a later conflict leaves them unchanged.
+    let mut discarded: HashSet<u64> = HashSet::new();
+    let mut dv_rewritten_fragments = 0usize;
+    let mut rejoined_fragments = 0usize;
+    let mut dropped_shards = Vec::new();
     loop {
         attempts += 1;
         let step = Instant::now();
@@ -2199,22 +2500,23 @@ async fn commit_plan(
         let AppliedDeletions {
             updated_fragments,
             removed_fragment_ids,
-        } = match prepared
-            .as_mut()
-            .and_then(|prepared| prepared.base_deletions.take())
-        {
-            Some(applied) => applied,
-            None => {
-                committer_fallback = prepared.is_some();
-                apply_deletions(dataset.table_view(), &replaced).await?
+        } = match &prepared {
+            Some(prepared) => {
+                let (applied, written) = prepared
+                    .deletions(&dataset, &replaced, kept.as_ref())
+                    .await?;
+                dv_rewritten_fragments = written;
+                applied
             }
+            None => apply_deletions(dataset.table_view(), &replaced).await?,
         };
+        let compacted_sstables = plan.compacted_sstables();
         let operation = Operation::Update {
             removed_fragment_ids,
             updated_fragments,
             new_fragments: new_fragments.iter().map(|(_, f)| f.clone()).collect(),
             fields_modified: vec![],
-            compacted_sstables: vec![CompactedSsTable::new(plan.shard_id, last)],
+            compacted_sstables: compacted_sstables.clone(),
             mem_wal_dir_id: Some(plan.dir_id.clone()),
             fields_for_preserving_frag_bitmap: dataset
                 .schema()
@@ -2248,9 +2550,9 @@ async fn commit_plan(
                 let mut stats = CompactByReferenceStats {
                     version: committed.manifest().version,
                     index_version: None,
-                    compacted_generation: last,
+                    compacted_generation: plan.compacted_generation(),
                     batch_sstables: plan.sstables.len(),
-                    remaining_sstables: plan.remaining_sstables,
+                    remaining_sstables: plan.remaining_sstables(),
                     batch_keys: plan.batch_keys,
                     adopted_fragments: new_fragments.len(),
                     adopted_rows,
@@ -2263,16 +2565,20 @@ async fn commit_plan(
                     removed_bases,
                     attempts,
                     commit_work: plan.commit_work,
-                    committer_fallback,
+                    committer_fallback: dv_rewritten_fragments > 0,
                     bases_registered_in_commit,
+                    compacted_sstables,
+                    dropped_shards,
+                    rejoined_fragments,
+                    dv_rewritten_fragments,
                     timings: timings.clone(),
                 };
                 info!(
-                    "compacted shard {} through generation {} by reference at version {} \
-                     ({} rows adopted, {} base rows replaced, {} SSTables left)",
-                    plan.shard_id,
-                    last,
+                    "compacted {} shard(s) by reference at version {} ({:?}; {} rows adopted, \
+                     {} base rows replaced, {} SSTables left)",
+                    stats.compacted_sstables.len(),
                     stats.version,
+                    stats.compacted_sstables,
                     stats.adopted_rows,
                     stats.deleted_base_rows,
                     stats.remaining_sstables
@@ -2331,29 +2637,79 @@ async fn commit_plan(
         let mut latest = dataset.clone();
         latest.checkout_latest().await?;
         let details = mem_wal_details(&latest, &plan.dir_id).await?;
-        let watermark = compacted_generation(&details, &plan.shard_id);
-        if watermark.is_some_and(|w| w >= last) {
+        // Each shard is covered by another compactor, changed concurrently --
+        // a moved watermark (a concurrent compaction, or a restore) or a lost
+        // base path -- or still the plan's.
+        let mut covered = Vec::new();
+        let mut changed_shards = Vec::new();
+        for (index, (shard, target)) in plan.shards.iter().zip(&compacted_sstables).enumerate() {
+            let watermark = compacted_generation(&details, &shard.shard_id);
+            let bases_lost = plan
+                .sstables
+                .iter()
+                .filter(|sstable| sstable.shard == index)
+                .filter_map(|sstable| sstable.base_id)
+                .any(|id| !latest.manifest().base_paths.contains_key(&id));
+            if watermark.is_some_and(|w| w >= target.generation) {
+                covered.push((index, watermark.unwrap_or(0)));
+            } else if watermark != shard.start_watermark || bases_lost {
+                changed_shards.push((index, watermark, bases_lost));
+            }
+        }
+        if covered.len() + changed_shards.len() == plan.shards.len() {
+            if let Some((index, watermark, bases_lost)) = changed_shards.first() {
+                // Nothing of the plan is left to commit: plan from scratch.
+                return Err(Error::retryable_commit_conflict_source(
+                    latest.manifest().version,
+                    format!(
+                        "shard {} changed concurrently (compacted generation {:?}, was {:?}; \
+                         base paths lost: {bases_lost})",
+                        plan.shards[*index].shard_id,
+                        watermark,
+                        plan.shards[*index].start_watermark
+                    )
+                    .into(),
+                ));
+            }
             return Ok(CompactByReferenceOutcome::Skipped {
-                compacted_generation: watermark.unwrap_or(0),
+                compacted_generation: covered.iter().map(|(_, w)| *w).max().unwrap_or(0),
             });
         }
-        // A moved watermark (a concurrent compaction, or a restore) or a lost
-        // base path invalidates the plan: replan from scratch.
-        let bases_lost = plan
-            .sstables
+        // Fragments to join again before retrying, and whose deletion vectors
+        // are then written here.
+        let mut rejoin: HashSet<u64> = HashSet::new();
+        let leaving: HashSet<usize> = covered
             .iter()
-            .filter_map(|sstable| sstable.base_id)
-            .any(|id| !latest.manifest().base_paths.contains_key(&id));
-        if watermark != plan.start_watermark || bases_lost {
-            return Err(Error::retryable_commit_conflict_source(
-                latest.manifest().version,
-                format!(
-                    "shard {} changed concurrently (compacted generation {:?}, was {:?}; \
-                     base paths lost: {bases_lost})",
-                    plan.shard_id, watermark, plan.start_watermark
-                )
-                .into(),
-            ));
+            .map(|(index, _)| *index)
+            .chain(changed_shards.iter().map(|(index, _, _)| *index))
+            .collect();
+        if !leaving.is_empty() {
+            // The round commits without these shards; their batches stay for
+            // a later pass. Rows their keys replaced are found again by
+            // joining every fragment with a replaced row with the remaining
+            // shards' keys.
+            dropped_shards.extend(leaving.iter().map(|index| plan.shards[*index].shard_id));
+            info!(
+                "compaction round drops shard(s) {:?} at version {}",
+                leaving
+                    .iter()
+                    .map(|index| plan.shards[*index].shard_id)
+                    .collect::<Vec<_>>(),
+                latest.manifest().version
+            );
+            plan.drop_shards(&leaving, prepared.as_mut());
+            rejoin.extend(replaced.bitmaps().map(|(fragment, _)| u64::from(fragment)));
+            replaced.clear();
+            if !plan.key_field_ids.is_empty() {
+                let step = Instant::now();
+                let remaining =
+                    read_batch_keys(&latest, &plan.sstable_uris(), &plan.key_field_ids, true)
+                        .await?;
+                timings.lookup_ms += elapsed_ms(step);
+                plan.batch_keys = remaining.keys.len() as u64;
+                filter = Some(remaining.filter(&plan.key_field_ids));
+                keys = Some(Arc::new(remaining));
+            }
         }
         if let Some(filter) = &filter {
             check_concurrent_inserts(&dataset, &latest, filter).await?;
@@ -2364,10 +2720,13 @@ async fn commit_plan(
         for id in dropped {
             let start = u64::from(RowAddress::new_from_parts(id as u32, 0));
             replaced.remove_range(start..start + (1 << 32));
+            rejoin.remove(&id);
         }
+        rejoin.extend(changed);
+        discarded.extend(rejoin.iter().copied());
         // The tasks' keys stay with them: read the batch's keys once to join
-        // the changed fragments here.
-        if keys.is_none() && !changed.is_empty() && !plan.key_field_ids.is_empty() {
+        // the fragments here.
+        if keys.is_none() && !rejoin.is_empty() && !plan.key_field_ids.is_empty() {
             let step = Instant::now();
             keys = Some(Arc::new(
                 read_batch_keys(&latest, &plan.sstable_uris(), &plan.key_field_ids, false).await?,
@@ -2375,17 +2734,17 @@ async fn commit_plan(
             timings.lookup_ms += elapsed_ms(step);
         }
         if let Some(keys) = &keys
-            && !changed.is_empty()
+            && !rejoin.is_empty()
         {
             let step = Instant::now();
-            let ids: HashSet<u64> = changed.iter().copied().collect();
             let delta = latest
                 .manifest()
                 .fragments
                 .iter()
-                .filter(|fragment| ids.contains(&fragment.id))
+                .filter(|fragment| rejoin.contains(&fragment.id))
                 .cloned()
                 .collect::<Vec<_>>();
+            rejoined_fragments += delta.len();
             let tasks = split_fragments(&delta, plan.split_rows)
                 .into_iter()
                 .enumerate()
@@ -2396,6 +2755,7 @@ async fn commit_plan(
                     fragment_ids,
                     key_field_ids: plan.key_field_ids.clone(),
                     sstable_uris: Vec::new(),
+                    sstable_groups: Vec::new(),
                     join_strategy: plan.join_strategy,
                     commit_work: ByReferenceCommitWork::Committer,
                     owned_sstables: Vec::new(),
@@ -2416,9 +2776,40 @@ async fn commit_plan(
             }
             timings.lookup_ms += elapsed_ms(step);
         }
+        // The tasks' vector of a fragment holds while the fragment is as the
+        // tasks read it and is not joined again; a concurrent delete changes
+        // its deletion file, so the vector is written again with both.
+        if let Some(prepared) = &prepared {
+            let before: HashMap<u64, &Fragment> = read
+                .manifest()
+                .fragments
+                .iter()
+                .map(|fragment| (fragment.id, fragment))
+                .collect();
+            let now: HashMap<u64, &Fragment> = latest
+                .manifest()
+                .fragments
+                .iter()
+                .map(|fragment| (fragment.id, fragment))
+                .collect();
+            kept = Some(
+                prepared
+                    .written_fragments()
+                    .filter(|id| !discarded.contains(id))
+                    .filter(|id| match (before.get(id), now.get(id)) {
+                        (Some(old), Some(new)) => {
+                            old.files == new.files
+                                && old.overlays == new.overlays
+                                && old.deletion_file == new.deletion_file
+                        }
+                        _ => false,
+                    })
+                    .collect(),
+            );
+        }
         info!(
-            "compaction by reference of shard {} conflicted ({error}); retrying at version {}",
-            plan.shard_id,
+            "compaction by reference of {} shard(s) conflicted ({error}); retrying at version {}",
+            plan.shards.len(),
             latest.manifest().version
         );
         dataset = latest;
@@ -2428,9 +2819,9 @@ async fn commit_plan(
 /// What the tasks of a [`ByReferenceCommitWork::Tasks`] plan prepared for its
 /// commit.
 struct PreparedTaskWork {
-    /// The base deletion vectors the tasks wrote at the plan's read version,
-    /// until a retried commit writes them itself.
-    base_deletions: Option<AppliedDeletions>,
+    /// The base deletion vectors the tasks wrote at the plan's read version.
+    /// A retried commit keeps those of fragments that have not changed since.
+    base_deletions: AppliedDeletions,
     /// Per SSTable of the plan.
     sstables: Vec<OwnedResult>,
     filter: Option<KeyExistenceFilter>,
@@ -2507,10 +2898,74 @@ impl PreparedTaskWork {
             filter: FilterType::Xxh64Set(hashes),
         });
         Ok(Self {
-            base_deletions: Some(applied),
+            base_deletions: applied,
             sstables,
             filter,
         })
+    }
+
+    /// The base deletion vectors to commit at `dataset`: the tasks' for the
+    /// fragments in `kept` (every fragment when `None`), and for the rest of
+    /// `replaced`, vectors written here. Returns them with the count written
+    /// here.
+    async fn deletions(
+        &self,
+        dataset: &Dataset,
+        replaced: &RoaringTreemap,
+        kept: Option<&HashSet<u64>>,
+    ) -> Result<(AppliedDeletions, usize)> {
+        let tasks = &self.base_deletions;
+        let Some(kept) = kept else {
+            return Ok((
+                AppliedDeletions {
+                    updated_fragments: tasks.updated_fragments.clone(),
+                    removed_fragment_ids: tasks.removed_fragment_ids.clone(),
+                },
+                0,
+            ));
+        };
+        let rest = RoaringTreemap::from_bitmaps(
+            replaced
+                .bitmaps()
+                .filter(|(fragment, _)| !kept.contains(&u64::from(*fragment)))
+                .map(|(fragment, rows)| (fragment, rows.clone())),
+        );
+        let written = if rest.is_empty() {
+            AppliedDeletions::default()
+        } else {
+            apply_deletions(dataset.table_view(), &rest).await?
+        };
+        let count = written.updated_fragments.len() + written.removed_fragment_ids.len();
+        let mut applied = AppliedDeletions {
+            updated_fragments: tasks
+                .updated_fragments
+                .iter()
+                .filter(|fragment| kept.contains(&fragment.id))
+                .cloned()
+                .chain(written.updated_fragments)
+                .collect(),
+            removed_fragment_ids: tasks
+                .removed_fragment_ids
+                .iter()
+                .copied()
+                .filter(|id| kept.contains(id))
+                .chain(written.removed_fragment_ids)
+                .collect(),
+        };
+        applied
+            .updated_fragments
+            .sort_by_key(|fragment| fragment.id);
+        applied.removed_fragment_ids.sort_unstable();
+        Ok((applied, count))
+    }
+
+    /// The base fragments whose deletion vectors the tasks wrote.
+    fn written_fragments(&self) -> impl Iterator<Item = u64> + '_ {
+        self.base_deletions
+            .updated_fragments
+            .iter()
+            .map(|fragment| fragment.id)
+            .chain(self.base_deletions.removed_fragment_ids.iter().copied())
     }
 
     /// The base each SSTable with a row to adopt needs.
@@ -2520,7 +2975,11 @@ impl PreparedTaskWork {
             .zip(&self.sstables)
             .map(|(sstable, owned)| {
                 (owned.visible_rows > 0).then(|| WantedBase {
-                    name: mem_wal_base_name(&plan.dir_id, &plan.shard_id, &sstable.sstable.path),
+                    name: mem_wal_base_name(
+                        &plan.dir_id,
+                        &plan.shards[sstable.shard].shard_id,
+                        &sstable.sstable.path,
+                    ),
                     root: sstable.uri.trim_end_matches('/').to_string(),
                     managed: sstable.managed,
                 })
@@ -2607,7 +3066,7 @@ const SCAN_ROW_COST: u64 = 16;
 /// with keys and segments, the scan with rows and key width.
 fn index_probe_pays(keys: &BatchKeys, segments: u64, covered_rows: u64) -> bool {
     let count = keys.keys.len() as u64;
-    let key_bytes = keys.keys.iter().map(|key| key.len() as u64).sum::<u64>() / count.max(1);
+    let key_bytes = keys.keys.keys().map(|key| key.len() as u64).sum::<u64>() / count.max(1);
     count
         .saturating_mul(segments)
         .saturating_mul(INDEX_PROBE_KEY_COST)
@@ -2827,7 +3286,7 @@ async fn join_fragments(
             .ok_or_else(|| Error::internal("scan did not return row addresses"))?
             .as_primitive::<UInt64Type>();
         for row in 0..batch.num_rows() {
-            if keys.keys.contains(rows.row(row).as_ref()) {
+            if keys.keys.contains_key(rows.row(row).as_ref()) {
                 replaced.insert(addrs.value(row));
             }
         }
@@ -2889,7 +3348,7 @@ async fn read_batch_keys(
             let rows = keys.converter.convert_columns(&key_columns)?;
             let names = key_names(&batch, pk_ids.len());
             for row in 0..batch.num_rows() {
-                if keys.keys.insert(rows.row(row).as_ref().into()) && with_hashes {
+                if keys.keys.insert(rows.row(row).as_ref().into(), 0).is_none() && with_hashes {
                     insert_key_hash(&mut keys.hashes, &batch, row, &names)?;
                 }
             }
@@ -2975,7 +3434,7 @@ async fn resolve_incoming(
                 let key = rows.row(row);
                 let key: &[u8] = key.as_ref();
                 sstable.key_bytes += key.len() as u64;
-                if keys.keys.contains(key) {
+                if keys.keys.contains_key(key) {
                     sstable.hidden.insert(offset);
                     continue;
                 }
@@ -2983,7 +3442,7 @@ async fn resolve_incoming(
                     sstable.hidden.insert(offset);
                 }
                 insert_key_hash(&mut keys.hashes, &batch, row, &names)?;
-                keys.keys.insert(key.into());
+                keys.keys.insert(key.into(), 0);
             }
         }
     }
@@ -3009,12 +3468,15 @@ struct ResolvedBatch {
 }
 
 /// Read the keys and tombstones of the SSTables at `uris`, all at once, then
-/// resolve them newest generation first like [`resolve_incoming`]. Hashes the
-/// keys of the `wanted` partitions, of `partitions`, for the commit's exact
-/// key set.
+/// resolve them newest generation first like [`resolve_incoming`]. `groups`
+/// names the shard of each SSTable (empty: one shard); a key held by two
+/// shards is refused, since a shard resolves only its own generations. Hashes
+/// the keys of the `wanted` partitions, of `partitions`, for the commit's
+/// exact key set.
 async fn resolve_batch(
     base: &Dataset,
     uris: &[String],
+    groups: &[u32],
     pk_ids: &[i32],
     partitions: usize,
     wanted: &[usize],
@@ -3061,6 +3523,7 @@ async fn resolve_batch(
         .map(|partition| (*partition, Vec::new()))
         .collect();
     for (index, (_, batches, has_tombstone)) in read.iter().enumerate().rev() {
+        let group = groups.get(index).copied().unwrap_or(0);
         for batch in batches {
             let key_columns: Vec<ArrayRef> =
                 (0..pk_ids.len()).map(|i| batch.column(i).clone()).collect();
@@ -3070,7 +3533,15 @@ async fn resolve_batch(
             for (row, offset) in row_offsets(batch)?.into_iter().enumerate() {
                 let key = rows.row(row);
                 let key: &[u8] = key.as_ref();
-                if keys.keys.contains(key) {
+                if let Some(&holder) = keys.keys.get(key) {
+                    if holder != group {
+                        return Err(Error::invalid_input(format!(
+                            "a primary key of SSTable {} is also in another shard's batch \
+                             (shard groups {group} and {holder}); every row of a primary key \
+                             must map to one shard",
+                            uris[index]
+                        )));
+                    }
                     hidden[index].insert(offset);
                     continue;
                 }
@@ -3083,7 +3554,7 @@ async fn resolve_batch(
                 if let Some(partition) = hashes.get_mut(&key_partition(key, partitions as u64)) {
                     partition.push(key_hash(batch, row, &names)?);
                 }
-                keys.keys.insert(key.into());
+                keys.keys.insert(key.into(), group);
             }
         }
     }

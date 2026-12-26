@@ -297,7 +297,8 @@ pub use compaction::{
     ByReferenceCompactionPlan, ByReferenceCompactionTask, ByReferenceJoinStrategy,
     ByReferenceTaskResult, ByReferenceTaskStats, CompactByReferenceOutcome,
     CompactByReferenceStats, CompactByReferenceTimings, CompactSsTablesByReference,
-    IndexAdoptionOutcomes, KeysSource, commit_compaction_by_reference,
+    IndexAdoptionOutcomes, KeysSource, PlannedShard, commit_compaction_by_reference,
+    execute_compaction_round, plan_compaction_round,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use location::MemWalLocation;
