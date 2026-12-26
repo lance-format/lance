@@ -588,13 +588,23 @@ def _substrait_functions(message: bytes) -> set[str]:
     return {name.decode().split(":")[0] for name in names}
 
 
-def _substrait_only_calls_functions(message: bytes) -> bool:
+def _substrait_decoded_filter_is_safe(message: bytes) -> bool:
     """Return True if a Substrait ``ExtendedExpression`` is made only of columns,
-    literals other than floats, and function calls.
+    literals other than floats, function calls, ``isin``, and ``if_else`` with a
+    null check as its condition.
 
     PyArrow writes ``isin`` and ``if_else`` as other kinds of expression, which
-    ``_substrait_functions`` does not report.
+    ``_substrait_functions`` does not report. DuckDB pushes ``c IN (1, 2)`` down as
+    ``if_else(is_valid(c), isin(c, [1, 2]), null)``.
     """
+    # ExtendedExpression.extensions -> SimpleExtensionDeclaration
+    # .extension_function -> ExtensionFunction.function_anchor and .name
+    null_checks = {
+        _protobuf_varint_field(function, 2)
+        for function in _protobuf_children(message, 2, 3)
+        if _protobuf_children(function, 3)[0].split(b":")[0]
+        in (b"is_null", b"is_not_null")
+    }
     # ExtendedExpression.referred_expr -> ExpressionReference.expression
     expressions = _protobuf_children(message, 3, 1)
     if not expressions:
@@ -602,8 +612,9 @@ def _substrait_only_calls_functions(message: bytes) -> bool:
     while expressions:
         expression = expressions.pop()
         kinds = [number for number, _ in _protobuf_bytes_fields(expression)]
-        # Expression.literal, .selection and .scalar_function
-        if not kinds or any(kind not in (1, 2, 3) for kind in kinds):
+        # Expression.literal, .selection, .scalar_function, .if_then and
+        # .singular_or_list
+        if not kinds or any(kind not in (1, 2, 3, 6, 8) for kind in kinds):
             return False
         # FieldReference.expression: a field of a computed struct, which Lance
         # cannot decode
@@ -616,6 +627,29 @@ def _substrait_only_calls_functions(message: bytes) -> bool:
         expressions += _protobuf_children(expression, 3, 4, 3)
         # ScalarFunction.args, which FunctionArgument replaced
         expressions += _protobuf_children(expression, 3, 2)
+        # SingularOrList.value and .options, the column and the list of `isin`
+        expressions += _protobuf_children(expression, 8, 1)
+        options = _protobuf_children(expression, 8, 2)
+        # Literal.timestamp and .timestamp_tz: PyArrow drops the time of a datetime
+        # listed for a date column, and Lance compares it with the time
+        if any(
+            number in (14, 27)
+            for option in options
+            for literal in _protobuf_children(option, 1)
+            for number, _ in _protobuf_fields(literal)
+        ):
+            return False
+        expressions += options
+        # IfThen.ifs -> IfClause.if: PyArrow returns null for a null condition,
+        # and Lance the second value. A null check is never null.
+        for condition in _protobuf_children(expression, 6, 1, 1):
+            calls = _protobuf_children(condition, 3)
+            if not calls or _protobuf_varint_field(calls[0], 1) not in null_checks:
+                return False
+            expressions.append(condition)
+        # IfClause.then and IfThen.else
+        expressions += _protobuf_children(expression, 6, 1, 2)
+        expressions += _protobuf_children(expression, 6, 2)
     return True
 
 
@@ -633,8 +667,23 @@ def _protobuf_children(message: bytes, *path: int) -> list[bytes]:
     return messages
 
 
+def _protobuf_varint_field(message: bytes, field_number: int) -> int:
+    """Return the value of a varint field, or 0, its default, if it is not set."""
+    for number, value in _protobuf_fields(message):
+        if number == field_number and isinstance(value, int):
+            return value
+    return 0
+
+
 def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
     """Yield the number and content of each protobuf field that is not a varint."""
+    for number, value in _protobuf_fields(message):
+        if isinstance(value, bytes):
+            yield number, value
+
+
+def _protobuf_fields(message: bytes) -> Iterator[tuple[int, Union[int, bytes]]]:
+    """Yield the number of each protobuf field, and its value or content."""
     position = 0
 
     def varint() -> int:
@@ -652,7 +701,7 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
         tag = varint()
         wire_type = tag & 7
         if wire_type == 0:
-            varint()
+            yield tag >> 3, varint()
             continue
         # fixed64, fixed32 or length-delimited
         size = 8 if wire_type == 1 else 4 if wire_type == 5 else varint()
@@ -763,7 +812,7 @@ def _serialize_expression(
                 # integers, on `if_else` with a null condition, and on NaN. Keep
                 # rejecting them here, so that a filter does not select, or
                 # delete, rows that PyArrow leaves out.
-                if not _substrait_only_calls_functions(bytes(serialized)):
+                if not _substrait_decoded_filter_is_safe(bytes(serialized)):
                     raise err
             # Wider columns do not change what a comparison returns, but they do
             # change the result of arithmetic: PyArrow would widen the other
