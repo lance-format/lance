@@ -2007,6 +2007,8 @@ impl InvertedPartition {
         }
 
         let with_position = self.inverted_list.has_positions();
+        let src_format_version = self.inverted_list.reader.format_version()?;
+        let posting_format_may_expand = with_position && src_format_version != format_version;
         let can_stream = matches!(
             self.inverted_list.positions_layout,
             PositionsLayout::None | PositionsLayout::SharedStream(_)
@@ -2147,7 +2149,9 @@ impl InvertedPartition {
                 posting_upload_bound =
                     crate::scalar::lance_format::index_file_write_upload_bound_bytes(
                         dest_store,
-                        posting_size,
+                        (!posting_format_may_expand)
+                            .then_some(posting_size)
+                            .flatten(),
                     );
                 let token_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
                     dest_store,

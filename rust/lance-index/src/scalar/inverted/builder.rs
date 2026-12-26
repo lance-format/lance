@@ -1621,6 +1621,13 @@ impl InvertedIndexBuilder {
                     .is_some()
                     || is_legacy_positions;
 
+                let src_format_version = if is_modern_posting {
+                    Some(parse_format_version_from_metadata(
+                        &posting_reader_raw.schema().metadata,
+                    )?)
+                } else {
+                    None
+                };
                 let (part_format_version, part_block_size) = if is_modern_posting {
                     let src_tail = parse_posting_tail_codec(&posting_reader_raw.schema().metadata)?;
                     let src_block =
@@ -1630,12 +1637,17 @@ impl InvertedIndexBuilder {
                     {
                         segment_format
                     } else {
-                        parse_format_version_from_metadata(&posting_reader_raw.schema().metadata)?
+                        src_format_version.expect("modern posting reader has format version")
                     };
                     (fmt, src_block)
                 } else {
                     (segment_format, segment_block_size)
                 };
+                // Re-encoding positions across format versions (e.g. V2.2
+                // constant-stride positions into V2.0) can expand the
+                // destination posting file beyond the compressed source size.
+                let posting_format_may_expand =
+                    part_with_position && src_format_version != Some(part_format_version);
 
                 let can_stream = can_copy
                     && is_modern_posting
@@ -1817,7 +1829,10 @@ impl InvertedIndexBuilder {
                     let d_sz = known_doc_file_bytes
                         .map(|b| b as u64)
                         .or_else(|| doc_reader.file_size_bytes());
-                    let p_up = index_file_write_upload_bound_bytes(write_store, p_sz);
+                    let p_up = index_file_write_upload_bound_bytes(
+                        write_store,
+                        (!posting_format_may_expand).then_some(p_sz).flatten(),
+                    );
                     let t_up = index_file_write_upload_bound_bytes(
                         write_store,
                         t_sz.or_else(|| {
@@ -2459,7 +2474,9 @@ impl InvertedIndexBuilder {
                             if need_upload_sizes {
                                 let p_up = index_file_write_upload_bound_bytes(
                                     write_store,
-                                    refined_posting_bytes.map(|b| b as u64),
+                                    (!posting_format_may_expand)
+                                        .then_some(refined_posting_bytes.map(|b| b as u64))
+                                        .flatten(),
                                 );
                                 let t_up = index_file_write_upload_bound_bytes(
                                     write_store,
@@ -2619,8 +2636,12 @@ impl InvertedIndexBuilder {
                     // surviving-doc scaling: skewed deletions (e.g. deleting
                     // empty rows while wide covering payloads or long postings
                     // survive) can leave nearly the entire source size intact.
-                    posting_upload_bound =
-                        index_file_write_upload_bound_bytes(write_store, posting_size_known);
+                    posting_upload_bound = index_file_write_upload_bound_bytes(
+                        write_store,
+                        (!posting_format_may_expand)
+                            .then_some(posting_size_known)
+                            .flatten(),
+                    );
                     let est_token_output = token_size_known
                         .or_else(|| {
                             existing_token_set
