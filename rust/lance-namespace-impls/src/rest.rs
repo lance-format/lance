@@ -2275,6 +2275,93 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// Without a CA certificate, a hostname opt-out cannot be applied, so that case covers the
+    /// client that is built when the TLS configuration has to be dropped.
+    #[rstest]
+    #[case::configured_client(true)]
+    #[case::fallback_client(false)]
+    #[tokio::test]
+    async fn test_cross_origin_redirect_is_an_error(#[case] assert_hostname: bool) {
+        let configured = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(307).insert_header(
+                "Location",
+                format!("{}/v1/namespace/test/list", other.uri()),
+            ))
+            .mount(&configured)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"namespaces": []})),
+            )
+            .mount(&other)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(configured.uri())
+            .header("x-api-key", "test-key")
+            .assert_hostname(assert_hostname)
+            .build();
+        let result = namespace
+            .list_namespaces(ListNamespacesRequest {
+                id: Some(vec!["test".to_string()]),
+                ..Default::default()
+            })
+            .await;
+
+        assert_eq!(configured.received_requests().await.unwrap().len(), 1);
+        let other_requests = other.received_requests().await.unwrap();
+        assert!(
+            other_requests.is_empty(),
+            "the redirect was followed to a different origin: {other_requests:?}"
+        );
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                Error::Namespace { source, .. }
+                    if matches!(source.downcast_ref(), Some(NamespaceError::Internal { .. }))
+            ),
+            "expected NamespaceError::Internal, got: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("configure the client with the final endpoint URL"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_same_origin_redirect_is_followed_with_headers() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/namespace/test/list"))
+            .respond_with(ResponseTemplate::new(307).insert_header("Location", "/moved"))
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/moved"))
+            .and(wiremock::matchers::header("x-api-key", "test-key"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"namespaces": ["namespace1"]})),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let namespace = RestNamespaceBuilder::new(mock_server.uri())
+            .header("x-api-key", "test-key")
+            .build();
+        let response = namespace
+            .list_namespaces(ListNamespacesRequest {
+                id: Some(vec!["test".to_string()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.namespaces, ["namespace1"]);
+    }
+
     async fn throttling_error_with_retry_after(retry_after: Option<&str>) -> lance_core::Error {
         let mock_server = MockServer::start().await;
         let mut response = ResponseTemplate::new(429).set_body_json(serde_json::json!({
