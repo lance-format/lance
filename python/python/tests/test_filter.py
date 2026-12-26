@@ -683,11 +683,34 @@ def test_filter_on_column_beside_root_extension_type(tmp_path):
         ),
         # Polars writes categorical columns as dictionary<uint32, large_string>.
         pytest.param(
-            pa.array(
-                [{"c": "a"}, {"c": "b"}],
-                pa.struct([("c", pa.dictionary(pa.uint32(), pa.large_string()))]),
+            pa.StructArray.from_arrays(
+                [
+                    pa.DictionaryArray.from_arrays(
+                        pa.array([0, 1], pa.uint32()),
+                        pa.array(["a", "b"], pa.large_string()),
+                    )
+                ],
+                ["c"],
             ),
             id="struct_of_categorical",
+        ),
+        # PyArrow before 16 cannot write these types to substrait.
+        pytest.param(pa.array(["a", "b"], pa.large_string()), id="large_string"),
+        pytest.param(pa.array([b"a", b"b"], pa.large_binary()), id="large_binary"),
+        pytest.param(pa.array([date(2024, 1, 1)] * 2, pa.date64()), id="date64"),
+        pytest.param(pa.array([1, 2], pa.time32("s")), id="time32"),
+        pytest.param(pa.array([1, 2], pa.timestamp("s")), id="timestamp_s"),
+        pytest.param(
+            pa.array([1, 2], pa.timestamp("us", "America/New_York")),
+            id="timestamp_time_zone",
+        ),
+        pytest.param(
+            pa.array(["a", "b"], pa.large_string()).dictionary_encode(),
+            id="dictionary",
+        ),
+        pytest.param(
+            pa.array([{"x": 1}] * 2, pa.struct([("x", pa.timestamp("ms"))])),
+            id="struct_of_timestamp_ms",
         ),
     ],
 )
@@ -862,11 +885,8 @@ def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, index
         pytest.param(
             pc.field("meta", "name") == "b",
             id="large_string",
-            marks=requires_pyarrow_16,
         ),
-        pytest.param(
-            pc.field("meta", "count") > 1, id="uint32", marks=requires_pyarrow_16
-        ),
+        pytest.param(pc.field("meta", "count") > 1, id="uint32"),
         pytest.param(
             pc.field("meta", "day") > pa.scalar(date(2024, 1, 1), pa.date64()),
             id="date64",
@@ -875,7 +895,6 @@ def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, index
         pytest.param(
             pc.field("meta", "inner", "key") == pa.scalar(b"y", pa.large_binary()),
             id="nested_large_binary",
-            marks=requires_pyarrow_16,
         ),
         pytest.param(pc.field("meta", "id") == 2, id="int64_beside_large_string"),
         pytest.param(
@@ -886,7 +905,6 @@ def test_pyarrow_filter_on_nanosecond_timestamp(tmp_path: Path, make_expr, index
         pytest.param(
             pc.field("tags").is_valid(),
             id="list_of_large_string",
-            marks=requires_pyarrow_16,
         ),
     ],
 )
@@ -1304,7 +1322,8 @@ def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
     """A literal that microseconds cannot hold must fail, not be rounded."""
     table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})
     ds = lance.write_dataset(table, tmp_path)
-    with pytest.raises(pa.ArrowNotImplementedError):
+    # PyArrow before 16 fails earlier, with ArrowInvalid.
+    with pytest.raises((pa.ArrowNotImplementedError, pa.ArrowInvalid)):
         ds.to_table(filter=pc.field("ts") >= pa.scalar(1, pa.timestamp("ns")))
 
 
@@ -1519,3 +1538,60 @@ def test_row_offset_filter_applies_limit_after_filter(
     ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
     result = ds.to_table(filter=predicate, limit=limit, offset=offset)
     assert result["x"].to_pylist() == expected
+
+
+@pytest.mark.parametrize(
+    ("values", "value"),
+    [
+        pytest.param(pa.array(["a", "b"], pa.large_string()), "b", id="large_string"),
+        pytest.param(
+            pa.array([b"a", b"b"], pa.large_binary()), b"b", id="large_binary"
+        ),
+        pytest.param(
+            pa.array([1, 2], pa.timestamp("s")),
+            datetime(1970, 1, 1, 0, 0, 2),
+            id="timestamp_s",
+        ),
+        pytest.param(
+            pa.array([1, 2], pa.timestamp("ms", "UTC")),
+            pa.scalar(2, pa.timestamp("ms", "UTC")),
+            id="timestamp_ms_utc",
+        ),
+        pytest.param(
+            pa.array(["a", "b"], pa.large_string()).dictionary_encode(),
+            "b",
+            id="dictionary",
+        ),
+    ],
+)
+def test_filter_on_type_old_pyarrow_cannot_write(tmp_path, values, value):
+    """PyArrow before 16 has no substrait conversion for these column types."""
+    table = pa.table({"id": [1, 2], "col": values})
+    ds = lance.write_dataset(table, tmp_path)
+    assert ds.to_table(filter=pc.field("col") == value)["id"].to_pylist() == [2]
+    assert ds.to_table(filter=pc.field("col") < value)["id"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize("literal_type", [pa.large_string(), pa.large_binary()])
+@pytest.mark.parametrize("column", ["id", "name", "large", "category"])
+def test_filter_rejects_null_large_literal(tmp_path, column, literal_type):
+    """PyArrow crashes the process when it casts such a literal."""
+    names = pa.array(["a", None], pa.large_string())
+    table = pa.table(
+        {
+            "id": [1, 2],
+            "name": names.cast(pa.string()),
+            "large": names,
+            "category": names.dictionary_encode(),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    null = pa.scalar(None, literal_type)
+    with pytest.raises(ValueError, match=r"Use is_null\(\)"):
+        ds.to_table(filter=(pc.field("id") == 1) | (pc.field(column) == null))
+    assert ds.to_table(filter=pc.field(column).is_valid())["id"].to_pylist()[0] == 1
+
+
+def test_filter_on_column_by_position(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path)
+    assert ds.count_rows(filter=pc.field(0) == 1) == 1

@@ -448,9 +448,14 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
 
     PyArrow 16 and later write unsigned integers, ``large_string``,
     ``large_binary``, ``date64``, ``time32`` and ``time64("ns")`` as Arrow's
-    user-defined types, which Lance decodes at any depth. With older PyArrow,
-    these types and ``time64`` need one inside a list, struct or map. PyArrow
-    writes a dictionary as its value type, so the value type decides.
+    user-defined types, which Lance decodes at any depth. They write a
+    dictionary as its value type, so the value type decides.
+
+    Older PyArrow has no substrait conversion for these types, except for
+    unsigned integers outside a list, struct or map. Nor has it one for
+    timestamps, unless they are in microseconds without a time zone or in UTC.
+    ``_bind_for_old_pyarrow`` replaces some of these types first, but not inside
+    a list or map.
     """
     if (
         pa.types.is_fixed_size_list(t)
@@ -462,17 +467,15 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
         return True
     if isinstance(t, pa.lib.BaseExtensionType):
         return True
-    if (
-        nested
-        and not _PYARROW_WRITES_ACERO_TYPES
-        and (
-            pa.types.is_unsigned_integer(t)
-            or pa.types.is_large_string(t)
-            or pa.types.is_large_binary(t)
-            or pa.types.is_date64(t)
-            or pa.types.is_time32(t)
-            or pa.types.is_time64(t)
-        )
+    if not _PYARROW_WRITES_ACERO_TYPES and (
+        (nested and pa.types.is_unsigned_integer(t))
+        or pa.types.is_large_string(t)
+        or pa.types.is_large_binary(t)
+        or pa.types.is_date64(t)
+        or pa.types.is_time32(t)
+        or pa.types.is_time64(t)
+        or pa.types.is_dictionary(t)
+        or (pa.types.is_timestamp(t) and (t.unit != "us" or t.tz not in (None, "UTC")))
     ):
         return True
     if pa.types.is_dictionary(t):
@@ -492,6 +495,47 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
             for child in (t.key_type, t.item_type)
         )
     return False
+
+
+def _bind_for_old_pyarrow(t: pa.DataType) -> pa.DataType:
+    """Replace types in *t* that PyArrow before 16 cannot write to substrait with
+    ones it can, also inside structs. Lance evaluates the filter with the stored
+    column types, so this does not change the result."""
+    if pa.types.is_large_string(t):
+        return pa.string()
+    if pa.types.is_large_binary(t):
+        return pa.binary()
+    if pa.types.is_timestamp(t):
+        return pa.timestamp("us", t.tz)
+    if pa.types.is_dictionary(t):
+        values = _bind_for_old_pyarrow(t.value_type)
+        return pa.dictionary(t.index_type, values, t.ordered)
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct([f.with_type(_bind_for_old_pyarrow(f.type)) for f in fields])
+    return t
+
+
+def _reject_null_large_literal(expression: pa.compute.Expression) -> None:
+    """Raise if *expression* has a null ``large_string`` or ``large_binary``
+    literal. PyArrow crashes the process when it casts one to another type, and
+    Lance cannot decode one that is not cast."""
+    # The pickled form is a record batch with a column for each literal. Printing
+    # the expression instead can crash before PyArrow 16.
+    try:
+        pickled = expression.__reduce__()[1][0]
+    except pa.ArrowNotImplementedError:
+        # Such as a column given by its position
+        return
+    for literal in pa.ipc.open_file(pickled).get_batch(0).columns:
+        if literal.null_count and (
+            pa.types.is_large_string(literal.type)
+            or pa.types.is_large_binary(literal.type)
+        ):
+            raise ValueError(
+                f"Filters do not support a null {literal.type} value. "
+                "Use is_null() to select nulls."
+            )
 
 
 def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
@@ -707,19 +751,19 @@ def _substrait_bindable_field(
 def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
     """Return the schema that binds dictionaries as their values, and columns that
     need a placeholder as one that a null check accepts."""
-    named = [
-        _substrait_bindable_field(field, i, named=True)
-        for i, field in enumerate(fields)
-    ]
     return pa.schema(
         [
-            field.with_type(
-                _widen_for_substrait(
-                    _bind_nanoseconds_as_microseconds(field.type),
-                    decode_dictionaries=True,
-                )
+            _substrait_bindable_field(
+                field.with_type(
+                    _widen_for_substrait(
+                        _bind_nanoseconds_as_microseconds(field.type),
+                        decode_dictionaries=True,
+                    )
+                ),
+                i,
+                named=True,
             )
-            for field in named
+            for i, field in enumerate(fields)
         ]
     )
 
@@ -729,6 +773,11 @@ def _serialize_expression(
 ) -> bytes:
     from pyarrow.substrait import serialize_expressions
 
+    _reject_null_large_literal(expression)
+    if not _PYARROW_WRITES_ACERO_TYPES:
+        schema = pa.schema(
+            [field.with_type(_bind_for_old_pyarrow(field.type)) for field in schema]
+        )
     # Keep each field's position so Substrait references still resolve against
     # the stored schema when PyArrow cannot serialize an unrelated field's type.
     scalar_schema = pa.schema(
@@ -1359,7 +1408,8 @@ def _build_vector_search_query(
 
     if (
         vector_type is not None
-        and not pa.types.is_nested(q.type)
+        # `is_nested` does not know fixed-size lists before PyArrow 16.
+        and not (pa.types.is_nested(q.type) or pa.types.is_fixed_size_list(q.type))
         and q_dim != vector_type.list_size
     ):
         raise ValueError(
@@ -2676,12 +2726,16 @@ class LanceScanner(pa.dataset.Scanner):
             fragment_id_index = reader.schema.get_field_index(fragment_id_column)
             if fragment_id_index < 0:
                 raise RuntimeError("scan_batches expected a source fragment column")
+            # PyArrow before 16 has no RecordBatch.remove_column.
+            other_columns = [
+                i for i in range(len(reader.schema)) if i != fragment_id_index
+            ]
 
             for batch in reader:
                 runs = pc.run_end_encode(
                     batch.column(fragment_id_index), run_end_type=pa.int64()
                 )
-                projected = batch.remove_column(fragment_id_index)
+                projected = batch.select(other_columns)
                 start = 0
                 for end, fragment_id in zip(
                     runs.run_ends.to_pylist(), runs.values.to_pylist()

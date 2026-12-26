@@ -983,6 +983,22 @@ def test_add_columns_udf_pandas_rejects_map_to_list_field_loss(
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+def test_add_columns_udf_pandas_rejects_fixed_size_list_field_loss(tmp_path):
+    dataset = lance.write_dataset(pa.table({"a": [0, 1]}), tmp_path)
+    returned = pa.list_(pa.struct([("x", pa.int64()), ("y", pa.int64())]), 1)
+    values = pa.array([[{"x": 1, "y": 2}], [{"x": 3, "y": 4}]], returned)
+    declared = pa.list_(pa.struct([("x", pa.int64())]), 1)
+
+    @lance.batch_udf(output_schema=pa.schema([pa.field("b", declared)]))
+    def func(batch):
+        column = values.take(batch["a"])
+        return pd.DataFrame({"b": pd.Series(column, dtype=pd.ArrowDtype(returned))})
+
+    with pytest.raises(Exception, match="does not match the expected schema"):
+        dataset.add_columns(func)
+    assert lance.dataset(tmp_path).schema.names == ["a"]
+
+
 @pytest.mark.parametrize("decorated", [False, True])
 def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
     # The schema is inferred from the first row, which lacks `y`.
@@ -1807,7 +1823,13 @@ def test_add_columns_rejects_list_child_in_another_container(tmp_path, container
             "abc",
             id="dictionary",
         ),
-        pytest.param(pa.field("z", pa.string_view()), "abc", "abc", id="string_view"),
+        pytest.param(
+            # PyArrow before 16 has no string_view.
+            pa.field("z", getattr(pa, "string_view", pa.string)()),
+            "abc",
+            "abc",
+            id="string_view",
+        ),
         pytest.param(
             pa.field("z", pa.list_(pa.float32(), 2)),
             [1.0, 2.0],

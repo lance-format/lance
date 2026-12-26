@@ -2960,7 +2960,10 @@ def test_packed_blob_writer_scalar_buffer_inputs(tmp_path, payload):
 
 
 @pytest.mark.parametrize(
-    "array_type", [pa.binary(), pa.large_binary(), pa.binary_view()]
+    "array_type",
+    [pa.binary(), pa.large_binary()]
+    # PyArrow before 16 has no binary_view.
+    + ([pa.binary_view()] if hasattr(pa, "binary_view") else []),
 )
 @pytest.mark.parametrize("as_chunked", [False, True], ids=["array", "chunked_array"])
 @pytest.mark.parametrize(

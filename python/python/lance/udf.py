@@ -121,7 +121,8 @@ def _cast_may_drop_fields(source: pa.DataType, target: pa.DataType) -> bool:
         source = source.storage_type
     while isinstance(target, pa.BaseExtensionType):
         target = target.storage_type
-    if not pa.types.is_nested(source):
+    # `is_nested` does not know fixed-size lists before PyArrow 16.
+    if not (pa.types.is_nested(source) or pa.types.is_fixed_size_list(source)):
         return False
     if pa.types.is_struct(source) and pa.types.is_struct(target):
         targets = {field.name: field.type for field in target}

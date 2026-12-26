@@ -419,6 +419,13 @@ def test_fragment_session(tmp_path: Path):
     expected = frag.take(indices=range(1, 50), columns=["a", "b"])
     actual = session.take(range(1, 50))
     assert actual == expected
+    for arrow_indices in [
+        pa.array(range(1, 50)),
+        pa.array(range(1, 50), pa.uint64()),
+        pa.chunked_array([pa.array(range(1, 9)), pa.array(range(9, 50))]),
+    ]:
+        assert session.take(arrow_indices) == expected
+        assert frag.take(arrow_indices, columns=["a", "b"]) == expected
 
     session = frag.open_session(columns=["a", "b"], with_row_address=True)
     assert session.take(range(1, 5)).schema.names == ["a", "b", "_rowaddr"]
@@ -1941,7 +1948,7 @@ def test_fragment_delete_rows(tmp_path: Path):
     dataset = lance.write_dataset(data, tmp_path)
     frag = dataset.get_fragment(0)
 
-    new_meta = frag.delete_rows([0, 5, 99])
+    new_meta = frag.delete_rows(pa.array([0, 5, 99]))
     assert new_meta is not None
     op = LanceOperation.Delete(
         updated_fragments=[new_meta],

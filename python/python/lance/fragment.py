@@ -56,7 +56,7 @@ from .types import (
     _rebase_nested_structs,
 )
 from .udf import BatchUDF, normalize_transform
-from .util import _check_take_indices
+from .util import _arrow_integers_to_list, _check_take_indices
 
 if TYPE_CHECKING:
     from pyarrow._compute import Expression
@@ -788,6 +788,7 @@ class LanceFragment(pa.dataset.Fragment):
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
     ) -> pa.Table:
         _check_take_indices(indices)
+        indices = _arrow_integers_to_list(indices)
         return pa.Table.from_batches([self._fragment.take(indices, columns=columns)])
 
     def to_batches(
@@ -1528,7 +1529,9 @@ class LanceFragment(pa.dataset.Fragment):
 
             Internal API. This method is not intended to be used by end users.
         """
-        raw_fragment = self._fragment.delete_rows([int(o) for o in offsets])
+        raw_fragment = self._fragment.delete_rows(
+            [int(o) for o in _arrow_integers_to_list(offsets)]
+        )
         if raw_fragment is None:
             return None
         return raw_fragment.metadata()
@@ -1979,4 +1982,6 @@ class FragmentSession:
         -------
         table : pyarrow.Table
         """
-        return pa.Table.from_batches([self._session.take(indices)])
+        return pa.Table.from_batches(
+            [self._session.take(_arrow_integers_to_list(indices))]
+        )
