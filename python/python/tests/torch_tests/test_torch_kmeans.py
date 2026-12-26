@@ -7,6 +7,7 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
+from lance.arrow import BFloat16Type, bfloat16_array
 
 torch = pytest.importorskip("torch")
 
@@ -70,6 +71,52 @@ def test_kmeans_fit_sliced_fixed_size_list():
     model.fit(vectors.slice(1, 4))
 
     assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
+@pytest.mark.parametrize(
+    "kind,pa_type,torch_dtype",
+    [
+        ("fsl", pa.float16(), torch.float16),
+        ("fsl", BFloat16Type(), torch.bfloat16),
+        ("fsl", pa.float32(), torch.float32),
+        ("fsl", pa.float64(), torch.float64),
+        ("fst", pa.float32(), torch.float32),
+    ],
+    ids=["fsl-f16", "fsl-bf16", "fsl-f32", "fsl-f64", "fst-f32"],
+)
+def test_kmeans_fit_skips_null_arrow_vectors(kind, pa_type, torch_dtype):
+    raw = [-10, 0, 0, 0, 999, 999, 0, 2, 8, 0, 888, 888, 10, 0, 20, 0]
+    values = (
+        bfloat16_array(raw)
+        if isinstance(pa_type, BFloat16Type)
+        else pa.array(raw, type=pa_type)
+    )
+    mask = pa.array([False, False, True, False, False, True, False, False])
+    vectors = pa.FixedSizeListArray.from_arrays(values, 2, mask=mask)
+    if kind == "fst":
+        vectors = pa.FixedShapeTensorArray.from_storage(
+            pa.fixed_shape_tensor(pa_type, [2]), vectors
+        )
+    centroids = torch.tensor([[0, 0], [8, 0]], dtype=torch_dtype)
+    model = KMeans(2, centroids=centroids, device="cpu", max_iters=1)
+
+    model.fit(vectors.slice(1, 6))
+
+    assert model.centroids.dtype == torch_dtype
+    assert model.centroids.tolist() == [[0, 1], [9, 0]]
+
+
+def test_kmeans_fit_all_null_arrow_vectors():
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array([1, 0, 0, 1], type=pa.float32()), 2, mask=pa.array([True, True])
+    )
+    preset = torch.eye(2)
+    model = KMeans(2, centroids=preset.clone(), device="cpu", max_iters=2)
+    model.fit(vectors)
+    assert torch.equal(model.centroids, preset)
+
+    with pytest.raises(ValueError, match="no finite vectors"):
+        KMeans(2, seed=0, device="cpu", max_iters=2).fit(vectors)
 
 
 def test_kmeans_float16_total_distance():
@@ -400,6 +447,36 @@ def test_kmeans_random_init_is_seeded():
     first, second = init(7), init(7)
     assert torch.equal(first, second)
     assert not torch.equal(first, init(8))
+    expected = data[np.random.default_rng(7).choice(len(data), 16)]
+    assert torch.equal(first, expected)
+
+
+def test_kmeans_random_init_skips_non_finite_rows():
+    mixed = torch.tensor(
+        [[float("nan"), float("nan")], [float("inf"), 0.0], [1.0, 0.0], [0.0, 1.0]]
+    )
+    for seed in (1, 3):
+        assert not torch.isfinite(
+            mixed[np.random.default_rng(seed).choice(len(mixed), 2)]
+        ).all()
+        model = KMeans(2, seed=seed, device="cpu")
+        model._random_init(mixed)
+        assert torch.isfinite(model.centroids).all()
+
+    nan_data = torch.tensor([[float("nan"), float("nan")], [1.0, 0.0], [0.0, 1.0]])
+    model = KMeans(2, seed=2, max_iters=3, device="cpu")
+    model.fit(nan_data)
+    assert torch.isfinite(model.centroids).all()
+
+    # Fewer than k finite rows still sample with replacement instead of failing.
+    model = KMeans(3, seed=3, max_iters=3, device="cpu")
+    model.fit(nan_data)
+    assert model.centroids.shape == (3, 2)
+    assert torch.isfinite(model.centroids).all()
+
+    all_bad = torch.tensor([[float("nan"), 1.0], [float("inf"), 0.0]])
+    with pytest.raises(ValueError, match="no finite vectors"):
+        KMeans(2, seed=0, max_iters=2, device="cpu").fit(all_bad)
 
 
 @pytest.mark.gpu
