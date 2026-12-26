@@ -4180,6 +4180,7 @@ dependencies = [
  "lance-table-runtime",
  "lance-tokenizer",
  "log",
+ "memmap2",
  "metrics",
  "moka",
  "num-traits",

@@ -96,9 +96,11 @@ pub use snapshot_identity::SnapshotIdentity;
 mod staged;
 pub mod statistics;
 mod take;
+mod utf8_view;
 pub use staged::{
     StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
 };
+pub use utf8_view::Utf8ViewReader;
 
 /// Transaction definitions for updating datasets
 ///

@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+use std::{collections::HashMap, sync::Arc};
+
+use arrow_array::{
+    Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, cast::AsArray,
+    types::UInt64Type,
+};
+use arrow_schema::{DataType, Field, Schema};
+use lance::{
+    Dataset, Result,
+    dataset::{
+        Utf8ViewReader, WriteParams,
+        optimize::{CompactionOptions, compact_files},
+    },
+    index::DatasetIndexExt,
+};
+use lance_core::{ROW_ADDR, utils::address::RowAddress};
+use lance_encoding::constants::{
+    COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+};
+use lance_index::{IndexType, scalar::ScalarIndexParams};
+
+fn batch(texts: &[Option<&str>], codec: &str) -> RecordBatch {
+    let field = Field::new("text", DataType::Utf8, true).with_metadata(HashMap::from([
+        (COMPRESSION_META_KEY.into(), codec.into()),
+        (
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        ),
+    ]));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        field,
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from_iter_values(0..texts.len() as i32)),
+            Arc::new(StringArray::from(texts.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+async fn write(path: &str, batch: RecordBatch) -> Result<Dataset> {
+    let schema = batch.schema();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        path,
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+fn reader(ds: &Dataset) -> Utf8ViewReader {
+    // SAFETY: this test owns an isolated dataset and never mutates files in place.
+    unsafe { Utf8ViewReader::try_new(Arc::new(ds.clone()), "text").unwrap() }
+}
+
+#[tokio::test]
+async fn indexed_sparse_views_retain_the_original_frames_across_compaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let long = "Αβγ 日本語 🦀\n".repeat(8192);
+    let other = "a different file\n".repeat(4096);
+    let texts = [
+        Some("short"),
+        Some(long.as_str()),
+        None,
+        Some(""),
+        Some(other.as_str()),
+        Some("last"),
+    ];
+    let mut ds = write(dir.path().to_str().unwrap(), batch(&texts, "none")).await?;
+    assert_eq!(ds.fragments().len(), 2);
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await?;
+    let mut scan = ds.scan();
+    scan.empty_project()?
+        .with_row_address()
+        .filter("id IN (1, 4)")?;
+    let plan = scan.explain_plan(false).await?;
+    assert!(plan.contains("ScalarIndex"), "{plan}");
+    let candidates = scan.try_into_batch().await?;
+    let addresses = candidates
+        .column_by_name(ROW_ADDR)
+        .unwrap()
+        .as_primitive::<UInt64Type>()
+        .values();
+    let old = reader(&ds);
+    let result = old.take(addresses).await?;
+    assert_eq!(result.iter().collect::<Vec<_>>(), [texts[1], texts[4]]);
+    let again = old.take(&[addresses[0], addresses[0]]).await?;
+    assert_eq!(result.value(0).as_ptr(), again.value(1).as_ptr());
+    // Each block is a slice of the original encoded page, excluding
+    // length prefixes and bytes belonging to unselected rows.
+    assert_eq!(result.data_buffers().len(), 2);
+    for (i, block) in result.data_buffers().iter().enumerate() {
+        assert!(block.ptr_offset() >= 4);
+        assert_eq!(block.as_ptr(), result.value(i).as_ptr());
+        assert_eq!(block.as_slice(), result.value(i).as_bytes());
+    }
+    let addresses = [4, 1, 0, 3, 2, 1].map(|i| u64::from(RowAddress::new_from_parts(i / 4, i % 4)));
+    let reordered = old.take(&addresses).await?;
+    let ordinary = Arc::new(ds.clone())
+        .take_by_addresses_builder(&addresses, ds.schema().project(&["text"])?)?
+        .execute()
+        .await?;
+    assert!(
+        reordered
+            .iter()
+            .eq(ordinary.column(0).as_string::<i32>().iter())
+    );
+    assert!(old.take(&[]).await?.is_empty());
+    assert!(
+        old.take(&[u64::from(RowAddress::new_from_parts(0, 100))])
+            .await
+            .is_err()
+    );
+    ds.delete("id = 1").await?;
+    let current = reader(&ds);
+    assert_eq!(
+        current.take(&addresses).await?.iter().collect::<Vec<_>>(),
+        [texts[4], texts[0], texts[3], None]
+    );
+    assert_eq!(old.take(&addresses).await?.len(), 6);
+    compact_files(&mut ds, CompactionOptions::default(), None).await?;
+    assert_eq!(ds.fragments().len(), 1);
+    let compacted = reader(&ds)
+        .take(
+            &[0, 1, 2, 3, 4]
+                .map(|i| u64::from(RowAddress::new_from_parts(ds.fragments()[0].id as u32, i))),
+        )
+        .await?;
+    assert_eq!(
+        compacted.iter().collect::<Vec<_>>(),
+        [texts[0], texts[2], texts[3], texts[4], texts[5]]
+    );
+    drop((old, current, again, reordered, ds));
+    assert_eq!(result.value(0), long);
+    assert_eq!(result.value(1), other);
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_and_compressed_pages_use_ordinary_take() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let long = "this is not mapped".repeat(8192);
+    let texts = [Some(long.as_str()), None, Some("")];
+    for (path, codec) in [
+        ("memory://", "none"),
+        (dir.path().to_str().unwrap(), "zstd"),
+    ] {
+        let ds = write(path, batch(&texts, codec)).await?;
+        let result = reader(&ds).take(&[2, 0, 1, 0]).await?;
+        assert_eq!(
+            result.iter().collect::<Vec<_>>(),
+            [texts[2], texts[0], None, texts[0]]
+        );
+    }
+    Ok(())
+}

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod plain;
+pub use plain::PlainFullZipPage;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt::Debug;
