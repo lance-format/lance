@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex, atomic::AtomicU64};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use arrow_select;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_expr::PhysicalExpr;
@@ -33,11 +32,10 @@ use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
 use lance_table_runtime::write::{DeletionArtifacts, DeletionWriteOptions, write_deletions};
 
-use super::WriteInputLayout;
-use super::add_source_skipped_duplicates;
 use super::ledger::{
     ControlColumnIndices, LedgerOutcome, MergeLedger, RowSelection, SharedLedger, lock_ledger,
 };
+use super::{WriteInputLayout, add_source_skipped_duplicates, select_write_rows};
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::rowids::place_carried_row_lineage;
 use crate::dataset::write::merge_insert::inserted_rows::KeyExistenceFilter;
@@ -366,27 +364,11 @@ impl FullSchemaMergeInsertExec {
         data_column_indices: &[usize],
         output_schema: Arc<Schema>,
     ) -> DFResult<RecordBatch> {
-        // If no rows to keep, return empty batch
         if keep_rows.is_empty() {
-            let empty_columns: Vec<_> = output_schema
-                .fields()
-                .iter()
-                .map(|field| arrow_array::new_empty_array(field.data_type()))
-                .collect();
-            return RecordBatch::try_new(output_schema, empty_columns)
-                .map_err(datafusion::error::DataFusionError::from);
+            return Ok(RecordBatch::new_empty(output_schema));
         }
-
-        // Create indices for rows to keep
-        let indices = arrow_array::UInt32Array::from(keep_rows);
-
-        // Take only the rows we want to keep
-        let filtered_batch = arrow_select::take::take_record_batch(batch, &indices)?;
-
-        // First retain the source field layout, then recursively project it into
-        // the dataset layout. The latter is required for nested structs whose
-        // children were supplied in a different order.
-        let projected = filtered_batch.project(data_column_indices)?;
+        let projected = select_write_rows(batch.project(data_column_indices)?, keep_rows)?;
+        // Nested struct children can still be in a different order from the dataset.
         projected
             .project_by_schema(output_schema.as_ref())
             .map_err(datafusion::error::DataFusionError::from)
@@ -1137,7 +1119,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::record_batch;
+    use arrow_array::{ArrayRef, StructArray, UInt32Array, record_batch};
     use datafusion::physical_plan::empty::EmptyExec;
     use futures::TryStreamExt;
     use lance_derive::async_trait;
@@ -1154,6 +1136,42 @@ mod tests {
     use lance_table::format::{ROW_CREATED_AT_VERSION_FIELD_ID, RowDatasetVersionMeta};
     use lance_table::rowids::version::write_dataset_versions;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::all(vec![0, 1, 2])]
+    #[case::filtered(vec![0, 2])]
+    #[case::none(vec![])]
+    fn filtered_batch_projects_nested_fields(#[case] rows: Vec<u32>) {
+        let fields = record_batch!(
+            ("a", Int32, [Some(10), Some(20), None]),
+            ("b", Int32, [1, 2, 3])
+        )
+        .unwrap();
+        let source =
+            record_batch!(("key", Int32, [11, 12, 13]), (ROW_ID, UInt64, [1, 2, 3])).unwrap();
+        let nested = |fields| Arc::new(StructArray::from(fields)) as ArrayRef;
+        let input = RecordBatch::try_from_iter([
+            ("data", nested(fields.project(&[1, 0]).unwrap())),
+            (ROW_ID, source[ROW_ID].clone()),
+            ("key", source["key"].clone()),
+        ])
+        .unwrap();
+        let target =
+            RecordBatch::try_from_iter([("key", source["key"].clone()), ("data", nested(fields))])
+                .unwrap();
+
+        let result = FullSchemaMergeInsertExec::create_filtered_batch(
+            &input,
+            rows.clone(),
+            &[2, 0],
+            target.schema(),
+        )
+        .unwrap();
+        if rows.len() == input.num_rows() {
+            assert!(Arc::ptr_eq(&result["key"], &input["key"]));
+        }
+        assert_eq!(result, target.take(&UInt32Array::from(rows)).unwrap());
+    }
 
     async fn splitter_fixture() -> (FullSchemaMergeInsertExec, SharedLedger) {
         let batch = record_batch!(("key", UInt32, [0]), ("value", UInt32, [0])).unwrap();

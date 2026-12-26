@@ -35,7 +35,7 @@ use crate::dataset::write::merge_insert::{
 use super::ledger::{ControlColumnIndices, MergeLedger};
 use super::{
     MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult, WriteInputLayout,
-    add_source_skipped_duplicates,
+    add_source_skipped_duplicates, select_write_rows,
 };
 use crate::dataset::write::merge_insert::analysis;
 
@@ -231,13 +231,15 @@ impl InPlaceMergeInsertExec {
         let stream = input_stream.map(move |batch_result| -> DFResult<RecordBatch> {
             let batch = batch_result?;
             let selection = ledger.apply(&controls.view(&batch)?)?;
-            project_kept_rows(
-                &batch,
-                selection.updates,
-                controls.row_addr(),
-                &data_column_indices,
-                schema.clone(),
-            )
+            if selection.updates.is_empty() {
+                return Ok(RecordBatch::new_empty(schema.clone()));
+            }
+            let columns = std::iter::once(controls.row_addr())
+                .chain(data_column_indices.iter().copied())
+                .map(|idx| batch.column(idx).clone())
+                .collect();
+            let projected = RecordBatch::try_new(schema.clone(), columns)?;
+            select_write_rows(projected, selection.updates)
         });
 
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -245,35 +247,6 @@ impl InPlaceMergeInsertExec {
             stream,
         )))
     }
-}
-
-fn project_kept_rows(
-    batch: &RecordBatch,
-    keep_rows: Vec<u32>,
-    rowaddr_idx: usize,
-    data_column_indices: &[usize],
-    output_schema: SchemaRef,
-) -> DFResult<RecordBatch> {
-    let mut source_indices = Vec::with_capacity(data_column_indices.len() + 1);
-    source_indices.push(rowaddr_idx);
-    source_indices.extend_from_slice(data_column_indices);
-
-    if keep_rows.is_empty() {
-        let empty = output_schema
-            .fields()
-            .iter()
-            .map(|field| arrow_array::new_empty_array(field.data_type()))
-            .collect::<Vec<_>>();
-        return RecordBatch::try_new(output_schema, empty).map_err(DataFusionError::from);
-    }
-
-    let indices = arrow_array::UInt32Array::from(keep_rows);
-    let taken = arrow_select::take::take_record_batch(batch, &indices)?;
-    let columns = source_indices
-        .iter()
-        .map(|&idx| taken.column(idx).clone())
-        .collect::<Vec<_>>();
-    RecordBatch::try_new(output_schema, columns).map_err(DataFusionError::from)
 }
 
 impl DisplayAs for InPlaceMergeInsertExec {
