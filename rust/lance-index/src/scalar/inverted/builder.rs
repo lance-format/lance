@@ -3684,6 +3684,7 @@ async fn consolidate_group(
     let mut written_ids = Vec::new();
     let mut files = Vec::new();
     let mut accumulated: Option<InnerBuilder> = None;
+    let mut empty_coordinate_builder: Option<InnerBuilder> = None;
     let mut observed_decoded_per_stored_num = DECODED_PER_STORED_NUM;
     let max_observed_decoded_per_stored_num = 64 * DECODED_PER_STORED_DEN;
     for member in &group.members {
@@ -3752,6 +3753,11 @@ async fn consolidate_group(
             .advance(PARTITION_FILE_SUFFIXES.len() as u64)
             .await?;
         if builder.is_empty() {
+            // Only a partition's document schema records list-element
+            // granularity, so a group without documents must still write one.
+            if builder.docs.coordinate_rank() > 0 && empty_coordinate_builder.is_none() {
+                empty_coordinate_builder = Some(builder);
+            }
             continue;
         }
         let held = accumulated
@@ -3805,6 +3811,9 @@ async fn consolidate_group(
             );
             written_ids.push(id);
         }
+    }
+    if accumulated.is_none() && written_ids.is_empty() {
+        accumulated = empty_coordinate_builder;
     }
     if let Some(mut builder) = accumulated {
         let id = reserved_ids.next().ok_or_else(|| {
@@ -3881,7 +3890,7 @@ mod tests {
     use crate::metrics::NoOpMetricsCollector;
     use crate::progress::IndexBuildProgress;
     use crate::scalar::inverted::query::Operator;
-    use crate::scalar::inverted::{MemBM25Scorer, Scorer};
+    use crate::scalar::inverted::{DocumentGranularity, MemBM25Scorer, Scorer};
     use crate::scalar::{IndexFile, IndexReader, IndexWriter, ScalarIndex};
     use arrow_array::{RecordBatch, StringArray, UInt32Array, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
@@ -7292,6 +7301,59 @@ mod tests {
         let mut hits = row_ids.into_iter().zip(scores).collect::<Vec<_>>();
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         hits
+    }
+
+    #[tokio::test]
+    async fn test_update_without_documents_keeps_list_element_granularity() -> Result<()> {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("doc", DataType::Utf8, true),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+            Field::new(doc_index_storage_column(0), DataType::UInt32, false),
+        ]));
+        let real = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["common text"])),
+                Arc::new(UInt64Array::from(vec![7u64])),
+                Arc::new(UInt32Array::from(vec![1u32])),
+            ],
+        )?;
+        let empty = RecordBatch::new_empty(schema.clone());
+        let params = consolidation_params()
+            .num_workers(1)
+            .document_granularity(DocumentGranularity::ListElement);
+        let root = TempDir::default();
+        let storage = Arc::new(Storage::local());
+        let mut previous: Option<Arc<InvertedIndex>> = None;
+        for (step, batch) in [empty.clone(), empty, real].into_iter().enumerate() {
+            let store = Arc::new(LanceIndexStore::new(
+                storage.clone(),
+                root.obj_path().join(step.to_string()),
+                Arc::new(LanceCache::no_cache()),
+            ));
+            let input = Box::pin(RecordBatchStreamAdapter::new(
+                schema.clone(),
+                stream::iter(vec![Ok(batch)]),
+            ));
+            if let Some(index) = &previous {
+                index.update(input, store.as_ref(), None).await?;
+            } else {
+                InvertedIndexBuilder::new(params.clone())
+                    .update(input, store.as_ref(), None)
+                    .await?;
+            }
+            let index = InvertedIndex::load(store, None, &LanceCache::no_cache()).await?;
+            assert_eq!(index.partition_count(), 1, "after update {step}");
+            assert_eq!(
+                index.params().get_document_granularity(),
+                DocumentGranularity::ListElement,
+                "after update {step}"
+            );
+            previous = Some(index);
+        }
+        let index = previous.unwrap();
+        assert_eq!(index.partitions[0].docs.len(), 1);
+        Ok(())
     }
 
     #[rstest::rstest]
