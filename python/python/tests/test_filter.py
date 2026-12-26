@@ -1202,6 +1202,71 @@ def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
     assert duckdb.sql(query).fetchall() == [(2,)]
 
 
+@pytest.mark.parametrize("unit", ["s", "ms"])
+@pytest.mark.parametrize("tz", [None, "UTC", "America/New_York"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda ts, t: ts != t, id="ne"),
+        pytest.param(lambda ts, t: ts < t, id="lt"),
+        pytest.param(lambda ts, t: ts <= t, id="le"),
+        pytest.param(lambda ts, t: ts > t, id="gt"),
+        pytest.param(lambda ts, t: ~(ts >= t), id="not"),
+        pytest.param(lambda ts, t: (ts > t) & (pc.field("u8") < 5), id="wider_literal"),
+        pytest.param(lambda ts, t: pc.field("s", "ts") <= t, id="struct_field"),
+        pytest.param(lambda ts, t: ts == pc.field("us"), id="finer_column"),
+    ],
+)
+def test_pyarrow_filter_on_coarse_timestamp(
+    tmp_path: Path, make_expr, indexed, tz, unit
+):
+    """PyArrow casts a column in seconds or milliseconds to compare it with a
+    datetime that has microseconds, and its Substrait serializer rejects that
+    cast. The PyArrow table filter is the expected result."""
+    time = pa.scalar(_NS_FILTER_TIME).cast(pa.timestamp("us", tz))
+    base = time.cast(pa.timestamp(unit, tz), safe=False).value
+    # The literal lies between `base` and the next value of the column.
+    values = [None, base - 1, base, base + 1, base + 2, -1]
+    ts = pa.array(values, pa.timestamp(unit, tz))
+    # Rows 1 and 3 are one microsecond away from the coarse column.
+    offsets = pa.array([0, 1, 0, 1, 0, 0], pa.int64())
+    us = pc.add(ts.cast(pa.timestamp("us", tz)).cast(pa.int64()), offsets)
+    table = pa.table(
+        {
+            "id": range(len(values)),
+            "ts": ts,
+            "us": us.cast(pa.timestamp("us", tz)),
+            "u8": pa.array(range(len(values)), pa.uint8()),
+            "s": pa.StructArray.from_arrays([ts], ["ts"]),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=4)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    expr = make_expr(pc.field("ts"), time)
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < len(values)
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(len(values)) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+def test_pyarrow_filter_on_millisecond_timestamp_with_datetime(tmp_path: Path):
+    """The datetime passed directly, as in a filter on ``datetime.now()``."""
+    seconds = _NS_FILTER_TIME.replace(microsecond=0)
+    times = [seconds, seconds + timedelta(seconds=1), None]
+    table = pa.table({"ts": pa.array(times, pa.timestamp("ms"))})
+    ds = lance.write_dataset(table, tmp_path)
+    recent = ds.to_table(filter=pc.field("ts") > _NS_FILTER_TIME)
+    assert recent["ts"].to_pylist() == [times[1]]
+    assert ds.to_table(filter=pc.field("ts") == _NS_FILTER_TIME).num_rows == 0
+
+
 def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
     """A literal that microseconds cannot hold must fail, not be rounded."""
     table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})

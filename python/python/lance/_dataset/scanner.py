@@ -540,6 +540,9 @@ def _widen_for_substrait(
         return pa.struct([])
     if pa.types.is_integer(t):
         return pa.int64()
+    if pa.types.is_timestamp(t) and t.unit in ("s", "ms"):
+        # Python datetimes have microseconds, which these units cannot hold.
+        return pa.timestamp("us", t.tz)
     if pa.types.is_float32(t):
         return pa.float64()
     if pa.types.is_fixed_size_binary(t):
