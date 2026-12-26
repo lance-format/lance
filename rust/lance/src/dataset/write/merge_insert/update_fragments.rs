@@ -1073,6 +1073,7 @@ mod tests {
             false,
             BlobPayloadInventory::default(),
             None,
+            None,
         )
         .await
         .unwrap_err();
