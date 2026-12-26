@@ -10,6 +10,7 @@ import math
 import operator
 import random
 import re
+import types
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
@@ -32,8 +33,8 @@ import pyarrow.compute as pc
 
 import lance
 from lance._dataset.scanner import _is_blob_field
+from lance.dependencies import _NUMPY_AVAILABLE, torch
 from lance.dependencies import numpy as np
-from lance.dependencies import torch
 from lance.log import LOGGER
 from lance.udf import _quoted
 
@@ -346,6 +347,79 @@ def _ordered_binary_sample_columns(
     return names if has_binary else None
 
 
+def _normalize_sample_columns(columns: Any) -> Any:
+    """Convert accepted column sequences to deduplicated lists for scanning."""
+    if columns is None or isinstance(columns, dict):
+        return columns
+    if isinstance(columns, (list, tuple)):
+        items = list(columns)
+        if all(isinstance(col, str) for col in items):
+            return list(dict.fromkeys(items))
+        return items
+    if _NUMPY_AVAILABLE and isinstance(columns, np.ndarray) and columns.ndim == 1:
+        items = columns.tolist()
+        if all(isinstance(col, str) for col in items):
+            return list(dict.fromkeys(items))
+    return columns
+
+
+def _scan_without_saved_columns(
+    dataset: lance.LanceDataset,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    scan_fn,
+):
+    """Call *scan_fn* without saved ``columns`` while preserving overrides."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if columns is None or defaults.get("columns") is None:
+        return scan_fn(dataset)
+    without_columns = {
+        key: value for key, value in defaults.items() if key != "columns"
+    }
+    if "scanner" in vars(dataset):
+        # Do not mutate or rebind the caller's _default_scan_options because
+        # concurrent or reentrant scans would observe missing saved columns.
+        # Replaced-scanner conflict handling is tracked in #11338 / #13745.
+        return scan_fn(dataset)
+    if type(dataset) is lance.LanceDataset:
+        scan_ds = copy.copy(dataset)
+        scan_ds._default_scan_options = without_columns
+        return scan_fn(scan_ds)
+    if not isinstance(columns, dict) and not isinstance(defaults["columns"], dict):
+        # An explicit list replaces a saved list without copying the subclass.
+        return scan_fn(dataset)
+    # Preserve subclass overrides because LanceDataset.__copy__ always returns
+    # a plain LanceDataset.
+    cls = type(dataset)
+    scan_ds = cls.__new__(cls)
+    scan_ds.__dict__.update(vars(dataset))
+    for base in cls.__mro__:
+        slots = base.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        prefix = base.__name__.lstrip("_")
+        for slot in slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            attr = (
+                f"_{prefix}{slot}"
+                if prefix and slot.startswith("__") and not slot.endswith("__")
+                else slot
+            )
+            member = base.__dict__.get(attr)
+            if isinstance(member, types.MemberDescriptorType):
+                try:
+                    value = member.__get__(dataset, cls)
+                except AttributeError:
+                    continue
+                member.__set__(scan_ds, value)
+    if hasattr(dataset, "_ds"):
+        scan_ds._ds = copy.copy(dataset._ds)
+    if getattr(dataset, "_read_params", None):
+        scan_ds._read_params = dataset._read_params.copy()
+    scan_ds._default_scan_options = without_columns
+    return scan_fn(scan_ds)
+
+
 def _sample_saved_scan(
     dataset: lance.LanceDataset,
     n: int,
@@ -356,25 +430,12 @@ def _sample_saved_scan(
     n = operator.index(n)
     if n < 0:
         raise ValueError("Sample larger than population or is negative")
-    if isinstance(columns, tuple):
-        # take accepts a tuple of names, the scanner only a list.
-        columns = list(columns)
+    columns = _normalize_sample_columns(columns)
     defaults = getattr(dataset, "_default_scan_options", None) or {}
-    if (
-        columns is not None
-        and defaults.get("columns") is not None
-        and type(dataset) is lance.LanceDataset
-        and "scanner" not in vars(dataset)
-    ):
-        # Explicit columns replace the saved ones, but the scanner builder keeps a
-        # saved list beside an explicit dict and cannot apply a saved dict, and
-        # the scan fails either way. Scan a copy without the saved columns. A
-        # subclass or a dataset whose scanner was replaced is not copied,
-        # because LanceDataset.__copy__ drops the override.
-        dataset = copy.copy(dataset)
-        dataset._default_scan_options = {
-            key: value for key, value in defaults.items() if key != "columns"
-        }
+    if columns is None and isinstance(defaults.get("columns"), dict):
+        # ScannerBuilder.apply_defaults expands dict values as kwargs, so
+        # promote a saved projection dict to explicit columns before scanning.
+        columns = defaults["columns"]
     late_columns = (
         _ordered_binary_sample_columns(dataset, columns, shuffle) if n else None
     )
@@ -382,7 +443,9 @@ def _sample_saved_scan(
         # The ID scan and the following take must use the same pinned snapshot,
         # even if the caller updates its dataset object in the meantime.
         dataset = copy.copy(dataset)
-    scanner = dataset.scanner(columns=columns)
+    scanner = _scan_without_saved_columns(
+        dataset, columns, lambda ds: ds.scanner(columns=columns)
+    )
     if n == 0:
         return scanner.projected_schema.empty_table()
 
@@ -485,6 +548,88 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     )
 
 
+def _strip_trailing_sql_semicolons(sql: str) -> str:
+    """Strip trailing SQL `;` terminators (matching Lance's parse_sql_filter)."""
+    n = len(sql)
+    i = 0
+    end = 0
+    while i < n:
+        ch = sql[i]
+        if ch.isspace() or ch == ";":
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            close = sql.find("*/", i + 2)
+            if close == -1:
+                return sql
+            i = close + 2
+        elif ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                else:
+                    i += 1
+            if not closed:
+                return sql
+            end = i
+        else:
+            i += 1
+            end = i
+    return sql[:end] if end > 0 else sql
+
+
+def _unwrap_expr_filter(filt: Any) -> Any:
+    """Extract the expression filter from saved ScannerBuilder dict wrappers."""
+    seen: set[int] = set()
+    while isinstance(filt, dict):
+        if id(filt) in seen:
+            return None
+        seen.add(id(filt))
+        if "expr_filter" in filt or "search_filter" in filt:
+            filt = filt.get("expr_filter")
+        elif "filter" in filt:
+            filt = filt.get("filter")
+        else:
+            return None
+    return filt
+
+
+def _combine_filters(saved_filter: Any, scan_filter: Any) -> Any:
+    """Combine a saved filter with an explicit scan filter without replacing it."""
+    if scan_filter is None:
+        return None
+    saved_expr = _unwrap_expr_filter(saved_filter)
+    if saved_expr is None:
+        return scan_filter
+    if isinstance(scan_filter, dict) and (
+        "expr_filter" in scan_filter or "search_filter" in scan_filter
+    ):
+        if scan_filter.get("expr_filter") is None:
+            return scan_filter
+        return {
+            **scan_filter,
+            "expr_filter": _combine_filters(saved_expr, scan_filter["expr_filter"]),
+        }
+    if isinstance(scan_filter, str) and isinstance(saved_expr, str):
+        lhs = _strip_trailing_sql_semicolons(saved_expr)
+        rhs = _strip_trailing_sql_semicolons(scan_filter)
+        return f"({lhs}\n) AND ({rhs}\n)"
+    if isinstance(scan_filter, pc.Expression) and isinstance(saved_expr, pc.Expression):
+        return saved_expr & scan_filter
+    return scan_filter
+
+
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -535,9 +680,9 @@ def maybe_sample(
     selection algorithm and corrected stratum window bounds change exact sampled
     rows and random-state advancement for a given seed compared with earlier
     implementations. Without an explicit filter, a saved search, filter,
-    fragment selection or window makes partial sampling use the scan rather than
-    dataset-wide positions. This scans the matching rows once and buffers
-    a number of rows proportional to ``n``. Partial filtered sampling
+    aggregate, fragment selection or window makes partial sampling use the scan
+    rather than dataset-wide positions. This scans the matching rows once and
+    buffers a number of rows proportional to ``n``. Partial filtered sampling
     drops nulls within each shard of the saved window.
     """
     if n < 0:
@@ -545,6 +690,10 @@ def maybe_sample(
     if max_takes <= 0:
         raise ValueError(f"max_takes must be positive, got {max_takes}")
 
+    orig_dataset = dataset
+    has_scanner_override = isinstance(
+        dataset, lance.LanceDataset
+    ) and "scanner" in vars(dataset)
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)
     elif type(dataset) is lance.LanceDataset:
@@ -565,20 +714,43 @@ def maybe_sample(
         # A scan of deleted rows needs its saved row ID. With nothing saved, leave
         # the option out: a dataset subclass may not accept it.
         with_row_id = None
+    has_aggregate = defaults.get("substrait_aggregate") is not None
+    if has_aggregate:
+        columns = _normalize_sample_columns(columns)
+        if columns is None and isinstance(defaults.get("columns"), dict):
+            columns = defaults["columns"]
     scoped_sample = filt is None and (
-        include_deleted or _has_saved_row_selection(dataset)
+        include_deleted or has_aggregate or _has_saved_row_selection(dataset)
     )
     if full_scan or scoped_sample:
-        batches = dataset.to_batches(
-            columns=columns,
-            batch_size=batch_size,
-            filter=filt,
-            **({} if with_row_id is None else {"with_row_id": with_row_id}),
-        )
-        # A scan including deleted rows can exceed the live row count even
-        # when the requested sample covers every live row.
-        if full_scan and (
-            not include_deleted or n >= live_rows + dataset._ds.count_deleted_rows()
+        if has_aggregate:
+            scan_filter = _combine_filters(defaults.get("filter"), filt)
+            target_ds = orig_dataset if has_scanner_override else dataset
+            batches = _scan_without_saved_columns(
+                target_ds,
+                columns,
+                lambda ds: ds.to_batches(
+                    columns=columns,
+                    batch_size=batch_size,
+                    filter=scan_filter,
+                    **({} if with_row_id is None else {"with_row_id": with_row_id}),
+                ),
+            )
+        else:
+            batches = dataset.to_batches(
+                columns=columns,
+                batch_size=batch_size,
+                filter=filt,
+                **({} if with_row_id is None else {"with_row_id": with_row_id}),
+            )
+        # A scan including deleted rows or an empty-dataset global aggregate
+        # can exceed the live row count even when n >= live_rows.
+        if (
+            full_scan
+            and (not has_aggregate or n > 0)
+            and (
+                not include_deleted or n >= live_rows + dataset._ds.count_deleted_rows()
+            )
         ):
             yield from batches
         else:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import json
 import random
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lance._dataset.scanner import serialize_row_addrs
+from lance.dataset import ColumnOrdering
 from lance.sampler import (
     FullScanSampler,
     ShardedBatchSampler,
@@ -2491,3 +2493,657 @@ def test_dataset_sample_whole_dataset_literal_column_names_with_row_metadata(
     actual = view.sample(len(view), randomize_order=False)
     assert actual.schema.equals(expected.schema)
     assert actual.equals(expected)
+
+
+def _substrait_aggregate(table: pa.Table, sql: str) -> bytes:
+    from datafusion import SessionContext
+    from datafusion.substrait import Plan, Producer
+
+    ctx = SessionContext()
+    ctx.register_record_batches("source", [table.to_batches()])
+    query = ctx.sql(sql)
+    aggregate = query.logical_plan().inputs()[0]
+    plan = json.loads(Producer.to_substrait_plan(aggregate, ctx).to_json())
+    plan["relations"][0]["root"]["names"] = query.schema().names
+    return Plan.from_json(json.dumps(plan)).encode()
+
+
+def test_dataset_sample_saved_substrait_aggregate(tmp_path, preserve_numpy_state):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5],
+            "g": [0, 0, 1, 1, 2, 2],
+            "value": [10, 20, 30, 40, 50, 60],
+        }
+    )
+    lance.write_dataset(data, tmp_path / "data", max_rows_per_file=2)
+
+    max_agg = _substrait_aggregate(data, "SELECT max(value) AS value FROM source")
+    view = lance.dataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": max_agg}
+    )
+    expected = view.to_table()
+    assert expected.to_pylist() == [{"value": 60}]
+    assert view.sample(1).equals(expected)
+    assert view.sample(1, randomize_order=False).equals(expected)
+    assert view.sample(1, columns=("value",)).equals(expected)
+    assert view.sample(1, columns=["value", "value"], randomize_order=False).equals(
+        expected
+    )
+    assert view.sample(1, columns=np.array(["value"]), randomize_order=False).equals(
+        expected
+    )
+    assert view.sample(
+        1, columns=np.array(["value", "value"]), randomize_order=False
+    ).equals(expected)
+
+    empty_sample = view.sample(0)
+    assert empty_sample.num_rows == 0
+    assert empty_sample.schema == expected.schema
+    for bad_n in (2, -1):
+        with pytest.raises(ValueError, match="Sample larger than population"):
+            view.sample(bad_n)
+
+    alias_agg = _substrait_aggregate(data, "SELECT max(value) AS total FROM source")
+    alias_view = lance.dataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": alias_agg}
+    )
+    alias_expected = alias_view.to_table()
+    assert alias_view.sample(1).equals(alias_expected)
+    assert alias_view.sample(0).schema == alias_expected.schema
+
+    meta_view = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={
+            "substrait_aggregate": max_agg,
+            "with_row_id": True,
+            "with_row_address": True,
+        },
+    )
+    assert meta_view.sample(1).equals(meta_view.to_table())
+
+    grouped_agg = _substrait_aggregate(
+        data, "SELECT g, sum(value) AS total FROM source GROUP BY g"
+    )
+    grouped_view = lance.dataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": grouped_agg}
+    )
+    grouped_expected = grouped_view.to_table().sort_by("g")
+    grouped_rows = grouped_expected.to_pylist()
+    assert grouped_rows == [
+        {"g": 0, "total": 30},
+        {"g": 1, "total": 70},
+        {"g": 2, "total": 110},
+    ]
+    partial = grouped_view.sample(2)
+    assert partial.num_rows == 2
+    assert len({row["g"] for row in partial.to_pylist()}) == 2
+    assert all(row in grouped_rows for row in partial.to_pylist())
+    assert grouped_view.sample(3).sort_by("g").equals(grouped_expected)
+    with pytest.raises(ValueError, match="Sample larger than population"):
+        grouped_view.sample(4)
+
+    empty_ds = lance.write_dataset(data.slice(0, 0), tmp_path / "empty")
+    cnt_agg = _substrait_aggregate(data, "SELECT count(*) AS value FROM source")
+    empty_view = lance.dataset(
+        empty_ds.uri, default_scan_options={"substrait_aggregate": cnt_agg}
+    )
+    assert empty_view.sample(1).to_pylist() == [{"value": 0}]
+    assert empty_view.sample(0).num_rows == 0
+    assert empty_view.sample(0).schema == empty_view.to_table().schema
+    with pytest.raises(ValueError, match="Sample larger than population"):
+        empty_view.sample(2)
+
+    class CustomDataset(lance.LanceDataset):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.scanner_calls = 0
+
+        def scanner(self, *args, **kwargs):
+            self.scanner_calls += 1
+            return super().scanner(*args, **kwargs)
+
+    sub_view = CustomDataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": max_agg}
+    )
+    assert sub_view.sample(1).equals(expected)
+    assert sub_view.scanner_calls == 1
+
+
+def test_maybe_sample_saved_substrait_aggregate(tmp_path, preserve_numpy_state):
+    data = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5],
+            "g": [0, 0, 1, 1, 2, 2],
+            "value": [10, 20, 30, 40, 50, 60],
+        }
+    )
+    lance.write_dataset(data, tmp_path / "data", max_rows_per_file=2)
+
+    max_agg = _substrait_aggregate(data, "SELECT max(value) AS value FROM source")
+    view = lance.dataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": max_agg}
+    )
+    expected = view.to_table()
+
+    small = pa.Table.from_batches(list(maybe_sample(view, 1, ["value"])))
+    assert small.equals(expected)
+    assert pa.Table.from_batches(
+        list(maybe_sample(view, 1, ["value", "value"]))
+    ).equals(expected)
+    assert pa.Table.from_batches(list(maybe_sample(view, 1, ("value",)))).equals(
+        expected
+    )
+    assert pa.Table.from_batches(
+        list(maybe_sample(view, 1, np.array(["value"])))
+    ).equals(expected)
+    assert pa.Table.from_batches(
+        list(maybe_sample(view, 1, np.array(["value", "value"])))
+    ).equals(expected)
+    full = pa.Table.from_batches(list(maybe_sample(view, len(data), ["value"])))
+    assert full.equals(expected)
+    assert list(maybe_sample(view, 0, ["value"])) == []
+    assert list(maybe_sample(view, 0, ["value", "value"])) == []
+
+    agg_with_cols = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={"substrait_aggregate": max_agg, "columns": ["id"]},
+    )
+    agg_cols_before = dict(agg_with_cols._default_scan_options)
+    agg_expr = pa.Table.from_batches(
+        list(maybe_sample(agg_with_cols, 1, {"twice": "value * 2"}))
+    )
+    assert agg_expr.equals(expected)
+    assert agg_with_cols._default_scan_options == agg_cols_before
+    agg_saved_dict = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={
+            "substrait_aggregate": max_agg,
+            "columns": {"twice": "value * 2"},
+        },
+    )
+    agg_dict_before = dict(agg_saved_dict._default_scan_options)
+    assert pa.Table.from_batches(
+        list(maybe_sample(agg_saved_dict, 1, ["value"]))
+    ).equals(expected)
+    assert agg_saved_dict._default_scan_options == agg_dict_before
+    assert agg_saved_dict.sample(1).to_pylist() == [{"value": 60}]
+    assert agg_saved_dict._default_scan_options == agg_dict_before
+
+    alias_agg = _substrait_aggregate(data, "SELECT max(value) AS total FROM source")
+    alias_view = lance.dataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": alias_agg}
+    )
+    alias_small = pa.Table.from_batches(list(maybe_sample(alias_view, 1, ["value"])))
+    assert alias_small.to_pylist() == [{"total": 60}]
+
+    grouped_agg = _substrait_aggregate(
+        data, "SELECT g, sum(value) AS total FROM source GROUP BY g"
+    )
+    grouped_view = lance.dataset(
+        tmp_path / "data", default_scan_options={"substrait_aggregate": grouped_agg}
+    )
+    grouped_expected = grouped_view.to_table().sort_by("g")
+    grouped_rows = grouped_expected.to_pylist()
+    grouped_small = pa.Table.from_batches(
+        list(maybe_sample(grouped_view, 2, ["g", "value"]))
+    )
+    assert grouped_small.num_rows == 2
+    assert len({row["g"] for row in grouped_small.to_pylist()}) == 2
+    assert all(row in grouped_rows for row in grouped_small.to_pylist())
+    grouped_full = pa.Table.from_batches(
+        list(maybe_sample(grouped_view, len(data), ["g", "value"]))
+    ).sort_by("g")
+    assert grouped_full.equals(grouped_expected)
+
+    empty_ds = lance.write_dataset(data.slice(0, 0), tmp_path / "empty")
+    cnt_agg = _substrait_aggregate(data, "SELECT count(*) AS value FROM source")
+    empty_view = lance.dataset(
+        empty_ds.uri, default_scan_options={"substrait_aggregate": cnt_agg}
+    )
+    assert list(maybe_sample(empty_view, 0, ["value"])) == []
+    empty_one = pa.Table.from_batches(list(maybe_sample(empty_view, 1, ["value"])))
+    assert empty_one.to_pylist() == [{"value": 0}]
+
+    # ShardedBatchSampler and ShardedFragmentSampler must keep working when
+    # substrait_aggregate is saved (without entering _rowid saved selection).
+    batch_tbl = pa.Table.from_batches(
+        list(ShardedBatchSampler(0, 1)(view, batch_size=3))
+    )
+    assert batch_tbl.num_rows == len(data)
+    frag_tbl = pa.Table.from_batches(
+        list(ShardedFragmentSampler(0, 1)(view, batch_size=3))
+    )
+    assert frag_tbl.equals(expected)
+
+
+def test_dataset_sample_saved_order_by(tmp_path, preserve_numpy_state):
+    data = pa.table({"id": range(12), "x": [i * 10 for i in range(12)]})
+    lance.write_dataset(data, tmp_path / "data", max_rows_per_file=4)
+    ordering = [ColumnOrdering("id", ascending=False)]
+
+    view = lance.dataset(tmp_path / "data", default_scan_options={"order_by": ordering})
+    np.random.seed(7)
+    ordered = view.sample(4, columns=["id"], randomize_order=False)
+    ids = ordered["id"].to_pylist()
+    assert len(ids) == 4
+    assert len(set(ids)) == 4
+    assert ids == sorted(ids, reverse=True)
+
+    full = view.sample(len(data), columns=["id"], randomize_order=False)
+    assert full["id"].to_pylist() == list(range(11, -1, -1))
+
+    tuple_cols = view.sample(4, columns=("id",), randomize_order=False)
+    tuple_ids = tuple_cols["id"].to_pylist()
+    assert len(tuple_ids) == 4
+    assert tuple_ids == sorted(tuple_ids, reverse=True)
+
+    dup_cols = view.sample(4, columns=["id", "id"], randomize_order=False)
+    assert dup_cols.column_names == ["id"]
+    dup_ids = dup_cols["id"].to_pylist()
+    assert len(dup_ids) == 4
+    assert dup_ids == sorted(dup_ids, reverse=True)
+
+    np_cols = view.sample(4, columns=np.array(["id", "id"]), randomize_order=False)
+    assert np_cols.column_names == ["id"]
+    np_ids = np_cols["id"].to_pylist()
+    assert len(np_ids) == 4
+    assert np_ids == sorted(np_ids, reverse=True)
+
+    nothing = view.sample(0, randomize_order=False)
+    assert nothing.num_rows == 0
+    assert nothing.schema == view.schema
+    with pytest.raises(ValueError, match="Sample larger than population"):
+        view.sample(len(data) + 1, randomize_order=False)
+
+    shuffled = view.sample(4, columns=["id"], randomize_order=True)
+    shuffled_ids = shuffled["id"].to_pylist()
+    assert len(shuffled_ids) == 4
+    assert len(set(shuffled_ids)) == 4
+    assert set(shuffled_ids).issubset(set(range(12)))
+
+    narrow = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={"order_by": ordering, "columns": ["x"]},
+    )
+    saved_before = dict(narrow._default_scan_options)
+    override = narrow.sample(4, columns={"twice": "id * 2"}, randomize_order=False)
+    twice_vals = override["twice"].to_pylist()
+    assert len(twice_vals) == 4
+    assert twice_vals == sorted(twice_vals, reverse=True)
+    assert narrow._default_scan_options == saved_before
+    assert narrow.to_table().column_names == ["x"]
+
+    meta_view = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={
+            "order_by": ordering,
+            "with_row_id": True,
+            "with_row_address": True,
+        },
+    )
+    meta_sample = meta_view.sample(4, columns=["id"], randomize_order=False)
+    assert meta_sample.column_names == ["id", "_rowid", "_rowaddr"]
+    meta_ids = meta_sample["id"].to_pylist()
+    assert meta_ids == sorted(meta_ids, reverse=True)
+
+    empty_ds = lance.write_dataset(data.slice(0, 0), tmp_path / "empty")
+    empty_view = lance.dataset(
+        empty_ds.uri, default_scan_options={"order_by": ordering}
+    )
+    assert empty_view.sample(0, randomize_order=False).num_rows == 0
+    assert empty_view.sample(0, randomize_order=False).schema == empty_view.schema
+    with pytest.raises(ValueError, match="Sample larger than population"):
+        empty_view.sample(1, randomize_order=False)
+
+    class CustomDataset(lance.LanceDataset):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.scanner_calls = 0
+
+        def scanner(self, *args, **kwargs):
+            self.scanner_calls += 1
+            return super().scanner(*args, **kwargs)
+
+    sub_view = CustomDataset(
+        tmp_path / "data", default_scan_options={"order_by": ordering}
+    )
+    sub_sample = sub_view.sample(4, columns=["id"], randomize_order=False)
+    assert sub_view.scanner_calls == 1
+    sub_ids = sub_sample["id"].to_pylist()
+    assert len(sub_ids) == 4
+    assert sub_ids == sorted(sub_ids, reverse=True)
+
+    sub_calls = []
+
+    class RecordingDataset(lance.LanceDataset):
+        def scanner(self, *args, **kwargs):
+            sub_calls.append(kwargs.get("columns"))
+            return super().scanner(*args, **kwargs)
+
+    sub_narrow = RecordingDataset(
+        tmp_path / "data",
+        default_scan_options={"order_by": ordering, "columns": ["x"]},
+    )
+    sub_before = dict(sub_narrow._default_scan_options)
+    sub_override = sub_narrow.sample(
+        4, columns={"twice": "id * 2"}, randomize_order=False
+    )
+    assert sub_calls == [{"twice": "id * 2"}]
+    sub_twice = sub_override["twice"].to_pylist()
+    assert len(sub_twice) == 4
+    assert sub_twice == sorted(sub_twice, reverse=True)
+    assert sub_narrow._default_scan_options == sub_before
+
+    ordered_saved_dict = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={"order_by": ordering, "columns": {"twice": "id * 2"}},
+    )
+    saved_dict_before = dict(ordered_saved_dict._default_scan_options)
+    saved_dict_rows = ordered_saved_dict.sample(4, randomize_order=False)
+    saved_dict_vals = saved_dict_rows["twice"].to_pylist()
+    assert len(saved_dict_vals) == 4
+    assert saved_dict_vals == sorted(saved_dict_vals, reverse=True)
+    assert ordered_saved_dict.sample(0, randomize_order=False).column_names == ["twice"]
+    assert ordered_saved_dict._default_scan_options == saved_dict_before
+
+    sub_saved_dict = RecordingDataset(
+        tmp_path / "data",
+        default_scan_options={"order_by": ordering, "columns": {"twice": "id * 2"}},
+    )
+    sub_dict_calls_before = len(sub_calls)
+    sub_dict_rows = sub_saved_dict.sample(4, randomize_order=False)
+    assert len(sub_calls) == sub_dict_calls_before + 1
+    assert sub_dict_rows["twice"].to_pylist() == sorted(
+        sub_dict_rows["twice"].to_pylist(), reverse=True
+    )
+
+    override_narrow = lance.dataset(
+        tmp_path / "data",
+        default_scan_options={"order_by": ordering, "columns": ["x"]},
+    )
+    override_before = dict(override_narrow._default_scan_options)
+    ordered_clean = lance.dataset(
+        tmp_path / "data", default_scan_options={"order_by": ordering}
+    )
+    override_calls = 0
+
+    def wrapped_scanner(*args, **kwargs):
+        nonlocal override_calls
+        override_calls += 1
+        # A reentrant scan must still see the caller's saved columns.
+        assert override_narrow._default_scan_options == override_before
+        assert lance.LanceDataset.scanner(override_narrow).to_table().column_names == [
+            "x"
+        ]
+        return ordered_clean.scanner(*args, **kwargs)
+
+    override_narrow.scanner = wrapped_scanner
+    override_result = override_narrow.sample(
+        4, columns={"twice": "id * 2"}, randomize_order=False
+    )
+    assert override_calls == 1
+    override_twice = override_result["twice"].to_pylist()
+    assert len(override_twice) == 4
+    assert override_twice == sorted(override_twice, reverse=True)
+    assert override_narrow._default_scan_options == override_before
+
+
+def test_dataset_sample_subclass_list_override_and_private_slots(tmp_path):
+    data = pa.table({"id": range(10), "x": range(10)})
+    uri = tmp_path / "data"
+    lance.write_dataset(data, uri)
+
+    class PrivateSlotDataset(lance.LanceDataset):
+        __slots__ = ("__token",)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.__token = "t"
+
+        def scanner(self, *args, **kwargs):
+            assert self.__token == "t"
+            return super().scanner(*args, **kwargs)
+
+    class CountingDataset(lance.LanceDataset):
+        calls = 0
+
+        def scanner(self, *args, **kwargs):
+            self.calls += 1
+            return super().scanner(*args, **kwargs)
+
+    opts = {"filter": "id >= 5", "columns": ["x"]}
+    slot_ds = PrivateSlotDataset(uri, default_scan_options=dict(opts))
+    assert sorted(slot_ds.sample(5, columns=["id"])["id"].to_pylist()) == [
+        5,
+        6,
+        7,
+        8,
+        9,
+    ]
+    assert sorted(slot_ds.sample(5, columns={"y": "id * 2"})["y"].to_pylist()) == [
+        10,
+        12,
+        14,
+        16,
+        18,
+    ]
+
+    cnt_ds = CountingDataset(uri, default_scan_options=dict(opts))
+    assert sorted(cnt_ds.sample(5, columns=["id"])["id"].to_pylist()) == [
+        5,
+        6,
+        7,
+        8,
+        9,
+    ]
+    assert cnt_ds.calls == 1
+
+    # Underscore-only class names keep double-underscore slots unmangled.
+    class _(lance.LanceDataset):
+        __slots__ = ("__token",)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.__token = "u"
+
+        def scanner(self, *args, **kwargs):
+            assert self.__token == "u"
+            return super().scanner(*args, **kwargs)
+
+    class View(_):
+        pass
+
+    u_list_ds = View(uri, default_scan_options=dict(opts))
+    assert sorted(u_list_ds.sample(5, columns={"y": "id * 2"})["y"].to_pylist()) == [
+        10,
+        12,
+        14,
+        16,
+        18,
+    ]
+    u_dict_opts = {"filter": "id >= 5", "columns": {"y": "id * 2"}}
+    u_dict_ds = View(uri, default_scan_options=u_dict_opts)
+    assert sorted(u_dict_ds.sample(5, columns=["id"])["id"].to_pylist()) == [
+        5,
+        6,
+        7,
+        8,
+        9,
+    ]
+
+
+def test_maybe_sample_aggregate_retains_saved_filter(tmp_path):
+    # Gatekeeper repro: saved filter keeps even rows (sum 90, not 210).
+    data = pa.table({"id": range(6), "value": [10, 20, 30, 40, 50, 60]})
+    uri = tmp_path / "gate"
+    lance.write_dataset(data, uri, max_rows_per_file=2)
+    aggregate = _substrait_aggregate(data, "SELECT sum(value) AS value FROM source")
+    view = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": "id % 2 = 0",
+            "columns": {"twice": "value * 2"},
+            "substrait_aggregate": aggregate,
+        },
+    )
+    actual = pa.Table.from_batches(
+        list(maybe_sample(view, len(data), ["value"], filt="value is not null"))
+    )
+    assert actual.to_pylist() == [{"value": 90}]
+
+    # Aliased sum, count(*) with null even row, grouped sum, column forms, and comments.
+    data2 = pa.table(
+        {
+            "id": range(6),
+            "g": [0, 0, 0, 1, 1, 1],
+            "value": [10, 20, None, 40, 50, 60],
+        }
+    )
+    uri2 = tmp_path / "extra"
+    lance.write_dataset(data2, uri2, max_rows_per_file=2)
+    sum_alias = _substrait_aggregate(
+        data2, "SELECT sum(value) AS total, count(*) AS n FROM source"
+    )
+    for saved_cols in (None, ["id"], {"twice": "value * 2"}):
+        opts = {"filter": "id % 2 = 0", "substrait_aggregate": sum_alias}
+        if saved_cols is not None:
+            opts["columns"] = saved_cols
+        v = lance.dataset(uri2, default_scan_options=opts)
+        for req_cols in (
+            ["value"],
+            ("value",),
+            np.array(["value"]),
+            ["value", "value"],
+        ):
+            got = pa.Table.from_batches(
+                list(maybe_sample(v, len(data2), req_cols, filt="value is not null"))
+            )
+            assert got.to_pylist() == [{"total": 60, "n": 2}]
+
+    grouped = _substrait_aggregate(
+        data2, "SELECT g, sum(value) AS total FROM source GROUP BY g"
+    )
+    gv = lance.dataset(
+        uri2,
+        default_scan_options={"filter": "id % 2 = 0", "substrait_aggregate": grouped},
+    )
+    got_g = pa.Table.from_batches(
+        list(maybe_sample(gv, len(data2), ["value"], filt="value is not null"))
+    ).sort_by("g")
+    assert got_g.to_pylist() == [{"g": 0, "total": 10}, {"g": 1, "total": 50}]
+
+    comment_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": "id % 2 = 0 -- evens",
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_c = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                comment_v, len(data2), ["value"], filt="value is not null -- ok"
+            )
+        )
+    )
+    assert got_c.to_pylist() == [{"total": 60, "n": 2}]
+
+    import pyarrow.compute as pc
+
+    pa_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": pc.field("id") >= 2,
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_pa = pa.Table.from_batches(
+        list(
+            maybe_sample(pa_v, len(data2), ["value"], filt=pc.field("value").is_valid())
+        )
+    )
+    assert got_pa.to_pylist() == [{"total": 150, "n": 3}]
+
+    # Saved dictionary filter wrappers and trailing SQL semicolons.
+    dict_expr_v = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": {"expr_filter": "id % 2 = 0"},
+            "substrait_aggregate": aggregate,
+        },
+    )
+    got_dict_expr = pa.Table.from_batches(
+        list(maybe_sample(dict_expr_v, len(data), ("value",), filt="value is not null"))
+    )
+    assert got_dict_expr.to_pylist() == [{"value": 90}]
+
+    dict_filter_v = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": {"filter": "id % 2 = 0;"},
+            "substrait_aggregate": aggregate,
+        },
+    )
+    got_dict_filter = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                dict_filter_v, len(data), ["value"], filt="value is not null; -- ok"
+            )
+        )
+    )
+    assert got_dict_filter.to_pylist() == [{"value": 90}]
+
+    dict_pa_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": {"expr_filter": pc.field("id") >= 2},
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_dict_pa = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                dict_pa_v, len(data2), ["value"], filt=pc.field("value").is_valid()
+            )
+        )
+    )
+    assert got_dict_pa.to_pylist() == [{"total": 150, "n": 3}]
+
+    semi_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": "id % 2 = 0;",
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_semi = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                semi_v, len(data2), ["value"], filt="value is not null;; /* ok */"
+            )
+        )
+    )
+    assert got_semi.to_pylist() == [{"total": 60, "n": 2}]
+
+    non_nested_v = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": "id >= 0 /* /* */ AND id = 2 -- */",
+            "substrait_aggregate": aggregate,
+        },
+    )
+    got_non_nested = pa.Table.from_batches(
+        list(maybe_sample(non_nested_v, len(data), ["value"], filt="id >= 0"))
+    )
+    assert got_non_nested.to_pylist() == [{"value": 30}]
+
+    bad_semi_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": "id % 2 = 0; LIMIT 1",
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    with pytest.raises(ValueError, match="Error parsing filter"):
+        list(maybe_sample(bad_semi_v, len(data2), ["value"], filt="value is not null"))
