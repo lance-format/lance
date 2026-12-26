@@ -5761,8 +5761,6 @@ class LanceDataset(pa.dataset.Dataset):
                 raise ValueError("accelerator='cuvs' requires a single vector column")
             if num_sub_vectors is None or num_sub_vectors <= 0:
                 raise ValueError("accelerator='cuvs' requires positive num_sub_vectors")
-            if target_partition_size is not None and target_partition_size <= 0:
-                raise ValueError("target_partition_size must be greater than zero")
 
         # validate args
         for c in column:
@@ -5842,6 +5840,14 @@ class LanceDataset(pa.dataset.Dataset):
                 index_type,
             )
             accelerator = None
+
+        # Accelerators size and train the index before Rust validates the target.
+        if (
+            accelerator is not None
+            and target_partition_size is not None
+            and target_partition_size <= 0
+        ):
+            raise ValueError("target_partition_size must be greater than zero")
 
         # IMPORTANT: Distributed indexing is CPU-only. Enforce single-node when
         # accelerator or torch-related paths are detected.
@@ -6371,6 +6377,7 @@ class LanceDataset(pa.dataset.Dataset):
             The target partition size. If set, the number of partitions will be computed
             based on the target partition size.
             Otherwise, the target partition size will be set by index type.
+            Automatic sizing logs a warning if it caps the count at 4096 partitions.
         streaming_sample_rate : int, optional
             If set below ``sample_rate``, IVF kmeans trains incrementally and samples
             at most ``num_partitions * streaming_sample_rate`` vectors per step. For
