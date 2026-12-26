@@ -60,6 +60,10 @@ pub struct BackendConfig {
     pub(crate) range_reader_factory: Option<Arc<dyn RangeReaderFactory>>,
     /// Whether reads should use whole-page, unchunked range reads.
     pub(crate) whole_page_reads: bool,
+    /// Static batch-count hint for readers that open lazily.
+    pub(crate) max_batched_ranges_hint: usize,
+    /// Static batch-byte hint for readers that open lazily.
+    pub(crate) max_batched_read_bytes_hint: u64,
     /// URI scheme identifying this backend (e.g., `"s3"`, `"file"`, `"memory"`).
     pub scheme: String,
     /// Default concurrent IO limit for this backend.
@@ -103,6 +107,8 @@ impl BackendConfig {
             max_iop_size: *super::DEFAULT_MAX_IOP_SIZE,
             range_reader_factory: None,
             whole_page_reads: false,
+            max_batched_ranges_hint: 1,
+            max_batched_read_bytes_hint: u64::MAX,
             scheme: scheme.into(),
             io_parallelism: super::DEFAULT_CLOUD_IO_PARALLELISM,
             use_constant_size_upload_parts: false,
@@ -158,6 +164,22 @@ impl BackendConfig {
         self
     }
 
+    /// Set the maximum number of ranges a lazily opened reader may batch.
+    ///
+    /// `LazyReader` reports this value before it opens the backend reader; the
+    /// opened reader's own [`crate::traits::Reader::max_batched_ranges`] still
+    /// governs the actual batch split.
+    pub fn with_max_batched_ranges_hint(mut self, max_batched_ranges: usize) -> Self {
+        self.max_batched_ranges_hint = max_batched_ranges;
+        self
+    }
+
+    /// Set the maximum total bytes a lazily opened reader may batch.
+    pub fn with_max_batched_read_bytes_hint(mut self, max_batched_read_bytes: u64) -> Self {
+        self.max_batched_read_bytes_hint = max_batched_read_bytes;
+        self
+    }
+
     /// Set whether this backend prefers the lite scheduler.
     pub fn with_prefers_lite_scheduler(mut self, prefers_lite: bool) -> Self {
         self.prefers_lite_scheduler = prefers_lite;
@@ -175,6 +197,11 @@ impl std::fmt::Debug for BackendConfig {
                 &self.range_reader_factory.is_some(),
             )
             .field("whole_page_reads", &self.whole_page_reads)
+            .field("max_batched_ranges_hint", &self.max_batched_ranges_hint)
+            .field(
+                "max_batched_read_bytes_hint",
+                &self.max_batched_read_bytes_hint,
+            )
             .finish_non_exhaustive()
     }
 }
@@ -802,6 +829,8 @@ impl StorageRegistry {
             // A replacement backend may enforce its own read policy. A factory
             // installed for the delegated backend must not bypass it.
             config.range_reader_factory = None;
+            config.max_batched_ranges_hint = 1;
+            config.max_batched_read_bytes_hint = u64::MAX;
         }
         let builtin_physical_store = provider
             .builtin_physical_provider_token()
@@ -856,6 +885,16 @@ impl StorageRegistry {
         if config.max_iop_size == 0 {
             return Err(Error::invalid_input("max_iop_size must be greater than 0"));
         }
+        if config.max_batched_ranges_hint == 0 {
+            return Err(Error::invalid_input(
+                "max_batched_ranges_hint must be greater than 0",
+            ));
+        }
+        if config.max_batched_read_bytes_hint == 0 {
+            return Err(Error::invalid_input(
+                "max_batched_read_bytes_hint must be greater than 0",
+            ));
+        }
         let io_parallelism = params.resolved_io_parallelism(config.io_parallelism)?;
         let download_retry_count =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default())
@@ -884,6 +923,8 @@ impl StorageRegistry {
             max_iop_size: config.max_iop_size,
             range_reader_factory: config.range_reader_factory,
             whole_page_reads: config.whole_page_reads,
+            max_batched_ranges_hint: config.max_batched_ranges_hint,
+            max_batched_read_bytes_hint: config.max_batched_read_bytes_hint,
             has_backend_wrapper: false,
             use_constant_size_upload_parts: config.use_constant_size_upload_parts,
             list_is_lexically_ordered: config.list_is_lexically_ordered,
