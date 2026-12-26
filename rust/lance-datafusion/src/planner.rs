@@ -906,13 +906,24 @@ impl Planner {
     fn relation_qualified_schema(&self, expr: &SQLExpr) -> Result<DFSchema> {
         let mut relations = BTreeSet::new();
         let _ = visit_expressions(expr, |expr| {
-            if let SQLExpr::CompoundIdentifier(idents) = expr
-                && let [relation, _, ..] = idents.as_slice()
-            {
-                relations.insert(relation.value.clone());
+            let idents = match expr {
+                SQLExpr::CompoundIdentifier(idents) if idents.len() > 1 => Some(idents.clone()),
+                SQLExpr::CompoundFieldAccess { root, access_chain } => {
+                    Self::leading_idents(root, access_chain)
+                }
+                _ => None,
+            };
+            if let Some(relation) = idents.into_iter().flatten().next() {
+                relations.insert(relation.value);
             }
             ControlFlow::<()>::Continue(())
         });
+        self.schema_with_relations(relations)
+    }
+
+    /// The planner's fields once under each of `relations`, and once under
+    /// DataFusion's unnamed table.
+    fn schema_with_relations(&self, relations: BTreeSet<String>) -> Result<DFSchema> {
         let qualified_fields = std::iter::once(UNNAMED_TABLE.to_string())
             .chain(relations)
             .flat_map(|relation| {
@@ -926,6 +937,28 @@ impl Planner {
             qualified_fields,
             self.schema.metadata().clone(),
         )?)
+    }
+
+    /// The dotted names that a field access such as `target.tags[1]` starts
+    /// with, here `target` and `tags`. The SQL parser only makes a compound
+    /// identifier of a path without subscripts. `None` for a single name, and
+    /// for a root in double quotes, which is a string.
+    fn leading_idents(root: &SQLExpr, access_chain: &[AccessExpr]) -> Option<Vec<Ident>> {
+        let SQLExpr::Identifier(root) = root else {
+            return None;
+        };
+        if root.quote_style == Some('"') {
+            return None;
+        }
+        let names = access_chain.iter().map_while(|access| match access {
+            AccessExpr::Dot(SQLExpr::Identifier(name)) => Some(name),
+            _ => None,
+        });
+        let idents = std::iter::once(root)
+            .chain(names)
+            .cloned()
+            .collect::<Vec<_>>();
+        (idents.len() > 1).then_some(idents)
     }
 
     fn parse_function(&self, function: SQLExpr) -> Result<Expr> {
@@ -1077,7 +1110,18 @@ impl Planner {
     }
 
     fn plan_field_access(&self, mut field_access_expr: RawFieldAccessExpr) -> Result<Expr> {
-        let df_schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let df_schema = if self.enable_relations {
+            let relations = field_access_expr
+                .expr
+                .column_refs()
+                .into_iter()
+                .filter_map(|column| column.relation.as_ref())
+                .map(|relation| relation.table().to_string())
+                .collect();
+            self.schema_with_relations(relations)?
+        } else {
+            DFSchema::try_from(self.schema.as_ref().clone())?
+        };
         for planner in self.context_provider.get_expr_planners() {
             match planner.plan_field_access(field_access_expr, &df_schema)? {
                 PlannerResult::Planned(expr) => return Ok(expr),
@@ -1389,7 +1433,17 @@ impl Planner {
             },
             SQLExpr::JsonAccess { .. } => Err(Error::invalid_input("JSON access is not supported")),
             SQLExpr::CompoundFieldAccess { root, access_chain } => {
-                let mut expr = self.parse_sql_expr(root)?;
+                // With relations, `target.tags[1]` starts with the relation, not
+                // with a column named `target`.
+                let relation_path = if self.enable_relations {
+                    Self::leading_idents(root, access_chain)
+                } else {
+                    None
+                };
+                let (mut expr, access_chain) = match relation_path {
+                    Some(idents) => (self.column(&idents), &access_chain[idents.len() - 1..]),
+                    None => (self.parse_sql_expr(root)?, access_chain.as_slice()),
+                };
 
                 for access in access_chain {
                     let field_access = match access {
@@ -4140,6 +4194,69 @@ mod tests {
             panic!("abs({column}) did not parse as a function");
         };
         assert_eq!(function.args, vec![*expected], "{column}");
+    }
+
+    /// With relations enabled, a subscript applies to the relation's column,
+    /// inside and outside a function.
+    #[rstest]
+    #[case::list_element("tags[1]", "abs(REL.tags[1])")]
+    #[case::list_slice("tags[1:2]", "array_length(REL.tags[1:2])")]
+    #[case::map_key("m['k']", "abs(REL.m['k'])")]
+    #[case::struct_field("s['x']", "abs(REL.s['x'])")]
+    #[case::list_in_struct("s.items[1]", "abs(REL.s.items[1])")]
+    #[case::quoted("`tags`[1]", "abs(REL.`tags`[1])")]
+    fn test_parse_subscripts_with_relations(
+        #[case] access: &str,
+        #[case] function: &str,
+        #[values("source", "target")] relation: &str,
+    ) {
+        let ints = || DataType::new_list(DataType::Int64, true);
+        let fields = vec![
+            Field::new("x", DataType::Int64, true),
+            Field::new("items", ints(), true),
+        ];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tags", ints(), true),
+            Field::new_map(
+                "m",
+                "entries",
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", DataType::Int64, true),
+                false,
+                true,
+            ),
+            Field::new("s", DataType::Struct(fields.into()), true),
+        ]));
+        let plain = Planner::new(schema.clone());
+        let related = Planner::new(schema).with_enable_relations(true);
+
+        // The same expression as without relations, on the relation's column.
+        let qualify = |expr: Expr| {
+            expr.transform(|expr| {
+                Ok(match expr {
+                    Expr::Column(column) => Transformed::yes(Expr::Column(Column::new(
+                        Some(relation.to_string()),
+                        column.name,
+                    ))),
+                    expr => Transformed::no(expr),
+                })
+            })
+            .unwrap()
+            .data
+        };
+        for (qualified, unqualified) in [
+            (format!("{relation}.{access}"), access.to_string()),
+            (
+                function.replace("REL", relation),
+                function.replace("REL.", ""),
+            ),
+        ] {
+            assert_eq!(
+                related.parse_expr(&qualified).unwrap(),
+                qualify(plain.parse_expr(&unqualified).unwrap()),
+                "{qualified}"
+            );
+        }
     }
 
     #[test]

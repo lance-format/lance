@@ -1983,7 +1983,8 @@ async fn test_delete_by_source_drops_source_columns_not_in_dataset(
 
 /// A condition selects the same rows with and without an index on the key. Two
 /// `IN` lists on one column are NULL where the column is, list items that are
-/// columns are compared by value, and no operand is cut to the column's type.
+/// columns are compared by value, no operand is cut to the column's type, and a
+/// subscript reads the column it follows.
 #[rstest::rstest]
 #[case::not_in("S.x NOT IN (1, 2) OR S.x NOT IN (3, 4)", &[1, 2])]
 #[case::negated("NOT (S.x IN (1, 2) AND S.x IN (3, 4))", &[1, 2])]
@@ -1994,6 +1995,9 @@ async fn test_delete_by_source_drops_source_columns_not_in_dataset(
 #[case::struct_field("(S.s.f = 0.0 AND (S.s.f = 1.0 OR S.s.f = 2.0)) IS NULL", &[3])]
 #[case::finer_timestamp("S.ts >= TIMESTAMP '1970-01-01 00:00:00.5'", &[2, 3])]
 #[case::narrowing_cast("TRY_CAST(S.big AS INT) != 5", &[3])]
+#[case::list_element("S.l[1] = 1", &[1])]
+#[case::list_element_argument("abs(S.l[1]) = 9", &[2])]
+#[case::struct_subscript("S.s['f'] = 5.0", &[2])]
 #[tokio::test]
 async fn test_update_if_matches_filter(
     #[case] condition: &str,
@@ -2027,6 +2031,15 @@ async fn test_update_if_matches_filter(
         .try_with_column(
             Field::new("s", structs.data_type().clone(), false),
             Arc::new(structs),
+        )
+        .unwrap()
+        .try_with_column(
+            Field::new("l", DataType::new_list(DataType::Int32, true), true),
+            Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([
+                Some(vec![Some(1), Some(2)]),
+                Some(vec![Some(9)]),
+                None,
+            ])),
         )
         .unwrap()
     };
