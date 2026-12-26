@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+#[cfg(any(feature = "azure", feature = "gcp"))]
 use object_store::ClientConfigKey;
 #[cfg(feature = "azure")]
 use object_store::azure::AzureConfigKey;
