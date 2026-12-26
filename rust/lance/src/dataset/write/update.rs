@@ -650,10 +650,15 @@ fn resolve_assigned_field<'a>(
 fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str) -> Result<Expr> {
     let schema: Arc<ArrowSchema> = Arc::new(dataset_schema.into());
     let planner = Planner::new(schema.clone());
-    let mut expr = planner
-        .parse_expr(value)
-        .map_err(box_error)
-        .context(InvalidInputSnafu {})?;
+    // Only a number means the same in every integer type: an `Int32` cast to
+    // `Date64` counts days, an `Int64` milliseconds.
+    let mut expr = if field.data_type().is_numeric() {
+        planner.parse_promoted_expr(value)
+    } else {
+        planner.parse_expr(value)
+    }
+    .map_err(box_error)
+    .context(InvalidInputSnafu {})?;
 
     let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
     let declared = Field::from(field);
@@ -2400,6 +2405,117 @@ mod tests {
         assert_eq!(actual_batch, expected);
 
         assert_eq!(dataset.get_fragments().len(), 1);
+    }
+
+    /// Arithmetic with a literal is not limited to the type of the column it
+    /// reads: only the assigned column has to hold the result.
+    #[tokio::test]
+    async fn test_update_integer_arithmetic_does_not_wrap() {
+        let batch = record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("qty", UInt8, [Some(0), Some(100), Some(200), None]),
+            ("total", Int64, [0, 0, 0, 0])
+        )
+        .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set("total", "qty * 100")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let batch = updated.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["total"].as_primitive::<Int64Type>(),
+            &Int64Array::from(vec![Some(0), Some(10_000), Some(20_000), None])
+        );
+
+        // The row with 0 has no value in an unsigned column.
+        let error = UpdateBuilder::new(updated.clone())
+            .set("qty", "qty - 1")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("cast value -1"), "{error}");
+
+        let updated = UpdateBuilder::new(updated)
+            .update_where("qty > 0")
+            .unwrap()
+            .set("qty", "qty - 1")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let mut scan = updated.scan();
+        scan.filter("qty = 99 OR qty = 199").unwrap();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 2);
+    }
+
+    /// A date and a time read integers by the width of their type, so arithmetic
+    /// assigned to one keeps the type of the column it reads.
+    #[tokio::test]
+    async fn test_update_temporal_from_integer_arithmetic() {
+        let batch = RecordBatch::try_from_iter([
+            ("n", Arc::new(Int32Array::from(vec![10])) as ArrayRef),
+            ("big", Arc::new(UInt64Array::from(vec![3])) as ArrayRef),
+            (
+                "day",
+                Arc::new(arrow_array::Date64Array::from(vec![0])) as ArrayRef,
+            ),
+            (
+                "time",
+                Arc::new(arrow_array::Time32SecondArray::from(vec![0])) as ArrayRef,
+            ),
+            (
+                "flag",
+                Arc::new(arrow_array::BooleanArray::from(vec![false])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set("day", "n * 2")
+            .unwrap()
+            .set("time", "n + 5")
+            .unwrap()
+            .set("flag", "big - 1")
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+        let batch = updated.scan().try_into_batch().await.unwrap();
+        // An `Int32` counts days, an `Int64` would count milliseconds.
+        assert_eq!(
+            batch["day"].as_ref(),
+            &arrow_array::Date64Array::from(vec![20 * 86_400_000]) as &dyn arrow_array::Array
+        );
+        assert_eq!(
+            batch["time"].as_ref(),
+            &arrow_array::Time32SecondArray::from(vec![15]) as &dyn arrow_array::Array
+        );
+        assert_eq!(
+            batch["flag"].as_ref(),
+            &arrow_array::BooleanArray::from(vec![true]) as &dyn arrow_array::Array
+        );
     }
 
     /// `||` returns null for a null operand, but the result can still hold the bytes
