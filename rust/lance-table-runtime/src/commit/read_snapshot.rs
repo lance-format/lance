@@ -105,7 +105,7 @@ impl ReadSnapshot {
     /// before this reads the manifest. If it is still stored afterwards, which
     /// the caller must check, the manifest is not from before the branch was
     /// recreated.
-    pub(super) async fn checkout(&self, table: &Table, store: Arc<Storage>) -> Result<Table> {
+    pub(crate) async fn checkout(&self, table: &Table, store: Arc<Storage>) -> Result<Table> {
         let held = table.manifest();
         self.ensure_same_table(table.uri(), held)?;
         if self.branch() != held.branch.as_deref() {
@@ -164,7 +164,7 @@ impl ReadSnapshot {
     }
 
     /// The error for a commit to a URI where there is no table or branch.
-    pub(super) fn missing_destination(&self, uri: &str) -> Error {
+    pub(crate) fn missing_destination(&self, uri: &str) -> Error {
         match self.branch() {
             Some(branch) => Error::RefNotFound {
                 message: format!("branch {branch} no longer exists"),

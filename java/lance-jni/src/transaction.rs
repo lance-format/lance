@@ -1633,7 +1633,10 @@ fn inner_commit_to_dataset<'local>(
 }
 
 /// The snapshot in an `Optional<String>` holding the JSON of an `org.lance.ReadSnapshot`.
-fn import_read_snapshot(env: &mut JNIEnv, json_obj: &JObject) -> Result<Option<ReadSnapshot>> {
+pub(crate) fn import_read_snapshot(
+    env: &mut JNIEnv,
+    json_obj: &JObject,
+) -> Result<Option<ReadSnapshot>> {
     env.get_string_opt(json_obj)?
         .map(|json| {
             serde_json::from_str(&json)

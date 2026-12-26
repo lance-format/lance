@@ -8506,6 +8506,8 @@ def write_dataset(
     disable_transaction_file: bool = False,
     commit_message: Optional[str] = None,
     transaction_properties: Optional[Dict[str, str]] = None,
+    append_idempotency_property: Optional[str] = None,
+    read_snapshot: Optional[ReadSnapshot] = None,
     initial_bases: Optional[List[DatasetBasePath]] = None,
     target_bases: Optional[List[str]] = None,
     target_all_bases: Optional[bool] = None,
@@ -8650,8 +8652,17 @@ def write_dataset(
         Custom properties to associate with this transaction.
         Properties will be stored in the dataset's transaction
         and can be retrieved using read_transaction().
-        If both `commit_message` and `properties` are provided, `commit_message` will
-        override any "lance.commit.message" key in `properties`.
+        ``commit_message`` overrides the ``__lance_commit_message`` property.
+        Use a separate property for append idempotency when setting a message.
+    append_idempotency_property: str, optional
+        In append mode, use this key in ``transaction_properties`` to identify a
+        batch. A retry raises :class:`lance.AppendAlreadyCommittedError` with
+        the original ``committed_version``, even if the supplied rows differ.
+    read_snapshot: ReadSnapshot, optional
+        Required with ``append_idempotency_property``. Take the snapshot before
+        the first attempt. Reuse it and the same nonempty property value on
+        every retry. Retain the original version and intervening transaction
+        history until the batch is acknowledged.
     initial_bases: list of DatasetBasePath, optional
         New base paths to register in the manifest. Only used in **CREATE mode**.
         Cannot be specified in APPEND or OVERWRITE modes.
@@ -8727,6 +8738,13 @@ def write_dataset(
     ...     ds = lance.write_dataset(table, directory, mode="overwrite", n_jobs=2)
     ...     ds.count_rows()
     4
+    >>> with tempfile.TemporaryDirectory() as directory:
+    ...     ds = lance.write_dataset(table, directory)
+    ...     snapshot = ds.read_snapshot()
+    ...     ds.insert(table, transaction_properties={"job": "batch-42"},
+    ...               append_idempotency_property="job", read_snapshot=snapshot)
+    ...     ds.count_rows()
+    8
 
     Notes
     -----
@@ -8749,6 +8767,25 @@ def write_dataset(
     elif not has_uri and not has_namespace:
         raise ValueError(
             "Must specify either 'uri' or both 'namespace_client' and 'table_id'."
+        )
+
+    if (append_idempotency_property is None) != (read_snapshot is None):
+        raise ValueError(
+            "append_idempotency_property and read_snapshot must be supplied together"
+        )
+    if read_snapshot is not None and (
+        mode.lower() != "append" or disable_transaction_file
+    ):
+        raise ValueError(
+            "Append idempotency requires append mode and transaction files"
+        )
+
+    if (
+        commit_message is not None
+        and append_idempotency_property == LANCE_COMMIT_MESSAGE_KEY
+    ):
+        raise ValueError(
+            "Use a separate append idempotency property when setting commit_message"
         )
 
     n_jobs = _validate_n_jobs(n_jobs)
@@ -8905,6 +8942,8 @@ def write_dataset(
         "auto_cleanup_options": auto_cleanup_options,
         "disable_transaction_file": disable_transaction_file,
         "transaction_properties": merged_properties,
+        "append_idempotency_property": append_idempotency_property,
+        "read_snapshot": read_snapshot,
         "initial_bases": initial_bases,
         "target_bases": target_bases,
         "target_all_bases": target_all_bases,

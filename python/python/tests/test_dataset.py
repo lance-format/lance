@@ -5760,6 +5760,65 @@ def test_commit_rejects_incompatible_read_snapshot(tmp_path: Path):
     assert lance.dataset(tmp_path).version == 2
 
 
+def test_write_dataset_append_idempotency(tmp_path):
+    base = lance.write_dataset(pa.table({"id": list(range(8))}), tmp_path)
+    snapshot = base.read_snapshot()
+    batch = pa.table({"id": [8, 9]})
+    options = dict(
+        transaction_properties={"job": "batch-42"},
+        append_idempotency_property="job",
+        read_snapshot=snapshot,
+    )
+    base.insert(batch, **options)
+    assert base.version == 2
+    base.insert(pa.table({"id": [10]}))
+
+    with pytest.raises(lance.AppendAlreadyCommittedError) as exc:
+        lance.write_dataset(batch.to_reader(), tmp_path, mode="append", **options)
+    assert exc.value.committed_version == 2
+    latest = lance.dataset(tmp_path)
+    assert latest.version == 3
+    assert latest.to_table()["id"].to_pylist() == list(range(11))
+
+    branch = latest.create_branch("dev")
+    options["read_snapshot"] = branch.read_snapshot()
+    latest.branches.delete("dev")
+    replacement = latest.create_branch("dev")
+    with pytest.raises(OSError, match="deleted and recreated"):
+        replacement.insert(batch, **options)
+    assert replacement.latest_version == latest.version
+
+
+def test_write_dataset_append_idempotency_requires_snapshot_and_key(tmp_path):
+    table = pa.table({"id": [0]})
+    base = lance.write_dataset(table, tmp_path)
+    snapshot = base.read_snapshot()
+    with pytest.raises(ValueError, match="together"):
+        base.insert(table, append_idempotency_property="job")
+    with pytest.raises(ValueError, match="together"):
+        base.insert(table, read_snapshot=snapshot)
+    with pytest.raises(ValueError, match="append mode"):
+        lance.write_dataset(
+            table,
+            tmp_path,
+            mode="overwrite",
+            read_snapshot=snapshot,
+            append_idempotency_property="job",
+            transaction_properties={"job": "a"},
+        )
+    with pytest.raises(OSError, match="nonempty transaction property"):
+        base.insert(table, read_snapshot=snapshot, append_idempotency_property="job")
+    with pytest.raises(ValueError, match="separate append idempotency property"):
+        base.insert(
+            table,
+            read_snapshot=snapshot,
+            append_idempotency_property=LANCE_COMMIT_MESSAGE_KEY,
+            transaction_properties={LANCE_COMMIT_MESSAGE_KEY: "batch-42"},
+            commit_message="ingestion",
+        )
+    assert base.latest_version == 1
+
+
 def _stage_append_id(dataset, row_id, **properties):
     fragments = lance.fragment.write_fragments(pa.table({"id": [row_id]}), dataset)
     return lance.Transaction(

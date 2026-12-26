@@ -28,7 +28,9 @@ use lance::Error as LanceError;
 use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
-use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
+use lance::dataset::{
+    Dataset, InsertBuilder, ReadParams, ReadSnapshot, WriteDestination, WriteMode, WriteParams,
+};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::io::{Storage, StorageParams};
 use lance::session::Session as LanceSession;
@@ -336,6 +338,7 @@ fn inner_create_with_ffi_schema<'local>(
         file_write_options,
         reader,
         false, // Schema only, no Java-produced data to narrow or reject
+        None,
         namespace_info,
         namespace_client_managed_versioning,
         enable_namespace_storage_options,
@@ -472,6 +475,9 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
     enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
+    append_property: JObject,
+    append_value: JObject,
+    read_snapshot_json: JObject,
 ) -> JObject<'local> {
     // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
     let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
@@ -498,6 +504,9 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             table_id_obj,
             namespace_client_managed_versioning != 0,
             enable_namespace_storage_options != 0,
+            append_property,
+            append_value,
+            read_snapshot_json,
         )
     });
     ok_or_throw!(env, result)
@@ -527,12 +536,28 @@ fn inner_create_with_ffi_stream<'local>(
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
     enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
+    append_property: JObject,
+    append_value: JObject,
+    read_snapshot_json: JObject,
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
 
     // Create the namespace wrapper for commit handling (if provided)
     let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;
+    let append = match (
+        env.get_string_opt(&append_property)?,
+        env.get_string_opt(&append_value)?,
+        crate::transaction::import_read_snapshot(env, &read_snapshot_json)?,
+    ) {
+        (None, None, None) => None,
+        (Some(property), Some(value), Some(snapshot)) => Some((property, value, snapshot)),
+        _ => {
+            return Err(Error::input_error(
+                "append property, value and read snapshot must be supplied together".to_string(),
+            ));
+        }
+    };
 
     create_dataset(
         env,
@@ -554,6 +579,7 @@ fn inner_create_with_ffi_stream<'local>(
         file_write_options,
         reader,
         true,
+        append,
         namespace_info,
         namespace_client_managed_versioning,
         enable_namespace_storage_options,
@@ -575,6 +601,7 @@ fn prepare_java_stream(
     reader: BoxedReader,
     path: &str,
     params: &WriteParams,
+    snapshot: Option<&ReadSnapshot>,
 ) -> Result<(BoxedReader, Option<Arc<Dataset>>)> {
     let source = reader.schema();
     reject_java_narrow_decimals(&source)?;
@@ -587,11 +614,12 @@ fn prepare_java_stream(
         return Ok((reader, None));
     }
 
-    let existing = block_on(
-        DatasetBuilder::from_uri(path)
-            .with_write_params(params.clone())
-            .load(),
-    );
+    let mut builder = DatasetBuilder::from_uri(path).with_write_params(params.clone());
+    if let Some(snapshot) = snapshot {
+        // Narrow decimals against the schema used to prepare this batch.
+        builder = builder.with_version(snapshot.version());
+    }
+    let existing = block_on(builder.load());
     match existing {
         Ok(dataset) => {
             let target: Schema = dataset.schema().into();
@@ -629,6 +657,7 @@ fn create_dataset<'local>(
     file_write_options: JObject,
     reader: impl RecordBatchReader + Send + 'static,
     is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
+    append: Option<(String, String, ReadSnapshot)>,
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     namespace_client_managed_versioning: bool,
     enable_namespace_storage_options: bool,
@@ -699,10 +728,28 @@ fn create_dataset<'local>(
     }
 
     let dataset = if is_java_stream {
-        let (reader, existing) = prepare_java_stream(Box::new(reader), &path_str, &write_params)?;
-        match existing {
-            Some(existing) => BlockingDataset::write(reader, existing, Some(write_params))?,
-            None => BlockingDataset::write(reader, &path_str, Some(write_params))?,
+        let (reader, existing) = prepare_java_stream(
+            Box::new(reader),
+            &path_str,
+            &write_params,
+            append.as_ref().map(|(_, _, snapshot)| snapshot),
+        )?;
+        let dest = match existing {
+            Some(dataset) => WriteDestination::Dataset(dataset),
+            None => WriteDestination::Uri(&path_str),
+        };
+        if let Some((property, value, snapshot)) = append {
+            let params = write_params
+                .with_transaction_properties(HashMap::from([(property.clone(), value)]));
+            let inner = block_on(
+                InsertBuilder::new(dest)
+                    .with_params(&params)
+                    .with_append_idempotency(&property, &snapshot)
+                    .execute_stream(reader),
+            )?;
+            BlockingDataset { inner }
+        } else {
+            BlockingDataset::write(reader, dest, Some(write_params))?
         }
     } else {
         BlockingDataset::write(reader, &path_str, Some(write_params))?
@@ -886,7 +933,7 @@ mod tests {
             ..Default::default()
         };
         // An incomplete URI makes an early dataset open fail without network I/O.
-        let (_, existing) = prepare_java_stream(reader, "s3+ddb://", &params).unwrap();
+        let (_, existing) = prepare_java_stream(reader, "s3+ddb://", &params, None).unwrap();
         assert!(existing.is_none());
     }
 }

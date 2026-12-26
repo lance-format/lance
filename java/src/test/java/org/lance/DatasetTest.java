@@ -1857,6 +1857,40 @@ public class DatasetTest {
   }
 
   @Test
+  void testWriteAppendIdempotency(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("data").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture = new TestUtils.SimpleTestDataset(allocator, path);
+      fixture.createEmptyDataset().close();
+      try (Dataset base = fixture.write(1, 2)) {
+        ReadSnapshot snapshot = base.readSnapshot();
+        for (int attempt = 0; attempt < 2; attempt++) {
+          try (LanceScanner scanner = base.newScan()) {
+            WriteDatasetBuilder append =
+                Dataset.write()
+                    .allocator(allocator)
+                    .uri(path)
+                    .reader(scanner.scanBatches())
+                    .mode(WriteParams.WriteMode.APPEND)
+                    .appendIdempotency("job", "batch-42", snapshot);
+            if (attempt == 0) {
+              try (Dataset written = append.execute()) {
+                assertEquals(3, written.version());
+                assertEquals(4, written.countRows());
+              }
+            } else {
+              AppendAlreadyCommittedException replay =
+                  assertThrows(AppendAlreadyCommittedException.class, append::execute);
+              assertEquals(3, replay.getCommittedVersion());
+            }
+          }
+        }
+        assertEquals(3, base.latestVersion());
+      }
+    }
+  }
+
+  @Test
   void testDeleteRows(@TempDir Path tempDir) {
     String testMethodName = new Object() {}.getClass().getEnclosingMethod().getName();
     String datasetPath = tempDir.resolve(testMethodName).toString();

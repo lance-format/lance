@@ -285,7 +285,18 @@ public class Dataset implements Closeable {
   @Deprecated
   public static Dataset create(
       BufferAllocator allocator, ArrowArrayStream stream, String path, WriteParams params) {
-    return create(allocator, stream, path, params, null, null, false, false);
+    return create(
+        allocator,
+        stream,
+        path,
+        params,
+        null,
+        null,
+        false,
+        false,
+        Optional.empty(),
+        Optional.empty(),
+        Optional.empty());
   }
 
   private static native Dataset createWithFfiSchema(
@@ -335,6 +346,9 @@ public class Dataset implements Closeable {
    *     through namespace API)
    * @param enableNamespaceStorageOptions whether to install a storage options provider backed by
    *     the namespace client
+   * @param appendIdempotencyProperty transaction property naming an append batch
+   * @param appendIdempotencyValue unique batch identifier
+   * @param readSnapshotJson serialized original read snapshot
    * @return Dataset
    */
   private static native Dataset createWithFfiStream(
@@ -358,7 +372,10 @@ public class Dataset implements Closeable {
       LanceNamespace namespaceClient,
       List<String> tableId,
       boolean namespaceClientManagedVersioning,
-      boolean enableNamespaceStorageOptions);
+      boolean enableNamespaceStorageOptions,
+      Optional<String> appendIdempotencyProperty,
+      Optional<String> appendIdempotencyValue,
+      Optional<String> readSnapshotJson);
 
   /**
    * Creates a dataset with optional namespace client support for managed versioning.
@@ -389,7 +406,10 @@ public class Dataset implements Closeable {
       LanceNamespace namespaceClient,
       List<String> tableId,
       boolean namespaceClientManagedVersioning,
-      boolean enableNamespaceStorageOptions) {
+      boolean enableNamespaceStorageOptions,
+      Optional<String> appendIdempotencyProperty,
+      Optional<String> appendIdempotencyValue,
+      Optional<ReadSnapshot> readSnapshot) {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(path);
@@ -416,7 +436,10 @@ public class Dataset implements Closeable {
             namespaceClient,
             tableId,
             namespaceClientManagedVersioning,
-            enableNamespaceStorageOptions);
+            enableNamespaceStorageOptions,
+            appendIdempotencyProperty,
+            appendIdempotencyValue,
+            readSnapshot.map(ReadSnapshot::toJson));
     dataset.allocator = allocator;
     return dataset;
   }

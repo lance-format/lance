@@ -2176,6 +2176,120 @@ impl CommitHandler for ConcurrentCommitHandler {
     }
 }
 
+#[tokio::test]
+async fn test_insert_append_idempotency_rejects_before_reading() {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let snapshot = dataset.read_snapshot().await.unwrap();
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        ..Default::default()
+    }
+    .with_transaction_properties(HashMap::from([(APPEND_KEY_PROPERTY.into(), "a".into())]));
+    let source = || {
+        RecordBatchIterator::new(
+            std::iter::from_fn(|| panic!("invalid append polled the source")),
+            simple_schema(),
+        )
+    };
+    let missing = TempStrDir::default();
+    let error = InsertBuilder::new(missing.as_str())
+        .with_params(&params)
+        .with_append_idempotency(APPEND_KEY_PROPERTY, &snapshot)
+        .execute_stream(source())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
+    let builder =
+        InsertBuilder::new(dataset.clone()).with_append_idempotency(APPEND_KEY_PROPERTY, &snapshot);
+    let error = builder
+        .clone()
+        .with_params(&params)
+        .execute_uncommitted_stream(source())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    let error = builder
+        .with_params(&WriteParams {
+            disable_transaction_file: true,
+            ..params.clone()
+        })
+        .execute_stream(source())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert_eq!(Dataset::open(tmp.as_str()).await.unwrap().version_id(), 1);
+}
+
+#[rstest::rstest]
+#[case::replay("job-a", 2)]
+#[case::distinct("job-b", 3)]
+#[tokio::test]
+async fn test_insert_append_idempotency(#[case] second_key: &str, #[case] expected: u64) {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let snapshot = dataset.read_snapshot().await.unwrap();
+    let handler = Arc::new(ConcurrentCommitHandler {
+        version: 2,
+        barrier: tokio::sync::Barrier::new(2),
+    });
+    let append = async |key: &str, value: i32| {
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            commit_handler: Some(handler.clone()),
+            ..Default::default()
+        }
+        .with_transaction_properties(HashMap::from([(APPEND_KEY_PROPERTY.into(), key.into())]));
+        InsertBuilder::new(dataset.clone())
+            .with_params(&params)
+            .with_append_idempotency(APPEND_KEY_PROPERTY, &snapshot)
+            .execute(vec![simple_batch(&simple_schema(), vec![value])])
+            .await
+    };
+    let (first, second) = tokio::join!(append("job-a", 1), append(second_key, 2));
+    let winner = match (first, second) {
+        (Ok(winner), Err(duplicate)) | (Err(duplicate), Ok(winner)) => {
+            assert_eq!(expected, 2);
+            assert_eq!(duplicate.append_already_committed_version(), Some(2));
+            winner
+        }
+        (Ok(first), Ok(second)) => {
+            assert_eq!(expected, 3);
+            if first.version_id() == 2 {
+                first
+            } else {
+                second
+            }
+        }
+        (Err(first), Err(second)) => panic!("both appends failed: {first}, {second}"),
+    };
+    let tx = winner.read_transaction().await.unwrap().unwrap();
+    let params = WriteParams {
+        mode: WriteMode::Append,
+        transaction_properties: tx.transaction_properties,
+        ..Default::default()
+    };
+    // Reopen by URI after losing the response. This attempt mints its own files.
+    let error = InsertBuilder::new(tmp.as_str())
+        .with_params(&params)
+        .with_append_idempotency(APPEND_KEY_PROPERTY, &snapshot)
+        .execute(vec![simple_batch(&simple_schema(), vec![99])])
+        .await
+        .unwrap_err();
+    assert_eq!(error.append_already_committed_version(), Some(2));
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version_id(), expected);
+    assert_eq!(
+        latest.scan().try_into_batch().await.unwrap().num_rows(),
+        expected as usize
+    );
+    let data_dir = std::path::Path::new(tmp.as_str()).join("data");
+    assert_eq!(
+        std::fs::read_dir(data_dir).unwrap().count(),
+        expected as usize
+    );
+}
+
 #[rstest::rstest]
 #[case::same_key("job-a", false)]
 #[case::same_transaction("job-a", true)]
@@ -2456,6 +2570,20 @@ async fn test_append_idempotency_refuses_missing_history() {
         crate::dataset::write::CommitArtifacts::new().with_data_fragments(fragments.clone());
 
     let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+    let snapshot = dataset.read_snapshot().await.unwrap();
+    let error = InsertBuilder::new(latest.clone())
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            transaction_properties: transaction.transaction_properties.clone(),
+            ..Default::default()
+        })
+        .with_append_idempotency(APPEND_KEY_PROPERTY, &snapshot)
+        .execute(vec![simple_batch(&simple_schema(), vec![1])])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::CommitConflict { version: 3, .. }));
+    assert!(error.to_string().contains("missing at versions [2]"));
+
     let error = CommitBuilder::new(latest)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
         .with_artifacts(artifacts)
