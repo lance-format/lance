@@ -10,8 +10,8 @@ use std::{
 };
 
 use arrow_array::{
-    StringViewArray,
-    builder::{ArrayBuilder, StringViewBuilder},
+    BinaryViewArray, StringViewArray,
+    builder::{ArrayBuilder, BinaryViewBuilder},
     cast::AsArray,
 };
 use arrow_schema::DataType;
@@ -37,7 +37,7 @@ struct MappedColumn {
 
 impl MappedColumn {
     /// Return false only for pages that need the ordinary decoder.
-    fn append(&self, offset: u32, builder: &mut StringViewBuilder) -> Result<bool> {
+    fn append(&self, offset: u32, builder: &mut BinaryViewBuilder) -> Result<bool> {
         let row = u64::from(offset);
         if row >= self.rows {
             return Err(Error::invalid_input(format!(
@@ -56,13 +56,13 @@ impl MappedColumn {
         let Some(values) = &page.values else {
             return Ok(false);
         };
-        values.append_utf8((row - page.start) as usize, builder)?;
+        values.append_bytes((row - page.start) as usize, builder)?;
         Ok(true)
     }
 }
 
 enum Part {
-    Mapped(StringViewArray),
+    Mapped(BinaryViewArray),
     Ordinary(std::ops::Range<usize>),
 }
 
@@ -73,7 +73,7 @@ fn mapped_take(
     addresses: &[u64],
 ) -> Result<Vec<Part>> {
     let mut parts = Vec::new();
-    let mut builder = StringViewBuilder::with_capacity(addresses.len());
+    let mut builder = BinaryViewBuilder::with_capacity(addresses.len());
     for (i, &address) in addresses.iter().enumerate() {
         let address = RowAddress::from(address);
         if let Some(column) = &columns[&address.fragment_id()]
@@ -233,7 +233,7 @@ impl Utf8ViewReader {
         .await?
     }
 
-    async fn ordinary_take(&self, addresses: &[u64]) -> Result<StringViewArray> {
+    async fn ordinary_take(&self, addresses: &[u64]) -> Result<BinaryViewArray> {
         let projection = self
             .dataset
             .schema()
@@ -243,13 +243,44 @@ impl Utf8ViewReader {
             .take_by_addresses_builder(addresses, projection)?
             .execute()
             .await?;
-        Ok(StringViewArray::from(batch.column(0).as_string::<i32>()))
+        Ok(StringViewArray::from(batch.column(0).as_string::<i32>()).to_binary_view())
     }
 
     /// Take `_rowaddr` values from this snapshot in request order, retaining
     /// duplicates and omitting deleted rows. See [`Utf8ViewReader`].
     /// Stable row IDs and addresses from other versions are not valid input.
+    /// Validates complete strings. Use [`Self::take_bytes`] for partial reads.
     pub async fn take(&self, addresses: &[u64]) -> Result<StringViewArray> {
+        let bytes = self.take_bytes(addresses).await?;
+        // Validation can fault in the entire payload of a mapped file.
+        spawn_blocking(move || {
+            bytes
+                .to_string_view()
+                .map_err(|err| Error::corrupt_file_named("UTF-8 view", err.to_string()))
+        })
+        .await?
+    }
+
+    /// Take the same rows as [`Self::take`] as raw bytes. On mapped pages this
+    /// reads the frame header and Arrow's inline bytes or four-byte prefix,
+    /// without validating the entire string. Other layouts still use normal
+    /// decoding. Check nulls, bounds and UTF-8 at the point of use.
+    ///
+    /// ```no_run
+    /// # use arrow_array::Array;
+    /// # use lance::dataset::Utf8ViewReader;
+    /// # async fn read(reader: &Utf8ViewReader, addresses: &[u64]) -> Result<(), Box<dyn std::error::Error>> {
+    /// let bytes = reader.take_bytes(addresses).await?;
+    /// for value in bytes.iter().flatten() {
+    ///     if let Some(span) = value.get(100..300) {
+    ///         let text = std::str::from_utf8(span)?;
+    ///         println!("{text}");
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_bytes(&self, addresses: &[u64]) -> Result<BinaryViewArray> {
         let mut columns = HashMap::new();
         for &address in addresses {
             let id = RowAddress::from(address).fragment_id();
@@ -257,7 +288,7 @@ impl Utf8ViewReader {
                 let cell = self
                     .fragments
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .entry(id)
                     .or_default()
                     .clone();
@@ -272,7 +303,7 @@ impl Utf8ViewReader {
         let rows = addresses.to_vec();
         let parts = spawn_blocking(move || mapped_take(&columns, &rows)).await??;
         let single = parts.len() == 1;
-        let mut output = StringViewBuilder::new();
+        let mut output = BinaryViewBuilder::new();
         for part in parts {
             let views = match part {
                 Part::Mapped(views) => views,

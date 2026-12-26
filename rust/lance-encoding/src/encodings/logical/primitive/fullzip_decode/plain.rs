@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use arrow_array::builder::StringViewBuilder;
+use arrow_array::builder::BinaryViewBuilder;
 use arrow_buffer::Buffer;
 use bytes::Bytes;
 use lance_core::{Error, Result};
@@ -109,7 +109,7 @@ impl PlainFullZipPage {
 
     /// Append the selected item without exposing unselected rows through the
     /// Arrow buffers. Only a view of the payload is retained for long strings.
-    pub fn append_utf8(&self, row: usize, builder: &mut StringViewBuilder) -> Result<()> {
+    pub fn append_bytes(&self, row: usize, builder: &mut BinaryViewBuilder) -> Result<()> {
         let Some(range) = self.value_range(row)? else {
             builder.append_null();
             return Ok(());
@@ -118,10 +118,7 @@ impl PlainFullZipPage {
         if len <= 12 {
             // Inline values need no backing block.
             let value = &self.data[range.start as usize..range.end as usize];
-            builder.append_value(
-                std::str::from_utf8(value)
-                    .map_err(|_| Error::corrupt_file_named("plain full-zip", "invalid UTF-8"))?,
-            );
+            builder.append_value(value);
         } else {
             let buffer = self
                 .data
@@ -129,7 +126,7 @@ impl PlainFullZipPage {
             let block = builder.append_block(buffer);
             builder
                 .try_append_view(block, 0, len)
-                .map_err(|_| Error::corrupt_file_named("plain full-zip", "invalid UTF-8"))?;
+                .map_err(|_| corrupt())?;
         }
         Ok(())
     }
@@ -193,11 +190,11 @@ mod tests {
         let mut page = page(bytes, &[0, 1, 10, 34]);
         page.length_bits = 64;
         page.nullable = true;
-        let mut builder = StringViewBuilder::new();
+        let mut builder = BinaryViewBuilder::new();
         for row in [2, 0, 1] {
-            page.append_utf8(row, &mut builder).unwrap();
+            page.append_bytes(row, &mut builder).unwrap();
         }
-        let result = builder.finish();
+        let result = builder.finish().to_string_view().unwrap();
         assert_eq!(
             result.iter().collect::<Vec<_>>(),
             [Some(text), None, Some("")]
@@ -207,17 +204,29 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_indices_lengths_and_utf8_without_panicking() {
+    fn byte_views_do_not_validate_unrequested_suffixes() {
+        let mut data = vec![16, 0, 0, 0];
+        data.extend_from_slice(b"valid prefix...");
+        data.push(255);
+        let page = page(data, &[0, 20]);
+        let mut builder = BinaryViewBuilder::new();
+        page.append_bytes(0, &mut builder).unwrap();
+        let bytes = builder.finish();
+        assert_eq!(std::str::from_utf8(&bytes.value(0)[..5]), Ok("valid"));
+        assert!(bytes.to_string_view().is_err());
+    }
+
+    #[test]
+    fn rejects_bad_indices_and_lengths_without_panicking() {
         for (page, row) in [
             (page(vec![1, 0, 0, 0, 97], &[0, 5, 3]), 1),
             (page(vec![1, 0, 0, 0, 97], &[0, 6]), 0),
             (page(vec![1, 0, 0], &[0, 3]), 0),
             (page(vec![2, 0, 0, 0, 97], &[0, 5]), 0),
-            (page(vec![1, 0, 0, 0, 255], &[0, 5]), 0),
             (page(vec![0; 4], &[0, 4]), usize::MAX),
         ] {
             assert!(
-                page.append_utf8(row, &mut StringViewBuilder::new())
+                page.append_bytes(row, &mut BinaryViewBuilder::new())
                     .is_err()
             );
         }

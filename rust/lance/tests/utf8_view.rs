@@ -163,7 +163,10 @@ async fn remote_and_compressed_pages_use_ordinary_take() -> Result<()> {
         (dir.path().to_str().unwrap(), "zstd"),
     ] {
         let ds = write(path, batch(&texts, codec)).await?;
-        let result = reader(&ds).take(&[2, 0, 1, 0]).await?;
+        let reader = reader(&ds);
+        let result = reader.take(&[2, 0, 1, 0]).await?;
+        let raw = reader.take_bytes(&[2, 0, 1, 0]).await?;
+        assert_eq!(raw, result.clone().to_binary_view());
         assert_eq!(
             result.iter().collect::<Vec<_>>(),
             [texts[2], texts[0], None, texts[0]]
@@ -195,5 +198,30 @@ async fn single_value_tail_does_not_materialize_other_fragments() -> Result<()> 
     );
     assert_eq!(mixed.value(0).as_ptr(), head.value(0).as_ptr());
     assert_eq!(mixed.value(3).as_ptr(), head.value(0).as_ptr());
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_a_utf8_span_from_a_large_mapped_value() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let long = "🦀".repeat(512 * 1024);
+    let texts = [Some(long.as_str()), None, Some(""), Some("other")];
+    let ds = write(dir.path().to_str().unwrap(), batch(&texts, "none")).await?;
+    let reader = reader(&ds);
+    let raw = reader.take_bytes(&[0, 1, 2, 0]).await?;
+    let checked = reader.take(&[0]).await?;
+    assert_eq!(raw.value(0).as_ptr(), checked.value(0).as_ptr());
+    assert_eq!(raw.value(3).as_ptr(), checked.value(0).as_ptr());
+    assert!(raw.is_null(1));
+    assert!(raw.value(2).is_empty());
+    drop((checked, reader, ds));
+    let bytes = raw.value(0);
+    let start = 1024 * 1024;
+    assert_eq!(
+        std::str::from_utf8(&bytes[start..start + 200]),
+        Ok(&long[start..start + 200])
+    );
+    assert!(std::str::from_utf8(&bytes[start + 1..start + 200]).is_err());
+    assert!(bytes.get(start..bytes.len() + 1).is_none());
     Ok(())
 }
