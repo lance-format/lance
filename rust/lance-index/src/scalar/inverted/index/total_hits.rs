@@ -71,7 +71,7 @@ impl InvertedIndex {
         mask: &RowAddrMask,
         budget: u64,
     ) -> Result<Option<u64>> {
-        let io_parallelism = self.store.io_parallelism().max(1);
+        let io_parallelism = self.live_store()?.io_parallelism().max(1);
         let mut count = 0u64;
         let mut previous_row = None;
         for part in self.partitions.iter() {

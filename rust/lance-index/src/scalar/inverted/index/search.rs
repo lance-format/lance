@@ -241,6 +241,9 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
     operator: Operator,
     flat: Option<&BTreeMap<u32, BTreeSet<String>>>,
 ) -> Result<Tokens> {
+    for index in indices.clone() {
+        index.ensure_live()?;
+    }
     let prefix_group = prefix_query_group(tokens, params);
     super::super::select_fuzzy_terms(
         tokens,
@@ -301,6 +304,7 @@ impl InvertedIndex {
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
+        self.ensure_live()?;
         // The caller owns one compiled automaton for this source token. Reuse
         // it across every physical partition instead of rebuilding a DFA per
         // dictionary.
@@ -390,7 +394,7 @@ impl InvertedIndex {
         if terms.is_empty() {
             return Ok((total_tokens, num_docs, Vec::new()));
         }
-        let io_parallelism = self.store.io_parallelism().max(1);
+        let io_parallelism = self.live_store()?.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
@@ -536,7 +540,7 @@ impl InvertedIndex {
         let same_budget = |store: &dyn IndexStore| {
             index_payload_budget(store).is_some_and(|budget| std::ptr::addr_eq(budget, memory))
         };
-        if !same_budget(self.store.as_ref())
+        if !same_budget(self.live_store()?.as_ref())
             || !self.identities_are_row_addresses
             || self.params().get_document_granularity() != DocumentGranularity::Row
             || !self.deleted_fragments().is_empty()
@@ -564,18 +568,22 @@ impl InvertedIndex {
     ) -> Result<Option<LoadedTermStats>> {
         // Keep the legacy reader on its frozen asynchronous compatibility
         // path; this optimization targets current partitioned formats.
-        if self.is_legacy() {
+        if self.is_legacy() || self.is_snapshot() {
             return Ok(None);
         }
         let Some(&(total_tokens, num_docs)) = self.corpus_stats.get() else {
             return Ok(None);
         };
-        if self
-            .partitions
-            .iter()
-            .any(|partition| !partition.inverted_list.posting_lengths_loaded())
-        {
-            return Ok(None);
+        let mut pinned_v2 = Vec::with_capacity(self.partitions.len());
+        for partition in self.partitions.iter() {
+            if partition.inverted_list.is_legacy_layout() || partition.inverted_list.is_empty() {
+                pinned_v2.push(None);
+            } else {
+                let Some(meta) = partition.inverted_list.loaded_v2_metadata() else {
+                    return Ok(None);
+                };
+                pinned_v2.push(Some(meta));
+            }
         }
         let lookups = self
             .partitions
@@ -588,9 +596,10 @@ impl InvertedIndex {
             .collect::<Vec<_>>();
         let token_ids = TokenSet::get_many(&lookups);
         let mut token_docs = vec![0_usize; terms.len()];
-        for (partition, partition_token_ids) in self
+        for ((partition, pinned_meta), partition_token_ids) in self
             .partitions
             .iter()
+            .zip(pinned_v2.iter())
             .zip(token_ids.chunks(terms.len().max(1)))
         {
             for ((term, term_docs), &token_id) in terms
@@ -603,7 +612,7 @@ impl InvertedIndex {
                 };
                 let posting_len = partition
                     .inverted_list
-                    .loaded_posting_len(token_id)
+                    .posting_len_with_v2_metadata(token_id, pinned_meta.as_deref())
                     .ok_or_else(|| {
                         Error::index(format!(
                             "FTS token '{term}' maps to invalid posting token id {token_id} in partition {}",
@@ -666,8 +675,13 @@ impl InvertedIndex {
                 .bm25_row_stats_for_terms_unrestricted_with_permits(terms, metrics, permits)
                 .await;
         };
-        let permits =
-            permits.unwrap_or_else(|| Arc::new(Semaphore::new(self.store.io_parallelism().max(1))));
+        let permits = permits.unwrap_or_else(|| {
+            Arc::new(Semaphore::new(
+                self.store_ref()
+                    .map_or(1, |store| store.io_parallelism())
+                    .max(1),
+            ))
+        });
         let base = self.bm25_row_stats_for_terms_unrestricted_with_permits(
             terms,
             metrics,
@@ -703,7 +717,7 @@ impl InvertedIndex {
         metrics: Option<&dyn MetricsCollector>,
         permits: Option<Arc<Semaphore>>,
     ) -> Result<(u64, usize, Vec<usize>)> {
-        let io_parallelism = self.store.io_parallelism().max(1);
+        let io_parallelism = self.live_store()?.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
@@ -757,7 +771,7 @@ impl InvertedIndex {
         let (total_tokens, _) = self
             .aggregate_corpus_stats_with_io_stats_and_permits(io_stats, permits.clone())
             .await?;
-        let io_parallelism = self.store.io_parallelism().max(1);
+        let io_parallelism = self.live_store()?.io_parallelism().max(1);
         let futures = self
             .partitions
             .iter()
@@ -810,7 +824,8 @@ impl InvertedIndex {
     ) -> Result<(u64, usize)> {
         self.corpus_stats
             .get_or_try_init(|| async {
-                if let Some(budget) = index_payload_budget(self.store.as_ref()) {
+                let store = self.live_store()?;
+                if let Some(budget) = index_payload_budget(store.as_ref()) {
                     self.validate_admitted_row_documents(budget)?;
                     let mut total_tokens = 0_u64;
                     let mut num_docs = 0_usize;
@@ -825,7 +840,7 @@ impl InvertedIndex {
                     }
                     return Ok((total_tokens, num_docs));
                 }
-                let io_parallelism = self.store.io_parallelism().max(1);
+                let io_parallelism = store.io_parallelism().max(1);
                 let futures = self
                     .partitions
                     .iter()
@@ -972,8 +987,9 @@ impl InvertedIndex {
         initial_score_floor: Option<f32>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.ensure_live()?;
         self.validate_initial_score_floor(initial_score_floor)?;
-        if index_payload_budget(self.store.as_ref()).is_some() {
+        if index_payload_budget(self.live_store()?.as_ref()).is_some() {
             return Err(Error::backpressure(
                 "admitted FTS readers require a prepared query",
             ));
@@ -1375,6 +1391,7 @@ impl InvertedIndex {
         initial_score_floor: Option<f32>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.ensure_live()?;
         self.bm25_search_prepared_documents_impl(
             prepared,
             params,
@@ -1396,7 +1413,7 @@ impl InvertedIndex {
         memory_pool: Option<&Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         require_pool: bool,
     ) -> Result<()> {
-        let index_budget = index_payload_budget(self.store.as_ref());
+        let index_budget = index_payload_budget(self.live_store()?.as_ref());
         if index_budget.is_none() && !prepared.is_admitted() {
             return Ok(());
         }
@@ -1608,6 +1625,7 @@ impl InvertedIndex {
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<(u64, f32)>> {
+        self.ensure_live()?;
         if self.is_legacy() {
             return Err(Error::not_supported_source(
                 "bm25_search_prepared_after does not support legacy inverted index format; use the general FTS pagination fallback"
@@ -1672,6 +1690,7 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
         output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
+        self.ensure_live()?;
         if !boost.is_finite() {
             return Err(Error::invalid_input(format!(
                 "stable row ID FTS requires finite boost, got {boost}"
@@ -1811,7 +1830,8 @@ impl InvertedIndex {
     ) -> Result<FtsSearchResults<T>> {
         let tokens = prepared.tokens();
         let stable_order = stable_resolver.is_some();
-        let strict = index_payload_budget(self.store.as_ref()).is_some();
+        let store = self.live_store()?;
+        let strict = index_payload_budget(store.as_ref()).is_some();
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
         let shared_norm_addends = SharedNormAddends::default();
         let is_phrase_query = params.phrase_slop.is_some();
@@ -1839,7 +1859,7 @@ impl InvertedIndex {
         }
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.live_store()?.io_parallelism();
         let (chunk_size, buffered_chunks) = search_guard.scheduling(
             searched_partitions.len(),
             workers,
@@ -1895,12 +1915,13 @@ impl InvertedIndex {
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                             .saturating_mul(documents.len() as u128)
                                 });
-                            // Admit the reverse lookup before decoding the address column.
-                            let lookup_bytes = if materialize_selected && !mask.is_select_all() {
-                                documents.reverse_lookup_build_bytes()
-                            } else {
-                                0
-                            };
+                            // Admit or pin the reverse lookup before decoding the address column.
+                            let (pinned_reverse_lookup, lookup_bytes) =
+                                if materialize_selected && !mask.is_select_all() {
+                                    documents.pin_or_size_reverse_lookup()
+                                } else {
+                                    (None, 0)
+                                };
                             let addr_bytes = documents
                                 .address_projection_decode_bytes()
                                 .saturating_add(lookup_bytes);
@@ -1929,6 +1950,7 @@ impl InvertedIndex {
                                     mask.clone(),
                                     materialize_selected,
                                     lookup_reservation.clone(),
+                                    pinned_reverse_lookup,
                                 )
                                 .await?;
                             if !visibility
@@ -2353,7 +2375,7 @@ impl InvertedIndex {
         mut output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
         let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.live_store()?.io_parallelism();
         let parts = self
             .partitions
             .chunks(fts_search_chunk())
@@ -2636,7 +2658,8 @@ impl InvertedIndex {
                 self.partitions.len()
             )));
         }
-        let strict = index_payload_budget(self.store.as_ref()).is_some();
+        let store = self.live_store()?;
+        let strict = index_payload_budget(store.as_ref()).is_some();
         let impact_shared_threshold = match shared_threshold {
             Some(shared) => {
                 if let Some(floor) = initial_score_floor {
@@ -2676,7 +2699,7 @@ impl InvertedIndex {
         }
         let search_guard = super::scheduling::MODERN_SEARCHES.enter();
         let workers = get_num_compute_intensive_cpus().min(32);
-        let io_parallelism = self.store.io_parallelism();
+        let io_parallelism = self.live_store()?.io_parallelism();
         let (chunk_size, buffered_chunks) = search_guard.scheduling(
             searched_partitions.len(),
             workers,
@@ -3002,7 +3025,8 @@ impl InvertedIndex {
                 Result::Ok((entries, resolved, read_memory))
             });
         }
-        let concurrency = address_read_concurrency(self.store.io_parallelism(), largest_read_bytes);
+        let concurrency =
+            address_read_concurrency(self.live_store()?.io_parallelism(), largest_read_bytes);
         {
             let mut address_reads = stream::iter(address_reads).buffer_unordered(concurrency);
             while let Some((entries, resolved, _read_memory)) = address_reads.try_next().await? {

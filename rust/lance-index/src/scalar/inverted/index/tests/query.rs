@@ -23,6 +23,10 @@ impl BackendWrapper for RequestWrapper {
     ) -> Arc<dyn StorageBackend> {
         Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
+
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Default)]
@@ -414,7 +418,7 @@ async fn test_request_wrappers_preserve_prewarmed_index_state() {
             .await
             .unwrap();
         let inverted = index.as_any().downcast_ref::<InvertedIndex>().unwrap();
-        assert!(request_store.is_same_storage_binding(inverted.store.as_ref()));
+        assert!(request_store.is_same_storage_binding(inverted.live_store().unwrap().as_ref()));
         if request == 0 {
             inverted.prewarm().await.unwrap();
             first = Some(index.clone());
@@ -4356,11 +4360,17 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .resident_address_projection()
         .expect("remapped projection stays resident");
     let vis1 = docs
-        .visibility_with_projection(proj.clone(), Arc::new(RowAddrMask::all_rows()), false, None)
+        .visibility_with_projection(
+            proj.clone(),
+            Arc::new(RowAddrMask::all_rows()),
+            false,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let vis2 = docs
-        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None)
+        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None, None)
         .await
         .unwrap();
     match (vis1, vis2) {

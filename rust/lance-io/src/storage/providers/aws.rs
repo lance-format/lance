@@ -194,6 +194,7 @@ impl AwsStoreProvider {
         Arc<dyn OSObjectStore>,
         Arc<AmazonS3>,
         Option<Arc<dyn OSObjectStore>>,
+        Option<crate::storage::PhysicalStoreId>,
     )> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
@@ -237,8 +238,17 @@ impl AwsStoreProvider {
         // Reuse the same transport settings for the completion client, including
         // settings that with_config would otherwise apply only to this builder.
         let mut client_options = storage_options.client_options()?;
+        let mut has_proxy =
+            crate::storage::physical_id::has_custom_headers_or_proxy(&storage_options.0);
         for (key, value) in &resolved_s3_options.options {
             if let AmazonS3ConfigKey::Client(key) = key {
+                if matches!(
+                    key,
+                    object_store::ClientConfigKey::ProxyUrl
+                        | object_store::ClientConfigKey::ProxyExcludes
+                ) {
+                    has_proxy = true;
+                }
                 client_options = client_options.with_config(*key, value);
             }
         }
@@ -254,6 +264,32 @@ impl AwsStoreProvider {
             .with_credentials(aws_creds.clone())
             .with_retry(retry_config)
             .with_region(region);
+
+        let physical_store_id = {
+            let configured_bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
+            let resolved_region = builder
+                .get_config_value(&AmazonS3ConfigKey::Region)
+                .unwrap_or_default();
+            let virtual_hosted = builder
+                .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
+                .is_some_and(|v| str_is_truthy(&v));
+            let use_dualstack = builder
+                .get_config_value(&AmazonS3ConfigKey::UseDualstackEndpoint)
+                .is_some_and(|v| str_is_truthy(&v));
+            let endpoint = builder
+                .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
+            crate::storage::physical_id::aws_physical_store_id(
+                base_path,
+                configured_bucket.as_deref(),
+                &resolved_region,
+                is_s3_express,
+                virtual_hosted,
+                use_dualstack,
+                endpoint.as_deref(),
+                has_proxy,
+            )
+        };
 
         // S3 Express removes empty directories with their last object or subdirectory.
         let directory_store = if is_s3_express {
@@ -298,7 +334,7 @@ impl AwsStoreProvider {
         } else {
             store.clone()
         };
-        Ok((inner, store, directory_store))
+        Ok((inner, store, directory_store, physical_store_id))
     }
 
     async fn build_opendal_s3_store(
@@ -401,7 +437,7 @@ impl StorageProvider for AwsStoreProvider {
         let throttle_state = shared_throttle_state(&store_prefix, params, throttle_defaults)?;
         let update_conditions = resolved_s3_options.conditional_updates;
 
-        let (backend, directory_backend) = if use_opendal {
+        let (backend, directory_backend, physical_store_id) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
                 .build_opendal_s3_store(&base_path, &storage_options)
@@ -414,9 +450,9 @@ impl StorageProvider for AwsStoreProvider {
                 store.directory_view(),
             )
                 as Arc<dyn OSObjectStore>);
-            (backend, Some(dir))
+            (backend, Some(dir), None)
         } else {
-            let (inner, store, directory_store) = self
+            let (inner, store, directory_store, physical_store_id) = self
                 .build_amazon_s3_store(
                     &mut base_path,
                     params,
@@ -431,7 +467,7 @@ impl StorageProvider for AwsStoreProvider {
                 store as Arc<dyn PaginatedListStore>,
             );
             let dir = directory_store.map(crate::storage::backend::object_store::from_object_store);
-            (backend, dir)
+            (backend, dir, physical_store_id)
         };
 
         let directory_backend = directory_backend.map(|dir| {
@@ -466,6 +502,10 @@ impl StorageProvider for AwsStoreProvider {
         });
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Aws);
+        backend_config.physical_store_id = physical_store_id;
+        backend_config.physical_store_provenance = Some(
+            super::BuiltinPhysicalProviderKind::Physical(super::BuiltinPhysicalStoreKind::Aws),
+        );
         Ok(backend_config)
     }
 }

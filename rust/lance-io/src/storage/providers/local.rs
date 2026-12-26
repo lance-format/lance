@@ -43,6 +43,10 @@ impl FileStoreProvider {
             external_tag_coordination: false,
         });
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        config.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(None));
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+            super::BuiltinPhysicalStoreKind::Local,
+        ));
         config
     }
 }
@@ -131,6 +135,14 @@ pub fn rooted_local_backend_for_test(
         external_tag_coordination: false,
     });
     config.commit_handler_type = Some(CommitHandlerType::Rename);
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+    config.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(Some(
+        &canonical_root.to_string_lossy(),
+    )));
+    config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+        super::BuiltinPhysicalStoreKind::Local,
+    ));
     Ok(config)
 }
 
@@ -155,6 +167,10 @@ pub fn rooted_local_store_for_test(
     });
     store.commit_handler_type = Some(CommitHandlerType::Rename);
     store.store_prefix = store_prefix;
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    store.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(Some(
+        &canonical_root.to_string_lossy(),
+    )));
     Ok(store)
 }
 
@@ -230,25 +246,29 @@ impl StorageProvider for FileStoreProvider {
             storage_options.local_bool("local_tag_external_coordination")?;
 
         #[cfg(windows)]
-        let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
-            Some(unc_path) => {
-                let inner = LocalFileSystem::new_with_prefix(unc_path.root)
-                    .map_err(crate::storage::backend::object_store::from_error)?
-                    .with_fsync(local_fsync);
-                let operations = FileSystemDirOperations {
-                    local_file_system: inner.clone(),
-                };
-                (
-                    inner,
-                    Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
-                )
-            }
-            None => (LocalFileSystem::new().with_fsync(local_fsync), None),
-        };
+        let (inner, local_dir_operations, unc_root_id) =
+            match windows::extract_unc_path(&base_path)? {
+                Some(unc_path) => {
+                    let inner = LocalFileSystem::new_with_prefix(unc_path.root)
+                        .map_err(crate::storage::backend::object_store::from_error)?
+                        .with_fsync(local_fsync);
+                    let operations = FileSystemDirOperations {
+                        local_file_system: inner.clone(),
+                    };
+                    (
+                        inner,
+                        Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
+                        Some(unc_path.store_prefix),
+                    )
+                }
+                None => (LocalFileSystem::new().with_fsync(local_fsync), None, None),
+            };
         #[cfg(not(windows))]
         let inner = LocalFileSystem::new().with_fsync(local_fsync);
         #[cfg(not(windows))]
         let local_dir_operations: Option<Arc<dyn LocalDirOperations>> = None;
+        #[cfg(not(windows))]
+        let unc_root_id: Option<String> = None;
 
         let scheme = base_path.scheme().to_owned();
         let local_io = match scheme.as_str() {
@@ -285,6 +305,12 @@ impl StorageProvider for FileStoreProvider {
             external_tag_coordination,
         });
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        config.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(
+            unc_root_id.as_deref(),
+        ));
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+            super::BuiltinPhysicalStoreKind::Local,
+        ));
         Ok(config)
     }
 

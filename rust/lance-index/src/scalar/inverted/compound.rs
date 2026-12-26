@@ -4473,6 +4473,7 @@ struct LoadedLeaf {
     scorer: Arc<MemBM25Scorer>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum LoadedDocuments {
     Legacy(Arc<DocSet>),
     Modern {
@@ -4521,12 +4522,13 @@ async fn load_compound_partition(
             return Ok(None);
         }
         let (visibility, projection) = if let Some(stable) = stable_order {
-            // Reserve before resolving visibility, which can load the column.
-            let lookup_bytes = if materialize_selected && !mask.is_select_all() {
-                documents.reverse_lookup_build_bytes()
-            } else {
-                0
-            };
+            // Reserve or pin before resolving visibility, which can load the column.
+            let (pinned_reverse_lookup, lookup_bytes) =
+                if materialize_selected && !mask.is_select_all() {
+                    documents.pin_or_size_reverse_lookup()
+                } else {
+                    (None, 0)
+                };
             let lookup_reservation = if lookup_bytes > 0 {
                 let reservation =
                     MemoryConsumer::new("FtsStableRowIdReverseLookup").register(&stable.pool);
@@ -4544,6 +4546,7 @@ async fn load_compound_partition(
                     mask.clone(),
                     materialize_selected,
                     lookup_reservation,
+                    pinned_reverse_lookup,
                 )
                 .await?;
             (visibility, Some(projection))
