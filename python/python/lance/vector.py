@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
@@ -177,6 +178,9 @@ def train_pq_codebook_on_accelerator(
     from .torch.kmeans import KMeans
 
     metric_type = _normalize_metric_type(metric_type)
+
+    # A narrow NumPy integer would overflow below.
+    num_bits, sample_rate = operator.index(num_bits), operator.index(sample_rate)
 
     centroids_list = []
     kmeans_list = []
@@ -707,6 +711,9 @@ def one_pass_train_ivf_pq_on_accelerator(
     ivf_centroids: Optional[Any] = None,
     num_bits: int = 8,
 ):
+    # A narrow NumPy integer would overflow below.
+    num_bits, sample_rate = operator.index(num_bits), operator.index(sample_rate)
+    max_iters = operator.index(max_iters)
     # The same limits as in the index build, which comes after the training.
     if num_bits not in (4, 8):
         raise ValueError(f"num_bits must be 4 or 8, got {num_bits}")
@@ -818,7 +825,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     num_sub_vectors = len(pq_kmeans_list)
     dim = ivf_kmeans.centroids.shape[1]
     subvector_size = dim // num_sub_vectors
-    code_size = num_sub_vectors * num_bits // 8
+    code_size = num_sub_vectors * operator.index(num_bits) // 8
 
     output_schema = pa.schema(
         [

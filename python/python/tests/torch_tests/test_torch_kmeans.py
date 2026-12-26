@@ -751,10 +751,34 @@ def test_accelerated_ivf_pq_uses_training_options(tmp_path: Path, monkeypatch):
     loader = Mock(wraps=lance.torch.data.LanceDataset)
     monkeypatch.setattr("lance.torch.data.LanceDataset", loader)
     _, trained = train_pq_codebook_on_accelerator(
-        residuals, "l2", "cpu", 2, num_bits=4, sample_rate=4, max_iters=3
+        residuals,
+        "l2",
+        "cpu",
+        2,
+        num_bits=np.uint8(4),
+        sample_rate=np.uint8(20),
+        max_iters=3,
     )
-    assert loader.call_args.kwargs["samples"] == 16 * 4
+    assert loader.call_args.kwargs["samples"] == 16 * 20
     assert [kmeans.max_iters for kmeans in trained] == [3, 3]
+
+
+def test_accelerated_ivf_pq_accepts_narrow_integers(tmp_path: Path):
+    """The number of centroids and of bits in a code do not fit in a uint8."""
+    values = pa.array(np.random.default_rng(0).standard_normal(512 * 32), pa.float32())
+    table = pa.table({"vector": pa.FixedSizeListArray.from_arrays(values, 32)})
+    ds = lance.write_dataset(table, tmp_path)
+    options = dict(num_bits=np.uint8(8), sample_rate=np.uint8(2), max_iters=np.uint8(2))
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=1,
+        num_sub_vectors=32,
+        accelerator=torch.device("cpu"),
+        **options,
+    )
+    pq = ds.stats.index_stats("vector_idx")["indices"][0]["sub_index"]
+    assert (pq["nbits"], pq["num_sub_vectors"]) == (8, 32)
 
 
 @pytest.mark.gpu
