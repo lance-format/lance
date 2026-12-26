@@ -252,14 +252,13 @@ def _filtered_efficient_sample(
                 f"Partial filtered sampling requires column names, got {columns!r}"
             )
         # Names that differ only by case are different fields.
-        drop_null = (
-            filter.startswith(source)
-            and filter[len(source) :].lower() == " is not null"
-        )
+        drop_null = _matches_not_null_filter(source, filter)
     else:
-        drop_null = len(columns) == 1 and filter.lower() in (
-            f"{columns[0]} is not null".lower(),
-            f"{_quoted(columns[0])} is not null".lower(),
+        # Match column names case-sensitively so a quoted or differently cased
+        # sibling filter does not drop nulls from the wrong column.
+        drop_null = len(columns) == 1 and (
+            _matches_not_null_filter(columns[0], filter)
+            or _matches_not_null_filter(_quoted(columns[0]), filter)
         )
 
     # Explicit shard offsets and limits replace scanner defaults. Keep the

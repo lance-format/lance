@@ -3448,3 +3448,86 @@ def test_full_maybe_sample_override_saved_columns_keeps_saved_filter_and_window(
         )
     )
     assert sorted(actual_combo["value"].to_pylist()) == [20, 40, 60]
+
+
+def test_full_maybe_sample_override_saved_columns_terminated_filter(tmp_path):
+    ds_dir = tmp_path / "ds"
+    table = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5, 6, 7],
+            "val": [0, None, 2, 3, None, 5, 6, 7],
+            "st": [{"a": v} for v in [0, None, 2, 3, None, 5, 6, 7]],
+        }
+    )
+    lance.write_dataset(table, ds_dir)
+
+    view_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={"offset": 1, "limit": 5, "columns": ["id"]},
+    )
+    actual_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL;",
+        )
+    )
+    assert actual_dict["value"].to_pylist() == [2, 3, 5]
+
+    view_list = lance.dataset(
+        ds_dir,
+        default_scan_options={"offset": 1, "limit": 5, "columns": {"x": "id * 2"}},
+    )
+    actual_list = pa.Table.from_batches(
+        maybe_sample(
+            view_list,
+            8,
+            ["val"],
+            batch_size=2,
+            filt="val is not null ;\n",
+        )
+    )
+    assert actual_list["val"].to_pylist() == [2, 3, 5]
+
+
+def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns(
+    tmp_path,
+):
+    ds_dir = tmp_path / "ds"
+    table = pa.table(
+        {
+            "id": list(range(40)),
+            "value": [None if i % 2 == 0 else i for i in range(40)],
+            "Value": [None if i % 2 == 1 else i * 10 for i in range(40)],
+        }
+    )
+    lance.write_dataset(table, ds_dir)
+
+    view = lance.dataset(
+        ds_dir,
+        default_scan_options={"columns": {"expr": "id + 1"}},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                view,
+                4,
+                ["value"],
+                batch_size=2,
+                filt="`Value` IS NOT NULL",
+            )
+        )
+
+    actual = pa.Table.from_batches(
+        maybe_sample(
+            view,
+            4,
+            ["value"],
+            batch_size=2,
+            filt="`value` IS NOT NULL",
+        )
+    )
+    vals = actual["value"].to_pylist()
+    assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
