@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone, tzinfo
 
 import lance
+import pandas as pd
 import pyarrow as pa
 import pytest
 from lance import write_dataset
@@ -552,6 +553,41 @@ def test_delta_naive_version_timestamp_is_local_wall_time(tmp_path):
     assert unmarked.utcoffset() is None
     inserted = ds.delta(begin_date=unmarked).get_inserted_rows().read_all()
     assert inserted.column("id").to_pylist() == [2]
+
+
+@pytest.mark.usefixtures("asia_shanghai_tz")
+def test_delta_dates_accept_the_types_of_asof(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1]}), tmp_path / "delta.lance", enable_stable_row_ids=True
+    )
+    begin = ds.get_version()["timestamp"]
+    _wait_until_after(begin)
+    ds.insert(pa.table({"id": [2]}))
+    end = ds.get_version()["timestamp"]
+    _wait_until_after(end)
+    ds.insert(pa.table({"id": [3]}))
+
+    def as_utc(stamp):
+        return pd.Timestamp(stamp.astimezone(timezone.utc))
+
+    for convert in (pd.Timestamp, as_utc, str):
+        delta = ds.delta(begin_date=convert(begin), end_date=convert(end))
+        assert delta.get_inserted_rows().read_all()["id"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (pd.NaT, ValueError, "NaT is not a valid version timestamp"),
+        (1, TypeError, "Unrecognized version timestamp 1"),
+    ],
+)
+def test_delta_rejects_other_dates(tmp_path, value, error, message):
+    ds = write_dataset(pa.table({"id": [1]}), tmp_path / "delta.lance")
+    with pytest.raises(error, match=message):
+        ds.delta(begin_date=value)
+    with pytest.raises(error, match=message):
+        ds.delta(begin_date=ds.get_version()["timestamp"], end_date=value)
 
 
 def _wait_until_after(stamp: datetime) -> None:
