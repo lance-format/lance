@@ -125,6 +125,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -4424,6 +4425,71 @@ public class DatasetTest {
       blobs.get(1).close();
       assertThrows(RuntimeException.class, () -> Dataset.setBlobReadBufferSize(blobs, 1024L));
       assertThrows(RuntimeException.class, () -> blobs.get(0).readUpTo(1));
+    }
+  }
+
+  @Test
+  void testBlobFileCloseAndConcurrentUse(@TempDir Path tempDir) throws Exception {
+    try (Dataset ds = TestUtils.createBlobDataset(tempDir.resolve("blob").toString(), 64, 4)) {
+      BlobFile blob = ds.takeBlobsByIndices(List.of(2L), "blobs").get(0);
+      byte[] expected = blob.readRange(0, 16);
+      blob.close();
+      blob.close();
+      assertThrows(IllegalStateException.class, blob::read);
+      assertThrows(IllegalStateException.class, () -> blob.readUpTo(1));
+      assertThrows(IllegalStateException.class, () -> blob.readRange(0, 1));
+      assertThrows(IllegalStateException.class, () -> blob.seek(0));
+      assertThrows(IllegalStateException.class, () -> blob.setReadBufferSize(16));
+      assertThrows(IllegalStateException.class, blob::tell);
+      assertEquals(
+          "BlobFile is closed", assertThrows(IllegalStateException.class, blob::size).getMessage());
+      raceClose(
+          () -> ds.takeBlobsByIndices(List.of(2L), "blobs").get(0),
+          b -> {
+            b.size();
+            assertArrayEquals(expected, b.readRange(0, 16));
+          },
+          IllegalStateException.class,
+          "BlobFile is closed");
+    }
+  }
+
+  interface CheckedConsumer<T> {
+    void accept(T value) throws Throwable;
+  }
+
+  static <T extends AutoCloseable> void raceClose(
+      Callable<T> open, CheckedConsumer<T> use, Class<? extends Throwable> err, String msg)
+      throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(6);
+    try {
+      for (int round = 0; round < 40; round++) {
+        T res = open.call();
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>(6);
+        for (int i = 0; i < 6; i++) {
+          boolean closer = i >= 4;
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    if (closer) {
+                      res.close();
+                      return null;
+                    }
+                    try {
+                      for (int n = 0; n < 200; n++) use.accept(res);
+                    } catch (Throwable t) {
+                      assertEquals(msg, assertInstanceOf(err, t).getMessage());
+                    }
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> f : futures) f.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
     }
   }
 

@@ -295,8 +295,8 @@ fn stream_copy_error(
 }
 
 pub use providers::{
-    BackendConfig, CommitHandlerType, LocalIo, StorageProvider, StorageRegistry,
-    StorageRegistryStats,
+    BackendConfig, CommitHandlerType, LocalIo, RangeReaderFactory, ReaderOpenContext,
+    StorageProvider, StorageRegistry, StorageRegistryStats,
 };
 pub use read_dir::ReadDirOptions;
 pub use storage_options::{
@@ -414,7 +414,7 @@ fn storage_error(error: LanceError) -> Error {
     }
 }
 
-fn local_storage_error(error: LanceError) -> Error {
+pub(crate) fn local_storage_error(error: LanceError) -> Error {
     match storage_error(error) {
         Error::External { source } => local_error(source),
         other => other,
@@ -513,6 +513,9 @@ pub struct Storage {
     block_size: usize,
     has_explicit_block_size: bool,
     max_iop_size: u64,
+    range_reader_factory: Option<Arc<dyn RangeReaderFactory>>,
+    whole_page_reads: bool,
+    has_backend_wrapper: bool,
     /// Whether to use constant size upload parts for multipart uploads. This
     /// is only necessary for Cloudflare R2.
     pub use_constant_size_upload_parts: bool,
@@ -555,6 +558,12 @@ impl std::fmt::Debug for Storage {
             .field("local_fsync", &self.local_fsync)
             .field("block_size", &self.block_size)
             .field("max_iop_size", &self.max_iop_size)
+            .field(
+                "has_range_reader_factory",
+                &self.range_reader_factory.is_some(),
+            )
+            .field("whole_page_reads", &self.whole_page_reads)
+            .field("has_backend_wrapper", &self.has_backend_wrapper)
             .field(
                 "use_constant_size_upload_parts",
                 &self.use_constant_size_upload_parts,
@@ -1752,6 +1761,11 @@ impl Storage {
         self.local_io == LocalIo::DirectIo
     }
 
+    /// Whether reads from this store may use whole-page, unchunked reads.
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.is_direct_io() || self.whole_page_reads
+    }
+
     /// Whether this object store prefers the lite scheduler.
     ///
     /// The lite scheduler is designed for backends like io_uring where
@@ -1798,6 +1812,13 @@ impl Storage {
     pub fn with_max_iop_size_for_test(&self, max_iop_size: u64) -> Self {
         let mut cloned = self.clone();
         cloned.max_iop_size = max_iop_size;
+        cloned
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_whole_page_reads_for_test(&self, whole_page_reads: bool) -> Self {
+        let mut cloned = self.clone();
+        cloned.whole_page_reads = whole_page_reads;
         cloned
     }
 
@@ -1968,6 +1989,7 @@ impl Storage {
 
     /// Apply a [`BackendWrapper`] to the file, external-blob, and directory-removal views.
     pub fn apply_wrapper(&mut self, wrapper: &dyn BackendWrapper) {
+        self.has_backend_wrapper = true;
         let external = self
             .external_blob_inner
             .as_ref()
@@ -2029,6 +2051,26 @@ impl Storage {
         self.open_range_reader(path, None).await
     }
 
+    fn reader_open_context<'a>(
+        &'a self,
+        path: &'a Path,
+        known_size: Option<u64>,
+        expected_etag: Option<&'a str>,
+        io_parallelism: usize,
+    ) -> ReaderOpenContext<'a> {
+        ReaderOpenContext::new(
+            self.scheme(),
+            &self.store_prefix,
+            path,
+            known_size,
+            expected_etag,
+            self.block_size,
+            io_parallelism,
+            self.io_parallelism.override_value(),
+            Arc::new(self.io_tracker.clone()),
+        )
+    }
+
     /// Open a reader that can fetch individual ranges even for small files.
     ///
     /// `known_size` is the file length in bytes. Pass `Some` to use a stored
@@ -2068,6 +2110,15 @@ impl Storage {
         limit_body: bool,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
+        if !limit_body
+            && !self.has_backend_wrapper
+            && let Some(factory) = &self.range_reader_factory
+        {
+            let ctx = self.reader_open_context(path, known_size, None, io_parallelism);
+            if let Some(reader) = factory.open_range_reader(ctx).await? {
+                return Ok(reader);
+            }
+        }
         if self.has_direct_local_paths() {
             match self.local_io {
                 LocalIo::Direct => {
@@ -2200,6 +2251,14 @@ impl Storage {
         etag: &str,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
+        if !self.has_backend_wrapper
+            && let Some(factory) = &self.range_reader_factory
+        {
+            let ctx = self.reader_open_context(path, Some(size), Some(etag), io_parallelism);
+            if let Some(reader) = factory.open_range_reader(ctx).await? {
+                return Ok(reader);
+            }
+        }
         if self.has_direct_local_paths() {
             return LocalObjectReader::open_with_tracker(
                 path,
@@ -7128,5 +7187,614 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod pr1_tests {
+    use std::{
+        ops::Range,
+        sync::{Arc, Mutex},
+    };
+
+    use bytes::Bytes;
+    use futures::future::BoxFuture;
+    use lance_core::deepsize::DeepSizeOf;
+    use lance_derive::async_trait;
+
+    use super::*;
+    use crate::storage::Result as StorageResult;
+    use crate::traits::Reader;
+    use crate::utils::tracking_store::IOTracker;
+
+    #[derive(Debug)]
+    struct FakeReader {
+        path: Path,
+        data: Bytes,
+    }
+
+    impl DeepSizeOf for FakeReader {
+        fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+            self.data.len()
+        }
+    }
+
+    #[allow(deprecated)]
+    impl Reader for FakeReader {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn block_size(&self) -> usize {
+            4
+        }
+        fn io_parallelism(&self) -> usize {
+            1
+        }
+        fn size(&self) -> BoxFuture<'_, StorageResult<usize>> {
+            Box::pin(async move { Ok(self.data.len()) })
+        }
+        fn size_u64(&self) -> BoxFuture<'_, StorageResult<u64>> {
+            Box::pin(async move { Ok(self.data.len() as u64) })
+        }
+        fn get_range(&self, range: Range<usize>) -> BoxFuture<'static, StorageResult<Bytes>> {
+            let data = self.data.clone();
+            Box::pin(async move { Ok(data.slice(range)) })
+        }
+        fn get_all(&self) -> BoxFuture<'_, StorageResult<Bytes>> {
+            Box::pin(async move { Ok(self.data.clone()) })
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum FactoryReply {
+        Reader,
+        None,
+        Error,
+    }
+
+    #[derive(Debug)]
+    struct FactoryCall {
+        scheme: String,
+        store_prefix: String,
+        path: Path,
+        known_size: Option<u64>,
+        expected_etag: Option<String>,
+        block_size: usize,
+        io_parallelism: usize,
+        io_parallelism_override: Option<usize>,
+    }
+
+    #[derive(Debug)]
+    struct TestFactory {
+        reply: FactoryReply,
+        calls: Arc<Mutex<Vec<FactoryCall>>>,
+    }
+
+    impl TestFactory {
+        fn new(reply: FactoryReply) -> Self {
+            Self {
+                reply,
+                calls: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RangeReaderFactory for TestFactory {
+        async fn open_range_reader(
+            &self,
+            ctx: ReaderOpenContext<'_>,
+        ) -> StorageResult<Option<Box<dyn Reader>>> {
+            self.calls.lock().unwrap().push(FactoryCall {
+                scheme: ctx.scheme().to_string(),
+                store_prefix: ctx.store_prefix().to_string(),
+                path: ctx.path().clone(),
+                known_size: ctx.known_size(),
+                expected_etag: ctx.expected_etag().map(str::to_string),
+                block_size: ctx.block_size(),
+                io_parallelism: ctx.io_parallelism(),
+                io_parallelism_override: ctx.io_parallelism_override(),
+            });
+            match self.reply {
+                FactoryReply::Reader => Ok(Some(Box::new(FakeReader {
+                    path: ctx.path().clone(),
+                    data: Bytes::from_static(b"factory-reader"),
+                }))),
+                FactoryReply::None => Ok(None),
+                FactoryReply::Error => Err(crate::storage::Error::InvalidInput {
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "factory failed",
+                    )),
+                }),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoopWrapper;
+
+    impl BackendWrapper for NoopWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            original
+        }
+    }
+
+    #[tokio::test]
+    async fn test_factory_priority_and_fallback() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        store.whole_page_reads = true;
+        let path = Path::from("dummy");
+        let reader = store.open_range_reader(&path, Some(12)).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        {
+            let calls = factory.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].path, path);
+            assert_eq!(calls[0].known_size, Some(12));
+            assert_eq!(calls[0].expected_etag, None);
+            assert_eq!(calls[0].scheme, store.scheme());
+            assert_eq!(calls[0].store_prefix, store.store_prefix);
+            assert_eq!(calls[0].block_size, store.block_size());
+            assert_eq!(calls[0].io_parallelism, store.io_parallelism());
+            assert_eq!(calls[0].io_parallelism_override, None);
+        }
+
+        // A factory returning Ok(None) falls back to the normal branch.
+        let factory = Arc::new(TestFactory::new(FactoryReply::None));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        store.put(&path, b"backend-data").await.unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend-data");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        // Factory errors propagate.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Error));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let err = store.open_range_reader(&path, None).await.unwrap_err();
+        assert!(err.to_string().contains("factory failed"));
+        let err = store
+            .open_with_expected_generation(&path, 4, "etag")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("factory failed"));
+    }
+
+    #[tokio::test]
+    async fn test_factory_takes_priority_over_direct_local_paths() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::local();
+        store.range_reader_factory = Some(factory.clone());
+        assert!(store.has_direct_local_paths());
+        let path = Path::from("some/local/file");
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::None));
+        let mut store = Storage::local();
+        store.range_reader_factory = Some(factory.clone());
+        // Fallback reaches LocalObjectReader; no physical file exists, so opening must fail.
+        let err = store.open_range_reader(&path, None).await.unwrap_err();
+        assert!(err.to_string().contains("some/local/file"));
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_open_with_size_u64_small_uses_small_reader_and_large_uses_factory() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.block_size = 4;
+        store.range_reader_factory = Some(factory.clone());
+        let small = Path::from("small");
+        store.put(&small, b"tiny").await.unwrap();
+        let reader = store.open_with_size_u64(&small, 4).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"tiny");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        let large = Path::from("large");
+        let reader = store.open_with_size_u64(&large, 8).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_open_with_expected_size_small_and_large() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.block_size = 4;
+        store.range_reader_factory = Some(factory.clone());
+        let small = Path::from("expected-small");
+        store.put(&small, b"tiny").await.unwrap();
+        let reader = store.open_with_expected_size(&small, 4).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"tiny");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        let large = Path::from("expected-large");
+        store.put(&large, b"01234567").await.unwrap();
+        let reader = store.open_with_expected_size(&large, 8).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_open_with_expected_generation_ctx_and_fallback() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let path = Path::from("gen");
+        let reader = store
+            .open_with_expected_generation(&path, 8, "etag-1")
+            .await
+            .unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        {
+            let calls = factory.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].known_size, Some(8));
+            assert_eq!(calls[0].expected_etag.as_deref(), Some("etag-1"));
+        }
+
+        // Ok(None) falls back to the original branch.
+        let factory = Arc::new(TestFactory::new(FactoryReply::None));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        store.put(&path, b"backend-gen").await.unwrap();
+        let meta = store.stat(&path).await.unwrap();
+        let etag = meta.e_tag.expect("memory backend etag");
+        let reader = store
+            .open_with_expected_generation(&path, 11, &etag)
+            .await
+            .unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend-gen");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[derive(Debug)]
+    struct FactoryProvider {
+        factory: Arc<dyn RangeReaderFactory>,
+    }
+
+    #[async_trait]
+    impl StorageProvider for FactoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: Url,
+            _params: &StorageParams,
+        ) -> lance_core::Result<BackendConfig> {
+            let mut config = BackendConfig::new(
+                backend::object_store::from_object_store(Arc::new(
+                    object_store::memory::InMemory::new(),
+                )),
+                base_path.scheme(),
+            );
+            config.store_prefix = Some(format!("{}${}", base_path.scheme(), base_path.authority()));
+            config.range_reader_factory = Some(self.factory.clone());
+            Ok(config)
+        }
+    }
+
+    #[tokio::test]
+    async fn test_wrapper_gate_and_external_blob_view() {
+        // Registry wrapper path: apply_wrapper must disable the factory.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let provider = Arc::new(FactoryProvider {
+            factory: factory.clone(),
+        });
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert("factorytest", provider);
+        let params = StorageParams {
+            backend_wrappers: vec![Arc::new(NoopWrapper)],
+            ..StorageParams::default()
+        };
+        let (store, path) =
+            Storage::from_uri_and_params(registry.clone(), "factorytest:///", &params)
+                .await
+                .unwrap();
+        store.put(&path, b"wrapped-data").await.unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"wrapped-data");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        // Without a wrapper the registry store reaches the factory.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let registry = Arc::new(StorageRegistry::default());
+        registry.insert(
+            "factorytest",
+            Arc::new(FactoryProvider {
+                factory: factory.clone(),
+            }),
+        );
+        let (store, path) =
+            Storage::from_uri_and_params(registry, "factorytest:///", &StorageParams::default())
+                .await
+                .unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+
+        // Late apply_wrapper.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let path = Path::from("late");
+        store.apply_wrapper(&NoopWrapper);
+        store.put(&path, b"late-data").await.unwrap();
+        let reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"late-data");
+        assert!(factory.calls.lock().unwrap().is_empty());
+
+        // No-wrapper external blob view still hits the factory.
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.range_reader_factory = Some(factory.clone());
+        let store = Arc::new(store);
+        let external = store.for_external_blobs();
+        let path = Path::from("blob");
+        let reader = external.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"factory-reader");
+        assert_eq!(factory.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_capabilities_and_builders() {
+        let store = Storage::memory();
+        assert!(!store.supports_whole_page_reads());
+
+        let mut store = Storage::memory();
+        store.whole_page_reads = true;
+        assert!(store.supports_whole_page_reads());
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let cfg = providers::BackendConfig::new(
+            backend::object_store::from_object_store(Arc::new(
+                object_store::memory::InMemory::new(),
+            )),
+            "test",
+        )
+        .with_range_reader_factory(factory)
+        .with_is_remote(false)
+        .with_max_iop_size(64 * 1024 * 1024)
+        .with_whole_page_reads(true)
+        .with_prefers_lite_scheduler(true);
+        assert!(!cfg.is_remote);
+        assert!(!cfg.is_local);
+        assert!(cfg.range_reader_factory.is_some());
+        assert_eq!(cfg.max_iop_size, 64 * 1024 * 1024);
+        assert!(cfg.whole_page_reads);
+        assert!(cfg.prefers_lite_scheduler);
+
+        let bad = providers::BackendConfig::new(
+            backend::object_store::from_object_store(Arc::new(
+                object_store::memory::InMemory::new(),
+            )),
+            "test",
+        )
+        .with_max_iop_size(0);
+        let err = providers::StorageRegistry::assemble(
+            bad,
+            &StorageParams::default(),
+            "test",
+            SchedulerErrorMode::default(),
+        )
+        .expect_err("zero max_iop_size must fail");
+        assert!(err.to_string().contains("max_iop_size"));
+    }
+
+    #[tokio::test]
+    async fn test_open_admitted_range_reader_skips_factory() {
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let mut store = Storage::memory();
+        store.whole_page_reads = true;
+        store.range_reader_factory = Some(factory.clone());
+        let path = Path::from("admitted");
+        store.put(&path, b"backend").await.unwrap();
+        let reader = store
+            .open_admitted_range_reader(&path, Some(7))
+            .await
+            .unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), b"backend");
+        assert!(factory.calls.lock().unwrap().is_empty());
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false)]
+    #[case::generation_checked(true)]
+    #[tokio::test]
+    async fn gate_replaced_backend_must_not_keep_factory(#[case] generation_checked: bool) {
+        use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestStorageProvider};
+
+        let factory = Arc::new(TestFactory::new(FactoryReply::Reader));
+        let params = StorageParams::default();
+        let url = Url::parse("factorytest:///").unwrap();
+        let mut config = FactoryProvider {
+            factory: factory.clone(),
+        }
+        .new_backend(url.clone(), &params)
+        .await
+        .unwrap();
+        let path = Path::from("secret");
+        config
+            .backend
+            .put(&path, Bytes::from_static(b"factory-reader").into())
+            .await
+            .unwrap();
+        let meta = config.backend.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let mut policy = ProxyBackendPolicy::new();
+        policy.set_before_policy(
+            "deny reads",
+            Arc::new(|method, _| {
+                if method == "get_opts" {
+                    Err(lance_core::Error::io("provider read denied"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        config.backend = Arc::new(ProxyBackend::new(
+            config.backend.clone(),
+            Arc::new(Mutex::new(policy)),
+        ));
+        let store = TestStorageProvider(config).build(url, &params);
+        assert!(
+            store
+                .size(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("provider read denied")
+        );
+        let opened = if generation_checked {
+            store
+                .open_with_expected_generation(&path, meta.size, &etag)
+                .await
+        } else {
+            store.open(&path).await
+        };
+        let result = match opened {
+            Ok(reader) => reader.get_all().await,
+            Err(error) => Err(error),
+        };
+        assert!(
+            result.is_err(),
+            "replaced backend denied reads, but factory returned {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_open_local_fallback() {
+        let file = lance_core::utils::tempfile::TempStdFile::default();
+        std::fs::write(&file, b"local-bytes").unwrap();
+        let local_path = std::path::PathBuf::from(&*file);
+        assert!(local_path.is_absolute());
+        let logical_path = Path::from("logical/local");
+        let tracker = Arc::new(IOTracker::default());
+        let ctx = ReaderOpenContext::new(
+            "test",
+            "test-prefix",
+            &logical_path,
+            Some(11),
+            None,
+            4,
+            3,
+            Some(3),
+            Arc::clone(&tracker),
+        );
+        assert_eq!(ctx.scheme(), "test");
+        assert_eq!(ctx.store_prefix(), "test-prefix");
+        assert_eq!(ctx.path(), &logical_path);
+        assert_eq!(ctx.known_size(), Some(11));
+        assert_eq!(ctx.expected_etag(), None);
+        assert_eq!(ctx.block_size(), 4);
+        assert_eq!(ctx.io_parallelism(), 3);
+        assert_eq!(ctx.io_parallelism_override(), Some(3));
+        assert_eq!(ctx.io_tracker().counter_id(), tracker.counter_id());
+
+        let reader = ctx.open_local_fallback(&local_path).await.unwrap();
+        assert_eq!(reader.path(), &logical_path);
+        assert_eq!(
+            reader.get_range_u64(0..11).await.unwrap().as_ref(),
+            b"local-bytes"
+        );
+        let stats = tracker.incremental_stats();
+        assert!(stats.read_bytes >= 11);
+
+        // Relative paths are rejected before opening.
+        let err = ctx
+            .open_local_fallback(std::path::Path::new("relative/path"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::storage::Error::InvalidInput { .. }));
+
+        // Missing files report the logical path. Use a sibling of the absolute
+        // temporary path so this remains absolute on Windows too.
+        let missing = local_path.with_file_name("pr1-missing-local-file");
+        assert!(!missing.exists());
+        let err = ctx.open_local_fallback(&missing).await.unwrap_err();
+        assert!(err.to_string().contains("logical/local"));
+
+        // Generation checks still apply.
+        let metadata = std::fs::metadata(&local_path).unwrap();
+        let etag = crate::object_writer::get_etag(&metadata);
+        let ctx_gen = ReaderOpenContext::new(
+            "test",
+            "test-prefix",
+            &logical_path,
+            Some(11),
+            Some(etag.as_str()),
+            4,
+            3,
+            None,
+            Arc::new(IOTracker::default()),
+        );
+        let reader = ctx_gen.open_local_fallback(&local_path).await.unwrap();
+        assert_eq!(reader.path(), &logical_path);
+        let bad_ctx = ReaderOpenContext::new(
+            "test",
+            "test-prefix",
+            &logical_path,
+            Some(11),
+            Some("wrong-etag"),
+            4,
+            3,
+            None,
+            Arc::new(IOTracker::default()),
+        );
+        let err = bad_ctx.open_local_fallback(&local_path).await.unwrap_err();
+        assert!(matches!(err, crate::storage::Error::Precondition { .. }));
+    }
+
+    #[derive(Debug)]
+    struct DummyBudget;
+
+    impl crate::scheduler::PayloadReadBudget for DummyBudget {
+        fn reserve(&self, _bytes: u64) -> lance_core::Result<Box<dyn Send + Sync>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_whole_page_reads_payload_budget_standard_queue_accepted() {
+        let store = Arc::new({
+            let mut s = Storage::memory();
+            s.whole_page_reads = true;
+            s
+        });
+        let path = Path::from("budget");
+        let payload = b"budgeted";
+        store.put(&path, payload).await.unwrap();
+        let scheduler = Arc::new(crate::scheduler::ScanScheduler::new(
+            store,
+            crate::scheduler::SchedulerConfig {
+                // Memory stores prefer the lite queue; use the standard queue to
+                // verify whole-page admission itself is not rejected.
+                use_lite_scheduler: Some(false),
+                ..crate::scheduler::SchedulerConfig::default_for_testing()
+            },
+        ));
+        let file = scheduler
+            .open_file_with_payload_read_budget(
+                &path,
+                0,
+                &crate::utils::CachedFileSize::new(payload.len() as u64),
+                Arc::new(DummyBudget),
+            )
+            .await
+            .unwrap();
+        assert!(file.supports_whole_page_reads());
+        let bytes = file
+            .submit_single(0..payload.len() as u64, 0)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), payload.as_slice());
     }
 }

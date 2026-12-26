@@ -14,6 +14,7 @@
 package org.lance.file;
 
 import org.lance.JniLoader;
+import org.lance.LockManager;
 
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
@@ -35,6 +36,7 @@ public class LanceFileWriter implements AutoCloseable {
   }
 
   private long nativeFileWriterHandle;
+  private final LockManager lockManager = new LockManager();
   private BufferAllocator allocator;
   private DictionaryProvider dictionaryProvider;
 
@@ -143,18 +145,20 @@ public class LanceFileWriter implements AutoCloseable {
    * @throws IOException if the batch cannot be written
    */
   public void write(VectorSchemaRoot batch) throws IOException {
-    try (ArrowArray ffiArrowArray = ArrowArray.allocateNew(allocator);
-        ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
-      try {
-        Data.exportVectorSchemaRoot(
-            allocator, batch, dictionaryProvider, ffiArrowArray, ffiArrowSchema);
-        writeNative(ffiArrowArray.memoryAddress(), ffiArrowSchema.memoryAddress());
-      } finally {
-        if (ffiArrowArray.snapshot().release != 0) {
-          ffiArrowArray.release();
-        }
-        if (ffiArrowSchema.snapshot().release != 0) {
-          ffiArrowSchema.release();
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      try (ArrowArray ffiArrowArray = ArrowArray.allocateNew(allocator);
+          ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
+        try {
+          Data.exportVectorSchemaRoot(
+              allocator, batch, dictionaryProvider, ffiArrowArray, ffiArrowSchema);
+          writeNative(ffiArrowArray.memoryAddress(), ffiArrowSchema.memoryAddress());
+        } finally {
+          if (ffiArrowArray.snapshot().release != 0) {
+            ffiArrowArray.release();
+          }
+          if (ffiArrowSchema.snapshot().release != 0) {
+            ffiArrowSchema.release();
+          }
         }
       }
     }
@@ -172,7 +176,9 @@ public class LanceFileWriter implements AutoCloseable {
    * @throws IOException IOException
    */
   public void addSchemaMetadata(Map<String, String> metadata) throws IOException {
-    nativeAddSchemaMetadata(metadata);
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      nativeAddSchemaMetadata(metadata);
+    }
   }
 
   private native void nativeAddSchemaMetadata(Map<String, String> metadata) throws IOException;
@@ -188,6 +194,27 @@ public class LanceFileWriter implements AutoCloseable {
    */
   @Override
   public void close() throws Exception {
-    closeNative(nativeFileWriterHandle);
+    if (lockManager.isReadLockedByCurrentThread()) {
+      throw new IllegalStateException(
+          "FileWriter cannot be closed while an operation is in progress");
+    }
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeFileWriterHandle != 0) {
+        try {
+          closeNative(nativeFileWriterHandle);
+        } finally {
+          nativeFileWriterHandle = 0;
+        }
+      }
+    }
+  }
+
+  private LockManager.ReadLock acquireReadLock() throws IOException {
+    LockManager.ReadLock readLock = lockManager.acquireReadLock();
+    if (nativeFileWriterHandle == 0) {
+      readLock.close();
+      throw new IOException("FileWriter has already been closed");
+    }
+    return readLock;
   }
 }

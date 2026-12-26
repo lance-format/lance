@@ -4941,6 +4941,14 @@ impl EncodingsIo for RequestBatch {
         self.shared.inner.has_payload_read_budget()
     }
 
+    fn supports_whole_page_reads(&self) -> bool {
+        self.shared.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.shared.inner.max_iop_size()
+    }
+
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
         self.shared.inner.decode_reservation()
     }
