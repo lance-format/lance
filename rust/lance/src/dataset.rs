@@ -100,7 +100,7 @@ mod utf8_view;
 pub use staged::{
     StagedCommitBuilder, StagedMergeInsertBuilder, StagedTransaction, StagedUpdateBuilder,
 };
-pub use utf8_view::Utf8ViewReader;
+pub use utf8_view::{Utf8ViewReader, ViewPrefetch};
 
 /// Transaction definitions for updating datasets
 ///

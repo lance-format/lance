@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod plain;
-pub use plain::PlainFullZipPage;
+pub use plain::{PlainFullZipFrame, PlainFullZipPage};
 
 use std::any::Any;
 use std::collections::VecDeque;

@@ -25,6 +25,7 @@ use crate::{
 #[doc(hidden)]
 pub struct PlainFullZipPage {
     data: Buffer,
+    file_offset: usize,
     index: Bytes,
     width: usize,
     length_bits: u8,
@@ -86,6 +87,7 @@ impl PlainFullZipPage {
         }
         let page = Self {
             data: file_slice(file, *data)?.into(),
+            file_offset: data.0 as usize,
             index: file_slice(file, *index)?,
             width: width as usize,
             length_bits: bits as u8,
@@ -107,20 +109,45 @@ impl PlainFullZipPage {
         FullZipScheduler::unpack_rep_offset(bytes, self.width as u64, "row")
     }
 
+    /// Locate one frame without reading its payload or length prefix.
+    pub fn frame(&self, row: usize) -> Result<PlainFullZipFrame<'_>> {
+        let range = FullZipScheduler::checked_rep_byte_range(
+            self.offset(row)?,
+            self.offset(row.checked_add(1).ok_or_else(corrupt)?)?,
+            0,
+            self.data.len() as u64,
+        )?;
+        Ok(PlainFullZipFrame {
+            page: self,
+            range: range.start as u32..range.end as u32,
+        })
+    }
+}
+
+/// A validated pair of page-relative endpoints. Both read-ahead and Arrow
+/// construction use these offsets, so each repetition entry is decoded once.
+#[doc(hidden)]
+pub struct PlainFullZipFrame<'a> {
+    page: &'a PlainFullZipPage,
+    range: Range<u32>,
+}
+
+impl PlainFullZipFrame<'_> {
     /// Append the selected item without exposing unselected rows through the
     /// Arrow buffers. Only a view of the payload is retained for long strings.
-    pub fn append_bytes(&self, row: usize, builder: &mut BinaryViewBuilder) -> Result<()> {
-        let Some(range) = self.value_range(row)? else {
+    pub fn append_bytes(&self, builder: &mut BinaryViewBuilder) -> Result<()> {
+        let Some(range) = self.value_range()? else {
             builder.append_null();
             return Ok(());
         };
         let len = range.end - range.start;
         if len <= 12 {
             // Inline values need no backing block.
-            let value = &self.data[range.start as usize..range.end as usize];
+            let value = &self.page.data[range.start as usize..range.end as usize];
             builder.append_value(value);
         } else {
             let buffer = self
+                .page
                 .data
                 .slice_with_length(range.start as usize, len as usize);
             let block = builder.append_block(buffer);
@@ -131,36 +158,54 @@ impl PlainFullZipPage {
         Ok(())
     }
 
-    fn value_range(&self, row: usize) -> Result<Option<Range<u32>>> {
-        let range = FullZipScheduler::checked_rep_byte_range(
-            self.offset(row)?,
-            self.offset(row.checked_add(1).ok_or_else(corrupt)?)?,
-            0,
-            self.data.len() as u64,
-        )?;
-        let mut frame = &self.data[range.start as usize..range.end as usize];
-        if self.nullable {
+    /// File offsets for read-ahead, derived solely from the repetition index.
+    /// A missing span requests the whole frame. A payload-relative span also
+    /// needs the header and Arrow prefix, even when the span itself is empty.
+    pub fn prefetch_ranges(&self, span: Option<&Range<usize>>) -> [Range<usize>; 2] {
+        let range = &self.range;
+        // try_new bounds the entire page by the mapped file.
+        let start = self.page.file_offset + range.start as usize;
+        let end = self.page.file_offset + range.end as usize;
+        let Some(span) = span else {
+            return [start..end, 0..0];
+        };
+        // Include the optional control byte without faulting in the frame
+        // to determine its presence. Arrow inlines at most twelve bytes.
+        let base = start.saturating_add(usize::from(self.page.length_bits) / 8);
+        let head = start..end.min(base.saturating_add(1 + 12));
+        let lo = base.saturating_add(span.start).max(head.end);
+        if span.is_empty() || lo >= end {
+            return [head, 0..0];
+        }
+        let hi = end.min(base.saturating_add(span.end).saturating_add(1));
+        [head, lo..hi.max(lo)]
+    }
+
+    fn value_range(&self) -> Result<Option<Range<u32>>> {
+        let range = &self.range;
+        let mut frame = &self.page.data[range.start as usize..range.end as usize];
+        if self.page.nullable {
             match frame {
                 [1] => return Ok(None),
                 [0, value @ ..] => frame = value,
                 _ => return Err(corrupt()),
             }
         }
-        let prefix = usize::from(self.length_bits) / 8;
+        let prefix = usize::from(self.page.length_bits) / 8;
         let valid = |bytes: &[u8]| {
             bytes.len() >= prefix
-                && VariableFullZipDecoder::parse_length(bytes, self.length_bits)
+                && VariableFullZipDecoder::parse_length(bytes, self.page.length_bits)
                     .is_ok_and(|n| n == (bytes.len() - prefix) as u64)
         };
         // Older all-valid writers could emit a zero control byte. Only
         // accept it if the length matches the complete indexed frame.
         if !valid(frame) {
-            if self.nullable || frame.first() != Some(&0) || !valid(&frame[1..]) {
+            if self.page.nullable || frame.first() != Some(&0) || !valid(&frame[1..]) {
                 return Err(corrupt());
             }
             frame = &frame[1..];
         }
-        let end = range.end as u32;
+        let end = range.end;
         Ok(Some(end - (frame.len() - prefix) as u32..end))
     }
 }
@@ -172,11 +217,44 @@ mod tests {
     fn page(data: Vec<u8>, offsets: &'static [u8]) -> PlainFullZipPage {
         PlainFullZipPage {
             data: data.into(),
+            file_offset: 0,
             index: Bytes::from_static(offsets),
             width: 1,
             length_bits: 32,
             nullable: false,
         }
+    }
+
+    #[test]
+    fn prefetch_clips_spans_without_reading_frame_headers() {
+        // Deliberately invalid frames. Only decoding should examine the header.
+        let mut page = page(vec![255; 128], &[0, 1, 120, 128]);
+        page.file_offset = 100;
+        assert_eq!(
+            page.frame(0).unwrap().prefetch_ranges(None),
+            [100..101, 0..0]
+        );
+        assert_eq!(
+            page.frame(1).unwrap().prefetch_ranges(Some(&(50..60))),
+            [101..118, 155..166]
+        );
+        assert_eq!(
+            page.frame(1)
+                .unwrap()
+                .prefetch_ranges(Some(&(60..usize::MAX))),
+            [101..118, 165..220]
+        );
+        assert_eq!(
+            page.frame(1)
+                .unwrap()
+                .prefetch_ranges(Some(&(usize::MAX - 1..usize::MAX))),
+            [101..118, 0..0]
+        );
+        assert_eq!(
+            page.frame(2).unwrap().prefetch_ranges(Some(&(0..0))),
+            [220..228, 0..0]
+        );
+        assert!(page.frame(3).is_err());
     }
 
     #[test]
@@ -192,7 +270,7 @@ mod tests {
         page.nullable = true;
         let mut builder = BinaryViewBuilder::new();
         for row in [2, 0, 1] {
-            page.append_bytes(row, &mut builder).unwrap();
+            page.frame(row).unwrap().append_bytes(&mut builder).unwrap();
         }
         let result = builder.finish().to_string_view().unwrap();
         assert_eq!(
@@ -210,7 +288,7 @@ mod tests {
         data.push(255);
         let page = page(data, &[0, 20]);
         let mut builder = BinaryViewBuilder::new();
-        page.append_bytes(0, &mut builder).unwrap();
+        page.frame(0).unwrap().append_bytes(&mut builder).unwrap();
         let bytes = builder.finish();
         assert_eq!(std::str::from_utf8(&bytes.value(0)[..5]), Ok("valid"));
         assert!(bytes.to_string_view().is_err());
@@ -226,7 +304,8 @@ mod tests {
             (page(vec![0; 4], &[0, 4]), usize::MAX),
         ] {
             assert!(
-                page.append_bytes(row, &mut BinaryViewBuilder::new())
+                page.frame(row)
+                    .and_then(|frame| frame.append_bytes(&mut BinaryViewBuilder::new()))
                     .is_err()
             );
         }

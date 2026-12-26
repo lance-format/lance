@@ -3,9 +3,13 @@
 
 //! Snapshot-bound random access to immutable UTF-8 data files.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod prefetch;
+
 use std::{
     collections::HashMap,
     fs::File,
+    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -18,7 +22,7 @@ use arrow_schema::DataType;
 use arrow_select::interleave::interleave;
 use bytes::Bytes;
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
-use lance_encoding::encodings::logical::primitive::PlainFullZipPage;
+use lance_encoding::encodings::logical::primitive::{PlainFullZipFrame, PlainFullZipPage};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use tokio::{sync::OnceCell, task::spawn_blocking};
@@ -31,35 +35,61 @@ struct Page {
 }
 
 struct MappedColumn {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    data: Bytes,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    source: prefetch::Source,
     pages: Vec<Page>,
     rows: u64,
     deleted: Option<Arc<DeletionVector>>,
 }
 
-impl MappedColumn {
-    /// Return false only for pages that need the ordinary decoder.
-    fn append(&self, offset: u32, builder: &mut BinaryViewBuilder) -> Result<bool> {
-        let row = u64::from(offset);
-        if row >= self.rows {
-            return Err(Error::invalid_input(format!(
-                "Row offset {row} out of bounds"
-            )));
-        }
-        if self
-            .deleted
-            .as_ref()
-            .is_some_and(|deleted| deleted.contains(offset))
-        {
-            return Ok(true);
-        }
-        let index = self.pages.partition_point(|p| p.start <= row) - 1;
-        let page = &self.pages[index];
-        let Some(values) = &page.values else {
-            return Ok(false);
-        };
-        values.append_bytes((row - page.start) as usize, builder)?;
-        Ok(true)
+enum Row<'a> {
+    Deleted,
+    Ordinary,
+    Mapped(PlainFullZipFrame<'a>),
+}
+
+fn lookup(column: Option<&MappedColumn>, address: RowAddress) -> Result<Row<'_>> {
+    let Some(column) = column else {
+        return Ok(Row::Ordinary);
+    };
+    let offset = address.row_offset();
+    let row = u64::from(offset);
+    if row >= column.rows {
+        return Err(Error::invalid_input(format!(
+            "Row offset {row} out of bounds"
+        )));
     }
+    if column
+        .deleted
+        .as_ref()
+        .is_some_and(|deleted| deleted.contains(offset))
+    {
+        return Ok(Row::Deleted);
+    }
+    let index = column.pages.partition_point(|p| p.start <= row) - 1;
+    let page = &column.pages[index];
+    Ok(match &page.values {
+        Some(values) => Row::Mapped(values.frame((row - page.start) as usize)?),
+        None => Row::Ordinary,
+    })
+}
+
+/// Access pattern for best-effort local read-ahead. Hints do not alter the
+/// returned values. Other stores, operating systems and layouts ignore them.
+#[derive(Debug)]
+pub enum ViewPrefetch {
+    /// Do not issue read-ahead hints.
+    Disabled,
+    /// Only fetch the frame headers and bytes required by Arrow views.
+    Headers,
+    /// Expect the consumer to read each selected value in full.
+    Full,
+    /// One payload-relative byte range per input address, including duplicates
+    /// and deleted addresses. Empty ranges request headers only. Hints are
+    /// clipped to their frames and never replace bounds checks by consumers.
+    Ranges(Vec<Range<usize>>),
 }
 
 struct Selection {
@@ -69,24 +99,91 @@ struct Selection {
     fallback: Vec<(usize, u64)>,
 }
 
-fn mapped_take(
-    columns: &HashMap<u32, Option<Arc<MappedColumn>>>,
-    addresses: &[u64],
-) -> Result<Selection> {
-    let mut fallback = Vec::new();
-    let mut builder = BinaryViewBuilder::with_capacity(addresses.len());
-    for &raw in addresses {
+type Columns = HashMap<u32, Option<Arc<MappedColumn>>>;
+
+struct Output {
+    builder: BinaryViewBuilder,
+    fallback: Vec<(usize, u64)>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn prefetch_batch(
+    columns: &Columns,
+    rows: &mut impl Iterator<Item = (usize, u64)>,
+    prefetch: &ViewPrefetch,
+    budget: &mut prefetch::Budget,
+    output: &mut Output,
+) -> Result<()> {
+    // Limit temporary storage, even if all rows are tiny or duplicates.
+    const ROW_WINDOW: usize = 4096;
+    let mut pending = Vec::with_capacity(rows.size_hint().0.min(ROW_WINDOW));
+    let mut plans = HashMap::new();
+    for (i, raw) in rows.take(ROW_WINDOW) {
         let address = RowAddress::from(raw);
-        if let Some(column) = &columns[&address.fragment_id()]
-            && column.append(address.row_offset(), &mut builder)?
-        {
-            continue;
+        let id = address.fragment_id();
+        let (column, plan) = plans
+            .entry(id)
+            .or_insert_with(|| (columns[&id].as_deref(), prefetch::Plan::default()));
+        match lookup(*column, address)? {
+            Row::Deleted => continue,
+            Row::Ordinary => output
+                .fallback
+                .push((output.builder.len() + pending.len(), raw)),
+            Row::Mapped(frame) => {
+                let span = match prefetch {
+                    ViewPrefetch::Disabled | ViewPrefetch::Headers => Some(&(0..0)),
+                    ViewPrefetch::Full => None,
+                    ViewPrefetch::Ranges(ranges) => Some(&ranges[i]),
+                };
+                for range in frame.prefetch_ranges(span) {
+                    plan.add(range, budget);
+                }
+                pending.push(frame);
+                if !budget.available() {
+                    break;
+                }
+            }
         }
-        fallback.push((builder.len(), raw));
+    }
+    for (column, plan) in plans.into_values() {
+        if let Some(column) = column {
+            plan.submit(&column.data, &column.source);
+        }
+    }
+    for frame in pending {
+        frame.append_bytes(&mut output.builder)?;
+    }
+    Ok(())
+}
+
+fn mapped_take(columns: &Columns, addresses: &[u64], prefetch: &ViewPrefetch) -> Result<Selection> {
+    let mut output = Output {
+        builder: BinaryViewBuilder::with_capacity(addresses.len()),
+        fallback: Vec::new(),
+    };
+    let mut rows = addresses.iter().copied().enumerate();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !matches!(prefetch, ViewPrefetch::Disabled) {
+        let mut budget = prefetch::Budget::default();
+        while rows.len() != 0 && budget.available() {
+            prefetch_batch(columns, &mut rows, prefetch, &mut budget, &mut output)?;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = prefetch;
+
+    // Disabled, unsupported, or past the speculative I/O budget.
+    for (_, raw) in rows.by_ref() {
+        let address = RowAddress::from(raw);
+        match lookup(columns[&address.fragment_id()].as_deref(), address)? {
+            Row::Deleted => continue,
+            Row::Ordinary => output.fallback.push((output.builder.len(), raw)),
+            Row::Mapped(frame) => frame.append_bytes(&mut output.builder)?,
+        }
     }
     Ok(Selection {
-        mapped: builder.finish(),
-        fallback,
+        mapped: output.builder.finish(),
+        fallback: output.fallback,
     })
 }
 
@@ -191,7 +288,7 @@ impl Utf8ViewReader {
         spawn_blocking(move || {
             // Mapping may be unavailable even on a local filesystem. Keep
             // normal reads working if the OS refuses the mapping.
-            let file = File::open(path)?;
+            let file = File::open(&path)?;
             // SAFETY: try_new requires immutable files for the lifetime of
             // all views. Bytes::from_owner transfers that lifetime to Arrow.
             let Ok(mapping) = (unsafe { memmap2::Mmap::map(&file) }) else {
@@ -220,6 +317,10 @@ impl Utf8ViewReader {
                 return Ok(None);
             }
             Ok(Some(Arc::new(MappedColumn {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                data,
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                source: prefetch::Source::new(path, &file),
                 pages: mapped,
                 rows,
                 deleted,
@@ -244,9 +345,11 @@ impl Utf8ViewReader {
     /// Take `_rowaddr` values from this snapshot in request order, retaining
     /// duplicates and omitting deleted rows. See [`Utf8ViewReader`].
     /// Stable row IDs and addresses from other versions are not valid input.
-    /// Validates complete strings. Use [`Self::take_bytes`] for partial reads.
+    /// Requests full-value read-ahead and validates complete strings. Use [`Self::take_bytes`] for partial reads.
     pub async fn take(&self, addresses: &[u64]) -> Result<StringViewArray> {
-        let bytes = self.take_bytes(addresses).await?;
+        let bytes = self
+            .take_bytes_with_prefetch(addresses, ViewPrefetch::Full)
+            .await?;
         // Validation can fault in the entire payload of a mapped file.
         spawn_blocking(move || {
             bytes
@@ -257,7 +360,7 @@ impl Utf8ViewReader {
     }
 
     /// Take the same rows as [`Self::take`] as raw bytes. On mapped pages this
-    /// reads the frame header and Arrow's inline bytes or four-byte prefix,
+    /// requests header-only read-ahead and reads the frame header and Arrow's inline bytes or four-byte prefix,
     /// without validating the entire string. Other layouts still use normal
     /// decoding. Check nulls, bounds and UTF-8 at the point of use.
     ///
@@ -276,6 +379,45 @@ impl Utf8ViewReader {
     /// # }
     /// ```
     pub async fn take_bytes(&self, addresses: &[u64]) -> Result<BinaryViewArray> {
+        self.take_bytes_with_prefetch(addresses, ViewPrefetch::Headers)
+            .await
+    }
+
+    /// Like [`Self::take_bytes`], with an explicit access pattern. On Linux
+    /// and macOS the reader samples resident pages and issues bounded hints
+    /// for cold selections. A failed hint never prevents the ordinary read.
+    ///
+    /// ```no_run
+    /// # use lance::dataset::{Utf8ViewReader, ViewPrefetch};
+    /// # async fn read(reader: &Utf8ViewReader, addresses: &[u64]) -> lance::Result<()> {
+    /// // For a byte search over the complete candidate texts:
+    /// let files = reader.take_bytes_with_prefetch(addresses, ViewPrefetch::Full).await?;
+    /// // For an excerpt at a known byte offset in each text:
+    /// let spans = ViewPrefetch::Ranges(vec![100..300; addresses.len()]);
+    /// let files = reader.take_bytes_with_prefetch(addresses, spans).await?;
+    /// for bytes in files.iter().flatten() {
+    ///     if let Some(excerpt) = bytes.get(100..300) {
+    ///         // Check UTF-8 boundaries before using the excerpt as text.
+    ///         let text = std::str::from_utf8(excerpt);
+    ///     }
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn take_bytes_with_prefetch(
+        &self,
+        addresses: &[u64],
+        prefetch: ViewPrefetch,
+    ) -> Result<BinaryViewArray> {
+        if let ViewPrefetch::Ranges(ranges) = &prefetch
+            && ranges.len() != addresses.len()
+        {
+            return Err(Error::invalid_input(format!(
+                "Expected one prefetch range per address, got {} ranges for {} addresses",
+                ranges.len(),
+                addresses.len()
+            )));
+        }
         let mut columns = HashMap::new();
         for &address in addresses {
             let id = RowAddress::from(address).fragment_id();
@@ -297,7 +439,7 @@ impl Utf8ViewReader {
         // even for alternating fragments, and keep page faults off the CPU pool.
         let rows = addresses.to_vec();
         let Selection { mapped, fallback } =
-            spawn_blocking(move || mapped_take(&columns, &rows)).await??;
+            spawn_blocking(move || mapped_take(&columns, &rows, &prefetch)).await??;
         if fallback.is_empty() {
             return Ok(mapped);
         }

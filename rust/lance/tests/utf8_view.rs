@@ -11,7 +11,7 @@ use arrow_schema::{DataType, Field, Schema};
 use lance::{
     Dataset, Result,
     dataset::{
-        Utf8ViewReader, WriteParams,
+        Utf8ViewReader, ViewPrefetch, WriteParams,
         optimize::{CompactionOptions, compact_files},
     },
     index::DatasetIndexExt,
@@ -208,7 +208,12 @@ async fn read_a_utf8_span_from_a_large_mapped_value() -> Result<()> {
     let texts = [Some(long.as_str()), None, Some(""), Some("other")];
     let ds = write(dir.path().to_str().unwrap(), batch(&texts, "none")).await?;
     let reader = reader(&ds);
-    let raw = reader.take_bytes(&[0, 1, 2, 0]).await?;
+    let raw = reader
+        .take_bytes_with_prefetch(
+            &[0, 1, 2, 0],
+            ViewPrefetch::Ranges(vec![1024 * 1024..1024 * 1024 + 200, 0..0, 500..600, 0..16]),
+        )
+        .await?;
     let checked = reader.take(&[0]).await?;
     assert_eq!(raw.value(0).as_ptr(), checked.value(0).as_ptr());
     assert_eq!(raw.value(3).as_ptr(), checked.value(0).as_ptr());
@@ -308,10 +313,73 @@ async fn mixed_overlay_batches_duplicate_reads_and_skips_deleted_rows() -> Resul
     after.delete("id IN (1, 5)").await?;
     let updated = reader(&after);
     let mixed = updated
-        .take_bytes(&[row4 + 1, 0, row4, 1, row4 + 2, 0, row4 + 1, row4])
+        .take_bytes_with_prefetch(
+            &[row4 + 1, 0, row4, 1, row4 + 2, 0, row4 + 1, row4],
+            ViewPrefetch::Ranges(vec![100..300; 8]),
+        )
         .await?;
     let expected = [&owned[0], &replacement, &owned[6], &owned[0], &replacement];
     assert!(mixed.iter().eq(expected.map(|s| Some(s.as_bytes()))));
     assert!(updated.take(&[row4 + 1, 1, row4 + 1]).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_ahead_keeps_request_order_across_windows_and_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let long = "多言語".repeat(8192);
+    let tail = "tail".repeat(256);
+    let texts = [
+        Some(long.as_str()),
+        None,
+        Some(""),
+        Some("other"),
+        Some(tail.as_str()),
+    ];
+    let ds = write(dir.path().to_str().unwrap(), batch(&texts, "none")).await?;
+    let reader = reader(&ds);
+    let last = u64::from(RowAddress::new_from_parts(1, 0));
+    // Cross a row window with repeated addresses. Only the single-value
+    // tail uses the ordinary take path.
+    let addresses: Vec<_> = std::iter::repeat_n([last, 3, 2, 1, 0, 0], 800)
+        .flatten()
+        .collect();
+    let baseline = reader
+        .take_bytes_with_prefetch(&addresses, ViewPrefetch::Disabled)
+        .await?;
+    assert_eq!(baseline.len(), addresses.len());
+    for (&addr, value) in addresses.iter().zip(baseline.iter()) {
+        let expected = if addr == last {
+            texts[4]
+        } else {
+            texts[addr as usize]
+        };
+        assert_eq!(value, expected.map(str::as_bytes));
+    }
+    let ranges = addresses
+        .iter()
+        .map(|&addr| {
+            if addr == 0 {
+                1024..1400
+            } else {
+                usize::MAX - 1..usize::MAX
+            }
+        })
+        .collect();
+    for hints in [
+        ViewPrefetch::Full,
+        ViewPrefetch::Ranges(ranges),
+        ViewPrefetch::Headers,
+    ] {
+        let result = reader.take_bytes_with_prefetch(&addresses, hints).await?;
+        assert_eq!(result, baseline);
+        assert_eq!(result.value(4).as_ptr(), baseline.value(4).as_ptr());
+    }
+    let err = reader
+        .take_bytes_with_prefetch(&addresses, ViewPrefetch::Ranges(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, lance::Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("0 ranges for 4800 addresses"));
     Ok(())
 }
