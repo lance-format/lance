@@ -310,7 +310,7 @@ if _PANDAS_AVAILABLE:
                     is_nan = isinstance(na_value, float) and np.isnan(na_value)
                     dtype = bfloat16 if is_nan else object
             if dtype is not None:
-                values = values.astype(dtype, copy=False)
+                return values.astype(dtype, copy=copy)
             if copy:
                 values = values.copy()
             return values
