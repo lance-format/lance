@@ -9,7 +9,9 @@ mod staging;
 
 use super::cleanup_data_fragments;
 use super::retry::{RetryConfig, RetryExecutor, execute_with_retry};
-use super::{CommitArtifacts, CommitBuilder, WriteParams, write_fragments_internal_impl};
+use super::{
+    CommitArtifacts, CommitBuilder, TargetBaseInfo, WriteParams, write_fragments_internal_impl,
+};
 use crate::dataset::blob::{BlobPayloadInventory, logical_blob_field};
 use crate::dataset::rowids::{
     get_row_id_index, inline_row_lineage_max_bytes, place_carried_row_lineage,
@@ -319,6 +321,8 @@ impl UpdateBuilder {
             preserve_row_lineage: true,
             write_deletions: true,
             deletion_options: DeletionWriteOptions::default(),
+            write_params: None,
+            target_bases_info: None,
             transaction_properties: self.transaction_properties,
         })
     }
@@ -367,12 +371,14 @@ impl UncommittedUpdate {
 pub(in crate::dataset) struct ExecutedUpdate {
     pub uncommitted: UncommittedUpdate,
     pub blob_payloads: Option<BlobPayloadInventory>,
+    pub target_bases_info: Option<Vec<TargetBaseInfo>>,
 }
 
 impl ExecutedUpdate {
     pub(in crate::dataset) fn commit_artifacts(&self) -> CommitArtifacts {
         let mut artifacts = CommitArtifacts::new()
             .with_data_fragments(self.uncommitted.new_fragments.clone())
+            .with_target_bases(self.target_bases_info.clone())
             .with_deletion_files(self.uncommitted.deletions.external_relative_paths());
         if let Some(payloads) = self
             .blob_payloads
@@ -431,7 +437,7 @@ fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowD
         .map_err(|e| Error::internal(format!("Failed to encode carried created-at versions: {e}")))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UpdateJob {
     dataset: Arc<Dataset>,
     condition: Option<Expr>,
@@ -444,7 +450,29 @@ pub struct UpdateJob {
     preserve_row_lineage: bool,
     write_deletions: bool,
     deletion_options: DeletionWriteOptions,
+    write_params: Option<WriteParams>,
+    target_bases_info: Option<Vec<TargetBaseInfo>>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
+}
+
+impl std::fmt::Debug for UpdateJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateJob")
+            .field("condition", &self.condition)
+            .field("conflict_retries", &self.conflict_retries)
+            .field("retry_timeout", &self.retry_timeout)
+            .field("write_version", &self.write_version)
+            .field("carry_created_at", &self.carry_created_at)
+            .field("preserve_row_lineage", &self.preserve_row_lineage)
+            .field("write_deletions", &self.write_deletions)
+            .field("deletion_options", &self.deletion_options)
+            .field("write_params", &self.write_params)
+            .field(
+                "target_bases_count",
+                &self.target_bases_info.as_ref().map(Vec::len),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// An update planned against one dataset version, so a retry after a
@@ -858,12 +886,43 @@ impl UpdateJob {
         self
     }
 
-    pub(in crate::dataset) fn into_fragment_copy(mut self, fragments: Vec<Fragment>) -> Self {
-        self.condition = None;
-        self.updates = Arc::new(HashMap::new());
-        self.fragments = Some(fragments);
-        self.preserve_row_lineage = true;
-        self.write_deletions = false;
+    pub(in crate::dataset) fn write_version(&self) -> ConcreteFileVersion {
+        self.write_version
+    }
+
+    pub(in crate::dataset) fn fragment_copy(
+        dataset: Arc<Dataset>,
+        fragments: Vec<Fragment>,
+        write_version: ConcreteFileVersion,
+    ) -> Self {
+        Self {
+            dataset,
+            condition: None,
+            updates: Arc::new(HashMap::new()),
+            conflict_retries: 0,
+            retry_timeout: Duration::from_secs(0),
+            write_version,
+            carry_created_at: false,
+            fragments: Some(fragments),
+            preserve_row_lineage: true,
+            write_deletions: false,
+            deletion_options: DeletionWriteOptions::default(),
+            write_params: None,
+            target_bases_info: None,
+            transaction_properties: None,
+        }
+    }
+
+    pub(in crate::dataset) fn with_write_params(mut self, write_params: WriteParams) -> Self {
+        self.write_params = Some(write_params);
+        self
+    }
+
+    pub(in crate::dataset) fn with_target_bases(
+        mut self,
+        target_bases: Vec<TargetBaseInfo>,
+    ) -> Self {
+        self.target_bases_info = Some(target_bases);
         self
     }
 
@@ -1056,10 +1115,8 @@ impl UpdateJob {
                     .then_some(column_idx)
             })
             .collect::<Vec<_>>();
-        let write_params = WriteParams {
-            allow_external_blob_outside_bases: has_blob_v2_columns,
-            ..Default::default()
-        };
+        let mut write_params = self.write_params.clone().unwrap_or_default();
+        write_params.allow_external_blob_outside_bases |= has_blob_v2_columns;
         let external_base_resolver = if updated_blob_column_indices.is_empty() {
             None
         } else {
@@ -1118,7 +1175,7 @@ impl UpdateJob {
             self.dataset.schema().clone(),
             Box::pin(stream),
             write_params,
-            None, // TODO: support multiple bases for update
+            self.target_bases_info.clone(),
             None,
             None,
             false,
@@ -1139,12 +1196,8 @@ impl UpdateJob {
                 let captured_addrs = match addr_rx.try_recv() {
                     Ok(captured) => captured,
                     Err(err) => {
-                        cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
-                            &new_fragments,
-                            &created_blob_payloads,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(Error::internal(format!(
                             "Failed to receive row addresses: {}",
                             err
@@ -1182,12 +1235,8 @@ impl UpdateJob {
                 match stage_result {
                     Ok(row_addrs) => row_addrs,
                     Err(e) => {
-                        cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
-                            &new_fragments,
-                            &created_blob_payloads,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(e);
                     }
                 }
@@ -1196,12 +1245,8 @@ impl UpdateJob {
                 let removed_row_ids = match row_id_rx.try_recv() {
                     Ok(ids) => ids,
                     Err(err) => {
-                        cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
-                            &new_fragments,
-                            &created_blob_payloads,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(Error::internal(format!(
                             "Failed to receive row ids: {}",
                             err
@@ -1221,12 +1266,8 @@ impl UpdateJob {
                         )
                         .await;
                     if let Err(e) = placed {
-                        cleanup_uncommitted_update_artifacts(
-                            &self.dataset,
-                            &new_fragments,
-                            &created_blob_payloads,
-                        )
-                        .await;
+                        self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                            .await;
                         return Err(e);
                     }
                 }
@@ -1238,8 +1279,7 @@ impl UpdateJob {
                     let row_id_index = match get_row_id_index(&self.dataset).await {
                         Ok(idx) => idx,
                         Err(e) => {
-                            cleanup_uncommitted_update_artifacts(
-                                &self.dataset,
+                            self.cleanup_uncommitted_artifacts(
                                 &new_fragments,
                                 &created_blob_payloads,
                             )
@@ -1250,8 +1290,7 @@ impl UpdateJob {
                     match removed_row_ids.row_addrs(row_id_index.as_deref()) {
                         Ok(addrs) => addrs.into_owned(),
                         Err(e) => {
-                            cleanup_uncommitted_update_artifacts(
-                                &self.dataset,
+                            self.cleanup_uncommitted_artifacts(
                                 &new_fragments,
                                 &created_blob_payloads,
                             )
@@ -1276,6 +1315,7 @@ impl UpdateJob {
                     read_version,
                 },
                 blob_payloads: created_blob_payloads,
+                target_bases_info: self.target_bases_info,
             });
         }
 
@@ -1290,6 +1330,7 @@ impl UpdateJob {
                     read_version,
                 },
                 blob_payloads: created_blob_payloads,
+                target_bases_info: self.target_bases_info,
             });
         }
 
@@ -1302,12 +1343,8 @@ impl UpdateJob {
         {
             Ok(v) => v,
             Err(e) => {
-                cleanup_uncommitted_update_artifacts(
-                    &self.dataset,
-                    &new_fragments,
-                    &created_blob_payloads,
-                )
-                .await;
+                self.cleanup_uncommitted_artifacts(&new_fragments, &created_blob_payloads)
+                    .await;
                 return Err(e);
             }
         };
@@ -1334,6 +1371,7 @@ impl UpdateJob {
                 read_version,
             },
             blob_payloads: created_blob_payloads,
+            target_bases_info: self.target_bases_info,
         })
     }
 
@@ -1530,22 +1568,22 @@ impl UpdateJob {
         }
         Ok(RecordBatch::try_new(output_schema.clone(), columns)?)
     }
-}
 
-async fn cleanup_uncommitted_update_artifacts(
-    dataset: &Dataset,
-    new_fragments: &[Fragment],
-    blob_payloads: &Option<BlobPayloadInventory>,
-) {
-    cleanup_data_fragments(
-        &dataset.table_state.storage,
-        &dataset.table_state.base,
-        None,
-        new_fragments,
-    )
-    .await;
-    if let Some(blob_payloads) = blob_payloads {
-        blob_payloads.delete_all().await;
+    async fn cleanup_uncommitted_artifacts(
+        &self,
+        new_fragments: &[Fragment],
+        blob_payloads: &Option<BlobPayloadInventory>,
+    ) {
+        cleanup_data_fragments(
+            &self.dataset.table_state.storage,
+            &self.dataset.table_state.base,
+            self.target_bases_info.as_deref(),
+            new_fragments,
+        )
+        .await;
+        if let Some(blob_payloads) = blob_payloads {
+            blob_payloads.delete_all().await;
+        }
     }
 }
 
