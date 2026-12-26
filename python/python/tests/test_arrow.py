@@ -190,7 +190,12 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
         BFloat16(4.0),
     ]
     assert df[df["i"] > 2]["x"].tolist() == [None, BFloat16(4.0)]
-    assert df.iloc[[3, 0]]["x"].tolist() == [BFloat16(4.0), BFloat16(1.0)]
+    positions = np.array([3, 2, 0, 3], dtype=np.intp)
+    expected = [BFloat16(4.0), None, BFloat16(1.0), BFloat16(4.0)]
+    assert df.iloc[positions]["x"].tolist() == expected
+    assert df["x"].array.take(positions).tolist() == expected
+    assert df["x"].array.take([-1, -4]).tolist() == [BFloat16(4.0), BFloat16(1.0)]
+    np.testing.assert_array_equal(positions, [3, 2, 0, 3])
     assert df["x"].reindex([1, 5]).tolist() == [BFloat16(2.5), None]
     assert pd.concat([df, df])["x"].tolist() == df["x"].tolist() * 2
 
