@@ -35,7 +35,7 @@ use crate::frag_reuse::validate_stable_row_id_recording_format;
 use crate::fragment::validate_write_version;
 use crate::write::PRIMARY_BASE_ID;
 use crate::write::dictionary_budget::DictionaryValueBudget;
-use crate::{FileFragment, FragReadConfig, Table, WriteParams};
+use crate::{FileFragment, FragReadConfig, FragmentReadContext, Table, WriteParams};
 
 mod index_boundaries;
 use index_boundaries::{IndexSplitDiagnostics, constrain_bins};
@@ -1327,13 +1327,10 @@ impl DefaultCompactionPlanner {
 
         // The manifest's own copy of each fragment is what gets planned, so a
         // caller's stale listing cannot carry outdated files or counts.
-        let present: HashMap<u64, FileFragment> = dataset
-            .get_fragments()
-            .into_iter()
-            .map(|fragment| (fragment.id() as u64, fragment))
-            .collect();
+        let view = dataset.view();
+        let mut members = Vec::with_capacity(groups.iter().map(|g| g.fragments.len()).sum());
         let mut named = HashSet::new();
-        for group in &groups {
+        for (group_index, group) in groups.iter().enumerate() {
             if group.fragments.is_empty() {
                 return Err(Error::invalid_input(
                     "a compaction group must name at least one fragment",
@@ -1350,12 +1347,12 @@ impl DefaultCompactionPlanner {
                 )));
             }
             for fragment in &group.fragments {
-                if !present.contains_key(&fragment.id) {
+                let Some(current) = view.find_fragment(fragment.id) else {
                     return Err(Error::invalid_input(format!(
                         "compaction group names fragment {}, which is not in the dataset",
                         fragment.id
                     )));
-                }
+                };
                 if u32::try_from(fragment.id)
                     .is_ok_and(|id| self.excluded_fragment_ids.contains(id))
                 {
@@ -1370,6 +1367,7 @@ impl DefaultCompactionPlanner {
                         fragment.id
                     )));
                 }
+                members.push((group_index, current));
             }
         }
         // A fragment covered by an index this build cannot read is held out of
@@ -1447,31 +1445,23 @@ impl DefaultCompactionPlanner {
         // sentinel instead: no metric of it is read, since it will not be
         // planned either way, and the sentinel keeps the gap it leaves visible
         // to the binning below.
-        let present = &present;
         let held_back = &held_back;
-        let members = groups
-            .iter()
-            .enumerate()
-            .flat_map(|(group_index, group)| {
-                group.fragments.iter().map(move |listed| {
-                    let held = u32::try_from(listed.id).is_ok_and(|id| held_back.contains(id));
-                    (group_index, (!held).then(|| present[&listed.id].clone()))
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut measured: Vec<(usize, Option<(Fragment, FragmentMetrics)>)> =
-            futures::stream::iter(members)
-                .map(|(group_index, fragment)| async move {
-                    let Some(fragment) = fragment else {
+        let context = &dataset.read_context();
+        let mut measured = futures::stream::iter(0..members.len())
+            .map(|index| {
+                let (group_index, fragment) = members[index];
+                async move {
+                    if u32::try_from(fragment.id).is_ok_and(|id| held_back.contains(id)) {
                         return Ok((group_index, None));
-                    };
-                    collect_metrics(&fragment)
+                    }
+                    collect_metrics(context, fragment)
                         .await
-                        .map(|metrics| (group_index, Some((fragment.into(), metrics))))
-                })
-                .buffered(dataset.state.storage.as_ref().io_parallelism())
-                .try_collect()
-                .await?;
+                        .map(|metrics| (group_index, Some((fragment, metrics))))
+                }
+            })
+            .buffered(dataset.state.storage.as_ref().io_parallelism())
+            .try_collect::<Vec<_>>()
+            .await?;
         measured.reverse();
 
         let mut bins = Vec::with_capacity(groups.len());
@@ -1500,7 +1490,7 @@ impl DefaultCompactionPlanner {
                     continue;
                 };
                 if let Some(reason) =
-                    self.candidacy_of(&fragment, &metrics, &schema_field_ids, is_binary_copy_only)
+                    self.candidacy_of(fragment, &metrics, &schema_field_ids, is_binary_copy_only)
                 {
                     let current = current.get_or_insert_with(|| CandidateBin {
                         fragments: Vec::new(),
@@ -1511,7 +1501,7 @@ impl DefaultCompactionPlanner {
                     });
                     current.candidacy.push(reason);
                     current.row_counts.push(metrics.num_rows());
-                    current.fragments.push(fragment);
+                    current.fragments.push(fragment.clone());
                     current.pos_range.end = current.fragments.len();
                 }
             }
@@ -1860,12 +1850,12 @@ impl DefaultCompactionPlanner {
         dataset: &Table,
         hooks: &CompactionHooks<'_>,
     ) -> Result<Vec<(TaskData, usize)>> {
-        // get_fragments should be returning fragments in sorted order (by id)
-        // and fragment ids should be unique
-        let fragments = dataset.get_fragments();
+        // Most fragments may already be large enough. Borrow the manifest and
+        // only clone a fragment when it enters a candidate bin.
+        let fragments = dataset.fragments();
 
         debug_assert!(
-            fragments.windows(2).all(|w| w[0].id() < w[1].id()),
+            fragments.windows(2).all(|w| w[0].id < w[1].id),
             "fragments in manifest are not sorted"
         );
         // Leave unremappable index coverage in place. The exclusions end the
@@ -1892,16 +1882,18 @@ impl DefaultCompactionPlanner {
         }
         let excluded_fragment_ids = &excluded_fragment_ids;
 
-        let mut fragment_metrics = futures::stream::iter(fragments)
-            .map(|fragment| async move {
-                if u32::try_from(fragment.id())
+        let context = &dataset.read_context();
+        let mut fragment_metrics = futures::stream::iter(0..fragments.len())
+            .map(|index| async move {
+                let fragment = &fragments[index];
+                if u32::try_from(fragment.id)
                     .is_ok_and(|fragment_id| excluded_fragment_ids.contains(fragment_id))
                 {
                     Ok(None)
                 } else {
-                    collect_metrics(&fragment)
+                    collect_metrics(context, fragment)
                         .await
-                        .map(|metrics| Some((fragment.into(), metrics)))
+                        .map(|metrics| Some((fragment, metrics)))
                 }
             })
             .buffered(dataset.state.storage.as_ref().io_parallelism());
@@ -1938,7 +1930,7 @@ impl DefaultCompactionPlanner {
             };
 
             let candidacy =
-                self.candidacy_of(&fragment, &metrics, &schema_field_ids, is_binary_copy_only);
+                self.candidacy_of(fragment, &metrics, &schema_field_ids, is_binary_copy_only);
 
             // A rewrite would split these two neighbors apart again, so they must not
             // share a bin; each can still merge with its other neighbor.
@@ -1957,7 +1949,7 @@ impl DefaultCompactionPlanner {
                 (Some(candidacy), None) => {
                     // Start a new bin
                     current_bin = Some(CandidateBin {
-                        fragments: vec![fragment],
+                        fragments: vec![fragment.clone()],
                         pos_range: i..(i + 1),
                         candidacy: vec![candidacy],
                         row_counts: vec![metrics.num_rows()],
@@ -1965,7 +1957,7 @@ impl DefaultCompactionPlanner {
                     });
                 }
                 (Some(candidacy), Some(bin)) => {
-                    bin.fragments.push(fragment);
+                    bin.fragments.push(fragment.clone());
                     bin.pos_range.end += 1;
                     bin.candidacy.push(candidacy);
                     bin.row_counts.push(metrics.num_rows());
@@ -2325,9 +2317,12 @@ pub fn describe_held(ids: &BTreeSet<u64>) -> String {
     }
 }
 
-async fn collect_metrics(fragment: &FileFragment) -> Result<FragmentMetrics> {
-    let physical_rows = fragment.physical_rows();
-    let num_deletions = fragment.count_deletions();
+async fn collect_metrics(
+    context: &FragmentReadContext,
+    fragment: &Fragment,
+) -> Result<FragmentMetrics> {
+    let physical_rows = context.physical_rows(fragment);
+    let num_deletions = context.count_deletions(fragment);
     let (physical_rows, num_deletions) =
         futures::future::try_join(physical_rows, num_deletions).await?;
     Ok(FragmentMetrics {
