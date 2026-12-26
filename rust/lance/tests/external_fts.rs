@@ -291,13 +291,18 @@ async fn fts_mem_wal_requires_stored_documents(#[case] external: bool) {
     let mut input = rows(vec![if external { "orange" } else { "banana" }], external);
     let schema = input.schema();
     let batch_store = Arc::new(BatchStore::with_capacity(2));
-    batch_store.append(input.next().unwrap().unwrap()).unwrap();
+    let index_store = Arc::new(IndexStore::new());
+    let batch = input.next().unwrap().unwrap();
+    let (_, offset, position) = batch_store.append(batch.clone()).unwrap();
+    index_store
+        .insert_with_batch_position(&batch, offset, Some(position))
+        .unwrap();
     let collector = LsmDataSourceCollector::without_base_table("memory://base", vec![])
         .with_active_memtable(
             uuid::Uuid::new_v4(),
             InMemoryMemTableRef {
                 batch_store,
-                index_store: Arc::new(IndexStore::new()),
+                index_store,
                 schema: schema.clone(),
                 generation: 1,
             },
