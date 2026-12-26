@@ -344,6 +344,35 @@ Clustering keys hint at the physical ordering of data within a table. Unlike pri
 clustering key fields may be nullable. This metadata enables query engines to perform
 optimizations such as storage-partitioned joins.
 
+### External Full-Text Document Keys
+
+A top-level `string` field may declare the UTF-8 metadata entry
+`lance:fts_source` with value `key-v1` when the field is created.
+Other values, types and nesting levels are invalid. The entry cannot be
+added, removed or changed in place. Changing modes requires a new field
+and rebuilding any affected inverted indices.
+
+Each stored value is a key. Projection, scalar predicates and non-inverted
+indices operate on that key. Full-text search uses the UTF-8 document
+identified by the key. Within a field, equal keys must identify identical
+document bytes across snapshots. A document change requires a new key.
+Rows sharing a key remain separate documents for scoring and filtering.
+
+The application supplies the mapping for the table snapshot being processed.
+When building or extending an inverted index or evaluating full-text search
+on uncovered rows, resolve each required key before tokenization. A null
+key, missing document or unavailable mapping must fail the operation.
+Fully covered queries can use the existing postings without the mapping.
+Inverted index files, row identities, deletion handling and coverage rules
+are unchanged. The mapping is external to the table and index.
+
+Both [feature flags](versioning.md) for `FLAG_EXTERNAL_FTS` must be set
+if and only if the snapshot schema contains at least one such field.
+This rule applies to creation, schema changes, clones and restores,
+regardless of index coverage. An inconsistent manifest is invalid.
+Older readers could search keys in uncovered rows and older writers
+could build postings from those keys.
+
 ### Encoding Metadata
 
 Column encoding configurations are specified with the `lance-encoding:` prefix.
