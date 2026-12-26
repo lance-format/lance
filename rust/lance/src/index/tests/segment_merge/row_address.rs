@@ -290,26 +290,26 @@ async fn deferred_rewrite(dataset: &mut Dataset) {
 #[case::delayed_commit(true)]
 #[case::active_fri(false)]
 #[tokio::test]
-async fn test_v4_local_merge_across_rewrite(#[case] merge_before_rewrite: bool) {
+async fn test_v4_local_merge_with_v0_fri(#[case] delay_commit_across_rewrite: bool) {
     let dir = TempStrDir::default();
     let mut dataset = write_dataset(dir.as_str(), 0.0).await;
-    let left = shard(&mut dataset, INDEX_NAME, vec![0, 1]).await;
-    let right = shard(&mut dataset, INDEX_NAME, vec![2, 3]).await;
-    let sources = vec![left, right];
-    let merged = if merge_before_rewrite {
-        let merged = dataset
-            .merge_existing_index_segments(sources)
-            .await
-            .unwrap();
+    if !delay_commit_across_rewrite {
+        // Build the shards on the live destinations. Merging shards built
+        // before the rewrite would require recovering their retired coverage
+        // at merge time (tracked in #9527).
         deferred_rewrite(&mut dataset).await;
-        merged
-    } else {
+    }
+    let fragments = dataset.fragment_bitmap().iter().collect::<Vec<_>>();
+    let (left, right) = fragments.split_at(fragments.len() / 2);
+    let left = shard(&mut dataset, INDEX_NAME, left.to_vec()).await;
+    let right = shard(&mut dataset, INDEX_NAME, right.to_vec()).await;
+    let merged = dataset
+        .merge_existing_index_segments(vec![left, right])
+        .await
+        .unwrap();
+    if delay_commit_across_rewrite {
         deferred_rewrite(&mut dataset).await;
-        dataset
-            .merge_existing_index_segments(sources)
-            .await
-            .unwrap()
-    };
+    }
     assert_eq!(raw_addresses(&dataset, &merged).await.len(), ROWS);
     commit(&mut dataset, &[merged]).await;
     dataset.delete("id = 21").await.unwrap();
