@@ -10,11 +10,12 @@ use std::{
 };
 
 use arrow_array::{
-    BinaryViewArray, StringViewArray,
+    Array, BinaryViewArray, StringViewArray,
     builder::{ArrayBuilder, BinaryViewBuilder},
     cast::AsArray,
 };
 use arrow_schema::DataType;
+use arrow_select::interleave::interleave;
 use bytes::Bytes;
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
 use lance_encoding::encodings::logical::primitive::PlainFullZipPage;
@@ -61,38 +62,32 @@ impl MappedColumn {
     }
 }
 
-enum Part {
-    Mapped(BinaryViewArray),
-    Ordinary(std::ops::Range<usize>),
+struct Selection {
+    mapped: BinaryViewArray,
+    // Number of preceding live mapped rows and physical address. Deleted
+    // fallback rows are identified after the batched take if needed.
+    fallback: Vec<(usize, u64)>,
 }
 
-// A short final page or a newly appended fragment can have a different
-// encoding. Only send the affected runs through the normal take path.
 fn mapped_take(
     columns: &HashMap<u32, Option<Arc<MappedColumn>>>,
     addresses: &[u64],
-) -> Result<Vec<Part>> {
-    let mut parts = Vec::new();
+) -> Result<Selection> {
+    let mut fallback = Vec::new();
     let mut builder = BinaryViewBuilder::with_capacity(addresses.len());
-    for (i, &address) in addresses.iter().enumerate() {
-        let address = RowAddress::from(address);
+    for &raw in addresses {
+        let address = RowAddress::from(raw);
         if let Some(column) = &columns[&address.fragment_id()]
             && column.append(address.row_offset(), &mut builder)?
         {
             continue;
         }
-        if !builder.is_empty() {
-            parts.push(Part::Mapped(builder.finish()));
-        }
-        match parts.last_mut() {
-            Some(Part::Ordinary(range)) if range.end == i => range.end += 1,
-            _ => parts.push(Part::Ordinary(i..i + 1)),
-        }
+        fallback.push((builder.len(), raw));
     }
-    if !builder.is_empty() || parts.is_empty() {
-        parts.push(Part::Mapped(builder.finish()));
-    }
-    Ok(parts)
+    Ok(Selection {
+        mapped: builder.finish(),
+        fallback,
+    })
 }
 
 type FragmentSlot = Arc<OnceCell<Option<Arc<MappedColumn>>>>;
@@ -301,19 +296,43 @@ impl Utf8ViewReader {
         // Touching mapped bytes can fault on disk. Dispatch once per batch,
         // even for alternating fragments, and keep page faults off the CPU pool.
         let rows = addresses.to_vec();
-        let parts = spawn_blocking(move || mapped_take(&columns, &rows)).await??;
-        let single = parts.len() == 1;
-        let mut output = BinaryViewBuilder::new();
-        for part in parts {
-            let views = match part {
-                Part::Mapped(views) => views,
-                Part::Ordinary(range) => self.ordinary_take(&addresses[range]).await?,
-            };
-            if single {
-                return Ok(views);
-            }
-            output.append_array(&views);
+        let Selection { mapped, fallback } =
+            spawn_blocking(move || mapped_take(&columns, &rows)).await??;
+        if fallback.is_empty() {
+            return Ok(mapped);
         }
-        Ok(output.finish())
+
+        // Decode each fallback row once, even when requests alternate between
+        // mapped and ordinary fragments. A physical take omits deleted rows
+        // without reporting their positions, so recover live addresses only
+        // when the result is shorter than the unique request.
+        let mut unique: Vec<_> = fallback.iter().map(|&(_, addr)| addr).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let ordinary = self.ordinary_take(&unique).await?;
+        if ordinary.len() != unique.len() {
+            unique = self.dataset.filter_deleted_addresses(&unique).await?;
+            if ordinary.len() != unique.len() {
+                return Err(Error::internal(format!(
+                    "UTF-8 take returned {} rows for {} live addresses",
+                    ordinary.len(),
+                    unique.len()
+                )));
+            }
+        }
+        let mut order = Vec::with_capacity(addresses.len());
+        let mut next = 0;
+        for (before, addr) in fallback {
+            order.extend((next..before).map(|i| (0, i)));
+            next = before;
+            if let Ok(index) = unique.binary_search(&addr) {
+                order.push((1, index));
+            }
+        }
+        order.extend((next..mapped.len()).map(|i| (0, i)));
+        // Arrow interleaves view descriptors while retaining both sets of buffers.
+        Ok(interleave(&[&mapped, &ordinary], &order)?
+            .as_binary_view()
+            .clone())
     }
 }

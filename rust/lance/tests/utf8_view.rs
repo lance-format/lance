@@ -225,3 +225,93 @@ async fn read_a_utf8_span_from_a_large_mapped_value() -> Result<()> {
     assert!(bytes.get(start..bytes.len() + 1).is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn mixed_overlay_batches_duplicate_reads_and_skips_deleted_rows() -> Result<()> {
+    use arrow_array::UInt64Array;
+    use lance::dataset::transaction::Operation;
+    use lance::session::Session;
+    let dir = tempfile::tempdir()?;
+    let owned = (0..8)
+        .map(|i| format!("row {i} {}", "immutable payload ".repeat(4096)))
+        .collect::<Vec<_>>();
+    let texts = owned.iter().map(|s| Some(s.as_str())).collect::<Vec<_>>();
+    let ds = write(dir.path().to_str().unwrap(), batch(&texts, "none")).await?;
+    let mut overlay = ds
+        .get_fragment(1)
+        .unwrap()
+        .write_overlay(&ds.schema().project_by_ids(&[1], true))
+        .await?;
+    let row4 = u64::from(RowAddress::new_from_parts(1, 0));
+    let replacement = "replacement immutable payload ".repeat(2048);
+    let other = "other replacement payload ".repeat(2048);
+    let data = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+            Field::new("text", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from(vec![row4, row4 + 1])),
+            Arc::new(StringArray::from(vec![
+                replacement.as_str(),
+                other.as_str(),
+            ])),
+        ],
+    )?;
+    overlay.write_batch(&data).await?;
+    let group = overlay.finish().await?.unwrap();
+    let version = ds.version().version;
+    let mut after = Dataset::commit(
+        Arc::new(ds),
+        Operation::DataOverlay {
+            groups: vec![group],
+        },
+        Some(version),
+        None,
+        None,
+        Arc::new(Session::default()),
+        false,
+    )
+    .await?;
+    let views = reader(&after);
+    let warm = views.take(&[0, row4]).await?;
+    let store = after.storage(None).await?;
+    let addresses = std::iter::repeat_n([0, row4], 64)
+        .flatten()
+        .collect::<Vec<_>>();
+    store.io_stats_incremental();
+    let result = views.take(&addresses).await?;
+    let mixed = store.io_stats_incremental();
+    assert_eq!(result.len(), addresses.len());
+    for i in 0..result.len() {
+        assert_eq!(
+            result.value(i),
+            if i % 2 == 0 { &owned[0] } else { &replacement }
+        );
+    }
+    let ordinary = Arc::new(after.clone())
+        .take_by_addresses_builder(&addresses, after.schema().project(&["text"])?)?
+        .execute()
+        .await?;
+    assert_eq!(ordinary.num_rows(), addresses.len());
+    let batched = store.io_stats_incremental();
+    assert!(
+        mixed.read_iops <= batched.read_iops * 2 + 4,
+        "mixed {} reads / {} bytes; batched {} reads / {} bytes",
+        mixed.read_iops,
+        mixed.read_bytes,
+        batched.read_iops,
+        batched.read_bytes
+    );
+    assert_eq!(result.value(0).as_ptr(), warm.value(0).as_ptr());
+    assert_eq!(result.value(1).as_ptr(), result.value(3).as_ptr());
+    after.delete("id IN (1, 5)").await?;
+    let updated = reader(&after);
+    let mixed = updated
+        .take_bytes(&[row4 + 1, 0, row4, 1, row4 + 2, 0, row4 + 1, row4])
+        .await?;
+    let expected = [&owned[0], &replacement, &owned[6], &owned[0], &replacement];
+    assert!(mixed.iter().eq(expected.map(|s| Some(s.as_bytes()))));
+    assert!(updated.take(&[row4 + 1, 1, row4 + 1]).await?.is_empty());
+    Ok(())
+}
