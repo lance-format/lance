@@ -398,16 +398,17 @@ fn is_marked(child: &Field) -> bool {
 /// parent id other than `stored`'s does not make the name authoritative.
 fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field> {
     let mut parts = marker.splitn(3, ':');
-    let parent_id = parts.next()?.parse::<i32>().ok()?;
-    let id = parts.next()?.parse::<i32>().ok()?;
+    let parent_id = FieldId::from(parts.next()?.parse::<i32>().ok()?);
+    let id = FieldId::from(parts.next()?.parse::<i32>().ok()?);
     let name = parts.next()?;
     let by_name = stored.child(name);
-    let by_id = (id >= 0)
+    let by_id = id
+        .is_schema()
         .then(|| stored.children.iter().find(|source| source.id == id))
         .flatten();
     match (by_name, by_id) {
         (Some(by_name), Some(by_id)) if !std::ptr::eq(by_name, by_id) => None,
-        (by_name, by_id) if parent_id >= 0 && parent_id == stored.id => by_name.or(by_id),
+        (by_name, by_id) if parent_id.is_schema() && parent_id == stored.id => by_name.or(by_id),
         (by_name, _) => by_name,
     }
 }
@@ -422,8 +423,8 @@ fn marked_stored_child<'a>(marker: &str, stored: &'a Field) -> Option<&'a Field>
 /// (`s`, `a`, `b` renumbered from 0, 1, 2 to 1, 2, 3 gives `a` the stored id of
 /// `b`), so the struct's own id must match before its children's ids are used.
 fn children_match_by_id(projected: &Field, stored: &Field) -> bool {
-    let has_ids = |field: &Field| field.children.iter().all(|child| child.id >= 0);
-    projected.id >= 0
+    let has_ids = |field: &Field| field.children.iter().all(|child| child.id.is_schema());
+    projected.id.is_schema()
         && projected.id == stored.id
         && has_ids(projected)
         && has_ids(stored)

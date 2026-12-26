@@ -1702,7 +1702,7 @@ mod tests {
             Tier::MemTable => {
                 let store = BatchStore::with_capacity(8);
                 let mut index = IndexStore::new();
-                index.enable_pk_index(&[(key.to_string(), 0)]);
+                index.enable_pk_index(&[(key.to_string(), FieldId::from(0))]);
                 let (position, offset, _) = store.append(batch.clone()).unwrap();
                 index
                     .insert_with_batch_position(&batch, offset, Some(position))

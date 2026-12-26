@@ -133,7 +133,7 @@ mod tests {
     };
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use chrono::{TimeZone, Utc};
-    use lance_core::datatypes::Schema;
+    use lance_core::datatypes::{FieldId, Schema};
     use lance_file::version::ConcreteFileVersion;
     use std::collections::HashMap;
     use uuid::Uuid;
@@ -159,7 +159,7 @@ mod tests {
             fragment_count: 10,
             max_fragment_id: Some(9),
             next_row_id: 100,
-            field_high_water: schema.max_field_id().unwrap_or(-1),
+            field_high_water: schema.max_field_id().unwrap_or(FieldId::UNASSIGNED),
             uses_stable_row_ids,
             uses_tagged_frag_reuse: false,
             clustering,
@@ -188,7 +188,7 @@ mod tests {
 
     fn idx(name: &str, field: i32, bitmap: Option<&[u32]>, day: u32) -> IndexMetadata {
         let mut meta = sample_index_metadata(name);
-        meta.fields = vec![field];
+        meta.fields = vec![FieldId::from(field)];
         meta.fragment_bitmap = bitmap.map(|ids| RoaringBitmap::from_iter(ids.iter().copied()));
         meta.created_at = Some(Utc.with_ymd_and_hms(2025, 1, day, 0, 0, 0).unwrap());
         meta
@@ -231,7 +231,7 @@ mod tests {
         let mut stale = frag_with_del(2, Some(deletion_file(42, 3))).with_physical_rows(50);
         stale.files = vec![DataFile::new_legacy_from_fields(
             "stale.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             Some(7),
         )];
         stale.overlays = vec![overlay_with_field(0, 1)];
@@ -500,7 +500,7 @@ mod tests {
 
         let bad_clustering = vec![ClusteringDefinition {
             id: 5,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];

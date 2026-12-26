@@ -5574,12 +5574,11 @@ fn data_replacement_does_no_per_object_clustering_work() {
     let mut observed = Vec::new();
     for untouched in [4u64, 2_000] {
         let mut current = sample_manifest_with_fragments(0..untouched);
-        Arc::make_mut(&mut current.fragments)[0].files =
-            vec![DataFile::new_legacy_from_fields(
-                "f.lance",
-                [0].map(FieldId::from).to_vec(),
-                None,
-            )];
+        Arc::make_mut(&mut current.fragments)[0].files = vec![DataFile::new_legacy_from_fields(
+            "f.lance",
+            [0].map(FieldId::from).to_vec(),
+            None,
+        )];
         let transaction = Transaction::new(
             current.version,
             Operation::DataReplacement {
@@ -6440,7 +6439,7 @@ fn shared_fresh_row_init_across_append_overwrite_and_merge(#[case] stable: bool)
     let make_file = |path: &str| {
         DataFile::new(
             path,
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_1,
             None,

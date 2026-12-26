@@ -15,7 +15,7 @@ use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_cast::{cast, cast_with_options};
 use arrow_schema::{DataType, FieldRef};
 use arrow_select::nullif::nullif;
-use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, Schema};
+use lance_core::datatypes::{Field, FieldId, LANCE_FIELD_ID_KEY, Schema};
 
 use crate::{Error, Result};
 
@@ -62,7 +62,7 @@ pub(super) fn expand_container_cast_fields(
     Ok(rewritten)
 }
 
-fn outermost_single_file_container(schema: &Schema, field_id: i32) -> Option<&Field> {
+fn outermost_single_file_container(schema: &Schema, field_id: FieldId) -> Option<&Field> {
     schema
         .field_ancestry_by_id(field_id)?
         .into_iter()
@@ -70,7 +70,7 @@ fn outermost_single_file_container(schema: &Schema, field_id: i32) -> Option<&Fi
 }
 
 fn reset_field_ids(field: &mut Field) {
-    field.id = -1;
+    field.id = FieldId::UNASSIGNED;
     field.metadata.remove(LANCE_FIELD_ID_KEY);
     for child in &mut field.children {
         reset_field_ids(child);

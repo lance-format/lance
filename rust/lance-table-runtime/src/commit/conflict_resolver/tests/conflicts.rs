@@ -1195,7 +1195,7 @@ async fn test_delete_rebase_over_concurrent_data_overlay_e2e(
         lance_file::version::ConcreteFileVersion::V2_1,
     )
     .await;
-    overlay_file.fields = vec![1].into();
+    overlay_file.fields = vec![FieldId::from(1)].into();
     let v2 = CommitBuilder::new(v1.clone())
         .execute(Transaction::new_from_version(
             v1.manifest.version,

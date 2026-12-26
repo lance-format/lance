@@ -1982,7 +1982,7 @@ mod tests {
         columns: &[ArrayRef],
         every_n: usize,
     ) -> (KeyExistenceFilter, KeyExistenceFilter) {
-        let field_ids: Vec<i32> = (0..columns.len() as i32).collect();
+        let field_ids: Vec<_> = (0..columns.len() as i32).map(FieldId::from).collect();
         let mut bloom = KeyExistenceFilterBuilder::new(field_ids.clone());
         let mut exact_hashes = HashSet::new();
         let num_rows = columns[0].len();
@@ -2422,7 +2422,7 @@ mod tests {
             ));
         }
 
-        let bloom = KeyExistenceFilterBuilder::new(vec![0]).build();
+        let bloom = KeyExistenceFilterBuilder::new(vec![FieldId::from(0)]).build();
         assert_eq!(
             bloom.might_contain_columns(&[current]).unwrap(),
             vec![false]

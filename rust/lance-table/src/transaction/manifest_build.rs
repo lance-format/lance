@@ -304,7 +304,10 @@ fn parent_header_from_manifest<'a, 'b>(
             if needs_promotion_watermark {
                 manifest.max_field_id()
             } else {
-                manifest.schema.max_field_id().unwrap_or(FieldId::UNASSIGNED)
+                manifest
+                    .schema
+                    .max_field_id()
+                    .unwrap_or(FieldId::UNASSIGNED)
             }
         }
     };
@@ -1722,7 +1725,9 @@ impl Transaction {
             Self::promote_blobs_to_v2(
                 &mut schema,
                 blob_v2_fields,
-                current_manifest.map(Manifest::max_field_id).unwrap_or(FieldId::UNASSIGNED),
+                current_manifest
+                    .map(Manifest::max_field_id)
+                    .unwrap_or(FieldId::UNASSIGNED),
             )?;
         }
 

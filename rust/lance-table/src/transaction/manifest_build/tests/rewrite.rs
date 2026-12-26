@@ -91,7 +91,7 @@ async fn test_rewrite_on_duplicate_parent_never_panics_and_seal_refuses(
         let mut f = Fragment::new(id).with_physical_rows(5);
         f.add_file(
             file,
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             NonZero::new(512),
@@ -210,7 +210,7 @@ async fn test_rewrite_build_manifest_reuses_encoded_fragments_and_clears_deletio
         let mut f = Fragment::new(id).with_physical_rows(4);
         f.add_file(
             format!("f{id}.lance"),
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             NonZero::new(1024),
@@ -218,7 +218,7 @@ async fn test_rewrite_build_manifest_reuses_encoded_fragments_and_clears_deletio
         if tombstone {
             f.add_file(
                 format!("dead{id}.lance"),
-                vec![-2],
+                vec![FieldId::TOMBSTONE],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 NonZero::new(128),
@@ -297,7 +297,13 @@ fn test_rewrite_build_manifest_blob_v2_promotion_only_checks_surviving_parent_fr
     .unwrap();
     let mk = |id: u64, ver: ConcreteFileVersion| {
         let mut f = Fragment::new(id).with_physical_rows(2);
-        f.add_file(format!("f{id}.lance"), vec![0, 1], vec![0, 1], ver, None);
+        f.add_file(
+            format!("f{id}.lance"),
+            vec![FieldId::from(0), FieldId::from(1)],
+            vec![0, 1],
+            ver,
+            None,
+        );
         f
     };
     let (f0_v22, f1_v20, f2_v20) = (
@@ -350,7 +356,7 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
         let mut f = Fragment::new(id).with_physical_rows(4);
         f.add_file(
             format!("p{id}.lance"),
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             NonZero::new(1024),
@@ -358,7 +364,7 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
         if tombstone {
             f.add_file(
                 format!("d{id}.lance"),
-                vec![-2],
+                vec![FieldId::TOMBSTONE],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 NonZero::new(64),
@@ -386,7 +392,7 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
     base.next_row_id = 16;
     base.clustering = vec![crate::format::ClusteringDefinition {
         id: 2,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     }];
@@ -399,7 +405,7 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
     let mut old1 = base.fragments[1].clone();
     old1.overlays.push(overlay_with_field(0, 5));
     let mut idx = sample_index_metadata("id_btree_v0");
-    idx.fields = vec![0];
+    idx.fields = vec![FieldId::from(0)];
     idx.index_version = 0;
     idx.dataset_version = 1;
     idx.minor_version = 4;
@@ -421,7 +427,7 @@ async fn test_rewrite_build_manifest_combined_features_parity() {
     let mut new_frag = Fragment::new(5).with_physical_rows(8);
     new_frag.add_file(
         "new.lance",
-        vec![0, 1],
+        vec![FieldId::from(0), FieldId::from(1)],
         vec![0, 1],
         ConcreteFileVersion::V2_2,
         NonZero::new(2048),

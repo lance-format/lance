@@ -107,7 +107,7 @@ mod tests {
     use crate::transaction::test_support::{default_build_config, sample_index_metadata};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_arrow::BLOB_META_KEY;
-    use lance_core::datatypes::Schema;
+    use lance_core::datatypes::{FieldId, Schema};
     use lance_file::version::ConcreteFileVersion;
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
@@ -130,7 +130,7 @@ mod tests {
             fragment_count: 10,
             max_fragment_id: Some(9),
             next_row_id: 100,
-            field_high_water: schema.max_field_id().unwrap_or(-1),
+            field_high_water: schema.max_field_id().unwrap_or(FieldId::UNASSIGNED),
             uses_stable_row_ids,
             uses_tagged_frag_reuse: false,
             clustering,
@@ -193,9 +193,21 @@ mod tests {
         let parent = header(&schema, &storage_format, &[], true);
 
         let mut f1 = Fragment::new(0).with_physical_rows(3);
-        f1.add_file("a.lance", vec![0], vec![0], ConcreteFileVersion::V2_0, None);
+        f1.add_file(
+            "a.lance",
+            vec![FieldId::from(0)],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            None,
+        );
         let mut f2 = Fragment::new(0).with_physical_rows(2);
-        f2.add_file("b.lance", vec![0], vec![0], ConcreteFileVersion::V2_0, None);
+        f2.add_file(
+            "b.lance",
+            vec![FieldId::from(0)],
+            vec![0],
+            ConcreteFileVersion::V2_0,
+            None,
+        );
 
         let mut idx = sample_index_metadata("id_idx");
         idx.fragment_bitmap = Some(RoaringBitmap::from_iter(0..=9));
@@ -347,17 +359,17 @@ mod tests {
         let storage_format = DataStorageFormat::new(ConcreteFileVersion::V2_0);
         let clustering = vec![ClusteringDefinition {
             id: 2,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];
         let mut parent = header(&schema, &storage_format, &clustering, false);
-        parent.field_high_water = 10;
+        parent.field_high_water = FieldId::from(10);
 
         let mut frag = Fragment::new(0).with_physical_rows(1);
         frag.files = vec![DataFile::new(
             "blob22.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_2,
             None,
@@ -375,7 +387,7 @@ mod tests {
         let promoted_schema = out.promoted_schema.expect("expected blob v2 promotion");
         let promoted = promoted_schema.field("blob").unwrap();
         assert!(promoted.is_blob_v2());
-        assert!(promoted.children.iter().all(|c| c.id > 10));
+        assert!(promoted.children.iter().all(|c| c.id > FieldId::from(10)));
 
         let mut bad_cluster = Fragment::new(0).with_physical_rows(1);
         bad_cluster.clustering_id = Some(99);
@@ -398,7 +410,7 @@ mod tests {
         bad_carrier.row_id_meta = Some(RowIdMeta::Column);
         bad_carrier.files = vec![DataFile::new(
             "no_carrier.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,
