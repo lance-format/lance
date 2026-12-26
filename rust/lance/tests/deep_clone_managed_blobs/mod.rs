@@ -13,6 +13,7 @@ use arrow_schema::Schema;
 use futures::stream::BoxStream;
 use lance::dataset::WriteParams;
 use lance::dataset::builder::DatasetBuilder;
+use lance::session::Session;
 use lance::{
     BlobArrayBuilder, BlobDescriptor, BlobDescriptorArrayBuilder, BlobFieldOptions, Dataset, Error,
     blob_field_with_options,
@@ -20,7 +21,10 @@ use lance::{
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
 use lance_file::version::LanceFileVersion;
-use lance_io::storage::StorageParams;
+use lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider;
+use lance_io::storage::{
+    BackendConfig, StorageOptionsAccessor, StorageParams, StorageProvider, StorageRegistry,
+};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -29,6 +33,7 @@ use lance_io::storage::{
 use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use rstest::rstest;
+use url::Url;
 use uuid::Uuid;
 
 /// Records the peak number of `.blob` reads in flight. Each read waits for
@@ -376,4 +381,120 @@ async fn deep_clone_bounds_managed_blobs_on_remote_base() {
         "peak blob copies in flight: {peak}"
     );
     assert_blobs(cloned, &payloads).await;
+}
+
+const TOKEN_KEY: &str = "test_token";
+
+/// Shared memory that, like a private bucket, only opens with its own options.
+#[derive(Debug, Default)]
+struct TokenProvider(SharedMemoryStoreProvider);
+
+#[async_trait]
+impl StorageProvider for TokenProvider {
+    async fn new_backend(
+        &self,
+        base_path: Url,
+        params: &StorageParams,
+    ) -> lance::Result<BackendConfig> {
+        if !params
+            .storage_options()
+            .is_some_and(|options| options.contains_key(TOKEN_KEY))
+        {
+            return Err(Error::invalid_input(format!(
+                "{base_path} opened without {TOKEN_KEY}"
+            )));
+        }
+        self.0.new_backend(base_path, params).await
+    }
+
+    fn extract_path(&self, url: &Url) -> lance::Result<Path> {
+        self.0.extract_path(url)
+    }
+
+    fn calculate_storage_prefix(
+        &self,
+        url: &Url,
+        storage_options: Option<&HashMap<String, String>>,
+    ) -> lance::Result<String> {
+        self.0.calculate_storage_prefix(url, storage_options)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SourceKind {
+    Branch,
+    ShallowClone,
+    RegisteredBase,
+}
+
+/// Every payload is copied, so the clone must not depend on the source's bases,
+/// neither while its descriptors are rewritten nor when it is opened again.
+#[rstest]
+#[tokio::test]
+async fn deep_clone_to_other_store_drops_source_bases(
+    #[values(
+        SourceKind::Branch,
+        SourceKind::ShallowClone,
+        SourceKind::RegisteredBase
+    )]
+    kind: SourceKind,
+) {
+    let id = Uuid::new_v4();
+    let source_uri = format!("shared-memory://clone-source-{id}/table");
+    let target_uri = format!("shared-memory://clone-target-{id}/table");
+    let registry = Arc::new(StorageRegistry::default());
+    registry.insert("shared-memory", Arc::new(TokenProvider::default()));
+    let session = Arc::new(Session::new(0, 0, registry));
+    let store_params = StorageParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([(TOKEN_KEY.to_string(), "secret".to_string())]),
+        ))),
+        ..Default::default()
+    };
+    let open = |uri: &str| {
+        DatasetBuilder::from_uri(uri)
+            .with_session(session.clone())
+            .with_store_params(store_params.clone())
+            .load()
+    };
+
+    let mut params = WriteParams {
+        session: Some(session.clone()),
+        store_params: Some(store_params.clone()),
+        ..Default::default()
+    };
+    if kind == SourceKind::RegisteredBase {
+        let base_uri = format!("shared-memory://clone-source-{id}/base");
+        params.initial_bases = Some(vec![BasePath::new(7, base_uri, None, false)]);
+        params.target_bases = Some(vec![7]);
+    }
+    let payloads = write_managed_blobs(&source_uri, params).await;
+    let mut source = open(&source_uri).await.unwrap();
+    let version = source.version().version;
+    match kind {
+        SourceKind::Branch => {
+            source = source
+                .create_branch("dev", version, Some(store_params.clone()))
+                .await
+                .unwrap();
+        }
+        SourceKind::ShallowClone => {
+            let shallow_uri = format!("shared-memory://clone-source-{id}/shallow");
+            source = source
+                .shallow_clone(&shallow_uri, version, Some(store_params.clone()))
+                .await
+                .unwrap();
+        }
+        SourceKind::RegisteredBase => {}
+    }
+    assert_eq!(source.manifest.base_paths.len(), 1);
+
+    let version = source.version().version;
+    let cloned = source
+        .deep_clone(&target_uri, version, Some(store_params.clone()))
+        .await
+        .unwrap();
+    assert!(cloned.manifest.base_paths.is_empty());
+    assert_blobs(cloned, &payloads).await;
+    assert_blobs(open(&target_uri).await.unwrap(), &payloads).await;
 }

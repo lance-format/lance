@@ -316,6 +316,21 @@ pub async fn copy_blob_columns_with_requirements(
     target.state.base = base;
     target.state.uri = uri.to_string();
     target.state.clear_base_stores();
+    // The registered bases still belong to the source. Bind them to the params the
+    // source reads them with, which cannot be derived from the target's URI.
+    let mut base_store_params = source
+        .state
+        .base_store_params
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    for base in manifest.base_paths.values() {
+        base_store_params.insert(
+            base.path.clone(),
+            source.state.store_params_for_base(Some(base)),
+        );
+    }
+    target.state.base_store_params = Some(Arc::new(base_store_params));
     target.manifest = Arc::new(manifest.clone());
     let target = &target;
     let copies: BlobCopies = stream::iter(requirements)
