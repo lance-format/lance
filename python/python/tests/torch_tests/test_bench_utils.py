@@ -88,25 +88,29 @@ def test_ground_truth(tmp_path: Path):
     np.testing.assert_array_equal(np.stack(expected), gt.cpu().numpy())
 
 
+def _write_low_precision_vectors(tmp_path, values, dtype, batch_size):
+    from lance.arrow import bfloat16_array
+
+    if dtype == "bfloat16":
+        flat = bfloat16_array(values.ravel().tolist())
+    else:
+        flat = pa.array(values.ravel().astype(np.float16))
+    column = pa.FixedSizeListArray.from_arrays(flat, values.shape[1])
+    return lance.write_dataset(
+        pa.table({"vec": column}), tmp_path, max_rows_per_file=batch_size
+    )
+
+
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("batch_size", [1, 4])
 def test_ground_truth_low_precision_l2(tmp_path, dtype, reverse, batch_size):
-    from lance.arrow import bfloat16_array
-
     # 1 and 1 + (1/64)**2 round to the same half-precision value;
     # 300**2 and 400**2 both overflow float16.
     values = np.array([[400, 0], [300, 0], [1, 1 / 64], [1, 0]], dtype=np.float32)
     if reverse:
         values = values[::-1]
-    if dtype == "bfloat16":
-        flat = bfloat16_array(values.ravel().tolist())
-    else:
-        flat = pa.array(values.ravel().astype(np.float16))
-    column = pa.FixedSizeListArray.from_arrays(flat, 2)
-    ds = lance.write_dataset(
-        pa.table({"vec": column}), tmp_path, max_rows_per_file=batch_size
-    )
+    ds = _write_low_precision_vectors(tmp_path, values, dtype, batch_size)
     query = torch.tensor([[0, 0], [0, 1 / 64]], dtype=getattr(torch, dtype))
 
     ids = ground_truth(ds, "vec", query, k=3, batch_size=batch_size, device="cpu")
@@ -118,12 +122,40 @@ def test_ground_truth_low_precision_l2(tmp_path, dtype, reverse, batch_size):
     np.testing.assert_array_equal(ids.numpy(), row_ids[expected])
 
 
-def test_ground_truth_half_l2_under_autocast(tmp_path):
-    values = np.array([[64], [65], [67]], dtype=np.float16)
-    vec = pa.FixedSizeListArray.from_arrays(values.ravel(), 1)
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 4])
+def test_ground_truth_low_precision_cosine(tmp_path, dtype, reverse, batch_size):
+    # 200 * 400 overflows float16. The two nearly parallel candidates
+    # also have indistinguishable norms in both half-precision formats.
+    values = np.array([[400, 400], [256, 1], [256, 0], [0, 100]], dtype=np.float32)
+    if reverse:
+        values = values[::-1]
+    ds = _write_low_precision_vectors(tmp_path, values, dtype, batch_size)
+    query = torch.tensor([[200, 0], [0, 200]], dtype=getattr(torch, dtype))
+    ids = ground_truth(
+        ds, "vec", query, "cosine", k=3, batch_size=batch_size, device="cpu"
+    )
+
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"].to_numpy()
+    # The queries point along the two coordinate axes.
+    vectors = values.astype(np.float64)
+    scores = vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+    expected = np.argsort(-scores.T, axis=1)[:, :3]
+    np.testing.assert_array_equal(ids.numpy(), row_ids[expected])
+
+
+@pytest.mark.parametrize(
+    "metric,rows", [("l2", [[64], [65], [67]]), ("cosine", [[200, 201], [200, 200]])]
+)
+def test_ground_truth_half_under_autocast(tmp_path, metric, rows):
+    values = np.array(rows, dtype=np.float16)
+    vec = pa.FixedSizeListArray.from_arrays(values.ravel(), values.shape[1])
     ds = lance.write_dataset(pa.table({"vec": vec}), tmp_path)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        ids = ground_truth(ds, "vec", torch.from_numpy(values[1:2]), k=1, device="cpu")
+        ids = ground_truth(
+            ds, "vec", torch.from_numpy(values[1:2]), metric, k=1, device="cpu"
+        )
 
     assert ids.tolist() == [[1]]
 
