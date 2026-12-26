@@ -1269,10 +1269,15 @@ def test_full_scan_maybe_sample_keeps_deleted_rows_with_null_row_id(
 def test_full_scan_maybe_sample_keeps_prefilter_and_aggregate_filters_in_scan(
     tmp_path,
 ):
+    from lance.indices import IndexConfig
+    from lance.query import MinHashQuery
+
+    minhash_base = "the quick brown fox jumps over the lazy dog and runs away very fast"
     data = pa.table(
         {
             "id": range(20),
             "text": ["hello " + ("a " * (20 - i)) for i in range(20)],
+            "minhash_text": [minhash_base for _ in range(20)],
             "value": [None if i < 8 else i for i in range(20)],
             "vec": pa.FixedSizeListArray.from_arrays(
                 pa.array(np.repeat(np.arange(20, dtype="float32"), 2)), 2
@@ -1281,11 +1286,23 @@ def test_full_scan_maybe_sample_keeps_prefilter_and_aggregate_filters_in_scan(
     )
     ds = lance.write_dataset(data, tmp_path, max_rows_per_file=7)
     ds.create_scalar_index("text", index_type="INVERTED")
+    ds.create_scalar_index(
+        "minhash_text",
+        IndexConfig(
+            index_type="minhashlsh",
+            parameters={"num_hashes": 64, "num_bands": 16, "shingle_size": 2},
+        ),
+    )
     filt = "value is not null"
 
     for opts in (
         {"nearest": {"column": "vec", "q": [0.0, 0.0], "k": 4}, "prefilter": True},
         {"full_text_query": "hello", "prefilter": True, "limit": 4},
+        {
+            "minhash_search": MinHashQuery(minhash_base, "minhash_text"),
+            "prefilter": True,
+            "limit": 2,
+        },
     ):
         view = lance.dataset(tmp_path, default_scan_options=opts)
         expected = view.to_table(columns=["value"], filter=filt)
@@ -1295,13 +1312,29 @@ def test_full_scan_maybe_sample_keeps_prefilter_and_aggregate_filters_in_scan(
             expected["value"].to_pylist()
         )
 
+    for n, query_filter in ((20, filt), (100, filt), (20, "id > 3")):
+        expected = ds.to_table(columns=None, filter=query_filter)
+        actual = pa.Table.from_batches(maybe_sample(ds, n, None, filt=query_filter))
+        assert actual.schema.names == expected.schema.names
+        assert actual.sort_by("id").equals(expected.sort_by("id"))
+
+    limited_view = lance.dataset(tmp_path, default_scan_options={"limit": 12})
+    limited_expected = limited_view.to_table(columns=None, filter=filt)
+    limited_actual = pa.Table.from_batches(
+        maybe_sample(limited_view, 20, None, filt=filt)
+    )
+    assert limited_actual.schema.names == limited_expected.schema.names
+    assert limited_actual.sort_by("id").equals(limited_expected.sort_by("id"))
+
     datafusion = pytest.importorskip("datafusion")
     import json
 
     from datafusion.substrait import Plan, Producer
 
     ctx = datafusion.SessionContext()
-    ctx.register_record_batches("source", [data.drop_columns(["vec"]).to_batches()])
+    ctx.register_record_batches(
+        "source", [data.drop_columns(["vec", "minhash_text"]).to_batches()]
+    )
     q = ctx.sql("SELECT max(value) AS total FROM source")
     plan = json.loads(
         Producer.to_substrait_plan(q.logical_plan().inputs()[0], ctx).to_json()

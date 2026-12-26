@@ -197,11 +197,11 @@ def _matches_not_null_filter(identifier: str, filt: str) -> bool:
 
 
 def _is_single_column_not_null_filter(
-    columns: Union[List[str], Dict[str, str]],
+    columns: Optional[Union[List[str], Dict[str, str]]],
     filt: Optional[str],
     dataset: Optional[lance.LanceDataset] = None,
 ) -> bool:
-    if filt is None or len(columns) != 1:
+    if filt is None or columns is None or len(columns) != 1:
         return False
     if isinstance(columns, dict):
         source = next(iter(columns.values()))
@@ -209,6 +209,8 @@ def _is_single_column_not_null_filter(
             return False
         return _matches_not_null_filter(source, filt)
     column = columns[0]
+    if not isinstance(column, str):
+        return False
     if _matches_not_null_filter(_quoted(column), filt):
         return True
     return _is_unquoted_sql_identifier(
