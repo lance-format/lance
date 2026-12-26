@@ -1771,17 +1771,28 @@ impl FtsMemIndex {
         }
     }
 
-    pub(crate) fn try_with_resolved_field(
+    pub(crate) fn try_with_resolved_field_and_maintenance(
         field_id: i32,
         column_name: String,
         params: InvertedIndexParams,
         resolved_field: ResolvedFtsField,
+        background_maintenance: bool,
     ) -> Result<Self> {
-        let index = Self::try_with_params(field_id, column_name, params)?;
+        let index = Self::try_with_params_and_maintenance(
+            field_id,
+            column_name,
+            params,
+            background_maintenance,
+        )?;
         index.resolved_field.set(resolved_field).map_err(|_| {
             Error::internal("MemWAL FTS traversal was initialized twice".to_string())
         })?;
         Ok(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_maintenance(&self) -> bool {
+        self.background_maintenance
     }
 
     /// Override the tail freeze threshold (docs) — the analogue of Lucene's
@@ -5963,24 +5974,40 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
     }
 
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
-        let (column, field_id) = ctx.single_column()?;
-        let params = ctx.params::<FtsParams>()?;
-        let index = match &params.resolved_field {
-            Some(resolved) => FtsMemIndex::try_with_resolved_field(
-                field_id,
-                column.to_string(),
-                params.params.clone(),
-                resolved.clone(),
-            )?,
-            None => {
-                FtsMemIndex::try_with_params(field_id, column.to_string(), params.params.clone())?
-            }
-        };
-        Ok(Arc::new(index))
+        self.create_with_maintenance(ctx, true)
     }
 }
 
 impl FtsMemIndexPlugin {
+    /// Build an FTS index with explicit control over background tiered-merge
+    /// maintenance. Read-only WAL recovery passes `background_maintenance = false`
+    /// so dropped, cancelled, or retried attempts never leave detached merge
+    /// threads holding partitions past drop.
+    pub(crate) fn create_with_maintenance(
+        &self,
+        ctx: &MemIndexBuildContext<'_>,
+        background_maintenance: bool,
+    ) -> Result<Arc<dyn MemIndex>> {
+        let (column, field_id) = ctx.single_column()?;
+        let params = ctx.params::<FtsParams>()?;
+        let index = match &params.resolved_field {
+            Some(resolved) => FtsMemIndex::try_with_resolved_field_and_maintenance(
+                field_id,
+                column.to_string(),
+                params.params.clone(),
+                resolved.clone(),
+                background_maintenance,
+            )?,
+            None => FtsMemIndex::try_with_params_and_maintenance(
+                field_id,
+                column.to_string(),
+                params.params.clone(),
+                background_maintenance,
+            )?,
+        };
+        Ok(Arc::new(index))
+    }
+
     /// What a full-text index covers and needs, read from the base-table index
     /// entry and the schema alone.
     pub(crate) fn resolve_from_metadata(
@@ -6248,6 +6275,67 @@ mod tests {
         assert_eq!(sibling.doc_count(), 2);
         assert!(sibling.inner.state.load().partitions.is_empty());
         assert!(sibling.inner.merge.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn recovery_fts_index_never_freezes_or_spawns_background_maintenance_past_threshold() {
+        let schema = create_test_schema();
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+        let params = FtsParams {
+            params: InvertedIndexParams::default(),
+            resolved_field: None,
+        };
+        let field_ids = [1i32];
+        let columns = vec!["description".to_string()];
+        let ctx = MemIndexBuildContext {
+            name: "desc_fts",
+            schema: &lance_schema,
+            field_ids: &field_ids,
+            columns: &columns,
+            capacity_rows: 1000,
+            capacity_batches: 16,
+            params: &params,
+        };
+
+        let plugin = FtsMemIndexPlugin;
+        let dyn_index = plugin.create_with_maintenance(&ctx, false).unwrap();
+        let fts_arc = (dyn_index.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FtsMemIndex>()
+            .expect("recovery plugin must construct FtsMemIndex");
+        assert!(!fts_arc.background_maintenance());
+
+        // Also build an instance via the same maintenance=false path and
+        // lower `freeze_threshold_rows` to 1 so multiple batches cross both the
+        // freeze threshold AND MERGE_FACTOR without creating partitions or
+        // spawning background tiered-merge threads.
+        let recovery_index = FtsMemIndex::try_with_params_and_maintenance(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::default(),
+            false,
+        )
+        .unwrap()
+        .with_freeze_threshold_rows(1);
+
+        let batch = create_test_batch(schema.as_ref());
+        for i in 0..(FtsMemIndex::MERGE_FACTOR + 2) {
+            recovery_index
+                .insert(&batch, (i * batch.num_rows()) as u64)
+                .unwrap();
+        }
+        assert!(!recovery_index.background_maintenance());
+        assert!(
+            recovery_index.state.load().partitions.is_empty(),
+            "background_maintenance=false must keep docs in tail even past freeze_threshold_rows"
+        );
+        assert!(
+            recovery_index.merge.lock().unwrap().is_none(),
+            "background_maintenance=false must never spawn detached tiered-merge threads"
+        );
+        assert_eq!(
+            recovery_index.doc_count(),
+            (FtsMemIndex::MERGE_FACTOR + 2) * batch.num_rows()
+        );
     }
 
     fn create_element_test_batch() -> RecordBatch {

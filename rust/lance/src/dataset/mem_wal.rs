@@ -222,8 +222,8 @@ pub fn reconcile_batches(
 }
 
 pub use api::{
-    DatasetMemWalExt, InitializeMemWalBuilder, MemWalWriterBuilder, validate_maintained_indexes,
-    validate_maintained_indexes_with,
+    DatasetMemWalExt, InitializeMemWalBuilder, MemWalWriterBuilder, ReadOnlyRecoveryOptions,
+    ReadOnlyShardRecovery, validate_maintained_indexes, validate_maintained_indexes_with,
 };
 pub use index::{MemIndexRegistry, MemIndexSpec, MemTableVisibility};
 pub use manifest::ShardManifestStore;

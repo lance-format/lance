@@ -396,7 +396,10 @@ impl WriterSchema {
 
     /// Derive the writer's schemas from the caller's, which should carry field
     /// ids under `lance:field_id`.
-    pub(super) fn try_new(schema: &ArrowSchema, index_specs: Vec<MemIndexSpec>) -> Result<Self> {
+    pub(in crate::dataset::mem_wal) fn try_new(
+        schema: &ArrowSchema,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
         // lance owns `_tombstone` and appends it here — idempotent across reopens.
         let tombstoned = schema_with_tombstone(schema);
         let pk_fields = Schema::try_from(tombstoned.as_ref())?;
@@ -501,6 +504,52 @@ impl WriterSchema {
     fn new_index_store(&self, max_rows: usize, max_batches: usize) -> Result<IndexStore> {
         let mut indexes =
             IndexStore::from_specs(&self.index_specs, &self.lance_schema, max_rows, max_batches)?;
+        if !self.pk_columns.is_empty() {
+            indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));
+        }
+        Ok(indexes)
+    }
+
+    /// Construct a read-only `MemTable` shell for WAL recovery before attaching
+    /// its recovery `IndexStore` under the shared index gate.
+    pub(super) fn new_read_only_memtable_shell(
+        &self,
+        generation: u64,
+        global_offset: usize,
+        max_memtable_batches: usize,
+    ) -> Result<MemTable> {
+        MemTable::with_capacity_at(
+            self.prepared.clone(),
+            generation,
+            self.pk_field_ids.clone(),
+            CacheConfig::default(),
+            max_memtable_batches,
+            global_offset,
+        )
+    }
+
+    /// Construct a read-only `IndexStore` (with `durability = None`, so
+    /// `visible_count() == indexed_count()`) for WAL recovery, invoking
+    /// `before_each` and `after_each` around each plugin construction.
+    pub(super) fn new_read_only_index_store<FBefore, FAfter>(
+        &self,
+        max_rows: usize,
+        max_batches: usize,
+        before_each: FBefore,
+        after_each: FAfter,
+    ) -> Result<IndexStore>
+    where
+        FBefore: FnMut(&str) -> Result<()>,
+        FAfter: FnMut(&IndexStore, &str) -> Result<()>,
+    {
+        let mut indexes = IndexStore::from_specs_for_recovery(
+            &self.index_specs,
+            &self.lance_schema,
+            max_rows,
+            max_batches,
+            before_each,
+            after_each,
+        )?;
         if !self.pk_columns.is_empty() {
             indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));
         }
