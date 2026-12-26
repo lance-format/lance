@@ -1,0 +1,531 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+syntax = "proto3";
+
+package lance.table;
+
+import "fragment_metadata.proto";
+import "index_metadata.proto";
+
+/* Manifest LSM table metadata layout.
+ *
+ * See docs/src/format/table/manifest_lsm.md for the full specification.
+ * Wired onto Manifest.manifest_lsm (field 22), paired feature bit 12
+ * (FLAG_MANIFEST_LSM), and Transaction.compact_metadata (field 117).
+ */
+
+/* Snapshot root embedded in Manifest.manifest_lsm (field 22).
+ *
+ * Replaces Manifest.fragments and Manifest.index_section with an LSM-backed
+ * representation of fragments and index segments while keeping exact
+ * table-level counts directly readable from the manifest.
+ *
+ * Manifest LSM requires known physical and deleted row counts on every live
+ * fragment; zero unambiguously means zero rows.
+ */
+message ManifestLsmMetadata {
+  // Layout version of this metadata structure. Must be 1.
+  uint32 format_version = 1;
+
+  // Exact number of live fragments in this snapshot.
+  uint64 total_fragments = 2;
+
+  /* Exact number of physical rows across all live fragments, before deletions.
+   * Zero means zero physical rows.
+   */
+  uint64 total_rows = 3;
+
+  /* Exact number of visible rows across all live fragments, excluding
+   * deletions. Zero means zero visible rows; must not exceed total_rows.
+   */
+  uint64 visible_rows = 4;
+
+  /* The LSM superblock describing L1 and L2 state for both domains.
+   *
+   * Exactly one arm must be set. Small tables can keep the superblock inline
+   * in the manifest; larger tables externalize it to `_meta/sb/<id>.sb` so
+   * small commits only append to the L0 tails.
+   */
+  oneof superblock {
+    LsmSuperblock inline_superblock = 5;
+    RelativeObjectRef external_superblock = 6;
+  }
+
+  /* Recent fragment changes not yet folded into fragment_root.
+   *
+   * Ordered by strictly increasing seq, all greater than
+   * fragment_root.materialized_seq and at most Manifest.version.
+   */
+  repeated FragmentL0Entry fragment_l0_tail = 7;
+
+  /* Recent index changes not yet folded into index_root.
+   *
+   * Ordered by strictly increasing seq, all greater than
+   * index_root.materialized_seq and at most Manifest.version.
+   */
+  repeated IndexL0Entry index_l0_tail = 8;
+}
+
+/* Reference to an immutable metadata object stored under `_meta/`.
+ *
+ * Byte length covers the exact stored object bytes before any decompression.
+ */
+message RelativeObjectRef {
+  /* Normalized relative path under `_meta/` from the resolved dataset root,
+   * either `_meta/sb/<id>.sb` or `_meta/sst/<id>.sst`. Must not be absolute,
+   * start or end with `/`, or contain empty, `.`, or `..` segments,
+   * backslashes, or NUL bytes.
+   */
+  string relative_path = 1;
+
+  /* Optional BasePath.id in Manifest.base_paths identifying a dataset root
+   * (`is_dataset_root = true`) that owns this object. Zero is a valid ID;
+   * unknown IDs or non-root entries must be rejected. When absent, the
+   * reference inherits the resolved base of its containing object, starting at
+   * the current table root for the version manifest.
+   */
+  optional uint32 base_id = 2;
+
+  // Exact stored byte length of the referenced object. Must be positive.
+  uint64 file_size_bytes = 3;
+}
+
+// Identifies which LSM metadata domain a CompactMetadata transaction targets.
+enum LsmDomain {
+  LSM_DOMAIN_UNSPECIFIED = 0;
+  // Fragment metadata (DataFragment records keyed by fragment ID).
+  LSM_DOMAIN_FRAGMENT = 1;
+  // Index segment metadata (IndexMetadata records keyed by name and UUID).
+  LSM_DOMAIN_INDEX = 2;
+}
+
+/* Root structure for both LSM domains, stored either inline in
+ * ManifestLsmMetadata.inline_superblock or as a raw serialized protobuf at
+ * `_meta/sb/<id>.sb`.
+ */
+message LsmSuperblock {
+  /* Fragment domain state (L2 packs, flat leaf directory, inline base, and L1
+   * runs). May be omitted when the fragment domain is empty; absent is treated
+   * identically to an empty FragmentDomainRoot with materialized_seq = 0.
+   */
+  FragmentDomainRoot fragment_root = 1;
+
+  /* Index domain state (L2 packs, inline base, and L1 runs). May be omitted
+   * when the index domain is empty; absent is treated identically to an empty
+   * IndexDomainRoot with materialized_seq = 0.
+   */
+  IndexDomainRoot index_root = 2;
+}
+
+/* Metadata root for the fragment domain.
+ *
+ * Promotes the global L2 leaf directory (`l2_leaves`) into the superblock so a
+ * reader can resolve a fragment ID or logical row offset with one binary
+ * search and fetch the target leaf byte range directly.
+ *
+ * The base state is stored either externally in `l2_packs`/`l2_leaves` or
+ * inline in `inline_fragments`, never both. An empty base has neither.
+ */
+message FragmentDomainRoot {
+  /* Highest commit sequence already folded into this domain's L1 runs and L2
+   * base. Must be at most Manifest.version. Every entry in
+   * ManifestLsmMetadata.fragment_l0_tail must have seq > materialized_seq.
+   */
+  uint64 materialized_seq = 1;
+
+  /* Sorted L1 fragment delta runs covering disjoint, strictly increasing
+   * sequence intervals in [1, materialized_seq].
+   */
+  repeated FragmentL1Run l1_runs = 2;
+
+  /* External L2 fragment base packs in strictly increasing, disjoint fragment
+   * ID order. Empty when the base is empty or carried inline in
+   * `inline_fragments`.
+   */
+  repeated FragmentBasePackRef l2_packs = 3;
+
+  /* Global flat directory of every leaf across all l2_packs, ordered by
+   * strictly increasing fragment ID range. Each entry points to one Arrow IPC
+   * leaf byte range inside l2_packs[pack_index]. Empty if and only if l2_packs
+   * is empty.
+   */
+  repeated FragmentLeafPointer l2_leaves = 4;
+
+  /* Inline base fragments in strictly increasing DataFragment.id order.
+   *
+   * Mutually exclusive with l2_packs and l2_leaves.
+   */
+  repeated DataFragment inline_fragments = 5;
+}
+
+/* Reference to one external L2 fragment base pack (`_meta/sst/<id>.sst`).
+ *
+ * L2 fragment base packs omit the in-pack leaf directory (`directory_length = 0`
+ * in the trailer) because FragmentDomainRoot.l2_leaves is authoritative.
+ */
+message FragmentBasePackRef {
+  // Immutable pack object location and stored byte length.
+  RelativeObjectRef object = 1;
+
+  // Inclusive lowest fragment ID stored in this pack.
+  uint64 min_fragment_id = 2;
+
+  // Inclusive highest fragment ID stored in this pack.
+  uint64 max_fragment_id = 3;
+
+  // Total number of fragment records stored across all leaves in this pack.
+  uint64 num_entries = 4;
+
+  // Exact sum of visible rows across all fragments in this pack.
+  uint64 visible_rows = 5;
+
+  /* Exact byte length of the contiguous footer suffix ending at EOF:
+   * `[LayoutDictionary?][48-byte trailer]`. Must be at least 48 and strictly
+   * less than `object.file_size_bytes`. Enables 1-RTT cold footer range reads.
+   */
+  uint32 footer_size_bytes = 6;
+}
+
+/* Reference to one fragment delta pack (`_meta/sst/<id>.sst`) used as an L1
+ * partition or a spilled L0 entry.
+ */
+message FragmentDeltaPackRef {
+  // Immutable pack object location and stored byte length.
+  RelativeObjectRef object = 1;
+
+  // Inclusive lowest fragment ID stored in this pack.
+  uint64 min_fragment_id = 2;
+
+  // Inclusive highest fragment ID stored in this pack.
+  uint64 max_fragment_id = 3;
+
+  // Total number of delta actions stored across all leaves in this pack.
+  uint64 num_entries = 4;
+
+  // Signed net visible-row change summed across all actions in this pack.
+  sint64 visible_rows_delta = 5;
+
+  /* Exact byte length of the contiguous footer suffix ending at EOF:
+   * `[LayoutDictionary?][FragmentDeltaLeafDirectory][RoaringFilter?][48-byte trailer]`.
+   * Must be at least 48 and strictly less than `object.file_size_bytes`.
+   * Enables 1-RTT cold footer range reads.
+   */
+  uint32 footer_size_bytes = 6;
+}
+
+/* Entry in FragmentDomainRoot.l2_leaves pointing to one Arrow IPC leaf stream
+ * inside an external L2 fragment base pack.
+ *
+ * Exclusive visible-row prefix sums are derived in memory on superblock load
+ * by accumulating leaf_visible_rows in order.
+ */
+message FragmentLeafPointer {
+  // Zero-based index of the owning pack in FragmentDomainRoot.l2_packs.
+  uint32 pack_index = 1;
+
+  // Byte offset of the Arrow IPC leaf stream within l2_packs[pack_index].
+  uint64 offset = 2;
+
+  // Exact stored byte length of the Arrow IPC leaf stream. Must be positive.
+  uint32 length = 3;
+
+  // Inclusive lowest fragment ID stored in this leaf.
+  uint64 min_fragment_id = 4;
+
+  // Inclusive highest fragment ID stored in this leaf.
+  uint64 max_fragment_id = 5;
+
+  // Exact sum of visible rows across all fragments in this leaf.
+  uint64 leaf_visible_rows = 6;
+}
+
+/* Metadata root for the index domain.
+ *
+ * The base state is stored either externally in `l2_packs` or inline in
+ * `inline_index_metadata`, never both. An empty base has neither.
+ */
+message IndexDomainRoot {
+  /* Highest commit sequence already folded into this domain's L1 runs and L2
+   * base. Must be at most Manifest.version. Every entry in
+   * ManifestLsmMetadata.index_l0_tail must have seq > materialized_seq.
+   */
+  uint64 materialized_seq = 1;
+
+  /* Sorted L1 index delta runs covering disjoint, strictly increasing sequence
+   * intervals in [1, materialized_seq].
+   */
+  repeated IndexL1Run l1_runs = 2;
+
+  /* External L2 index base packs in strictly increasing, disjoint encoded
+   * index-key order. Empty when the base is empty or carried inline in
+   * `inline_index_metadata`.
+   */
+  repeated IndexPackRef l2_packs = 3;
+
+  /* Inline base index segments ordered by strictly increasing encoded index
+   * key. Mutually exclusive with l2_packs.
+   */
+  repeated IndexMetadata inline_index_metadata = 4;
+}
+
+/* Reference to one index pack (`_meta/sst/<id>.sst`), used for L2 index base
+ * packs, L1 index delta partitions, and spilled L0 index packs.
+ */
+message IndexPackRef {
+  // Immutable pack object location and stored byte length.
+  RelativeObjectRef object = 1;
+
+  // Inclusive lowest encoded index key in this pack. Must be non-empty.
+  bytes min_key = 2;
+
+  // Inclusive highest encoded index key in this pack. Must be non-empty.
+  bytes max_key = 3;
+
+  // Total number of records stored across all leaves in this pack.
+  uint64 num_entries = 4;
+
+  /* Exact byte length of the contiguous footer suffix ending at EOF:
+   * `[IndexLeafDirectory][48-byte trailer]`. Must be at least 48 and strictly
+   * less than `object.file_size_bytes`. Enables 1-RTT cold footer range reads.
+   */
+  uint32 footer_size_bytes = 5;
+}
+
+/* One flushed L1 fragment delta run covering an inclusive commit sequence
+ * interval [min_seq, max_seq].
+ */
+message FragmentL1Run {
+  // Inclusive first commit sequence covered by this run. Must be >= 1.
+  uint64 min_seq = 1;
+
+  // Inclusive last commit sequence covered by this run. Must be >= min_seq.
+  uint64 max_seq = 2;
+
+  /* Nonempty list of key-partitioned fragment delta packs in strictly
+   * increasing, disjoint fragment-ID order.
+   */
+  repeated FragmentDeltaPackRef partitions = 3;
+}
+
+/* One flushed L1 index delta run covering an inclusive commit sequence
+ * interval [min_seq, max_seq].
+ */
+message IndexL1Run {
+  // Inclusive first commit sequence covered by this run. Must be >= 1.
+  uint64 min_seq = 1;
+
+  // Inclusive last commit sequence covered by this run. Must be >= min_seq.
+  uint64 max_seq = 2;
+
+  /* Nonempty list of key-partitioned index delta packs in strictly increasing,
+   * disjoint encoded index-key order.
+   */
+  repeated IndexPackRef partitions = 3;
+}
+
+/* One incremental fragment commit appended to ManifestLsmMetadata.fragment_l0_tail.
+ *
+ * Each entry represents a nonempty set of fragment actions for one commit
+ * version, stored either inline in the manifest or spilled to a single fragment
+ * delta pack.
+ */
+message FragmentL0Entry {
+  // Commit version (Manifest.version) at which these actions were published.
+  uint64 seq = 1;
+
+  // Exactly one payload form must be set.
+  oneof payload {
+    FragmentL0InlineDelta inline_delta = 2;
+    FragmentDeltaPackRef spilled_pack = 3;
+  }
+}
+
+/* Inline fragment delta actions stored directly inside a FragmentL0Entry.
+ *
+ * Must be nonempty and contain at most one action per fragment_id.
+ */
+message FragmentL0InlineDelta {
+  repeated FragmentDeltaAction actions = 1;
+}
+
+/* One incremental index commit appended to ManifestLsmMetadata.index_l0_tail.
+ *
+ * Each entry represents a nonempty set of index actions for one commit
+ * version, stored either inline in the manifest or spilled to a single index
+ * delta pack.
+ */
+message IndexL0Entry {
+  // Commit version (Manifest.version) at which these actions were published.
+  uint64 seq = 1;
+
+  // Exactly one payload form must be set.
+  oneof payload {
+    IndexL0InlineDelta inline_delta = 2;
+    IndexPackRef spilled_pack = 3;
+  }
+}
+
+/* Inline index delta actions stored directly inside an IndexL0Entry.
+ *
+ * Must be nonempty and contain at most one action per index_key.
+ */
+message IndexL0InlineDelta {
+  repeated IndexDeltaAction actions = 1;
+}
+
+/* One logical transition for a single fragment within a delta layer.
+ *
+ * Carries the exact signed visible-row change so offset lookups and count
+ * maintenance can account for deltas without reading unaffected L2 leaves.
+ */
+message FragmentDeltaAction {
+  // Target fragment ID.
+  uint64 fragment_id = 1;
+
+  /* Exact signed visible-row change (after minus before, where an absent
+   * fragment counts as zero).
+   */
+  sint64 visible_rows_delta = 2;
+
+  /* Replaces the fragment's deletion descriptor on an existing live fragment,
+   * or clears the deletion descriptor when deletion_file is absent.
+   */
+  message ReplaceDeletionFile {
+    DeletionFile deletion_file = 1;
+  }
+
+  // Removes an existing live fragment.
+  message RemoveFragment {}
+
+  // Exactly one action variant must be set.
+  oneof action {
+    // Full DataFragment replacement or insertion.
+    DataFragment upsert_fragment = 3;
+    // Deletion-only update on an existing fragment.
+    ReplaceDeletionFile replace_deletion_file = 4;
+    // Removal of an existing fragment.
+    RemoveFragment remove_fragment = 5;
+  }
+}
+
+/* One logical transition for a single index segment within a delta layer.
+ *
+ * Keyed by the encoded index key `utf8(index_name) || 0x00 || uuid(16)`,
+ * where index_name is non-empty valid UTF-8 with no NUL bytes and uuid is 16
+ * non-nil bytes.
+ */
+message IndexDeltaAction {
+  // Encoded key: non-empty UTF-8 index name, a 0x00 byte, and 16-byte UUID.
+  bytes index_key = 1;
+
+  // Removes only the segment identified by index_key.
+  message RemoveIndex {}
+
+  // Exactly one action variant must be set.
+  oneof action {
+    // Full IndexMetadata for an inserted or updated segment.
+    IndexMetadata upsert_index_metadata = 2;
+    // Removal of the segment identified by index_key.
+    RemoveIndex remove_index = 3;
+  }
+}
+
+/* Deduplicated file-layout dictionary stored optionally once per fragment
+ * `.sst` pack (L2 fragment base packs and fragment delta packs).
+ *
+ * Most fragments in a table share identical field-ID lists, column-index lists,
+ * and file format versions. Factoring those tuples into this dictionary avoids
+ * repeating them on every DataFile inside every fragment leaf.
+ */
+message LayoutDictionary {
+  // Shapes indexed by zero-based layout_shape_id.
+  repeated LayoutShape shapes = 1;
+}
+
+// Reusable column-mapping and format-version signature shared by DataFiles.
+message LayoutShape {
+  // Ordered field IDs present in the file, matching DataFile.fields.
+  repeated int32 fields = 1;
+
+  // Top-level column indices matching DataFile.column_indices.
+  repeated int32 column_indices = 2;
+
+  // Major Lance file format version matching DataFile.file_major_version.
+  uint32 file_major_version = 3;
+
+  // Minor Lance file format version matching DataFile.file_minor_version.
+  uint32 file_minor_version = 4;
+}
+
+/* Leaf directory stored Zstandard-compressed inside fragment delta `.sst`
+ * packs. Entries are ordered in physical file order (leaf 0..leaf_count-1).
+ */
+message FragmentDeltaLeafDirectory {
+  repeated FragmentDeltaLeafEntry entries = 1;
+}
+
+// Metadata for one Arrow IPC leaf stream inside a fragment delta `.sst` pack.
+message FragmentDeltaLeafEntry {
+  // Byte offset of the Arrow IPC stream within the pack file.
+  uint64 offset = 1;
+
+  // Exact stored byte length of the Arrow IPC stream. Must be positive.
+  uint32 length = 2;
+
+  // Inclusive lowest fragment ID in this leaf.
+  uint64 min_fragment_id = 3;
+
+  // Inclusive highest fragment ID in this leaf.
+  uint64 max_fragment_id = 4;
+
+  // Signed net visible-row change summed across all actions in this leaf.
+  sint64 visible_rows_delta = 5;
+}
+
+/* Leaf directory stored Zstandard-compressed inside index base and index delta
+ * `.sst` packs. Entries are ordered in physical file order (leaf 0..leaf_count-1).
+ */
+message IndexLeafDirectory {
+  repeated IndexLeafEntry entries = 1;
+}
+
+// Metadata for one Arrow IPC leaf stream inside an index `.sst` pack.
+message IndexLeafEntry {
+  // Byte offset of the Arrow IPC stream within the pack file.
+  uint64 offset = 1;
+
+  // Exact stored byte length of the Arrow IPC stream. Must be positive.
+  uint32 length = 2;
+
+  // Inclusive lowest encoded index key in this leaf. Must be non-empty.
+  bytes min_key = 3;
+
+  // Inclusive highest encoded index key in this leaf. Must be non-empty.
+  bytes max_key = 4;
+}
+
+/* Transaction operation (`Transaction.compact_metadata = 117`) for layout-only
+ * metadata compaction of one LSM domain.
+ *
+ * Preserves the logical table snapshot and leaves the sibling domain
+ * untouched. Normal transactions treat a committed CompactMetadata as a
+ * logical no-op during conflict checking and rebasing.
+ */
+message CompactMetadata {
+  // Domain being compacted (must not be LSM_DOMAIN_UNSPECIFIED).
+  LsmDomain domain = 1;
+
+  /* Current materialized_seq of the target domain before this compaction.
+   * Excludes from_seq itself from the L0 flush.
+   */
+  uint64 from_seq = 2;
+
+  /* Last L0 sequence consumed by this compaction. Must satisfy
+   * `from_seq <= to_seq <= read_version < committed_version`, where
+   * `read_version` is the base snapshot this compaction read from and
+   * `committed_version` is the new version. Equal to `from_seq` when only
+   * merging L1 runs or folding L1 runs into L2 without flushing L0 entries.
+   */
+  uint64 to_seq = 3;
+}
