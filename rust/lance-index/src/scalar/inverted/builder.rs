@@ -2351,10 +2351,11 @@ impl InvertedIndexBuilder {
                         .map(|b| b as u64)
                         .or_else(|| doc_reader.file_size_bytes());
 
-                    if need_upload_sizes
-                        && token_size_known.is_none()
-                        && existing_token_set.is_none()
-                    {
+                    // Open the token file footer once up front when its size is
+                    // unknown so both local and remote strict budgets charge the
+                    // real dictionary size before starting Stage 1 or calling
+                    // `TokenSet::load` (reused in Fast Path 3 with no extra GET).
+                    if token_size_known.is_none() && existing_token_set.is_none() {
                         let reader = src_store.open_index_file(&token_src).await?;
                         token_size_known = reader.file_size_bytes();
                         preopened_token_reader = Some(reader);
@@ -2373,6 +2374,22 @@ impl InvertedIndexBuilder {
                         token_size_known =
                             token_size_known.or_else(|| sizes.get(&token_src).copied());
                         doc_size_known = doc_size_known.or_else(|| sizes.get(&doc_src).copied());
+                    }
+
+                    if existing_token_set.is_none()
+                        && let Some(actual_token_sz) = token_size_known
+                    {
+                        let actual_token_bytes =
+                            usize::try_from(actual_token_sz).unwrap_or(usize::MAX);
+                        let actual_token_writer_retained = match applied_write_buffer_bytes {
+                            Some(capped) => capped,
+                            None => (2usize.saturating_mul(8 << 20))
+                                .min(actual_token_bytes.saturating_mul(4).max(1 << 20)),
+                        };
+                        tokens_file_bytes = actual_token_bytes;
+                        token_phase_bytes = actual_token_bytes
+                            .saturating_mul(4)
+                            .saturating_add(actual_token_writer_retained);
                     }
 
                     // Use full source file sizes rather than proportional
@@ -2633,6 +2650,9 @@ impl InvertedIndexBuilder {
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
                             )));
                         }
+                        if !exclusive_mode && token_stage_peak > reserve_bytes {
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
                     }
                     let token_batch = spawn_cpu(move || {
                         tokens_arc.to_remapped_batch(&removed_token_ids, token_set_format)
@@ -2751,7 +2771,7 @@ impl InvertedIndexBuilder {
             let mut first_err: Option<Error> = None;
             while let Some(res) = stream.next().await {
                 match res {
-                    Ok((idx, part_id, PartitionRemapResult::Done(part_files))) => {
+                    Ok((idx, _, PartitionRemapResult::Done(part_files))) => {
                         completed[idx] = Some(part_files);
                     }
                     Ok((idx, part_id, PartitionRemapResult::NeedsExclusiveRetry)) => {

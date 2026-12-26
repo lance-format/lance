@@ -2033,14 +2033,20 @@ impl InvertedPartition {
             })
             .unwrap_or(usize::MAX);
         let write_queue_size = 1usize;
-        let compute_stream_pipeline = |chunk_b: usize, b_bytes: usize, b_rows: usize| -> usize {
-            let read_window = chunk_b.saturating_mul(2);
-            let max_batch_footprint = b_bytes
-                .saturating_add(b_rows.saturating_mul(64))
-                .saturating_mul(2);
-            let pipeline = max_batch_footprint.saturating_mul(write_queue_size + 2);
-            read_window.saturating_add(pipeline)
-        };
+        let compute_stream_pipeline =
+            |chunk_b: usize, b_bytes: usize, b_rows: usize, max_tok: usize| -> usize {
+                let chunk_tokens = self.tokens.len().min(max_tok);
+                let chunk_token_overhead = chunk_tokens
+                    .saturating_mul(posting_remap::STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES);
+                let read_window = chunk_b
+                    .saturating_mul(2)
+                    .saturating_add(chunk_token_overhead);
+                let max_batch_footprint = b_bytes
+                    .saturating_add(b_rows.saturating_mul(64))
+                    .saturating_mul(2);
+                let pipeline = max_batch_footprint.saturating_mul(write_queue_size + 2);
+                read_window.saturating_add(pipeline)
+            };
 
         // Pre-load strict memory admission: reject irreducible partitions
         // BEFORE reading `docs.lance` so even huge document sets cannot spike
@@ -2055,7 +2061,7 @@ impl InvertedPartition {
                 0
             };
             let min_pipeline = if can_stream {
-                compute_stream_pipeline(16 << 10, 32 << 10, 64)
+                compute_stream_pipeline(16 << 10, 32 << 10, 64, 256)
             } else {
                 0
             };
@@ -2173,13 +2179,15 @@ impl InvertedPartition {
                 )));
             }
             if !can_stream {
+                // `LegacyPerDoc` selects one token per chunk regardless of
+                // `read_chunk_target_bytes`; per-token decoded workspace is
+                // checked below before calling `into_builder`.
                 let non_stream_posting_peak = docs_resident_bytes
                     .saturating_add(removed_docs_bytes)
                     .saturating_add(tokens_resident_bytes)
                     .saturating_add(removed_tokens_bytes)
                     .saturating_add(writer_retained_bytes)
-                    .saturating_add(posting_upload_bound)
-                    .saturating_add(usize::try_from(read_chunk_target_bytes).unwrap_or(usize::MAX));
+                    .saturating_add(posting_upload_bound);
                 if non_stream_posting_peak > raw_budget {
                     return Err(Error::backpressure(format!(
                         "FTS filtered rewrite for partition {} posting write requires \
@@ -2204,26 +2212,43 @@ impl InvertedPartition {
                 .max(16 << 10);
             let mut batch_bytes = posting_batch_bytes.max(1);
             let mut batch_rows = posting_batch_rows.max(1);
-            let mut max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS;
+            let mut max_chunk_tokens =
+                POSTING_READ_MAX_CHUNK_TOKENS.min(self.tokens.len().max(256));
 
-            let mut pipeline_bytes =
-                compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+            let mut pipeline_bytes = compute_stream_pipeline(
+                target_chunk_bytes,
+                batch_bytes,
+                batch_rows,
+                max_chunk_tokens,
+            );
             if pipeline_bytes > budget {
                 while pipeline_bytes > budget && target_chunk_bytes > (16 << 10) {
                     target_chunk_bytes = (target_chunk_bytes / 2).max(16 << 10);
-                    pipeline_bytes =
-                        compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+                    pipeline_bytes = compute_stream_pipeline(
+                        target_chunk_bytes,
+                        batch_bytes,
+                        batch_rows,
+                        max_chunk_tokens,
+                    );
                 }
                 while pipeline_bytes > budget && batch_bytes > (32 << 10) {
                     batch_bytes = (batch_bytes / 2).max(32 << 10);
-                    pipeline_bytes =
-                        compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+                    pipeline_bytes = compute_stream_pipeline(
+                        target_chunk_bytes,
+                        batch_bytes,
+                        batch_rows,
+                        max_chunk_tokens,
+                    );
                 }
                 while pipeline_bytes > budget && max_chunk_tokens > 256 {
                     max_chunk_tokens = (max_chunk_tokens / 2).max(256);
                     batch_rows = (batch_rows / 2).max(64);
-                    pipeline_bytes =
-                        compute_stream_pipeline(target_chunk_bytes, batch_bytes, batch_rows);
+                    pipeline_bytes = compute_stream_pipeline(
+                        target_chunk_bytes,
+                        batch_bytes,
+                        batch_rows,
+                        max_chunk_tokens,
+                    );
                 }
             }
             if strict_memory_limit
@@ -2352,13 +2377,23 @@ impl InvertedPartition {
                     .await?;
                 for (token_id, posting_list) in chunk_postings {
                     if strict_memory_limit {
-                        let token_builder_peak = docs_resident_bytes
+                        let base_token_peak = docs_resident_bytes
                             .saturating_add(removed_docs_bytes)
                             .saturating_add(tokens_resident_bytes)
                             .saturating_add(removed_tokens_bytes)
                             .saturating_add(writer_retained_bytes)
                             .saturating_add(posting_upload_bound)
+                            .saturating_add(posting_list.deep_size_of())
                             .saturating_add(posting_list.estimated_builder_bytes());
+                        if base_token_peak.saturating_add(batch_builder.payload_bytes())
+                            > raw_budget
+                            && !batch_builder.is_empty()
+                        {
+                            let batch = batch_builder.finish()?;
+                            writer.write_record_batch(batch).await?;
+                        }
+                        let token_builder_peak =
+                            base_token_peak.saturating_add(batch_builder.payload_bytes());
                         if token_builder_peak > raw_budget {
                             return Err(Error::backpressure(format!(
                                 "FTS filtered rewrite for partition {} token {token_id} requires \

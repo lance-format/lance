@@ -2685,13 +2685,16 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
 
     // Close channel and join writer; primary writer error always takes
     // precedence over `NeedsExclusiveRetry` or producer send failures.
+    // Await by mutable reference while `AbortOnDrop` retains ownership so
+    // cancellation during `writer.finish()` still aborts the writer task.
     drop(tx);
     let writer_res = writer_handle
         .0
-        .take()
+        .as_mut()
         .expect("writer handle must be joined once")
         .await
         .map_err(|err| Error::internal(format!("FTS remap posting writer task panicked: {err}")))?;
+    writer_handle.0 = None;
 
     match (produce_res, writer_res) {
         (_, Err(writer_err)) => Err(writer_err),
