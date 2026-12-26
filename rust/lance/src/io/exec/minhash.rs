@@ -49,7 +49,11 @@ use super::knn::KNN_INDEX_SCHEMA;
 use super::utils::{IndexMetrics, PreFilterMasks, build_prefilter};
 use crate::Dataset;
 use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
-use crate::index::{loading::DatasetIndexInternalExt, segment::validate_segment_params_compatible};
+use crate::index::{
+    loading::DatasetIndexInternalExt,
+    segment::validate_segment_params_compatible,
+    segment_coverage::{SegmentCoverage, SegmentRowDomain},
+};
 
 async fn open_minhash_segment(
     dataset: &Dataset,
@@ -244,11 +248,17 @@ impl ExecutionPlan for MinHashSearchExec {
             // The prefilter and the output are in the row-id domain, which on a
             // stable-row-id dataset differs from the row addresses an index
             // stores, so each segment translates its candidates before
-            // filtering them.
+            // filtering them. The prefilter covers the union of all segments,
+            // so this is also where a segment drops its entries for rows
+            // another segment answers for by now.
+            let coverage = resolve_segment_coverage(&dataset, &indices, &segments).await?;
             let row_addr_to_row_ids =
-                try_join_all(indices.iter().zip(segments.iter()).map(|(index, segment)| {
-                    segment_row_addr_to_row_id(&dataset, index.as_ref(), segment)
-                }))
+                try_join_all(indices.iter().zip(segments.iter()).enumerate().map(
+                    |(position, (index, segment))| {
+                        let coverage = coverage.as_ref().map(|coverage| (coverage, position));
+                        segment_row_addr_to_row_id(&dataset, index.as_ref(), segment, coverage)
+                    },
+                ))
                 .await?;
             let Some(first_index) = indices.first() else {
                 return empty();
@@ -353,15 +363,57 @@ fn rank_order() -> LexOrdering {
     .into()
 }
 
-/// The translation from `segment`'s stored row addresses to row ids, or
-/// `None` when the two coincide (no stable row ids).
+/// Whether `index` stores row addresses that differ from the table's row ids.
+fn stores_translated_row_addrs(dataset: &Dataset, index: &dyn ScalarIndex) -> bool {
+    index.results_are_row_addresses() && dataset.manifest.uses_stable_row_ids()
+}
+
+/// The coverage that limits the segments whose stored identifiers are already
+/// row ids, or `None` when there is nothing to limit.
+///
+/// An in-place column rewrite takes a fragment out of a segment's coverage and
+/// leaves the segment's old entries behind. Once another segment covers that
+/// fragment, those entries name live rows with their previous text.
+async fn resolve_segment_coverage(
+    dataset: &Dataset,
+    indices: &[Arc<dyn ScalarIndex>],
+    segments: &[IndexMetadata],
+) -> Result<Option<SegmentCoverage>> {
+    // Translating a segment's addresses already limits them to its fragments.
+    if indices
+        .iter()
+        .all(|index| stores_translated_row_addrs(dataset, index.as_ref()))
+    {
+        return Ok(None);
+    }
+    // Without stable row ids a row id is the row's address.
+    let row_domain = if dataset.manifest.uses_stable_row_ids() {
+        SegmentRowDomain::RowId
+    } else {
+        SegmentRowDomain::RowAddress
+    };
+    let segments = segments.iter().collect::<Vec<_>>();
+    SegmentCoverage::resolve(dataset, &segments, row_domain).await
+}
+
+/// The translation from `segment`'s stored row identifiers to the row ids it
+/// may report, or `None` when it may report all of them unchanged.
+///
+/// `coverage` holds the coverage of all segments and the position of `segment`
+/// in it.
 async fn segment_row_addr_to_row_id(
     dataset: &Dataset,
     index: &dyn ScalarIndex,
     segment: &IndexMetadata,
+    coverage: Option<(&SegmentCoverage, usize)>,
 ) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !index.results_are_row_addresses() || !dataset.manifest.uses_stable_row_ids() {
-        return Ok(None);
+    if !stores_translated_row_addrs(dataset, index) {
+        let Some((coverage, position)) = coverage else {
+            return Ok(None);
+        };
+        let allowed = coverage.allowed_row_mask(position).await?;
+        let lookup = move |row_id: u64| allowed.selected(row_id).then_some(row_id);
+        return Ok(Some(Arc::new(lookup)));
     }
     let fragment_ids = match &segment.fragment_bitmap {
         Some(fragment_bitmap) => fragment_bitmap.iter().collect::<Vec<_>>(),
@@ -611,6 +663,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use lance_core::{Error, ROW_ID};
     use lance_index::IndexType;
+    use lance_index::optimize::OptimizeOptions;
     use lance_index::scalar::inverted::query::MatchQuery;
     use lance_index::scalar::minhash_lsh::MinHashQuery;
     use lance_index::scalar::{BuiltinIndexType, FullTextSearchQuery, ScalarIndexParams};
@@ -618,7 +671,10 @@ mod tests {
     use rstest::rstest;
 
     use crate::dataset::scanner::Scanner;
-    use crate::dataset::{UpdateBuilder, WriteMode, WriteParams};
+    use crate::dataset::{
+        MergeInsertBuilder, MergeInsertWriteMode, UpdateBuilder, WhenMatched, WhenNotMatched,
+        WriteMode, WriteParams,
+    };
     use crate::index::DatasetIndexExt;
     use crate::{Dataset, Result};
 
@@ -963,6 +1019,78 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(found, vec![(1, 0.0), (2, 0.0)]);
+    }
+
+    /// Rewriting the text column in place keeps the row's address and takes its
+    /// fragment out of the first segment's coverage, but that segment's files
+    /// keep the old signature. Once a second segment covers the fragment, only
+    /// the new text may match.
+    #[rstest]
+    #[tokio::test]
+    async fn test_minhash_search_drops_rows_rewritten_in_place(
+        #[values(false, true)] stable_row_ids: bool,
+    ) {
+        const OLD: &str = "completely unrelated sentence about columnar storage in lance files";
+        let records = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3]),
+            ("text", Utf8, [OLD, NEAR, BASE, NEAR]),
+            ("other", Int32, [0, 0, 0, 0])
+        )
+        .unwrap();
+        let schema = records.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(records)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::MinHashLsh)
+            .with_params(&serde_json::json!({"num_hashes": 64, "num_bands": 16}));
+        dataset
+            .create_index(&["text"], IndexType::MinHashLsh, None, &params, true)
+            .await
+            .unwrap();
+        assert_eq!(ids(&dataset, OLD, 4, |_| {}).await, vec![0]);
+
+        let source =
+            arrow_array::record_batch!(("id", Int32, [0]), ("text", Utf8, [BASE])).unwrap();
+        let (dataset, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_owned()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteColumns)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await
+            .unwrap();
+        let mut dataset = dataset.as_ref().clone();
+        assert_eq!(
+            dataset
+                .fragments()
+                .iter()
+                .map(|fragment| fragment.id)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "the rewrite patches fragment 0 in place"
+        );
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        let explained = plan(&dataset, |_| {}).await;
+        assert!(explained.contains("segments=2"), "{explained}");
+        assert!(!explained.contains("MinHashFlatSearch"), "{explained}");
+
+        assert_eq!(ids(&dataset, OLD, 4, |_| {}).await, Vec::<i32>::new());
+        let mut found = ids(&dataset, BASE, 2, |_| {}).await;
+        found.sort_unstable();
+        assert_eq!(found, vec![0, 2]);
     }
 
     #[tokio::test]
