@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
 #![allow(clippy::print_stdout)]
 
 //! Experiment: write N GiB of fixed-size buffers through the real `LocalWriter`.
