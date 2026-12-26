@@ -388,6 +388,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // on the hit path.
         let late_ids = !phrase && !prunable;
         let last_late_follower = late_ids.then_some(num_phys - 1);
+        // With a later follower, both columns of the first pair hold
+        // offsets. Two-term AND instead reads the last follower's TF here.
+        #[cfg(target_arch = "x86_64")]
+        let batch_first = late_ids && num_phys >= 3 && super::intersection::packed_pair_available();
+        #[cfg(all(test, target_arch = "x86_64"))]
+        let batch_first = batch_first && !self.portable_merge_kernels;
 
         // (c) Filter the candidates by one physical follower at a time. A
         // follower block is decoded only when a candidate that can still
@@ -679,8 +685,43 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 // sum up to `delta_pos`; hits arrive in posting order.
                 let (mut block_deltas, mut delta_pos, mut delta_sum) = (0u64, 0usize, 0u64);
                 let seg_out_start = out;
+                #[allow(unused_mut)]
+                let mut first = i;
+                // Only the first pair can write the intersection directly
+                // without compacting previous columns. Keep seeks for short
+                // segments and sparse candidates in a long follower block.
+                #[cfg(target_arch = "x86_64")]
+                if batch_first
+                    && borrowed_lead
+                    && seg_len >= 8
+                    && fpos + 4 <= len_b
+                    && seg_len * 4 >= len_b - fpos
+                {
+                    debug_assert!(pack_ids && !has_pruned && lead_freqs_ptr.is_none());
+                    #[cfg(test)]
+                    {
+                        self.and_window_stats.wide_packed_segments += 1;
+                    }
+                    let (left, right) = st.freq.split_at_mut(cap);
+                    // SAFETY: batch_first requires AVX2. Both ranges are in
+                    // distinct decoded blocks that stay live through the call.
+                    let (used_a, used_b, hits) = unsafe {
+                        super::intersection::intersect_first_pair(
+                            std::slice::from_raw_parts(lead_docs_ptr.add(i), seg_len),
+                            std::slice::from_raw_parts(docs_b.add(fpos), len_b - fpos),
+                            (lead_lo + i) as u32,
+                            pack_follower_index(fb, shift, list.block_mask(), fpos, num_blocks),
+                            &mut st.docs[out..],
+                            &mut left[out..],
+                            &mut right[out..cap],
+                        )
+                    };
+                    first += used_a;
+                    fpos += used_b;
+                    out += hits;
+                }
                 #[allow(clippy::needless_range_loop)]
-                for x in i..i_end {
+                for x in first..i_end {
                     if has_pruned && pruned[x] {
                         continue;
                     }

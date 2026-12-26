@@ -22,6 +22,8 @@ struct WideRun {
     fit_windows: usize,
     blocks_skipped: usize,
     lead_freq_decodes: usize,
+    #[cfg(target_arch = "x86_64")]
+    packed_segments: usize,
     pairwise_windows: usize,
 }
 
@@ -59,6 +61,8 @@ fn run_wide_path<S: Scorer>(
         fit_windows: stats.wide_fit_windows,
         blocks_skipped: stats.wide_blocks_skipped,
         lead_freq_decodes: stats.wide_lead_freq_decodes,
+        #[cfg(target_arch = "x86_64")]
+        packed_segments: stats.wide_packed_segments,
         pairwise_windows: stats.pairwise_intersections,
     }
 }
@@ -2732,4 +2736,64 @@ fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
         nine_run.windows >= 2,
         "9-clause test must execute across multiple wide windows: {nine_run:?}"
     );
+}
+
+/// Only doc 10 survives the first follower block. The next block
+/// matches part of a four-document tile, then has just three docs
+/// left. Resume from that tail with the earlier columns compacted.
+/// Vary TF and repeat the lead so incorrect offsets affect the rows.
+#[test]
+fn wide_window_preserves_first_pair_offsets_across_blocks() {
+    let docs = unit_length_docs(1000);
+    for block in [LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE] {
+        let lead = (1..=8)
+            .map(|i| (i * 10, i))
+            .chain((1..=8).map(|i| (400 + i * 10, i)))
+            .collect::<Vec<_>>();
+        let mut copy = lead.clone();
+        copy.push((500, 1));
+        let follower = (0u32..)
+            .filter(|&doc| doc == 10 || !doc.is_multiple_of(10))
+            .take(block)
+            .chain([401, 411, 420, 425, 430, 440, 480])
+            .map(|doc| (doc, 1 + doc % 7))
+            .collect::<Vec<_>>();
+        let dense = (0..900).map(|doc| (doc, 1 + doc % 11)).collect::<Vec<_>>();
+        for columns in [
+            vec![&lead, &follower, &dense],
+            vec![&lead, &copy, &follower],
+            vec![&lead, &copy, &follower, &dense],
+        ] {
+            let build = || {
+                let mut postings = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| wide_clause(i as u32, 1.0, col, block, docs.len()))
+                    .collect::<Vec<_>>();
+                postings.push(shared_clause(
+                    0,
+                    columns.len() as u32,
+                    &postings[0].list,
+                    docs.len(),
+                ));
+                postings
+            };
+            let run = assert_wide_paths_agree(
+                &build,
+                &docs,
+                &|| UnitScorer,
+                &FtsSearchParams::default().with_limit(None),
+            );
+            assert!(run.windows > 0);
+            #[cfg(target_arch = "x86_64")]
+            if super::super::intersection::packed_pair_available() {
+                assert!(run.packed_segments > 0);
+            }
+            assert_eq!(
+                run.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                [10, 420, 430, 440, 480]
+            );
+            assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &wide_params(1));
+        }
+    }
 }
