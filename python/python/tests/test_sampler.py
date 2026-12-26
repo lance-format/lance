@@ -2564,8 +2564,14 @@ def test_saved_search_streaming_laziness(tmp_path, monkeypatch):
     )
 
     # Opaque closure and callable instance overrides are never bypassed,
-    # including explicit computed dict projections against saved list columns.
-    closure_ds = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    # keeping non-conflicting overrides intact and preserving the underlying
+    # scanner's conflict error when default_scan_options also has columns.
+    non_conflict_opts = {
+        "nearest": query,
+        "with_row_id": 1,
+        "with_row_address": 1,
+    }
+    closure_ds = lance.dataset(tmp_path, default_scan_options=dict(non_conflict_opts))
     orig_scanner = closure_ds.scanner
     closure_calls = []
 
@@ -2582,7 +2588,7 @@ def test_saved_search_streaming_laziness(tmp_path, monkeypatch):
         )
     ]
     assert len(closure_calls) == 2
-    assert closure_ds._default_scan_options == sub_dict_opts
+    assert closure_ds._default_scan_options == non_conflict_opts
     assert (
         pa.Table.from_batches(closure_batches)
         .sort_by("_distance")
@@ -2598,7 +2604,7 @@ def test_saved_search_streaming_laziness(tmp_path, monkeypatch):
             self.calls.append(kwargs)
             return lance.LanceDataset.scanner(self.target, *args, **kwargs)
 
-    callable_ds = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    callable_ds = lance.dataset(tmp_path, default_scan_options=dict(non_conflict_opts))
     callable_override = _CallableOverride(callable_ds)
     callable_ds.scanner = callable_override
     callable_batches = [
@@ -2609,7 +2615,7 @@ def test_saved_search_streaming_laziness(tmp_path, monkeypatch):
         )
     ]
     assert len(callable_override.calls) == 2
-    assert callable_ds._default_scan_options == sub_dict_opts
+    assert callable_ds._default_scan_options == non_conflict_opts
     assert (
         pa.Table.from_batches(callable_batches)
         .sort_by("_distance")
@@ -2986,6 +2992,688 @@ def test_saved_search_streaming_randomize(tmp_path):
     assert [b["id"].to_pylist() for b in rank0_a] != [[i] for i in range(0, 530, 2)]
     all_many = pa.Table.from_batches(rank0_a + rank1_a).sort_by("id")
     assert all_many.equals(many_rows)
+
+
+@pytest.mark.parametrize("data_storage_version", ["2.2", "2.0"])
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+def test_saved_fts_narrow_scan_bounds_payload_memory(
+    tmp_path, data_storage_version, enable_stable_row_ids
+):
+    n_rows = 2000
+    payload_bytes = 4096
+    batch_size = 32
+    data = pa.table(
+        {
+            "id": pa.array(range(n_rows), type=pa.int64()),
+            "text": pa.array([f"hello world token {i}" for i in range(n_rows)]),
+            "payload": pa.array(
+                [b"p" * payload_bytes for _ in range(n_rows)], type=pa.binary()
+            ),
+        }
+    )
+    ds = lance.write_dataset(
+        data,
+        tmp_path,
+        data_storage_version=data_storage_version,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    ds.create_scalar_index("text", index_type="INVERTED")
+    view = lance.dataset(tmp_path, default_scan_options={"full_text_query": "hello"})
+
+    # Confirm the native FTS scanner still emits all hits in one giant batch
+    # while the narrow ID/score scan skips LanceRead completely.
+    full_first_batch = next(
+        view.scanner(batch_size=batch_size, scan_in_order=True).to_batches()
+    )
+    assert full_first_batch.num_rows == n_rows
+    full_bytes = full_first_batch.get_total_buffer_size()
+    del full_first_batch
+
+    narrow_scanner = view.scanner(
+        columns=["_score"],
+        batch_size=batch_size,
+        scan_in_order=True,
+        include_deleted_rows=False,
+        with_row_id=True,
+    )
+    assert "LanceRead:" not in narrow_scanner.explain_plan(verbose=False)
+    narrow_table = narrow_scanner.to_table()
+    assert narrow_table.num_rows == n_rows
+    narrow_bytes = narrow_table.get_total_buffer_size()
+    del narrow_table
+
+    expected = view.to_table(columns=["id", "text", "payload"])
+    all_batches = []
+    max_batch_bytes = 0
+    for rank in range(2):
+        for batch in ShardedBatchSampler(rank, 2)(
+            view, columns=["id", "text", "payload"], batch_size=batch_size
+        ):
+            max_batch_bytes = max(max_batch_bytes, batch.get_total_buffer_size())
+            all_batches.append(batch)
+
+    assert narrow_bytes + max_batch_bytes < full_bytes * 0.10
+    combined = pa.Table.from_batches(all_batches)
+    assert combined.num_rows == n_rows
+    assert combined.schema.names == expected.schema.names
+    assert combined.sort_by([("id", "ascending")]).equals(
+        expected.sort_by([("id", "ascending")])
+    )
+
+
+def test_saved_search_narrow_projections_and_alias_collisions(tmp_path):
+    n_rows = 40
+    data = pa.table(
+        {
+            "id": pa.array(range(n_rows), type=pa.int64()),
+            "text": pa.array([f"hello alpha item {i}" for i in range(n_rows)]),
+            "payload": pa.array([f"pay-{i}".encode() for i in range(n_rows)]),
+            "s": pa.StructArray.from_arrays(
+                [
+                    pa.array(range(n_rows)),
+                    pa.StructArray.from_arrays(
+                        [pa.array([i * 10 for i in range(n_rows)])], ["c"]
+                    ),
+                ],
+                ["b", "sub"],
+            ),
+            "a`b": pa.array([i + 100 for i in range(n_rows)]),
+        },
+        metadata={b"custom_meta": b"v1"},
+    )
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=10)
+    ds.create_scalar_index("text", index_type="INVERTED")
+    view = lance.dataset(tmp_path, default_scan_options={"full_text_query": "hello"})
+
+    cases = [
+        {"x": "id * 2", "sc": "_score * 10"},
+        {"mix": "id + _score", "payload": "payload"},
+        {"_rowid": "_score * 10", "x": "id"},
+        {"_rowid": "id * 10", "x": "id"},
+        {"_score": "_score * 10", "x": "id"},
+        {"_score": "id * 2", "x": "id"},
+        ["s.b", "s.sub.c"],
+        ["a`b"],
+        ["`a``b`"],
+        {"s.sub.c": "`s`.`sub`.`c`", "x": "id"},
+    ]
+    for cols in cases:
+        expected = view.to_table(columns=cols)
+        batches = [
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(view, columns=cols, batch_size=7)
+        ]
+        got = pa.Table.from_batches(batches)
+        assert got.schema.names == expected.schema.names, f"cols={cols}"
+        assert got.schema.metadata == expected.schema.metadata, f"cols={cols}"
+        sort_col = "x" if "x" in got.schema.names else got.schema.names[0]
+        if sort_col in ("_score", "_rowid") and isinstance(cols, dict):
+            sort_keys = [(c, "ascending") for c in got.schema.names]
+        else:
+            sort_keys = [(sort_col, "ascending")]
+        assert got.sort_by(sort_keys).equals(expected.sort_by(sort_keys)), (
+            f"cols={cols}"
+        )
+
+
+def test_saved_search_narrow_multi_query_and_flags(tmp_path):
+    from lance.dataset import ColumnOrdering
+
+    n_rows = 30
+    data = pa.table(
+        {
+            "id": pa.array(range(n_rows), type=pa.int64()),
+            "text": pa.array([f"hello item {i}" for i in range(n_rows)]),
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(np.arange(n_rows * 4, dtype=np.float32)), 4
+            ),
+        }
+    )
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=8)
+    ds.create_scalar_index("text", index_type="INVERTED")
+
+    # Multi-query nearest produces duplicate _rowid values across query_index 0 and 1.
+    q = np.array([[0, 1, 2, 3], [0, 1, 2, 3]], dtype=np.float32)
+    for disable_auto in (False, True):
+        for cols in (["id"], ["id", "_distance"]):
+            view = lance.dataset(
+                tmp_path,
+                default_scan_options={
+                    "nearest": {"column": "vec", "q": q, "k": 5},
+                    "disable_scoring_autoprojection": disable_auto,
+                },
+            )
+            expected = view.to_table(columns=cols)
+            batches = [
+                b
+                for rank in range(2)
+                for b in ShardedBatchSampler(rank, 2)(view, columns=cols, batch_size=3)
+            ]
+            got = pa.Table.from_batches(batches)
+            assert got.schema.names == expected.schema.names
+            assert got.num_rows == 10
+            assert got.sort_by(
+                [("query_index", "ascending"), ("id", "ascending")]
+            ).equals(
+                expected.sort_by([("query_index", "ascending"), ("id", "ascending")])
+            )
+
+    # Saved filter, offset, limit, order_by, row flags, and empty hit set.
+    fts_opts = {
+        "full_text_query": "hello",
+        "filter": "id < 20",
+        "offset": 3,
+        "limit": 10,
+        "order_by": [ColumnOrdering("id", ascending=False)],
+        "with_row_id": True,
+        "with_row_address": True,
+    }
+    fts_view = lance.dataset(tmp_path, default_scan_options=fts_opts)
+    for with_row_id in (None, False, True):
+        expected = fts_view.to_table(columns=["id"], with_row_id=with_row_id)
+        batches = [
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(
+                fts_view, columns=["id"], batch_size=3, with_row_id=with_row_id
+            )
+        ]
+        got = pa.Table.from_batches(batches)
+        assert got.schema.names == expected.schema.names
+        assert got.equals(expected) or got.sort_by([("id", "descending")]).equals(
+            expected.sort_by([("id", "descending")])
+        )
+
+    empty_view = lance.dataset(
+        tmp_path, default_scan_options={"full_text_query": "nomatchtokenxyz"}
+    )
+    assert (
+        list(ShardedBatchSampler(0, 2)(empty_view, columns=["id"], batch_size=4)) == []
+    )
+
+    zero_col_view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "full_text_query": "hello",
+            "disable_scoring_autoprojection": True,
+        },
+    )
+    zc_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(zero_col_view, columns=[], batch_size=7)
+    ]
+    assert all(b.num_columns == 0 for b in zc_batches)
+    assert sum(b.num_rows for b in zc_batches) == n_rows
+
+    # Literal float32 _score column must still resolve to computed FTS _score.
+    lit_path = tmp_path / "lit_score"
+    lit_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["hello a", "hello b", "hello c"],
+                "_score": pa.array([100.0, 200.0, 300.0], type=pa.float32()),
+            }
+        ),
+        lit_path,
+    )
+    lit_ds.create_scalar_index("text", index_type="INVERTED")
+    lit_view = lance.dataset(
+        lit_path, default_scan_options={"full_text_query": "hello"}
+    )
+    lit_expected = lit_view.to_table(columns={"sc": "_score * 10", "id": "id"})
+    lit_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            lit_view, columns={"sc": "_score * 10", "id": "id"}, batch_size=2
+        )
+    )
+    assert lit_got.sort_by([("id", "ascending")]).equals(
+        lit_expected.sort_by([("id", "ascending")])
+    )
+
+
+def test_saved_search_narrow_full_permutation_and_snapshot_pinning(tmp_path):
+    n_rows = 600
+    data = pa.table(
+        {
+            "id": pa.array(range(n_rows), type=pa.int64()),
+            "text": pa.array([f"hello doc {i}" for i in range(n_rows)]),
+        }
+    )
+    ds = lance.write_dataset(data, tmp_path, enable_stable_row_ids=True)
+    ds.create_scalar_index("text", index_type="INVERTED")
+    view = lance.dataset(tmp_path, default_scan_options={"full_text_query": "hello"})
+
+    # With 600 hits, batch_size=1, and 2 ranks (300 batches/rank > 256), the
+    # narrow-scan path restores exact full-shard permutation matching _batch_starts.
+    full_ids = view.to_table(columns=["id"])["id"].to_pylist()
+    sampler = ShardedBatchSampler(0, 2, randomize=True, seed=13)
+    sampler.set_epoch(2)
+    got_ids = [
+        b["id"].to_pylist()[0] for b in sampler(view, columns=["id"], batch_size=1)
+    ]
+    expected_ids = [full_ids[start] for start in sampler._batch_starts(n_rows, 1)]
+    assert len(got_ids) == 300
+    assert got_ids == expected_ids
+
+    # Concurrent update() after iteration starts must not affect later batches.
+    it = iter(ShardedBatchSampler(0, 2)(view, columns=["id"], batch_size=10))
+    first = next(it)
+    ds.update({"id": "id + 10000"})
+    rest = list(it)
+    all_ids = [x for b in [first, *rest] for x in b["id"].to_pylist()]
+    assert all(0 <= x < n_rows for x in all_ids)
+    assert len(all_ids) == n_rows // 2
+
+
+def test_saved_search_narrow_quoted_scores_blobs_query_index_and_case_when(tmp_path):
+    # 1. Quoted `_score` / `_distance` alongside literal float32 columns must
+    # return computed search values (not stored 100.0) without LanceRead on FTS.
+    lit_path = tmp_path / "quoted_scores"
+    lit_tbl = pa.table(
+        {
+            "id": [0, 1, 2],
+            "text": ["hello a", "hello b", "hello c"],
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(np.arange(12, dtype=np.float32)), 4
+            ),
+            "_score": pa.array([100.0, 200.0, 300.0], type=pa.float32()),
+            "_distance": pa.array([100.0, 200.0, 300.0], type=pa.float32()),
+        }
+    )
+    lit_ds = lance.write_dataset(lit_tbl, lit_path)
+    lit_ds.create_scalar_index("text", index_type="INVERTED")
+
+    fts_lit = lance.dataset(lit_path, default_scan_options={"full_text_query": "hello"})
+    q_score_exp = fts_lit.to_table(columns=["id", "`_score`"])
+    q_score_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            fts_lit, columns=["id", "`_score`"], batch_size=2
+        )
+    )
+    assert "LanceRead:" not in fts_lit.scanner(
+        columns=["`_score`"], with_row_id=True, include_deleted_rows=False
+    ).explain_plan(verbose=False)
+    assert q_score_got.schema.names == q_score_exp.schema.names
+    assert all(v < 1.0 for v in q_score_got.column("`_score`").to_pylist())
+    assert q_score_got.sort_by([("id", "ascending")]).equals(
+        q_score_exp.sort_by([("id", "ascending")])
+    )
+
+    nn_lit = lance.dataset(
+        lit_path,
+        default_scan_options={"nearest": {"column": "vec", "q": [0, 1, 2, 3], "k": 3}},
+    )
+    q_dist_exp = nn_lit.to_table(columns=["id", "`_distance`"])
+    q_dist_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            nn_lit, columns=["id", "`_distance`"], batch_size=2
+        )
+    )
+    assert q_dist_got.schema.names == q_dist_exp.schema.names
+    assert q_dist_got.sort_by([("id", "ascending")]).equals(
+        q_dist_exp.sort_by([("id", "ascending")])
+    )
+
+    # 2. blob_handling="all_binary" falls back cleanly when take_row_ids returns
+    # blob descriptors instead of materialized large_binary bytes.
+    blob_path = tmp_path / "blobs"
+    blob_schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("text", pa.string()),
+            pa.field(
+                "blob", pa.large_binary(), metadata={"lance-encoding:blob": "true"}
+            ),
+        ]
+    )
+    blob_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["hello a", "hello b", "hello c"],
+                "blob": [b"aaa", b"bbb", b"ccc"],
+            },
+            schema=blob_schema,
+        ),
+        blob_path,
+    )
+    blob_ds.create_scalar_index("text", index_type="INVERTED")
+    blob_view = lance.dataset(
+        blob_path,
+        default_scan_options={
+            "full_text_query": "hello",
+            "blob_handling": "all_binary",
+        },
+    )
+    blob_exp = blob_view.to_table(columns=["id", "blob"])
+    blob_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            blob_view, columns=["id", "blob"], batch_size=2
+        )
+    )
+    assert pa.types.is_large_binary(blob_got.schema.field("blob").type)
+    assert blob_got.sort_by([("id", "ascending")]).equals(
+        blob_exp.sort_by([("id", "ascending")])
+    )
+
+    # 3. Physical int32 query_index on indexed FTS stays on the narrow path,
+    # bounds yielded batch payload bytes, and keeps full-shard permutation.
+    qi_path = tmp_path / "phys_query_index"
+    n_rows = 520
+    payload_bytes = 4096
+    qi_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(n_rows), type=pa.int64()),
+                "text": pa.array([f"hello token {i}" for i in range(n_rows)]),
+                "query_index": pa.array(range(n_rows), type=pa.int32()),
+                "payload": pa.array(
+                    [b"q" * payload_bytes for _ in range(n_rows)], type=pa.binary()
+                ),
+            }
+        ),
+        qi_path,
+    )
+    qi_ds.create_scalar_index("text", index_type="INVERTED")
+    qi_view = lance.dataset(qi_path, default_scan_options={"full_text_query": "hello"})
+    assert "LanceRead:" not in qi_view.scanner(
+        columns=["_score"], with_row_id=True, include_deleted_rows=False
+    ).explain_plan(verbose=False)
+    full_bytes = next(
+        qi_view.scanner(batch_size=16, scan_in_order=True).to_batches()
+    ).get_total_buffer_size()
+    max_batch_bytes = 0
+    qi_batches = []
+    for rank in range(2):
+        for batch in ShardedBatchSampler(rank, 2)(qi_view, batch_size=16):
+            max_batch_bytes = max(max_batch_bytes, batch.get_total_buffer_size())
+            qi_batches.append(batch)
+    assert max_batch_bytes < full_bytes * 0.15
+    qi_got = pa.Table.from_batches(qi_batches)
+    qi_exp = qi_view.to_table()
+    assert qi_got.sort_by([("id", "ascending")]).equals(
+        qi_exp.sort_by([("id", "ascending")])
+    )
+
+    qi_ids_order = qi_exp["id"].to_pylist()
+    perm_sampler = ShardedBatchSampler(0, 2, randomize=True, seed=5)
+    perm_sampler.set_epoch(1)
+    perm_ids = [
+        b["id"].to_pylist()[0]
+        for b in perm_sampler(qi_view, columns=["id"], batch_size=1)
+    ]
+    assert perm_ids == [
+        qi_ids_order[st] for st in perm_sampler._batch_starts(n_rows, 1)
+    ]
+
+    # 4. Mixed SQL CASE WHEN expression combining _score and payload matches scan.
+    case_cols = {
+        "picked": "CASE WHEN _score > 0 THEN payload ELSE NULL END",
+        "id": "id",
+    }
+    case_exp = qi_view.to_table(columns=case_cols)
+    case_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(qi_view, columns=case_cols, batch_size=16)
+    )
+    assert case_got.schema.names == case_exp.schema.names
+    assert case_got.sort_by([("id", "ascending")]).equals(
+        case_exp.sort_by([("id", "ascending")])
+    )
+
+    # 5. Physical binary `_distance` column on indexed FTS stays out of the
+    # narrow scan and matches to_table().
+    dist_path = tmp_path / "fts_phys_distance"
+    dist_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["hello a", "hello b", "hello c"],
+                "_distance": [b"d0", b"d1", b"d2"],
+            }
+        ),
+        dist_path,
+    )
+    dist_ds.create_scalar_index("text", index_type="INVERTED")
+    dist_view = lance.dataset(
+        dist_path, default_scan_options={"full_text_query": "hello"}
+    )
+    assert "LanceRead:" not in dist_view.scanner(
+        columns=["_score"], with_row_id=True, include_deleted_rows=False
+    ).explain_plan(verbose=False)
+    dist_exp = dist_view.to_table()
+    dist_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(dist_view, batch_size=2)
+    )
+    assert dist_got.schema.names == dist_exp.schema.names
+    assert dist_got.sort_by([("id", "ascending")]).equals(
+        dist_exp.sort_by([("id", "ascending")])
+    )
+
+    # 6. Physical column literally named "`_score`" stays in take_names while
+    # auto-projected computed `_score` retains its search score value.
+    bt_path = tmp_path / "fts_backtick_score"
+    bt_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["hello a", "hello b", "hello c"],
+                "`_score`": pa.array([200.0, 201.0, 202.0], type=pa.float32()),
+            }
+        ),
+        bt_path,
+    )
+    bt_ds.create_scalar_index("text", index_type="INVERTED")
+    bt_view = lance.dataset(bt_path, default_scan_options={"full_text_query": "hello"})
+    bt_def_exp = bt_view.to_table()
+    bt_def_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(bt_view, batch_size=2)
+    )
+    assert bt_def_got.schema.names == bt_def_exp.schema.names
+    assert all(v < 1.0 for v in bt_def_got.column("_score").to_pylist())
+    assert sorted(bt_def_got.column("`_score`").to_pylist()) == [200.0, 201.0, 202.0]
+    assert bt_def_got.sort_by([("id", "ascending")]).equals(
+        bt_def_exp.sort_by([("id", "ascending")])
+    )
+    for bt_cols in (["id", "`_score`"], ["id", "_score"]):
+        bt_exp = bt_view.to_table(columns=bt_cols)
+        bt_got = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(
+                bt_view, columns=bt_cols, batch_size=2
+            )
+        )
+        assert bt_got.schema.names == bt_exp.schema.names
+        assert bt_got.sort_by([("id", "ascending")]).equals(
+            bt_exp.sort_by([("id", "ascending")])
+        )
+
+    # 7. Physical `_score` + 4 KiB binary `raw_score` keeps dict projection
+    # `{"raw": "raw_score", "id": "id"}` bounded off the narrow scan while
+    # `{"s": "(_score + 1)", "id": "id"}` still evaluates computed `_score`.
+    raw_path = tmp_path / "fts_raw_score"
+    raw_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(n_rows), type=pa.int64()),
+                "text": pa.array([f"hello token {i}" for i in range(n_rows)]),
+                "_score": pa.array(
+                    [100.0 + i for i in range(n_rows)], type=pa.float32()
+                ),
+                "raw_score": pa.array(
+                    [b"r" * payload_bytes for _ in range(n_rows)], type=pa.binary()
+                ),
+            }
+        ),
+        raw_path,
+    )
+    raw_ds.create_scalar_index("text", index_type="INVERTED")
+    raw_view = lance.dataset(
+        raw_path, default_scan_options={"full_text_query": "hello"}
+    )
+    raw_cols = {"raw": "raw_score", "id": "id"}
+    raw_full_bytes = next(
+        raw_view.scanner(
+            columns=raw_cols, batch_size=16, scan_in_order=True
+        ).to_batches()
+    ).get_total_buffer_size()
+    raw_plan = ShardedBatchSampler(0, 2)._plan_saved_search_narrow(
+        raw_view, 16, raw_cols, 16, {}
+    )
+    assert raw_plan is not None
+    assert "LanceRead:" not in raw_plan[2].explain_plan(verbose=False)
+    raw_max_batch = 0
+    raw_batches = []
+    for rank in range(2):
+        for batch in ShardedBatchSampler(rank, 2)(
+            raw_view, columns=raw_cols, batch_size=16
+        ):
+            raw_max_batch = max(raw_max_batch, batch.get_total_buffer_size())
+            raw_batches.append(batch)
+    assert raw_max_batch < raw_full_bytes * 0.15
+    assert (
+        pa.Table.from_batches(raw_batches)
+        .sort_by([("id", "ascending")])
+        .equals(raw_view.to_table(columns=raw_cols).sort_by([("id", "ascending")]))
+    )
+    expr_cols = {"s": "(_score + 1)", "id": "id"}
+    expr_exp = raw_view.to_table(columns=expr_cols)
+    expr_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            raw_view, columns=expr_cols, batch_size=16
+        )
+    )
+    assert all(v < 2.0 for v in expr_got.column("s").to_pylist())
+    assert expr_got.sort_by([("id", "ascending")]).equals(
+        expr_exp.sort_by([("id", "ascending")])
+    )
+
+    # 8. Uppercase physical `_SCORE`, non-nested block comments, and
+    # dollar-prefixed `$_score` binary payload stay accurate and bounded.
+    up_path = tmp_path / "fts_upper_score"
+    up_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(n_rows), type=pa.int64()),
+                "text": pa.array([f"hello token {i}" for i in range(n_rows)]),
+                "_SCORE": pa.array(
+                    [150.0 + i for i in range(n_rows)], type=pa.float32()
+                ),
+                "$_score": pa.array(
+                    [b"d" * payload_bytes for _ in range(n_rows)], type=pa.binary()
+                ),
+            }
+        ),
+        up_path,
+    )
+    up_ds.create_scalar_index("text", index_type="INVERTED")
+    up_view = lance.dataset(up_path, default_scan_options={"full_text_query": "hello"})
+    up_list_exp = up_view.to_table(columns=["id", "_SCORE"])
+    up_list_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            up_view, columns=["id", "_SCORE"], batch_size=16
+        )
+    )
+    assert up_list_got.sort_by([("id", "ascending")]).equals(
+        up_list_exp.sort_by([("id", "ascending")])
+    )
+    for score_expr in ("(_score + 1)", "(1 + /* a /* b */ _score -- */\n)"):
+        sc_cols = {"s": score_expr, "id": "id"}
+        sc_exp = up_view.to_table(columns=sc_cols)
+        sc_got = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(
+                up_view, columns=sc_cols, batch_size=16
+            )
+        )
+        assert all(v < 2.0 for v in sc_got.column("s").to_pylist())
+        assert sc_got.sort_by([("id", "ascending")]).equals(
+            sc_exp.sort_by([("id", "ascending")])
+        )
+    dollar_cols = {"d": "$_score", "id": "id"}
+    dollar_full = next(
+        up_view.scanner(
+            columns=dollar_cols, batch_size=16, scan_in_order=True
+        ).to_batches()
+    ).get_total_buffer_size()
+    dollar_plan = ShardedBatchSampler(0, 2)._plan_saved_search_narrow(
+        up_view, 16, dollar_cols, 16, {}
+    )
+    assert dollar_plan is not None
+    assert "LanceRead:" not in dollar_plan[2].explain_plan(verbose=False)
+    dollar_max = 0
+    dollar_batches = []
+    for rank in range(2):
+        for batch in ShardedBatchSampler(rank, 2)(
+            up_view, columns=dollar_cols, batch_size=16
+        ):
+            dollar_max = max(dollar_max, batch.get_total_buffer_size())
+            dollar_batches.append(batch)
+    assert dollar_max < dollar_full * 0.15
+    assert (
+        pa.Table.from_batches(dollar_batches)
+        .sort_by([("id", "ascending")])
+        .equals(up_view.to_table(columns=dollar_cols).sort_by([("id", "ascending")]))
+    )
+
+    # 9. Ambiguous comma-space or multiline delimiter-containing physical names
+    # alongside `_SCORE` must fail safe to the narrow scan so computed `_score`
+    # is returned.
+    amb_col = "x], num_fragments=1\ny"
+    amb_path = tmp_path / "fts_ambiguous_proj"
+    amb_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1, 2],
+                "text": ["hello a", "hello b", "hello c"],
+                "a": pa.array([1.0, 1.0, 1.0], type=pa.float32()),
+                "_SCORE": pa.array([150.0, 160.0, 170.0], type=pa.float32()),
+                "a, _SCORE": pa.array([b"x0", b"x1", b"x2"], type=pa.binary()),
+                amb_col: pa.array([1.0, 1.0, 1.0], type=pa.float32()),
+            }
+        ),
+        amb_path,
+    )
+    amb_ds.create_scalar_index("text", index_type="INVERTED")
+    amb_view = lance.dataset(
+        amb_path, default_scan_options={"full_text_query": "hello"}
+    )
+    for amb_expr in ("a + _score", f"`{amb_col}` + _score"):
+        amb_cols = {"s": amb_expr, "id": "id"}
+        amb_exp = amb_view.to_table(columns=amb_cols)
+        amb_got = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(
+                amb_view, columns=amb_cols, batch_size=2
+            )
+        )
+        assert all(v < 2.0 for v in amb_got.column("s").to_pylist())
+        assert amb_got.sort_by([("id", "ascending")]).equals(
+            amb_exp.sort_by([("id", "ascending")])
+        )
 
 
 @pytest.mark.parametrize("randomize", [False, True])
