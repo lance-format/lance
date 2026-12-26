@@ -201,14 +201,17 @@ def _is_single_column_not_null_filter(
     filt: Optional[str],
     dataset: Optional[lance.LanceDataset] = None,
 ) -> bool:
-    if filt is None or columns is None or len(columns) != 1:
+    if not isinstance(filt, str) or columns is None or len(columns) != 1:
         return False
     if isinstance(columns, dict):
         source = next(iter(columns.values()))
         if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
             return False
         return _matches_not_null_filter(source, filt)
-    column = columns[0]
+    try:
+        column = columns[0]
+    except TypeError:
+        return False
     if not isinstance(column, str):
         return False
     if _matches_not_null_filter(_quoted(column), filt):
@@ -562,6 +565,88 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     )
 
 
+def _strip_trailing_sql_semicolons(sql: str) -> str:
+    """Strip trailing SQL `;` terminators (matching Lance's parse_sql_filter)."""
+    n = len(sql)
+    i = 0
+    end = 0
+    while i < n:
+        ch = sql[i]
+        if ch.isspace() or ch == ";":
+            i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            close = sql.find("*/", i + 2)
+            if close == -1:
+                return sql
+            i = close + 2
+        elif ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == quote:
+                    if i + 1 < n and sql[i + 1] == quote:
+                        i += 2
+                    else:
+                        i += 1
+                        closed = True
+                        break
+                else:
+                    i += 1
+            if not closed:
+                return sql
+            end = i
+        else:
+            i += 1
+            end = i
+    return sql[:end] if end > 0 else sql
+
+
+def _unwrap_expr_filter(filt: Any) -> Any:
+    """Extract the expression filter from saved ScannerBuilder dict wrappers."""
+    seen: set[int] = set()
+    while isinstance(filt, dict):
+        if id(filt) in seen:
+            return None
+        seen.add(id(filt))
+        if "expr_filter" in filt or "search_filter" in filt:
+            filt = filt.get("expr_filter")
+        elif "filter" in filt:
+            filt = filt.get("filter")
+        else:
+            return None
+    return filt
+
+
+def _combine_filters(saved_filter: Any, scan_filter: Any) -> Any:
+    """Combine a saved filter with an explicit scan filter without replacing it."""
+    if scan_filter is None:
+        return None
+    saved_expr = _unwrap_expr_filter(saved_filter)
+    if saved_expr is None:
+        return scan_filter
+    if isinstance(scan_filter, dict) and (
+        "expr_filter" in scan_filter or "search_filter" in scan_filter
+    ):
+        if scan_filter.get("expr_filter") is None:
+            return scan_filter
+        return {
+            **scan_filter,
+            "expr_filter": _combine_filters(saved_expr, scan_filter["expr_filter"]),
+        }
+    if isinstance(scan_filter, str) and isinstance(saved_expr, str):
+        lhs = _strip_trailing_sql_semicolons(saved_expr)
+        rhs = _strip_trailing_sql_semicolons(scan_filter)
+        return f"({lhs}\n) AND ({rhs}\n)"
+    if isinstance(scan_filter, pc.Expression) and isinstance(saved_expr, pc.Expression):
+        return saved_expr & scan_filter
+    return scan_filter
+
+
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -665,10 +750,15 @@ def maybe_sample(
             # the scan so candidates are selected and aliased aggregate schemas
             # are matched by DataFusion rather than dropped after scanning.
             drop_null_in_memory = False
+        scan_filter = (
+            None
+            if drop_null_in_memory
+            else _combine_filters(defaults.get("filter"), filt)
+        )
         batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
-            filter=None if drop_null_in_memory else filt,
+            filter=scan_filter,
             **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
         if drop_null_in_memory:
