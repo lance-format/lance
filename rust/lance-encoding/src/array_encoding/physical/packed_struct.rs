@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Fields};
+use arrow_schema::{DataType, Field, Fields};
 use bytes::Bytes;
 use bytes::BytesMut;
 use futures::{FutureExt, future::BoxFuture};
@@ -21,6 +21,18 @@ use crate::{
     encoder::{ArrayEncoder, EncodedArray},
 };
 
+/// Bytes one value takes in a packed row. A nested struct is itself packed, so it
+/// takes the bytes of all its children.
+fn packed_byte_width(data_type: &DataType) -> usize {
+    match data_type {
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|field| packed_byte_width(field.data_type()))
+            .sum(),
+        _ => data_type.byte_width(),
+    }
+}
+
 #[derive(Debug)]
 pub struct PackedStructPageScheduler {
     // We don't actually need these schedulers right now since we decode all the field bytes directly
@@ -29,6 +41,9 @@ pub struct PackedStructPageScheduler {
     _inner_schedulers: Vec<Box<dyn PageScheduler>>,
     fields: Fields,
     buffer_offset: u64,
+    /// Set when the requested fields do not match the children stored in the
+    /// page. Rows can then not be split correctly, so reads fail.
+    layout_mismatch: bool,
 }
 
 impl PackedStructPageScheduler {
@@ -44,7 +59,13 @@ impl PackedStructPageScheduler {
             _inner_schedulers,
             fields,
             buffer_offset,
+            layout_mismatch: false,
         }
+    }
+
+    pub(crate) fn with_layout_mismatch(mut self, layout_mismatch: bool) -> Self {
+        self.layout_mismatch = layout_mismatch;
+        self
     }
 }
 
@@ -55,10 +76,18 @@ impl PageScheduler for PackedStructPageScheduler {
         scheduler: &Arc<dyn EncodingsIo>,
         top_level_row: u64,
     ) -> BoxFuture<'static, Result<Box<dyn PrimitivePageDecoder>>> {
+        if self.layout_mismatch {
+            let fields = self.fields.iter().map(|field| field.name().as_str());
+            let fields = fields.collect::<Vec<_>>().join(", ");
+            return futures::future::ready(Err(Error::not_supported(format!(
+                "cannot read children [{fields}] of a packed struct on their own: the page stores different children; read the whole struct instead"
+            ))))
+            .boxed();
+        }
         let mut total_bytes_per_row: u64 = 0;
 
         for field in &self.fields {
-            let bytes_per_field = field.data_type().byte_width() as u64;
+            let bytes_per_field = packed_byte_width(field.data_type()) as u64;
             total_bytes_per_row += bytes_per_field;
         }
 
@@ -162,6 +191,54 @@ struct PackedStructPageDecoder {
     total_bytes_per_row: usize,
 }
 
+/// Collects the fields that hold values, in the order of their bytes in a packed row.
+/// A nested struct adds its children, since it is packed into the parent's rows.
+fn collect_leaf_fields<'a>(fields: &'a Fields, leaves: &mut Vec<&'a Field>) {
+    for field in fields {
+        match field.data_type() {
+            DataType::Struct(children) => collect_leaf_fields(children, leaves),
+            _ => leaves.push(field),
+        }
+    }
+}
+
+/// Builds the children of a struct from one buffer per leaf field, in the order of
+/// [`collect_leaf_fields`].
+fn struct_children(
+    fields: &Fields,
+    leaf_buffers: &mut impl Iterator<Item = LanceBuffer>,
+    num_rows: u64,
+) -> Result<Vec<DataBlock>> {
+    fields
+        .iter()
+        .map(|field| {
+            if let DataType::Struct(children) = field.data_type() {
+                return Ok(DataBlock::Struct(StructDataBlock {
+                    children: struct_children(children, leaf_buffers, num_rows)?,
+                    block_info: BlockInfo::default(),
+                    validity: None,
+                }));
+            }
+            let data = leaf_buffers.next().ok_or_else(|| {
+                Error::internal(format!(
+                    "Packed struct has no decoded buffer for field '{}'",
+                    field.name()
+                ))
+            })?;
+            let child_block = FixedWidthDataBlock {
+                data,
+                bits_per_value: field.data_type().byte_width() as u64 * 8,
+                num_values: num_rows,
+                block_info: BlockInfo::new(),
+            };
+            Ok(FixedSizeListBlock::from_flat(
+                child_block,
+                field.data_type(),
+            ))
+        })
+        .collect()
+}
+
 impl PrimitivePageDecoder for PackedStructPageDecoder {
     fn decode(&self, rows_to_skip: u64, num_rows: u64) -> Result<DataBlock> {
         // Decoding workflow:
@@ -187,20 +264,8 @@ impl PrimitivePageDecoder for PackedStructPageDecoder {
         }
 
         if num_rows == 0 {
-            let children = self
-                .fields
-                .iter()
-                .map(|field| {
-                    let bytes_per_field = field.data_type().byte_width();
-                    let child_block = FixedWidthDataBlock {
-                        data: LanceBuffer::empty(),
-                        bits_per_value: bytes_per_field as u64 * 8,
-                        num_values: 0,
-                        block_info: BlockInfo::new(),
-                    };
-                    FixedSizeListBlock::from_flat(child_block, field.data_type())
-                })
-                .collect();
+            let mut buffers = std::iter::repeat_with(LanceBuffer::empty);
+            let children = struct_children(&self.fields, &mut buffers, 0)?;
             return Ok(DataBlock::Struct(StructDataBlock {
                 children,
                 block_info: BlockInfo::default(),
@@ -234,8 +299,9 @@ impl PrimitivePageDecoder for PackedStructPageDecoder {
 
         // Fast path: single-field packed struct needs no transpose, just one contiguous copy
         // so partial decodes never retain the full page buffer.
-        if self.fields.len() == 1 {
-            let field = &self.fields[0];
+        let mut leaves = Vec::with_capacity(self.fields.len());
+        collect_leaf_fields(&self.fields, &mut leaves);
+        if let [field] = leaves.as_slice() {
             let bytes_per_field = field.data_type().byte_width();
             if bytes_per_field == row_size {
                 let data = if bytes_per_field == 0 {
@@ -243,26 +309,18 @@ impl PrimitivePageDecoder for PackedStructPageDecoder {
                 } else {
                     LanceBuffer::from(self.data[bytes_to_skip..end].to_vec())
                 };
-                let child_block = FixedWidthDataBlock {
-                    data,
-                    bits_per_value: bytes_per_field as u64 * 8,
-                    num_values: num_rows,
-                    block_info: BlockInfo::new(),
-                };
+                let mut buffers = std::iter::once(data);
                 return Ok(DataBlock::Struct(StructDataBlock {
-                    children: vec![FixedSizeListBlock::from_flat(
-                        child_block,
-                        field.data_type(),
-                    )],
+                    children: struct_children(&self.fields, &mut buffers, num_rows)?,
                     block_info: BlockInfo::default(),
                     validity: None,
                 }));
             }
         }
 
-        let mut field_widths = Vec::with_capacity(self.fields.len());
+        let mut field_widths = Vec::with_capacity(leaves.len());
         let mut widths_sum = 0usize;
-        for field in &self.fields {
+        for field in &leaves {
             let bytes_per_field = field.data_type().byte_width();
             widths_sum = widths_sum.checked_add(bytes_per_field).ok_or_else(|| {
                 Error::invalid_input("Packed struct total field byte width overflow")
@@ -308,26 +366,14 @@ impl PrimitivePageDecoder for PackedStructPageDecoder {
             }
         }
 
-        let children = self
-            .fields
-            .iter()
-            .zip(field_widths)
-            .zip(field_buffers)
-            .map(|((field, bytes_per_field), field_bytes)| {
-                let data = if bytes_per_field == 0 {
-                    LanceBuffer::empty()
-                } else {
-                    LanceBuffer::from(field_bytes)
-                };
-                let child_block = FixedWidthDataBlock {
-                    data,
-                    bits_per_value: bytes_per_field as u64 * 8,
-                    num_values: num_rows,
-                    block_info: BlockInfo::new(),
-                };
-                FixedSizeListBlock::from_flat(child_block, field.data_type())
-            })
-            .collect();
+        let mut buffers = field_buffers.into_iter().map(|field_bytes| {
+            if field_bytes.is_empty() {
+                LanceBuffer::empty()
+            } else {
+                LanceBuffer::from(field_bytes)
+            }
+        });
+        let children = struct_children(&self.fields, &mut buffers, num_rows)?;
         Ok(DataBlock::Struct(StructDataBlock {
             children,
             block_info: BlockInfo::default(),
@@ -506,6 +552,50 @@ mod tests {
         check_basic_random_case(field, encoding, page_size, use_slicing).await;
     }
 
+    /// A struct inside a packed struct is packed into the parent's rows.
+    #[test_log::test(tokio::test)]
+    async fn test_nested_packed_struct() {
+        let struct_of = |children: Vec<(&str, ArrayRef)>| -> ArrayRef {
+            let (fields, arrays): (Vec<_>, Vec<_>) = children
+                .into_iter()
+                .map(|(name, array)| (Field::new(name, array.data_type().clone(), false), array))
+                .unzip();
+            Arc::new(StructArray::new(fields.into(), arrays, None))
+        };
+        let packed_rows = |rows: std::ops::Range<i32>| {
+            let ints = |base: i32| -> ArrayRef {
+                Arc::new(Int32Array::from_iter_values(
+                    rows.clone().map(|row| base + row),
+                ))
+            };
+            let bytes: ArrayRef = Arc::new(UInt8Array::from_iter_values(
+                rows.clone().map(|row| row as u8),
+            ));
+            let wide: ArrayRef = Arc::new(UInt64Array::from_iter_values(
+                rows.clone().map(|row| row as u64 * 1_000_000_007),
+            ));
+            let inner = struct_of(vec![
+                ("x", wide),
+                ("deep", struct_of(vec![("y", ints(100))])),
+            ]);
+            struct_of(vec![("a", bytes), ("inner", inner), ("z", ints(200))])
+        };
+
+        let test_cases = TestCases::default()
+            .with_encoding(TestEncoding::Array)
+            .with_range(0..2)
+            .with_range(0..6)
+            .with_range(3..7)
+            .with_indices(vec![1, 3, 7]);
+        let metadata = HashMap::from([("packed".to_string(), "true".to_string())]);
+        check_round_trip_encoding_of_data(
+            vec![packed_rows(0..4), packed_rows(4..8)],
+            &test_cases,
+            metadata,
+        )
+        .await;
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_specific_packed_struct() {
         let array1 = Arc::new(UInt64Array::from(vec![1, 2, 3, 4]));
@@ -675,6 +765,86 @@ mod tests {
                     assert_eq!(fixed.data.as_ref(), exp.as_slice());
                 }
             }
+        }
+    }
+
+    /// Nested structs are decoded like a flat struct of the same leaf fields.
+    #[test]
+    fn test_nested_packed_struct_decoder_matches_flat_fields() {
+        use super::{DECODE_TILE_ROWS, PackedStructPageDecoder};
+        use crate::data::DataBlock;
+        use crate::decoder::PrimitivePageDecoder;
+        use bytes::Bytes;
+
+        fn leaf_bytes(block: &DataBlock, num_rows: u64, out: &mut Vec<Vec<u8>>) {
+            match block {
+                DataBlock::Struct(nested) => {
+                    for child in &nested.children {
+                        leaf_bytes(child, num_rows, out);
+                    }
+                }
+                DataBlock::FixedWidth(fixed) => {
+                    assert_eq!(fixed.num_values, num_rows);
+                    out.push(fixed.data.as_ref().to_vec());
+                }
+                _ => panic!("unexpected data block"),
+            }
+        }
+
+        let struct_of = |name: &str, children: Vec<Field>| {
+            Field::new(name, DataType::Struct(Fields::from(children)), false)
+        };
+        let x = Field::new("x", DataType::UInt32, false);
+        let y = Field::new("y", DataType::FixedSizeBinary(5), false);
+        let z = Field::new("z", DataType::UInt64, false);
+        let cases = [
+            // The only leaf sits in a nested struct (contiguous copy)
+            (
+                Fields::from(vec![struct_of("inner", vec![x.clone()])]),
+                Fields::from(vec![x.clone()]),
+                4,
+            ),
+            // One struct child with several leaves
+            (
+                Fields::from(vec![struct_of("inner", vec![x.clone(), y.clone()])]),
+                Fields::from(vec![x.clone(), y.clone()]),
+                9,
+            ),
+            // Nested structs between other fields, two levels deep
+            (
+                Fields::from(vec![
+                    y.clone(),
+                    struct_of("inner", vec![x.clone(), struct_of("deep", vec![z.clone()])]),
+                    x.clone(),
+                ]),
+                Fields::from(vec![y, x.clone(), z, x]),
+                21,
+            ),
+        ];
+
+        let total_rows = DECODE_TILE_ROWS * 2 + 13;
+        for (nested, flat, row_size) in cases {
+            let raw: Vec<u8> = (0..total_rows * row_size)
+                .map(|i| (i % 251) as u8)
+                .collect();
+            let decoder = PackedStructPageDecoder {
+                data: Bytes::from(raw.clone()),
+                fields: nested,
+                total_bytes_per_row: row_size,
+            };
+            for (skip, count) in [(0, 0), (7, 17), (11, DECODE_TILE_ROWS + 1), (0, total_rows)] {
+                let block = decoder.decode(skip as u64, count as u64).unwrap();
+                let mut actual = Vec::new();
+                leaf_bytes(&block, count as u64, &mut actual);
+                let expected = reference_packed_decode(&raw, &flat, row_size, skip, count);
+                assert_eq!(actual, expected);
+            }
+            // Rows past the end of the page are an error, not a panic
+            let error = decoder.decode(1, total_rows as u64).unwrap_err();
+            assert!(
+                error.to_string().contains("Packed struct buffer too small"),
+                "{error}"
+            );
         }
     }
 
