@@ -1493,13 +1493,6 @@ impl InvertedIndexBuilder {
             self.params.block_size,
         );
 
-        let resident_tokens_bytes: usize = existing_tokens
-            .values()
-            .map(|tokens| tokens.deep_size_of())
-            .sum();
-        let pre_open_overhead_bytes = self.partitions.len().saturating_mul(64 * 1024);
-        let available_budget_bytes = raw_budget_bytes
-            .saturating_sub(resident_tokens_bytes.saturating_add(pre_open_overhead_bytes));
         let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
             1
         } else {
@@ -1507,6 +1500,13 @@ impl InvertedIndexBuilder {
                 .min(self.partitions.len())
                 .max(1)
         };
+        let resident_tokens_bytes: usize = existing_tokens
+            .values()
+            .map(|tokens| tokens.deep_size_of())
+            .sum();
+        let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
+        let available_budget_bytes = raw_budget_bytes
+            .saturating_sub(resident_tokens_bytes.saturating_add(pre_open_overhead_bytes));
         let initial_exclusive = max_concurrency <= 1 || !can_copy;
         let oversized_headroom_bytes = if self.partitions.len() > 1
             && !initial_exclusive
