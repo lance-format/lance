@@ -652,3 +652,18 @@ def test_nearest_on_int8_vectors_rejects_inexact_query(int8_dataset, query):
     # 127.000001 into 127.
     with pytest.raises(pa.ArrowInvalid):
         int8_dataset.to_table(nearest={"column": "vector", "q": query, "k": 1})
+
+
+def test_large_int_query_on_float64_column_coerces_to_float64():
+    """Regression: integer query batches on Float64 columns must not cast via Float32.
+
+    Values larger than 2**24 are exactly representable in Float64 but not Float32.
+    """
+    ticks = [[1700000000, 0], [1700000001, 0]]
+    queries = pa.array(ticks, pa.list_(pa.int32(), 2))
+    coerced, dim = _coerce_query_vector(queries, target_element_type=pa.float64())
+    assert dim == 2
+    assert coerced.type.value_type == pa.float64()
+    # Exact values preserved
+    values = coerced.values.to_pylist()
+    assert values == [1700000000.0, 0.0, 1700000001.0, 0.0]
