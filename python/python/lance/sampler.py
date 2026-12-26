@@ -196,6 +196,37 @@ def _matches_not_null_filter(identifier: str, filt: str) -> bool:
     )
 
 
+def _matches_partial_not_null_filter(
+    column: str, filt: str, dataset: lance.LanceDataset
+) -> bool:
+    if _matches_not_null_filter(_quoted(column), filt) or _matches_not_null_filter(
+        column, filt
+    ):
+        return True
+    if not filt.lower().endswith(" is not null"):
+        return False
+    prefix = filt[: -len(" is not null")]
+    target = column.encode("utf-8").lower()
+    if prefix.encode("utf-8").lower() != target:
+        return False
+    raw_ds = getattr(dataset, "_ds", None)
+    schema = (
+        getattr(raw_ds, "schema", None)
+        if raw_ds is not None
+        else getattr(dataset, "schema", None)
+    )
+    if schema is None:
+        return False
+    names = schema.names
+    if prefix in names:
+        return False
+    resolved = next(
+        (name for name in names if name.encode("utf-8").lower() == target),
+        None,
+    )
+    return resolved == column
+
+
 def _is_single_column_not_null_filter(
     columns: Optional[Union[List[str], Dict[str, str]]],
     filt: Optional[str],
@@ -254,11 +285,10 @@ def _filtered_efficient_sample(
         # Names that differ only by case are different fields.
         drop_null = _matches_not_null_filter(source, filter)
     else:
-        # Match column names case-sensitively so a quoted or differently cased
-        # sibling filter does not drop nulls from the wrong column.
-        drop_null = len(columns) == 1 and (
-            _matches_not_null_filter(columns[0], filter)
-            or _matches_not_null_filter(_quoted(columns[0]), filter)
+        # Match quoted names strictly and bare names by Lance's exact-then-first
+        # ASCII case-insensitive resolution so sibling columns are not confused.
+        drop_null = len(columns) == 1 and _matches_partial_not_null_filter(
+            columns[0], filter, dataset
         )
 
     # Explicit shard offsets and limits replace scanner defaults. Keep the

@@ -3509,25 +3509,96 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
         ds_dir,
         default_scan_options={"columns": {"expr": "id + 1"}},
     )
-    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
-        list(
+    for bad_filt in ("`Value` IS NOT NULL", "Value IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    view,
+                    4,
+                    ["value"],
+                    batch_size=2,
+                    filt=bad_filt,
+                )
+            )
+
+    for good_filt in ("`value` IS NOT NULL", "VALUE IS NOT NULL"):
+        actual = pa.Table.from_batches(
             maybe_sample(
                 view,
                 4,
                 ["value"],
                 batch_size=2,
-                filt="`Value` IS NOT NULL",
+                filt=good_filt,
+            )
+        )
+        vals = actual["value"].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+
+    reversed_dir = tmp_path / "ds_reversed"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "Value": [None if i % 2 == 1 else i * 10 for i in range(40)],
+                "value": [None if i % 2 == 0 else i for i in range(40)],
+            }
+        ),
+        reversed_dir,
+    )
+    reversed_view = lance.dataset(
+        reversed_dir,
+        default_scan_options={"columns": {"expr": "id + 1"}},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                reversed_view,
+                4,
+                ["value"],
+                batch_size=2,
+                filt="VALUE IS NOT NULL",
             )
         )
 
-    actual = pa.Table.from_batches(
-        maybe_sample(
-            view,
-            4,
-            ["value"],
-            batch_size=2,
-            filt="`value` IS NOT NULL",
-        )
+    lower_dir = tmp_path / "ds_lower"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "value": [None if i % 2 == 0 else i for i in range(40)],
+            }
+        ),
+        lower_dir,
     )
-    vals = actual["value"].to_pylist()
-    assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+    lower_ds = lance.dataset(lower_dir)
+    for ok_filt in ("VALUE is not null", "Value IS NOT NULL"):
+        actual = pa.Table.from_batches(
+            maybe_sample(lower_ds, 4, ["value"], batch_size=2, filt=ok_filt)
+        )
+        vals = actual["value"].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                lower_ds, 4, ["value"], batch_size=2, filt="`Value` IS NOT NULL"
+            )
+        )
+
+    upper_dir = tmp_path / "ds_upper"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "Value": [None if i % 2 == 1 else i * 10 for i in range(40)],
+            }
+        ),
+        upper_dir,
+    )
+    upper_ds = lance.dataset(upper_dir)
+    actual_upper = pa.Table.from_batches(
+        maybe_sample(upper_ds, 4, ["Value"], batch_size=2, filt="value is not null")
+    )
+    upper_vals = actual_upper["Value"].to_pylist()
+    assert len(upper_vals) == 4 and all(
+        v is not None and v % 20 == 0 for v in upper_vals
+    )
