@@ -326,8 +326,10 @@ impl Session {
     /// columns of their storage files (row ids and factors) resident in a
     /// store charged in the index cache, so that reads fetch only the code
     /// columns from the files. [`ResidentColumnsSetting::Auto`] (the default)
-    /// keeps them when the store's charge fits the cache entry limit,
-    /// whatever the origin;
+    /// requires the store's charge to fit the cache entry limit. For remote
+    /// native plane scans, Auto may instead read the small columns with
+    /// each partition when the file groups its pages by partition and
+    /// loading just the small columns would require many separate reads.
     /// [`ResidentColumnsSetting::On`] keeps them always and
     /// [`ResidentColumnsSetting::Off`] never. Each index resolves the setting
     /// when it opens; results do not depend on it. Other index types ignore
