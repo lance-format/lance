@@ -2966,9 +2966,9 @@ impl InvertedIndexBuilder {
                             Arc::new(TokenSet::load(token_reader, token_set_format).await?)
                         }
                     };
+                    let tokens_arc_bytes = tokens_arc.deep_size_of();
                     if strict_memory_limit {
-                        let actual_token_phase = tokens_arc
-                            .deep_size_of()
+                        let actual_token_phase = tokens_arc_bytes
                             .saturating_add(
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
                             )
@@ -2982,10 +2982,9 @@ impl InvertedIndexBuilder {
                         if token_stage_peak > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
                                 "FTS remap partition {part_id} token rewrite requires \
-                                 {token_stage_peak} bytes (tokens={}, remapped_batch={}, \
-                                 upload={token_upload_bound}), exceeding strict memory budget of \
-                                 {exclusive_available_budget_bytes} bytes",
-                                tokens_arc.deep_size_of(),
+                                 {token_stage_peak} bytes (tokens={tokens_arc_bytes}, \
+                                 remapped_batch={}, upload={token_upload_bound}), exceeding \
+                                 strict memory budget of {exclusive_available_budget_bytes} bytes",
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
                             )));
                         }
@@ -2993,10 +2992,62 @@ impl InvertedIndexBuilder {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
                     }
+                    let max_token_batch_bytes = strict_memory_limit.then(|| {
+                        let build_fixed = doc_resident_bytes
+                            .saturating_add(removed_docs_bytes)
+                            .saturating_add(removed_tokens_bytes)
+                            .saturating_add(tokens_arc_bytes)
+                            .saturating_add(scratch_overhead_bytes);
+                        exclusive_available_budget_bytes.saturating_sub(build_fixed)
+                    });
                     let token_batch = spawn_cpu(move || {
-                        tokens_arc.to_remapped_batch(&removed_token_ids, token_set_format)
+                        tokens_arc.to_remapped_batch_with_budget(
+                            &removed_token_ids,
+                            token_set_format,
+                            max_token_batch_bytes,
+                        )
                     })
                     .await?;
+                    let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
+                    if strict_memory_limit {
+                        let actual_batch_bytes = token_batch.get_array_memory_size();
+                        let actual_token_upload_bound = index_file_write_upload_bound_bytes(
+                            write_store,
+                            Some((actual_batch_bytes as u64).saturating_add(4096)),
+                        );
+                        let actual_write_peak = doc_resident_bytes
+                            .saturating_add(removed_docs_bytes)
+                            .saturating_add(actual_batch_bytes)
+                            .saturating_add(token_writer_retained_bytes)
+                            .saturating_add(actual_token_upload_bound)
+                            .saturating_add(scratch_overhead_bytes);
+                        if actual_write_peak > exclusive_available_budget_bytes {
+                            return Err(Error::backpressure(format!(
+                                "FTS remap partition {part_id} rebuilt token write requires \
+                                 {actual_write_peak} bytes (batch={actual_batch_bytes}, \
+                                 upload={actual_token_upload_bound}), exceeding strict memory \
+                                 budget of {exclusive_available_budget_bytes} bytes"
+                            )));
+                        }
+                        if !exclusive_mode && actual_write_peak > reserve_bytes {
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
+                        // Rebuilt FST output can grow beyond source file size;
+                        // serialize token and doc writes when overlapping them
+                        // would exceed the active budget.
+                        let overlap_peak = actual_write_peak
+                            .saturating_add(doc_write_phase_bytes)
+                            .saturating_add(covering_bytes)
+                            .saturating_add(doc_upload_bound);
+                        let active_limit = if exclusive_mode {
+                            exclusive_available_budget_bytes
+                        } else {
+                            reserve_bytes
+                        };
+                        if overlap_peak > active_limit {
+                            serialize_token_and_doc_writes = true;
+                        }
+                    }
                     let write_tokens = async {
                         let mut token_writer = write_store
                             .new_index_file(&token_src, token_batch.schema())

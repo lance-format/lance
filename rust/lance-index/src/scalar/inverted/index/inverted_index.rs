@@ -1220,17 +1220,21 @@ impl InvertedIndex {
         constrained_cgroup: bool,
     ) -> Result<usize> {
         let mut total_known_token_bytes = 0usize;
+        let mut all_sizes_known = partitions.len() <= 1;
         if partitions.len() > 1
             && let Ok(files) = store.list_files_with_sizes().await
         {
             let sizes: HashMap<String, u64> =
                 files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+            let mut found = 0usize;
             for &id in partitions {
                 if let Some(&sz) = sizes.get(&token_file_path(id)) {
                     total_known_token_bytes = total_known_token_bytes
                         .saturating_add(usize::try_from(sz).unwrap_or(usize::MAX));
+                    found += 1;
                 }
             }
+            all_sizes_known = found == partitions.len();
             if total_known_token_bytes > budget_bytes {
                 return Err(Error::backpressure(format!(
                     "FTS index open dictionaries require at least {total_known_token_bytes} bytes \
@@ -1240,9 +1244,11 @@ impl InvertedIndex {
                 )));
             }
         }
-        // Load partitions sequentially under constrained cgroups or when
-        // concurrent transient decode spikes could exceed the budget.
+        // Load partitions sequentially under constrained cgroups, when any
+        // token file size is unknown, or when concurrent transient decode
+        // spikes could exceed the budget.
         let concurrency = if constrained_cgroup
+            || !all_sizes_known
             || (partitions.len() > 1 && total_known_token_bytes.saturating_mul(2) > budget_bytes)
         {
             1

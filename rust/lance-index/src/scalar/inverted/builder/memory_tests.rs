@@ -4120,9 +4120,14 @@ async fn test_inverted_index_load_enforces_dictionary_open_budget_before_decodin
             .docs
             .append(u64::from(RowAddress::new_from_parts(part_id as u32, 0)), 1);
         for t in 0..4_000u32 {
-            inner
-                .tokens
-                .get_or_add(&format!("p{part_id}_unique_term_{t:06}_payload"));
+            // Deterministic high-entropy hex keys so FST prefix/suffix sharing
+            // stays minimal and each partition's FST stays comfortably large.
+            let mut z = ((part_id + 1) << 32) ^ (t as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let h1 = z ^ (z >> 31);
+            let h2 = h1.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            inner.tokens.get_or_add(&format!("t{h1:016x}{h2:016x}"));
             let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
                 false,
                 InvertedListFormatVersion::V2.posting_tail_codec(),
@@ -4198,6 +4203,31 @@ async fn test_inverted_index_load_enforces_dictionary_open_budget_before_decodin
     )
     .await?;
     assert_eq!(loaded.partition_count(), 4);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_to_remapped_batch_with_budget_rejects_oversized_fst_expansion() -> Result<()> {
+    let mut dict = TokenDictionary::default();
+    for i in 0..2_000u32 {
+        dict.get_or_add(&format!("term_{i:05}"));
+    }
+    let token_set =
+        TokenSet::decode_batch(dict.to_batch(TokenSetFormat::Fst)?, TokenSetFormat::Fst).await?;
+    // Non-contiguous removals break sequential FST value/state sharing.
+    let removed: Vec<u32> = (0..2_000u32).step_by(3).collect();
+    let full = token_set.to_remapped_batch_with_budget(&removed, TokenSetFormat::Fst, None)?;
+    let full_bytes = full.get_array_memory_size();
+    assert!(
+        full_bytes > 512,
+        "expected non-trivial FST, got {full_bytes}"
+    );
+
+    let err = token_set
+        .to_remapped_batch_with_budget(&removed, TokenSetFormat::Fst, Some(full_bytes / 4))
+        .expect_err("rebuilt FST exceeding strict output cap must abort with Backpressure");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
 
     Ok(())
 }

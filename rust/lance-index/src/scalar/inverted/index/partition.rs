@@ -1017,24 +1017,6 @@ impl InvertedPartition {
 
     /// Additive sibling of [`Self::load`] for mappings that require
     /// asynchronous batch row-ID translation.
-    pub(crate) async fn load_with_remapping(
-        store: Arc<dyn IndexStore>,
-        id: u64,
-        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
-        index_cache: &LanceCache,
-        token_set_format: TokenSetFormat,
-    ) -> Result<Self> {
-        Self::load_with_remapping_and_dictionary_budget(
-            store,
-            id,
-            remapping,
-            index_cache,
-            token_set_format,
-            None,
-        )
-        .await
-    }
-
     pub(super) async fn load_with_remapping_and_dictionary_budget(
         store: Arc<dyn IndexStore>,
         id: u64,
@@ -2565,10 +2547,38 @@ impl InvertedPartition {
 
         let token_set_format = self.token_set_format;
         let tokens = self.tokens;
+        let max_token_batch_bytes = strict_memory_limit.then(|| {
+            raw_budget.saturating_sub(docs_resident_bytes.saturating_add(tokens_resident_bytes))
+        });
         let token_batch = lance_core::utils::tokio::spawn_cpu(move || {
-            tokens.to_remapped_batch(&removed_token_ids, token_set_format)
+            tokens.to_remapped_batch_with_budget(
+                &removed_token_ids,
+                token_set_format,
+                max_token_batch_bytes,
+            )
         })
         .await?;
+        if strict_memory_limit {
+            let actual_batch_bytes = token_batch.get_array_memory_size();
+            let actual_token_upload_bound =
+                crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    Some((actual_batch_bytes as u64).saturating_add(4096)),
+                );
+            let actual_token_write_peak = docs_resident_bytes
+                .saturating_add(actual_batch_bytes)
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(actual_token_upload_bound);
+            if actual_token_write_peak > raw_budget {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} rebuilt token write requires \
+                     {actual_token_write_peak} bytes (batch={actual_batch_bytes}, \
+                     upload={actual_token_upload_bound}), exceeding strict budget \
+                     {raw_budget} bytes",
+                    self.id
+                )));
+            }
+        }
         let mut token_writer = dest_store
             .new_index_file(token_path, token_batch.schema())
             .await?;
