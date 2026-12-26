@@ -47,7 +47,22 @@ pub(crate) struct AppendIdempotencyKey<'a> {
     pub value: &'a str,
 }
 
-impl AppendIdempotencyKey<'_> {
+impl<'a> AppendIdempotencyKey<'a> {
+    pub(crate) fn from_properties(
+        property: &'a str,
+        properties: Option<&'a HashMap<String, String>>,
+    ) -> Result<Self> {
+        let value = properties
+            .and_then(|properties| properties.get(property))
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "append idempotency requires a nonempty transaction property {property:?}"
+                ))
+            })?;
+        Ok(Self { property, value })
+    }
+
     pub(crate) fn matches_properties(&self, properties: &HashMap<String, String>) -> bool {
         properties
             .get(self.property)

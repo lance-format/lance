@@ -87,6 +87,9 @@ public class WriteDatasetBuilder {
   private Optional<Boolean> allowExternalBlobOutsideBases = Optional.empty();
   private Optional<Long> blobPackFileSizeThreshold = Optional.empty();
   private Session session;
+  private Optional<String> appendIdempotencyProperty = Optional.empty();
+  private Optional<String> appendIdempotencyValue = Optional.empty();
+  private Optional<ReadSnapshot> readSnapshot = Optional.empty();
 
   /** Creates a new builder instance. Package-private, use Dataset.write() instead. */
   WriteDatasetBuilder() {
@@ -186,6 +189,33 @@ public class WriteDatasetBuilder {
   public WriteDatasetBuilder mode(WriteParams.WriteMode mode) {
     Preconditions.checkNotNull(mode);
     this.mode = mode;
+    return this;
+  }
+
+  /**
+   * Deduplicate a batch on an existing table in APPEND mode. Supply a reader or stream. Retain the
+   * original snapshot and intervening history and reuse all three arguments on retries. The first
+   * append wins even when a retry supplies different data. A replay throws {@link
+   * AppendAlreadyCommittedException} with the winning version.
+   *
+   * <pre>{@code
+   * Dataset.write().uri(path).reader(reader).mode(WriteParams.WriteMode.APPEND)
+   *     .appendIdempotency("job", "batch-42", snapshot).execute();
+   * }</pre>
+   *
+   * @param property transaction property identifying the batch
+   * @param value unique batch identifier
+   * @param snapshot result of {@link Dataset#readSnapshot()} before the first attempt
+   * @return this builder
+   */
+  public WriteDatasetBuilder appendIdempotency(
+      String property, String value, ReadSnapshot snapshot) {
+    Preconditions.checkNotNull(property);
+    Preconditions.checkNotNull(value);
+    Preconditions.checkNotNull(snapshot);
+    appendIdempotencyProperty = Optional.of(property);
+    appendIdempotencyValue = Optional.of(value);
+    readSnapshot = Optional.of(snapshot);
     return this;
   }
 
@@ -441,6 +471,12 @@ public class WriteDatasetBuilder {
               + "Use only one of: reader(), stream(), or schema().");
     }
 
+    if (readSnapshot.isPresent()
+        && (mode != WriteParams.WriteMode.APPEND || (reader == null && stream == null))) {
+      throw new IllegalArgumentException(
+          "Append idempotency requires APPEND mode and a reader or stream");
+    }
+
     boolean ownsAllocator = (this.allocator == null);
     BufferAllocator effectiveAllocator =
         ownsAllocator ? new RootAllocator(Long.MAX_VALUE) : this.allocator;
@@ -590,26 +626,8 @@ public class WriteDatasetBuilder {
 
   private Dataset createDatasetWithStream(
       BufferAllocator effectiveAllocator, String path, WriteParams params) {
-    // If stream is directly provided, use it
-    if (stream != null) {
-      return Dataset.create(effectiveAllocator, stream, path, params);
-    }
-
-    // If reader is provided, convert to stream
-    if (reader != null) {
-      BufferAllocator exportAllocator = resolveReaderExportAllocator(reader, effectiveAllocator);
-      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(effectiveAllocator)) {
-        Data.exportArrayStream(exportAllocator, reader, tempStream);
-        return Dataset.create(effectiveAllocator, tempStream, path, params);
-      }
-    }
-
-    // If only schema is provided (empty table), use Dataset.create with schema
-    if (schema != null) {
-      return Dataset.create(effectiveAllocator, path, schema, params);
-    }
-
-    throw new IllegalStateException("No data source provided");
+    return createDatasetWithStreamAndNamespaceClient(
+        effectiveAllocator, path, params, null, null, false, false);
   }
 
   private Dataset createDatasetWithStreamAndNamespaceClient(
@@ -630,7 +648,10 @@ public class WriteDatasetBuilder {
           namespaceClient,
           tableId,
           namespaceClientManagedVersioning,
-          enableNamespaceStorageOptions);
+          enableNamespaceStorageOptions,
+          appendIdempotencyProperty,
+          appendIdempotencyValue,
+          readSnapshot);
     }
 
     // If reader is provided, convert to stream
@@ -646,7 +667,10 @@ public class WriteDatasetBuilder {
             namespaceClient,
             tableId,
             namespaceClientManagedVersioning,
-            enableNamespaceStorageOptions);
+            enableNamespaceStorageOptions,
+            appendIdempotencyProperty,
+            appendIdempotencyValue,
+            readSnapshot);
       }
     }
 

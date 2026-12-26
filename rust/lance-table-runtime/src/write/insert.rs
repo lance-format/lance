@@ -22,11 +22,12 @@ use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use tracing::info;
 
 use crate::blob::{BlobPayloadInventory, prepared_to_logical_blob_schema};
+use crate::commit::conflict_resolver::AppendIdempotencyKey;
 use crate::commit::{
     CommitArtifacts, CommitDestination, CommitIndexHook, CommitLifecycleHook,
     validate_commit_handler_override,
 };
-use crate::{CommitBuilder, Table, TableBuilder, TableSession};
+use crate::{CommitBuilder, ReadSnapshot, Table, TableBuilder, TableSession};
 
 use super::bases::inherit_table_bindings;
 use super::schema::{
@@ -69,6 +70,7 @@ pub struct InsertBuilder<'a> {
     dest: CommitDestination<'a>,
     // TODO: make these parameters a part of the builder, and add specific methods.
     params: Option<&'a WriteParams>,
+    append_idempotency: Option<(&'a str, &'a ReadSnapshot)>,
     write_progress: Option<WriteProgressFn>,
     preassigned_data_file_name: Option<Arc<String>>,
     inherited_field_ids: bool,
@@ -86,6 +88,7 @@ impl<'a> InsertBuilder<'a> {
         Self {
             dest: dest.into(),
             params: None,
+            append_idempotency: None,
             write_progress: None,
             preassigned_data_file_name: None,
             inherited_field_ids: false,
@@ -101,6 +104,40 @@ impl<'a> InsertBuilder<'a> {
     /// Set the options for fragment writing and publication.
     pub fn with_params(mut self, params: &'a WriteParams) -> Self {
         self.params = Some(params);
+        self
+    }
+
+    /// Deduplicate appends by a transaction property on an existing table.
+    ///
+    /// Set the property in [`WriteParams::transaction_properties`]. Reuse its
+    /// nonempty value and the **original** snapshot for every retry. The first
+    /// append wins even if later attempts supply different rows. Keep the read
+    /// version and transaction history available until retries finish.
+    /// A replay reports the winning version via
+    /// [`lance_core::Error::append_already_committed_version`].
+    ///
+    /// Only committed appends support this option. For staged writes set the
+    /// property and snapshot on [`CommitBuilder`] at commit time.
+    ///
+    /// ```no_run
+    /// # use lance_table_runtime::{Table, InsertBuilder, WriteMode, WriteParams};
+    /// # use std::{collections::HashMap, sync::Arc};
+    /// # async fn append(ds: Arc<Table>, data: Vec<arrow_array::RecordBatch>) -> lance_core::Result<()> {
+    /// let snapshot = ds.read_snapshot().await?;
+    /// let params = WriteParams { mode: WriteMode::Append, ..Default::default() }
+    ///     .with_transaction_properties(HashMap::from([("job".into(), "batch-42".into())]));
+    /// InsertBuilder::new(ds).with_params(&params)
+    ///     .with_append_idempotency("job", &snapshot)
+    ///     .execute(data).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_append_idempotency(
+        mut self,
+        property: &'a str,
+        snapshot: &'a ReadSnapshot,
+    ) -> Self {
+        self.append_idempotency = Some((property, snapshot));
         self
     }
 
@@ -259,7 +296,7 @@ impl<'a> InsertBuilder<'a> {
         // Started before the source is read: reading its schema reads its
         // first batch.
         let write_stage = stages.start("write_fragments");
-        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (stream, schema, context) = self.prepare_stream(source, false).await?;
         // Every partition writes with the schema inferred from the first source.
         let additional_streams = additional_sources.map(|sources| {
             sources
@@ -274,7 +311,7 @@ impl<'a> InsertBuilder<'a> {
             .write_uncommitted_fragments_stream_impl(
                 stream,
                 schema,
-                false,
+                context,
                 true,
                 pending.clone(),
                 additional_streams,
@@ -382,9 +419,9 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<WrittenFragments> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (stream, schema, context) = self.prepare_stream(source, true).await?;
         let (written, _) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, context, false, None, None)
             .await?;
         write_stage.complete();
         scope.finish();
@@ -401,9 +438,9 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<(WrittenFragments, CommitArtifacts)> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (stream, schema, context) = self.prepare_stream(source, true).await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true, true, None, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, context, true, None, None)
             .await?;
         let artifacts = Self::build_commit_artifacts(&written, &context);
         write_stage.complete();
@@ -483,6 +520,11 @@ impl<'a> InsertBuilder<'a> {
             .with_pending_data_uploads(pending)
             .use_non_reusable_field_ids(context.params.enable_non_reusable_field_ids);
 
+        if let Some((property, snapshot)) = self.append_idempotency {
+            commit_builder = commit_builder
+                .with_read_snapshot(snapshot.clone())
+                .with_append_idempotency_property(property);
+        }
         if context.dest.table().is_none()
             && context.storage.native_initial_manifest_fsync().is_some()
         {
@@ -525,7 +567,7 @@ impl<'a> InsertBuilder<'a> {
                 .with_data_fragments(fragments)
                 .with_target_bases(context.target_bases.clone())
                 .with_blob_payloads(context.created_blob_payloads.clone());
-            commit_builder = commit_builder.with_artifacts(artifacts);
+            commit_builder = commit_builder.with_fresh_artifacts(artifacts);
         }
 
         let stage = stages.start("commit");
@@ -558,11 +600,11 @@ impl<'a> InsertBuilder<'a> {
             }
         }
         let reader = RecordBatchIterator::new(data.into_iter().map(Ok), schema);
-        let (stream, schema) = StreamingWriteSource::into_stream_and_schema(reader).await?;
+        let (stream, schema, context) = self.prepare_stream(reader, staged).await?;
         self.write_uncommitted_fragments_stream_impl(
             stream,
             schema,
-            staged,
+            context,
             track_blob_payloads,
             pending_single_puts,
             None,
@@ -579,9 +621,9 @@ impl<'a> InsertBuilder<'a> {
     ) -> Result<Transaction> {
         let scope = self.observe()?;
         let write_stage = scope.stages().start("write_fragments");
-        let (stream, schema) = source.into_stream_and_schema().await?;
+        let (stream, schema, context) = self.prepare_stream(source, true).await?;
         let (written, context) = self
-            .write_uncommitted_fragments_stream_impl(stream, schema, true, false, None, None)
+            .write_uncommitted_fragments_stream_impl(stream, schema, context, false, None, None)
             .await?;
         let transaction = Self::build_transaction(written, &context)?;
         write_stage.complete();
@@ -589,17 +631,33 @@ impl<'a> InsertBuilder<'a> {
         Ok(transaction)
     }
 
+    async fn prepare_stream(
+        &self,
+        source: impl StreamingWriteSource,
+        staged: bool,
+    ) -> Result<(SendableRecordBatchStream, Schema, WriteContext<'a>)> {
+        // Validate keyed writes before polling a potentially non-replayable source.
+        // Ordinary writes continue to resolve the destination after schema inference.
+        if self.append_idempotency.is_some() {
+            let context = Box::pin(self.resolve_context(staged)).await?;
+            let (stream, schema) = source.into_stream_and_schema().await?;
+            Ok((stream, schema, context))
+        } else {
+            let (stream, schema) = source.into_stream_and_schema().await?;
+            let context = Box::pin(self.resolve_context(staged)).await?;
+            Ok((stream, schema, context))
+        }
+    }
+
     async fn write_uncommitted_fragments_stream_impl(
         &self,
         stream: SendableRecordBatchStream,
         schema: Schema,
-        staged: bool,
+        mut context: WriteContext<'a>,
         track_blob_payloads: bool,
         pending_single_puts: Option<lance_io::object_writer::PendingSinglePutCollector>,
         additional_streams: Option<Vec<SendableRecordBatchStream>>,
     ) -> Result<(WrittenFragments, WriteContext<'_>)> {
-        // Resolve the destination once for fragment staging and final publication.
-        let mut context = Box::pin(self.resolve_context()).await?;
         // An empty list of additional streams still carries the format requirement.
         if additional_streams.is_some()
             && matches!(
@@ -622,7 +680,7 @@ impl<'a> InsertBuilder<'a> {
 
         let (stream, schema) = Self::convert_to_table_representation(&context, stream, schema)?;
         self.validate_write(&mut context, &schema)?;
-        if staged {
+        if context.staged {
             // Before any data file is written.
             reject_staged_non_reusable_create(&context)?;
         }
@@ -652,12 +710,13 @@ impl<'a> InsertBuilder<'a> {
             ));
         }
         // All partitions share one inventory for cleanup or transfer to the caller.
-        let created_blob_payloads =
-            if (!track_blob_payloads && staged) || self.preassigned_data_file_name.is_some() {
-                None
-            } else {
-                Some(BlobPayloadInventory::default())
-            };
+        let created_blob_payloads = if (!track_blob_payloads && context.staged)
+            || self.preassigned_data_file_name.is_some()
+        {
+            None
+        } else {
+            Some(BlobPayloadInventory::default())
+        };
         let write_partition = |stream| {
             Box::pin(write_fragments(
                 context.storage_version,
@@ -866,8 +925,28 @@ impl<'a> InsertBuilder<'a> {
         Ok(())
     }
 
-    async fn resolve_context(&self) -> Result<WriteContext<'a>> {
+    async fn resolve_context(&self, staged: bool) -> Result<WriteContext<'a>> {
         let mut params = self.params.cloned().unwrap_or_default();
+        if let Some((property, _)) = self.append_idempotency {
+            if staged
+                || !matches!(params.mode, WriteMode::Append)
+                || params.disable_transaction_file
+                || self.preassigned_data_file_name.is_some()
+            {
+                return Err(Error::invalid_input(
+                    "append idempotency requires a committed append with transaction files and generated data file names",
+                ));
+            }
+            if property.is_empty() {
+                return Err(Error::invalid_input(
+                    "append idempotency property name cannot be empty",
+                ));
+            }
+            AppendIdempotencyKey::from_properties(
+                property,
+                params.transaction_properties.as_deref(),
+            )?;
+        }
         if let Some(cb) = self.write_progress.clone() {
             params.write_progress = Some(cb);
         }
@@ -944,9 +1023,22 @@ impl<'a> InsertBuilder<'a> {
             }
         };
 
+        let dest = if let Some((_, snapshot)) = self.append_idempotency {
+            // Bind schema, field IDs, storage format and bases to the same version
+            // that the commit will use to check the intervening history.
+            let table = dest
+                .table()
+                .ok_or_else(|| snapshot.missing_destination(&dest.uri()))?;
+            let original = snapshot.checkout(table, storage.clone()).await?;
+            original.view().ensure_branch_exists().await?;
+            CommitDestination::Table(Arc::new(original))
+        } else {
+            dest
+        };
         let storage_version = resolve_effective_write_version(dest.table(), &params);
 
         Ok(WriteContext {
+            staged,
             params,
             dest,
             storage,
@@ -960,6 +1052,7 @@ impl<'a> InsertBuilder<'a> {
 }
 
 struct WriteContext<'a> {
+    staged: bool,
     params: WriteParams,
     dest: CommitDestination<'a>,
     storage: Arc<Storage>,
