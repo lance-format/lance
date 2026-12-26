@@ -13,7 +13,10 @@ use arrow_schema::Schema as ArrowSchema;
 use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
 use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{
-    common::tree_node::{Transformed, TransformedResult, TreeNode},
+    common::{
+        JoinSide,
+        tree_node::{Transformed, TransformedResult, TreeNode},
+    },
     config::ConfigOptions,
     error::Result as DFResult,
     physical_optimizer::{
@@ -24,12 +27,19 @@ use datafusion::{
         },
         optimizer::PhysicalOptimizer,
     },
-    physical_plan::{ExecutionPlan, projection::ProjectionExec},
+    physical_plan::{
+        ExecutionPlan,
+        joins::HashJoinExec,
+        projection::ProjectionExec,
+        repartition::RepartitionExec,
+        sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
+    },
 };
-use datafusion_physical_expr::{PhysicalExpr, expressions::Column};
+use datafusion_physical_expr::{PhysicalExpr, expressions::Column, utils::collect_columns};
 use lance_core::utils::tokio::{
     get_global_num_compute_intensive_cpus, get_num_compute_intensive_cpus,
 };
+use lance_datafusion::dictionary_keys::{narrow_dictionary_keys, widen_dictionary_keys};
 
 /// Rule that eliminates take nodes that are immediately followed by another
 /// take node, fetching the union of the columns in a single node instead.
@@ -253,6 +263,103 @@ impl PhysicalOptimizerRule for EnforceDistribution {
 
     fn name(&self) -> &str {
         "EnforceDistribution"
+    }
+
+    fn schema_check(&self) -> bool {
+        true
+    }
+}
+
+/// Rule that sorts, joins and repartitions rows with 32-bit dictionary keys.
+///
+/// These operators put rows of many batches into one, which needs one dictionary
+/// with the values of all its rows. Every fragment has dictionaries of its own, so
+/// the values may not fit the key type of the column. Arrow also reports that for
+/// values that do fit, because it merges dictionaries without finding every
+/// duplicate. The output gets the column types back, in smaller batches where needed.
+#[derive(Debug)]
+pub struct WidenDictionaryKeys;
+
+impl WidenDictionaryKeys {
+    fn gathers_rows(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        plan.downcast_ref::<SortExec>().is_some()
+            || plan.downcast_ref::<SortPreservingMergeExec>().is_some()
+            || plan.downcast_ref::<RepartitionExec>().is_some()
+            || plan.downcast_ref::<HashJoinExec>().is_some()
+    }
+
+    /// Whether the keys or the filter of `join` read a column that has another type
+    /// in `inputs`. They are bound to the types of the join's own inputs.
+    fn changes_join_condition(join: &HashJoinExec, inputs: &[Arc<dyn ExecutionPlan>]) -> bool {
+        let (left, right) = (join.left().schema(), join.right().schema());
+        let (new_left, new_right) = (inputs[0].schema(), inputs[1].schema());
+        let left_changes =
+            |index: usize| left.field(index).data_type() != new_left.field(index).data_type();
+        let right_changes =
+            |index: usize| right.field(index).data_type() != new_right.field(index).data_type();
+        let changes_keys = join.on().iter().any(|(left_key, right_key)| {
+            collect_columns(left_key)
+                .iter()
+                .any(|column| left_changes(column.index()))
+                || collect_columns(right_key)
+                    .iter()
+                    .any(|column| right_changes(column.index()))
+        });
+        changes_keys
+            || join.filter().is_some_and(|filter| {
+                filter
+                    .column_indices()
+                    .iter()
+                    .any(|column| match column.side {
+                        JoinSide::Left => left_changes(column.index),
+                        JoinSide::Right => right_changes(column.index),
+                        JoinSide::None => false,
+                    })
+            })
+    }
+}
+
+impl PhysicalOptimizerRule for WidenDictionaryKeys {
+    fn optimize(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        _config: &ConfigOptions,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        plan.transform_up(|plan| {
+            if !Self::gathers_rows(&plan) {
+                return Ok(Transformed::no(plan));
+            }
+            let inputs = plan
+                .children()
+                .into_iter()
+                .map(|input| widen_dictionary_keys(input.clone()))
+                .collect::<Vec<_>>();
+            let is_unchanged = plan
+                .children()
+                .into_iter()
+                .zip(&inputs)
+                .all(|(input, widened)| Arc::ptr_eq(input, widened));
+            if is_unchanged
+                || plan
+                    .downcast_ref::<HashJoinExec>()
+                    .is_some_and(|join| Self::changes_join_condition(join, &inputs))
+            {
+                return Ok(Transformed::no(plan));
+            }
+            let schema = plan.schema();
+            let widened = replace_children_if_necessary(plan.clone(), inputs)?;
+            let restored = narrow_dictionary_keys(widened, &schema)?;
+            // Columns are restored by name, and a join can have two of one name.
+            if restored.schema() != schema {
+                return Ok(Transformed::no(plan));
+            }
+            Ok(Transformed::yes(restored))
+        })
+        .data()
+    }
+
+    fn name(&self) -> &str {
+        "widen_dictionary_keys"
     }
 
     fn schema_check(&self) -> bool {

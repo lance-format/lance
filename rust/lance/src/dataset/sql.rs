@@ -6,6 +6,7 @@ use crate::datafusion::LanceTableProvider;
 use crate::dataset::scanner::validate_batch_size;
 use crate::dataset::udtf::{HybridQueryUDTF, VectorQueryUDTF, search::SearchTableProvider};
 use crate::dataset::utils::to_logical_stream;
+use crate::io::exec::WidenDictionaryKeys;
 use arrow_array::RecordBatch;
 use datafusion::common::{
     DataFusionError, ParamValues, TableReference,
@@ -293,6 +294,7 @@ impl SqlQueryBuilder {
             .with_runtime_env(Arc::new(RuntimeEnv::default()))
             .with_default_features()
             .with_optimizer_rules(replace_simplify_expressions_rule(Optimizer::new().rules))
+            .with_physical_optimizer_rule(Arc::new(WidenDictionaryKeys))
             .build();
         let ctx = SessionContext::new_with_state(state);
         let columns = [(self.with_row_id, ROW_ID), (self.with_row_addr, ROW_ADDR)];
@@ -1211,8 +1213,11 @@ mod tests {
     use crate::{Dataset, Error};
     use all_asserts::assert_true;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::{Int32Type, Int64Type, UInt64Type};
-    use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
+    use arrow_array::types::{Int8Type, Int32Type, Int64Type, UInt64Type};
+    use arrow_array::{
+        Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, RecordBatchIterator,
+        StringArray, UInt64Array,
+    };
     use arrow_schema::Schema as ArrowSchema;
     use arrow_schema::{DataType, Field};
     use datafusion::common::{DataFusionError, ParamValues, ScalarValue};
@@ -2515,6 +2520,102 @@ mod tests {
                 &[0, 1, 2]
             );
         }
+    }
+
+    /// Every fragment has a dictionary of its own, and an `Int8` key addresses 128
+    /// values. The fragments have 330 values together, or the same 120, for which
+    /// Arrow's merge reports an overflow as well.
+    #[rstest]
+    #[case::order_by_id("SELECT id, tag FROM dataset ORDER BY id DESC")]
+    #[case::order_by_tag("SELECT id, tag FROM dataset ORDER BY tag, id")]
+    #[case::limit("SELECT id, tag FROM dataset ORDER BY id LIMIT 300")]
+    #[case::join("SELECT a.id, b.tag FROM dataset a JOIN dataset b ON a.id = b.id")]
+    #[case::join_filter(
+        "SELECT a.id, b.tag FROM dataset a LEFT JOIN dataset b \
+         ON a.id = b.id AND a.id <= b.id ORDER BY a.id"
+    )]
+    #[tokio::test]
+    async fn test_sql_gathers_rows_of_different_dictionaries(
+        #[case] sql: &str,
+        #[values(true, false)] shares_values: bool,
+    ) {
+        const ROWS_PER_FRAGMENT: i32 = 120;
+        let tag = |id: i32| {
+            let value = if shares_values {
+                (id * 7 + id / ROWS_PER_FRAGMENT * 13) % 120
+            } else {
+                id
+            };
+            (id % 11 != 0).then(|| format!("tag-{value}"))
+        };
+        let batches = (0..3)
+            .map(|fragment| {
+                let ids = fragment * ROWS_PER_FRAGMENT..(fragment + 1) * ROWS_PER_FRAGMENT;
+                let tags = ids.clone().map(tag).collect::<Vec<_>>();
+                let tags = tags
+                    .iter()
+                    .map(|tag| tag.as_deref())
+                    .collect::<DictionaryArray<Int8Type>>();
+                RecordBatch::try_from_iter_with_nullable([
+                    (
+                        "id",
+                        Arc::new(Int32Array::from_iter_values(ids)) as ArrayRef,
+                        false,
+                    ),
+                    ("tag", Arc::new(tags) as ArrayRef, true),
+                ])
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let schema = batches[0].schema();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: ROWS_PER_FRAGMENT as usize,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.get_fragments().len(), 3);
+
+        let batches = dataset
+            .sql(sql)
+            .build()
+            .await
+            .unwrap()
+            .into_batch_records()
+            .await
+            .unwrap();
+        let mut rows = Vec::new();
+        for batch in &batches {
+            assert_eq!(batch.column(1).data_type(), schema.field(1).data_type());
+            let ids = batch.column(0).as_primitive::<Int32Type>();
+            let tags = arrow_cast::cast(batch.column(1), &DataType::Utf8).unwrap();
+            let tags = tags.as_string::<i32>();
+            rows.extend(
+                ids.values()
+                    .iter()
+                    .zip(tags)
+                    .map(|(id, tag)| (*id, tag.map(str::to_string))),
+            );
+        }
+
+        let mut expected = (0..3 * ROWS_PER_FRAGMENT)
+            .map(|id| (id, tag(id)))
+            .collect::<Vec<_>>();
+        if sql.contains("DESC") {
+            expected.reverse();
+        } else if sql.contains("ORDER BY tag") {
+            // Nulls are last.
+            expected.sort_by_key(|(id, tag)| (tag.is_none(), tag.clone(), *id));
+        } else if sql.contains("LIMIT") {
+            expected.truncate(300);
+        } else if !sql.contains("ORDER BY") {
+            rows.sort();
+        }
+        assert_eq!(rows, expected);
     }
 
     #[tokio::test]
