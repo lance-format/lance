@@ -962,6 +962,49 @@ def test_add_columns_udf_pandas_rejects_map_to_list_field_loss(
     assert lance.dataset(tmp_path).schema.names == ["a"]
 
 
+@pytest.mark.parametrize("use_fragments", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize("index_name", ["key", None])
+def test_add_columns_udf_pandas_on_table_with_stored_index(
+    tmp_path, index_name, decorated, use_fragments
+):
+    index = pd.Index(["x", "y", "z"], name=index_name)
+    frame = pd.DataFrame({"a": [1, 2, 3]}, index=index)
+    dataset = lance.write_dataset(frame, tmp_path, max_rows_per_file=2)
+
+    def double_a(batch):
+        df = batch.to_pandas()
+        return pd.DataFrame({"double_a": 2 * df["a"]})
+
+    udf = lance.batch_udf()(double_a) if decorated else double_a
+    expected = pa.Table.from_pandas(frame).append_column(
+        "double_a", pa.array([2, 4, 6])
+    )
+    check_add_columns(dataset, expected, use_fragments, udf)
+    if not use_fragments:
+        # The table still restores its index.
+        restored = dataset.to_table().to_pandas()
+        pd.testing.assert_frame_equal(restored, frame.assign(double_a=[2, 4, 6]))
+
+
+@pytest.mark.parametrize("read_columns", [None, ["a"], ["s.x", "_rowid"]])
+def test_add_columns_udf_infers_schema_without_schema_metadata(tmp_path, read_columns):
+    table = pa.table({"a": [1, 2], "s": [{"x": 1, "y": 2}, {"x": 3, "y": 4}]})
+    table = table.replace_schema_metadata({"owner": "tests"})
+    dataset = lance.write_dataset(table, tmp_path)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one, read_columns=read_columns)
+
+    sample, batch = seen
+    assert sample.equals(batch, check_metadata=True)
+    assert dataset.schema.metadata == {b"owner": b"tests"}
+
+
 @pytest.mark.parametrize("decorated", [False, True])
 def test_add_columns_pandas_inferred_schema_rejects_new_field(tmp_path, decorated):
     # The schema is inferred from the first row, which lacks `y`.
