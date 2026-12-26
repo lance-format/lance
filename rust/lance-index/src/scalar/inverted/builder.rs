@@ -514,15 +514,14 @@ impl InvertedIndexBuilder {
             self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
         }
 
-        let (mut files, packed_partitions) = self
-            .merge_existing_segments(
-                dest_store,
-                sources,
-                total_partitions,
-                retained_segments_resident_bytes,
-                peeked_second_resident_bytes,
-            )
-            .await?;
+        let (mut files, packed_partitions) = Box::pin(self.merge_existing_segments(
+            dest_store,
+            sources,
+            total_partitions,
+            retained_segments_resident_bytes,
+            peeked_second_resident_bytes,
+        ))
+        .await?;
         let post_merge_partitions = self.new_partitions.len();
 
         let new_data = document_input(new_data, doc_col)?;
@@ -543,8 +542,13 @@ impl InvertedIndexBuilder {
         } else {
             FinalizeOptions::default()
         };
-        self.write_with_packed_partitions(dest_store, files, finalize_options, &packed_partitions)
-            .await
+        Box::pin(self.write_with_packed_partitions(
+            dest_store,
+            files,
+            finalize_options,
+            &packed_partitions,
+        ))
+        .await
     }
 
     async fn merge_existing_segments(
@@ -1458,8 +1462,7 @@ impl InvertedIndexBuilder {
         options: FinalizeOptions,
     ) -> Result<Vec<IndexFile>> {
         let empty = BTreeSet::new();
-        self.write_with_packed_partitions(dest_store, files, options, &empty)
-            .await
+        Box::pin(self.write_with_packed_partitions(dest_store, files, options, &empty)).await
     }
 
     async fn write_with_packed_partitions(
@@ -2078,8 +2081,7 @@ impl InnerBuilder {
             self.format_version,
             self.block_size,
         );
-        self.write_with_schema_and_options(store, schema, write_options, None, None)
-            .await
+        Box::pin(self.write_with_schema_and_options(store, schema, write_options, None, None)).await
     }
 
     async fn write_with_schema_and_options(
@@ -2106,7 +2108,12 @@ impl InnerBuilder {
             // overwriting postings or tokens so a rejection never leaves a
             // same-store destination with mismatched files.
             if let Some(carried_ref) = carried.as_ref() {
-                validate_remapped_docs_read_budget(&docs, identity_column, carried_ref).await?;
+                Box::pin(validate_remapped_docs_read_budget(
+                    &docs,
+                    identity_column,
+                    carried_ref,
+                ))
+                .await?;
             }
             let posting_file = Self::write_posting_lists_inner(
                 id,
@@ -2338,7 +2345,14 @@ impl InnerBuilder {
 
         log::info!("writing docs of partition {}", id);
         if let Some(carried) = carried {
-            return write_remapped_docs(store, path, docs, identity_column, carried).await;
+            return Box::pin(write_remapped_docs(
+                store,
+                path,
+                docs,
+                identity_column,
+                carried,
+            ))
+            .await;
         }
         let base_schema = docs.batch_schema(identity_column);
         let columns = document_columns(store);
