@@ -1243,7 +1243,7 @@ impl InvertedIndexBuilder {
                                             .await?;
                                         tracing::debug!(
                                             partition_id = part_id,
-                                            row_ids_changed = true,
+                                            row_ids_changed,
                                             "completed fast-path-1 doc-only FTS partition remap"
                                         );
                                         return Result::Ok(PartitionRemapResult::Done(vec![
@@ -1303,7 +1303,7 @@ impl InvertedIndexBuilder {
                                 };
                                 tracing::debug!(
                                     partition_id = part_id,
-                                    row_ids_changed = true,
+                                    row_ids_changed,
                                     "completed fast-path-1 doc-only FTS partition remap"
                                 );
                                 return Result::Ok(PartitionRemapResult::Done(vec![

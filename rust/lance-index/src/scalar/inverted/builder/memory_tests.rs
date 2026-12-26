@@ -598,7 +598,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     });
     let rows0 = if filter_source {
         // Bounded vocabulary (~802 distinct tokens) with 48 distinct tokens per
-        // document across 50,000 docs (~2.4M unique postings -> invert.lance >= 7 MiB,
+        // document across 50,000 docs (~2.4M unique postings ->
         // `estimated_decoded_bytes >= 6 MiB`) while the rebuilt FST workspace
         // fits cleanly inside the 6 MiB strict budget (and rejects at 1 MiB).
         let mut rows = Vec::with_capacity(50_000);
