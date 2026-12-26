@@ -5386,6 +5386,7 @@ dependencies = [
  "dashmap",
  "datafusion",
  "lance",
+ "lance-datafusion",
  "lance-derive",
  "lance-namespace",
  "lance-namespace-impls",
