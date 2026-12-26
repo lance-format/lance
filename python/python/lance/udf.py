@@ -27,6 +27,7 @@ from .dependencies import (
     _check_for_pandas,
 )
 from .dependencies import pandas as pd
+from .lance import _parse_field_path
 from .types import _coerce_reader, _rebase_nested_structs
 from .util import _whole_dataset
 
@@ -360,6 +361,30 @@ def _quoted(name: str) -> str:
     return f"`{name.replace('`', '``')}`"
 
 
+def _select_paths(
+    column: pa.Array, field: pa.Field, paths: List[List[str]]
+) -> pa.Array:
+    """Keep the struct fields of ``column`` that ``paths`` select, in that order.
+
+    An empty path selects every field. A list, a map or the description of a
+    blob is returned whole.
+    """
+    is_blob = b"lance-encoding:blob" in (field.metadata or {})
+    if not any(paths) or is_blob or not pa.types.is_struct(column.type):
+        return column
+    indices = {child.name: i for i, child in enumerate(column.type)}
+    children, fields = [], []
+    for name in dict.fromkeys(n for path in paths for n in (path[:1] or indices)):
+        if name not in indices:
+            raise ValueError(f"No field named {name!r} in {column.type}")
+        rest = [path[1:] for path in paths if path[:1] in ([], [name])]
+        selected = column.type.field(indices[name])
+        child = _select_paths(column.field(indices[name]), selected, rest)
+        children.append(child)
+        fields.append(selected.with_type(child.type))
+    return pa.StructArray.from_arrays(children, fields=fields, mask=column.is_null())
+
+
 def normalize_transform(
     udf_like: Dict[str, str] | BatchUDF | ReaderLike,
     data_source: LanceDataset | LanceFragment,
@@ -372,20 +397,32 @@ def normalize_transform(
     all_binary = options.get("blob_handling") == "all_binary"
     data_source = _whole_dataset(data_source)
 
-    filtered_read_columns = None
-    with_row_id = False
-    with_row_address = False
-    if read_columns is not None:
-        filtered_read_columns = []
-        for col in read_columns:
-            if col == "_rowid":
-                with_row_id = True
-            elif col == "_rowaddr":
-                with_row_address = True
-            else:
-                filtered_read_columns.append(col)
-
     def first_batch() -> pa.RecordBatch:
+        # A transform gets a nested path such as ``s.x`` as a struct ``s`` with
+        # the field ``x``. A scan returns a column ``s.x``, so sample all of ``s``.
+        selected = [] if read_columns is None else list(read_columns)
+        paths: Dict[str, List[List[str]]] = {}
+        names = data_source.schema.names
+        for col in selected:
+            if col not in ("_rowid", "_rowaddr"):
+                name, *path = [col] if col in names else _parse_field_path(col)
+                paths.setdefault(name, []).append(path)
+        batch = sample_columns(
+            None if read_columns is None else list(paths),
+            with_row_id="_rowid" in selected,
+            with_row_address="_rowaddr" in selected,
+        )
+        if not any(path for selection in paths.values() for path in selection):
+            return batch
+        columns = [
+            _select_paths(column, field, paths.get(field.name, [[]]))
+            for field, column in zip(batch.schema, batch.columns)
+        ]
+        fields = [f.with_type(c.type) for f, c in zip(batch.schema, columns)]
+        schema = pa.schema(fields, metadata=batch.schema.metadata)
+        return pa.RecordBatch.from_arrays(columns, schema=schema)
+
+    def sample_columns(read_columns, **row_ids) -> pa.RecordBatch:
         def sample(columns, **options):
             return next(
                 iter(data_source.to_batches(columns=columns, limit=1, **options))
@@ -397,9 +434,8 @@ def normalize_transform(
         kinds = {name: _blob_kinds(field) for name, field in source.items()}
         found = set().union(*kinds.values())
         batch = sample(
-            filtered_read_columns,
-            with_row_id=with_row_id,
-            with_row_address=with_row_address,
+            read_columns,
+            **row_ids,
             blob_handling="all_binary" if found == {"legacy"} else None,
         )
         names = [n for n in batch.schema.names if "legacy" in kinds.get(n, ())]

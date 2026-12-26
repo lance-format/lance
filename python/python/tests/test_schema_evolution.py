@@ -282,7 +282,9 @@ def test_add_columns_udf_infers_schema_from_blob_list_next_to_blob_v2(
     assert seen[:2] == [[b"abc"] if all_binary else description, [b"abc"]]
 
 
-@pytest.mark.parametrize("read_columns", [None, ["old"], ["s"]])
+@pytest.mark.parametrize(
+    "read_columns", [None, ["old"], ["s"], ["s.new.size", "s.old"]]
+)
 @pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
 def test_add_columns_udf_infers_schema_from_mixed_blobs(
     tmp_path, options, read_columns
@@ -322,6 +324,39 @@ def test_add_columns_udf_infers_schema_from_mixed_blobs(
     if "s" in row:
         assert row["s"]["old"] == b"defg"
         assert row["s"]["new"]["size"] == 2
+
+
+@pytest.mark.parametrize("use_fragments", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize(
+    "read_columns",
+    [
+        ["s.x"],
+        ["s.in.`p.q`", "id", "s.x"],
+        ["s.in.r", "s", "s.x"],
+        ["`id`", "_rowid", "s.in"],
+    ],
+)
+@pytest.mark.parametrize("first", [None, {"x": 1, "y": 2, "in": None}])
+def test_add_columns_udf_infers_schema_from_nested_columns(
+    tmp_path, first, read_columns, decorated, use_fragments
+):
+    structs = [first, {"x": 3, "y": 4, "in": {"p.q": 5, "r": 6}}]
+    dataset = lance.write_dataset(pa.table({"id": [1, 2], "s": structs}), tmp_path)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    udf = lance.batch_udf()(one) if decorated else one
+    if use_fragments:
+        dataset.get_fragments()[0].merge_columns(udf, columns=read_columns)
+    else:
+        dataset.add_columns(udf, read_columns=read_columns)
+
+    sample, batch = seen
+    assert sample.equals(batch)
 
 
 def test_add_columns_udf_infers_schema_without_read_columns(tmp_path):
