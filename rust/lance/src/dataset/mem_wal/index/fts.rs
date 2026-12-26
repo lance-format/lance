@@ -1771,17 +1771,28 @@ impl FtsMemIndex {
         }
     }
 
-    pub(crate) fn try_with_resolved_field(
+    pub(crate) fn try_with_resolved_field_and_maintenance(
         field_id: i32,
         column_name: String,
         params: InvertedIndexParams,
         resolved_field: ResolvedFtsField,
+        background_maintenance: bool,
     ) -> Result<Self> {
-        let index = Self::try_with_params(field_id, column_name, params)?;
+        let index = Self::try_with_params_and_maintenance(
+            field_id,
+            column_name,
+            params,
+            background_maintenance,
+        )?;
         index.resolved_field.set(resolved_field).map_err(|_| {
             Error::internal("MemWAL FTS traversal was initialized twice".to_string())
         })?;
         Ok(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn background_maintenance(&self) -> bool {
+        self.background_maintenance
     }
 
     /// Override the tail freeze threshold (docs) — the analogue of Lucene's
@@ -5963,24 +5974,40 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
     }
 
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
-        let (column, field_id) = ctx.single_column()?;
-        let params = ctx.params::<FtsParams>()?;
-        let index = match &params.resolved_field {
-            Some(resolved) => FtsMemIndex::try_with_resolved_field(
-                field_id,
-                column.to_string(),
-                params.params.clone(),
-                resolved.clone(),
-            )?,
-            None => {
-                FtsMemIndex::try_with_params(field_id, column.to_string(), params.params.clone())?
-            }
-        };
-        Ok(Arc::new(index))
+        self.create_with_maintenance(ctx, true)
     }
 }
 
 impl FtsMemIndexPlugin {
+    /// Build an FTS index with explicit control over background tiered-merge
+    /// maintenance. Read-only WAL recovery passes `background_maintenance = false`
+    /// so dropped, cancelled, or retried attempts never leave detached merge
+    /// threads holding partitions past drop.
+    pub(crate) fn create_with_maintenance(
+        &self,
+        ctx: &MemIndexBuildContext<'_>,
+        background_maintenance: bool,
+    ) -> Result<Arc<dyn MemIndex>> {
+        let (column, field_id) = ctx.single_column()?;
+        let params = ctx.params::<FtsParams>()?;
+        let index = match &params.resolved_field {
+            Some(resolved) => FtsMemIndex::try_with_resolved_field_and_maintenance(
+                field_id,
+                column.to_string(),
+                params.params.clone(),
+                resolved.clone(),
+                background_maintenance,
+            )?,
+            None => FtsMemIndex::try_with_params_and_maintenance(
+                field_id,
+                column.to_string(),
+                params.params.clone(),
+                background_maintenance,
+            )?,
+        };
+        Ok(Arc::new(index))
+    }
+
     /// What a full-text index covers and needs, read from the base-table index
     /// entry and the schema alone.
     pub(crate) fn resolve_from_metadata(

@@ -5,6 +5,7 @@
 
 mod evolve_schema;
 mod integration;
+mod read_only_recovery;
 mod schema;
 mod v2_0_struct;
 mod wal;

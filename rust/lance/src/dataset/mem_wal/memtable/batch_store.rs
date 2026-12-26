@@ -664,6 +664,28 @@ impl BatchStore {
         self.capacity
     }
 
+    /// Heap bytes occupied by a `BatchStore`'s pre-allocated slot array for
+    /// `capacity` batches.
+    #[inline]
+    pub(crate) fn slots_bytes(capacity: usize) -> usize {
+        capacity.saturating_mul(std::mem::size_of::<UnsafeCell<MaybeUninit<BatchSlot>>>())
+    }
+
+    /// Upper bound on the retained-buffer bytes `batches` would charge if
+    /// appended to a `BatchStore`, deduplicating buffers across `batches` using
+    /// the same accounting pass [`Self::append_batches`] runs.
+    pub(crate) fn estimate_batches_retained_bytes(batches: &[RecordBatch]) -> usize {
+        let mut seen = FxHashSet::default();
+        let mut tracker = RetainedTracker {
+            seen: &mut seen,
+            added: 0,
+        };
+        for batch in batches {
+            let _ = StoredBatch::account_batch(batch, Some(&mut tracker));
+        }
+        tracker.added
+    }
+
     /// Returns true if the store is full.
     #[inline]
     pub fn is_full(&self) -> bool {
