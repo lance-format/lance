@@ -25,7 +25,7 @@ use std::sync::Arc;
 pub trait IndexBuildProgress: std::fmt::Debug + Sync + Send {
     /// Optional per-file observer for bulk copies. File identities distinguish
     /// concurrent copies within this build.
-    fn copy_observer(&self) -> Option<&dyn lance_io::object_store::CopyObserver> {
+    fn copy_observer(&self) -> Option<&dyn lance_io::storage::CopyObserver> {
         None
     }
 

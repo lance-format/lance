@@ -32,8 +32,8 @@ use lance_index::{
     },
 };
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
+    storage::Storage,
     utils::CachedFileSize,
 };
 use lance_linalg::distance::DistanceType;
@@ -85,7 +85,7 @@ impl Dataset {
             .iter()
             .find(|index| index.uuid == *uuid)
             .ok_or_else(|| Error::index_not_found(format!("uuid={uuid}")))?;
-        let store = self.object_store_for_index(segment).await?;
+        let store = self.storage_for_index(segment).await?;
         let path = self
             .indice_files_dir(segment)?
             .join(uuid.to_string())
@@ -494,11 +494,11 @@ const SHAPE_SCHEMA_ONLY_TAIL_READ_BYTES: u64 = 4096;
 /// object-store `block_size` (64 KiB) so small model files (`<= 64 KiB`, such
 /// as modern `IVF_PQ` `auxiliary.idx` with external codebooks) are served in a
 /// single physical GET via `TailCachedRangeReader` (matching `SmallReader`),
-/// while large `ObjectStoreParams::block_size` overrides (e.g. 16 MiB) remain
+/// while large `StorageParams::block_size` overrides (e.g. 16 MiB) remain
 /// strictly bounded to `<= 64 KiB`.
 const SHAPE_MAX_MODEL_TAIL_READ_BYTES: u64 = 64 * 1024;
 
-fn bounded_model_tail_read_bytes(store: &ObjectStore) -> u64 {
+fn bounded_model_tail_read_bytes(store: &Storage) -> u64 {
     (store.block_size() as u64).clamp(
         SHAPE_SCHEMA_ONLY_TAIL_READ_BYTES,
         SHAPE_MAX_MODEL_TAIL_READ_BYTES,
@@ -507,7 +507,7 @@ fn bounded_model_tail_read_bytes(store: &ObjectStore) -> u64 {
 
 async fn validate_cached_or_read_aux_identity_domain(
     dataset: &Dataset,
-    store: &Arc<ObjectStore>,
+    store: &Arc<Storage>,
     aux_path: &lance_io::storage::Path,
     segment: &TableIndexMetadata,
     model_budget: Option<&Arc<PlanningModelByteBudget>>,
@@ -561,7 +561,7 @@ async fn validate_cached_or_read_aux_identity_domain(
 /// admitting cache entries.
 ///
 /// Uses `open_range_reader` + `TailCachedRangeReader` (bypassing whole-object
-/// `SmallReader` even under large `ObjectStoreParams::block_size`) and bounds
+/// `SmallReader` even under large `StorageParams::block_size`) and bounds
 /// expanded metadata/schema reads under `model_budget` before allocating them.
 ///
 /// When `check_aux_domain` is true, concurrently reads `auxiliary.idx`'s schema
@@ -582,7 +582,7 @@ pub async fn inspect_vector_segment_query_summary(
     frag_reuse_uuid: Option<&Uuid>,
 ) -> Result<Option<VectorQuerySummary>> {
     let (_, element_type) = get_vector_type(dataset.schema(), field_path)?;
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let index_dir = dataset.indice_files_dir(segment)?;
     let uuid_str = segment.uuid.to_string();
     let index_path = index_dir
@@ -986,7 +986,7 @@ enum QuantizerPhase {
 /// tensors, or admitting `index_cache` entries.
 ///
 /// Uses `open_range_reader` + `TailCachedRangeReader` (bypassing whole-object
-/// `SmallReader` even under large `ObjectStoreParams::block_size`). Initial
+/// `SmallReader` even under large `StorageParams::block_size`). Initial
 /// `<= min(store.block_size(), 64 KiB)` tail probes serve small model files in
 /// a single physical GET at caller `io_concurrency`, while expanded schema
 /// reads / legacy inline quantizer parsing (`pq_in_schema`) and IVF /
@@ -1008,7 +1008,7 @@ pub async fn inspect_vector_segment_planning_model(
     let Ok((_, element_type)) = get_vector_type(dataset.schema(), column) else {
         return Ok(None);
     };
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let seg_dir = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
@@ -1393,12 +1393,12 @@ pub async fn inspect_vector_segment_planning_model(
 mod tests {
     use super::*;
     use lance_io::storage::Path;
-    use lance_io::{object_store::ObjectStore, scheduler::IoStats};
+    use lance_io::{scheduler::IoStats, storage::Storage};
     use rstest::rstest;
     use std::sync::Arc;
 
     async fn shape_from_bytes(bytes: &[u8]) -> (Result<(usize, usize)>, u64) {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("shape.idx");
         // A global buffer is not necessarily at offset zero or at EOF.
         let mut file_bytes = vec![42; 17];
@@ -1509,7 +1509,7 @@ mod tests {
         prost::encoding::encode_varint(declared_prefix as u64, &mut fake_buf);
         fake_buf.resize(declared_prefix + 4096, 0);
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("oversized_prefix.idx");
         store.put(&path, &fake_buf).await.unwrap();
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
@@ -1538,7 +1538,7 @@ mod tests {
 
     #[tokio::test]
     async fn probe_ivf_header_shape_returns_none_for_zero_dim_bfloat16_and_reordered() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
 
         let probe_bytes = |name: &'static str, bytes: Vec<u8>| {
@@ -1610,7 +1610,7 @@ mod tests {
 
     #[tokio::test]
     async fn ivf_header_probe_rejects_oversized_unsupported_tensor_types() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
         // > 8 MiB centroid tensor payload so any fallback path would exceed `max_fallback_bytes`.
         let oversized_len = 8 * 1024 * 1024 + 4096;
@@ -1655,7 +1655,7 @@ mod tests {
 
     #[tokio::test]
     async fn ivf_header_probe_routes_noncanonical_tensor_field_orders_to_fallback() {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store));
 
         // Valid 1x1 FLOAT32 IVF protobufs with noncanonical Tensor field orders:

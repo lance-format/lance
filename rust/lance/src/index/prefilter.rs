@@ -473,7 +473,7 @@ impl DatasetPreFilter {
         .collect::<Vec<_>>()
         .await;
         let mut frag_id_deletion_vectors = stream::iter(frag_id_deletion_vectors)
-            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+            .buffer_unordered(dataset.table_state.storage.io_parallelism());
 
         let mut deleted_ids = RowAddrTreeMap::new();
         while let Some((id, deletion_vector)) = frag_id_deletion_vectors.try_next().await? {
@@ -511,7 +511,7 @@ impl DatasetPreFilter {
             }
             Ok::<_, crate::Error>((id, live_rows))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.storage.io_parallelism());
         let mut allowed = RowAddrTreeMap::new();
         while let Some((id, rows)) = fragment_rows.try_next().await? {
             allowed.insert_bitmap(id, rows);
@@ -543,7 +543,7 @@ impl DatasetPreFilter {
             const MAX_VISIBILITY_BATCH_FRAGMENTS: usize = 32;
             let batch_limit = dataset_clone
                 .table_state
-                .object_store
+                .storage
                 .as_ref()
                 .io_parallelism()
                 .clamp(1, MAX_VISIBILITY_BATCH_FRAGMENTS);

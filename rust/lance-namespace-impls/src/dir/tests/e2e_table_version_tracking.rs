@@ -14,7 +14,7 @@ use lance::dataset::expire::{
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_index::scalar::ScalarIndexParams;
 use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{BackendWrapper, ObjectMeta, Path, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use lance_namespace::models::{
@@ -343,11 +343,11 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     );
 
     // A storage-only handler would publish v2 without registering it in the catalog.
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     let root = dataset.branch_location().path;
     let files = || {
         store
-            .list(Some(root.clone()))
+            .list(Some(&root))
             .map_ok(|file| file.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -511,6 +511,69 @@ impl LanceNamespace for RegisteredVersion {
     }
 }
 
+#[rstest]
+#[case::pinned(Some(2))]
+#[case::latest(None)]
+#[tokio::test]
+async fn test_managed_branch_requires_storage_ref(#[case] version: Option<u64>) {
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write(batch(1), uri, None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    let location = &dev.manifest_location().path;
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion::new(2, location.to_string()),
+        listed_path: None,
+    });
+    let open = async || {
+        DatasetBuilder::from_namespace(namespace.clone(), vec!["t".into()])
+            .await
+            .unwrap()
+            .with_branch("dev", version)
+            .load()
+            .await
+    };
+
+    let expected = record_batch!(("id", Int32, [1, 7])).unwrap();
+    let opened = open().await.unwrap();
+    assert_eq!(opened.manifest_location().path, *location);
+    assert_eq!(opened.manifest.branch.as_deref(), Some("dev"));
+    assert_eq!(opened.version_id(), 2);
+    assert_eq!(opened.get_fragments().len(), 2);
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+
+    // Keep the same catalog record and manifest, hiding only the branch identity.
+    let store = main.storage(None).await.unwrap();
+    let root = main.branch_location().path;
+    let reference = lance::dataset::refs::branch_contents_path(&root, "dev");
+    let saved = root.join("saved-dev.json");
+    store.rename(&reference, &saved).await.unwrap();
+    assert!(store.exists(location).await.unwrap());
+    let error = open().await.unwrap_err();
+    assert!(
+        matches!(error.find_root(), lance_core::Error::RefNotFound { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("branch dev does not exist"),
+        "{error}"
+    );
+
+    store.rename(&saved, &reference).await.unwrap();
+    let restored = open().await.unwrap();
+    assert_eq!(
+        restored.branch_identifier().await.unwrap(),
+        dev.branch_identifier().await.unwrap()
+    );
+    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum RegisteredSize {
     Omitted,
@@ -657,7 +720,7 @@ async fn test_registered_manifest_missing_before_append() {
     );
 
     written
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
         .copy(&canonical.path, &registered)
@@ -697,7 +760,7 @@ async fn test_registered_manifest_size_when_both_canonical_paths_are_missing() {
     };
     // A registered destination still prevents a clone from starting here.
     let latest = handler
-        .resolve_latest_location(&base, &ObjectStore::memory())
+        .resolve_latest_location(&base, &Storage::memory())
         .await
         .unwrap();
     assert_eq!(
@@ -743,7 +806,7 @@ async fn test_registered_manifest_size_on_refreshed_external_path(
             base.clone(),
         )),
     };
-    let mut objects = ObjectStore::memory();
+    let mut objects = Storage::memory();
     let mut policy = ProxyBackendPolicy::new();
     policy.set_obj_meta_policy(
         "key-scoped-etag",
@@ -874,10 +937,10 @@ async fn test_dataset_commit_with_external_manifest_store() {
     // Verify version 2 was created using the dataset's object_store
     // List manifests in the versions directory to find the V2 named manifest
     let manifest_metas: Vec<_> = dataset
-        .object_store(None)
+        .storage(None)
         .await
         .unwrap()
-        .list(Some(dataset.versions_dir()))
+        .list(Some(&dataset.versions_dir()))
         .try_collect()
         .await
         .unwrap();
@@ -911,7 +974,7 @@ impl CommitHandler for ForwardCommit {
         manifest: &mut lance_table::format::Manifest,
         indices: Option<Vec<lance_table::format::IndexMetadata>>,
         base_path: &Path,
-        store: &ObjectStore,
+        store: &Storage,
         writer: lance_table::io::commit::ManifestWriter,
         scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -1049,7 +1112,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     let mut manifest = writer.manifest().clone();
     let transaction = manifest.transaction_file.clone().unwrap();
     Arc::make_mut(&mut manifest.fragments)[0].files[0].file_size_bytes = Default::default();
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     lance_table::io::commit::write_manifest_file_to_path(
         &store,
         &mut manifest,
@@ -1078,7 +1141,7 @@ async fn managed_append_after_read(#[case] version: u64, #[case] deny_transactio
     );
     let mut reader = DatasetBuilder::from_uri(writer.uri())
         .with_commit_handler(writer.commit_handler())
-        .with_store_params(lance_io::object_store::ObjectStoreParams {
+        .with_store_params(lance_io::storage::StorageParams {
             backend_wrappers: vec![Arc::new(CommitStore(Arc::new(Mutex::new(policy))))],
             ..Default::default()
         })
@@ -1289,7 +1352,7 @@ async fn managed_commit_uses_registered_history(
         .path
         .join("registered")
         .join(original.filename().unwrap());
-    let store = writer.object_store(None).await.unwrap();
+    let store = writer.storage(None).await.unwrap();
     store.rename(&original, &registered).await.unwrap();
     record.version.manifest_path = registered.to_string();
     if !matches!(history, CommitHistory::Republished) {
@@ -1502,7 +1565,7 @@ async fn managed_commit_uses_registered_history(
             let open = || {
                 DatasetBuilder::from_uri(writer.uri())
                     .with_commit_handler(writer.commit_handler())
-                    .with_store_params(lance_io::object_store::ObjectStoreParams {
+                    .with_store_params(lance_io::storage::StorageParams {
                         backend_wrappers: vec![wrapper.clone()],
                         ..Default::default()
                     })
@@ -1832,7 +1895,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .load()
         .await
         .unwrap();
-    assert_eq!(main.object_store(None).await.unwrap().block_size(), 8192);
+    assert_eq!(main.storage(None).await.unwrap().block_size(), 8192);
 
     let mut tag = TagContents::new(2, 0);
     tag.branch = Some("dev".into());
@@ -1900,7 +1963,7 @@ async fn managed_cleanup_reads_tags_before_cascading(
         .indices_dir()
         .join("tagged-snapshots")
         .join(original.filename().unwrap());
-    main.object_store(None)
+    main.storage(None)
         .await
         .unwrap()
         .rename(&original, &registered)
@@ -1992,10 +2055,10 @@ async fn test_cleanup_staging_manifest_without_version_record(
         let dataset = dataset.clone();
         async move {
             dataset
-                .object_store(None)
+                .storage(None)
                 .await
                 .unwrap()
-                .list(Some(dataset.versions_dir()))
+                .list(Some(&dataset.versions_dir()))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -3097,6 +3160,50 @@ async fn test_query_table_vector_search() {
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 2);
     assert!(batches[0].column_by_name("query_index").is_none());
+}
+
+/// `k` counts the rows to return after the offset, so consecutive pages of a vector
+/// search list every neighbor once, nearest first.
+#[rstest]
+#[case::no_offset(2, None, &[1, 2])]
+#[case::overlapping_page(2, Some(1), &[2, 3])]
+#[case::second_page(1, Some(1), &[2])]
+#[case::third_page(1, Some(2), &[3])]
+#[case::last_page_is_short(2, Some(2), &[3])]
+#[case::past_the_end(2, Some(3), &[])]
+#[case::default_k(0, Some(1), &[2, 3])]
+#[tokio::test]
+async fn test_query_table_vector_search_with_offset(
+    #[case] k: i32,
+    #[case] offset: Option<i32>,
+    #[case] expected: &[i32],
+) {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int32Type;
+
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    // The rows hold the first three unit vectors, so this query is nearest to id 1, then
+    // to 2 and 3.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k,
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![3.0, 2.0, 1.0, 0.0]),
+            multi_vector: None,
+        }),
+        offset,
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes.to_vec()), None).unwrap();
+    let ids = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"].as_primitive::<Int32Type>().values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
 }
 
 #[tokio::test]

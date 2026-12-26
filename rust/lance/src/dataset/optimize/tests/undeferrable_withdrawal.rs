@@ -23,7 +23,7 @@ use crate::index::frag_reuse_reader::tests::prepare_partition;
 use crate::index::vector::IndexFileVersion;
 use lance_index::scalar::IndexStore;
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1662,7 +1662,7 @@ async fn tagged_with_fts_index(path: &str) -> Dataset {
 pub async fn open_with_failing_reads(path: &str, suffix: String) -> (Dataset, Arc<AtomicBool>) {
     let failing = Arc::new(AtomicBool::new(false));
     let dataset = DatasetBuilder::from_uri(path)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![Arc::new(FailingReadWrapper {
                 suffix,
                 failing: failing.clone(),
@@ -1879,7 +1879,7 @@ async fn a_missing_inverted_metadata_file_is_the_legacy_verdict() {
         .join(lance_index::scalar::inverted::METADATA_FILE);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&metadata_path)
         .await
         .unwrap();
@@ -2185,7 +2185,7 @@ pub async fn open_with_budgeted_failing_reads(
 ) -> (Dataset, Arc<AtomicUsize>) {
     let remaining = Arc::new(AtomicUsize::new(budget));
     let dataset = DatasetBuilder::from_uri(path)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![Arc::new(BudgetedFailingReadWrapper {
                 suffix,
                 remaining: remaining.clone(),
@@ -2735,7 +2735,7 @@ async fn a_retired_source_reached_by_the_rewrite_is_withdrawn_one_hop_away() {
         .join(lance_index::scalar::inverted::METADATA_FILE);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&metadata_path)
         .await
         .unwrap();
@@ -3010,7 +3010,7 @@ async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_comm
         .unwrap();
     let mut dataset = make_tagged(dataset).await;
     create_btree_index(&mut dataset).await;
-    let sources: Vec<u32> = dataset.table_state.fragment_bitmap.iter().collect();
+    let sources: Vec<u32> = dataset.fragment_bitmap().iter().collect();
     let params = InvertedIndexParams::default().stem(true);
     let staged = CreateIndexBuilder::new(&mut dataset, &["doc"], IndexType::Inverted, &params)
         .name(FTS_INDEX.to_string())
@@ -3022,9 +3022,9 @@ async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_comm
         crate::index::frag_reuse::undeferrable_segments_covering(
             &dataset,
             std::iter::once(&staged),
-            dataset.table_state.fragment_bitmap.as_ref(),
+            dataset.fragment_bitmap().as_ref(),
             None,
-            dataset.table_state.fragment_bitmap.as_ref(),
+            dataset.fragment_bitmap().as_ref(),
         )
         .await
         .unwrap()
@@ -3032,7 +3032,7 @@ async fn uncommitted_fts_preserves_stemming_after_compaction(#[case] direct_comm
     );
     let options = deferred_options(4 * INDEX_ROWS_PER_FRAGMENT as usize);
     run_deferred_compaction(&mut dataset, &options, None).await;
-    let destinations = dataset.table_state.fragment_bitmap.as_ref().clone();
+    let destinations = dataset.fragment_bitmap().as_ref().clone();
     let merged = if direct_commit {
         staged
     } else {
@@ -3943,7 +3943,7 @@ async fn assert_partial_coverage_remap_is_exact(start: usize, no_cache: bool) {
         lance_index::scalar::inverted::METADATA_FILE
     );
     let attempts = Arc::new(AtomicUsize::new(0));
-    let mut builder = DatasetBuilder::from_uri(&path).with_store_params(ObjectStoreParams {
+    let mut builder = DatasetBuilder::from_uri(&path).with_store_params(StorageParams {
         backend_wrappers: vec![Arc::new(PhasedFailingReadWrapper {
             suffix,
             attempts: attempts.clone(),

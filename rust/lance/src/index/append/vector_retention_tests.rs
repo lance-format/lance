@@ -33,7 +33,7 @@ use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::storage::{ResidentColumns, ResidentColumnsSetting};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
@@ -229,7 +229,7 @@ impl StorageBackend for ReadLogStore {
 
 #[derive(Debug)]
 struct WritePhaseLivenessProgress {
-    store: Arc<lance_io::object_store::ObjectStore>,
+    store: Arc<lance_io::storage::Storage>,
     index_dir: Path,
     tracked_uuids: Vec<Uuid>,
     observed: Mutex<Vec<(String, HashSet<Uuid>)>>,
@@ -238,7 +238,7 @@ struct WritePhaseLivenessProgress {
 impl WritePhaseLivenessProgress {
     fn new(dataset: &Dataset, tracked_uuids: Vec<Uuid>) -> Arc<Self> {
         Arc::new(Self {
-            store: dataset.table_state.object_store.clone(),
+            store: dataset.table_state.storage.clone(),
             index_dir: dataset.indices_dir(),
             tracked_uuids,
             observed: Mutex::new(Vec::new()),
@@ -322,7 +322,7 @@ async fn open_tracked_dataset(
 ) -> Dataset {
     let session = Session::new(index_cache_bytes, metadata_cache_bytes, Default::default())
         .with_index_resident_columns(ResidentColumnsSetting::On);
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(ReadLogWrapper(log))],
         io_parallelism: Some(1),
         ..Default::default()
@@ -330,7 +330,7 @@ async fn open_tracked_dataset(
     DatasetBuilder::from_uri(uri)
         .with_read_params(ReadParams {
             session: Some(Arc::new(session)),
-            store_options: Some(store_params),
+            store_params: Some(store_params),
             ..Default::default()
         })
         .load()
@@ -1189,12 +1189,7 @@ async fn test_h1_retained_prefix_validates_auxiliary_identity_domain() {
     crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, v2_metas).await;
 
     // 2) Delete segment 0's `auxiliary.idx`: retained prefix in both append() and merge(1).
-    dataset
-        .table_state
-        .object_store
-        .delete(&aux_path)
-        .await
-        .unwrap();
+    dataset.table_state.storage.delete(&aux_path).await.unwrap();
 
     let ds = Arc::new(
         DatasetBuilder::from_uri(uri)
@@ -1464,7 +1459,7 @@ async fn test_h1_without_admission_nonzero_cache_cold_warm_and_release() {
             )
             .await
             .unwrap();
-        let store = warm_ds.object_store_for_index(seg).await.unwrap();
+        let store = warm_ds.storage_for_index(seg).await.unwrap();
         let idx_path = warm_ds
             .indice_files_dir(seg)
             .unwrap()
@@ -2793,7 +2788,7 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
         Default::default(),
     ));
     let log = Arc::new(ReadLog::default());
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(DelayedAuxReadLogWrapper {
             log: log.clone(),
             aux_delay: std::time::Duration::from_millis(40),
@@ -2804,7 +2799,7 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
         DatasetBuilder::from_uri(dir.as_str())
             .with_read_params(ReadParams {
                 session: Some(session.clone()),
-                store_options: Some(store_params.clone()),
+                store_params: Some(store_params.clone()),
                 ..Default::default()
             })
             .load()
@@ -2837,7 +2832,7 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
     log.clear();
 
     for seg in &segs {
-        let store = tiered_ds.object_store_for_index(seg).await.unwrap();
+        let store = tiered_ds.storage_for_index(seg).await.unwrap();
         let idx_path = tiered_ds
             .indice_files_dir(seg)
             .unwrap()
@@ -2965,7 +2960,7 @@ async fn test_h1_persistent_cache_cold_ram_uses_bounded_planning_with_delayed_au
         DatasetBuilder::from_uri(dir.as_str())
             .with_read_params(ReadParams {
                 session: Some(session),
-                store_options: Some(store_params),
+                store_params: Some(store_params),
                 ..Default::default()
             })
             .load()
@@ -3127,7 +3122,7 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
         );
     }
 
-    // Open with a 16 MiB block_size (> 8 MiB index.idx size), where `ObjectStore::open`
+    // Open with a 16 MiB block_size (> 8 MiB index.idx size), where `Storage::open`
     // would choose `SmallReader` and download the entire 8+ MiB file on first read.
     let log = Arc::new(ReadLog::default());
     let cold_session = Arc::new(Session::new(0, 0, Default::default()));
@@ -3136,7 +3131,7 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
             .with_block_size(16 * 1024 * 1024)
             .with_read_params(ReadParams {
                 session: Some(cold_session),
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(16 * 1024 * 1024),
                     backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
@@ -3194,7 +3189,7 @@ async fn test_h1_large_block_size_bypasses_small_reader_for_cold_planning() {
                     0,
                     Default::default(),
                 ))),
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(16 * 1024 * 1024),
                     backend_wrappers: vec![Arc::new(ReadLogWrapper(
                         warm_index_cold_meta_log.clone(),
@@ -3276,7 +3271,7 @@ async fn test_h1_legacy_pq_in_schema_budgets_expanded_schema_and_inline_quantize
             .with_block_size(16 * 1024 * 1024)
             .with_read_params(ReadParams {
                 session: Some(Arc::new(Session::new(0, 0, Default::default()))),
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(16 * 1024 * 1024),
                     backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
@@ -3386,7 +3381,7 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
             .with_block_size(64 * 1024)
             .with_read_params(ReadParams {
                 session: Some(Arc::new(Session::new(0, 0, Default::default()))),
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(64 * 1024),
                     backend_wrappers: vec![Arc::new(ReadLogWrapper(fixture_log.clone()))],
                     ..Default::default()
@@ -3562,7 +3557,7 @@ async fn test_h1_small_modern_model_file_uses_single_physical_get() {
             .with_block_size(64 * 1024)
             .with_read_params(ReadParams {
                 session: Some(Arc::new(Session::new(0, 0, Default::default()))),
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     block_size: Some(64 * 1024),
                     backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
@@ -3837,7 +3832,7 @@ async fn test_h1_forced_fallback_uses_cache_isolated_inspection_opener() {
 
     let assert_segments_not_cached = |ds: Arc<Dataset>, check_segs: Vec<IndexMetadata>| async move {
         for seg in &check_segs {
-            let store = ds.object_store_for_index(seg).await.unwrap();
+            let store = ds.storage_for_index(seg).await.unwrap();
             let seg_dir = ds.indice_files_dir(seg).unwrap().join(seg.uuid.to_string());
             let idx_path = seg_dir.clone().join(INDEX_FILE_NAME);
             let aux_path = seg_dir.join(INDEX_AUXILIARY_FILE_NAME);
@@ -4037,7 +4032,7 @@ async fn test_h1_warm_legacy_v0_fri_reuses_scoped_cache_without_store_reads() {
                     16 * 1024 * 1024,
                     Default::default(),
                 ))),
-                store_options: Some(ObjectStoreParams {
+                store_params: Some(StorageParams {
                     backend_wrappers: vec![Arc::new(ReadLogWrapper(log.clone()))],
                     ..Default::default()
                 }),

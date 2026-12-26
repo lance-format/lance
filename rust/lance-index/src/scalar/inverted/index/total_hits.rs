@@ -74,7 +74,7 @@ impl InvertedIndex {
         let io_parallelism = self.store.io_parallelism().max(1);
         let mut count = 0u64;
         let mut previous_row = None;
-        for part in &self.partitions {
+        for part in self.partitions.iter() {
             let token_ids: Vec<u32> = terms
                 .iter()
                 .filter_map(|term| part.tokens.get(term))
@@ -162,7 +162,7 @@ mod tests {
     use arrow_array::RecordBatch;
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempObjDir;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
 
     use super::*;
     use crate::scalar::inverted::builder::{InnerBuilder, PositionRecorder};
@@ -476,7 +476,7 @@ mod tests {
     async fn fts_total_hits_concurrent_postings_and_addresses_overlap() -> Result<()> {
         let dir = TempObjDir::default();
         let base_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -540,7 +540,7 @@ mod tests {
     async fn fts_total_hits_caps_in_flight_at_io_parallelism() -> Result<()> {
         let dir = TempObjDir::default();
         let base_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -581,7 +581,7 @@ mod tests {
     async fn fts_total_hits_skips_address_projection_on_miss() -> Result<()> {
         let dir = TempObjDir::default();
         let base_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -612,7 +612,7 @@ mod tests {
     async fn fts_total_hits_error_not_blocked_by_pending_address() -> Result<()> {
         let dir = TempObjDir::default();
         let base_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));

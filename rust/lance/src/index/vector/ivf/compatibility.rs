@@ -42,8 +42,8 @@ use lance_index::{
 };
 use lance_io::storage::Path;
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::{FileScheduler, ScanScheduler, SchedulerConfig},
+    storage::Storage,
     traits::Reader,
     utils::{CachedFileSize, read_version},
 };
@@ -438,14 +438,14 @@ impl Reader for TailCachedRangeReader {
 /// [`COMPAT_INITIAL_TAIL_READ_BYTES`] from EOF, and validate footer / GBO /
 /// column-metadata / schema byte bounds BEFORE handing off to `FileReader`.
 async fn open_bounded_compat_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     scheduler: &Arc<ScanScheduler>,
     path: &Path,
     known_size: Option<u64>,
     metadata_size_hint: Option<u64>,
 ) -> Result<BoundedFileProbe> {
     open_bounded_range_file(
-        object_store,
+        storage,
         scheduler,
         path,
         known_size,
@@ -459,7 +459,7 @@ async fn open_bounded_compat_file(
 /// `initial_tail_bytes` from EOF, and validate footer / GBO / column-metadata /
 /// schema byte bounds BEFORE handing off to `FileReader`.
 pub(super) async fn open_bounded_range_file(
-    object_store: &ObjectStore,
+    storage: &Storage,
     scheduler: &Arc<ScanScheduler>,
     path: &Path,
     known_size: Option<u64>,
@@ -470,10 +470,7 @@ pub(super) async fn open_bounded_range_file(
         return Ok(BoundedFileProbe::NeedsFullOpen);
     }
 
-    let base_reader: Arc<dyn Reader> = object_store
-        .open_range_reader(path, known_size)
-        .await?
-        .into();
+    let base_reader: Arc<dyn Reader> = storage.open_range_reader(path, known_size).await?.into();
     let file_len = match known_size {
         Some(size) => size,
         None => base_reader.size_u64().await?,
@@ -645,7 +642,7 @@ pub async fn probe_vector_segment_compatibility(
         ))
         .await?;
 
-    let object_store = dataset.object_store_for_index(segment).await?;
+    let storage = dataset.storage_for_index(segment).await?;
     let index_dir = dataset.indice_files_dir(segment)?;
     let uuid = &segment.uuid;
     let index_file = index_dir
@@ -664,10 +661,7 @@ pub async fn probe_vector_segment_compatibility(
     let index_meta_hint = file_metadata_sizes.get(INDEX_FILE_NAME).copied();
     let aux_meta_hint = file_metadata_sizes.get(INDEX_AUXILIARY_FILE_NAME).copied();
 
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(&object_store),
-    );
+    let scheduler = ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
     let no_cache = LanceCache::no_cache();
 
     let open_index = async {
@@ -676,7 +670,7 @@ pub async fn probe_vector_segment_compatibility(
             tail,
             ..
         } = open_bounded_compat_file(
-            &object_store,
+            &storage,
             &scheduler,
             &index_file,
             index_known_size,
@@ -712,7 +706,7 @@ pub async fn probe_vector_segment_compatibility(
     };
 
     let open_aux = |known_size: Option<u64>| {
-        let object_store = object_store.clone();
+        let storage = storage.clone();
         let scheduler = scheduler.clone();
         let aux_file = aux_file.clone();
         let no_cache = no_cache.clone();
@@ -721,7 +715,7 @@ pub async fn probe_vector_segment_compatibility(
                 scheduler: file_scheduler,
                 ..
             } = open_bounded_compat_file(
-                &object_store,
+                &storage,
                 &scheduler,
                 &aux_file,
                 known_size,
@@ -809,7 +803,7 @@ pub async fn probe_vector_segment_compatibility(
         "IVF_FLAT" => match element_type {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
                 IVFIndex::<FlatIndex, FlatQuantizer>::probe_query_compatibility_from_readers(
-                    object_store,
+                    storage,
                     &index_dir,
                     uuid,
                     &index_file_scheduler,
@@ -821,7 +815,7 @@ pub async fn probe_vector_segment_compatibility(
             }
             DataType::UInt8 => {
                 IVFIndex::<FlatIndex, FlatBinQuantizer>::probe_query_compatibility_from_readers(
-                    object_store,
+                    storage,
                     &index_dir,
                     uuid,
                     &index_file_scheduler,
@@ -840,7 +834,7 @@ pub async fn probe_vector_segment_compatibility(
         },
         "IVF_PQ" => {
             IVFIndex::<FlatIndex, ProductQuantizer>::probe_query_compatibility_from_readers(
-                object_store,
+                storage,
                 &index_dir,
                 uuid,
                 &index_file_scheduler,
@@ -852,7 +846,7 @@ pub async fn probe_vector_segment_compatibility(
         }
         "IVF_SQ" => {
             IVFIndex::<FlatIndex, ScalarQuantizer>::probe_query_compatibility_from_readers(
-                object_store,
+                storage,
                 &index_dir,
                 uuid,
                 &index_file_scheduler,
@@ -864,7 +858,7 @@ pub async fn probe_vector_segment_compatibility(
         }
         "IVF_RQ" => {
             IVFIndex::<FlatIndex, RabitQuantizer>::probe_query_compatibility_from_readers(
-                object_store,
+                storage,
                 &index_dir,
                 uuid,
                 &index_file_scheduler,
@@ -877,7 +871,7 @@ pub async fn probe_vector_segment_compatibility(
         "IVF_HNSW_FLAT" => match element_type {
             DataType::UInt8 => {
                 IVFIndex::<HNSW, FlatBinQuantizer>::probe_query_compatibility_from_readers(
-                    object_store,
+                    storage,
                     &index_dir,
                     uuid,
                     &index_file_scheduler,
@@ -889,7 +883,7 @@ pub async fn probe_vector_segment_compatibility(
             }
             _ => {
                 IVFIndex::<HNSW, FlatQuantizer>::probe_query_compatibility_from_readers(
-                    object_store,
+                    storage,
                     &index_dir,
                     uuid,
                     &index_file_scheduler,
@@ -902,7 +896,7 @@ pub async fn probe_vector_segment_compatibility(
         },
         "IVF_HNSW_RQ" => {
             IVFIndex::<HNSW, RabitQuantizer>::probe_query_compatibility_from_readers(
-                object_store,
+                storage,
                 &index_dir,
                 uuid,
                 &index_file_scheduler,
@@ -914,7 +908,7 @@ pub async fn probe_vector_segment_compatibility(
         }
         "IVF_HNSW_SQ" => {
             IVFIndex::<HNSW, ScalarQuantizer>::probe_query_compatibility_from_readers(
-                object_store,
+                storage,
                 &index_dir,
                 uuid,
                 &index_file_scheduler,
@@ -926,7 +920,7 @@ pub async fn probe_vector_segment_compatibility(
         }
         "IVF_HNSW_PQ" => {
             IVFIndex::<HNSW, ProductQuantizer>::probe_query_compatibility_from_readers(
-                object_store,
+                storage,
                 &index_dir,
                 uuid,
                 &index_file_scheduler,
@@ -1134,7 +1128,7 @@ pub async fn validate_committed_vector_segments(
             })
             .collect::<Vec<_>>();
         let mut contracts =
-            stream::iter(contracts).buffered(dataset.table_state.object_store.io_parallelism());
+            stream::iter(contracts).buffered(dataset.table_state.storage.io_parallelism());
         let mut reference: Option<(&TableIndexMetadata, VectorQueryContract)> = None;
         let mut without_index_file = None;
         while let Some((segment, probe)) = contracts.try_next().await? {
@@ -1280,7 +1274,7 @@ impl Dataset {
         // single query can construct concurrently even on a high-parallelism store.
         stream::iter(uuids.iter().copied())
             .map(read)
-            .buffered(self.table_state.object_store.io_parallelism().min(8))
+            .buffered(self.table_state.storage.io_parallelism().min(8))
             .try_collect()
             .await
     }
@@ -1290,7 +1284,7 @@ impl Dataset {
         column: &str,
         segment: &TableIndexMetadata,
     ) -> Result<(IndexType, bool)> {
-        let store = self.object_store_for_index(segment).await?;
+        let store = self.storage_for_index(segment).await?;
         let path = self
             .indice_files_dir(segment)?
             .join(segment.uuid.to_string())
@@ -1374,7 +1368,7 @@ async fn probe_vector_segment_contract(
     {
         return Ok(ContractProbe::Missing);
     }
-    let object_store = dataset.object_store_for_index(segment).await?;
+    let storage = dataset.storage_for_index(segment).await?;
     let index_file = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string())
@@ -1383,26 +1377,18 @@ async fn probe_vector_segment_contract(
     let file_metadata_sizes = segment.file_metadata_size_map();
     let known_size = file_sizes.get(INDEX_FILE_NAME).copied();
     let meta_hint = file_metadata_sizes.get(INDEX_FILE_NAME).copied();
-    let scheduler = ScanScheduler::new(
-        object_store.clone(),
-        SchedulerConfig::max_bandwidth(&object_store),
-    );
-    let (file_scheduler, tail) = match open_bounded_compat_file(
-        &object_store,
-        &scheduler,
-        &index_file,
-        known_size,
-        meta_hint,
-    )
-    .await
-    {
-        Ok(BoundedFileProbe::Ready {
-            scheduler, tail, ..
-        }) => (scheduler, tail),
-        Ok(BoundedFileProbe::NeedsFullOpen) => return Ok(ContractProbe::NeedsFullOpen),
-        Err(error) if error.is_not_found() => return Ok(ContractProbe::Missing),
-        Err(error) => return Err(error),
-    };
+    let scheduler = ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
+    let (file_scheduler, tail) =
+        match open_bounded_compat_file(&storage, &scheduler, &index_file, known_size, meta_hint)
+            .await
+        {
+            Ok(BoundedFileProbe::Ready {
+                scheduler, tail, ..
+            }) => (scheduler, tail),
+            Ok(BoundedFileProbe::NeedsFullOpen) => return Ok(ContractProbe::NeedsFullOpen),
+            Err(error) if error.is_not_found() => return Ok(ContractProbe::Missing),
+            Err(error) => return Err(error),
+        };
     let no_cache = LanceCache::no_cache();
     let mut reader = match FileReader::try_open_for_dispatch(
         file_scheduler,

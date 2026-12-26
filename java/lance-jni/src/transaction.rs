@@ -23,7 +23,8 @@ use lance::dataset::transaction::{
     TransactionBuilder, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
 };
 use lance::dataset::{CommitBuilder, ReadSnapshot};
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
+
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance::table::format::key_existence::{FilterType, KeyExistenceFilter};
 use lance::table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -32,7 +33,7 @@ use lance_core::Error as LanceError;
 use lance_core::datatypes::Field;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{LanceFileVersion, V2_FORMAT_2_0, V2_FORMAT_2_1, V2_FORMAT_2_2};
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::Manifest;
 use lance_table::io::commit::CommitHandler;
@@ -1560,8 +1561,8 @@ fn inner_commit_to_dataset<'local>(
         }
     };
 
-    // Build ObjectStoreParams using the merged accessor
-    let store_params = ObjectStoreParams {
+    // Build StorageParams using the merged accessor
+    let store_params = StorageParams {
         storage_options_accessor,
         ..Default::default()
     };
@@ -1789,9 +1790,13 @@ fn convert_schema_from_operation(
         .j()?;
     let c_schema_ptr = schema_ptr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
-    let arrow_schema = Schema::try_from(&c_schema)?;
+    let arrow_schema = Schema::try_from(&c_schema);
+    drop(c_schema);
+    // `from_raw` emptied the schema that the operation caches. Release it, so that
+    // committing the operation again exports a new one.
+    env.call_method(java_operation, "release", "()V", &[])?;
 
-    convert_arrow_schema(&arrow_schema, manifest, operation_name)
+    convert_arrow_schema(&arrow_schema?, manifest, operation_name)
 }
 
 type DataFileIdentity = (Option<u32>, String);
@@ -2698,7 +2703,7 @@ fn inner_commit_to_uri<'local>(
         (true, None) => None,
     };
 
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         storage_options_accessor: accessor,
         ..Default::default()
     };

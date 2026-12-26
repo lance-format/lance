@@ -306,12 +306,14 @@ impl HnswMemIndex {
     /// Insert vectors from a single batch.
     ///
     /// The vector column is appended by reference; the Arrow values buffer is
-    /// not copied (including for mixed-null batches, where surviving rows keep
-    /// their original offsets in the retained buffer). Inside a MemTable those
-    /// buffers are already owned and charged by the `BatchStore`; standalone
-    /// callers without a `BatchStore` keep the input's backing values buffer
-    /// pinned until the index is dropped (all-null batches retain nothing). The
-    /// graph then indexes the dense id range assigned to this batch.
+    /// not copied for null-free or outer-null-only batches (surviving rows keep
+    /// their original offsets in the retained buffer). Cosine batches with null
+    /// components inside outer-valid rows materialize a zero-filled copy that
+    /// is charged to `resident_bytes`. Inside a MemTable, referenced buffers
+    /// are already owned and charged by the `BatchStore`; standalone callers
+    /// without a `BatchStore` keep the input's backing values buffer pinned
+    /// until the index is dropped (all-null batches retain nothing). The graph
+    /// then indexes the dense id range assigned to this batch.
     pub fn insert(&self, batch: &RecordBatch, row_offset: u64) -> Result<()> {
         let vectors = self.batch_vectors(batch)?;
         if vectors.is_empty() {
@@ -722,7 +724,7 @@ async fn write_sq_storage(
     let mut writer = file_versions::create_writer(
         generation.storage_version,
         generation
-            .object_store
+            .storage
             .create(&dir.clone().join(INDEX_AUXILIARY_FILE_NAME))
             .await?,
         (&schema).try_into()?,
@@ -786,7 +788,7 @@ async fn write_graph(
     let mut writer = file_versions::create_writer(
         generation.storage_version,
         generation
-            .object_store
+            .storage
             .create(&dir.clone().join(INDEX_FILE_NAME))
             .await?,
         (&schema).try_into()?,
@@ -1656,19 +1658,16 @@ mod tests {
         use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
         use crate::index::DatasetIndexExt;
         use futures::TryStreamExt;
-        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use lance_io::storage::{Storage, StorageParams};
         use uuid::Uuid;
 
         let dim = 4;
         let temp_dir = tempfile::tempdir().unwrap();
         let base_uri = format!("file://{}", temp_dir.path().display());
-        let (store, base_path) = ObjectStore::from_uri_and_params(
-            Default::default(),
-            &base_uri,
-            &ObjectStoreParams::default(),
-        )
-        .await
-        .unwrap();
+        let (store, base_path) =
+            Storage::from_uri_and_params(Default::default(), &base_uri, &StorageParams::default())
+                .await
+                .unwrap();
 
         let shard_id = Uuid::new_v4();
         let manifest_store = Arc::new(ShardManifestStore::new(
@@ -1859,17 +1858,17 @@ mod tests {
         use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
         use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions};
         use futures::TryStreamExt;
-        use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+        use lance_io::storage::{Storage, StorageParams};
         use uuid::Uuid;
 
         for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
             let dim = 4usize;
             let temp_dir = tempfile::tempdir().unwrap();
             let base_uri = format!("file://{}", temp_dir.path().display());
-            let (store, base_path) = ObjectStore::from_uri_and_params(
+            let (store, base_path) = Storage::from_uri_and_params(
                 Default::default(),
                 &base_uri,
-                &ObjectStoreParams::default(),
+                &StorageParams::default(),
             )
             .await
             .unwrap();
@@ -2084,6 +2083,209 @@ mod tests {
                 "metric={metric:?}: expected exactly 66 eligible vectors stored in flushed SSTable"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_cosine_memtable_flush_zero_fills_child_null_garbage() {
+        use crate::Dataset;
+        use crate::dataset::mem_wal::index::IndexStore;
+        use crate::dataset::mem_wal::manifest::ShardManifestStore;
+        use crate::dataset::mem_wal::memtable::MemTable;
+        use crate::dataset::mem_wal::memtable::flush::MemTableFlusher;
+        use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions};
+        use arrow_array::types::Int32Type;
+        use arrow_buffer::{NullBuffer, ScalarBuffer};
+        use futures::TryStreamExt;
+        use lance_index::vector::DIST_COL;
+        use lance_io::storage::{Storage, StorageParams};
+        use uuid::Uuid;
+
+        let dim = 4usize;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("file://{}", temp_dir.path().display());
+        let (store, base_path) =
+            Storage::from_uri_and_params(Default::default(), &base_uri, &StorageParams::default())
+                .await
+                .unwrap();
+
+        let shard_id = Uuid::new_v4();
+        let manifest_store = Arc::new(ShardManifestStore::new(
+            store.clone(),
+            &base_path,
+            "",
+            shard_id,
+            2,
+        ));
+        let (epoch, _manifest) = manifest_store.claim_epoch(0).await.unwrap();
+
+        let mut ids = vec![0i32, 1];
+        let mut raw = vec![
+            0.0f32, 100.0, 0.0, 0.0, // id=0: logical zero with garbage behind null
+            3.0, 100.0, 4.0, 0.0, // id=1: logical [3, 0, 4, 0] with garbage behind null
+        ];
+        let mut valid = vec![true, false, true, true, true, false, true, true];
+        for i in 0..64 {
+            ids.push(100 + i);
+            let t = (i as f32) * 0.05;
+            raw.extend_from_slice(&[0.2, 0.2, 0.2, 0.9 + 0.05 * t.sin()]);
+            valid.extend_from_slice(&[true, true, true, true]);
+        }
+        let child = Float32Array::new(ScalarBuffer::from(raw), Some(NullBuffer::from(valid)));
+        let vector_type = DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dim as i32,
+        );
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, true)),
+            dim as i32,
+            Arc::new(child),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("vector", vector_type, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(arrow_array::Int32Array::from_iter_values(ids)),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+
+        let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+        let specs = vec![MemIndexSpec::hnsw(
+            "vec_idx",
+            1,
+            "vector",
+            DistanceType::Cosine,
+        )];
+        let mut memtable = MemTable::new(schema, 1, vec![0]).unwrap();
+        memtable.set_indexes(IndexStore::from_specs(&specs, &lance_schema, 256, 8).unwrap());
+        let durable = memtable.insert(batch).await.unwrap() + 1;
+
+        let result = MemTableFlusher::new(
+            store,
+            base_path,
+            base_uri.clone(),
+            "",
+            shard_id,
+            manifest_store,
+        )
+        .flush_with_indexes(&memtable, epoch, &specs, 1, durable)
+        .await
+        .unwrap();
+
+        let generation = Dataset::open(&format!(
+            "{}/_mem_wal/{}/{}",
+            base_uri.trim_end_matches('/'),
+            shard_id,
+            result.sstable.path
+        ))
+        .await
+        .unwrap();
+
+        // Query [0, 1, 0, 0]: neither id=0 (excluded) nor id=1 (zero-filled) may rank #1.
+        let q_y = Float32Array::from(vec![0.0_f32, 1.0, 0.0, 0.0]);
+        let mut scan_y = generation.scan();
+        scan_y
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &q_y, 66)
+            .unwrap()
+            .ef(66)
+            .use_index(true)
+            .fast_search();
+        let batches_y: Vec<RecordBatch> = scan_y
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids_y: Vec<i32> = batches_y
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert!(!ids_y.contains(&0), "logical zero id=0 leaked: {ids_y:?}");
+        assert!(ids_y.contains(&1), "logical finite id=1 missing: {ids_y:?}");
+        assert_ne!(ids_y[0], 0);
+        assert_ne!(ids_y[0], 1);
+
+        // Query [0.6, 0.0, 0.8, 0.0]: id=1 must rank #1 with near-zero Cosine distance.
+        let q_target = Float32Array::from(vec![0.6_f32, 0.0, 0.8, 0.0]);
+        let mut scan_target = generation.scan();
+        scan_target
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &q_target, 1)
+            .unwrap()
+            .ef(66)
+            .use_index(true)
+            .fast_search();
+        let res_target: Vec<RecordBatch> = scan_target
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            res_target[0]
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .value(0),
+            1
+        );
+        let dist = res_target[0]
+            .column_by_name(DIST_COL)
+            .unwrap()
+            .as_primitive::<Float32Type>()
+            .value(0);
+        assert!(dist < 0.05, "unexpected SQ8 cosine distance {dist}");
+
+        let inferred = (*generation.load_indices().await.unwrap()).clone();
+        let read_version = generation.manifest.version;
+        let with_details = Dataset::commit(
+            crate::dataset::WriteDestination::Dataset(Arc::new(generation)),
+            crate::dataset::transaction::Operation::CreateIndex {
+                new_indices: inferred.clone(),
+                removed_indices: inferred,
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap();
+        let stats = with_details
+            .index_scan_statistics(
+                "vec_idx",
+                IndexScanStatisticsOptions::default()
+                    .with_segment_stats(true)
+                    .with_coverage_gaps(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            stats
+                .coverage
+                .expect("coverage must be populated")
+                .missing_live_rows,
+            Some(0)
+        );
     }
 
     #[test]

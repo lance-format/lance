@@ -16,7 +16,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
@@ -294,7 +294,7 @@ async fn write_table_with_index(
     extra_config_bytes: usize,
 ) -> (Path, u64, IndexMetadata) {
     let builder = TableBuilder::from_uri(uri);
-    let (store, base, _) = builder.build_object_store().await.unwrap();
+    let (store, base, _) = builder.build_storage().await.unwrap();
     let batch = record_batch!(("id", Int32, [1, 2, 3])).unwrap();
     let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
     let mut manifest = Manifest::new(
@@ -347,7 +347,7 @@ fn builder_with_counter(
     session: Arc<TableSession>,
     block_size: Option<usize>,
 ) -> TableBuilder {
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
         block_size,
         ..Default::default()
@@ -420,7 +420,7 @@ async fn pinned_open_can_reload_over_budget_manifest() {
         LanceCache::no_cache(),
         Default::default(),
     ));
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
         block_size: Some(4096),
         ..Default::default()
@@ -913,14 +913,13 @@ async fn test_opt_b_snapshot_index_metadata_zero_io_and_invalidation() {
         .await
         .unwrap();
     let wrapped_counters = Arc::new(RequestCounters::default());
-    let wrapped =
-        table.with_object_store_wrappers([
-            Arc::new(CountingWrapper(wrapped_counters.clone())) as Arc<dyn BackendWrapper>
-        ]);
+    let wrapped = table.with_backend_wrappers([
+        Arc::new(CountingWrapper(wrapped_counters.clone())) as Arc<dyn BackendWrapper>,
+    ]);
     let _ = wrapped.load_index_metadata().await.unwrap();
     assert!(
         wrapped_counters.gets() > 0,
-        "with_object_store_wrappers must clear old store's snapshot-retained listing"
+        "with_backend_wrappers must clear old store's snapshot-retained listing"
     );
 }
 
@@ -982,9 +981,7 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
 
     // Simulate drop/recreate of the same URI+version with a new manifest generation (new ETag
     // and different index UUID at the same section offset).
-    let (store, _) = lance_io::object_store::ObjectStore::from_uri(uri)
-        .await
-        .unwrap();
+    let (store, _) = lance_io::storage::Storage::from_uri(uri).await.unwrap();
     let mut manifest2 = table.manifest().clone();
     manifest2
         .config
@@ -1036,9 +1033,7 @@ async fn test_a1_ddb_large_manifest_precondition_retry_enforces_expected_size() 
     let alt_uri = alt_dir.path().to_str().unwrap();
     let (alt_path, alt_size, _) = write_table_with_index(alt_uri, 3072).await;
     assert_ne!(expected_size, alt_size);
-    let (alt_store, _) = lance_io::object_store::ObjectStore::from_uri(alt_uri)
-        .await
-        .unwrap();
+    let (alt_store, _) = lance_io::storage::Storage::from_uri(alt_uri).await.unwrap();
     let alt_bytes = alt_store.read_one_all(&alt_path).await.unwrap().to_vec();
 
     let ext_store = Arc::new(StaticExternalStore {
@@ -1081,7 +1076,7 @@ async fn test_a1_commit_create_and_append_then_reopen_uses_head_zero_body_bytes(
     let uri = dir.path().to_str().unwrap();
     let counters = Arc::new(RequestCounters::default());
     let session = private_session(16 << 20, 16 << 20);
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         backend_wrappers: vec![Arc::new(CountingWrapper(counters.clone()))],
         ..Default::default()
     };

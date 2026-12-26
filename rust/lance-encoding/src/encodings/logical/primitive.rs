@@ -46,6 +46,7 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
+mod blob_layers;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
@@ -66,6 +67,8 @@ pub use field::{
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
+#[doc(hidden)]
+pub use structure::new_valid_placeholder;
 
 const FILL_BYTE: u8 = 0xFE;
 const DEFAULT_DICT_DIVISOR: u64 = 2;

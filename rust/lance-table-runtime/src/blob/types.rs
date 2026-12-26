@@ -48,10 +48,10 @@ use lance_core::{
 };
 use lance_io::storage::Path;
 use lance_io::{
-    object_store::ObjectStore,
+    storage::Storage,
     traits::{Reader, WriteExt, Writer},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::paths::BLOBS_DIR;
 use lance_core::{Error, Result};
@@ -1017,6 +1017,13 @@ fn validate_blob_descriptor(value: &BlobDescriptor) -> Result<()> {
     }
 }
 
+/// Largest span of one streamed payload held in memory at a time.
+///
+/// It bounds the staging buffer of
+/// [`ManagedBlobWriter::write_blob_from_async_read`]; the destination writer
+/// applies its own buffering on top. Not tuned against a benchmark.
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
 fn blob_range(offset: u64, size: u64) -> Result<(BlobRange, u64)> {
     let next_offset = offset.checked_add(size).ok_or_else(|| {
         Error::invalid_input(format!(
@@ -1037,8 +1044,8 @@ pub(super) struct BlobObjectWriter {
 }
 
 impl BlobObjectWriter {
-    pub(crate) async fn try_new(object_store: ObjectStore, path: Path) -> Result<Self> {
-        let writer = object_store.create(&path).await?;
+    pub(crate) async fn try_new(storage: Storage, path: Path) -> Result<Self> {
+        let writer = storage.create(&path).await?;
         Ok(Self {
             path,
             writer: Some(writer),
@@ -1078,6 +1085,35 @@ impl BlobObjectWriter {
         let (range, next_offset) = blob_range(self.offset, bytes.len() as u64)?;
         let mut writer = self.take_writer()?;
         writer.write_all(bytes).await?;
+        self.writer = Some(writer);
+        self.offset = next_offset;
+        Ok(range)
+    }
+
+    /// Appends everything `reader` yields as one payload and returns its range.
+    ///
+    /// The running length is checked against `u64` overflow before each chunk
+    /// is written. On any error or cancellation the active upload is dropped,
+    /// so bytes already written can never be mistaken for a complete payload.
+    pub(crate) async fn write_blob_from_async_read(
+        &mut self,
+        mut reader: impl AsyncRead + Unpin,
+    ) -> Result<BlobRange> {
+        let mut writer = self.take_writer()?;
+        let mut chunk = vec![0u8; STREAM_CHUNK_SIZE];
+        let mut next_offset = self.offset;
+        loop {
+            let read = reader.read(&mut chunk).await?;
+            if read == 0 {
+                break;
+            }
+            (_, next_offset) = blob_range(next_offset, read as u64)?;
+            writer.write_all(&chunk[..read]).await?;
+        }
+        let range = BlobRange {
+            offset: self.offset,
+            size: next_offset - self.offset,
+        };
         self.writer = Some(writer);
         self.offset = next_offset;
         Ok(range)
@@ -1191,14 +1227,10 @@ pub struct PackedBlobWriter {
 
 impl PackedBlobWriter {
     /// Create a packed blob writer for `data_file_path` and `blob_id`.
-    pub async fn try_new(
-        object_store: ObjectStore,
-        data_file_path: Path,
-        blob_id: u32,
-    ) -> Result<Self> {
+    pub async fn try_new(storage: Storage, data_file_path: Path, blob_id: u32) -> Result<Self> {
         let path = sidecar_path_for_data_file(&data_file_path, blob_id)?;
         Ok(Self {
-            upload: BlobObjectWriter::try_new(object_store, path).await?,
+            upload: BlobObjectWriter::try_new(storage, path).await?,
             blob_id,
             ranges: Vec::new(),
         })
@@ -1335,14 +1367,14 @@ impl ManagedBlobWriter {
     /// # use lance_core::Result;
     /// # use lance_table_runtime::blob::{BlobDescriptorArrayBuilder, ManagedBlobWriter};
     /// # use lance_table_runtime::{InsertBuilder, WriteParams};
-    /// # use lance_io::object_store::ObjectStore;
+    /// # use lance_io::storage::Storage;
     /// # use lance_file::version::LanceFileVersion;
     /// # #[tokio::main]
     /// # async fn main() -> Result<()> {
     /// # let dir = tempfile::tempdir()?;
     /// # let location = dir.path().to_string_lossy();
     /// # let uri = location.as_ref();
-    /// let (store, root) = ObjectStore::from_uri(uri).await?;
+    /// let (store, root) = Storage::from_uri(uri).await?;
     /// let mut writer = ManagedBlobWriter::try_new((*store).clone(), root, None).await?;
     /// writer.write_blob(b"shared payload").await?;
     /// let references = writer.finish().await?;
@@ -1365,15 +1397,11 @@ impl ManagedBlobWriter {
     /// assert!(rows.iter().all(|row| row.data.as_deref() == Some(b"shared payload")));
     /// # Ok(()) }
     /// ```
-    pub async fn try_new(
-        object_store: ObjectStore,
-        base_path: Path,
-        base_id: Option<u32>,
-    ) -> Result<Self> {
+    pub async fn try_new(storage: Storage, base_path: Path, base_id: Option<u32>) -> Result<Self> {
         let location = ManagedBlobLocation::new(base_id);
         let path = location.path(&base_path);
         Ok(Self {
-            upload: BlobObjectWriter::try_new(object_store, path).await?,
+            upload: BlobObjectWriter::try_new(storage, path).await?,
             location,
             ranges: Vec::new(),
         })
@@ -1389,6 +1417,60 @@ impl ManagedBlobWriter {
         let range = self.upload.write_blob(data.as_ref()).await?;
         self.ranges.push(Some(range));
         Ok(())
+    }
+
+    /// Stream one payload from `reader` until it reports end of stream, and
+    /// return the number of bytes written.
+    ///
+    /// Use this for a value that is produced incrementally or is too large to
+    /// hold in memory. At most 64 KiB of the value is staged at a time, however
+    /// large it is; the object store writer keeps its own upload buffer. The
+    /// call records exactly one descriptor, like [`Self::write_blob`], and the
+    /// bytes are placed after every earlier payload. An empty reader records a
+    /// zero-length Managed range, which is not the same as the null descriptor
+    /// that [`Self::write_blobs`] records for `None`.
+    ///
+    /// The length is not known in advance, so a source that ends early looks
+    /// like a shorter value. A caller that expects a length should compare it
+    /// with the returned count before calling [`Self::finish`]. The running
+    /// length is checked against `u64` overflow.
+    ///
+    /// If the reader fails, the write fails, or the future is dropped before it
+    /// completes, no descriptor is recorded and the active upload is dropped.
+    /// The writer then rejects further writes and [`Self::finish`], including
+    /// for payloads that were written successfully earlier, so a partial value
+    /// is never published. Start again with a new writer; bytes already sent may
+    /// remain in an uncommitted object that cleanup handles as usual.
+    ///
+    /// ```
+    /// # use lance_core::Result;
+    /// # use lance_table_runtime::blob::{BlobDescriptor, ManagedBlobWriter};
+    /// # use lance_io::storage::Storage;
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<()> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let location = dir.path().to_string_lossy();
+    /// let (store, root) = Storage::from_uri(location.as_ref()).await?;
+    /// let mut writer = ManagedBlobWriter::try_new((*store).clone(), root, None).await?;
+    /// let path = writer.path().clone();
+    /// writer.write_blob(b"head").await?;
+    /// // Any `tokio::io::AsyncRead` works, such as a file or a network body.
+    /// let written = writer.write_blob_from_async_read(&b"streamed"[..]).await?;
+    /// assert_eq!(written, 8);
+    /// let descriptors = writer.finish().await?;
+    /// let [BlobDescriptor::Managed { offset: 4, size: 8, .. }] = &descriptors[1..] else {
+    ///     panic!("unexpected descriptors: {descriptors:?}");
+    /// };
+    /// assert_eq!(store.read_one_all(&path).await?.as_ref(), b"headstreamed");
+    /// # Ok(()) }
+    /// ```
+    pub async fn write_blob_from_async_read(
+        &mut self,
+        reader: impl AsyncRead + Unpin,
+    ) -> Result<u64> {
+        let range = self.upload.write_blob_from_async_read(reader).await?;
+        self.ranges.push(Some(range));
+        Ok(range.size)
     }
 
     /// Append payloads in order, preserving null and empty values.
@@ -1431,14 +1513,10 @@ pub struct DedicatedBlobWriter {
 
 impl DedicatedBlobWriter {
     /// Create a dedicated blob writer for `data_file_path` and `blob_id`.
-    pub async fn try_new(
-        object_store: ObjectStore,
-        data_file_path: Path,
-        blob_id: u32,
-    ) -> Result<Self> {
+    pub async fn try_new(storage: Storage, data_file_path: Path, blob_id: u32) -> Result<Self> {
         let path = sidecar_path_for_data_file(&data_file_path, blob_id)?;
         Ok(Self {
-            upload: BlobObjectWriter::try_new(object_store, path).await?,
+            upload: BlobObjectWriter::try_new(storage, path).await?,
             blob_id,
         })
     }
@@ -1591,7 +1669,7 @@ mod tests {
     use lance_derive::async_trait;
     use lance_io::object_writer::WriteResult;
     use rstest::rstest;
-    use tokio::io::AsyncWrite;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     #[derive(Clone, Copy)]
     enum WriteTerminal {
@@ -1658,11 +1736,18 @@ mod tests {
     fn partial_writer(
         terminal: WriteTerminal,
     ) -> (Box<dyn Writer>, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        partial_writer_with_budget(2, terminal)
+    }
+
+    fn partial_writer_with_budget(
+        bytes_before_terminal: usize,
+        terminal: WriteTerminal,
+    ) -> (Box<dyn Writer>, Arc<AtomicUsize>, Arc<AtomicBool>) {
         let bytes_written = Arc::new(AtomicUsize::new(0));
         let dropped = Arc::new(AtomicBool::new(false));
         (
             Box::new(PartialWriter {
-                bytes_before_terminal: 2,
+                bytes_before_terminal,
                 terminal,
                 bytes_written: bytes_written.clone(),
                 dropped: dropped.clone(),
@@ -1677,6 +1762,92 @@ mod tests {
         let waker = noop_waker();
         let mut context = Context::from_waker(&waker);
         assert!(future.as_mut().poll(&mut context).is_pending());
+    }
+
+    fn pattern_byte(position: u64) -> u8 {
+        (position % 251) as u8
+    }
+
+    fn pattern(range: Range<u64>) -> Vec<u8> {
+        range.map(pattern_byte).collect()
+    }
+
+    /// Yields `pattern_byte` for `len` bytes without materializing the value,
+    /// and records the largest buffer any read was offered. Reuses
+    /// `WriteTerminal` to fail or stall once `position` reaches the given offset.
+    struct GeneratedReader {
+        len: u64,
+        position: u64,
+        max_read: usize,
+        terminal: Option<(u64, WriteTerminal)>,
+        largest_buffer: Arc<AtomicUsize>,
+    }
+
+    impl GeneratedReader {
+        fn new(len: u64) -> (Self, Arc<AtomicUsize>) {
+            let largest_buffer = Arc::new(AtomicUsize::new(0));
+            let reader = Self {
+                len,
+                position: 0,
+                max_read: usize::MAX,
+                terminal: None,
+                largest_buffer: largest_buffer.clone(),
+            };
+            (reader, largest_buffer)
+        }
+    }
+
+    impl AsyncRead for GeneratedReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.largest_buffer
+                .fetch_max(buf.remaining(), Ordering::SeqCst);
+            let mut end = self.len;
+            if let Some((terminal_at, terminal)) = self.terminal {
+                if self.position == terminal_at {
+                    return match terminal {
+                        WriteTerminal::Error => {
+                            Poll::Ready(Err(io::Error::other("injected read failure")))
+                        }
+                        WriteTerminal::Pending => Poll::Pending,
+                    };
+                }
+                end = end.min(terminal_at);
+            }
+            let count = buf
+                .remaining()
+                .min(self.max_read)
+                .min((end - self.position) as usize);
+            buf.put_slice(&pattern(self.position..self.position + count as u64));
+            self.position += count as u64;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn managed_writer_over(
+        writer: Box<dyn Writer>,
+        offset: u64,
+        ranges: Vec<Option<BlobRange>>,
+    ) -> ManagedBlobWriter {
+        ManagedBlobWriter {
+            upload: BlobObjectWriter {
+                path: Path::from("managed.blob"),
+                writer: Some(writer),
+                offset,
+            },
+            location: ManagedBlobLocation::new(None),
+            ranges,
+        }
+    }
+
+    fn managed_range(descriptor: &BlobDescriptor) -> Range<usize> {
+        let BlobDescriptor::Managed { offset, size, .. } = descriptor else {
+            panic!("expected a Managed descriptor, got {descriptor:?}");
+        };
+        *offset as usize..(*offset + *size) as usize
     }
 
     #[test]
@@ -2121,12 +2292,12 @@ mod tests {
         let data_dir = Path::from_absolute_path(temp_dir.std_path().join("data")).unwrap();
         let data_file_key = "data-file".to_string();
         let data_file_path = data_dir.clone().join(format!("{data_file_key}.lance"));
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
 
         let packed_id = 7;
         let packed_path = blob_path(&data_dir, &data_file_key, packed_id);
         let mut packed =
-            PackedBlobWriter::try_new(object_store.clone(), data_file_path.clone(), packed_id)
+            PackedBlobWriter::try_new(storage.clone(), data_file_path.clone(), packed_id)
                 .await
                 .unwrap();
         assert_eq!(packed.path(), &packed_path);
@@ -2152,7 +2323,7 @@ mod tests {
         let dedicated_id = 8;
         let dedicated_path = blob_path(&data_dir, &data_file_key, dedicated_id);
         let mut dedicated =
-            DedicatedBlobWriter::try_new(object_store.clone(), data_file_path, dedicated_id)
+            DedicatedBlobWriter::try_new(storage.clone(), data_file_path, dedicated_id)
                 .await
                 .unwrap();
         assert_eq!(dedicated.path(), &dedicated_path);
@@ -2186,7 +2357,7 @@ mod tests {
         let temp_dir = TempDir::default();
         let data_dir = Path::from_absolute_path(temp_dir.std_path().join("data")).unwrap();
         let data_file_path = data_dir.join("data-file.lance");
-        let mut writer = PackedBlobWriter::try_new(ObjectStore::local(), data_file_path, 7)
+        let mut writer = PackedBlobWriter::try_new(Storage::local(), data_file_path, 7)
             .await
             .unwrap();
 
@@ -2336,5 +2507,208 @@ mod tests {
         let error = writer.finish().await.unwrap_err();
         assert!(matches!(error, Error::IO { .. }));
         assert!(error.to_string().contains("no active upload"));
+    }
+
+    #[rstest]
+    #[case::empty(0, usize::MAX)]
+    #[case::one_byte(1, usize::MAX)]
+    #[case::below_chunk(STREAM_CHUNK_SIZE as u64 - 1, usize::MAX)]
+    #[case::one_chunk(STREAM_CHUNK_SIZE as u64, usize::MAX)]
+    #[case::above_chunk(STREAM_CHUNK_SIZE as u64 + 1, usize::MAX)]
+    #[case::three_chunks_and_one(3 * STREAM_CHUNK_SIZE as u64 + 1, usize::MAX)]
+    #[case::short_reads(2 * STREAM_CHUNK_SIZE as u64 + 7, 4099)]
+    #[tokio::test]
+    async fn test_managed_blob_writer_streams_with_slices_and_across_values(
+        #[case] len: u64,
+        #[case] max_read: usize,
+    ) {
+        let temp_dir = TempDir::default();
+        let root = Path::from_absolute_path(temp_dir.std_path().join("data")).unwrap();
+        let storage = Storage::local();
+        let mut writer = ManagedBlobWriter::try_new(storage.clone(), root, None)
+            .await
+            .unwrap();
+        let path = writer.path().clone();
+
+        writer.write_blob(b"head").await.unwrap();
+        let (mut first, largest_buffer) = GeneratedReader::new(len);
+        first.max_read = max_read;
+        assert_eq!(writer.write_blob_from_async_read(first).await.unwrap(), len);
+        assert!(largest_buffer.load(Ordering::SeqCst) <= STREAM_CHUNK_SIZE);
+        writer
+            .write_blobs([None, Some(b"tail".as_slice())])
+            .await
+            .unwrap();
+        let (second, _) = GeneratedReader::new(len + 1);
+        assert_eq!(
+            writer.write_blob_from_async_read(second).await.unwrap(),
+            len + 1
+        );
+
+        let descriptors = writer.finish().await.unwrap();
+        assert_eq!(descriptors.len(), 5);
+        assert_eq!(descriptors[2], BlobDescriptor::Null);
+        let stored = storage.read_one_all(&path).await.unwrap();
+        let expected = [
+            &b"head"[..],
+            &pattern(0..len),
+            b"tail",
+            &pattern(0..len + 1),
+        ];
+        let read_back: Vec<&[u8]> = [0, 1, 3, 4]
+            .map(|i| &stored[managed_range(&descriptors[i])])
+            .to_vec();
+        assert_eq!(read_back, expected);
+        assert_eq!(
+            managed_range(&descriptors[4]).end,
+            stored.len(),
+            "values must be contiguous with no gaps"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_streamed_empty_value_is_not_null() {
+        let temp_dir = TempDir::default();
+        let root = Path::from_absolute_path(temp_dir.std_path().join("data")).unwrap();
+        let mut writer = ManagedBlobWriter::try_new(Storage::local(), root, None)
+            .await
+            .unwrap();
+
+        writer.write_blobs([None]).await.unwrap();
+        writer
+            .write_blob_from_async_read(tokio::io::empty())
+            .await
+            .unwrap();
+        writer.write_blob(b"abc").await.unwrap();
+
+        let descriptors = writer.finish().await.unwrap();
+        assert_eq!(descriptors[0], BlobDescriptor::Null);
+        let BlobDescriptor::Managed {
+            offset: 0, size: 0, ..
+        } = descriptors[1]
+        else {
+            panic!(
+                "an empty stream must be a zero-length range: {:?}",
+                descriptors[1]
+            );
+        };
+        assert_eq!(managed_range(&descriptors[2]), 0..3);
+        let mut builder = BlobDescriptorArrayBuilder::new("blob");
+        builder.extend(descriptors).unwrap();
+        builder.finish().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_streamed_value_is_staged_in_bounded_chunks() {
+        // Far larger than a chunk, counted by a sink that stores nothing.
+        let len = 256 * STREAM_CHUNK_SIZE as u64;
+        let (sink, bytes_written, _) = partial_writer_with_budget(usize::MAX, WriteTerminal::Error);
+        let mut writer = managed_writer_over(sink, 0, Vec::new());
+        let (reader, largest_buffer) = GeneratedReader::new(len);
+
+        assert_eq!(
+            writer.write_blob_from_async_read(reader).await.unwrap(),
+            len
+        );
+
+        assert_eq!(bytes_written.load(Ordering::SeqCst) as u64, len);
+        assert_eq!(largest_buffer.load(Ordering::SeqCst), STREAM_CHUNK_SIZE);
+        let descriptors = writer.finish().await.unwrap();
+        let [
+            BlobDescriptor::Managed {
+                offset: 0, size, ..
+            },
+        ] = descriptors.as_slice()
+        else {
+            panic!("unexpected descriptors: {descriptors:?}");
+        };
+        assert_eq!(*size, len);
+    }
+
+    #[tokio::test]
+    async fn test_streamed_length_overflow_is_rejected() {
+        let (sink, bytes_written, dropped) =
+            partial_writer_with_budget(usize::MAX, WriteTerminal::Error);
+        let previous_range = BlobRange { offset: 0, size: 3 };
+        let mut writer = managed_writer_over(sink, u64::MAX - 2, vec![Some(previous_range)]);
+        let (mut reader, _) = GeneratedReader::new(5);
+        reader.max_read = 2;
+
+        let error = writer.write_blob_from_async_read(reader).await.unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("overflowed"), "{error}");
+        // The first two bytes still fit before the overflowing chunk is refused.
+        assert_eq!(bytes_written.load(Ordering::SeqCst), 2);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(writer.ranges, vec![Some(previous_range)]);
+        assert_eq!(writer.upload.offset, u64::MAX - 2);
+        assert!(writer.finish().await.is_err());
+    }
+
+    #[rstest]
+    #[case::reader_error(WriteTerminal::Error, true)]
+    #[case::reader_cancelled(WriteTerminal::Pending, true)]
+    #[case::writer_error(WriteTerminal::Error, false)]
+    #[case::writer_cancelled(WriteTerminal::Pending, false)]
+    #[tokio::test]
+    async fn test_interrupted_stream_leaves_no_value_and_no_reusable_writer(
+        #[case] terminal: WriteTerminal,
+        #[case] fails_in_reader: bool,
+    ) {
+        let reader_stops_at = STREAM_CHUNK_SIZE as u64 + 10;
+        let (sink, bytes_written, dropped) = if fails_in_reader {
+            partial_writer_with_budget(usize::MAX, WriteTerminal::Error)
+        } else {
+            partial_writer_with_budget(STREAM_CHUNK_SIZE + 10, terminal)
+        };
+        let previous_range = BlobRange { offset: 0, size: 3 };
+        let mut writer = managed_writer_over(sink, 3, vec![Some(previous_range)]);
+        let (mut reader, _) = GeneratedReader::new(4 * STREAM_CHUNK_SIZE as u64);
+        if fails_in_reader {
+            reader.terminal = Some((reader_stops_at, terminal));
+        }
+
+        let error = match terminal {
+            WriteTerminal::Error => {
+                Some(writer.write_blob_from_async_read(reader).await.unwrap_err())
+            }
+            WriteTerminal::Pending => {
+                cancel_pending(writer.write_blob_from_async_read(reader));
+                None
+            }
+        };
+
+        if let Some(error) = error {
+            assert!(matches!(error, Error::IO { .. }));
+            assert!(
+                error.to_string().contains(if fails_in_reader {
+                    "injected read failure"
+                } else {
+                    "injected write failure"
+                }),
+                "{error}"
+            );
+        }
+        assert_eq!(bytes_written.load(Ordering::SeqCst), STREAM_CHUNK_SIZE + 10);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(writer.upload.writer.is_none());
+        assert_eq!(writer.upload.offset, 3);
+        assert_eq!(writer.ranges, vec![Some(previous_range)]);
+        for error in [
+            writer.write_blob(b"retry").await.unwrap_err(),
+            writer
+                .write_blobs([Some(b"retry".as_slice())])
+                .await
+                .unwrap_err(),
+            writer
+                .write_blob_from_async_read(&b"retry"[..])
+                .await
+                .unwrap_err(),
+            writer.finish().await.unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::IO { .. }));
+            assert!(error.to_string().contains("no active upload"), "{error}");
+        }
     }
 }

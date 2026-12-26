@@ -494,7 +494,7 @@ impl FragmentStates {
                     .await?;
                 Ok::<_, lance_core::Error>((id, loaded.clone()))
             })
-            .buffer_unordered(self.dataset.table_state.object_store.io_parallelism())
+            .buffer_unordered(self.dataset.table_state.storage.io_parallelism())
             .try_collect()
             .await
     }

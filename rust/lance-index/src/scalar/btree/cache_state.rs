@@ -372,7 +372,7 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_file::reader::CachedFileMetadata;
     use lance_index_core::Index;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_io::storage::{
         BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload,
         ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions,
@@ -538,10 +538,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_btree_index_state_reuses_remote_page_reader_across_opens() {
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let index_dir = Path::from("btree_remote_reader_reuse");
         let base_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             index_dir,
             Arc::new(LanceCache::no_cache()),
         ));
@@ -665,9 +665,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_page_reader_cache_skips_local_unbound_budgeted_and_prioritized_stores() {
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let base_store = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             Path::from("btree_local_and_unbound_readers"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -838,9 +838,9 @@ mod tests {
         let metadata_cache = Arc::new(LanceCache::with_backend(Arc::new(
             QuickCacheBackend::with_capacity(64 << 20),
         )));
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             Path::default(),
             metadata_cache.clone(),
         ));
@@ -939,7 +939,7 @@ mod tests {
         let small_budget = (total_metadata_bytes / 4).max(4096);
         let small_cache = LanceCache::with_capacity(small_budget);
         let store = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             Path::default(),
             Arc::new(LanceCache::with_capacity(64 << 20)),
         ));
@@ -991,7 +991,7 @@ mod tests {
             shared_cache.insert_with_key(&SentinelKey, sentinel).await;
 
             let store = Arc::new(LanceIndexStore::new(
-                Arc::new(ObjectStore::memory()),
+                Arc::new(Storage::memory()),
                 Path::from("btree_shared_cache_no_cycle"),
                 shared_cache.clone(),
             ));
@@ -1029,7 +1029,7 @@ mod tests {
         let cache = LanceCache::with_capacity(64 * 1024 * 1024);
         let weak_cache = WeakLanceCache::from(&cache);
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("btree_page_key_slots"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1217,14 +1217,14 @@ mod tests {
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../../test_data/v0.18.2/index_no_details.lance/_indices/f1fc279b-59f2-4617-a3e7-057af5fee009",
         );
-        let object_store = Arc::new(ObjectStore::memory());
+        let storage = Arc::new(Storage::memory());
         for name in ["page_lookup.lance", BTREE_PAGES_NAME] {
             let bytes = std::fs::read(fixture.join(name)).unwrap();
-            object_store.put(&Path::from(name), &bytes).await.unwrap();
+            storage.put(&Path::from(name), &bytes).await.unwrap();
         }
 
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             Path::default(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1413,19 +1413,19 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct CountingObjectStore {
+    struct CountingStorage {
         inner: Arc<dyn StorageBackend>,
         page_gets: Arc<AtomicUsize>,
     }
 
-    impl std::fmt::Display for CountingObjectStore {
+    impl std::fmt::Display for CountingStorage {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "CountingObjectStore")
+            write!(f, "CountingStorage")
         }
     }
 
     #[lance_derive::async_trait]
-    impl StorageBackend for CountingObjectStore {
+    impl StorageBackend for CountingStorage {
         async fn put_opts(
             &self,
             location: &Path,
@@ -1515,14 +1515,14 @@ mod tests {
             _store_prefix: &str,
             original: Arc<dyn StorageBackend>,
         ) -> Arc<dyn StorageBackend> {
-            Arc::new(CountingObjectStore {
+            Arc::new(CountingStorage {
                 inner: original,
                 page_gets: self.0.clone(),
             })
         }
     }
 
-    fn wrap_counting(mut os: ObjectStore) -> (Arc<ObjectStore>, Arc<AtomicUsize>) {
+    fn wrap_counting(mut os: Storage) -> (Arc<Storage>, Arc<AtomicUsize>) {
         let counter = Arc::new(AtomicUsize::new(0));
         os.apply_wrapper(&PageGetCountingWrapper(counter.clone()));
         (Arc::new(os), counter)
@@ -1533,7 +1533,7 @@ mod tests {
         // Share the fixture bytes, but give each scenario its own one-shot I/O limit.
         let backend = memory_backend();
         let new_store = || {
-            let mut store = ObjectStore::memory();
+            let mut store = Storage::memory();
             store.apply_wrapper(&TestBackendWrapper::new(|_| backend.clone()));
             store
         };
@@ -1909,7 +1909,7 @@ mod tests {
     #[tokio::test]
     async fn test_btree_prefetch_small_reader_single_get_and_retained_bytes() {
         let (os, page_gets) = wrap_counting(
-            ObjectStore::memory()
+            Storage::memory()
                 .with_block_size(256 * 1024)
                 .with_io_parallelism(4)
                 .unwrap(),
@@ -2028,7 +2028,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let os = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+            let os = Arc::new(Storage::memory().with_io_parallelism(4).unwrap());
             let dir = Path::from("no_time_driver");
             let store = Arc::new(LanceIndexStore::new(
                 os.clone(),
@@ -2061,7 +2061,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_btree_prefetch_batch_remapping_eviction_and_v1_non_retention() {
-        let (os, page_gets) = wrap_counting(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let (os, page_gets) = wrap_counting(Storage::memory().with_io_parallelism(4).unwrap());
         let dir = Path::from("batch_remapping_eviction");
         let build_store =
             LanceIndexStore::new(os.clone(), dir.clone(), Arc::new(LanceCache::no_cache()));
@@ -2213,7 +2213,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_btree_prefetch_eligibility_matrix() {
-        let (os, page_gets) = wrap_counting(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let (os, page_gets) = wrap_counting(Storage::memory().with_io_parallelism(4).unwrap());
         let dir = Path::from("eligibility_matrix");
         let base = LanceIndexStore::new(
             os.clone(),
@@ -2276,9 +2276,9 @@ mod tests {
         }
         assert_eq!(wrapper_opens.load(Ordering::SeqCst), 0);
 
-        // 2. Local ObjectStore::local() under both enabled cache and `no_cache()`: 0 prefetch opens.
+        // 2. Local Storage::local() under both enabled cache and `no_cache()`: 0 prefetch opens.
         let tmp = lance_core::utils::tempfile::TempObjDir::default();
-        let (local_os, local_page_gets) = wrap_counting(ObjectStore::local());
+        let (local_os, local_page_gets) = wrap_counting(Storage::local());
         let local_store = Arc::new(LanceIndexStore::new(
             local_os,
             tmp.as_ref().clone(),

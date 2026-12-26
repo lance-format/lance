@@ -223,7 +223,7 @@ pub(crate) fn from_multipart(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn native_errors_keep_storage_categories_and_core_io_boundary() {
+    fn native_errors_keep_storage_categories() {
         assert!(matches!(
             super::from_error(::object_store::Error::NotImplemented {
                 operation: "list_paginated".into(),
@@ -236,10 +236,9 @@ mod tests {
             key: "unknown".into(),
         });
         assert!(matches!(error, crate::storage::Error::InvalidInput { .. }));
-        assert!(matches!(
-            lance_core::Error::from(error),
-            lance_core::Error::IO { .. }
-        ));
+        let error = lance_core::Error::from(error);
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("unknown"), "{error}");
     }
 
     use super::*;

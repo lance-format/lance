@@ -5,12 +5,12 @@ use super::*;
 use crate::scalar::lance_format::LanceIndexStore;
 use arrow_array::Array;
 use lance_core::cache::LanceCache;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 
 fn store() -> Arc<dyn IndexStore> {
     Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         Path::from("index"),
         Arc::new(LanceCache::no_cache()),
     ))
@@ -192,7 +192,7 @@ async fn merges_persisted_runs_preserving_documents(
     file_version: lance_file::version::ConcreteFileVersion,
 ) -> Result<()> {
     let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::with_format_version(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         Path::from("index"),
         Arc::new(LanceCache::no_cache()),
         file_version,
@@ -276,7 +276,7 @@ async fn merges_persisted_runs_preserving_documents(
 #[tokio::test]
 async fn large_position_streams_roundtrip_through_current_file_chunks() -> Result<()> {
     let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::with_format_version(
-        Arc::new(ObjectStore::memory()),
+        Arc::new(Storage::memory()),
         Path::from("index"),
         Arc::new(LanceCache::no_cache()),
         lance_file::version::ConcreteFileVersion::V2_2,
@@ -803,7 +803,7 @@ async fn final_merge_batches_variable_covering_values_in_run_order(
     let payload = Arc::new(TextPayload { wide });
     let inner = Arc::new(
         LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::from("index"),
             Arc::new(LanceCache::no_cache()),
         )

@@ -724,6 +724,7 @@ impl ScalarIndex for BloomFilterIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("Bloom filter update")?;
         // Re-train bloom filters for the appended data using the shared trainer
         let params = BloomFilterIndexBuilderParams {
             number_of_items: self.number_of_items,
@@ -999,27 +1000,7 @@ pub async fn read_bloomfilter_scan_summary(
 /// }
 /// ```
 pub async fn read_bloomfilter_zone_fragments(store: &dyn IndexStore) -> Result<RoaringBitmap> {
-    let index_file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
-    let zones = index_file
-        .read_range(0..index_file.num_rows(), Some(&["fragment_id"]))
-        .await?;
-    let fragment_ids = zones
-        .column_by_name("fragment_id")
-        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| {
-            Error::invalid_input("BloomFilterIndex: missing UInt64 'fragment_id' column")
-        })?;
-    fragment_ids
-        .values()
-        .iter()
-        .map(|&fragment_id| {
-            u32::try_from(fragment_id).map_err(|_| {
-                Error::invalid_input(format!(
-                    "BloomFilterIndex: zone fragment id {fragment_id} does not fit a fragment id"
-                ))
-            })
-        })
-        .collect()
+    super::zoned::read_zone_file_fragments(store, BLOOMFILTER_FILENAME, "BloomFilterIndex").await
 }
 
 /// Whether `filter` keeps the zone at `bound`: a fragment filter keeps the
@@ -1094,6 +1075,7 @@ async fn merge_bloomfilter_segments(
     new_data: Option<SendableRecordBatchStream>,
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("Bloom filter segment merge")?;
     let first = source_indices
         .iter()
         .find(|(_, fragment_filter)| !fragment_filter.is_empty())
@@ -1438,10 +1420,7 @@ static BLOOMFILTER_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 // NumberOfItems: 8192 + Probability: 0.00057(1 in 1754) -> NumberOfBytes: 16384(16KiB) + 8 SALT values
 // reference: https://hur.st/bloomfilter/?n=8192&p=&m=16KiB&k=8
 static DEFAULT_NUMBER_OF_ITEMS: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS")
-        .unwrap_or_else(|_| "8192".to_string())
-        .parse()
-        .expect("failed to parse Lance_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_BLOOMFILTER_DEFAULT_NUMBER_OF_ITEMS", 8192, 0)
 });
 
 #[allow(clippy::manual_inspect)]
@@ -1526,6 +1505,7 @@ impl BloomFilterIndexBuilder {
     /// contain the value column followed by `_rowaddr`, matching the order emitted by
     /// the scalar index training pipeline.
     pub async fn train(&mut self, batches_source: SendableRecordBatchStream) -> Result<()> {
+        crate::resources::admission::check_unscoped_index_build("bloomfilter build")?;
         let params = self.params.clone();
         let trainer = ParallelZoneTrainer::new(
             move || BloomFilterProcessor::new(params.clone()),
@@ -1586,6 +1566,7 @@ impl BloomFilterIndexBuilder {
         index_store: &dyn IndexStore,
         max_array_length: usize,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("Bloom filter index write")?;
         let mut file_schema = BLOOMFILTER_SCHEMA.as_ref().clone();
         file_schema.metadata.insert(
             BLOOMFILTER_ITEM_META_KEY.to_string(),
@@ -2146,6 +2127,7 @@ impl BasicTrainer for BloomFilterIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("bloomfilter trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<BloomFilterIndexTrainingRequest>()
             .map_err(|_| {
@@ -2421,7 +2403,7 @@ mod tests {
     use lance_core::utils::address::RowAddress;
     use lance_core::{Error, ROW_ADDR, cache::LanceCache, utils::tempfile::TempObjDir};
     use lance_index_core::remapping::BatchRowIdRemapper;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_select::RowAddrTreeMap;
     use rstest::rstest;
 
@@ -2466,7 +2448,7 @@ mod tests {
     async fn test_empty_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2514,7 +2496,7 @@ mod tests {
     async fn test_basic_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2586,7 +2568,7 @@ mod tests {
     async fn test_multiple_fragments_bloomfilter() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2675,7 +2657,7 @@ mod tests {
     async fn test_nan_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2774,7 +2756,7 @@ mod tests {
     async fn test_complex_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2866,7 +2848,7 @@ mod tests {
     async fn test_string_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -2947,7 +2929,7 @@ mod tests {
     async fn test_binary_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3016,7 +2998,7 @@ mod tests {
     async fn test_large_data_types_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3079,7 +3061,7 @@ mod tests {
     async fn test_timestamp_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3139,7 +3121,7 @@ mod tests {
     async fn test_timestamp_types_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3221,7 +3203,7 @@ mod tests {
     async fn test_time_types_bloomfilter_index() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3278,7 +3260,7 @@ mod tests {
     async fn test_bloomfilter_supported_operations() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3339,7 +3321,7 @@ mod tests {
         // Test that bloomfilter index correctly returns null_list for queries
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3535,7 +3517,7 @@ mod tests {
     async fn test_bloomfilter_chunked_write_and_load() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3637,7 +3619,7 @@ mod tests {
     async fn test_bloomfilter_chunked_write_rejects_oversized_filter() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3736,7 +3718,7 @@ mod tests {
     ) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3822,7 +3804,7 @@ mod tests {
     fn test_store() -> (TempObjDir, Arc<LanceIndexStore>) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4088,7 +4070,7 @@ mod tests {
     async fn test_legacy_bloomfilter_no_null_bitmap() {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4118,7 +4100,7 @@ mod tests {
     fn index_store() -> (TempObjDir, Arc<LanceIndexStore>) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));

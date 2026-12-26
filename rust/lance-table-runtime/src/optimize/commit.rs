@@ -305,7 +305,7 @@ pub(super) async fn commit_fresh_compaction(
         .filter_map(|task| task.repacked_files.as_ref())
         .map(|repack| staged(&repack.files, repack.fragment_id))
         .collect();
-    let store = dataset.state.object_store.clone();
+    let store = dataset.state.storage.clone();
     let base = dataset.state.base.clone();
 
     let mut publication = CompactionPublication::default();

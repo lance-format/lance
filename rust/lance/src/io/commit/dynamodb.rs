@@ -33,8 +33,8 @@ mod test {
         },
     };
     use futures::future::join_all;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
     use crate::{
@@ -327,7 +327,7 @@ mod test {
         }
 
         // manually simulate last version is out of sync
-        let localfs = ObjectStore::local();
+        let localfs = Storage::local();
         // Move version 6 to a temporary location, put that in the store.
         let base_path = Path::parse(ds_uri).unwrap();
         let version_six_staging_location = base_path

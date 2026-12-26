@@ -17,8 +17,8 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
     utils::deletion::DeletionVector,
 };
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_select::RowAddrMask;
 use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
@@ -46,7 +46,8 @@ impl GlobalMetadataCache {
     pub fn for_dataset(&self, uri: &str) -> DSMetadataCache {
         // Create a sub-cache for the dataset by adding the URI as a key prefix.
         // This prevents collisions between different datasets.
-        DSMetadataCache(self.0.with_key_prefix(uri))
+        let cache = self.0.with_key_prefix(uri);
+        DSMetadataCache(cache.clone(), cache)
     }
 }
 
@@ -63,14 +64,21 @@ impl DeepSizeOf for GlobalMetadataCache {
 }
 
 /// A type-safe wrapper around a LanceCache that enforces namespaces and keys
-/// for dataset metadata.
+/// for dataset metadata. The second cache holds data file metadata.
 #[derive(Debug)]
-pub struct DSMetadataCache(pub(crate) LanceCache);
+pub struct DSMetadataCache(pub(crate) LanceCache, LanceCache);
 
 impl DSMetadataCache {
     /// Create a no-op metadata cache that never retains entries.
     pub fn no_cache() -> Self {
-        Self(LanceCache::no_cache())
+        let cache = LanceCache::no_cache();
+        Self(cache.clone(), cache)
+    }
+
+    /// Retain data file metadata only. Its keys name the store and the object
+    /// path, while other entries are scoped by the dataset URI alone.
+    pub fn data_files_only(&self) -> Self {
+        Self(LanceCache::no_cache(), self.1.clone())
     }
 }
 
@@ -151,7 +159,7 @@ pub struct ManifestTransactionKey<'a> {
 }
 
 impl<'a> ManifestTransactionKey<'a> {
-    pub fn new(store: &'a ObjectStore, location: &'a ManifestLocation) -> Option<Self> {
+    pub fn new(store: &'a Storage, location: &'a ManifestLocation) -> Option<Self> {
         // A version number can be reused at the same path. Without an ETag,
         // there is no evidence that two callers observed the same publication.
         Some(Self {
@@ -498,7 +506,7 @@ impl DSMetadataCache {
     /// Scope data-file metadata to the physical object store and its relative
     /// object path. Different stores in one dataset can use the same path.
     pub fn data_file_metadata_cache(&self, store_prefix: &str, path: &Path) -> LanceCache {
-        self.0
+        self.1
             .with_key_prefix(store_prefix)
             .with_key_prefix(path.as_ref())
     }

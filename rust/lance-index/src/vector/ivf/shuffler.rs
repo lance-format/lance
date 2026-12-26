@@ -40,9 +40,9 @@ use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_file::versions::v1::writer::FileWriter as V1FileWriter;
 use lance_file::writer::FileWriterOptions;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::stream::RecordBatchStream;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::SelfDescribingFileReader;
@@ -491,9 +491,9 @@ impl IvfShuffler {
         &mut self,
         data: impl Stream<Item = Result<RecordBatch>>,
     ) -> Result<()> {
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let path = self.output_dir.clone().join(UNSORTED_BUFFER);
-        let writer = object_store.create(&path).await?;
+        let writer = storage.create(&path).await?;
 
         let mut data = Box::pin(data.peekable());
         let schema = match data.as_mut().peek_mut().await {
@@ -544,16 +544,15 @@ impl IvfShuffler {
     async fn total_batches(&self) -> Result<Vec<usize>> {
         let mut total_batches = vec![];
         for buffer in &self.unsorted_buffers {
-            let object_store = ObjectStore::local();
+            let storage = Storage::local();
             let path = self.output_dir.clone().join(buffer.as_str());
 
             if self.is_legacy {
-                let reader =
-                    V1FileReader::try_new_self_described(&object_store, &path, None).await?;
+                let reader = V1FileReader::try_new_self_described(&storage, &path, None).await?;
                 total_batches.push(reader.num_batches());
             } else {
-                let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-                let scheduler = ScanScheduler::new(object_store.into(), scheduler_config);
+                let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+                let scheduler = ScanScheduler::new(storage.into(), scheduler_config);
                 let file = scheduler
                     .open_file(&path, &CachedFileSize::unknown())
                     .await?;
@@ -580,11 +579,11 @@ impl IvfShuffler {
     }
 
     async fn count_partition_size(&self, inputs: &[ShuffleInput]) -> Result<Vec<u64>> {
-        let object_store = ObjectStore::local();
+        let storage = Storage::local();
         let mut partition_sizes = vec![0; self.num_partitions as usize];
         let scheduler = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(storage.clone()),
+            SchedulerConfig::max_bandwidth(&storage),
         );
 
         for &ShuffleInput {
@@ -597,8 +596,7 @@ impl IvfShuffler {
             let path = self.output_dir.clone().join(file_name.as_str());
 
             if self.is_legacy {
-                let reader =
-                    V1FileReader::try_new_self_described(&object_store, &path, None).await?;
+                let reader = V1FileReader::try_new_self_described(&storage, &path, None).await?;
                 let lance_schema = reader
                     .schema()
                     .project(&[PART_ID_COLUMN])
@@ -669,14 +667,14 @@ impl IvfShuffler {
             end,
         } in inputs
         {
-            let object_store = ObjectStore::local();
+            let storage = Storage::local();
             let file_name = &self.unsorted_buffers[file_idx];
             let path = self.output_dir.clone().join(file_name.as_str());
             let mut _reader_handle = None;
 
             let mut stream = if self.is_legacy {
                 _reader_handle =
-                    Some(V1FileReader::try_new_self_described(&object_store, &path, None).await?);
+                    Some(V1FileReader::try_new_self_described(&storage, &path, None).await?);
 
                 stream::iter(start..end)
                     .map(|i| {
@@ -686,8 +684,8 @@ impl IvfShuffler {
                     .buffered(16)
                     .boxed()
             } else {
-                let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-                let scheduler = ScanScheduler::new(Arc::new(object_store), scheduler_config);
+                let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+                let scheduler = ScanScheduler::new(Arc::new(storage), scheduler_config);
                 let file = scheduler
                     .open_file(&path, &CachedFileSize::unknown())
                     .await?;
@@ -807,10 +805,10 @@ impl IvfShuffler {
                         .await?;
 
                     // finally, write the shuffled data to disk
-                    let object_store = ObjectStore::local();
+                    let storage = Storage::local();
                     let output_file = format!("{}_{}.lance", this.shuffle_output_root_filename, i);
                     let path = this.output_dir.clone().join(output_file.clone());
-                    let writer = object_store.create(&path).await?;
+                    let writer = storage.create(&path).await?;
 
                     info!(
                         "Chunk loaded into memory and sorted, writing to disk at {}",
@@ -861,32 +859,31 @@ impl IvfShuffler {
             return Ok(Vec::new());
         }
 
-        let object_store = Arc::new(ObjectStore::local());
-        let scheduler_config = SchedulerConfig::max_bandwidth(&object_store);
-        Self::load_partitioned_shuffles_with_store(basedir, files, object_store, scheduler_config)
-            .await
+        let storage = Arc::new(Storage::local());
+        let scheduler_config = SchedulerConfig::max_bandwidth(&storage);
+        Self::load_partitioned_shuffles_with_store(basedir, files, storage, scheduler_config).await
     }
 
     async fn load_partitioned_shuffles_with_store(
         basedir: &Path,
         files: Vec<String>,
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         scheduler_config: SchedulerConfig,
     ) -> Result<Vec<impl Stream<Item = Result<RecordBatch>> + use<>>> {
         if files.is_empty() {
             return Ok(Vec::new());
         }
 
-        let concurrency = object_store.io_parallelism().clamp(1, files.len());
+        let concurrency = storage.io_parallelism().clamp(1, files.len());
 
         stream::iter(files)
             .map(|file| {
                 let path = basedir.clone().join(file);
-                let object_store = object_store.clone();
+                let storage = storage.clone();
                 async move {
                     // Keep a dedicated ScanScheduler per shuffle file so sparse
                     // partition streams cannot deadlock on shared byte backpressure.
-                    let scan_scheduler = ScanScheduler::new(object_store, scheduler_config);
+                    let scan_scheduler = ScanScheduler::new(storage, scheduler_config);
                     let file_scheduler = scan_scheduler
                         .open_file(&path, &CachedFileSize::unknown())
                         .await?;
@@ -1375,7 +1372,7 @@ mod test {
         pq_dim: u32,
     ) {
         let schema = make_schema(pq_dim);
-        let writer = ObjectStore::local()
+        let writer = Storage::local()
             .create(&dir_path.clone().join(filename))
             .await
             .unwrap();
@@ -1617,7 +1614,7 @@ mod test {
             true,
         )]));
 
-        let writer = ObjectStore::local()
+        let writer = Storage::local()
             .create(&dir_path.clone().join(filename))
             .await
             .unwrap();
@@ -1695,7 +1692,7 @@ mod test {
         }
 
         let files: Vec<String> = file_specs.iter().map(|(f, _)| f.clone()).collect();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let scheduler_config = SchedulerConfig {
             io_buffer_size_bytes: IO_BUFFER_BYTES,
             use_lite_scheduler: Some(false),
@@ -1705,7 +1702,7 @@ mod test {
             let mut streams = IvfShuffler::load_partitioned_shuffles_with_store(
                 &dir_path,
                 files,
-                object_store,
+                storage,
                 scheduler_config,
             )
             .await

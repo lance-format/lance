@@ -64,21 +64,33 @@ def test_image_hf_dataset(tmp_path: Path):
     )
 
 
-def test_image_hf_dataset_with_null_image(tmp_path: Path):
+@pytest.mark.parametrize(
+    ("mode", "file_format"),
+    [(None, "PNG"), ("RGB", "PNG"), ("L", "PNG"), ("RGBA", "ICNS")],
+)
+def test_image_hf_dataset_with_null_image(tmp_path: Path, mode, file_format):
     pytest.importorskip("torch")
     import lance.torch.data
+    from PIL import Image
 
-    ds = datasets.Dataset.from_dict(
-        {"i": [np.zeros(shape=(4, 4, 3), dtype=np.uint8), None]},
-        features=datasets.Features({"i": datasets.Image()}),
+    gray = np.array([[0, 42]], dtype=np.uint8)
+    path = tmp_path / f"color.{file_format.lower()}"
+    Image.new("RGB", (2, 1), (100, 50, 25)).save(path, format=file_format)
+    source = datasets.Dataset.from_dict(
+        {"i": [gray, None, str(path)]},
+        features=datasets.Features({"i": datasets.Image(mode=mode)}),
     )
-    ds = lance.write_dataset(ds, tmp_path)
+    ds = lance.write_dataset(source, tmp_path / "images", max_rows_per_file=2)
+    dataset = lance.torch.data.LanceDataset(ds, columns=["i"], batch_size=2)
+    images = [image for batch in dataset for image in batch]
 
-    dataset = lance.torch.data.LanceDataset(ds, columns=["i"], batch_size=8)
-    batch = next(iter(dataset))
-    assert len(batch) == 2
-    assert isinstance(batch[0], pil.Image.Image)
-    assert batch[1] is None
+    assert len(images) == 3
+    assert images[1] is None
+    for idx in (0, 2):
+        expected = source[idx]["i"]
+        assert isinstance(images[idx], Image.Image)
+        assert images[idx].mode == expected.mode
+        np.testing.assert_array_equal(images[idx], expected)
 
 
 def test_iterable_dataset(tmp_path: Path):
@@ -129,6 +141,34 @@ def test_iterable_dataset_without_features(tmp_path: Path):
     ds = lance.write_dataset(mapped, tmp_path / "mapped.lance", schema=schema)
     assert ds.schema == schema
     assert ds.to_table()["double"].to_pylist() == [0, 2, 4]
+
+
+def test_iterable_dataset_repeated_local_hour(tmp_path: Path):
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo("America/New_York")
+    times = [
+        datetime(2024, 11, 3, 0, 30, tzinfo=zone),
+        datetime(2024, 11, 3, 1, 30, tzinfo=zone),
+        datetime.fromisoformat("2024-11-03T01:30:00-05:00"),
+        datetime(2024, 11, 3, 2, 30, tzinfo=zone),
+    ]
+
+    def events():
+        for instant in times:
+            yield {"recorded_at": instant}
+
+    ds = lance.write_dataset(
+        datasets.IterableDataset.from_generator(events),
+        tmp_path,
+        max_rows_per_file=2,
+        max_rows_per_group=2,
+    )
+    result = ds.to_table()["recorded_at"]
+    assert result.type == pa.timestamp("us", tz="America/New_York")
+    assert result.cast(pa.int64()).to_pylist() == [
+        int(instant.timestamp()) * 1_000_000 for instant in times
+    ]
 
 
 def test_iterable_dataset_without_features_keeps_later_columns(tmp_path: Path):

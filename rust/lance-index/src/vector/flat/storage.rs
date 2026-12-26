@@ -714,27 +714,23 @@ where
 
     fn distance_all(&self, _k_hint: usize) -> Vec<f32> {
         let query = self.query.as_ref();
+        let mut scores = vec![0.0; self.vectors.len() / self.dimension];
         match (self.query_norm, self.vector_norms) {
             (Some(x_norm), Some(norms)) => {
-                debug_assert_eq!(
-                    norms.len(),
-                    self.vectors.len() / self.dimension,
-                    "cached norms must cover every vector, otherwise `zip` silently truncates"
+                T::Native::cosine_with_norms_batch_into(
+                    query,
+                    x_norm,
+                    self.vectors,
+                    norms,
+                    self.dimension,
+                    &mut scores,
                 );
-                self.vectors
-                    .chunks_exact(self.dimension)
-                    .zip(norms)
-                    .map(|(vector, &y_norm)| {
-                        T::Native::cosine_with_norms(query, x_norm, y_norm, vector)
-                    })
-                    .collect()
             }
             _ => {
-                let mut scores = vec![0.0; self.vectors.len() / self.dimension];
                 (self.batch_kernel)(query, self.vectors, self.dimension, &mut scores);
-                scores
             }
         }
+        scores
     }
 
     #[inline]
@@ -1429,5 +1425,65 @@ mod tests {
             .slice(1, 2);
         let bin_store = FlatBinStorage::new(bin_vectors, DistanceType::Hamming);
         assert_eq!(bin_store.dist_calculator_from_id(0).distance(1), 0.0);
+    }
+
+    #[test]
+    fn test_flat_cosine_distance_all_matches_scalar_with_norms() {
+        let dim = 24usize;
+        let rows = 7usize;
+        let data: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.23).sin()) * 2.0)
+            .collect();
+        let query_f32: Vec<f32> = (0..dim).map(|i| ((i as f32 * 0.41).cos()) * 1.5).collect();
+
+        // f32 (exact bit parity with distance(id))
+        let vecs_f32 =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(data.clone()), dim as i32)
+                .unwrap();
+        let store_f32 = FlatFloatStorage::new(vecs_f32, DistanceType::Cosine);
+        let calc_f32 =
+            store_f32.dist_calculator(Arc::new(Float32Array::from(query_f32.clone())), 0.0);
+        let got_f32 = calc_f32.distance_all(rows);
+        for id in 0..rows as u32 {
+            assert_eq!(
+                got_f32[id as usize].to_bits(),
+                calc_f32.distance(id).to_bits()
+            );
+        }
+
+        // f16
+        let data_f16: Vec<half::f16> = data.iter().copied().map(half::f16::from_f32).collect();
+        let query_f16: Vec<half::f16> =
+            query_f32.iter().copied().map(half::f16::from_f32).collect();
+        let vecs_f16 = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float16Array::from(data_f16),
+            dim as i32,
+        )
+        .unwrap();
+        let store_f16 = FlatFloatStorage::new(vecs_f16, DistanceType::Cosine);
+        let calc_f16 =
+            store_f16.dist_calculator(Arc::new(arrow_array::Float16Array::from(query_f16)), 0.0);
+        let got_f16 = calc_f16.distance_all(rows);
+        for id in 0..rows as u32 {
+            let want = calc_f16.distance(id);
+            assert!((got_f16[id as usize] - want).abs() < 1e-4);
+        }
+
+        // f64
+        let data_f64: Vec<f64> = data.iter().copied().map(f64::from).collect();
+        let query_f64: Vec<f64> = query_f32.iter().copied().map(f64::from).collect();
+        let vecs_f64 = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float64Array::from(data_f64),
+            dim as i32,
+        )
+        .unwrap();
+        let store_f64 = FlatFloatStorage::new(vecs_f64, DistanceType::Cosine);
+        let calc_f64 =
+            store_f64.dist_calculator(Arc::new(arrow_array::Float64Array::from(query_f64)), 0.0);
+        let got_f64 = calc_f64.distance_all(rows);
+        for id in 0..rows as u32 {
+            let want = calc_f64.distance(id);
+            assert!((got_f64[id as usize] - want).abs() < 1e-6);
+        }
     }
 }

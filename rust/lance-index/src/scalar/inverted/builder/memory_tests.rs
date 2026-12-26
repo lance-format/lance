@@ -15,7 +15,7 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempDir;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use roaring::RoaringBitmap;
 
 use super::*;
@@ -189,7 +189,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
     // while a valid doc accepted after a small doc succeeds cleanly.
     let dir = TempDir::default();
     let store = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -212,7 +212,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
         .join(" ");
     let dir_err = TempDir::default();
     let store_err = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir_err.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -244,7 +244,7 @@ async fn test_soft_vs_hard_single_doc_memory_limit() -> Result<()> {
 async fn test_v2_posting_write_flushes_by_payload_bytes() -> Result<()> {
     let dir = TempDir::default();
     let raw_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -322,7 +322,7 @@ async fn test_v2_posting_write_flushes_by_payload_bytes() -> Result<()> {
 async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Result<()> {
     let src_dir = TempDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -376,7 +376,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
     //    chunk splits on skewed hot terms) and tiny posting batch bytes.
     let stream_dir = TempDir::default();
     let stream_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         stream_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -420,7 +420,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
     // 2. Reference in-memory rewrite.
     let ref_dir = TempDir::default();
     let ref_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         ref_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -481,7 +481,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
     // 3. Full-filter-to-empty must return Ok(None).
     let empty_dir = TempDir::default();
     let empty_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         empty_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -583,7 +583,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     // Build source 0 large enough that estimated_decoded_bytes >= 1 MiB.
     let src0_dir = TempDir::default();
     let src0_raw = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src0_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -620,7 +620,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     // merge_existing_segments rather than single-source passthrough.
     let src1_dir = TempDir::default();
     let src1_raw = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         src1_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -645,7 +645,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 
     let dest_dir = TempDir::default();
     let dest_raw = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -779,9 +779,9 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 #[tokio::test]
 async fn test_consolidate_group_pre_decode_flush_and_empty_trailing_member() -> Result<()> {
     let dir = TempDir::default();
-    let object_store = Arc::new(ObjectStore::local());
+    let storage = Arc::new(Storage::local());
     let store = Arc::new(LanceIndexStore::new(
-        object_store.clone(),
+        storage.clone(),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1036,7 +1036,7 @@ async fn test_merge_source_stream_drops_first_before_following_sources() -> Resu
     for frag in 0..3u32 {
         let dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1083,7 +1083,7 @@ async fn test_merge_source_stream_drops_first_before_following_sources() -> Resu
 
     let dest_dir = TempDir::default();
     let dest_store = LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
@@ -1123,7 +1123,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
     for seg in 0..2u32 {
         let dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1151,7 +1151,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
 
     let dest_dir = TempDir::default();
     let dest_raw = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1205,7 +1205,7 @@ async fn test_update_from_source_stream_skips_reconsolidating_packed_partitions(
 async fn test_consolidate_group_adapts_decoded_ratio_and_flushes_cleanly() -> Result<()> {
     let dir = TempDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1421,7 +1421,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     for seg in 0..2u32 {
         let dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -1473,7 +1473,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     //    the bounded streaming rewrite cleanly.
     let dest_dir = TempDir::default();
     let dest_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -1525,7 +1525,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
     // 2. Real I/O failure on renamed copy must still propagate rather than fall back.
     let err_dir = TempDir::default();
     let err_store = Arc::new(LanceIndexStore::new(
-        Arc::new(ObjectStore::local()),
+        Arc::new(Storage::local()),
         err_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     ));

@@ -28,9 +28,9 @@ use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::{
-    object_store::DEFAULT_CLOUD_IO_PARALLELISM,
-    object_store::SnapshotGet,
-    object_store::hf_throttle::is_storage_huggingface_rate_limited,
+    storage::DEFAULT_CLOUD_IO_PARALLELISM,
+    storage::SnapshotGet,
+    storage::hf_throttle::is_storage_huggingface_rate_limited,
     traits::{ByteStream, Reader, buffer_length, checked_usize, range_length},
 };
 
@@ -53,7 +53,7 @@ trait StaticGetRange {
 /// A wrapper around an object store and a path that implements a static
 /// get_range method by assuming self is stored in an Arc.
 struct GetRequest {
-    object_store: Arc<dyn StorageBackend>,
+    storage: Arc<dyn StorageBackend>,
     path: Path,
     options: GetOptions,
 }
@@ -67,7 +67,7 @@ impl StaticGetRange for Arc<GetRequest> {
         let store_and_path = self.clone();
         Box::pin(async move {
             store_and_path
-                .object_store
+                .storage
                 .get_opts(&store_and_path.path, store_and_path.options.clone())
                 .await
         })
@@ -80,7 +80,7 @@ impl StaticGetRange for Arc<GetRequest> {
 #[derive(Debug)]
 pub struct CloudObjectReader {
     // Storage backend.
-    pub object_store: Arc<dyn StorageBackend>,
+    pub storage: Arc<dyn StorageBackend>,
     // File path
     pub path: Path,
     // File size, if known.
@@ -104,14 +104,14 @@ impl DeepSizeOf for CloudObjectReader {
 impl CloudObjectReader {
     /// Create an ObjectReader from URI
     pub fn new(
-        object_store: Arc<dyn StorageBackend>,
+        storage: Arc<dyn StorageBackend>,
         path: Path,
         block_size: usize,
         known_size: Option<usize>,
         download_retry_count: usize,
     ) -> Result<Self> {
         Self::new_with_size_u64(
-            object_store,
+            storage,
             path,
             block_size,
             known_size.map(|size| size as u64),
@@ -120,14 +120,14 @@ impl CloudObjectReader {
     }
 
     pub(crate) fn new_with_size_u64(
-        object_store: Arc<dyn StorageBackend>,
+        storage: Arc<dyn StorageBackend>,
         path: Path,
         block_size: usize,
         known_size: Option<u64>,
         download_retry_count: usize,
     ) -> Result<Self> {
         Ok(Self {
-            object_store,
+            storage,
             path,
             size: OnceCell::new_with(known_size),
             block_size,
@@ -141,7 +141,7 @@ impl CloudObjectReader {
 
     /// Override the I/O parallelism this reader advertises.
     ///
-    /// `ObjectStore::open` / `open_with_size` pass their normalized effective
+    /// `Storage::open` / `open_with_size` pass their normalized effective
     /// parallelism (`LANCE_IO_THREADS` override applied, at least 1) so
     /// consumers that size concurrency windows off the reader honor the
     /// configured request limit instead of the hardcoded cloud default.
@@ -182,7 +182,7 @@ impl CloudObjectReader {
             options.extensions.insert(SnapshotGet);
         }
         let get_request = Arc::new(GetRequest {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             path: self.path.clone(),
             options,
         });
@@ -215,7 +215,7 @@ impl CloudObjectReader {
             return self.get_range_observed(0..*size, stats);
         }
         let get_request = Arc::new(GetRequest {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             path: self.path.clone(),
             options: GetOptions::default(),
         });
@@ -482,8 +482,7 @@ impl Reader for CloudObjectReader {
         Box::pin(async move {
             self.size
                 .get_or_try_init(|| async move {
-                    let meta =
-                        do_with_retry(|| Box::pin(self.object_store.head(&self.path))).await?;
+                    let meta = do_with_retry(|| Box::pin(self.storage.head(&self.path))).await?;
                     Ok(meta.size)
                 })
                 .await
@@ -537,7 +536,7 @@ impl Reader for CloudObjectReader {
             });
         }
         let get_request = GetRequest {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             path: self.path.clone(),
             options: GetOptions::default(),
         };
@@ -561,7 +560,7 @@ impl Reader for CloudObjectReader {
             return futures::future::ready(Err(error)).boxed();
         }
         let get_request = GetRequest {
-            object_store: self.object_store.clone(),
+            storage: self.storage.clone(),
             path: self.path.clone(),
             options: GetOptions {
                 range: Some(range),
@@ -670,43 +669,29 @@ impl SmallReader {
         expected_size: usize,
     ) -> Result<Self> {
         let request = Arc::new(GetRequest {
-            object_store: store,
+            storage: store,
             path: path.clone(),
             options: GetOptions::default(),
         });
-        let reader = Self::from_download(path, expected_size, async move {
-            do_get_with_outer_retry::<Error>(
-                download_retry_count,
-                request,
-                Some(ExpectedBody::WholeObject(expected_size)),
-                None,
-                || "read_all".to_string(),
-                None,
-            )
-            .await
-        });
-        reader.inner.wait(None).await?;
-        Ok(reader)
-    }
-
-    fn from_download(
-        path: Path,
-        size: usize,
-        download: impl std::future::Future<Output = Result<Bytes>> + Send + 'static,
-    ) -> Self {
-        let state = SmallReaderState::Loading(
-            async move { download.await.map_err(CloneableError::new) }
-                .boxed()
-                .shared(),
-        );
-        Self {
+        // No caller can share the reader until validation succeeds. Propagate
+        // the original error so storage can classify a length mismatch.
+        let bytes = do_get_with_outer_retry::<Error>(
+            download_retry_count,
+            request,
+            Some(ExpectedBody::WholeObject(expected_size)),
+            None,
+            || "read_all".to_string(),
+            None,
+        )
+        .await?;
+        Ok(Self {
             inner: Arc::new(SmallReaderInner {
                 path,
-                size,
+                size: expected_size,
                 observe_transport: false,
-                state: std::sync::Mutex::new(state),
+                state: std::sync::Mutex::new(SmallReaderState::Finished(Ok(bytes))),
             }),
-        }
+        })
     }
 }
 
@@ -894,7 +879,7 @@ impl DeepSizeOf for SmallReader {
 
 /// A [`Reader`] that keeps no file descriptor open between reads.
 ///
-/// Each read reopens the object through the [`ObjectStore`](crate::object_store::ObjectStore)
+/// Each read reopens the object through the [`Storage`](crate::storage::Storage)
 /// and closes it when the read completes. Use this for readers that are stored
 /// inside long-lived cache entries: a reader holding an open file pins the
 /// inode even after the file is deleted, so cached readers would otherwise
@@ -905,7 +890,7 @@ impl DeepSizeOf for SmallReader {
 /// data is actually re-read.
 #[derive(Debug)]
 pub struct LazyReader {
-    object_store: Arc<crate::object_store::ObjectStore>,
+    storage: Arc<crate::storage::Storage>,
     path: Path,
     size: OnceCell<u64>,
     block_size: usize,
@@ -913,28 +898,28 @@ pub struct LazyReader {
 }
 
 impl LazyReader {
-    /// Create a lazy reader over `path` in `object_store`.
+    /// Create a lazy reader over `path` in `storage`.
     ///
     /// `known_size`, when given, saves the HEAD request that the first
     /// [`Reader::size`] call would otherwise make.
     pub fn new(
-        object_store: Arc<crate::object_store::ObjectStore>,
+        storage: Arc<crate::storage::Storage>,
         path: Path,
         known_size: Option<usize>,
     ) -> Self {
-        Self::new_with_size_u64(object_store, path, known_size.map(|size| size as u64))
+        Self::new_with_size_u64(storage, path, known_size.map(|size| size as u64))
     }
 
     /// Create a lazy reader with an optional 64-bit file size hint.
     pub fn new_with_size_u64(
-        object_store: Arc<crate::object_store::ObjectStore>,
+        storage: Arc<crate::storage::Storage>,
         path: Path,
         known_size: Option<u64>,
     ) -> Self {
         Self {
-            block_size: object_store.block_size(),
-            io_parallelism: object_store.io_parallelism(),
-            object_store,
+            block_size: storage.block_size(),
+            io_parallelism: storage.io_parallelism(),
+            storage,
             path,
             size: OnceCell::new_with(known_size),
         }
@@ -962,8 +947,7 @@ impl Reader for LazyReader {
         Box::pin(async move {
             self.size
                 .get_or_try_init(|| async {
-                    let meta =
-                        do_with_retry(|| Box::pin(self.object_store.stat(&self.path))).await?;
+                    let meta = do_with_retry(|| Box::pin(self.storage.stat(&self.path))).await?;
                     Ok(meta.size)
                 })
                 .await
@@ -976,10 +960,10 @@ impl Reader for LazyReader {
     }
 
     fn get_range_u64(&self, range: Range<u64>) -> BoxFuture<'static, OSResult<Bytes>> {
-        let object_store = self.object_store.clone();
+        let storage = self.storage.clone();
         let path = self.path.clone();
         Box::pin(async move {
-            let reader = object_store.open(&path).await.map_err(StorageError::from)?;
+            let reader = storage.open(&path).await?;
             reader.get_range_u64(range).await
         })
     }
@@ -997,30 +981,26 @@ impl Reader for LazyReader {
         range: Range<u64>,
         stats: Arc<dyn IoStatsRecorder>,
     ) -> BoxFuture<'static, OSResult<Bytes>> {
-        let object_store = self.object_store.clone();
+        let storage = self.storage.clone();
         let path = self.path.clone();
         Box::pin(async move {
-            let reader = object_store.open(&path).await.map_err(StorageError::from)?;
+            let reader = storage.open(&path).await?;
             reader.get_range_with_stats_u64(range, stats).await
         })
     }
 
     fn get_range_stream_u64(&self, range: Range<u64>) -> BoxFuture<'_, OSResult<ByteStream>> {
         Box::pin(async move {
-            let reader = self
-                .object_store
-                .open(&self.path)
-                .await
-                .map_err(StorageError::from)?;
+            let reader = self.storage.open(&self.path).await?;
             reader.get_range_stream_u64(range).await
         })
     }
 
     fn get_all(&self) -> BoxFuture<'_, OSResult<Bytes>> {
-        let object_store = self.object_store.clone();
+        let storage = self.storage.clone();
         let path = self.path.clone();
         Box::pin(async move {
-            let reader = object_store.open(&path).await.map_err(StorageError::from)?;
+            let reader = storage.open(&path).await?;
             reader.get_all().await
         })
     }
@@ -1043,9 +1023,9 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::object_store::ObjectStoreParams;
-    use crate::object_store::providers::ObjectStoreRegistry;
     use crate::scheduler::SchedulerErrorMode;
+    use crate::storage::StorageParams;
+    use crate::storage::providers::StorageRegistry;
     use crate::storage::{
         Attributes, BackendConfig, CopyOptions, Error as StorageError, GetResult, GetResultPayload,
         ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
@@ -1234,20 +1214,20 @@ mod tests {
         .unwrap()
     }
 
-    fn test_object_store(
+    fn test_storage(
         inner: Arc<dyn StorageBackend>,
         scheme: &str,
         block_size: usize,
         is_remote: bool,
-    ) -> crate::object_store::ObjectStore {
+    ) -> crate::storage::Storage {
         let mut config = BackendConfig::new(inner, scheme);
         config.block_size = block_size;
         config.io_parallelism = 8;
         config.is_local = false;
         config.is_remote = is_remote;
-        ObjectStoreRegistry::assemble(
+        StorageRegistry::assemble(
             config,
-            &ObjectStoreParams::default(),
+            &StorageParams::default(),
             scheme,
             SchedulerErrorMode::default(),
         )
@@ -1323,7 +1303,7 @@ mod tests {
             response(start + 2..end, vec![Ok(Bytes::from_static(b"cd"))]),
         ]);
         let reader = reader(source.clone(), 1);
-        let target = crate::object_store::ObjectStore::memory();
+        let target = crate::storage::Storage::memory();
         let path = Path::from("copied");
         let mut writer = target.create(&path).await.unwrap();
         let copied = writer
@@ -1500,7 +1480,7 @@ mod tests {
             ),
         ]);
         let reader = reader(store.clone(), 1);
-        let target = crate::object_store::ObjectStore::memory();
+        let target = crate::storage::Storage::memory();
         let target_path = Path::from("copied");
         let mut writer = crate::object_writer::ObjectWriter::new(&target, &target_path)
             .await
@@ -1566,7 +1546,7 @@ mod tests {
             ));
         }
         responses.push(Err(crate::storage::backend::object_store::from_error(
-            crate::object_store::hf_throttle::mark_huggingface_rate_limited(
+            crate::storage::hf_throttle::mark_huggingface_rate_limited(
                 object_store::Error::Generic {
                     store: "RateLimited",
                     source: "handled Hugging Face rate limit".into(),
@@ -2005,12 +1985,9 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         });
-        let object_store = test_object_store(inner, "memory", 4096, false);
+        let storage = test_storage(inner, "memory", 4096, false);
 
-        let reader = object_store
-            .open(&Path::from("unknown-size"))
-            .await
-            .unwrap();
+        let reader = storage.open(&Path::from("unknown-size")).await.unwrap();
         let stats = Arc::new(TransportStats::default());
         reader
             .get_range_with_stats_u64(0..8192, stats.clone())
@@ -2018,7 +1995,7 @@ mod tests {
             .unwrap();
         assert_eq!(stats.attempts.load(Ordering::Relaxed), 0);
 
-        let reader = object_store
+        let reader = storage
             .open_with_size_u64(&Path::from("known-size"), 8192)
             .await
             .unwrap();
@@ -2034,8 +2011,8 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         });
-        let object_store = test_object_store(inner, "memory", 4096, false);
-        let reader = object_store
+        let storage = test_storage(inner, "memory", 4096, false);
+        let reader = storage
             .open_with_size_u64(&Path::from("small"), 1024)
             .await
             .unwrap();
@@ -2073,8 +2050,8 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         });
-        let object_store = test_object_store(store.clone(), "s3", 64 * 1024, true);
-        let reader = object_store
+        let storage = test_storage(store.clone(), "s3", 64 * 1024, true);
+        let reader = storage
             .open_with_size_u64(&Path::from("small"), 1024)
             .await
             .unwrap();
@@ -2107,7 +2084,7 @@ mod tests {
             metadata_size: 128,
             ..Default::default()
         });
-        let store = Arc::new(test_object_store(inner, "s3", 64 * 1024, true));
+        let store = Arc::new(test_storage(inner, "s3", 64 * 1024, true));
         let reader = LazyReader::new(store, Path::from("lazy"), Some(128));
         let stats = Arc::new(TransportStats::default());
 
@@ -2170,7 +2147,7 @@ mod tests {
     #[tokio::test]
     async fn large_size_hint_reads_only_the_requested_bytes(#[case] verify_size: bool) {
         let size = isize::MAX as u64 + 1;
-        let store = crate::object_store::ObjectStore::memory().with_block_size(usize::MAX);
+        let store = crate::storage::Storage::memory().with_block_size(usize::MAX);
         let inner = Arc::new(PartialBodyStore {
             metadata_size: size,
             body: vec![Bytes::from_static(b"x")],
@@ -2213,7 +2190,7 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         });
-        let store = crate::object_store::ObjectStore::memory();
+        let store = crate::storage::Storage::memory();
         let store = store.with_test_backend(inner.clone());
         let reader = store
             .open_with_size_u64(&Path::from("part"), known_size as u64)
@@ -2257,12 +2234,13 @@ mod tests {
             failed_downloads: 0,
             ..Default::default()
         });
-        let error =
-            SmallReader::open_with_expected_size(store.clone(), Path::from("part"), 3, 1024)
-                .await
-                .unwrap_err();
+        let error = crate::storage::Storage::memory()
+            .with_test_backend(store.clone())
+            .open_with_expected_size(&Path::from("part"), 1024)
+            .await
+            .unwrap_err();
         assert!(
-            matches!(error.find_root(), Error::InvalidInput { .. }),
+            matches!(error, StorageError::InvalidInput { .. }),
             "{error}"
         );
         assert!(
@@ -2346,7 +2324,7 @@ mod tests {
         #[case] extra: usize,
         #[case] expected_heads: usize,
     ) {
-        let store = crate::object_store::ObjectStore::memory();
+        let store = crate::storage::Storage::memory();
         let size = store.block_size() + extra;
         let inner = Arc::new(PartialBodyStore {
             metadata_size: size as u64,

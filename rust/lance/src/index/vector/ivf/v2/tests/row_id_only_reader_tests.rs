@@ -31,11 +31,7 @@ async fn test_partition_reader_without_vectors_skips_vector_and_hnsw_loads() {
         .await
         .unwrap();
     assert!(index.supports_row_id_only_partition_reader());
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
     let id_metrics = LocalMetricsCollector::default();
     let id_batches = index
         .partition_reader(0, false, &id_metrics)
@@ -46,7 +42,7 @@ async fn test_partition_reader_without_vectors_skips_vector_and_hnsw_loads() {
         .unwrap();
     let id_only_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -65,7 +61,7 @@ async fn test_partition_reader_without_vectors_skips_vector_and_hnsw_loads() {
         .unwrap();
     let full_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -133,11 +129,7 @@ async fn test_partition_reader_without_vectors_matches_full_after_frag_reuse() {
         .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental();
     let id_metrics = LocalMetricsCollector::default();
     let id_batches = index
         .partition_reader(0, false, &id_metrics)
@@ -148,7 +140,7 @@ async fn test_partition_reader_without_vectors_matches_full_after_frag_reuse() {
         .unwrap();
     let id_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -165,7 +157,7 @@ async fn test_partition_reader_without_vectors_matches_full_after_frag_reuse() {
         .unwrap();
     let full_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;

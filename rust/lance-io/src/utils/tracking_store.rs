@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Make assertions about IO operations to an [ObjectStore](crate::object_store::ObjectStore).
+//! Make assertions about IO operations to an [Storage](crate::storage::Storage).
 //!
 //! When testing code that performs IO, you will often want to make assertions
 //! about the number of reads and writes performed, the amount of data read or
@@ -24,7 +24,7 @@ use futures::TryStreamExt;
 use futures::stream::BoxStream;
 
 #[cfg(feature = "metrics")]
-use crate::object_store::metrics::{InFlightGuard, record_outcome};
+use crate::storage::metrics::{InFlightGuard, record_outcome};
 use crate::storage::{
     BackendWrapper, CopyOptions, Error, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions,

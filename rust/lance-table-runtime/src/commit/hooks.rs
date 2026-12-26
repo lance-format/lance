@@ -3,8 +3,8 @@
 
 use lance_core::{Error, Result};
 use lance_derive::async_trait;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::is_system_index;
@@ -109,7 +109,7 @@ pub trait CommitLifecycleHook: Send + Sync {
     async fn copy_managed_blobs(
         &self,
         source: Table,
-        destination_store: &ObjectStore,
+        destination_store: &Storage,
         destination_base: &Path,
         destination_uri: &str,
         manifest: &mut Manifest,

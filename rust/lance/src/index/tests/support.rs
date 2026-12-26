@@ -22,7 +22,7 @@ pub async fn write_vector_segment_metadata(
         .join(INDEX_FILE_NAME);
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&index_path, payload)
         .await
@@ -72,12 +72,31 @@ pub fn segment_from_metadata(metadata: &IndexMetadata) -> IndexSegment {
 }
 
 pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Dataset {
-    write_fragmented_vector_dataset_with(uri, dimension, false).await
+    write_fragmented_vector_dataset_with_offset(uri, dimension, 0.0).await
 }
 
 pub async fn write_fragmented_vector_dataset_with(
     uri: &str,
     dimension: i32,
+    enable_stable_row_ids: bool,
+) -> Dataset {
+    write_fragmented_vector_dataset_fields(uri, dimension, 0.0, enable_stable_row_ids).await
+}
+
+/// Same rows and row ids as [`write_fragmented_vector_dataset`], with a value
+/// offset that changes every vector payload.
+pub async fn write_fragmented_vector_dataset_with_offset(
+    uri: &str,
+    dimension: i32,
+    value_offset: f32,
+) -> Dataset {
+    write_fragmented_vector_dataset_fields(uri, dimension, value_offset, false).await
+}
+
+async fn write_fragmented_vector_dataset_fields(
+    uri: &str,
+    dimension: i32,
+    value_offset: f32,
     enable_stable_row_ids: bool,
 ) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
@@ -94,7 +113,7 @@ pub async fn write_fragmented_vector_dataset_with(
     let batches = (0..5)
         .map(|i| {
             let vector_values: Float32Array = (0..dimension * 80)
-                .map(|value| value as f32 + (i * 1000) as f32)
+                .map(|value| value as f32 + (i * 1000) as f32 + value_offset)
                 .collect();
             let vectors =
                 FixedSizeListArray::try_new_from_values(vector_values, dimension).unwrap();
@@ -746,7 +765,7 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
             unreadable[0].fields = vec![lance_table::format::ROW_ID_FIELD_ID];
         }
     }
-    unreadable[0].fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    unreadable[0].fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
@@ -829,7 +848,7 @@ pub async fn dataset_with_an_index_from_a_newer_build(uri: &str, index_name: &st
 /// Indices the manifest itself carries, bypassing the usable-index filter.
 pub async fn raw_manifest_indices(dataset: &Dataset) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )

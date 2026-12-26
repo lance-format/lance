@@ -54,7 +54,7 @@ impl FileFragment {
             if projected.peek().is_none() {
                 continue;
             }
-            let Some(store) = storage.resolved_object_store(file.base_id, bases) else {
+            let Some(store) = storage.resolved_storage(file.base_id, bases) else {
                 continue;
             };
             let Ok(directory) = storage.data_file_dir_for_base(file.base_id, bases) else {

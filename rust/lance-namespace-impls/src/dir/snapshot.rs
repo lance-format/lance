@@ -169,10 +169,7 @@ impl SnapshotReader<'_> {
     }
 
     async fn table_refs(&self, table_uri: &str) -> Result<(BranchLocation, Refs)> {
-        let (store, path, handler) = self
-            .configured_builder(table_uri)
-            .build_object_store()
-            .await?;
+        let (store, path, handler) = self.configured_builder(table_uri).build_storage().await?;
         let root = BranchLocation {
             uri: table_uri.to_owned(),
             path,

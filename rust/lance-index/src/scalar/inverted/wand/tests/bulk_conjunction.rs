@@ -1463,3 +1463,245 @@ fn test_group_window_matches_classic(
     }
     assert_eq!(is_held_through_light, shape == WindowShape::Splits);
 }
+
+/// Narrow windows skip both the 64-bucket prune table and early lead frequency
+/// decode when no positive bucket can be pruned (low or inclusive floor).
+#[rstest]
+#[case::b128(LEGACY_BLOCK_SIZE)]
+#[case::b256(MAX_POSTING_BLOCK_SIZE)]
+fn narrow_frequency_prune_guard_skips_early_lead_decode_when_unprunable(#[case] block_size: usize) {
+    let stride = block_size as u32;
+    let num_docs = block_size * 4;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 1);
+    }
+    // Block 0 matches doc 0 (score 5+1=6) filling K=1; disjoint freq-6 docs
+    // hold follower block max at 6 in both blocks. Block 1 is disjoint.
+    let mut lead_ids: Vec<u32> = (0..stride).map(|i| i * 2).collect();
+    lead_ids.extend((0..stride).map(|i| stride * 2 + i * 2));
+    let mut lead_freqs = vec![1u32; lead_ids.len()];
+    lead_freqs[0] = 5;
+    let mut fol_ids = vec![0u32];
+    fol_ids.extend((1..stride).map(|i| i * 2 + 1));
+    fol_ids.extend((0..stride).map(|i| stride * 2 + i * 2 + 1));
+    let mut fol_freqs = vec![6u32; fol_ids.len()];
+    fol_freqs[0] = 1;
+
+    let make = |term: u32, ids: &[u32], freqs: &[u32]| {
+        let list = if block_size == MAX_POSTING_BLOCK_SIZE {
+            generate_impact_posting_list_with_freqs_and_block_size(
+                ids.to_vec(),
+                freqs.to_vec(),
+                vec![1; ids.len()],
+                block_size,
+            )
+        } else {
+            let max = freqs.iter().copied().max().unwrap_or(1) as f32;
+            generate_posting_list_with_freqs(ids.to_vec(), freqs.to_vec(), max, None, true)
+        };
+        PostingIterator::with_query_weight(format!("t{term}"), term, term, 1.0, list, num_docs)
+    };
+    let run = |mode, shared_floor: Option<f32>| {
+        let postings = [
+            make(0, &lead_ids, &lead_freqs),
+            make(1, &fol_ids, &fol_freqs),
+        ];
+        let mut wand = Wand::new(Operator::And, postings.into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(WideOverride::Off);
+        if let Some(floor) = shared_floor {
+            wand = wand.with_shared_threshold(Arc::new(AtomicU32::new(floor.to_bits())));
+        }
+        let hits: Vec<_> = wand
+            .search(
+                &FtsSearchParams::default().with_limit(Some(1)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        (
+            hits,
+            wand.lead[0].frequency_blocks_decoded(),
+            wand.and_window_stats.windows_frequency_pruned,
+        )
+    };
+
+    // Exclusive floor 6.0 (1+6 > 6) and inclusive shared floor 7.0 (1+6 <= 7)
+    // must both skip early lead frequency decode on disjoint block 1.
+    for floor in [None, Some(7.0)] {
+        let (classic, ..) = run(BulkAndMode::Off, floor);
+        let (bulk, decodes, pruned) = run(BulkAndMode::On, floor);
+        assert_eq!(bulk, classic);
+        assert_eq!(decodes, 1);
+        assert_eq!(pruned, 0);
+    }
+}
+
+/// The narrow prune guard must not assume scorer monotonicity in frequency and
+/// must stay exact with zero-frequency postings.
+#[test]
+fn narrow_frequency_prune_guard_handles_non_monotone_and_zero_freq_scorer() {
+    struct NonMonotoneScorer;
+    impl Scorer for NonMonotoneScorer {
+        fn query_weight(&self, _: &str) -> f32 {
+            1.0
+        }
+        fn doc_weight(&self, freq: u32, _: u32) -> f32 {
+            match freq {
+                0 => 0.0,
+                1 => 10.0,
+                2 => 1.0,
+                _ => 9.0,
+            }
+        }
+        fn impact_doc_weight_upper_bound(&self, _: u32, _: u32) -> f32 {
+            10.0
+        }
+    }
+
+    let block_size = MAX_POSTING_BLOCK_SIZE;
+    let num_docs = block_size * 2;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 1);
+    }
+    let ids: Vec<u32> = (0..num_docs as u32).collect();
+    let mut lead_freqs = vec![2u32; num_docs];
+    lead_freqs[0] = 1;
+    lead_freqs[block_size] = 0;
+    lead_freqs[block_size + 1] = 1;
+    lead_freqs[block_size + 2] = 3;
+    let fol_freqs = vec![2u32; num_docs];
+
+    let run = |mode, limit| {
+        let postings = [(0, &lead_freqs), (1, &fol_freqs)]
+            .into_iter()
+            .map(|(t, f)| {
+                PostingIterator::with_query_weight(
+                    format!("t{t}"),
+                    t,
+                    t,
+                    1.0,
+                    generate_impact_posting_list_with_freqs_and_block_size(
+                        ids.clone(),
+                        f.clone(),
+                        vec![1; num_docs],
+                        block_size,
+                    ),
+                    num_docs,
+                )
+            });
+        let mut wand = Wand::new(Operator::And, postings, &docs, NonMonotoneScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(WideOverride::Off);
+        let hits: Vec<_> = wand
+            .search(
+                &FtsSearchParams::default().with_limit(Some(limit)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        (hits, wand.and_window_stats.windows_frequency_pruned)
+    };
+
+    // K=1: lut[1]=10 cannot prune at limit=1, yet lut[2]=1 can; min_pos_bound=1 enables pruning.
+    let (classic1, _) = run(BulkAndMode::Off, 1);
+    let (bulk1, pruned1) = run(BulkAndMode::On, 1);
+    assert_eq!(bulk1, classic1);
+    assert!(pruned1 > 0);
+    assert_eq!(run(BulkAndMode::On, 300).0, run(BulkAndMode::Off, 300).0);
+}
+
+/// Four-clause narrow conjunction with a positive but non-pruning floor must
+/// route through `MERGE_WINDOW_DOCS_N` (both host SIMD and portable kernels)
+/// while skipping early lead frequency decode on disjoint blocks and matching
+/// classic results across `wand_factor` values.
+#[test]
+fn narrow_merge_window_docs_n_four_clauses_low_floor_and_portable() {
+    let block_size = MAX_POSTING_BLOCK_SIZE;
+    let stride = block_size as u32;
+    let num_docs = block_size * 3;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 1);
+    }
+
+    // Block 0 matches doc 0 (score = 2+1+1+1 = 5), filling K=1; high follower
+    // block maxes (6 each => others = 18 > 5) keep block 1 & 2 unprunable.
+    // Block 1 is disjoint (must skip early lead freq decode); block 2 matches
+    // doc `stride*2` (score = 3+2+2+2 = 9, wins top-1 via MERGE_WINDOW_DOCS_N).
+    let mut lead_ids: Vec<u32> = (0..stride).map(|i| i * 2).collect();
+    lead_ids.extend((0..stride).map(|i| stride * 2 + i * 2));
+    let mut lead_freqs = vec![1u32; lead_ids.len()];
+    lead_freqs[0] = 2;
+    lead_freqs[block_size] = 3;
+
+    let mut fol_ids = vec![0u32];
+    fol_ids.extend((1..stride).map(|i| i * 2 + 1));
+    fol_ids.push(stride * 2);
+    fol_ids.extend((1..stride).map(|i| stride * 2 + i * 2 + 1));
+    let mut fol_freqs = vec![6u32; fol_ids.len()];
+    fol_freqs[0] = 1;
+    fol_freqs[block_size] = 2;
+
+    let build = || {
+        let make = |term: u32, ids: &[u32], freqs: &[u32]| {
+            PostingIterator::with_query_weight(
+                format!("t{term}"),
+                term,
+                term,
+                1.0,
+                generate_impact_posting_list_with_freqs_and_block_size(
+                    ids.to_vec(),
+                    freqs.to_vec(),
+                    vec![1; ids.len()],
+                    block_size,
+                ),
+                num_docs,
+            )
+        };
+        vec![
+            make(0, &lead_ids, &lead_freqs),
+            make(1, &fol_ids, &fol_freqs),
+            make(2, &fol_ids, &fol_freqs),
+            make(3, &fol_ids, &fol_freqs),
+        ]
+    };
+
+    for wand_factor in [0.5_f32, 1.0] {
+        let params = FtsSearchParams::default()
+            .with_limit(Some(1))
+            .with_wand_factor(wand_factor);
+        let run = |mode, portable| {
+            let mut wand = Wand::new(Operator::And, build().into_iter(), &docs, UnitScorer)
+                .with_bulk_and_mode(mode)
+                .with_bulk_and_wide(WideOverride::Off);
+            if portable {
+                wand = wand.with_portable_merge_kernels();
+            }
+            let hits: Vec<_> = wand
+                .search(&params, &NoOpMetricsCollector)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.document, h.score.to_bits()))
+                .collect();
+            (
+                hits,
+                wand.and_window_stats.pairwise_intersections,
+                wand.and_window_stats.windows_frequency_pruned,
+            )
+        };
+        let (classic, ..) = run(BulkAndMode::Off, false);
+        let (native, pairwise, pruned) = run(BulkAndMode::On, false);
+        let (portable, ..) = run(BulkAndMode::On, true);
+        assert_eq!(native, classic);
+        assert_eq!(portable, classic);
+        assert_eq!(pairwise, 1, "only block 0 (floor == 0) uses pairwise");
+        assert_eq!(pruned, 0);
+    }
+}

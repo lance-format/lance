@@ -23,7 +23,7 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::InvertedIndexParams;
 use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
@@ -317,7 +317,7 @@ async fn open_cold_with_probe(
     io_parallelism: usize,
     probe: Arc<FtsReadProbe>,
 ) -> Dataset {
-    let params = ObjectStoreParams {
+    let params = StorageParams {
         io_parallelism: Some(io_parallelism),
         backend_wrappers: vec![probe],
         ..Default::default()
@@ -423,11 +423,11 @@ async fn test_fts_total_hits_respects_tighter_remote_base_cap() {
     drop(source);
 
     let base_probe = Arc::new(FtsReadProbe::new(2, false));
-    let primary_params = ObjectStoreParams {
+    let primary_params = StorageParams {
         io_parallelism: Some(8),
         ..Default::default()
     };
-    let base_params = ObjectStoreParams {
+    let base_params = StorageParams {
         io_parallelism: Some(2),
         backend_wrappers: vec![base_probe.clone()],
         ..Default::default()

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use lance::session::Session;
 use lance_core::Result;
 use lance_core::utils::parse::str_to_bool;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, uri_to_url};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams, StorageRegistry, uri_to_url};
 use lance_namespace::error::NamespaceError;
 use tokio::sync::OnceCell;
 
@@ -582,9 +582,8 @@ impl DirectoryNamespaceBuilder {
     pub async fn build(self) -> Result<DirectoryNamespace> {
         let resolved_root = Self::resolved_root(&self.root)?;
         let root = Self::returned_root(&self.root, &resolved_root);
-        let (object_store, base_path) =
-            Self::initialize_object_store(&resolved_root, &self.storage_options, &self.session)
-                .await?;
+        let (storage, base_path) =
+            Self::initialize_storage(&resolved_root, &self.storage_options, &self.session).await?;
 
         let table_discovery_mode = TableDiscoveryMode::from_flags(
             self.manifest_enabled,
@@ -597,7 +596,7 @@ impl DirectoryNamespaceBuilder {
                 resolved_root.clone(),
                 self.storage_options.clone(),
                 self.session.clone(),
-                object_store.clone(),
+                storage.clone(),
                 base_path.clone(),
                 table_discovery_mode.has_directory_listing(),
                 self.inline_optimization_enabled,
@@ -647,7 +646,7 @@ impl DirectoryNamespaceBuilder {
             resolved_root,
             storage_options: self.storage_options,
             session: self.session,
-            object_store,
+            storage,
             base_path,
             manifest_ns: manifest_cell,
             write_manifest_ns: OnceCell::new(),
@@ -696,17 +695,17 @@ impl DirectoryNamespaceBuilder {
             .unwrap_or_else(|| root.to_string())
     }
 
-    /// Initialize the Lance ObjectStore based on the configuration
-    async fn initialize_object_store(
+    /// Initialize the Lance Storage based on the configuration
+    async fn initialize_storage(
         root: &str,
         storage_options: &Option<HashMap<String, String>>,
         session: &Option<Arc<Session>>,
-    ) -> Result<(Arc<ObjectStore>, Path)> {
-        // Build ObjectStoreParams from storage options
+    ) -> Result<(Arc<Storage>, Path)> {
+        // Build StorageParams from storage options
         let accessor = storage_options.clone().map(|opts| {
-            Arc::new(lance_io::object_store::StorageOptionsAccessor::with_static_options(opts))
+            Arc::new(lance_io::storage::StorageOptionsAccessor::with_static_options(opts))
         });
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: accessor,
             ..Default::default()
         };
@@ -715,11 +714,11 @@ impl DirectoryNamespaceBuilder {
         let registry = if let Some(session) = session {
             session.store_registry()
         } else {
-            Arc::new(ObjectStoreRegistry::default())
+            Arc::new(StorageRegistry::default())
         };
 
         // Use Lance's object store factory to create from URI
-        let (object_store, base_path) = ObjectStore::from_uri_and_params(registry, root, &params)
+        let (storage, base_path) = Storage::from_uri_and_params(registry, root, &params)
             .await
             .map_err(|e| {
                 lance_core::Error::from(NamespaceError::Internal {
@@ -727,6 +726,6 @@ impl DirectoryNamespaceBuilder {
                 })
             })?;
 
-        Ok((object_store, base_path))
+        Ok((storage, base_path))
     }
 }

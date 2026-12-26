@@ -49,6 +49,7 @@ use inserted_rows::KeyExistenceFilter;
 use super::{
     TargetBaseInfo, WriteMode, WriteParams, validate_and_resolve_target_bases_with_primary,
 };
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::{
     Dataset, dataset::blob::BlobPayloadInventory, dataset::rowids::inline_row_lineage_max_bytes,
     dataset::transaction::Transaction, io::exec::Planner,
@@ -107,7 +108,7 @@ pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
 mod builder;
-mod exec;
+pub(in crate::dataset) mod exec;
 mod job;
 mod logical_plan;
 mod merger;
@@ -342,8 +343,8 @@ pub enum MergeInsertWriteMode {
     ///
     /// Errors if the merge cannot be expressed this way: it must update matched
     /// rows only (no inserts, no matched deletes, no delete-by-source) with a
-    /// source that omits at least one dataset column, carries at least one
-    /// column besides the join key, and carries no blob column.
+    /// source that omits at least one dataset column or struct field, carries
+    /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
 }
 
@@ -475,15 +476,15 @@ impl PartialOrd for PlanFileVersion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
-struct MergeInsertParams {
+pub(in crate::dataset) struct MergeInsertParams {
     // The column(s) to join on
-    on: Vec<String>,
+    pub(in crate::dataset) on: Vec<String>,
     // If true, then update all columns of the old data to the new data when there is a match
     when_matched: WhenMatched,
     // If true, then insert all columns of the new data when there is no match in the old data
     insert_not_matched: bool,
     // Controls whether data that is not matched by the source is deleted or not
-    delete_not_matched_by_source: WhenNotMatchedBySource,
+    pub(in crate::dataset) delete_not_matched_by_source: WhenNotMatchedBySource,
     conflict_retries: u32,
     // When the source is a one-shot stream and `conflict_retries > 0`, the source
     // is spilled (memory, then disk) so it can be replayed on each retry. Set to
@@ -523,7 +524,39 @@ struct MergeInsertParams {
     data_storage_version: Option<PlanFileVersion>,
 }
 
+/// Resolve a top-level column identifier (which may be a literal `field.name` containing dots or
+/// backticks, or a quoted `field_path`) to its field ID without dropping special characters.
+pub(in crate::dataset) fn resolve_top_level_field_id(
+    schema: &lance_core::datatypes::Schema,
+    name: &str,
+) -> Option<i32> {
+    schema
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .or_else(|| {
+            schema
+                .fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(name))
+        })
+        .map(|f| f.id)
+        .or_else(|| {
+            schema
+                .resolve_case_insensitive(name)
+                .and_then(|path| path.first().map(|f| f.id))
+        })
+}
+
 impl MergeInsertParams {
+    /// Whether new data files are routed to registered bases rather than the
+    /// dataset's primary storage.
+    fn routes_to_target_bases(&self) -> bool {
+        self.target_bases.is_some()
+            || self.target_base_names_or_paths.is_some()
+            || self.target_all_bases.is_some()
+    }
+
     fn deletes_only_unmatched_targets(&self) -> bool {
         !self.insert_not_matched
             && matches!(self.when_matched, WhenMatched::DoNothing)
@@ -534,11 +567,15 @@ impl MergeInsertParams {
     }
 
     /// Return ON field IDs only when they match the declared primary key.
-    fn primary_key_field_ids(&self, schema: &lance_core::datatypes::Schema) -> Option<Vec<i32>> {
+    pub(in crate::dataset) fn primary_key_field_ids(
+        &self,
+        schema: &lance_core::datatypes::Schema,
+    ) -> Option<Vec<i32>> {
         let field_ids: Vec<i32> = self
             .on
             .iter()
-            .filter_map(|name| schema.field(name).map(|field| field.id))
+            .filter_map(|name| schema.fields.iter().find(|field| &field.name == name))
+            .map(|field| field.id)
             .collect();
         let pk_field_ids: Vec<i32> = schema
             .unenforced_primary_key()
@@ -548,7 +585,7 @@ impl MergeInsertParams {
         (!pk_field_ids.is_empty() && field_ids == pk_field_ids).then_some(field_ids)
     }
 
-    fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
+    pub(in crate::dataset) fn write_version(&self, dataset: &Dataset) -> ConcreteFileVersion {
         self.data_storage_version
             .map(|version| version.0)
             .unwrap_or_else(|| dataset.manifest.data_storage_format.lance_file_format())
@@ -569,6 +606,13 @@ impl MergeInsertParams {
     }
 }
 
+/// Staged-transaction execution overrides for [`MergeInsertJob`].
+#[derive(Debug, Clone)]
+pub(in crate::dataset) struct StagedWriteContext {
+    pub(in crate::dataset) deletion_write_options: lance_table_runtime::write::DeletionWriteOptions,
+    pub(in crate::dataset) preserve_row_lineage_below: Option<u64>,
+}
+
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
 /// part of a single transaction.
 pub struct MergeInsertJob {
@@ -586,6 +630,8 @@ pub struct MergeInsertJob {
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
     uses_caller_runtime: bool,
+    // Overrides applied when running inside a StagedTransaction.
+    staged_context: Option<StagedWriteContext>,
     // Active only during a committed attempt when `overlap_data_manifest_write`
     // is enabled and the merge is eligible for deferred single-PUT uploads.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
@@ -654,10 +700,7 @@ async fn resolve_target_bases(
     dataset: &Dataset,
     params: &MergeInsertParams,
 ) -> Result<Option<Vec<TargetBaseInfo>>> {
-    if params.target_bases.is_none()
-        && params.target_base_names_or_paths.is_none()
-        && params.target_all_bases.is_none()
-    {
+    if !params.routes_to_target_bases() {
         return Ok(None);
     }
     // Reuse the normal write path resolution (validation, name/path lookup,
@@ -675,7 +718,7 @@ async fn resolve_target_bases(
     validate_and_resolve_target_bases_with_primary(
         &mut write_params,
         Some(&dataset.manifest.base_paths),
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.base,
         dataset.uri(),
     )
@@ -688,6 +731,8 @@ async fn resolve_target_bases(
 /// underlying stream), so it must not be used where retries may re-scan it.
 fn one_shot_provider(stream: SendableRecordBatchStream) -> Result<Arc<dyn TableProvider>> {
     let schema = stream.schema();
+    // Not a wrapper around the provider: planning tells sources apart by their provider type.
+    let stream = trim_source_dictionaries(stream);
     let partition = Arc::new(OneShotPartitionStream::new(stream));
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }

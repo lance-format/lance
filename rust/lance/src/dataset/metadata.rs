@@ -297,8 +297,8 @@ mod tests {
     use lance_core::Error;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_derive::async_trait;
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path as ObjectPath;
+    use lance_io::storage::Storage;
     use lance_table::format::{IndexMetadata, Manifest, Transaction as ManifestTransaction};
     use lance_table::io::commit::{
         CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
@@ -341,7 +341,7 @@ mod tests {
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &ObjectPath,
-            object_store: &ObjectStore,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<ManifestTransaction>,
@@ -366,7 +366,7 @@ mod tests {
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,

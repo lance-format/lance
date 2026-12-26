@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_table::format::{Manifest, is_detached_version};
 use lance_table::io::manifest::read_manifest;
 use serde::{Deserialize, Serialize};
@@ -105,7 +105,7 @@ impl ReadSnapshot {
     /// before this reads the manifest. If it is still stored afterwards, which
     /// the caller must check, the manifest is not from before the branch was
     /// recreated.
-    pub(super) async fn checkout(&self, table: &Table, store: Arc<ObjectStore>) -> Result<Table> {
+    pub(super) async fn checkout(&self, table: &Table, store: Arc<Storage>) -> Result<Table> {
         let held = table.manifest();
         self.ensure_same_table(table.uri(), held)?;
         if self.branch() != held.branch.as_deref() {
@@ -124,7 +124,7 @@ impl ReadSnapshot {
         let mut opened = table.clone();
         let handler = opened.state.commit_handler.clone();
         opened.refs.rebind(store.clone(), handler);
-        opened.state.object_store = store;
+        opened.state.storage = store;
         let (manifest, location) = match read_rebase_parent_manifest(&opened, self.version).await {
             Err(Error::NotFound { .. } | Error::VersionNotFound { .. }) => {
                 self.ensure_history_exists(&opened).await?;
@@ -157,7 +157,7 @@ impl ReadSnapshot {
     /// has none.
     pub(super) async fn recheck_main(&self, table: &Table) -> Result<()> {
         if self.branch().is_none() {
-            let store = table.state.object_store.clone();
+            let store = table.state.storage.clone();
             self.checkout(table, store).await?;
         }
         Ok(())
@@ -179,13 +179,13 @@ impl ReadSnapshot {
         let state = &table.state;
         let latest = state
             .commit_handler
-            .resolve_latest_location(&state.base, &state.object_store)
+            .resolve_latest_location(&state.base, &state.storage)
             .await
             .map_err(|err| match err {
                 Error::NotFound { .. } => Error::dataset_not_found(table.uri(), Box::new(err)),
                 err => err,
             })?;
-        let latest = read_manifest(&state.object_store, &latest.path, latest.size).await?;
+        let latest = read_manifest(&state.storage, &latest.path, latest.size).await?;
         self.ensure_same_table(table.uri(), &latest)
     }
 }
@@ -259,7 +259,7 @@ impl TableView<'_> {
         if self.manifest.branch.is_some() {
             // Opening a branch reads its manifest first and its UUID second. If
             // it was recreated in between, they do not belong together.
-            let store = self.state.object_store.clone();
+            let store = self.state.storage.clone();
             snapshot.checkout(&self.to_table(), store).await?;
             self.ensure_branch_exists().await?;
         }

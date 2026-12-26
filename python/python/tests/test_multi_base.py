@@ -15,6 +15,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from lance import DatasetBasePath
+from lance.commit import CommitConflictError
 from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.fragment import write_fragments
 
@@ -586,6 +587,19 @@ class TestMultiBase:
         filtered_result = dataset.scanner(filter="id < 500").to_table().to_pandas()
         assert len(filtered_result) == 500
         assert all(filtered_result["id"] < 500)
+
+
+def test_add_bases_conflict_on_same_base(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8)}), tmp_path / "ds", max_rows_per_file=4
+    )
+    stale = lance.dataset(tmp_path / "ds")
+    base = DatasetBasePath(str(tmp_path / "base"), name="extra")
+    ds.add_bases([base])
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.add_bases([base])
+    assert exc_info.value.retryable is False
 
 
 class TestAddBases:

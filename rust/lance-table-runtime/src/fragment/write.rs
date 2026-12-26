@@ -8,8 +8,8 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::v1::writer::FileWriter as V1FileWriter;
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::stream::chunker::{break_stream, chunk_stream};
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::format::{DataFile, Fragment};
@@ -86,7 +86,7 @@ struct PreparedFragmentWrite {
     version: ConcreteFileVersion,
     stream: SendableRecordBatchStream,
     schema: Schema,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     base_path: Path,
     params: WriteParams,
 }
@@ -150,14 +150,14 @@ impl<'a> FragmentCreateBuilder<'a> {
             .resolve_target_bases(
                 &mut prepared.params,
                 prepared.existing_dataset.as_ref(),
-                &prepared.object_store,
+                &prepared.storage,
                 &prepared.base_path,
             )
             .await?;
         let fragments = write_fragments_direct(
             prepared.version,
             prepared.existing_dataset.as_ref(),
-            prepared.object_store,
+            prepared.storage,
             &prepared.base_path,
             &prepared.schema,
             prepared.stream,
@@ -221,13 +221,13 @@ impl<'a> FragmentCreateBuilder<'a> {
             }
         }
         params.max_rows_per_group = params.max_rows_per_group.min(params.max_rows_per_file);
-        let (object_store, base_path) = self.open_store(&params).await?;
+        let (storage, base_path) = self.open_store(&params).await?;
         Ok(PreparedFragmentWrite {
             existing_dataset,
             version,
             stream,
             schema,
-            object_store,
+            storage,
             base_path,
             params,
         })
@@ -301,20 +301,21 @@ impl<'a> FragmentCreateBuilder<'a> {
         Ok((stream, schema))
     }
 
-    async fn open_store(&self, params: &WriteParams) -> Result<(Arc<ObjectStore>, Path)> {
-        ObjectStore::from_uri_and_params(
+    async fn open_store(&self, params: &WriteParams) -> Result<(Arc<Storage>, Path)> {
+        Storage::from_uri_and_params(
             params.store_registry(),
             self.dataset_uri,
             &params.store_params.clone().unwrap_or_default(),
         )
         .await
+        .map_err(Into::into)
     }
 
     async fn resolve_target_bases(
         &self,
         params: &mut WriteParams,
         existing_dataset: Option<&Table>,
-        object_store: &Arc<ObjectStore>,
+        storage: &Arc<Storage>,
         base_path: &Path,
     ) -> Result<Option<Vec<TargetBaseInfo>>> {
         let needs_target_bases = params.target_base_names_or_paths.is_some()
@@ -328,7 +329,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         validate_and_resolve_target_bases_with_primary(
             params,
             existing_base_paths,
-            object_store,
+            storage,
             base_path,
             self.dataset_uri,
         )
@@ -345,7 +346,7 @@ impl<'a> FragmentCreateBuilder<'a> {
             version,
             stream,
             schema,
-            object_store,
+            storage,
             base_path,
             params,
         } = prepared;
@@ -358,7 +359,7 @@ impl<'a> FragmentCreateBuilder<'a> {
                 existing_dataset.as_ref(),
                 &params,
                 &schema,
-                Some((&object_store, &base_path)),
+                Some((&storage, &base_path)),
             )
             .await?
         } else {
@@ -366,7 +367,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         };
         let mut writer = open_writer(
             version,
-            &object_store,
+            &storage,
             &schema,
             &base_path,
             WriterOptions::from_params(&params, external_base_resolver),
@@ -409,7 +410,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         let PreparedFragmentWrite {
             stream,
             schema,
-            object_store,
+            storage,
             base_path,
             params,
             ..
@@ -419,7 +420,7 @@ impl<'a> FragmentCreateBuilder<'a> {
         let mut fragment = Fragment::with_file_legacy(id, &filename, &schema, None);
         let full_path = base_path.clone().join(DATA_DIR).join(filename.clone());
         let mut writer = V1FileWriter::<ManifestDescribing>::try_new(
-            &object_store,
+            &storage,
             &full_path,
             schema,
             &Default::default(),

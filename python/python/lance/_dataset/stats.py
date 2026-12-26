@@ -117,12 +117,11 @@ class LanceStats:
             ``results_are_row_addrs``
                 True if the segment stores row addresses,
                 ``(fragment_id << 32) | offset``, rather than stable row IDs.
-                It is only meaningful on a dataset with stable row IDs. Without
-                stable row IDs a row ID is a row address, yet the value is
-                False for the segments of scalar and vector indices alike, so
-                do not read False there as "stores stable row IDs". On a
-                dataset with stable row IDs, check it on every segment before
-                compacting with ``defer_index_remap=True``.
+                Without stable row IDs, row IDs and addresses coincide, so
+                ignore this flag. With stable row IDs, deferred compaction
+                requires True for every segment. Each index must also apply
+                the fragment reuse index. JSON, FM and MinHash LSH indices
+                block deferred compaction even when the flag is True.
             ``minor_version``, ``current_minor_version``, ``behind``
                 The minor version of the layout the segment was written in,
                 the minor version the index type writes now, and whether the
@@ -270,10 +269,18 @@ class LanceStats:
         this method returns the exact positions. Values are row addresses
         when stable row ids are off, and row ids when they are on. Later
         deletions do not remove stored positions. Positions stored for a
-        fragment that an in-place column rewrite withdrew from the index
-        are left out while that fragment is still in the table. After
-        compaction and version cleanup, stable row ids are recovered from
-        remaining rewrite metadata when the training snapshot is gone.
+        fragment that an in-place column rewrite withdrew from the index are
+        left out while that fragment is still in the table. The same holds for a
+        fragment that the index covers when a data overlay committed after the
+        index segment was built replaced its indexed values. That leaves out the
+        rows the overlay did not touch as well, and positions stored before a
+        compaction with a deferred index remap or, with stable row ids, an
+        update moved the row into that fragment. Positions stored for a fragment
+        that has since left the table, because compaction replaced it or all its
+        rows were deleted, can still be returned, also when the row is no longer
+        null. Rebuild the index to get the current positions. After compaction
+        and version cleanup, stable row ids are recovered from remaining rewrite
+        metadata when the training snapshot is gone.
 
         Parameters
         ----------
@@ -311,8 +318,11 @@ class LanceStats:
         Counts are membership at index-build time: later deletions are not
         subtracted. Each segment contributes only fragments it currently
         covers, so leftover postings after an in-place rewrite are not
-        counted with a later replacement. ``fragment_ids`` limits the result
-        to those fragments.
+        counted with a later replacement. A fragment whose indexed values
+        were replaced by a data overlay committed after the segment was built
+        is left out in the same way, including its rows that the overlay did
+        not touch, until the index is rebuilt. ``fragment_ids`` limits the
+        result to those fragments.
 
         Parameters
         ----------

@@ -5,9 +5,9 @@
 use bytes::Bytes;
 use lance_core::Result;
 use lance_io::{
-    object_store::ObjectStore,
     scheduler::{ScanScheduler, SchedulerConfig},
     storage::Path,
+    storage::Storage,
     utils::CachedFileSize,
 };
 use rand::{RngCore, seq::SliceRandom};
@@ -41,7 +41,7 @@ const SCHEDULER_KINDS: [SchedulerKind; 4] = [
 ];
 
 impl SchedulerKind {
-    fn create(self, obj_store: Arc<ObjectStore>) -> Arc<ScanScheduler> {
+    fn create(self, obj_store: Arc<Storage>) -> Arc<ScanScheduler> {
         // Pin the queue type so `LANCE_USE_LITE_SCHEDULER` cannot change a case.
         let config = SchedulerConfig {
             use_lite_scheduler: Some(matches!(self, Self::Lite)),
@@ -73,7 +73,7 @@ impl Display for SchedulerKind {
 /// Evict `path` from the page cache so local reads hit the disk. GNU `dd` is
 /// required, so on other platforms local reads are served from the page cache
 /// and measure scheduler overhead rather than disk latency.
-fn drop_page_cache(obj_store: &ObjectStore, path: &Path) {
+fn drop_page_cache(obj_store: &Storage, path: &Path) {
     if !cfg!(target_os = "linux") || !obj_store.is_local() {
         return;
     }
@@ -107,13 +107,13 @@ impl Display for FullReadParams {
     }
 }
 
-async fn create_data(num_bytes: u64) -> (Arc<ObjectStore>, Path) {
+async fn create_data(num_bytes: u64) -> (Arc<Storage>, Path) {
     let store_uri = std::env::var("STORE_URI").unwrap_or("/tmp/lance_bench".to_string());
     println!(
         "Reading from {}, use the environment variable STORE_URI to change this",
         store_uri
     );
-    let (obj_store, path) = ObjectStore::from_uri(&store_uri).await.unwrap();
+    let (obj_store, path) = Storage::from_uri(&store_uri).await.unwrap();
     let tmp_file = path.clone().join("foo.file");
 
     let mut some_data = vec![0; num_bytes as usize];

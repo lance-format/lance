@@ -9,9 +9,9 @@ use futures::future::{BoxFuture, ready};
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use lance_file::reader::{CachedFileMetadata, FOOTER_LEN, FileReader};
-use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_io::traits::Reader;
 use tokio::sync::oneshot;
 
@@ -28,7 +28,7 @@ pub(super) struct CountFileMetadata {
 }
 
 pub(super) async fn read_current(
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     path: &Path,
     budget: &Arc<CountBudget>,
 ) -> Result<CountFileMetadata> {
@@ -81,7 +81,7 @@ struct MetadataReads {
 
 #[derive(Debug)]
 struct CountMetadataReader {
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     path: Path,
     file_size: u64,
     reads: Arc<MetadataReads>,
@@ -153,7 +153,7 @@ impl Reader for CountMetadataReader {
 }
 
 pub(super) async fn read_exact(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     range: Range<u64>,
     budget: &CountBudget,
@@ -163,7 +163,7 @@ pub(super) async fn read_exact(
     if expected == 0 {
         return Ok(Bytes::new());
     }
-    let bytes = store.read_range(path, range).await?;
+    let bytes = store.read_range_raw(path, range).await?;
     budget.check_caller()?;
     if bytes.len() as u64 != expected {
         return Err(Error::corrupt_file(path.clone(), "short count file read"));
@@ -287,7 +287,7 @@ mod tests {
         use lance_file::version::ConcreteFileVersion;
         use lance_file::versions::v2_0::Writer;
         use lance_file::writer::FileWriterOptions;
-        use lance_io::object_store::ObjectStoreRegistry;
+        use lance_io::storage::StorageRegistry;
         use std::time::Duration;
 
         // The standard scheduler keeps submitted chunks running after an
@@ -295,8 +295,8 @@ mod tests {
         // scheduler, which cancels them on drop, so use a local store.
         let dir = TempStrDir::default();
         let (params, controls) = observable_store_params();
-        let (store, base) = ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
+        let (store, base) = Storage::from_uri_and_params(
+            Arc::new(StorageRegistry::default()),
             dir.as_str(),
             &params,
         )

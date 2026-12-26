@@ -25,13 +25,13 @@ use lance::dataset::cleanup::{CleanupPolicy, CleanupPolicyBuilder, PayloadMergeC
 use lance::dataset::{WriteMode, WriteParams};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_derive::async_trait;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
     StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::pb::{ExternalFile, fragment_reuse_index_details as pb_fri};
 use lance_table::format::{BasePath, DETACHED_VERSION_MASK, IndexMetadata, is_detached_version};
@@ -430,7 +430,7 @@ fn inline_fri_metadata(
 }
 
 async fn write_version_manifest(
-    store: &ObjectStore,
+    store: &Storage,
     base: &Path,
     template: &lance_table::format::Manifest,
     version: u64,
@@ -454,17 +454,17 @@ async fn write_version_manifest(
     }
 }
 
-async fn store_and_base(uri: &str) -> (Arc<ObjectStore>, Path) {
-    ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+async fn store_and_base(uri: &str) -> (Arc<Storage>, Path) {
+    Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         uri,
-        &ObjectStoreParams::default(),
+        &StorageParams::default(),
     )
     .await
     .unwrap()
 }
 
-async fn put_fri_details(store: &ObjectStore, base: &Path, uuid: Uuid, content: &[u8]) {
+async fn put_fri_details(store: &Storage, base: &Path, uuid: Uuid, content: &[u8]) {
     let path = base
         .clone()
         .join("_indices")
@@ -473,7 +473,7 @@ async fn put_fri_details(store: &ObjectStore, base: &Path, uuid: Uuid, content: 
     store.put(&path, content).await.unwrap();
 }
 
-async fn put_fri_map(store: &ObjectStore, base: &Path, map_id: &str, bytes: &[u8]) {
+async fn put_fri_map(store: &Storage, base: &Path, map_id: &str, bytes: &[u8]) {
     let path = base.clone().join("_fri").join(map_id).join("map.bin");
     store.put(&path, bytes).await.unwrap();
 }
@@ -484,7 +484,7 @@ async fn open_with_probe(
     probe: Arc<ConcurrencyProbe>,
 ) -> Dataset {
     DatasetBuilder::from_uri(uri)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(io_parallelism),
             backend_wrappers: vec![Arc::new(SharedProbe(probe))],
             ..Default::default()
@@ -675,13 +675,13 @@ async fn test_resolve_frag_reuse_map_ids_respects_tighter_remote_base_cap() {
 
     let base_probe = ConcurrencyProbe::new("frag_reuse_details.binpb", 2);
     let ds = DatasetBuilder::from_uri(primary_dir.as_str())
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(8),
             ..Default::default()
         })
         .with_base_store_params(
             base_dir.as_str(),
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(SharedProbe(Arc::clone(&base_probe)))],
                 ..Default::default()

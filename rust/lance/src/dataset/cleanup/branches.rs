@@ -107,23 +107,13 @@ impl<'a> CleanupTask<'a> {
                         return Ok(Some(version));
                     };
                     super::telemetry::record_manifest_open();
-                    read_manifest(&state.object_store, &location.path, location.size)
+                    read_manifest(&state.storage, &location.path, location.size)
                         .await
                         .map(Arc::new)
                 } else if version == self.dataset.manifest.version {
                     Ok(self.dataset.manifest.clone())
                 } else {
-                    async {
-                        let location = state
-                            .commit_handler
-                            .resolve_version_location(&state.base, version, &state.object_store)
-                            .await?;
-                        super::telemetry::record_manifest_open();
-                        read_manifest(&state.object_store, &location.path, location.size)
-                            .await
-                            .map(Arc::new)
-                    }
-                    .await
+                    self.read_retention_version(version).await.map(Arc::new)
                 };
                 match manifest {
                     Ok(manifest) => {
@@ -166,7 +156,7 @@ impl<'a> CleanupTask<'a> {
                     )
                 })
                 .try_for_each_concurrent(
-                    self.dataset.table_state.object_store.io_parallelism(),
+                    self.dataset.table_state.storage.io_parallelism(),
                     |location| {
                         // A tag can retain files owned by the parent even when
                         // this cleanup has no reason to inspect the fork version.
@@ -224,7 +214,7 @@ impl<'a> CleanupTask<'a> {
                 } else {
                     branch_root.clone().join(crate::dataset::INDICES_DIR)
                 };
-                let store = snapshot.object_store(entry.base_id).await?;
+                let store = snapshot.storage(entry.base_id).await?;
                 let path = directory
                     .join(entry.uuid.to_string())
                     .join(file.path.as_str());
@@ -268,7 +258,7 @@ impl<'a> CleanupTask<'a> {
         inspection: &Mutex<CleanupInspection>,
     ) -> Result<bool> {
         let (location, manifest_and_indexes) = read_listed_manifest(
-            &self.dataset.table_state.object_store,
+            &self.dataset.table_state.storage,
             location,
             branch_root,
             inspect_lineage,
@@ -390,7 +380,7 @@ impl<'a> CleanupTask<'a> {
                         &mut inspection.referenced_files,
                         file,
                         directory,
-                        &self.dataset.table_state.object_store,
+                        &self.dataset.table_state.storage,
                     )?;
                     is_referenced = true;
                 }

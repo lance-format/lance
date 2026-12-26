@@ -315,7 +315,7 @@ impl Dataset {
                 let segment = segments[*segment_idx];
                 fragment_pruning_has_file_size(segment)
                     // An unresolved base must be opened in traversal order.
-                    && table.resolved_object_store(segment.base_id).is_some_and(|store| {
+                    && table.resolved_storage(segment.base_id).is_some_and(|store| {
                         !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
                     })
             }))
@@ -390,7 +390,7 @@ mod tests {
     use lance_index::scalar::inverted::tokenizer::InvertedIndexParams;
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::storage::{
         BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
         MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
@@ -398,6 +398,7 @@ mod tests {
         Result as StoreResult, StorageBackend,
     };
     use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
+
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
     use lance_table::io::commit::ManifestNamingScheme;
     use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
@@ -460,7 +461,7 @@ mod tests {
         let dataset = DatasetBuilder::from_uri(uri)
             .with_version(version)
             .with_session(Arc::new(Session::default()))
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![Arc::new(TestBackendWrapper::new(move |store| {
                     Arc::new(ProxyBackend::new(store, policy.clone()))
                 }))],
@@ -792,14 +793,14 @@ mod tests {
             .await
             .unwrap();
 
-        let object_store = dataset.object_store(None).await.unwrap();
-        object_store.io_stats_incremental();
+        let storage = dataset.storage(None).await.unwrap();
+        storage.io_stats_incremental();
         let candidates = dataset
             .candidate_fragment_ids(ExprFilter::Sql("price > 90".into()))
             .await
             .unwrap();
         assert_eq!(candidates, RoaringBitmap::from_iter([3]));
-        let stats = object_store.io_stats_incremental();
+        let stats = storage.io_stats_incremental();
         assert!(
             stats.requests.iter().any(|request| {
                 request.range.is_some() && request.path.filename() == Some(ZONEMAP_INDEX_FILENAME)
@@ -890,7 +891,7 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(&read_uri)
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(io_parallelism),
                 backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 block_size: use_lite.then_some(1024 * 1024),
@@ -900,7 +901,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            reopened.table_state.object_store.prefers_lite_scheduler(),
+            reopened.table_state.storage.prefers_lite_scheduler(),
             use_lite
         );
         probe.peak.store(0, Ordering::Relaxed);
@@ -925,7 +926,7 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(1),
                 backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
@@ -975,7 +976,7 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 block_size: Some(BLOCK_SIZE),
                 io_parallelism: Some(io_parallelism),
                 backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
@@ -989,7 +990,7 @@ mod tests {
         assert!(location.e_tag.is_none());
         let manifest_size = dataset
             .table_state
-            .object_store
+            .storage
             .size(&location.path)
             .await
             .unwrap();
@@ -1038,7 +1039,7 @@ mod tests {
         let registry = session.store_registry();
         registry.insert("pruning-alias", registry.get_provider(scheme).unwrap());
         let io_parallelism = if use_lite { 1 } else { 8 };
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             io_parallelism: Some(io_parallelism),
             block_size: Some(1024 * 1024),
             backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
@@ -1053,7 +1054,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            source.table_state.object_store.prefers_lite_scheduler(),
+            source.table_state.storage.prefers_lite_scheduler(),
             use_lite
         );
         let source_version = source.version_id();
@@ -1072,14 +1073,9 @@ mod tests {
         let base_id = segments[0].base_id.unwrap();
         assert!(segments.iter().all(|index| index.base_id == Some(base_id)));
         assert_eq!(clone.manifest.base_paths[&base_id].path, source_uri);
-        assert!(
-            clone
-                .table_view()
-                .resolved_object_store(Some(base_id))
-                .is_none()
-        );
+        assert!(clone.table_view().resolved_storage(Some(base_id)).is_none());
         if resolve_base {
-            let base_store = clone.object_store(Some(base_id)).await.unwrap();
+            let base_store = clone.storage(Some(base_id)).await.unwrap();
             assert_eq!(base_store.prefers_lite_scheduler(), use_lite);
             assert_eq!(base_store.io_parallelism(), io_parallelism);
         }
@@ -1136,7 +1132,7 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_version(dataset.version_id())
             .with_index_cache_size_bytes(0)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(1),
                 backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe.clone()))],
                 ..Default::default()
@@ -1188,7 +1184,7 @@ mod tests {
                 .join(ZONEMAP_INDEX_FILENAME)
         };
         let [first, second] = [path(&segments[0]), path(&segments[1])];
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.delete(&second).await.unwrap();
         if both_missing {
             store.delete(&first).await.unwrap();
@@ -1205,7 +1201,7 @@ mod tests {
         let reopened = DatasetBuilder::from_uri(uri.as_str())
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![Arc::new(IndexReadStoreWrapper(probe))],
                 ..Default::default()
@@ -1239,7 +1235,7 @@ mod tests {
             } else {
                 scan.use_scalar_index(false);
             }
-            let store = snapshot.object_store(None).await.unwrap();
+            let store = snapshot.storage(None).await.unwrap();
             store.io_stats_incremental();
             for (op, expected) in [("AND", vec![1]), ("OR", vec![0, 1])] {
                 scan.filter(&format!("_rowaddr = {address} {op} price = 10"))
@@ -1522,15 +1518,15 @@ mod tests {
         )
         .await;
 
-        let object_store = dataset.object_store(None).await.unwrap();
-        object_store.io_stats_incremental();
+        let storage = dataset.storage(None).await.unwrap();
+        storage.io_stats_incremental();
         let absent = u64::from(RowAddress::first_row(99));
         let candidates = dataset
             .candidate_fragment_ids(ExprFilter::Sql(format!("_rowaddr = {absent}")))
             .await
             .unwrap();
         assert!(candidates.is_empty());
-        assert!(object_store.io_stats_incremental().requests.is_empty());
+        assert!(storage.io_stats_incremental().requests.is_empty());
     }
 
     #[rstest]

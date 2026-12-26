@@ -8,15 +8,15 @@ use super::{CleanupFile, CleanupFileKind};
 use chrono::{DateTime, TimeDelta, Utc};
 use futures::{TryStreamExt, stream::BoxStream};
 use lance_core::{Error, Result};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use std::sync::Mutex;
 use tokio::sync::OnceCell;
 
 // A symlink can leave the table and re-enter it further down the path.
 // Check every component from the owning table, including data/ itself.
 pub(super) async fn is_local_table_entry(
-    store: &ObjectStore,
+    store: &Storage,
     base: &Path,
     path: &Path,
 ) -> Result<bool> {

@@ -15,12 +15,71 @@
 use std::sync::mpsc::RecvTimeoutError;
 
 use futures::Future;
-use pyo3::{PyResult, Python, exceptions::PyRuntimeError};
+use pyo3::{PyErr, PyResult, Python, exceptions::PyRuntimeError, ffi};
 use tokio::sync::Notify;
 
 use crate::cancel::CancelScope;
 
 pub const SIGNAL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Run `f` attached to the interpreter, for a caller that has no `Python` token.
+/// `f` gets `None` when the interpreter is not available.
+///
+/// PyO3 looks up whether a thread is attached in its own counter, which misses a
+/// release by other native code. PyArrow releases the GIL before it reads the next
+/// batch of a Lance stream. When Lance itself called that Python code, the counter
+/// still says "attached", and `Python::try_attach` alone would use the interpreter
+/// without the GIL. `PyGILState_Ensure` asks CPython, and nests if the GIL is held.
+fn attach_current<R>(f: impl FnOnce(Option<Python<'_>>) -> R) -> R {
+    struct GilState(ffi::PyGILState_STATE);
+
+    impl Drop for GilState {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` comes from `PyGILState_Ensure` on this thread, and
+            // everything attached after it was released before this drop.
+            unsafe { ffi::PyGILState_Release(self.0) }
+        }
+    }
+
+    // A thread without a Python state is not attached, and PyO3's counter knows that.
+    // Leave it to `try_attach`, which can also see that the interpreter is shutting down.
+    // SAFETY: the interpreter is initialized.
+    let _gil = unsafe {
+        (ffi::Py_IsInitialized() != 0 && !ffi::PyGILState_GetThisThreadState().is_null())
+            .then(|| GilState(ffi::PyGILState_Ensure()))
+    };
+    let mut f = Some(f);
+    if let Some(result) = Python::try_attach(|py| {
+        let f = f.take().expect("f should not be taken");
+        f(Some(py))
+    }) {
+        return result;
+    }
+    let f = f.take().expect("f should still be available");
+    f(None)
+}
+
+/// Format an error for a stream consumer that may not hold the GIL.
+pub fn error_message(error: PyErr) -> String {
+    attach_current(move |py| match py {
+        Some(_) => error.to_string(),
+        None => "interrupted while the Python interpreter was not available".to_string(),
+    })
+}
+
+/// Call Python code from a Lance task.
+///
+/// The code can call back into Lance, which blocks this thread. Tokio must first
+/// hand the other tasks of this worker to another thread. Only a multi-thread
+/// runtime can do that.
+pub fn attach_callback<R>(f: impl FnOnce(Python<'_>) -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| Python::attach(f))
+        }
+        _ => Python::attach(f),
+    }
+}
 
 /// A wrapper around tokio runtime.
 ///
@@ -61,15 +120,10 @@ impl BackgroundExecutor {
         if let Some(py) = py {
             py.detach(|| self.spawn_impl(task))
         } else {
-            let mut task = Some(task);
-            if let Some(result) = Python::try_attach(|py| {
-                let task = task.take().expect("task should not be taken");
-                py.detach(|| self.spawn_impl(task))
-            }) {
-                result
-            } else {
-                self.spawn_impl(task.expect("task should still be available"))
-            }
+            attach_current(|py| match py {
+                Some(py) => py.detach(|| self.spawn_impl(task)),
+                None => self.spawn_impl(task),
+            })
         }
     }
 
@@ -141,18 +195,14 @@ impl BackgroundExecutor {
                 self.runtime.spawn(task);
             })
         } else {
-            let mut task = Some(task);
-            if Python::try_attach(|py| {
-                let task = task.take().expect("task should not be taken");
-                py.detach(|| {
+            attach_current(|py| match py {
+                Some(py) => py.detach(|| {
                     self.runtime.spawn(task);
-                })
+                }),
+                None => {
+                    self.runtime.spawn(task);
+                }
             })
-            .is_none()
-            {
-                self.runtime
-                    .spawn(task.expect("task should still be available"));
-            }
         }
     }
 
@@ -171,23 +221,20 @@ impl BackgroundExecutor {
     where
         F::Output: Send,
     {
-        // Capture tokens from the calling Python context.
-        let cancel = CancelScope::current()?;
-        cancel.check()?;
-        let future = Self::result_or_interrupt(future, cancel);
-        if let Some(py) = py {
-            py.detach(move || self.runtime.block_on(future))
-        } else {
-            let mut future = Some(future);
-            if let Some(result) = Python::try_attach(|py| {
-                let future = future.take().expect("future should not be taken");
-                py.detach(|| self.runtime.block_on(future))
-            }) {
-                result
-            } else {
-                self.runtime
-                    .block_on(future.expect("future should still be available"))
+        let run = |py: Option<Python<'_>>| {
+            // Capture tokens from the calling Python context.
+            let cancel = CancelScope::current()?;
+            cancel.check()?;
+            let future = Self::result_or_interrupt(future, cancel);
+            match py {
+                Some(py) => py.detach(|| self.runtime.block_on(future)),
+                None => self.runtime.block_on(future),
             }
+        };
+        if py.is_some() {
+            run(py)
+        } else {
+            attach_current(run)
         }
     }
 

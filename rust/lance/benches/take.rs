@@ -230,8 +230,8 @@ fn file_reader_take(
 
 async fn create_file_reader(dataset: &Dataset, file_path: &Path) -> FileReader {
     // Create file reader v2.
-    let object_store = dataset.object_store(None).await.unwrap();
-    let scheduler = ScanScheduler::new(object_store, SchedulerConfig::new(2 * 1024 * 1024 * 1024));
+    let storage = dataset.storage(None).await.unwrap();
+    let scheduler = ScanScheduler::new(storage, SchedulerConfig::new(2 * 1024 * 1024 * 1024));
     let file = scheduler
         .open_file(file_path, &CachedFileSize::unknown())
         .await
@@ -531,11 +531,11 @@ fn bench_sparse_take_with_deletions(c: &mut Criterion) {
                 })
             };
             let dataset = open();
-            let object_store = rt.block_on(dataset.object_store(None)).unwrap();
+            let storage = rt.block_on(dataset.storage(None)).unwrap();
             if cache == "warm" {
                 take(&dataset);
             }
-            object_store.io_stats_incremental();
+            storage.io_stats_incremental();
             let batch = take(&dataset);
             assert_eq!(batch.num_rows(), 1);
             assert_eq!(
@@ -543,7 +543,7 @@ fn bench_sparse_take_with_deletions(c: &mut Criterion) {
                 (num_fragments * 4 - 1) as i32,
                 "{cache} take with {num_fragments} fragments returned the wrong value"
             );
-            let stats = object_store.io_stats_incremental();
+            let stats = storage.io_stats_incremental();
             let deletion_reads: Vec<_> = stats
                 .requests
                 .iter()
@@ -599,7 +599,7 @@ fn bench_sparse_take_with_deletions(c: &mut Criterion) {
                 } else {
                     b.iter_batched_ref(
                         || {
-                            object_store.io_stats_incremental();
+                            storage.io_stats_incremental();
                             dataset.clone()
                         },
                         |dataset| {

@@ -54,9 +54,9 @@ use lance_index::vector::bq::planes::EntryColumns;
 use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::storage::RABIT_PARTITION_PLANES;
 use lance_index::vector::{ApproxMode, Query, VectorIndex};
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{DEFAULT_MIN_UNIT_BYTES, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::StorageParams;
 use lance_io::utils::tracking_store::IoStats;
 use mock_instant::thread_local::MockClock;
 use rand::{Rng, RngCore, SeedableRng};
@@ -393,7 +393,7 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
     };
     let cached = |id| {
         let fragment = dataset.get_fragment(id).unwrap();
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         store.io_stats_incremental();
         let widths = fragment.cached_decoded_column_widths(dataset.schema());
         let io = store.io_stats_incremental();
@@ -809,12 +809,9 @@ pub(super) async fn with_io_stats<T>(
     dataset: &Dataset,
     read: impl std::future::Future<Output = T>,
 ) -> (T, IoStats) {
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let result = read.await;
-    (
-        result,
-        dataset.table_state.object_store.io_stats_incremental(),
-    )
+    (result, dataset.table_state.storage.io_stats_incremental())
 }
 
 /// Fails the test if `read` does not finish in `secs` seconds.
@@ -1810,7 +1807,7 @@ async fn test_quantized_batch_charges_planes_evicted_after_admission() {
         .await
         .unwrap()
         .unwrap();
-    let store = dataset.object_store_for_index(&metadata).await.unwrap();
+    let store = dataset.storage_for_index(&metadata).await.unwrap();
     let path = dataset
         .indice_files_dir(&metadata)
         .unwrap()
@@ -2045,7 +2042,7 @@ async fn test_uncached_partitions_stay_charged_while_held(
         Some(bytes) => Session::new(
             bytes,
             64 * 1024 * 1024,
-            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+            Arc::new(lance_io::storage::StorageRegistry::default()),
         )
         .with_read_memory_limit(64 * 1024 * 1024),
         None => below_ram_session(),
@@ -2155,7 +2152,7 @@ fn below_ram_session() -> Session {
             256 * 1024 * 1024,
         ))),
         256 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     )
     .with_read_memory_limit(64 * 1024 * 1024)
 }
@@ -2193,10 +2190,10 @@ async fn test_btree_pages_below_ram_are_not_read_again() {
     let expected = range_filter().await;
     let budget = dataset.session.read_budget().unwrap();
     budget.reset_peak();
-    let object_store = dataset.object_store(None).await.unwrap();
-    object_store.io_stats_incremental();
+    let storage = dataset.storage(None).await.unwrap();
+    storage.io_stats_incremental();
     assert_eq!(range_filter().await, expected);
-    let page_reads = object_store
+    let page_reads = storage
         .io_stats_incremental()
         .requests
         .iter()
@@ -2220,11 +2217,11 @@ async fn test_text_search_reserves_reads_from_below_ram(
     text_search(&dataset, search).await;
     let budget = dataset.session.read_budget().unwrap();
     budget.reset_peak();
-    let object_store = dataset.object_store(None).await.unwrap();
-    object_store.io_stats_incremental();
+    let storage = dataset.storage(None).await.unwrap();
+    storage.io_stats_incremental();
     text_search(&dataset, search).await;
     assert!(budget.stats().peak_reserved_bytes > 0);
-    let band_reads = object_store
+    let band_reads = storage
         .io_stats_incremental()
         .requests
         .iter()
@@ -2396,7 +2393,7 @@ async fn test_index_load_waits_for_the_budget(#[case] search: IndexSearch) {
         let uncached = Session::new(
             0,
             64 * 1024 * 1024,
-            Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+            Arc::new(lance_io::storage::StorageRegistry::default()),
         );
         open_with(&dir, uncached.with_read_memory_limit(64 * 1024)).await
     } else {
@@ -2597,7 +2594,7 @@ async fn test_failed_budgeted_reads_release() {
         store.fail_after_n(method, "/data/", 8, "injected read failure");
     }
     let dataset = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![store],
             ..Default::default()
         })
@@ -3030,7 +3027,7 @@ async fn test_take_respects_session_read_budget_for_fullzip_prefetch(#[case] lim
     let fragment = &fragments[0];
     let data_file = &fragment.metadata().files[0];
     let path = dataset.data_dir().join(data_file.path.as_str());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let scan_scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
     let file = scan_scheduler
         .open_file(&path, &data_file.file_size_bytes)
@@ -4441,7 +4438,7 @@ async fn test_row_stream_probe_lifecycle_stale_cancel_and_error() {
     let failing_ds = Arc::new(
         DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
             .with_session(session)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             })
@@ -5064,7 +5061,7 @@ async fn test_inherited_query_id_no_leak_and_no_extra_io(#[case] stamped_root: b
             .with_session(Arc::new(
                 Session::default().with_read_memory_limit(16 * 1024 * 1024),
             ))
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 backend_wrappers: vec![failing.clone()],
                 ..Default::default()
             })
@@ -5296,7 +5293,7 @@ impl NarrowPage {
 }
 
 async fn narrow_pages(ds: &Dataset) -> Vec<NarrowPage> {
-    let store = &ds.table_state.object_store;
+    let store = &ds.table_state.storage;
     let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
     let mut pages = Vec::new();
     for fragment in ds.fragments().iter() {

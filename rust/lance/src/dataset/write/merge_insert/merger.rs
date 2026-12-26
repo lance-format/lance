@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::assign_action::{
-    bind_struct_columns, null_fields_of_null_structs, struct_target_columns,
+    bind_struct_columns, condition_target_columns, null_fields_of_null_structs,
     struct_target_nested_fields,
 };
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
@@ -14,7 +14,8 @@ use super::{
 use crate::dataset::utils::CapturedRowIds;
 use crate::io::exec::Planner;
 use arrow_array::{
-    BooleanArray, RecordBatch, StructArray, UInt32Array, cast::AsArray, types::UInt64Type,
+    Array, BooleanArray, RecordBatch, StructArray, UInt32Array, UInt64Array, cast::AsArray,
+    types::UInt64Type,
 };
 use arrow_schema::{DataType, Field, Fields, Schema};
 use arrow_select::take::take_record_batch;
@@ -152,6 +153,9 @@ pub(super) struct Merger {
     output_schema: Arc<Schema>,
     /// Whether to enable stable row ids
     enable_stable_row_ids: bool,
+    /// When set, matched rows with `row_id >= threshold` are rewritten without
+    /// preserving row IDs or `created_at` versions.
+    preserve_row_lineage_below: Option<u64>,
     /// Set to track processed row IDs to detect duplicates
     processed_row_ids: Arc<Mutex<RoaringTreemap>>,
     /// Set to track non-null keys of rows inserted by FirstSeen mode
@@ -176,6 +180,7 @@ impl Merger {
         joined_schema: &Schema,
         emit_row_addr: bool,
         enable_stable_row_ids: bool,
+        preserve_row_lineage_below: Option<u64>,
         inserted_rows_filter: Option<KeyExistenceFilterBuilder>,
         partial_structs: Vec<PartialStruct>,
     ) -> Result<Self> {
@@ -232,7 +237,7 @@ impl Merger {
                 ))
             })
         };
-        let target_struct_checks = partial_structs
+        let target_struct_checks: Vec<(usize, PartialStruct)> = partial_structs
             .into_iter()
             .filter(PartialStruct::omits_required)
             .map(|partial| Ok((column_index(partial.name())?, partial)))
@@ -241,9 +246,21 @@ impl Merger {
         let row_id_col = column_index(ROW_ID)?;
         let row_addr_col = has_row_addr.then(|| column_index(ROW_ADDR)).transpose()?;
         let expected_row_id_col = joined_schema.fields().len() - 1 - usize::from(has_row_addr);
+        let target_needs_only_join_keys = !matches!(
+            params.when_matched,
+            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
+        ) && !matches!(
+            params.delete_not_matched_by_source,
+            WhenNotMatchedBySource::DeleteIf(_)
+        ) && match_filter.is_none();
+        let min_target_columns = if target_needs_only_join_keys {
+            params.on.len() + target_struct_checks.len()
+        } else {
+            num_source_columns
+        };
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
-            || row_id_col < 2 * num_source_columns
+            || row_id_col < num_source_columns + min_target_columns
         {
             return Err(Error::internal(format!(
                 "merge insert join schema does not match the merger layout: {joined_schema:?}"
@@ -251,7 +268,7 @@ impl Merger {
         }
         let with_row_id = enable_stable_row_ids
             && !emit_row_addr
-            && params.insert_not_matched
+            && (params.insert_not_matched || preserve_row_lineage_below.is_some())
             && matches!(
                 params.when_matched,
                 WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
@@ -278,10 +295,11 @@ impl Merger {
             row_addr_col,
             output_schema,
             enable_stable_row_ids,
+            preserve_row_lineage_below,
             processed_row_ids: Arc::new(Mutex::new(RoaringTreemap::new())),
             processed_insert_keys: Arc::new(Mutex::new(InsertedKeyTracker::default())),
             inserted_rows_filter: Arc::new(Mutex::new(inserted_rows_filter)),
-            target_struct_checks,
+            target_struct_checks: target_struct_checks.into(),
         })
     }
 
@@ -508,22 +526,43 @@ impl Merger {
                         deleted_row_addrs.extend(row_addrs.values());
                         if self.enable_stable_row_ids {
                             let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
-                            self.updating_row_ids
-                                .lock()
-                                .unwrap()
-                                .capture(row_ids.values())?;
+                            let preserved: Vec<u64> = match self.preserve_row_lineage_below {
+                                Some(limit) => row_ids
+                                    .values()
+                                    .iter()
+                                    .copied()
+                                    .filter(|&id| id < limit)
+                                    .collect(),
+                                None => row_ids.values().to_vec(),
+                            };
+                            if !preserved.is_empty() {
+                                self.updating_row_ids.lock().unwrap().capture(&preserved)?;
+                            }
                         }
 
-                        let matched = matched.project(&output_cols)?;
+                        let mut matched_columns = Vec::from_iter(
+                            matched.project(&output_cols)?.columns().iter().cloned(),
+                        );
+                        if self.with_row_id
+                            && let Some(limit) = self.preserve_row_lineage_below
+                            && let Some(row_id_arr) = matched_columns
+                                .last()
+                                .and_then(|c| c.as_primitive_opt::<UInt64Type>())
+                            && row_id_arr.values().iter().any(|&id| id >= limit)
+                        {
+                            let masked = UInt64Array::from_iter((0..row_id_arr.len()).map(|i| {
+                                (!row_id_arr.is_null(i) && row_id_arr.value(i) < limit)
+                                    .then(|| row_id_arr.value(i))
+                            }));
+                            *matched_columns.last_mut().unwrap() = Arc::new(masked);
+                        }
                         // The payload columns of an outer join are always nullable.  We need to restore
                         // non-nullable to columns that were originally non-nullable.  This should be safe
                         // since the not_matched rows should all be valid on the right_cols
                         //
                         // Sadly we can't use with_schema because it doesn't let you toggle nullability
-                        let matched = RecordBatch::try_new(
-                            self.output_schema.clone(),
-                            Vec::from_iter(matched.columns().iter().cloned()),
-                        )?;
+                        let matched =
+                            RecordBatch::try_new(self.output_schema.clone(), matched_columns)?;
                         batches.push(Ok(matched));
                     }
                 }
@@ -681,7 +720,7 @@ pub(super) struct MergerCondition {
     /// The condition with each column reference bound to a struct field.
     expr: Expr,
     /// Top-level `target` fields the condition reads, in order of first reference.
-    target_columns: Vec<String>,
+    pub(super) target_columns: Vec<String>,
     /// Dataset columns among `target_columns` that the source does not carry,
     /// which the join must take from the target as well.
     pub(super) target_only_columns: Vec<String>,
@@ -730,7 +769,7 @@ impl MergerCondition {
             }
             _ => return Ok(None),
         };
-        let target_columns = struct_target_columns(&expr)?;
+        let target_columns = condition_target_columns(&expr, dataset_schema);
         let target_nested_fields = struct_target_nested_fields(&expr)?
             .iter()
             .filter(|path| {

@@ -32,7 +32,7 @@ async fn cleanup_evicts_stale_version_caches() {
     let session = Arc::new(Session::new(
         1 << 30,
         1 << 30,
-        Arc::new(ObjectStoreRegistry::default()),
+        Arc::new(StorageRegistry::default()),
     ));
 
     // v1: create the dataset through a writer handle, kept alive so the
@@ -78,18 +78,15 @@ async fn cleanup_evicts_stale_version_caches() {
             version: 1,
             e_tag: stale_writer.table_state.manifest_location.e_tag.as_deref(),
         },
-        ManifestTransactionKey::new(
-            &state.object_store,
-            &stale_writer.table_state.manifest_location,
-        )
-        .expect("shared-memory manifests carry e-tags, which the exact-key assertions need"),
+        ManifestTransactionKey::new(&state.storage, &stale_writer.table_state.manifest_location)
+            .expect("shared-memory manifests carry e-tags, which the exact-key assertions need"),
     );
     let live_keys = (
         ManifestKey {
             version: TOTAL_VERSIONS,
             e_tag: state.manifest_location.e_tag.as_deref(),
         },
-        ManifestTransactionKey::new(&state.object_store, &state.manifest_location)
+        ManifestTransactionKey::new(&state.storage, &state.manifest_location)
             .expect("shared-memory manifests carry e-tags, which the exact-key assertions need"),
     );
     assert!(
@@ -168,10 +165,8 @@ async fn cleanup_reclaims_only_expired_manifest_transactions(
         .unwrap();
     let state = &live.table_state;
     let cache = &state.metadata_cache;
-    let old_key =
-        ManifestTransactionKey::new(&state.object_store, old.manifest_location()).unwrap();
-    let live_key =
-        ManifestTransactionKey::new(&state.object_store, live.manifest_location()).unwrap();
+    let old_key = ManifestTransactionKey::new(&state.storage, old.manifest_location()).unwrap();
+    let live_key = ManifestTransactionKey::new(&state.storage, live.manifest_location()).unwrap();
     let old_txn = old.read_transaction().await.unwrap().unwrap();
     let live_txn = live.read_transaction().await.unwrap().unwrap();
     assert_eq!(
@@ -219,7 +214,7 @@ async fn cleanup_reclaims_stale_row_id_index_entries() {
     let session = Arc::new(Session::new(
         1 << 30,
         1 << 30,
-        Arc::new(ObjectStoreRegistry::default()),
+        Arc::new(StorageRegistry::default()),
     ));
 
     // v1: create the dataset with stable row ids, so lookups populate

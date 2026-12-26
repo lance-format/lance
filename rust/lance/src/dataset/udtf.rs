@@ -22,8 +22,10 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-pub(super) mod hybrid;
-pub use hybrid::{HybridQueryUDTF, HybridQueryUDTFBuilder};
+pub(super) mod search;
+pub use search::{
+    HybridQueryUDTF, HybridQueryUDTFBuilder, VectorQueryUDTF, VectorQueryUDTFBuilder,
+};
 
 /// Provide a table based on full text search query.
 ///

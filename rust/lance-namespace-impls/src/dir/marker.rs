@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use lance_io::object_store::ObjectStore;
-use lance_io::storage::{Error as ObjectStoreError, Path, PutMode, PutOptions};
+use lance_io::storage::Storage;
+use lance_io::storage::{Error as StorageError, Path, PutMode, PutOptions};
 
 /// Error from [`put_marker_file_atomic`].
 #[derive(Debug)]
@@ -47,12 +47,12 @@ impl std::fmt::Display for MarkerFileError {
 /// cannot await object-store I/O, so RAII is not used here. Each staged call uses a
 /// unique staging UUID, so concurrent callers never contend on the same cleanup.
 pub async fn put_marker_file_atomic(
-    object_store: &ObjectStore,
+    storage: &Storage,
     path: &Path,
     file_description: &str,
 ) -> std::result::Result<(), MarkerFileError> {
-    let publish_result = if matches!(object_store.scheme(), "s3" | "s3+ddb") {
-        object_store
+    let publish_result = if matches!(storage.scheme(), "s3" | "s3+ddb") {
+        storage
             .put_payload_opts(
                 path,
                 bytes::Bytes::from_static(b"reserved").into(),
@@ -72,7 +72,7 @@ pub async fn put_marker_file_atomic(
             None => Path::from(staging_name.as_str()),
         };
 
-        object_store
+        storage
             .put_payload(&staging_path, bytes::Bytes::from_static(b"reserved").into())
             .await
             .map_err(|e| MarkerFileError::Other {
@@ -82,15 +82,15 @@ pub async fn put_marker_file_atomic(
         // Successful rename consumes the staging object; every other path must
         // delete it (best-effort) so conflict/fallback races do not accumulate.
         let mut staging_consumed = false;
-        let publish_result = match object_store.rename_if_not_exists(&staging_path, path).await {
+        let publish_result = match storage.rename_if_not_exists(&staging_path, path).await {
             Ok(()) => {
                 staging_consumed = true;
                 Ok(())
             }
-            Err(ObjectStoreError::NotSupported { .. }) => {
-                match object_store.copy_if_not_exists(&staging_path, path).await {
+            Err(StorageError::NotSupported { .. }) => {
+                match storage.copy_if_not_exists(&staging_path, path).await {
                     Ok(()) => Ok(()),
-                    Err(ObjectStoreError::NotSupported { .. }) => object_store
+                    Err(StorageError::NotSupported { .. }) => storage
                         .put_payload_opts(
                             path,
                             bytes::Bytes::from_static(b"reserved").into(),
@@ -108,17 +108,18 @@ pub async fn put_marker_file_atomic(
         };
 
         if !staging_consumed {
-            delete_staging_marker_best_effort(object_store, &staging_path).await;
+            delete_staging_marker_best_effort(storage, &staging_path).await;
         }
         publish_result
     };
 
     match publish_result {
         Ok(()) => Ok(()),
-        Err(ObjectStoreError::AlreadyExists { .. })
-        | Err(ObjectStoreError::Precondition { .. }) => Err(MarkerFileError::AlreadyExists {
-            description: file_description.to_string(),
-        }),
+        Err(StorageError::AlreadyExists { .. }) | Err(StorageError::Precondition { .. }) => {
+            Err(MarkerFileError::AlreadyExists {
+                description: file_description.to_string(),
+            })
+        }
         Err(e) => Err(MarkerFileError::Other {
             message: format!("Failed to create {}: {:?}", file_description, e),
         }),
@@ -128,15 +129,15 @@ pub async fn put_marker_file_atomic(
 /// Best-effort delete of a per-call staging marker, with short retries for
 /// transient store errors. `NotFound` is treated as success (delete may have
 /// succeeded despite an earlier ambiguous failure).
-async fn delete_staging_marker_best_effort(object_store: &ObjectStore, staging_path: &Path) {
+async fn delete_staging_marker_best_effort(storage: &Storage, staging_path: &Path) {
     const MAX_ATTEMPTS: u32 = 3;
     const BACKOFF_MS: [u64; 2] = [20, 50];
 
-    let mut last_err: Option<lance_core::Error> = None;
+    let mut last_err: Option<StorageError> = None;
     for attempt in 0..MAX_ATTEMPTS {
-        match object_store.delete(staging_path).await {
+        match storage.delete(staging_path).await {
             Ok(()) => return,
-            Err(lance_core::Error::NotFound { .. }) => return,
+            Err(StorageError::NotFound { .. }) => return,
             Err(e) => {
                 last_err = Some(e);
                 if let Some(&delay_ms) = BACKOFF_MS.get(attempt as usize) {
@@ -164,14 +165,14 @@ mod tests {
 
     use futures::{TryStreamExt, stream::BoxStream};
     use lance_derive::async_trait;
-    use lance_io::object_store::providers::memory::MemoryStoreProvider;
-    use lance_io::object_store::{ObjectStoreParams, ObjectStoreProvider};
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
     use lance_io::storage::{
         BackendConfig, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         PaginatedListOptions, PaginatedListResult, PutMultipartOptions, PutPayload, PutResult,
         RenameOptions, Result as OSResult, StorageBackend,
     };
-    use lance_io::utils::testing::TestObjectStoreProvider;
+    use lance_io::storage::{StorageParams, StorageProvider};
+    use lance_io::utils::testing::TestStorageProvider;
     use rstest::rstest;
     use url::Url;
 
@@ -191,10 +192,7 @@ mod tests {
     impl MarkerStore {
         async fn new(behavior: StoreBehavior) -> Self {
             let config = MemoryStoreProvider
-                .new_backend(
-                    Url::parse("memory://").unwrap(),
-                    &ObjectStoreParams::default(),
-                )
+                .new_backend(Url::parse("memory://").unwrap(), &StorageParams::default())
                 .await
                 .unwrap();
             Self {
@@ -225,7 +223,7 @@ mod tests {
                     .filename()
                     .is_some_and(|name| name.starts_with('.'))
             {
-                return Err(ObjectStoreError::NotSupported {
+                return Err(StorageError::NotSupported {
                     source: "basename-derived temporary path contains '..'".into(),
                 });
             }
@@ -297,18 +295,18 @@ mod tests {
 
         async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> OSResult<()> {
             // Exercise the conditional-copy fallback on stores without atomic rename.
-            Err(ObjectStoreError::NotSupported {
+            Err(StorageError::NotSupported {
                 source: "atomic rename is unavailable".into(),
             })
         }
     }
 
-    fn marker_object_store(inner: Arc<MarkerStore>, uri: &str) -> ObjectStore {
+    fn marker_storage(inner: Arc<MarkerStore>, uri: &str) -> Storage {
         let parsed = Url::parse(uri).unwrap();
         let mut config = BackendConfig::new(inner, parsed.scheme().to_string());
         config.is_remote = true;
         config.io_parallelism = 1;
-        TestObjectStoreProvider(config).build(parsed, &ObjectStoreParams::default())
+        TestStorageProvider(config).build(parsed, &StorageParams::default())
     }
 
     #[rstest]
@@ -322,7 +320,7 @@ mod tests {
         #[values(".lance-reserved", ".lance-deregistered")] marker_name: &str,
     ) {
         let inner = Arc::new(MarkerStore::new(behavior).await);
-        let store = marker_object_store(inner.clone(), uri);
+        let store = marker_storage(inner.clone(), uri);
         let path = Path::from("namespace/表.lance").join(marker_name);
         store.put(&path, b"existing marker").await.unwrap();
 
@@ -361,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn test_s3_marker_create_error_does_not_fall_back_to_copy() {
         let inner = Arc::new(MarkerStore::new(StoreBehavior::RequiresStaging).await);
-        let store = marker_object_store(inner.clone(), "s3://bucket/");
+        let store = marker_storage(inner.clone(), "s3://bucket/");
         let err = put_marker_file_atomic(&store, &Path::from(".lance-reserved"), "table marker")
             .await
             .unwrap_err();

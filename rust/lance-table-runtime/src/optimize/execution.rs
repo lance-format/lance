@@ -255,7 +255,7 @@ pub(super) async fn resolve_rewrite_output_base(
     let base = validate_rewrite_output_base(dataset, options, base_id)?;
     Ok(TargetBaseInfo {
         base_id,
-        object_store: dataset.object_store(Some(base_id)).await?,
+        storage: dataset.storage(Some(base_id)).await?,
         base_dir: base.extract_path(dataset.state.session.store_registry())?,
         is_dataset_root: base.is_dataset_root,
     })
@@ -840,7 +840,7 @@ pub(crate) async fn rewrite_files_with_policy(
         let (frags, _) = write_fragments_with_v1_buffer_accounting(
             write_version,
             Some(dataset),
-            dataset.state.object_store.clone(),
+            dataset.state.storage.clone(),
             &dataset.state.base,
             write_schema,
             stream,
@@ -912,7 +912,7 @@ pub(crate) async fn rewrite_files_with_policy(
         Ok(v) => v,
         Err(e) => {
             cleanup_data_fragments(
-                &dataset.state.object_store,
+                &dataset.state.storage,
                 &dataset.state.base,
                 target_base.map(std::slice::from_ref),
                 &new_fragments,

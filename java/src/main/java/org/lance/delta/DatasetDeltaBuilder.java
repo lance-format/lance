@@ -45,6 +45,8 @@ public class DatasetDeltaBuilder {
   private Optional<Long> endVersion = Optional.empty();
   private Optional<Instant> beginDate = Optional.empty();
   private Optional<Instant> endDate = Optional.empty();
+  private Optional<Long> expectedBeginVersion = Optional.empty();
+  private Optional<Long> expectedEndVersion = Optional.empty();
 
   public DatasetDeltaBuilder(Dataset dataset) {
     this.dataset = Preconditions.checkNotNull(dataset, "dataset cannot be null");
@@ -122,11 +124,39 @@ public class DatasetDeltaBuilder {
   }
 
   /**
+   * Require the version strictly before {@link #withBeginDate(Instant)} to match a saved
+   * checkpoint. After expiry an unchecked date may select an earlier retained version. Zero denotes
+   * an empty baseline. Each accessor checks the version number only.
+   *
+   * <pre>{@code
+   * builder.withBeginDate(start).withExpectedBeginVersion(previousVersion);
+   * }</pre>
+   */
+  public DatasetDeltaBuilder withExpectedBeginVersion(long version) {
+    this.expectedBeginVersion = Optional.of(version);
+    return this;
+  }
+
+  /**
+   * Require the inclusive {@link #withEndDate(Instant)} to resolve to this version on each read.
+   * Zero denotes an empty snapshot. Each expectation requires its corresponding date.
+   *
+   * <pre>{@code
+   * builder.withEndDate(end).withExpectedEndVersion(lastVersion);
+   * }</pre>
+   */
+  public DatasetDeltaBuilder withExpectedEndVersion(long version) {
+    this.expectedEndVersion = Optional.of(version);
+    return this;
+  }
+
+  /**
    * Build the {@link DatasetDelta} after validating builder state.
    *
    * <p>Date ranges are resolved lazily when a delta accessor is called. Accessors throw {@link
    * IllegalArgumentException} if {@code beginDate} is after {@code endDate} or if {@code
-   * beginVersion} is greater than {@code endVersion}.
+   * beginVersion} is greater than {@code endVersion}, or if a date resolves to a version different
+   * from the expected one.
    *
    * @return the constructed {@link DatasetDelta}
    * @throws IllegalArgumentException if the dataset is closed, an instant is outside the supported
@@ -134,6 +164,17 @@ public class DatasetDeltaBuilder {
    */
   public DatasetDelta build() {
     try (LockManager.ReadLock readLock = dataset.acquireReadLock()) {
+      if (expectedBeginVersion.isPresent() || expectedEndVersion.isPresent()) {
+        return nativeBuildWithDateChecks(
+            dataset,
+            comparedAgainst,
+            beginVersion,
+            endVersion,
+            beginDate,
+            endDate,
+            expectedBeginVersion,
+            expectedEndVersion);
+      }
       if (!beginDate.isPresent() && !endDate.isPresent()) {
         return nativeBuild(dataset, comparedAgainst, beginVersion, endVersion);
       }
@@ -141,6 +182,16 @@ public class DatasetDeltaBuilder {
           dataset, comparedAgainst, beginVersion, endVersion, beginDate, endDate);
     }
   }
+
+  private static native DatasetDelta nativeBuildWithDateChecks(
+      Dataset dataset,
+      Optional<Long> comparedAgainst,
+      Optional<Long> beginVersion,
+      Optional<Long> endVersion,
+      Optional<Instant> beginDate,
+      Optional<Instant> endDate,
+      Optional<Long> expectedBeginVersion,
+      Optional<Long> expectedEndVersion);
 
   private static native DatasetDelta nativeBuild(
       Dataset dataset,

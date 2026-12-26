@@ -39,8 +39,8 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::cleanup::{CleanupPolicyBuilder, auto_cleanup_hook};
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{
-    CommitBuilder, DeleteBuilder, InsertBuilder, MergeInsertBuilder, UpdateBuilder, WhenMatched,
-    WhenNotMatched, WriteMode, WriteParams,
+    ColumnAlteration, CommitBuilder, DeleteBuilder, InsertBuilder, MergeInsertBuilder,
+    UpdateBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
 };
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
@@ -107,7 +107,7 @@ async fn test_inherited_invalid_auto_cleanup_interval_can_be_repaired(
     // Persist a configuration an older writer could publish.
     let mut manifest = dataset.manifest().clone();
     manifest.config.insert(key.into(), "invalid".into());
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     write_manifest_file_to_path(
         &store,
         &mut manifest,
@@ -331,6 +331,68 @@ async fn test_staged_delete_rejects_cleaned_history(
         latest.count_rows(None).await.unwrap(),
         if is_compaction { 8 } else { 7 }
     );
+}
+
+/// A cleaned-up version may hold the index a stale cast would drop. A merge
+/// over fragments was already refused for the history gap. This table has
+/// none.
+#[tokio::test]
+async fn test_stale_cast_rejects_cleaned_history_on_empty_table() {
+    let vector_type =
+        |item_type| DataType::FixedSizeList(Arc::new(ArrowField::new("item", item_type, true)), 16);
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "vector",
+        vector_type(DataType::Float32),
+        true,
+    )]));
+    let reader = RecordBatchIterator::new(
+        Vec::<std::result::Result<RecordBatch, arrow_schema::ArrowError>>::new(),
+        schema,
+    );
+    let mut stale = Dataset::write(reader, "memory://", None).await.unwrap();
+    assert!(stale.get_fragments().is_empty());
+
+    let mut latest = stale.clone();
+    let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+    latest
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    let index_version = latest.version().version;
+    let latest = CommitBuilder::new(Arc::new(latest))
+        .execute(Transaction::new(
+            index_version,
+            Operation::ReserveFragments { num_fragments: 1 },
+            None,
+        ))
+        .await
+        .unwrap();
+    let stats = latest
+        .cleanup(
+            CleanupPolicyBuilder::default()
+                .versions(vec![index_version])
+                .unwrap()
+                .build(),
+        )
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(stats.old_versions, 1);
+
+    let cast = ColumnAlteration::new("vector".into()).cast_to(vector_type(DataType::Float16));
+    let error = stale.alter_columns(&[cast]).await.unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("versions [{index_version}]")),
+        "{error}"
+    );
+    assert_eq!(latest.latest_version_id().await.unwrap(), index_version + 1);
+    assert_eq!(latest.load_indices().await.unwrap().len(), 1);
 }
 
 #[rstest::rstest]
@@ -759,6 +821,182 @@ async fn test_schema_dependent_commit_rejects_cleaned_history(#[case] concurrent
     assert_eq!(latest.latest_version_id().await.unwrap(), 3);
 }
 
+/// A cleaned-up version hides its transaction from the conflict rules for
+/// config and metadata updates, so a late update is refused when the field or
+/// the key it names is not what it read. Field metadata is keyed by field id,
+/// and the overwrites here give the ids of `id` and `grp`, or of the structs
+/// `a` and `b` with their children, to each other. A list keeps its id when
+/// its item is cast, and a struct when one of its fields is, so the fields
+/// nested in the updated one are compared as well. A hidden change to another
+/// column, to the metadata of a nested field or to another key still commits.
+#[rstest::rstest]
+#[case::primary_key_after_column_swap("overwrite_swap", "id_primary_key", true)]
+#[case::nested_field_metadata_after_parent_swap("overwrite_nested_swap", "a.x", true)]
+#[case::field_metadata_after_drop("drop_val", "val", true)]
+#[case::field_metadata_after_cast("cast_val", "val", true)]
+#[case::list_metadata_after_item_cast("cast_item", "tags", true)]
+#[case::struct_metadata_after_child_cast("cast_child", "a", true)]
+#[case::config_after_same_key("config_k", "config_k", true)]
+#[case::field_metadata_after_other_column_dropped("drop_val", "grp", false)]
+#[case::struct_metadata_after_child_metadata("child_metadata", "a", false)]
+#[case::config_after_other_key("config_other", "config_k", false)]
+// The version that set `k` can still be read, so its own rule answers.
+#[case::config_after_readable_same_key("config_other_then_k", "config_k", true)]
+#[tokio::test]
+async fn test_metadata_update_over_cleaned_history(
+    #[case] concurrent: &str,
+    #[case] late: &str,
+    #[case] conflicts: bool,
+) {
+    // Not nullable, so that a primary key marker is valid on every column.
+    let batch = |names: [&str; 3]| {
+        let fields = names.map(|name| ArrowField::new(name, DataType::Int32, false));
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(fields.to_vec())),
+            vec![Arc::new(Int32Array::from(vec![1, 1])) as arrow_array::ArrayRef; 3],
+        )
+        .unwrap()
+    };
+    let structs = ["overwrite_nested_swap", "child_metadata", "cast_child"];
+    let (initial, swapped) = if structs.contains(&concurrent) {
+        (
+            struct_pair_batch(["a", "b"], [0, 1]),
+            struct_pair_batch(["b", "a"], [5, 6]),
+        )
+    } else if concurrent == "cast_item" {
+        let tags =
+            arrow_array::ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>([
+                Some([Some(1)]),
+            ]);
+        let tags = RecordBatch::try_from_iter([("tags", Arc::new(tags) as arrow_array::ArrayRef)])
+            .unwrap();
+        (tags.clone(), tags)
+    } else {
+        (batch(["id", "grp", "val"]), batch(["grp", "id", "val"]))
+    };
+    let mut stale = crate::dataset::InsertBuilder::new("memory://")
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    let mut latest = stale.clone();
+    match concurrent {
+        "overwrite_swap" | "overwrite_nested_swap" => {
+            latest = crate::dataset::InsertBuilder::new(Arc::new(latest))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Overwrite,
+                    ..Default::default()
+                })
+                .execute(vec![swapped])
+                .await
+                .unwrap();
+        }
+        "drop_val" => latest.drop_columns(&["val"]).await.unwrap(),
+        "cast_val" | "cast_item" | "cast_child" => {
+            let path = match concurrent {
+                "cast_val" => "val",
+                "cast_item" => "tags.item",
+                _ => "a.x",
+            };
+            let cast = ColumnAlteration::new(path.into()).cast_to(DataType::Int64);
+            latest.alter_columns(&[cast]).await.unwrap();
+        }
+        "child_metadata" => {
+            latest
+                .update_field_metadata()
+                .update("a.x", [("owner", "hidden")])
+                .unwrap()
+                .await
+                .unwrap();
+        }
+        "config_k" => {
+            latest.update_config([("k", "hidden")]).await.unwrap();
+        }
+        "config_other" | "config_other_then_k" => {
+            latest.update_config([("other", "hidden")]).await.unwrap();
+        }
+        _ => unreachable!(),
+    }
+    // Version 3 stays readable. It is unrelated except in the last case.
+    let latest = if concurrent == "config_other_then_k" {
+        latest.update_config([("k", "readable")]).await.unwrap();
+        latest
+    } else {
+        CommitBuilder::new(Arc::new(latest))
+            .execute(Transaction::new(
+                2,
+                Operation::ReserveFragments { num_fragments: 1 },
+                None,
+            ))
+            .await
+            .unwrap()
+    };
+    let stats = latest
+        .cleanup(
+            CleanupPolicyBuilder::default()
+                .versions(vec![2])
+                .unwrap()
+                .build(),
+        )
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(stats.old_versions, 1);
+
+    let result = match late {
+        "config_k" => stale.update_config([("k", "late")]).await.map(|_| ()),
+        "id_primary_key" => stale
+            .update_field_metadata()
+            .update("id", [(LANCE_UNENFORCED_PRIMARY_KEY, "true")])
+            .unwrap()
+            .await
+            .map(|_| ()),
+        column => stale
+            .update_field_metadata()
+            .update(column, [("owner", "late")])
+            .unwrap()
+            .await
+            .map(|_| ()),
+    };
+
+    if conflicts {
+        let error = result.unwrap_err();
+        if concurrent == "config_other_then_k" {
+            assert!(
+                matches!(error, Error::IncompatibleTransaction { .. }),
+                "{error}"
+            );
+            let expected = "concurrent transaction UpdateConfig at version 3";
+            assert!(error.to_string().contains(expected), "{error}");
+        } else {
+            assert!(
+                matches!(error, Error::RetryableCommitConflict { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains("versions [2]"), "{error}");
+        }
+        assert_eq!(latest.latest_version_id().await.unwrap(), 3);
+    } else {
+        result.unwrap();
+        assert_eq!(stale.version_id(), 4);
+        if late == "config_k" {
+            assert_eq!(stale.manifest.config["k"], "late");
+            assert_eq!(stale.manifest.config["other"], "hidden");
+        } else {
+            assert_eq!(
+                stale.schema().field(late).unwrap().metadata["owner"],
+                "late"
+            );
+            // The hidden change is kept as well.
+            if concurrent == "child_metadata" {
+                let child = stale.schema().field("a.x").unwrap();
+                assert_eq!(child.metadata["owner"], "hidden");
+            } else {
+                assert!(stale.schema().field("val").is_none());
+            }
+        }
+    }
+}
+
 /// One row with two `struct<x: int32>` columns.
 fn struct_pair_batch(names: [&str; 2], values: [i32; 2]) -> RecordBatch {
     let column = |value: i32| -> arrow_array::ArrayRef {
@@ -893,7 +1131,7 @@ async fn test_rename_commit_handler_reports_published_e_tag() {
         .resolve_version_location(
             &dataset.table_state.base,
             dataset.manifest.version,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
         )
         .await
         .unwrap();
@@ -982,7 +1220,7 @@ impl CommitHandler for InjectForeignCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -995,7 +1233,7 @@ impl CommitHandler for InjectForeignCommitHandler {
                     &mut foreign_manifest,
                     None,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     Some(foreign_transaction),
@@ -1009,7 +1247,7 @@ impl CommitHandler for InjectForeignCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -1161,7 +1399,7 @@ async fn test_unsafe_commit_handler() {
 
 #[tokio::test]
 async fn test_roundtrip_transaction_file() {
-    let object_store = ObjectStore::memory();
+    let storage = Storage::memory();
     let base_path = Path::from("test");
     let transaction = Transaction::new(
         42,
@@ -1170,13 +1408,13 @@ async fn test_roundtrip_transaction_file() {
     );
 
     let file_name = write_transaction_file(
-        &object_store,
+        &storage,
         &base_path,
         &pb::Transaction::try_from(&transaction).unwrap(),
     )
     .await
     .unwrap();
-    let read_transaction = read_transaction_file(&object_store, &base_path, &file_name)
+    let read_transaction = read_transaction_file(&storage, &base_path, &file_name)
         .await
         .unwrap();
 
@@ -1314,7 +1552,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     let broken = dataset.load_index_by_name("id_idx").await.unwrap().unwrap();
     dataset
         .table_state
-        .object_store
+        .storage
         .remove_dir_all(dataset.indices_dir().join(broken.uuid.to_string()))
         .await
         .unwrap();
@@ -1334,7 +1572,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     // emits one - untrained indices get an empty bitmap, not none at all - so
     // the state an old manifest arrives in is set here by hand.
     let indices = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -1365,7 +1603,7 @@ async fn test_commit_survives_an_index_it_cannot_open() {
     dataset.delete("false").await.unwrap();
 
     let migrated = read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -1450,7 +1688,7 @@ async fn test_catch_up_reuses_transaction_after_large_local_manifest_read() {
         .load()
         .await
         .unwrap();
-    let store = &base.table_state.object_store;
+    let store = &base.table_state.storage;
     assert!(store.has_direct_local_paths());
     assert!(!Arc::ptr_eq(&writer.session, &base.session));
 
@@ -1735,7 +1973,7 @@ impl CommitHandler for FailingCommitHandler {
         _manifest: &mut Manifest,
         _indices: Option<Vec<IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: ManifestWriter,
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -1916,7 +2154,7 @@ impl CommitHandler for ConcurrentCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -1929,7 +2167,7 @@ impl CommitHandler for ConcurrentCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2141,7 +2379,7 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
     // Even a conflicting entry under the current generation's key must not
     // affect idempotency, which makes its decision from the recorded history.
     let cache_key =
-        ManifestTransactionKey::new(&latest.table_state.object_store, latest.manifest_location())
+        ManifestTransactionKey::new(&latest.table_state.storage, latest.manifest_location())
             .unwrap();
     latest
         .table_state
@@ -2206,7 +2444,7 @@ async fn test_append_idempotency_refuses_missing_history() {
     assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&winner.table_state.manifest_location.path)
         .await
         .unwrap();
@@ -2306,7 +2544,7 @@ async fn test_batch_append_idempotency_refuses_missing_history() {
     assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&winner.dataset.table_state.manifest_location.path)
         .await
         .unwrap();
@@ -2490,7 +2728,7 @@ async fn test_commit_verifies_inline_transaction_without_transaction_file() {
     handler.fail_next(AmbiguousFailure::LandAndConflict);
     let (manifest, _) = commit_transaction(
         &dataset,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -2561,7 +2799,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             base_path: &Path,
-            object_store: &ObjectStore,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<lance_table::format::Transaction>,
@@ -2573,7 +2811,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,
@@ -2643,7 +2881,7 @@ async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] 
         let target = &competitor.table_state.manifest_location.path;
         competitor
             .table_state
-            .object_store
+            .storage
             .copy(&delayed_manifest_path(target), target)
             .await
             .unwrap();
@@ -2764,7 +3002,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2774,7 +3012,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2787,7 +3025,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2811,7 +3049,7 @@ impl CommitHandler for TransactionIdRecordingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2833,7 +3071,7 @@ impl CommitHandler for ForwardingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2843,7 +3081,7 @@ impl CommitHandler for ForwardingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -2856,7 +3094,7 @@ impl CommitHandler for ForwardingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -2868,7 +3106,7 @@ impl CommitHandler for ForwardingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -3025,7 +3263,7 @@ impl CommitHandler for InlineRecordingCommitHandler {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -3036,7 +3274,7 @@ impl CommitHandler for InlineRecordingCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -3403,7 +3641,7 @@ async fn committed_manifest_message(dataset: &Dataset) -> Vec<u8> {
     let location = dataset.manifest_location();
     let file = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&location.path)
         .await
         .unwrap();
@@ -3530,7 +3768,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(index_dir.clone())
             .await
             .unwrap()
@@ -3547,7 +3785,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     );
     let error = commit_transaction(
         &dataset,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -3569,7 +3807,7 @@ async fn test_cleanup_keeps_index_dir_referenced_by_latest_manifest() {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(index_dir)
             .await
             .unwrap()
@@ -3619,13 +3857,13 @@ impl CommitHandler for LockWithDelayedManifestWrite {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         _: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
         fn time_out_manifest_write<'a>(
-            store: &'a ObjectStore,
+            store: &'a Storage,
             manifest: &'a mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
             path: &'a Path,
@@ -3650,7 +3888,7 @@ impl CommitHandler for LockWithDelayedManifestWrite {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 time_out_manifest_write,
                 naming_scheme,
                 transaction,
@@ -3684,7 +3922,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
     assert!(
         !dataset
             .table_state
-            .object_store
+            .storage
             .read_dir(index_dir.clone())
             .await
             .unwrap()
@@ -3724,7 +3962,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
     };
     let error = commit_transaction(
         &dataset,
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         handler.as_ref(),
         &transaction,
         CommitTransactionOptions::new(
@@ -3747,7 +3985,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         assert!(
             !dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(index_dir)
                 .await
                 .unwrap()
@@ -3756,7 +3994,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         );
         dataset
             .table_state
-            .object_store
+            .storage
             .rename_if_not_exists(&delayed_manifest_path(&target), &target)
             .await
             .unwrap();
@@ -3771,7 +4009,7 @@ async fn test_minted_index_dir_after_commit_conflict(#[case] late_write: bool) {
         assert!(
             dataset
                 .table_state
-                .object_store
+                .storage
                 .read_dir(index_dir)
                 .await
                 .unwrap()
@@ -3878,7 +4116,7 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
     assert!(
         dataset
             .table_state
-            .object_store
+            .storage
             .exists(&data_path)
             .await
             .unwrap(),
@@ -3887,7 +4125,7 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
 
     dataset
         .table_state
-        .object_store
+        .storage
         .rename_if_not_exists(&delayed_manifest_path(&target), &target)
         .await
         .unwrap();

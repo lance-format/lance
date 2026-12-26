@@ -30,15 +30,13 @@ use lance_index::scalar::inverted::{
     InvertedIndexParams, SCORE_COL, build_combined_bm25_scorer,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_io::object_store::{
-    ObjectStore as LanceObjectStore, ObjectStoreParams, ObjectStoreRegistry,
-};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
     StorageBackend,
 };
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_select::RowAddrTreeMap;
 
 struct InFlightGuard {
@@ -391,7 +389,7 @@ async fn run_combined_scores(
 async fn load_cold_columns(
     uri: &str,
     column_names: &[&str],
-    store_params_for_col: impl Fn(usize) -> ObjectStoreParams,
+    store_params_for_col: impl Fn(usize) -> StorageParams,
     stale_rows: Option<Arc<RowAddrTreeMap>>,
 ) -> Vec<CombinedFieldColumn> {
     let ds = Dataset::open(uri).await.unwrap();
@@ -402,13 +400,10 @@ async fn load_cold_columns(
         // fixture `invert.lance` files do not satisfy later stats reads from the
         // open-time `observed_tail` buffer without issuing an object-store GET.
         params.block_size.get_or_insert(64);
-        let (store, root) = LanceObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
-            uri,
-            &params,
-        )
-        .await
-        .unwrap();
+        let (store, root) =
+            Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), uri, &params)
+                .await
+                .unwrap();
         let metas = ds
             .load_indices_by_name(&format!("{col}_idx"))
             .await
@@ -461,7 +456,7 @@ async fn combined_fields_opens_columns_and_loads_bm25_stats_concurrently() {
     let open_probe = Arc::new(FtsReadProbe::new(&["metadata.lance"], 2));
     let ds_parallel = DatasetBuilder::from_uri(single_seg_dir.as_str())
         .with_index_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![open_probe.clone()],
             io_parallelism: Some(4),
             ..Default::default()
@@ -480,7 +475,7 @@ async fn combined_fields_opens_columns_and_loads_bm25_stats_concurrently() {
 
     let ds_serial = DatasetBuilder::from_uri(single_seg_dir.as_str())
         .with_index_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(1),
             ..Default::default()
         })
@@ -501,7 +496,7 @@ async fn combined_fields_opens_columns_and_loads_bm25_stats_concurrently() {
     let parallel_cols = load_cold_columns(
         multi_seg_dir.as_str(),
         &cols,
-        |_| ObjectStoreParams {
+        |_| StorageParams {
             backend_wrappers: vec![stats_probe.clone()],
             io_parallelism: Some(4),
             ..Default::default()
@@ -527,7 +522,7 @@ async fn combined_fields_opens_columns_and_loads_bm25_stats_concurrently() {
     let serial_cols = load_cold_columns(
         multi_seg_dir.as_str(),
         &cols,
-        |_| ObjectStoreParams {
+        |_| StorageParams {
             io_parallelism: Some(1),
             ..Default::default()
         },
@@ -578,13 +573,13 @@ async fn combined_fields_honors_tightest_remote_base_io_parallelism() {
     let base_open_probe = Arc::new(FtsReadProbe::new(&["metadata.lance"], 3));
     let ds = DatasetBuilder::from_uri(target_dir.as_str())
         .with_index_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             io_parallelism: Some(8),
             ..Default::default()
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 backend_wrappers: vec![base_open_probe.clone()],
                 io_parallelism: Some(2),
                 ..Default::default()
@@ -606,7 +601,7 @@ async fn combined_fields_honors_tightest_remote_base_io_parallelism() {
     let mixed_cols = load_cold_columns(
         source_dir.as_str(),
         &cols,
-        |slot| ObjectStoreParams {
+        |slot| StorageParams {
             backend_wrappers: vec![stats_probe.clone()],
             io_parallelism: Some(if slot == 3 { 2 } else { 8 }),
             ..Default::default()
@@ -641,7 +636,7 @@ async fn combined_fields_stale_overlay_stats_honor_io_cap() {
     let parallel_cols = load_cold_columns(
         dir.as_str(),
         &cols,
-        |_| ObjectStoreParams {
+        |_| StorageParams {
             backend_wrappers: vec![probe.clone()],
             io_parallelism: Some(2),
             ..Default::default()
@@ -667,7 +662,7 @@ async fn combined_fields_stale_overlay_stats_honor_io_cap() {
     let serial_cols = load_cold_columns(
         dir.as_str(),
         &cols,
-        |_| ObjectStoreParams {
+        |_| StorageParams {
             io_parallelism: Some(1),
             ..Default::default()
         },
@@ -772,7 +767,7 @@ async fn combined_fields_preserves_deterministic_error_order() {
     let probe = Arc::new(FtsReadProbe::disabled(&[]).with_faults(faults));
     let fault_reader = DatasetBuilder::from_uri(fault_dir.as_str())
         .with_index_cache_size_bytes(0)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![probe],
             io_parallelism: Some(4),
             ..Default::default()

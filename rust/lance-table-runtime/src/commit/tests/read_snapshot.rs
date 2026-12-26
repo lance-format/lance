@@ -18,7 +18,7 @@ async fn create_branch(source: &Table, name: &str, appends: usize) -> Table {
     let location = source.branch_location().find_branch(Some(name)).unwrap();
     let destination = CommitBuilder::new(&location.uri)
         .with_session(source.session())
-        .with_object_store(source.state.object_store.clone());
+        .with_storage(source.state.storage.clone());
     let mut branch = source
         .branches()
         .complete_reservation(&reservation, destination, None)
@@ -110,7 +110,7 @@ async fn read_snapshot_refuses_manifest_of_previous_branch() {
     main.branches().delete("x", false).await.unwrap();
     let recreated = create_branch(&main, "x", 1).await;
     let torn = Table::checkout_manifest(
-        old.state.object_store.clone(),
+        old.state.storage.clone(),
         old.state.base.clone(),
         old.state.uri.clone(),
         old.manifest.clone(),
@@ -132,6 +132,13 @@ async fn read_snapshot_refuses_manifest_of_previous_branch() {
     let error = torn.read_snapshot().await.unwrap_err();
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     assert!(error.to_string().contains("recreated"), "{error}");
+
+    let restore = Transaction::new_from_version(2, Operation::Restore { version: 2 });
+    let error = CommitBuilder::new(Arc::new(torn.clone()))
+        .execute(restore)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }), "{error}");
 
     let snapshot = recreated.read_snapshot().await.unwrap();
     let transaction = stage(&recreated).await;
@@ -211,6 +218,8 @@ enum During {
     Listing,
     /// Before its first write, which then loses to another writer.
     Write,
+    /// When the restore reads its source after validating the predecessor.
+    Restore,
 }
 
 /// Recreates the table once during a commit, with appends that carry the same
@@ -250,17 +259,31 @@ impl CommitHandler for RecreateTable {
         true
     }
 
+    async fn resolve_version_location(
+        &self,
+        base_path: &Path,
+        version: u64,
+        storage: &Storage,
+    ) -> lance_core::Result<ManifestLocation> {
+        if version == 1 {
+            self.reach(During::Restore).await;
+        }
+        ConditionalPutCommitHandler
+            .resolve_version_location(base_path, version, storage)
+            .await
+    }
+
     fn list_manifest_locations_since<'a>(
         &self,
         base_path: &Path,
-        object_store: &'a ObjectStore,
+        storage: &'a Storage,
         since_version: u64,
     ) -> BoxStream<'a, lance_core::Result<ManifestLocation>> {
         let (handler, base_path) = (self.clone(), base_path.clone());
         futures::stream::once(async move {
             handler.reach(During::Listing).await;
             ConditionalPutCommitHandler
-                .list_manifest_locations_since(&base_path, object_store, since_version)
+                .list_manifest_locations_since(&base_path, storage, since_version)
                 .map_ok(|location| ManifestLocation {
                     e_tag: None,
                     ..location
@@ -275,7 +298,7 @@ impl CommitHandler for RecreateTable {
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
         base_path: &Path,
-        object_store: &ObjectStore,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
@@ -288,7 +311,7 @@ impl CommitHandler for RecreateTable {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -349,6 +372,37 @@ async fn read_snapshot_refuses_main_recreated_during_commit(
     assert!(handler.done.load(Ordering::Relaxed));
     let latest = TableBuilder::from_uri(uri).load().await.unwrap();
     assert_eq!(latest.version_id(), 1 + appends as u64);
+}
+
+#[tokio::test]
+async fn restore_rechecks_the_held_source_after_head_validation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("table");
+    let uri = path.to_str().unwrap();
+    let head = create_main(uri, &main_params(false), 1).await;
+    let source = head.checkout_version(1).await.unwrap();
+    let handler = RecreateTable {
+        during: During::Restore,
+        uri: uri.into(),
+        enable_table_uuid: false,
+        appends: 1,
+        done: Arc::default(),
+    };
+    let result = CommitBuilder::new(Arc::new(source))
+        .with_commit_handler(Arc::new(handler.clone()))
+        .with_expected_latest_version(2)
+        .execute(Transaction::new_from_version(
+            2,
+            Operation::Restore { version: 1 },
+        ))
+        .await;
+    assert!(handler.done.load(Ordering::Relaxed));
+    assert!(
+        matches!(result, Err(Error::RefConflict { .. })),
+        "{result:?}"
+    );
+    let fresh = TableBuilder::from_uri(uri).load().await.unwrap();
+    assert_eq!(fresh.version_id(), 2);
 }
 
 /// The destination was opened before the table was recreated, and the snapshot
@@ -415,7 +469,7 @@ async fn read_snapshot_refuses_another_store(#[case] on_branch: bool, #[case] ex
 
     let error = CommitBuilder::new(read.uri())
         .with_session(read.session())
-        .with_object_store(written.state.object_store.clone())
+        .with_storage(written.state.storage.clone())
         .with_read_snapshot(snapshot)
         .execute(transaction)
         .await
@@ -476,7 +530,7 @@ async fn read_snapshot_needs_only_the_version_read(
     } else {
         &first
     };
-    let store = &first.state.object_store;
+    let store = &first.state.storage;
     let manifest = &removed.manifest_location().path;
     store.delete(manifest).await.unwrap();
 
@@ -590,7 +644,7 @@ async fn read_snapshot_extra_reads(
             let commit = CommitBuilder::new(Arc::new(table.clone()));
             commit.execute(stage(&table).await).await.unwrap();
         }
-        let store = table.state.object_store.clone();
+        let store = table.state.storage.clone();
         store.io_stats_incremental();
         let snapshot = table.read_snapshot().await.unwrap();
         let stats = store.io_stats_incremental();

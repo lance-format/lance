@@ -88,7 +88,7 @@ use lance_datafusion_exec::{
     exec::{LanceExecutionOptions, OneShotExec, execute_plan},
 };
 use lance_derive::async_trait;
-use lance_io::storage::Error as ObjectStoreError;
+use lance_io::storage::Error as StorageError;
 use lance_select::NullableRowAddrSet;
 use log::{debug, warn};
 use rangemap::RangeInclusiveMap;
@@ -1190,7 +1190,7 @@ impl CacheKey for BTreePageKey {
     }
 }
 
-/// UInt64 input positions grouped by page or sorted by value.
+/// Input positions sorted by value or grouped by page for UInt64 lookups.
 struct LookupKeys {
     keys: ArrayRef,
     order: UInt32Array,
@@ -1262,47 +1262,64 @@ impl LookupKeys {
             UInt32Array::from(sorted)
         };
         let order = page.value_order()?;
-        if order.is_empty() || keys.is_empty() {
+        self.match_ordered(
+            page,
+            keys,
+            0..order.len(),
+            move |i| order.value(i) as usize,
+            metrics,
+        )
+    }
+
+    /// Verified pages use their non-null rows directly. For reordered UInt64
+    /// pages, `row_at` maps value order back to the stored row position.
+    fn match_ordered(
+        &self,
+        page: &FlatIndex,
+        keys: UInt32Array,
+        rows: Range<usize>,
+        row_at: impl Fn(usize) -> usize + Clone + Send + 'static,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Box<dyn Iterator<Item = (u32, u64)> + Send>> {
+        if rows.is_empty() || keys.is_empty() {
             return Ok(Box::new(std::iter::empty()));
         }
         let comparator = make_comparator(page.values(), &self.keys, SortOptions::default())?;
         let comparisons = std::cell::Cell::new(0);
-        let compare = |row: u32, key: u32| {
+        let compare = |row: usize, key: u32| {
             comparisons.set(comparisons.get() + 1);
-            comparator(row as usize, key as usize)
+            comparator(row_at(row), key as usize)
         };
         let start = keys
             .values()
-            .partition_point(|&key| compare(order.value(0), key).is_gt());
+            .partition_point(|&key| compare(rows.start, key).is_gt());
         let end = start
-            + keys.values()[start..]
-                .partition_point(|&key| !compare(order.value(order.len() - 1), key).is_lt());
-        let dense = (end - start).saturating_mul(order.len().ilog2() as usize + 1) >= order.len();
+            + keys.values()[start..].partition_point(|&key| !compare(rows.end - 1, key).is_lt());
+        let dense = (end - start).saturating_mul(rows.len().ilog2() as usize + 1) >= rows.len();
         let mut groups = Vec::new();
-        let mut row = 0;
+        let mut row = rows.start;
         let mut key = start;
-        while key < end && row < order.len() {
+        while key < end && row < rows.end {
             if dense {
-                while row < order.len() && compare(order.value(row), keys.value(key)).is_lt() {
+                while row < rows.end && compare(row, keys.value(key)).is_lt() {
                     row += 1;
                 }
             } else {
-                row += order.values()[row..]
-                    .partition_point(|&row| compare(row, keys.value(key)).is_lt());
+                row = partition_point(row, rows.end, |i| compare(i, keys.value(key)).is_lt());
             }
-            if row == order.len() {
+            if row == rows.end {
                 break;
             }
-            if !compare(order.value(row), keys.value(key)).is_eq() {
+            if !compare(row, keys.value(key)).is_eq() {
                 key += 1;
                 continue;
             }
             let mut row_end = row + 1;
-            while row_end < order.len() && compare(order.value(row_end), keys.value(key)).is_eq() {
+            while row_end < rows.end && compare(row_end, keys.value(key)).is_eq() {
                 row_end += 1;
             }
             let key_start = key;
-            while key < end && compare(order.value(row), keys.value(key)).is_eq() {
+            while key < end && compare(row, keys.value(key)).is_eq() {
                 key += 1;
             }
             groups.push((key_start..key, row..row_end));
@@ -1313,19 +1330,29 @@ impl LookupKeys {
         Ok(Box::new(groups.into_iter().flat_map(
             move |(key_range, row_range)| {
                 let keys = keys.clone();
-                let order = order.clone();
+                let row_at = row_at.clone();
                 let addresses = addresses.clone();
                 key_range.flat_map(move |key| {
                     let key = keys.value(key);
-                    let order = order.clone();
+                    let row_at = row_at.clone();
                     let addresses = addresses.clone();
                     row_range
                         .clone()
-                        .map(move |row| (key, addresses.value(order.value(row) as usize)))
+                        .map(move |row| (key, addresses.value(row_at(row))))
                 })
             },
         )))
     }
+}
+
+fn lookup_batches(
+    mut pairs: impl Iterator<Item = (u32, u64)>,
+    results_are_row_addresses: bool,
+) -> impl Iterator<Item = Result<RecordBatch>> {
+    std::iter::from_fn(move || {
+        let (keys, rows): (Vec<_>, Vec<_>) = pairs.by_ref().take(LOOKUP_BATCH_SIZE).unzip();
+        (!keys.is_empty()).then(|| lookup_batch(results_are_row_addresses, keys, rows))
+    })
 }
 
 /// Lookup keys grouped by value, so a page value finds the positions of every
@@ -1672,11 +1699,8 @@ impl BTreeIndex {
         }
 
         let page_matches = self.evaluate_pages_stream(pages, metrics, move |page, query| {
-            let mut pairs = lookup_keys.match_page(page, query.key_range, metrics)?;
-            Ok(std::iter::from_fn(move || {
-                let (keys, rows): (Vec<_>, Vec<_>) = pairs.by_ref().take(LOOKUP_BATCH_SIZE).unzip();
-                (!keys.is_empty()).then(|| lookup_batch(true, keys, rows))
-            }))
+            let pairs = lookup_keys.match_page(page, query.key_range, metrics)?;
+            Ok(lookup_batches(pairs, true))
         });
         Ok(page_matches.map_ok(stream::iter).try_flatten().boxed())
     }
@@ -2930,34 +2954,42 @@ impl ScalarIndex for BTreeIndex {
         }
         let pages = self.page_lookup.candidate_pages_for_values(keys.as_ref())?;
 
-        // FlatIndex re-sorts each loaded page by row id (search builds row
-        // masks from that order), so its values can't be binary searched and
-        // each candidate page is scanned in full.
-        // TODO: benchmark whether value-ordered pages, searched by binary
-        // search, would be worth it here.
-        let keys_by_value = Arc::new(KeysByValue::try_new(keys)?);
+        // A lookup can encounter both value-sorted and row-id-sorted pages.
+        // Prepare each key representation only on its first use.
+        let mut ordered = None;
+        let mut hashed = None;
         let results_are_row_addresses = self.results_are_row_addresses;
-        // Pages are evaluated (and, when cold, read) a chunk at a time, so each
-        // page only records its matched rows; the expansion to one row per
-        // matching key happens as the output is consumed.
-        let page_matches =
-            self.evaluate_pages_stream(pages.into_iter().map(Matches::Some).collect(), metrics, {
-                let keys_by_value = keys_by_value.clone();
-                move |page, _| {
+        let page_matches = self.evaluate_pages_stream(
+            pages.into_iter().map(Matches::Some).collect(),
+            metrics,
+            move |page, _| {
+                if let Some(rows) = page.sorted_rows() {
+                    let ordered = match &mut ordered {
+                        Some(ordered) => ordered,
+                        None => ordered.insert(LookupKeys::try_new(keys.clone())?),
+                    };
+                    let pairs = ordered.match_ordered(
+                        page,
+                        ordered.order.clone(),
+                        rows,
+                        std::convert::identity,
+                        metrics,
+                    )?;
+                    let batches = lookup_batches(pairs, results_are_row_addresses);
+                    Ok(stream::iter(batches).left_stream())
+                } else {
+                    let hashed = match &mut hashed {
+                        Some(hashed) => hashed,
+                        None => hashed.insert(Arc::new(KeysByValue::try_new(keys.clone())?)),
+                    };
                     metrics.record_comparisons(page.values().len());
-                    keys_by_value.match_page(page.values(), page.ids())
+                    let matches = hashed.match_page(page.values(), page.ids())?;
+                    let batches = hashed.clone().expand(matches, results_are_row_addresses);
+                    Ok(stream::iter(batches).right_stream())
                 }
-            });
-        Ok(page_matches
-            .map_ok(move |matches| {
-                stream::iter(
-                    keys_by_value
-                        .clone()
-                        .expand(matches, results_are_row_addresses),
-                )
-            })
-            .try_flatten()
-            .boxed())
+            },
+        );
+        Ok(page_matches.try_flatten().boxed())
     }
 
     fn results_are_row_addresses(&self) -> bool {
@@ -2973,6 +3005,7 @@ impl ScalarIndex for BTreeIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree remap")?;
         // The page streams are `'static`, so the map is shared through an
         // owned translator (the same clone this method always made).
         self.remap_with(RowAddrTranslator::sync(mapping.clone()), dest_store)
@@ -2984,6 +3017,7 @@ impl ScalarIndex for BTreeIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree remap")?;
         self.remap_with(translator.clone(), dest_store).await
     }
 
@@ -2993,6 +3027,7 @@ impl ScalarIndex for BTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("B-tree update")?;
         // Updating is the single-segment case of a segment merge: union this
         // index's data with `new_data`, re-sort on value, and retrain.
         Self::merge_segments(
@@ -3178,6 +3213,7 @@ async fn write_btree_index(
     fragment_ids: Option<Vec<u32>>,
     range_id: Option<u32>,
 ) -> Result<Vec<IndexFile>> {
+    crate::resources::admission::check_unscoped_index_build("btree build")?;
     let batch_size_usize = checked_batch_size(batch_size).map_err(Error::invalid_input)?;
     // Create `partition_id` for distributed index building.
     // This ID serves as a high-level mask (first 32 bits of a u64) to ensure
@@ -3439,8 +3475,8 @@ fn is_missing_lookup_error(err: &Error) -> bool {
             err,
             Error::IO { source, .. }
                 if source
-                    .downcast_ref::<ObjectStoreError>()
-                    .map(|os_err| matches!(os_err, ObjectStoreError::NotFound { .. }))
+                    .downcast_ref::<StorageError>()
+                    .map(|os_err| matches!(os_err, StorageError::NotFound { .. }))
                     .unwrap_or(false)
         )
 }
@@ -4031,6 +4067,7 @@ impl BasicTrainer for BTreeIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("btree trainer")?;
         let request = request
             .as_any()
             .downcast_ref::<BTreeTrainingRequest>()
@@ -4266,7 +4303,7 @@ mod tests {
         sync::Arc,
     };
 
-    use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt64Type};
+    use arrow::datatypes::{Float32Type, Float64Type, Int32Type, UInt32Type, UInt64Type};
     use arrow_array::{
         Array, ArrayRef, FixedSizeListArray, Float64Array, Int8DictionaryArray, Int32Array,
         Int64Array, StringArray, UInt64Array, cast::AsArray, new_empty_array, new_null_array,
@@ -4288,8 +4325,8 @@ mod tests {
     use lance_core::utils::tracing::TRACE_IO_EVENTS;
     use lance_datafusion_exec::{chunker::break_stream, datagen::DatafusionDatagenExt};
     use lance_datagen::{ArrayGeneratorExt, BatchCount, RowCount, array, gen_batch};
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_select::{RowAddrTreeMap, RowSetOps};
     use roaring::RoaringTreemap;
     use tracing::subscriber::NoSubscriber;
@@ -4367,7 +4404,7 @@ mod tests {
     async fn test_btree_load_rejects_zero_batch_size_metadata() {
         let tmpdir = TempObjDir::default();
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.as_ref().clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -4402,7 +4439,7 @@ mod tests {
             .into_df_stream(RowCount::from(3), BatchCount::from(1));
         let tmpdir = TempObjDir::default();
         let store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.as_ref().clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -4471,7 +4508,7 @@ mod tests {
         };
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4502,7 +4539,7 @@ mod tests {
     async fn test_null_ids() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4528,7 +4565,7 @@ mod tests {
 
         let remap_dir = TempObjDir::default();
         let remap_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remap_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4567,7 +4604,7 @@ mod tests {
     async fn test_nan_ordering() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4620,7 +4657,7 @@ mod tests {
     async fn test_contains_keys_matches_search() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4722,7 +4759,7 @@ mod tests {
     ) -> (TempObjDir, Arc<LanceIndexStore>) {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4828,35 +4865,33 @@ mod tests {
         assert!(lookup_pairs(index.as_ref(), null_keys).await.is_empty());
     }
 
-    #[test]
-    fn test_sparse_lookup_skips_unrequested_page_values() {
-        let batch = record_batch!(
-            ("values", UInt64, (0..4096).collect::<Vec<_>>()),
-            ("ids", UInt64, (0..4096).rev().collect::<Vec<_>>())
-        )
-        .unwrap();
-        let page = FlatIndex::try_new(batch).unwrap();
-        let keys = LookupKeys::try_new(Arc::new(UInt64Array::from(vec![
-            Some(3000),
-            None,
-            Some(17),
-            Some(3000),
-            Some(5000),
-        ])))
-        .unwrap();
-        let metrics = crate::metrics::LocalMetricsCollector::default();
-        let mut matches = keys
-            .match_page(&page, None, &metrics)
-            .unwrap()
-            .collect::<Vec<_>>();
+    #[rstest::rstest]
+    #[case::u64(DataType::UInt64)]
+    #[case::utf8(DataType::Utf8)]
+    #[tokio::test]
+    async fn test_sparse_lookup_skips_unrequested_page_values(#[case] data_type: DataType) {
+        let values = UInt64Array::from_iter_values(0..4096);
+        let values = arrow::compute::cast(&values, &data_type).unwrap();
+        let ids = (0..4096).rev().collect::<Vec<_>>();
+        let (_tmpdir, index) =
+            train_lookup_index(&values, &ids, &LanceCache::no_cache(), true).await;
+        let keys = UInt64Array::from(vec![Some(3000), None, Some(17), Some(3000), Some(5000)]);
+        let keys = arrow::compute::cast(&keys, &data_type).unwrap();
+        let metrics = LocalMetricsCollector::default();
+        let mut batches = index.lookup(keys, &metrics).unwrap();
+        let mut matches = Vec::new();
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            let keys = batch.column(0).as_primitive::<UInt32Type>();
+            let rows = batch.column(1).as_primitive::<UInt64Type>();
+            matches.extend((0..batch.num_rows()).map(|i| (keys.value(i), rows.value(i))));
+        }
         matches.sort_unstable();
         assert_eq!(matches, vec![(0, 1095), (2, 4078), (3, 1095)]);
-        assert!(
-            metrics
-                .comparisons
-                .load(std::sync::atomic::Ordering::Relaxed)
-                < 100
-        );
+        let comparisons = metrics
+            .comparisons
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // Even one full 64-row page scan would exceed this budget.
+        assert!((1..64).contains(&comparisons), "{comparisons} comparisons");
     }
 
     #[rstest::rstest]
@@ -5020,7 +5055,7 @@ mod tests {
     async fn test_lookup_rejects_mismatched_key_type() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5052,7 +5087,7 @@ mod tests {
         // single-page read, not a batched one.
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5103,7 +5138,7 @@ mod tests {
     async fn test_page_cache() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5142,7 +5177,7 @@ mod tests {
     async fn test_page_cache_hit_miss_counts() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5188,9 +5223,9 @@ mod tests {
     #[tokio::test]
     async fn test_range_query_coalesces_page_reads() {
         let tmpdir = TempObjDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let test_store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5220,7 +5255,7 @@ mod tests {
             .unwrap();
 
         // Ignore the I/O that loading the index itself did.
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
 
         let query = SargableQuery::Range(
             std::ops::Bound::Included(ScalarValue::Float32(Some(0.0))),
@@ -5240,7 +5275,7 @@ mod tests {
         );
         // The pages are consecutive, so they should coalesce into a handful of
         // requests rather than one per page.
-        let read_iops = object_store.io_stats_snapshot().read_iops;
+        let read_iops = storage.io_stats_snapshot().read_iops;
         assert!(
             read_iops < parts_loaded / 4,
             "expected {parts_loaded} pages to coalesce, but took {read_iops} reads"
@@ -5250,9 +5285,9 @@ mod tests {
     #[tokio::test]
     async fn test_wide_range_query_prefetches_in_bounded_chunks() {
         let tmpdir = TempObjDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let test_store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5284,7 +5319,7 @@ mod tests {
             .unwrap();
 
         // Ignore the I/O that loading the index itself did.
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
 
         let query = SargableQuery::Range(
             std::ops::Bound::Included(ScalarValue::Float32(Some(0.0))),
@@ -5323,7 +5358,7 @@ mod tests {
         // per chunk: a single request for the whole range would mean the
         // missing set was handed to the reader all at once, unbounded,
         // instead of PAGE_PREFETCH_CHUNK_SIZE pages at a time.
-        let read_iops = object_store.io_stats_snapshot().read_iops;
+        let read_iops = storage.io_stats_snapshot().read_iops;
         assert!(
             read_iops >= expected_chunks,
             "expected at least one request per prefetch chunk ({expected_chunks} chunks), but \
@@ -5345,9 +5380,9 @@ mod tests {
         // own and a wide search costs *more* I/O than reading pages one at a
         // time would.
         let tmpdir = TempObjDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let test_store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5376,7 +5411,7 @@ mod tests {
             .unwrap();
 
         // Ignore the I/O that loading the index itself did.
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
 
         let query = SargableQuery::Range(
             std::ops::Bound::Included(ScalarValue::Float32(Some(0.0))),
@@ -5412,7 +5447,7 @@ mod tests {
             "prefetched pages must be searched directly, not re-read one at a time \
              because the cache couldn't retain them"
         );
-        let read_iops = object_store.io_stats_snapshot().read_iops;
+        let read_iops = storage.io_stats_snapshot().read_iops;
         assert!(
             read_iops < parts_loaded / 4,
             "expected {parts_loaded} pages to still coalesce per chunk even with no index \
@@ -5425,7 +5460,7 @@ mod tests {
     async fn test_batched_page_read_matches_individual_reads() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5474,7 +5509,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5608,7 +5643,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5668,7 +5703,7 @@ mod tests {
     async fn train_dictionary_btree(values: ArrayRef) -> (TempObjDir, Arc<BTreeIndex>) {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5792,14 +5827,14 @@ mod tests {
         // Setup stores for both indexes
         let full_tmpdir = TempObjDir::default();
         let full_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             full_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
 
         let fragment_tmpdir = TempObjDir::default();
         let fragment_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             fragment_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6010,14 +6045,14 @@ mod tests {
         // Setup stores for both indexes
         let full_tmpdir = TempObjDir::default();
         let full_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             full_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
 
         let fragment_tmpdir = TempObjDir::default();
         let fragment_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             fragment_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6461,7 +6496,7 @@ mod tests {
         // Create a test store
         let tmpdir = TempObjDir::default();
         let test_store: Arc<dyn crate::scalar::IndexStore> = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6527,7 +6562,7 @@ mod tests {
     #[tokio::test]
     async fn test_btree_null_handling_in_queries() {
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6638,14 +6673,14 @@ mod tests {
         // Setup stores for both indexes
         let full_tmpdir = TempObjDir::default();
         let full_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             full_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
 
         let range_tmpdir = TempObjDir::default();
         let range_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             range_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6944,7 +6979,7 @@ mod tests {
 
         let remap_dir = TempObjDir::default();
         let remap_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remap_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6993,14 +7028,14 @@ mod tests {
         // Setup stores for both indexes
         let old_tmpdir = TempObjDir::default();
         let old_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             old_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
 
         let new_tmpdir = TempObjDir::default();
         let new_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7144,14 +7179,14 @@ mod tests {
     async fn test_update_with_exact_row_id_filter() {
         let old_tmpdir = TempObjDir::default();
         let old_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             old_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
 
         let new_tmpdir = TempObjDir::default();
         let new_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             new_tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7234,7 +7269,7 @@ mod tests {
     async fn test_btree_remap_big_deletions() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7276,7 +7311,7 @@ mod tests {
 
         let remap_dir = TempObjDir::default();
         let remap_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             remap_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7347,7 +7382,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7457,7 +7492,7 @@ mod tests {
     #[tokio::test]
     async fn test_search_without_null_tracking_on_mixed_page() {
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7561,7 +7596,7 @@ mod tests {
             Box::pin(RecordBatchStreamAdapter::new(schema, stream)) as SendableRecordBatchStream;
 
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -8640,7 +8675,7 @@ mod tests {
         let stream = break_stream(stream, 2).map_err(DataFusionError::from);
         let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             Path::default(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -8800,7 +8835,7 @@ mod tests {
     async fn test_btree_index_state_reconstruct_and_plugin_cache() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -8874,7 +8909,7 @@ mod tests {
     async fn test_load_index_derives_domain_from_passed_in_version() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -8981,7 +9016,7 @@ mod tests {
 
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9114,7 +9149,7 @@ mod tests {
 
         let train_dir = TempObjDir::default();
         let train_store = LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             train_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -9140,7 +9175,7 @@ mod tests {
         // `values` and `ids`, keeping the lookup file as trained.
         let page_dir = TempObjDir::default();
         let page_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             page_dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9220,7 +9255,7 @@ mod tests {
         // `ranges_to_files = Some` path end-to-end through serialize/deserialize/reconstruct.
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9379,7 +9414,7 @@ mod tests {
         // Plain index: 8 pages, last one short.
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9391,7 +9426,7 @@ mod tests {
         // the short pages in the middle (page 2) and at the end (page 4).
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9463,10 +9498,10 @@ mod tests {
     async fn test_whole_index_reads_are_sequential() {
         let page_size = 64u64;
         let num_pages = 50u64;
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9479,11 +9514,11 @@ mod tests {
 
         // Baseline: the per-page path costs at least one request per page.
         let reader = store.open_index_file(BTREE_PAGES_NAME).await.unwrap();
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         for page_idx in 0..num_pages {
             reader.read_record_batch(page_idx, page_size).await.unwrap();
         }
-        let per_page_iops = object_store.io_stats_incremental().read_iops;
+        let per_page_iops = storage.io_stats_incremental().read_iops;
         assert!(
             per_page_iops >= num_pages,
             "expected >= {} requests for per-page reads, got {}",
@@ -9493,9 +9528,9 @@ mod tests {
 
         let budget = num_pages / 4;
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         index.prewarm().await.unwrap();
-        let prewarm_iops = object_store.io_stats_incremental().read_iops;
+        let prewarm_iops = storage.io_stats_incremental().read_iops;
         assert!(
             prewarm_iops < budget,
             "prewarm issued {} requests for {} pages (per-page path: {})",
@@ -9515,10 +9550,10 @@ mod tests {
             );
         }
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let frags = index.calculate_included_frags().await.unwrap();
         assert_eq!(frags.len(), 1);
-        let frags_iops = object_store.io_stats_incremental().read_iops;
+        let frags_iops = storage.io_stats_incremental().read_iops;
         assert!(
             frags_iops < budget,
             "calculate_included_frags issued {} requests for {} pages",
@@ -9526,7 +9561,7 @@ mod tests {
             num_pages
         );
 
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let batches: Vec<RecordBatch> = index
             .data_stream(None)
             .await
@@ -9534,7 +9569,7 @@ mod tests {
             .try_collect()
             .await
             .unwrap();
-        let data_stream_iops = object_store.io_stats_incremental().read_iops;
+        let data_stream_iops = storage.io_stats_incremental().read_iops;
         assert_eq!(batches.len() as u64, num_pages);
         assert!(
             data_stream_iops < budget,
@@ -9551,7 +9586,7 @@ mod tests {
         let num_pages = 4;
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -9691,7 +9726,7 @@ mod tests {
 
     fn local_store(dir: &TempObjDir) -> Arc<LanceIndexStore> {
         Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             dir.as_ref().clone(),
             Arc::new(LanceCache::no_cache()),
         ))
@@ -9784,7 +9819,7 @@ mod tests {
     async fn test_btree_index_state_reconstruct_reuses_cached_lookup() {
         let tmpdir = TempObjDir::default();
         let test_store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));

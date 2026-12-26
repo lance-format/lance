@@ -497,6 +497,7 @@ impl ScalarIndex for JsonIndex {
         mapping: &RowAddrRemap,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON remap")?;
         let target_created = self.target_index.remap(mapping, dest_store).await?;
         self.wrap_target(target_created)
     }
@@ -506,6 +507,7 @@ impl ScalarIndex for JsonIndex {
         translator: &RowAddrTranslator,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON remap")?;
         let target_created = self
             .target_index
             .remap_streaming(translator, dest_store)
@@ -519,6 +521,7 @@ impl ScalarIndex for JsonIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("JSON update")?;
         let new_data = self.prepare_update_data(new_data).await?;
         let target_created = self
             .target_index
@@ -1740,6 +1743,7 @@ impl BasicTrainer for JsonIndexPlugin {
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("json trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<JsonTrainingRequest>()
             .unwrap();
@@ -2493,7 +2497,7 @@ mod tests {
     use lance_core::cache::LanceCache;
     use lance_core::utils::tempfile::TempObjDir;
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use std::ops::Bound;
     use std::sync::{
@@ -3021,7 +3025,7 @@ mod tests {
     async fn test_json_lookup_forwards_to_target(#[case] results_are_row_addresses: bool) {
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -3801,11 +3805,11 @@ mod tests {
     fn local_json_index_store() -> (Arc<dyn IndexStore>, lance_core::utils::tempfile::TempObjDir) {
         use crate::scalar::lance_format::LanceIndexStore;
         use lance_core::utils::tempfile::TempObjDir;
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             tmpdir.clone(),
             Arc::new(LanceCache::no_cache()),
         )) as Arc<dyn IndexStore>;

@@ -11,7 +11,7 @@ use lance_encoding::{
     encoder::{BatchEncoder, EncodedBatch},
 };
 use lance_io::storage::Path;
-use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
+use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
 
 use crate::{
     format::{MAGIC, pbfile},
@@ -24,7 +24,7 @@ use crate::{
     },
 };
 
-use super::encoding_strategy;
+use super::{compose_encoding_strategy, compression, encoding_strategy};
 
 /// A writer for the Lance v2.2 file grammar.
 ///
@@ -83,11 +83,28 @@ impl Writer {
         }
     }
 
+    pub(crate) fn try_new_with_resources(
+        object_writer: Box<dyn ObjectWriter>,
+        schema: Schema,
+        options: FileWriterOptions,
+        resources: Arc<dyn lance_io::spill::SpillResources>,
+        scratch: Option<Arc<dyn lance_io::spill::SpillStore>>,
+    ) -> Result<Self> {
+        let mut writer = Self::new_lazy(object_writer, options);
+        writer.sink.set_resources(resources, scratch);
+        writer.initialize(schema)?;
+        Ok(writer)
+    }
+
     fn initialize(&mut self, schema: Schema) -> Result<()> {
         self.encoding.validate_options()?;
         let encoding_options = self.encoding.encoding_options(&schema);
         schema.validate()?;
-        let strategy = encoding_strategy(self.compression.clone());
+        let strategy = if self.sink.has_resources() {
+            compose_encoding_strategy(compression::Strategy::bounded())
+        } else {
+            encoding_strategy(self.compression.clone())
+        };
         let encoder = BatchEncoder::try_new(&schema, strategy.as_ref(), &encoding_options)?;
         self.encoding.initialize(schema, encoder, &mut self.sink);
         Ok(())
@@ -101,8 +118,8 @@ impl Writer {
     }
 
     /// Spill page metadata to a sidecar file instead of retaining it in memory.
-    pub fn with_page_metadata_spill(mut self, object_store: Arc<ObjectStore>, path: Path) -> Self {
-        self.sink.with_page_metadata_spill(object_store, path);
+    pub fn with_page_metadata_spill(mut self, storage: Arc<Storage>, path: Path) -> Self {
+        self.sink.with_page_metadata_spill(storage, path);
         self
     }
 

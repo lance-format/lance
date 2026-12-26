@@ -9,19 +9,19 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::Error;
 
 use super::{ConditionalGetSupport, GetRequest};
-use crate::object_store::hf_throttle::is_storage_huggingface_rate_limited;
-use crate::object_store::{SnapshotGet, strong_etag};
+use crate::storage::hf_throttle::is_storage_huggingface_rate_limited;
 use crate::storage::{
     Error as StorageError, GetOptions, GetResult, GetResultPayload, ObjectMeta, Path,
     Result as StorageResult, StorageBackend,
 };
+use crate::storage::{SnapshotGet, strong_etag};
 use crate::traits::ByteStream;
 
 // One budget bounds the entire download, including requests to reopen a failed body.
 async fn request_with_retry(request: &GetRequest, retries: &mut usize) -> StorageResult<GetResult> {
     loop {
         match request
-            .object_store
+            .storage
             .get_opts(&request.path, request.options.clone())
             .await
         {
@@ -101,12 +101,12 @@ async fn collect_stream_bytes(
 }
 
 pub async fn read_with_meta(
-    object_store: Arc<dyn StorageBackend>,
+    storage: Arc<dyn StorageBackend>,
     path: &Path,
     options: GetOptions,
     retries: usize,
 ) -> StorageResult<(Bytes, ObjectMeta)> {
-    let (meta, range, body) = read_stream_with_meta(object_store, path, options, retries).await?;
+    let (meta, range, body) = read_stream_with_meta(storage, path, options, retries).await?;
     let bytes = collect_stream_bytes(body, Some(range.end - range.start))
         .await
         .map_err(|error| match error {
@@ -117,13 +117,13 @@ pub async fn read_with_meta(
 }
 
 pub async fn read_stream_with_meta(
-    object_store: Arc<dyn StorageBackend>,
+    storage: Arc<dyn StorageBackend>,
     path: &Path,
     options: GetOptions,
     retries: usize,
 ) -> StorageResult<(ObjectMeta, Range<u64>, ByteStream)> {
     let request = GetRequest {
-        object_store,
+        storage,
         path: path.clone(),
         options,
     };
@@ -402,9 +402,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::object_store::{
-        ObjectStore, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
-    };
+    use crate::storage::{Storage, StorageOptionsAccessor, StorageParams, StorageRegistry};
 
     const DATA: &str = "abcdefghijklmnop";
     const UNAVAILABLE: &str =
@@ -492,7 +490,7 @@ mod tests {
         server: &PartialBodyServer,
         client_retries: usize,
         retries: usize,
-    ) -> Arc<ObjectStore> {
+    ) -> Arc<Storage> {
         let options = HashMap::from([
             ("use_opendal".into(), "true".into()),
             ("endpoint".into(), server.endpoint.clone()),
@@ -502,13 +500,13 @@ mod tests {
             ("client_max_retries".into(), client_retries.to_string()),
             ("download_retry_count".into(), retries.to_string()),
         ]);
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
             ..Default::default()
         };
-        ObjectStoreRegistry::default()
+        StorageRegistry::default()
             .new_store(Url::parse("gs://test-bucket").unwrap(), &params)
             .await
             .unwrap()
@@ -699,13 +697,13 @@ mod tests {
             ("download_retry_count".into(), "1".into()),
             ("download_mode".into(), "http".into()),
         ]);
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
             ..Default::default()
         };
-        let store = crate::object_store::providers::huggingface::HuggingfaceStoreProvider
+        let store = crate::storage::providers::huggingface::HuggingfaceStoreProvider
             .new_store_with_test_endpoint(
                 Url::parse("hf://datasets/acme/repo").unwrap(),
                 &params,
@@ -738,7 +736,7 @@ mod tests {
         let range = if is_range { 3..13 } else { 0..16 };
         let server =
             PartialBodyServer::start(vec![response(range.clone(), true, "original")], 0).await;
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([
                     ("client_max_retries".into(), "0".into()),
@@ -748,7 +746,7 @@ mod tests {
             ))),
             ..Default::default()
         };
-        let store = crate::object_store::providers::huggingface::HuggingfaceStoreProvider
+        let store = crate::storage::providers::huggingface::HuggingfaceStoreProvider
             .new_store_with_test_endpoint(
                 Url::parse("hf://datasets/acme/repo").unwrap(),
                 &params,

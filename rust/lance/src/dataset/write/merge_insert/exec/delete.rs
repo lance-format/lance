@@ -56,6 +56,7 @@ pub struct DeleteOnlyMergeInsertExec {
     metrics: ExecutionPlanMetricsSet,
     output: Arc<Mutex<Option<MergeInsertOutput>>>,
     source_skipped_duplicates: Arc<AtomicU64>,
+    deletion_write_options: Option<DeletionWriteOptions>,
 }
 
 impl DeleteOnlyMergeInsertExec {
@@ -81,7 +82,16 @@ impl DeleteOnlyMergeInsertExec {
             metrics: ExecutionPlanMetricsSet::new(),
             output: Arc::new(Mutex::new(None)),
             source_skipped_duplicates,
+            deletion_write_options: None,
         })
+    }
+
+    pub(in crate::dataset::write::merge_insert) fn with_deletion_write_options(
+        mut self,
+        options: DeletionWriteOptions,
+    ) -> Self {
+        self.deletion_write_options = Some(options);
+        self
     }
 
     /// Takes the physical execution output if the execution has completed.
@@ -181,6 +191,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             metrics: self.metrics.clone(),
             output: self.output.clone(),
             source_skipped_duplicates: self.source_skipped_duplicates.clone(),
+            deletion_write_options: self.deletion_write_options.clone(),
         }))
     }
 
@@ -221,6 +232,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
         let source_dedupe_behavior = self.params.source_dedupe_behavior;
         let on_columns = self.params.on.clone();
         let source_skipped_duplicates = self.source_skipped_duplicates.clone();
+        let deletion_write_options = self.deletion_write_options.clone();
 
         let result_stream = futures::stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
@@ -241,7 +253,9 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
             let deletions = write_deletions(
                 dataset.table_view(),
                 &delete_row_addrs,
-                &DeletionWriteOptions::default(),
+                deletion_write_options
+                    .as_ref()
+                    .unwrap_or(&DeletionWriteOptions::default()),
             )
             .await
             .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
@@ -277,6 +291,7 @@ impl ExecutionPlan for DeleteOnlyMergeInsertExec {
                     affected_rows: Some(RowAddrTreeMap::from(delete_row_addrs)),
                 },
                 inserted_rows_filter,
+                condition_target_columns: Vec::new(),
                 target_bases_info: None,
                 created_blob_payloads: None,
                 stats,

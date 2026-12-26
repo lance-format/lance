@@ -1249,7 +1249,7 @@ mod tests {
         #[case] message: &str,
     ) -> Result<()> {
         let dataset = dataset_from_batch(record_batch!(("id", Int32, [1])).unwrap()).await;
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let options = SplitOptions {
             max_rows: Some(2),
             max_bytes: Some(3),
@@ -1345,7 +1345,7 @@ mod tests {
         );
         // A token search would need to verify historical coverage.
         scan.filter("contains_tokens(s, 'word')")?;
-        let store = fixture.dataset.object_store(None).await?;
+        let store = fixture.dataset.storage(None).await?;
         store.io_stats_incremental();
         assert_eq!(scan.plan_splits_by_index(&options, &policy).await?.len(), 2);
         assert_eq!(store.io_stats_incremental().read_iops, 0);
@@ -1359,7 +1359,7 @@ mod tests {
         let version = fixture.dataset.version().version;
         fixture.append_new_data().await?;
         let dataset = Dataset::open(fixture.dataset.uri()).await?;
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let policy = IndexSplitPolicy::default()
             .with_indexed_max_fragments(2)
             .with_unindexed_max_fragments(3);
@@ -3643,6 +3643,9 @@ mod tests {
     #[case::respect_null_strings(vec![], string_agg(lit("x"), lit(",")).order_by(vec![col("id").sort(true, false)]).null_treatment(NullTreatment::RespectNulls).build().unwrap(), "cannot respect nulls")]
     #[case::distinct_variance(vec![], datafusion::functions_aggregate::variance::var_sample(col("id")).distinct().build().unwrap(), "do not support DISTINCT or ORDER BY")]
     #[case::ordered_stddev(vec![], datafusion::functions_aggregate::stddev::stddev(col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT or ORDER BY")]
+    #[case::grouped_correlation(vec![col("id")], datafusion::functions_aggregate::correlation::corr(col("id"), col("id")), "CORR is only supported without GROUP BY")]
+    #[case::distinct_correlation(vec![], datafusion::functions_aggregate::correlation::corr(col("id"), col("id")).distinct().build().unwrap(), "do not support DISTINCT or ORDER BY")]
+    #[case::ordered_covariance(vec![], datafusion::functions_aggregate::covariance::covar_pop(col("id"), col("id")).order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT or ORDER BY")]
     #[case::unordered_first(vec![], first_value(col("id"), vec![]), "require ORDER BY")]
     #[case::unordered_last(vec![], last_value(col("id"), vec![]), "require ORDER BY")]
     #[case::distinct_first(vec![], first_value_udaf().call(vec![col("id")]).distinct().order_by(vec![col("id").sort(true, false)]).build().unwrap(), "do not support DISTINCT")]
@@ -3820,12 +3823,12 @@ mod tests {
             }
             scanner.plan_splits(&options).await
         };
-        let object_store = dataset.object_store(None).await.unwrap();
-        object_store.io_stats_incremental();
+        let storage = dataset.storage(None).await.unwrap();
+        storage.io_stats_incremental();
         let narrow = plan(&dataset, &["id"], None).await.unwrap();
         let wide = plan(&dataset, &["id", "wide"], None).await.unwrap();
         // Without a filter to prune with, planning reads only the manifest.
-        assert_eq!(object_store.io_stats_incremental().read_iops, 0);
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
         let policy = IndexSplitPolicy::default().with_unindexed_max_bytes(max_bytes.unwrap());
         let mut hidden = dataset.scan();
         hidden
@@ -3848,7 +3851,7 @@ mod tests {
         );
 
         // Aggregate input columns replace the output projection for sizing.
-        object_store.io_stats_incremental();
+        storage.io_stats_incremental();
         let mut aggregate = dataset.scan();
         aggregate
             .aggregate(AggregateExpr::builder().sum("id").build())
@@ -3915,7 +3918,7 @@ mod tests {
                 .splits(),
             wide
         );
-        assert_eq!(object_store.io_stats_incremental().read_iops, 0);
+        assert_eq!(storage.io_stats_incremental().read_iops, 0);
 
         dataset
             .create_index(
@@ -4014,9 +4017,8 @@ mod tests {
         let mut dataset = pruned_fragments().await;
         let mut manifest = dataset.manifest.as_ref().clone();
         Arc::make_mut(&mut manifest.fragments)[2].id = 1;
-        dataset.table_state.fragment_bitmap =
-            Arc::new(manifest.fragments.iter().map(|f| f.id as u32).collect());
-        dataset.manifest = Arc::new(manifest);
+        let location = dataset.manifest_location().clone();
+        dataset.set_manifest(Arc::new(manifest), location);
         let err = dataset
             .scan()
             .plan_splits(&SplitOptions::default())

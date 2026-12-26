@@ -15,6 +15,7 @@ use arrow_array::{
     Array, ArrayRef, RecordBatch, RecordBatchIterator, RecordBatchOptions, StructArray,
 };
 use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::r#struct::StructArrayExt;
 use lance_core::datatypes::Schema;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
@@ -160,6 +161,15 @@ pub fn pk_bloom_filter_bytes() -> usize {
             .map(|f| f.estimated_memory_size())
             .unwrap_or(0)
     })
+}
+
+/// Give `batch` the form in which the memtable stores it.
+///
+/// Dictionary entries that no key addresses are dropped. A caller's batch can hold some,
+/// and so can a WAL entry, and arrow panics when a read of the memtable rebuilds the rows
+/// of a dictionary with more entries than its keys address.
+fn normalize_batch(batch: RecordBatch) -> Result<RecordBatch> {
+    push_struct_nulls_down(trim_batch_dictionaries(batch))
 }
 
 /// Make every child of a null struct null too, at any struct depth.
@@ -476,7 +486,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
-        let batch = push_struct_nulls_down(batch)?;
+        let batch = normalize_batch(batch)?;
         let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Row offset is the current row count (before adding this batch)
@@ -527,7 +537,7 @@ impl MemTable {
         if num_rows == 0 {
             return Err(Error::invalid_input("Cannot insert empty batch"));
         }
-        let batch = push_struct_nulls_down(batch)?;
+        let batch = normalize_batch(batch)?;
         let reservation = self.reserve_dictionary_values(std::slice::from_ref(&batch))?;
 
         // Update bloom filter with primary keys
@@ -567,7 +577,14 @@ impl MemTable {
             return Ok(vec![]);
         }
 
-        // Validate all batches upfront
+        let batches = self.normalize_batches(batches)?;
+        self.insert_normalized_batches_only(batches)
+    }
+
+    /// Validate `batches` against this MemTable's schema and non-empty rule,
+    /// then normalize dictionaries and struct nulls into the exact form
+    /// [`Self::insert_normalized_batches_only`] stores.
+    pub(crate) fn normalize_batches(&self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
         for (i, batch) in batches.iter().enumerate() {
             if batch.schema() != self.schema {
                 return Err(Error::invalid_input(format!(
@@ -579,10 +596,18 @@ impl MemTable {
                 return Err(Error::invalid_input(format!("Batch {} is empty", i)));
             }
         }
-        let batches = batches
-            .into_iter()
-            .map(push_struct_nulls_down)
-            .collect::<Result<Vec<_>>>()?;
+        batches.into_iter().map(normalize_batch).collect()
+    }
+
+    /// Append batches already validated and normalized by
+    /// [`Self::normalize_batches`] without updating indexes.
+    pub(crate) fn insert_normalized_batches_only(
+        &mut self,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Vec<(usize, u64, usize)>> {
+        if batches.is_empty() {
+            return Ok(vec![]);
+        }
         let reservation = self.reserve_dictionary_values(&batches)?;
 
         // Update bloom filter for all batches

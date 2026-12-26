@@ -191,11 +191,11 @@ impl DataFileTarget {
     /// ```
     pub async fn finish(&self, dataset: &Table) -> Result<()> {
         let data_dir = dataset.view().data_file_dir_for_base(self.base_id)?;
-        let store = dataset.object_store(self.base_id).await?;
+        let store = dataset.storage(self.base_id).await?;
         if let Err(error) = store.remove_dir_all(self.parts_dir(&data_dir)).await
-            && !error.is_not_found()
+            && !matches!(error, lance_io::storage::Error::NotFound { .. })
         {
-            return Err(error);
+            return Err(error.into());
         }
         Ok(())
     }
@@ -221,18 +221,18 @@ impl DataFileTarget {
     pub async fn cleanup(&self, dataset: &Table) -> Result<()> {
         self.finish(dataset).await?;
         let data_dir = dataset.view().data_file_dir_for_base(self.base_id)?;
-        let store = dataset.object_store(self.base_id).await?;
+        let store = dataset.storage(self.base_id).await?;
         if let Err(error) = store.delete(&self.object_path(&data_dir)).await
-            && !error.is_not_found()
+            && !matches!(error, lance_io::storage::Error::NotFound { .. })
         {
-            return Err(error);
+            return Err(error.into());
         }
         if let Err(error) = store
             .remove_dir_all(data_dir.join(self.data_file_key()))
             .await
-            && !error.is_not_found()
+            && !matches!(error, lance_io::storage::Error::NotFound { .. })
         {
-            return Err(error);
+            return Err(error.into());
         }
         Ok(())
     }

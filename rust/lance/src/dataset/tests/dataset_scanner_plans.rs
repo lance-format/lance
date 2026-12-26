@@ -161,7 +161,7 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
 
     // Baseline: materializing the column costs at least its payload.
     let dataset = Dataset::open(&test_dir).await.unwrap();
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     let full = dataset
         .scan()
         .project(&["cells"])
@@ -172,7 +172,7 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
     assert_eq!(full.num_rows(), num_rows);
     let full_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .io_stats_incremental()
         .read_bytes;
     assert!(full_bytes >= data_bytes, "{full_bytes} < {data_bytes}");
@@ -183,11 +183,11 @@ async fn test_null_filter_on_wide_nested_column_reads_narrow_leaf() {
         scan.project(&["id"]).unwrap().filter(filter).unwrap();
         let plan = scan.explain_plan(true).await.unwrap();
         assert!(plan.contains("projection=[id, cells.item.idx]"), "{plan}");
-        dataset.table_state.object_store.io_stats_incremental();
+        dataset.table_state.storage.io_stats_incremental();
         let batch = scan.try_into_batch().await.unwrap();
         let read_bytes = dataset
             .table_state
-            .object_store
+            .storage
             .io_stats_incremental()
             .read_bytes;
         assert_eq!(batch.schema().fields().len(), 1, "{:?}", batch.schema());
@@ -682,17 +682,9 @@ async fn test_late_materialization(
         .unwrap();
 
     // First run a full scan to get a baseline
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     dataset.scan().try_into_batch().await.unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     let full_scan_bytes = io_stats.read_bytes;
 
     // Next do a scan without pushdown, we should still see a benefit from late materialization
@@ -704,11 +696,7 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
     let filtered_scan_bytes = io_stats.read_bytes;
 
@@ -722,11 +710,7 @@ async fn test_late_materialization(
             .try_into_batch()
             .await
             .unwrap();
-        let io_stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_lt!(io_stats, read_bytes, filtered_scan_bytes);
     }
 
@@ -740,11 +724,7 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
     let index_scan_bytes = io_stats.read_bytes;
 
@@ -757,12 +737,142 @@ async fn test_late_materialization(
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, index_scan_bytes);
+}
+
+/// An index lookup must not read a wide column for every row of the fragments the
+/// index does not cover yet, only for the rows that match. With stable row ids the
+/// follow-up take keys on the physical address, so it does not load row-id sequences.
+#[rstest]
+#[tokio::test]
+async fn test_index_lookup_late_materializes_unindexed_fragments(
+    #[values(false, true)] stable_row_ids: bool,
+) {
+    use lance_io::assert_io_lt;
+
+    const VALUE_LEN: u64 = 64 * 1024;
+    // Even keys only, so an odd key inside a fragment's range is absent.
+    let fragment = |first_key: i64| {
+        gen_batch()
+            .col("key", array::step_custom::<Int64Type>(first_key, 2))
+            .col("n", array::step::<Int64Type>())
+            .col(
+                "blob",
+                array::rand_fixedbin(ByteCount::from(VALUE_LEN), true),
+            )
+            .into_reader_rows(RowCount::from(64), BatchCount::from(1))
+    };
+    let params = WriteParams {
+        enable_stable_row_ids: stable_row_ids,
+        ..Default::default()
+    };
+    let mut dataset = Dataset::write(fragment(0), "memory://late-unindexed", Some(params))
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["key"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let indexed = dataset.get_fragments()[0].metadata().clone();
+    // Two fragments the index does not cover.
+    for first_key in [2_000, 4_000] {
+        dataset.append(fragment(first_key), None).await.unwrap();
+    }
+
+    let scan = |filter: &'static str, columns: &'static [&'static str], style| {
+        let mut scan = dataset.scan();
+        scan.project(columns)
+            .unwrap()
+            .filter(filter)
+            .unwrap()
+            .materialization_style(style);
+        scan
+    };
+    for (filter, matches) in [
+        // Inside the uncovered fragments' key ranges, but absent.
+        ("key IN (2001, 2003, 4001, 4003)", 0),
+        // Matches in both the indexed and the uncovered fragments.
+        ("key IN (6, 2006, 4020, 4021)", 3),
+        ("key = 4020", 1),
+    ] {
+        let heuristic = scan(filter, &["key", "blob"], MaterializationStyle::Heuristic);
+        let plan = heuristic.explain_plan(false).await.unwrap();
+        assert!(plan.contains("source=stream(_rowaddr)"), "{filter}: {plan}");
+        dataset.table_state.storage.as_ref().io_stats_incremental();
+        let batch = heuristic.try_into_batch().await.unwrap();
+        let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
+        assert_eq!(batch.num_rows(), matches, "{filter}");
+        assert_io_lt!(
+            io_stats,
+            read_bytes,
+            (matches as u64 + 2) * VALUE_LEN * 2,
+            "{filter}"
+        );
+        let early = scan(filter, &["key", "blob"], MaterializationStyle::AllEarly)
+            .try_into_batch()
+            .await
+            .unwrap();
+        // Same rows in the same order as the one-pass read.
+        assert_eq!(batch, early, "{filter}");
+    }
+
+    // A projection without the filter column, and one asking for `_rowid`.
+    let filter = "key IN (6, 2006, 4020, 4021)";
+    let blobs = scan(filter, &["blob"], MaterializationStyle::Heuristic)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(blobs.schema().fields().len(), 1);
+    assert_eq!(blobs.num_rows(), 3);
+    let with_row_id = |style| {
+        let mut scan = scan(filter, &["key", "blob"], style);
+        scan.with_row_id();
+        scan
+    };
+    let heuristic = with_row_id(MaterializationStyle::Heuristic);
+    let plan = heuristic.explain_plan(false).await.unwrap();
+    assert!(plan.contains("source=stream(_rowaddr)"), "{plan}");
+    let batch = heuristic.try_into_batch().await.unwrap();
+    assert_eq!(batch.num_rows(), 3);
+    assert!(batch.column_by_name(ROW_ADDR).is_none());
+    let early = with_row_id(MaterializationStyle::AllEarly);
+    let plan = early.explain_plan(false).await.unwrap();
+    assert!(
+        !plan.contains("source=stream") && !plan.contains("AddRowId"),
+        "{plan}"
+    );
+    assert_eq!(batch, early.try_into_batch().await.unwrap());
+    // Fragments 0, 1 and 2 hold 64 rows each; the matches are rows 3, 3 and 10.
+    let expected_row_ids = if stable_row_ids {
+        vec![3, 64 + 3, 128 + 10]
+    } else {
+        vec![3, (1 << 32) + 3, (2 << 32) + 10]
+    };
+    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+    assert_eq!(row_ids, expected_row_ids);
+
+    // A projection with nothing to defer keeps the one-pass read, `_rowid` included.
+    let mut narrow = scan(filter, &["key"], MaterializationStyle::Heuristic);
+    narrow.with_row_id();
+    let plan = narrow.explain_plan(false).await.unwrap();
+    assert!(
+        !plan.contains("source=stream") && !plan.contains("AddRowId"),
+        "{plan}"
+    );
+
+    // A scan of indexed fragments only keeps the one-pass read.
+    let mut indexed_only = scan(filter, &["key", "blob"], MaterializationStyle::Heuristic);
+    indexed_only.with_fragments(vec![indexed]);
+    let plan = indexed_only.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("source=stream"), "{plan}");
+    assert_eq!(indexed_only.try_into_batch().await.unwrap().num_rows(), 1);
 }
 
 #[tokio::test]
@@ -797,11 +907,7 @@ async fn test_blob_all_binary_late_materialization() {
     .unwrap();
 
     // Baseline: read the blob column as binary for the whole table.
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     dataset
         .scan()
         .project(&["blobs"])
@@ -812,7 +918,7 @@ async fn test_blob_all_binary_late_materialization() {
         .unwrap();
     let full_scan_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -829,11 +935,7 @@ async fn test_blob_all_binary_late_materialization() {
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
 }
 
@@ -892,11 +994,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
     .await
     .unwrap();
 
-    let _ = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental(); // reset
+    let _ = dataset.table_state.storage.as_ref().io_stats_incremental(); // reset
     dataset
         .scan()
         .project(&["s"])
@@ -907,7 +1005,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
         .unwrap();
     let full_scan_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -922,11 +1020,7 @@ async fn test_nested_blob_all_binary_late_materialization() {
         .try_into_batch()
         .await
         .unwrap();
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_lt!(io_stats, read_bytes, full_scan_bytes);
 }
 
@@ -1798,9 +1892,12 @@ ProjectionExec: expr=[_rowid@2 as _rowid, s@1 as s]
   FilterExec: i@0 > 10
     LanceScan: uri=..., projection=[i, s], row_id=true, row_addr=false, ordered=false, range=None"
     } else {
-        "LanceRead: uri=..., projection=[s], num_fragments=5, range_before=None, \
-        range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-          ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
+        // The appended fragment is filtered before `s` is taken for its matches.
+        "ProjectionExec: expr=[s@1 as s]
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
+    LanceRead: uri=..., projection=[], num_fragments=5, range_before=None, \
+    range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=--
+      ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -1848,10 +1945,11 @@ ProjectionExec: expr=[_rowid@2 as _rowid, s@1 as s]
   FilterExec: i@0 > 10
     LanceScan: uri=..., row_id=true, row_addr=false, ordered=false, range=None"
     } else {
-        "ProjectionExec: expr=[regexp_match(s@0, .*) as matches]
-  LanceRead: uri=..., projection=[s], num_fragments=5, range_before=None, \
-  range_after=None, row_id=false, row_addr=false, full_filter=i > Int32(10), refine_filter=--
-ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
+        "ProjectionExec: expr=[regexp_match(s@1, .*) as matches]
+  LanceRead: uri=..., projection=[s], source=stream(_rowaddr)
+    LanceRead: uri=..., projection=[], num_fragments=5, range_before=None, \
+    range_after=None, row_id=false, row_addr=true, full_filter=i > Int32(10), refine_filter=--
+      ScalarIndexQuery: query=[i > 10]@i_idx(BTree), indexed_rows=420/430"
     };
     assert_plan_equals(
         &dataset.dataset,
@@ -2776,11 +2874,7 @@ pub async fn test_scan_planning_io(
         .unwrap();
 
     // First pass will need to perform some IOPs to determine what scalar indices are available
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_gt!(io_stats, read_iops, 0);
 
     // Second planning cycle should not perform any I/O
@@ -2793,11 +2887,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2809,11 +2899,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2826,11 +2912,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 
     dataset
@@ -2843,11 +2925,7 @@ pub async fn test_scan_planning_io(
         .await
         .unwrap();
 
-    let io_stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 0);
 }
 
@@ -3597,7 +3675,7 @@ async fn test_fts_global_statistics_empty_corpus(#[case] texts: Vec<Option<&str>
 #[tokio::test]
 async fn test_fts_global_statistics_bounded_handles_and_single_pass_reads() {
     use lance_index::optimize::OptimizeOptions;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use lance_io::utils::tracking_store::IOTracker;
 
     use crate::dataset::builder::DatasetBuilder;
@@ -3675,7 +3753,7 @@ async fn test_fts_global_statistics_bounded_handles_and_single_pass_reads() {
         ),
     ] {
         let io = Arc::new(IOTracker::default());
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             backend_wrappers: vec![io.clone()],
             io_parallelism: Some(io_parallelism),
             ..Default::default()
@@ -4082,7 +4160,7 @@ async fn test_fts_global_statistics_parity_and_ranking_equivalence() {
     let ds = Arc::new(
         DatasetBuilder::from_uri(dir.as_str())
             .with_index_cache_size_bytes(0)
-            .with_store_params(lance_io::object_store::ObjectStoreParams {
+            .with_store_params(lance_io::storage::StorageParams {
                 io_parallelism: Some(2),
                 ..Default::default()
             })
@@ -4425,7 +4503,7 @@ async fn test_fts_global_statistics_parity_and_ranking_equivalence() {
 
     let list_ds = DatasetBuilder::from_uri(list_dir.as_str())
         .with_index_cache_size_bytes(0)
-        .with_store_params(lance_io::object_store::ObjectStoreParams {
+        .with_store_params(lance_io::storage::StorageParams {
             io_parallelism: Some(2),
             ..Default::default()
         })

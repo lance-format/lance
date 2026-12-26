@@ -295,7 +295,7 @@ pub(super) async fn stable_row_id_lookup_for_fragments(
                 },
             )))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        .buffer_unordered(dataset.table_state.storage.io_parallelism());
     futures::pin_mut!(loads);
     while let Some(entry) = loads.try_next().await? {
         if let Some(entry) = entry {

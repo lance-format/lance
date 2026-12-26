@@ -11,7 +11,7 @@ use futures::TryStreamExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::{IndexType, scalar::ScalarIndexParams};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_table::io::commit::ManifestNamingScheme;
 use mock_instant::thread_local::MockClock;
 use tokio::sync::oneshot;
@@ -62,7 +62,7 @@ async fn write(uri: &str, batch: RecordBatch, mode: WriteMode, rows_per_file: us
 fn with_gate(uri: &str, gate: &ReadGate, session: Arc<Session>) -> DatasetBuilder {
     DatasetBuilder::from_uri(uri)
         .with_session(session)
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             backend_wrappers: vec![Arc::new(gate.clone())],
             ..Default::default()
         })

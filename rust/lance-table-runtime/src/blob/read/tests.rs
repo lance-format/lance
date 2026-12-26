@@ -31,8 +31,8 @@ use std::time::Duration;
 
 #[tokio::test]
 async fn test_read_blob_execution_shares_scheduler_across_paths() {
-    let store = Arc::new(ObjectStore::memory());
-    let other_store = Arc::new(ObjectStore::memory());
+    let store = Arc::new(Storage::memory());
+    let other_store = Arc::new(Storage::memory());
     assert_eq!(store.store_prefix, other_store.store_prefix);
     let execution = ReadBlobsExecution::new(Some(1024));
     let first = execution.scheduler_for(&BlobSource::new(
@@ -262,7 +262,7 @@ async fn test_execute_blob_entries_preserves_order_and_coalesces() {
 
 #[tokio::test]
 async fn test_read_blob_ranges_handles_overlaps_across_scheduler_splits() {
-    let max_iop_size = *lance_io::object_store::DEFAULT_MAX_IOP_SIZE;
+    let max_iop_size = *lance_io::storage::DEFAULT_MAX_IOP_SIZE;
     let value_size = max_iop_size + 12;
     let nested_start = value_size / 2 - 1;
     let nested_end = value_size;
@@ -548,7 +548,7 @@ async fn test_read_blobs_stream_emits_ready_plan_without_waiting_for_slower_ones
 async fn test_blob_selection_apis_preserve_v1_nulls_and_empty_values() {
     let dir = tempfile::tempdir().unwrap();
     let base = Path::from_absolute_path(dir.path()).unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let version = ConcreteFileVersion::V2_0;
     let blob_metadata = HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]);
     let schema = Arc::new(ArrowSchema::new(vec![
@@ -724,7 +724,7 @@ async fn table_reads_blob_v2_handles_and_rejects_missing_rows() {
     let object = dir.path().join("external.bin");
     std::fs::write(&object, b"external").unwrap();
     let external_uri = url::Url::from_file_path(&object).unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let version = ConcreteFileVersion::V2_2;
     let metadata = HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]);
     let prepared_field = Field::new(
@@ -903,7 +903,7 @@ async fn table_blob_v2_warm_point_reads_skip_descriptor_io(
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let base = Path::from_absolute_path(dir.path()).unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let sparse_nulls = sparse_stride.is_some();
     let num_rows = if sparse_nulls { 512usize } else { 64usize };
     let metadata = HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]);
@@ -965,7 +965,7 @@ async fn table_blob_v2_warm_point_reads_skip_descriptor_io(
     publish_manifest(&store, &base, &mut manifest).await;
 
     let table = Table::open(uri).await.unwrap();
-    let table_store = table.object_store(None).await.unwrap();
+    let table_store = table.storage(None).await.unwrap();
     // Warm the file reader and the small descriptor page tile with one point take.
     let warm = table.take_blobs_by_indices(&[0], "blob").await.unwrap();
     assert_eq!(

@@ -3,7 +3,7 @@
 
 use arrow::array::{RecordBatch, StructArray};
 use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Schema as ArrowSchema};
 use jni::{
     JNIEnv,
     objects::{JClass, JObject},
@@ -13,12 +13,19 @@ use lance::dataset::OverlayWriter;
 use lance::datatypes::Schema;
 use lance_core::is_system_column;
 
-use crate::arrow_compat::reject_java_narrow_decimals_in_type;
+use crate::arrow_compat::{narrow_batch_to_target, reject_java_narrow_decimals_in_type};
 use crate::blocking_dataset::clone_dataset;
 use crate::traits::IntoJava;
 use crate::{Error, JNIEnvExt, Result, block_on};
 
 const NATIVE_WRITER: &str = "nativeOverlayWriterHandle";
+
+/// Native handle backing `org.lance.fragment.OverlayWriter`.
+struct BlockingOverlayWriter {
+    writer: OverlayWriter,
+    /// The overlaid columns, which Java batches are narrowed to.
+    target: ArrowSchema,
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_Fragment_nativeWriteOverlay<'local>(
@@ -78,6 +85,10 @@ fn open_overlay_writer<'local>(
     };
     let jwriter = env.new_object("org/lance/fragment/OverlayWriter", "()V", &[])?;
     let writer = block_on(fragment.write_overlay(&schema)).map_err(lance::Error::from)?;
+    let writer = BlockingOverlayWriter {
+        writer,
+        target: ArrowSchema::from(&schema),
+    };
     unsafe { env.set_rust_field(&jwriter, NATIVE_WRITER, writer) }?;
     Ok(jwriter)
 }
@@ -107,8 +118,10 @@ fn write_batch(
     reject_java_narrow_decimals_in_type(&data_type)?;
     let array_data = unsafe { from_ffi_and_data_type(array, data_type) }?;
     let batch = RecordBatch::from(StructArray::from(array_data));
-    let mut writer = unsafe { env.get_rust_field::<_, _, OverlayWriter>(jwriter, NATIVE_WRITER) }?;
-    block_on(writer.write_batch(&batch)).map_err(lance::Error::from)?;
+    let mut handle =
+        unsafe { env.get_rust_field::<_, _, BlockingOverlayWriter>(jwriter, NATIVE_WRITER) }?;
+    let batch = narrow_batch_to_target(batch, &handle.target)?;
+    block_on(handle.writer.write_batch(&batch)).map_err(lance::Error::from)?;
     Ok(())
 }
 
@@ -117,13 +130,13 @@ pub extern "system" fn Java_org_lance_fragment_OverlayWriter_nativeFinish<'local
     mut env: JNIEnv<'local>,
     jwriter: JObject, // OverlayWriter
 ) -> JObject<'local> {
-    let writer: OverlayWriter = ok_or_throw!(
+    let handle: BlockingOverlayWriter = ok_or_throw!(
         env,
         unsafe { env.take_rust_field(jwriter, NATIVE_WRITER) }.map_err(Error::from)
     );
     let group = ok_or_throw!(
         env,
-        block_on(writer.finish())
+        block_on(handle.writer.finish())
             .map_err(lance::Error::from)
             .map_err(Error::from)
     );
@@ -138,9 +151,9 @@ pub extern "system" fn Java_org_lance_fragment_OverlayWriter_nativeAbort(
     mut env: JNIEnv,
     jwriter: JObject, // OverlayWriter
 ) {
-    let writer: OverlayWriter = ok_or_throw_without_return!(
+    let handle: BlockingOverlayWriter = ok_or_throw_without_return!(
         env,
         unsafe { env.take_rust_field(jwriter, NATIVE_WRITER) }.map_err(Error::from)
     );
-    block_on(writer.abort());
+    block_on(handle.writer.abort());
 }

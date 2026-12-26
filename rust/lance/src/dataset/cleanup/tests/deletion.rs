@@ -244,7 +244,7 @@ async fn cleanup_failed_commit_data_file(
     assert!(
         surviving
             .table_state
-            .object_store
+            .storage
             .exists(&live_transaction)
             .await
             .unwrap()
@@ -399,7 +399,7 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
             .into_reader_rows(2.into(), 2.into()),
         uri.as_str(),
         Some(WriteParams {
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations: Arc::clone(&observations),
                     latency: Duration::ZERO,
@@ -425,7 +425,7 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
                 .join(format!("orphan-{class}-{index:03}.lance"));
             dataset
                 .table_state
-                .object_store
+                .storage
                 .put(&path, &[0u8; 64])
                 .await
                 .unwrap();
@@ -462,13 +462,13 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
     assert_eq!(observations.batch_sizes(), vec![125]);
     for path in removed_paths.iter().chain(&unreported) {
         assert!(
-            !dataset.table_state.object_store.exists(path).await.unwrap(),
+            !dataset.table_state.storage.exists(path).await.unwrap(),
             "{path} survived"
         );
     }
     for path in &rejected {
         assert!(
-            dataset.table_state.object_store.exists(path).await.unwrap(),
+            dataset.table_state.storage.exists(path).await.unwrap(),
             "{path} was rejected but is gone"
         );
     }
@@ -504,7 +504,7 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
     for path in &unreachable_paths {
         dataset
             .table_state
-            .object_store
+            .storage
             .put(path, &[0u8; 64])
             .await
             .unwrap();
@@ -521,7 +521,7 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
     assert_eq!(unreachable.failed_deletes, 120);
     for path in &unreachable_paths {
         assert!(
-            dataset.table_state.object_store.exists(path).await.unwrap(),
+            dataset.table_state.storage.exists(path).await.unwrap(),
             "{path} was counted as failed but is gone"
         );
     }
@@ -542,7 +542,7 @@ async fn bulk_cleanup_counts_mixed_outcomes() {
     // Even a tolerance larger than the batch cannot admit a request-level
     // failure. The descriptor must remain available to the next sweep.
     let descriptor = data_dir.clone().join("old.lance");
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.put(&descriptor, b"descriptor").await.unwrap();
     for i in 0..BULK_DELETE_MIN_FILES {
         store
@@ -573,9 +573,9 @@ async fn cleanup_preserves_unmanaged_dirs_and_files() {
     let fixture = MockDatasetFixture::try_new().unwrap();
     fixture.create_some_data().await.unwrap();
 
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     let (os, base) =
-        ObjectStore::from_uri_and_params(registry, &fixture.dataset_path, &fixture.os_params())
+        Storage::from_uri_and_params(registry, &fixture.dataset_path, &fixture.os_params())
             .await
             .unwrap();
 
@@ -625,7 +625,7 @@ async fn payload_failure_quota(
         .fail_whole_request
         .store(request, Ordering::SeqCst);
     let dataset = deletion_fixture(observations.clone(), None).await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let descriptor = dataset.data_dir().join("dead.lance");
     store.put(&descriptor, b"d").await?;
     for i in 0..count {
@@ -701,7 +701,7 @@ async fn deletion_waits_for_completion_before_advancing() -> Result<()> {
     )
     .await?;
     dataset.update_config([("key", "value")]).await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let descriptor = dataset.data_dir().join("dead.lance");
     let payload = dataset.data_dir().join("dead").join("x.blob");
     store.put(&descriptor, b"d").await?;
@@ -751,7 +751,7 @@ pub(super) async fn deletion_fixture(
     InsertBuilder::new(uri.as_str())
         .with_params(&WriteParams {
             commit_handler,
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![Arc::new(BulkDeleteStoreWrapper {
                     observations,
                     latency: Duration::ZERO,
@@ -803,8 +803,8 @@ async fn payload_http_error_aborts(#[values(404, 408, 504)] status: u16) -> Resu
         .expect(1)
         .mount(&server)
         .await;
-    use lance_io::object_store::ObjectStoreProvider;
-    let s3_params = ObjectStoreParams {
+    use lance_io::storage::StorageProvider;
+    let s3_params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([
                 ("aws_region".to_string(), "us-east-1".to_string()),
@@ -816,7 +816,7 @@ async fn payload_http_error_aborts(#[values(404, 408, 504)] status: u16) -> Resu
         ))),
         ..Default::default()
     };
-    let s3 = lance_io::object_store::providers::aws::AwsStoreProvider
+    let s3 = lance_io::storage::providers::aws::AwsStoreProvider
         .new_backend(
             url::Url::parse("s3://bucket-mlkwwpij/table").unwrap(),
             &s3_params,
@@ -830,7 +830,7 @@ async fn payload_http_error_aborts(#[values(404, 408, 504)] status: u16) -> Resu
     let mut dataset = deletion_fixture(observations.clone(), None).await?;
     let manifest = dataset.manifest_location().path.clone();
     dataset.update_config([("key", "value")]).await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let descriptor = dataset.data_dir().join("dead.lance");
     store.put(&descriptor, b"d").await?;
     store
@@ -861,7 +861,7 @@ async fn ordered_payload_cleanup(#[case] outcome: &'static str, #[case] limit: u
     fixture.create_some_data().await.unwrap();
     fixture.overwrite_some_data().await.unwrap();
     let dataset = fixture.load().await.unwrap();
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let blob = dataset
         .table_state
         .base

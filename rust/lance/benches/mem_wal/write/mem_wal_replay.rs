@@ -47,8 +47,8 @@ use futures::{TryStreamExt, stream};
 use lance::dataset::mem_wal::util::{shard_base_path, shard_wal_path, wal_entry_filename};
 use lance::dataset::mem_wal::{DatasetMemWalExt, ShardManifestStore, WalAppender, WalTailer};
 use lance::dataset::{Dataset, WriteParams};
-use lance_io::object_store::ObjectStore;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
 
@@ -179,7 +179,7 @@ async fn setup_dataset(schema: &Arc<ArrowSchema>, name: &str, dataset_prefix: &s
 
 struct ReplayFixture {
     dataset: Dataset,
-    store: Arc<ObjectStore>,
+    store: Arc<Storage>,
     base: Path,
     dir_id: String,
     shard_spec_id: u32,
@@ -197,7 +197,7 @@ impl ReplayFixture {
         row_text_bytes: usize,
     ) -> Self {
         let dataset = Dataset::open(dataset_uri).await.unwrap();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let base = dataset.branch_location().path;
         let setup_shard = Uuid::new_v4();
         let writer = dataset

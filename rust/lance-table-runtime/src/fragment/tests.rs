@@ -15,10 +15,10 @@ use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION, Result,
 };
 use lance_file::version::ConcreteFileVersion;
-use lance_io::object_store::ObjectStore;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::IoStats;
 use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{
     DataStorageFormat, Fragment, Manifest, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -137,7 +137,7 @@ async fn read_ranges_validates_before_counting_rows(
     #[values(false, true)] system_columns_only: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let base = Path::from_filesystem_path(dir.path()).unwrap();
     let batch = record_batch!(("id", Int32, [0, 1, 2, 3, 4, 5])).unwrap();
     let file = write_file(&store, &base, "first.lance", &batch, FILE_VERSION).await;
@@ -229,7 +229,7 @@ async fn read_ranges_validates_before_counting_rows(
 #[tokio::test]
 async fn zero_batch_size_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let base = Path::from_filesystem_path(dir.path()).unwrap();
     let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
     let file = write_file(&store, &base, "first.lance", &batch, FILE_VERSION).await;
@@ -280,7 +280,7 @@ async fn zero_batch_size_is_rejected() {
 async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let base = Path::from_filesystem_path(dir.path()).unwrap();
 
     let first = record_batch!(("id", Int32, [10, 20, 30, 40, 50])).unwrap();
@@ -516,7 +516,7 @@ async fn sparse_ranges_read_unordered_spilled_lineage(
 ) {
     const ROWS: u32 = 70_000;
     let dir = tempfile::tempdir().unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let base = Path::from_filesystem_path(dir.path()).unwrap();
     let payload = record_batch!(("id", Int32, (0..ROWS as i32).collect::<Vec<_>>())).unwrap();
     let data_file = write_file(&store, &base, "data.lance", &payload, FILE_VERSION).await;
@@ -729,7 +729,7 @@ async fn sparse_ranges_read_unordered_spilled_lineage(
 async fn storage_statistics_require_full_file_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let store = ObjectStore::local();
+    let store = Storage::local();
     let base = Path::from_filesystem_path(dir.path()).unwrap();
     let batch = record_batch!(
         ("a", Int32, [1, 2]),

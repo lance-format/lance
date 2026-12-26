@@ -284,6 +284,7 @@ impl HnswBuildParams {
     /// - `data`: A FixedSizeList to build the HNSW.
     /// - `distance_type`: The distance type to use.
     pub async fn build(self, data: ArrayRef, distance_type: DistanceType) -> Result<HNSW> {
+        crate::resources::admission::check_unscoped_index_build("HNSW build")?;
         let vectors = data.as_fixed_size_list().clone();
         match (vectors.value_type(), distance_type) {
             (DataType::UInt8, DistanceType::Hamming) => {
@@ -2381,8 +2382,8 @@ mod tests {
         reader::FileReader as V1FileReader,
         writer::{FileWriter as V1FileWriter, FileWriterOptions as V1FileWriterOptions},
     };
-    use lance_io::object_store::ObjectStore;
     use lance_io::storage::Path;
+    use lance_io::storage::Storage;
     use lance_linalg::distance::DistanceType;
     use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap};
     use lance_table::format::SelfDescribingFileReader;
@@ -2765,9 +2766,9 @@ mod tests {
         )
         .unwrap();
 
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let path = Path::from("test_builder_write_load");
-        let writer = object_store.create(&path).await.unwrap();
+        let writer = storage.create(&path).await.unwrap();
         let schema = Schema::new(vec![
             VECTOR_ID_FIELD.clone(),
             NEIGHBORS_FIELD.clone(),
@@ -2785,7 +2786,7 @@ mod tests {
         writer.write(&[batch]).await.unwrap();
         writer.finish_with_metadata(&metadata).await.unwrap();
 
-        let reader = V1FileReader::try_new_self_described(&object_store, &path, None)
+        let reader = V1FileReader::try_new_self_described(&storage, &path, None)
             .await
             .unwrap();
         let batch = reader
@@ -2828,9 +2829,9 @@ mod tests {
             .await
             .unwrap();
 
-        let object_store = ObjectStore::memory();
+        let storage = Storage::memory();
         let path = Path::from("test_builder_write_load_binary_hamming");
-        let writer = object_store.create(&path).await.unwrap();
+        let writer = storage.create(&path).await.unwrap();
         let schema = Schema::new(vec![
             VECTOR_ID_FIELD.clone(),
             NEIGHBORS_FIELD.clone(),
@@ -2848,7 +2849,7 @@ mod tests {
         writer.write(&[batch]).await.unwrap();
         writer.finish_with_metadata(&metadata).await.unwrap();
 
-        let reader = V1FileReader::try_new_self_described(&object_store, &path, None)
+        let reader = V1FileReader::try_new_self_described(&storage, &path, None)
             .await
             .unwrap();
         let batch = reader

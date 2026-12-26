@@ -26,8 +26,8 @@ use lance_index::scalar::registry::ScalarIndexCacheKey;
 use lance_index::scalar::{
     FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams, inverted::InvertedIndex,
 };
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
 use lance_io::storage::BackendWrapper;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams};
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
@@ -47,7 +47,7 @@ use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_
 #[case::credential_stores(false)]
 #[case::request_wrappers(true)]
 #[tokio::test]
-async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: bool) {
+async fn test_scalar_cache_uses_current_storage(#[case] request_wrappers: bool) {
     async fn search_ids(dataset: &Dataset, term: &str) -> Vec<i32> {
         let result = dataset
             .scan()
@@ -63,7 +63,7 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
         ids
     }
 
-    // Rotated credentials require distinct ObjectStore instances to read the same data.
+    // Rotated credentials require distinct Storage instances to read the same data.
     // `memory://` creates an isolated in-memory backend for each instance, so this test needs
     // a filesystem-backed URI.
     let test_dir = TempStrDir::default();
@@ -136,9 +136,9 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
     let mut requests = Vec::with_capacity(2);
     for (generation, wrapper) in [("a", &wrapper_a), ("b", &wrapper_b)] {
         let request = if request_wrappers {
-            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>])
+            dataset.with_backend_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>])
         } else {
-            let store_params = ObjectStoreParams {
+            let store_params = StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(HashMap::from([(
                         "credential_generation".to_owned(),
@@ -148,28 +148,28 @@ async fn test_scalar_cache_uses_current_object_store(#[case] request_wrappers: b
                 backend_wrappers: vec![wrapper.clone()],
                 ..Default::default()
             };
-            let (store, _) = ObjectStore::from_uri_and_params(
+            let (store, _) = Storage::from_uri_and_params(
                 dataset.session().store_registry(),
                 dataset.uri(),
                 &store_params,
             )
             .await
             .unwrap();
-            dataset.with_object_store(store, Some(store_params))
+            dataset.with_storage(store, Some(store_params))
         };
         requests.push(request);
     }
     let dataset_a = &requests[0];
     let dataset_b = &requests[1];
     assert!(!Arc::ptr_eq(
-        &dataset_a.table_state.object_store,
-        &dataset_b.table_state.object_store
+        &dataset_a.table_state.storage,
+        &dataset_b.table_state.storage
     ));
     assert!(
         !dataset_a
             .table_state
-            .object_store
-            .same_backend(&dataset_b.table_state.object_store)
+            .storage
+            .same_backend(&dataset_b.table_state.storage)
     );
 
     let initial_metrics = LocalMetricsCollector::default();
@@ -313,8 +313,7 @@ async fn test_request_wrappers_reload_legacy_fts_fixture() {
 
     for _ in 0..2 {
         let wrapper = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
-        let request =
-            dataset.with_object_store_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>]);
+        let request = dataset.with_backend_wrappers([wrapper.clone() as Arc<dyn BackendWrapper>]);
         let metrics = LocalMetricsCollector::default();
         let index = request
             .open_scalar_index("text", &uuid, &metrics)
@@ -482,7 +481,7 @@ async fn test_request_wrappers_reuse_cached_scalar_index(
     };
     let request = |dataset: &Dataset| {
         let io = Arc::new(IOTracker::default());
-        let request = dataset.with_object_store_wrappers([io.clone() as Arc<dyn BackendWrapper>]);
+        let request = dataset.with_backend_wrappers([io.clone() as Arc<dyn BackendWrapper>]);
         (request, io)
     };
     let index_dir = format!("_indices/{uuid}");
@@ -605,8 +604,7 @@ async fn test_reused_scalar_index_reads_through_current_store(
     };
     let [(request_a, store_a), (request_b, store_b)] = [(); 2].map(|_| {
         let store = Arc::new(RequestIndexStoreWrapper::new(format!("_indices/{uuid}")));
-        let request =
-            dataset.with_object_store_wrappers([store.clone() as Arc<dyn BackendWrapper>]);
+        let request = dataset.with_backend_wrappers([store.clone() as Arc<dyn BackendWrapper>]);
         (request, store)
     });
     let expected = query(request_a).await;
@@ -692,7 +690,7 @@ async fn test_request_wrappers_reuse_remapped_scalar_index(
     let mut index_reads = Vec::new();
     for _ in 0..3 {
         let io = Arc::new(IOTracker::default());
-        let request = dataset.with_object_store_wrappers([io.clone() as Arc<dyn BackendWrapper>]);
+        let request = dataset.with_backend_wrappers([io.clone() as Arc<dyn BackendWrapper>]);
         let metrics = LocalMetricsCollector::default();
         request
             .open_scalar_index("value", &uuid, &metrics)
@@ -791,7 +789,7 @@ async fn scoped_prewarm_retries_when_a_manifest_segment_format_cannot_be_read() 
         .unwrap()
         .join(translating.uuid.to_string())
         .join("marker-backup");
-    let store = dataset.object_store_for_index(&translating).await.unwrap();
+    let store = dataset.storage_for_index(&translating).await.unwrap();
     store.rename(&marker, &backup).await.unwrap();
     let listing = dataset.derived_index_listing(None).await.unwrap();
     assert!(listing.unverifiable.contains("vector_idx"));
@@ -1191,7 +1189,7 @@ mod concurrent_scoped_prewarm {
         let backend = Arc::new(QuickCacheBackend::with_capacity(64 * 1024 * 1024));
         let dataset = DatasetBuilder::from_uri(dir.as_str())
             .with_index_cache_backend(backend)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(io_cap),
                 backend_wrappers: vec![wrapper.clone()],
                 ..Default::default()
@@ -1200,7 +1198,7 @@ mod concurrent_scoped_prewarm {
             .await
             .unwrap();
         assert!(dataset.index_cache.supports_scoped_prewarm());
-        assert_eq!(dataset.table_state.object_store.io_parallelism(), io_cap);
+        assert_eq!(dataset.table_state.storage.io_parallelism(), io_cap);
 
         dataset
             .prewarm_index_with_cache_budget("vector_idx")
@@ -1231,7 +1229,7 @@ mod concurrent_scoped_prewarm {
         let backend = Arc::new(QuickCacheBackend::with_capacity(256));
         let dataset = DatasetBuilder::from_uri(dir.as_str())
             .with_index_cache_backend(backend)
-            .with_store_params(ObjectStoreParams {
+            .with_store_params(StorageParams {
                 io_parallelism: Some(4),
                 ..Default::default()
             })

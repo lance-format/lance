@@ -12,10 +12,10 @@ use futures::StreamExt;
 use lance::dataset::refs::check_valid_branch;
 use lance::dataset::{Dataset, WriteMode, WriteParams};
 use lance_core::{Error, Result};
-use lance_io::object_store::throttle::is_throttle_error;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry, ReadDirOptions};
-use lance_io::storage::Error as ObjectStoreError;
+use lance_io::storage::Error as StorageError;
 use lance_io::storage::Path;
+use lance_io::storage::throttle::is_throttle_error;
+use lance_io::storage::{ReadDirOptions, Storage, StorageParams, StorageRegistry};
 use lance_namespace::LanceNamespace;
 use lance_namespace::error::NamespaceError;
 use lance_namespace::models::{DescribeTableRequest, Identity, TableExistsRequest};
@@ -43,7 +43,7 @@ impl DirectoryNamespace {
                     self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
-                    self.object_store.clone(),
+                    self.storage.clone(),
                     self.base_path.clone(),
                     self.table_discovery_mode.has_directory_listing(),
                     self.inline_optimization_enabled,
@@ -112,7 +112,7 @@ impl DirectoryNamespace {
                     self.resolved_root.clone(),
                     self.storage_options.clone(),
                     self.session.clone(),
-                    self.object_store.clone(),
+                    self.storage.clone(),
                     self.base_path.clone(),
                     self.table_discovery_mode.has_directory_listing(),
                     self.inline_optimization_enabled,
@@ -199,7 +199,7 @@ impl DirectoryNamespace {
         None
     }
 
-    /// Page size requested from [`ObjectStore::read_dir_page`] while scanning the namespace
+    /// Page size requested from [`Storage::read_dir_page`] while scanning the namespace
     /// directory for tables. Only bounds the cost of one backend request on stores that push
     /// pagination down (S3, GCS, Azure); `list_directory_tables` always walks every page.
     const LIST_DIRECTORY_PAGE_SIZE: usize = 1000;
@@ -211,7 +211,7 @@ impl DirectoryNamespace {
 
         loop {
             let page = self
-                .object_store
+                .storage
                 .read_dir_page(
                     self.base_path.clone(),
                     ReadDirOptions {
@@ -518,7 +518,7 @@ impl DirectoryNamespace {
 
     pub(super) async fn table_has_actual_manifests(&self, table_name: &str) -> Result<bool> {
         manifest::ManifestNamespace::path_has_actual_manifests(
-            &self.object_store,
+            &self.storage,
             &self.table_path(table_name),
         )
         .await
@@ -635,20 +635,19 @@ impl DirectoryNamespace {
     }
 
     pub(super) async fn table_uri_has_actual_manifests(&self, table_uri: &str) -> Result<bool> {
-        let table_path = self.object_store_path_from_uri(table_uri)?;
-        manifest::ManifestNamespace::path_has_actual_manifests(&self.object_store, &table_path)
-            .await
+        let table_path = self.storage_path_from_uri(table_uri)?;
+        manifest::ManifestNamespace::path_has_actual_manifests(&self.storage, &table_path).await
     }
 
-    pub(super) fn object_store_path_from_uri(&self, uri: &str) -> Result<Path> {
-        ObjectStore::extract_path_from_uri(self.store_registry(), uri)
+    pub(super) fn storage_path_from_uri(&self, uri: &str) -> Result<Path> {
+        Storage::extract_path_from_uri(self.store_registry(), uri).map_err(Into::into)
     }
 
-    fn store_registry(&self) -> Arc<ObjectStoreRegistry> {
+    fn store_registry(&self) -> Arc<StorageRegistry> {
         self.session
             .as_ref()
             .map(|session| session.store_registry())
-            .unwrap_or_else(|| Arc::new(ObjectStoreRegistry::default()))
+            .unwrap_or_else(|| Arc::new(StorageRegistry::default()))
     }
 
     /// Normalize and validate a branch selector: `None`, empty, and `main` mean
@@ -809,9 +808,9 @@ impl DirectoryNamespace {
         if let Some(extra_storage_options) = extra_storage_options {
             merged_storage_options.extend(extra_storage_options);
         }
-        let store_params = (!merged_storage_options.is_empty()).then(|| ObjectStoreParams {
+        let store_params = (!merged_storage_options.is_empty()).then(|| StorageParams {
             storage_options_accessor: Some(Arc::new(
-                lance_io::object_store::StorageOptionsAccessor::with_static_options(
+                lance_io::storage::StorageOptionsAccessor::with_static_options(
                     merged_storage_options,
                 ),
             )),
@@ -932,7 +931,7 @@ impl DirectoryNamespace {
     }
 
     async fn read_table_dir_status(&self, table_path: Path) -> Result<TableStatus> {
-        match self.object_store.read_dir(table_path).await {
+        match self.storage.read_dir(table_path).await {
             Ok(entries) => {
                 let exists = !entries.is_empty();
                 let is_deregistered = entries.iter().any(|e| e.ends_with(".lance-deregistered"));
@@ -945,7 +944,7 @@ impl DirectoryNamespace {
             }
             // Local filesystems error on a missing directory where object stores
             // return an empty listing; both mean the table does not exist.
-            Err(e) if manifest::ManifestNamespace::is_not_found_load_error(&e) => Ok(TableStatus {
+            Err(StorageError::NotFound { .. }) => Ok(TableStatus {
                 exists: false,
                 is_deregistered: false,
                 has_reserved_file: false,
@@ -953,7 +952,7 @@ impl DirectoryNamespace {
             // Any other failure must propagate: collapsing it to "does not exist"
             // lets a transient error overwrite a live table via create/exist-ok
             // callers and destroys the retry evidence classifiers depend on.
-            Err(e) => Err(Self::classify_storage_error(e)),
+            Err(e) => Err(Self::classify_storage_error(e.into())),
         }
     }
 
@@ -967,7 +966,7 @@ impl DirectoryNamespace {
         }
         let detail = err.to_string();
         if let Error::IO { source, .. } = err.find_root()
-            && let Some(os_err) = source.downcast_ref::<ObjectStoreError>()
+            && let Some(os_err) = source.downcast_ref::<StorageError>()
         {
             if is_throttle_error(os_err) {
                 return NamespaceError::Throttling {
@@ -994,8 +993,8 @@ impl DirectoryNamespace {
     /// Detect a clearly-transient 5xx not already caught by [`is_throttle_error`].
     /// `object_store` does not expose HTTP status codes, so match the (deliberately
     /// narrow) canonical status phrases in the message.
-    fn is_service_unavailable_error(err: &ObjectStoreError) -> bool {
-        if let ObjectStoreError::Generic { source, .. } = err {
+    fn is_service_unavailable_error(err: &StorageError) -> bool {
+        if let StorageError::Generic { source, .. } = err {
             let message = source.to_string().to_ascii_lowercase();
             message.contains("503 service unavailable")
                 || message.contains("502 bad gateway")

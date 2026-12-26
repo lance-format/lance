@@ -49,8 +49,7 @@ async fn fixture() -> Fixture {
     .await
     .unwrap();
     let io = IOTracker::default();
-    let ds =
-        Arc::new(ds.with_object_store_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]));
+    let ds = Arc::new(ds.with_backend_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]));
     io.incremental_stats();
     Fixture { ds, batch, io }
 }

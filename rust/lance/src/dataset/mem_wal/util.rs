@@ -3,8 +3,8 @@
 
 //! Utility functions for MemWAL operations.
 
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::storage::Path;
+use lance_io::storage::StorageParams;
 use uuid::Uuid;
 
 pub(crate) use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
@@ -136,17 +136,7 @@ pub fn parse_bit_reversed_filename(filename: &str) -> Option<u64> {
 
 /// Adapt the store params a base dataset was opened with for use on a URI
 /// *derived* from it (an SSTable under `_mem_wal/`).
-///
-/// The deprecated `object_store` binding pins a store to one location: given
-/// `Some((store, url))`, both `ObjectStore::from_uri_and_params` and
-/// `DatasetBuilder::build_object_store` take the path from `url` and ignore the
-/// URI they were asked to open. Carried onto a generation URI it would silently
-/// redirect the open — and, on the flush path, the write — at the base table
-/// itself. Drop it so the generation URI resolves its own store; everything
-/// else (storage options, wrapper, credentials, block size) still carries over.
-///
-/// Only the base's *own* URI may reuse the params verbatim.
-pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStoreParams {
+pub(crate) fn derived_store_params(params: &StorageParams) -> StorageParams {
     params.clone()
 }
 
@@ -442,14 +432,13 @@ mod tests {
         assert_eq!(handle.await.unwrap(), None);
     }
 
-    /// The path-bound store binding is the only thing dropped — credentials and
-    /// storage options must still reach the generation's store.
+    /// Credentials and storage options must reach the generation store.
     #[test]
     fn test_derived_store_params_preserves_options() {
-        let accessor = lance_io::object_store::StorageOptionsAccessor::with_static_options(
+        let accessor = lance_io::storage::StorageOptionsAccessor::with_static_options(
             std::collections::HashMap::from([("access_key_id".to_string(), "key".to_string())]),
         );
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             block_size: Some(1234),
             storage_options_accessor: Some(std::sync::Arc::new(accessor)),
             ..Default::default()

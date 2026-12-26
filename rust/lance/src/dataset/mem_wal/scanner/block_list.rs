@@ -45,7 +45,7 @@ use crate::dataset::mem_wal::index::encode_pk_tuple;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::util::PK_INDEX_DIR;
 use crate::session::Session;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, uri_to_url};
+use lance_io::storage::{Storage, StorageParams, uri_to_url};
 
 /// Use the dataset registry when opening the standalone primary-key BTree.
 static PK_BTREE_REGISTRY: LazyLock<Arc<IndexPluginRegistry>> =
@@ -273,6 +273,37 @@ pub type SourceBlockLists = HashMap<(Option<Uuid>, LsmGeneration), Vec<GenMember
 /// A shard's generations paired with their membership, before sorting.
 type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
 
+/// [`compute_source_block_lists`] for a read keyed by `pk_columns`.
+///
+/// Without a primary key nothing supersedes a row, and a flush writes no
+/// primary-key index to open, so the lists are empty.
+pub(super) async fn source_block_lists(
+    sources: &[LsmDataSource],
+    pk_columns: &[String],
+    session: Option<&Arc<Session>>,
+    store_params: Option<&StorageParams>,
+    sstable_cache: Option<&Arc<dyn DatasetCache>>,
+) -> Result<SourceBlockLists> {
+    if !pk_columns.is_empty() {
+        return compute_source_block_lists(sources, session, store_params, sstable_cache).await;
+    }
+    let mut seen = HashSet::new();
+    for source in sources {
+        if let Some(shard) = source.shard_id()
+            && !seen.insert((shard, source.generation()))
+        {
+            return Err(duplicate_source(shard, source.generation()));
+        }
+    }
+    Ok(HashMap::new())
+}
+
+fn duplicate_source(shard: Uuid, generation: LsmGeneration) -> Error {
+    Error::invalid_input(format!(
+        "duplicate LSM sources for shard {shard} generation {generation:?}"
+    ))
+}
+
 /// Per-source `NEWER(G)`, keyed by `(shard_id, generation)`. Generations are
 /// per-shard, so a source is superseded only by strictly-newer generations of
 /// the **same** shard — it never appears in its own blocked list. The base table
@@ -281,7 +312,7 @@ type ShardGenSets = HashMap<Uuid, Vec<(LsmGeneration, GenMembership)>>;
 pub async fn compute_source_block_lists(
     sources: &[LsmDataSource],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
 ) -> Result<SourceBlockLists> {
     // Membership per non-base source, grouped by shard (generations are
@@ -344,10 +375,7 @@ pub async fn compute_source_block_lists(
         // Newest-first: a gen's blocked list is its own shard's newer gens.
         gens.sort_by_key(|(generation, _)| std::cmp::Reverse(*generation));
         if let Some(pair) = gens.windows(2).find(|pair| pair[0].0 == pair[1].0) {
-            return Err(Error::invalid_input(format!(
-                "duplicate LSM sources for shard {} generation {:?}",
-                shard, pair[0].0
-            )));
+            return Err(duplicate_source(shard, pair[0].0));
         }
         let mut newer: Vec<GenMembership> = Vec::new();
         for (generation, membership) in gens {
@@ -381,7 +409,7 @@ pub async fn compute_source_block_lists(
 pub async fn fresh_tier_block_list(
     sources: &[LsmDataSource],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
     watermarks: Option<&HashMap<Uuid, FreshTierWatermark>>,
 ) -> Result<Vec<GenMembership>> {
@@ -500,18 +528,17 @@ fn path_cache_uuid(path: &str) -> Uuid {
 
 /// Resolve the tightest backing-store `io_parallelism` across all SSTable roots.
 ///
-/// Returns `1` for zero or one SSTable so the common single-SSTable path skips
-/// URI parsing and store-registry lookups.
-async fn sstable_open_parallelism(
+/// Returns `usize::MAX` when `paths` is empty.
+pub(super) async fn sstable_io_parallelism_cap(
     paths: &[&str],
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
 ) -> Result<usize> {
-    if paths.len() <= 1 {
-        return Ok(1);
+    if paths.is_empty() {
+        return Ok(usize::MAX);
     }
     let registry = session.map(|s| s.store_registry()).unwrap_or_default();
-    let default_params = ObjectStoreParams::default();
+    let default_params = StorageParams::default();
     let params = store_params.unwrap_or(&default_params);
     let mut seen_roots = HashSet::new();
     let mut cap = usize::MAX;
@@ -523,22 +550,39 @@ async fn sstable_open_parallelism(
             url.port(),
         );
         if seen_roots.insert(root) {
-            let (store, _) =
-                ObjectStore::from_uri_and_params(registry.clone(), path, params).await?;
+            let (store, _) = Storage::from_uri_and_params(registry.clone(), path, params).await?;
             cap = cap.min(store.io_parallelism().max(1));
         }
     }
-    Ok(cap.min(paths.len()).max(1))
+    Ok(cap.max(1))
+}
+
+/// Resolve the tightest backing-store `io_parallelism` across all SSTable roots.
+///
+/// Returns `1` for zero or one SSTable so the common single-SSTable path skips
+/// URI parsing and store-registry lookups.
+async fn sstable_open_parallelism(
+    paths: &[&str],
+    session: Option<&Arc<Session>>,
+    store_params: Option<&StorageParams>,
+) -> Result<usize> {
+    if paths.len() <= 1 {
+        return Ok(1);
+    }
+    Ok(sstable_io_parallelism_cap(paths, session, store_params)
+        .await?
+        .min(paths.len())
+        .max(1))
 }
 
 async fn open_pk_index(
     path: &str,
     session: Option<&Arc<Session>>,
-    store_params: Option<&ObjectStoreParams>,
+    store_params: Option<&StorageParams>,
     sstable_cache: Option<&Arc<dyn DatasetCache>>,
 ) -> Result<GenMembership> {
     let dataset = open_sstable(path, session, store_params, sstable_cache, None).await?;
-    let io_parallelism = dataset.table_state.object_store.io_parallelism().max(1);
+    let io_parallelism = dataset.table_state.storage.io_parallelism().max(1);
     let index = load_pk_index(&dataset).await?;
     Ok(GenMembership::OnDisk {
         index,
@@ -548,6 +592,21 @@ async fn open_pk_index(
 
 /// Open the standalone PK sidecar using the generation's storage and session cache.
 pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn ScalarIndex>> {
+    load_pk_index_with_scheduler(dataset, None).await
+}
+
+/// Open the standalone PK sidecar, optionally binding cold page reads to a
+/// caller-supplied [`lance_io::scheduler::ScanScheduler`] so callers can enforce
+/// request concurrency and read-ahead budgets across sidecar and payload reads.
+///
+/// The cached `BTreeIndexState` is scheduler-independent (`get_from_cache`
+/// reconstructs the index with the supplied `store`), while
+/// [`LanceIndexStore::with_scheduler`] sets `has_custom_io_budget` so reader
+/// handles are never shared across custom-budgeted and uncapped stores.
+pub(super) async fn load_pk_index_with_scheduler(
+    dataset: &crate::Dataset,
+    scheduler: Option<Arc<lance_io::scheduler::ScanScheduler>>,
+) -> Result<Arc<dyn ScalarIndex>> {
     // Namespace the session index cache by the (immutable) SSTable path so this
     // sidecar's pages live alongside every other index instead of a bespoke
     // cache. `fri_uuid` is None — SSTables carry no fragment-reuse.
@@ -555,14 +614,18 @@ pub(super) async fn load_pk_index(dataset: &crate::Dataset) -> Result<Arc<dyn Sc
         .index_cache
         .for_index(&path_cache_uuid(dataset.uri()), None);
     let index_dir = dataset.table_state.base.clone().join(PK_INDEX_DIR);
-    let store: Arc<dyn ScalarIndexStore> = Arc::new(LanceIndexStore::new(
-        dataset.table_state.object_store.clone(),
+    let mut index_store = LanceIndexStore::new(
+        dataset.table_state.storage.clone(),
         index_dir,
         Arc::new(index_cache.clone()),
-    ));
+    );
+    if let Some(scheduler) = scheduler {
+        index_store = index_store.with_scheduler(scheduler);
+    }
+    let store: Arc<dyn ScalarIndexStore> = Arc::new(index_store);
 
     let plugin = PK_BTREE_REGISTRY.get_plugin_by_name("BTree")?;
-    // Cache the opened index in the session cache (mirrors `open_scalar_index`).
+    // Cache the opened index state in the session cache (mirrors `open_scalar_index`).
     if let Some(index) = plugin
         .get_from_cache(store.clone(), None, &index_cache)
         .await?
@@ -602,7 +665,7 @@ pub async fn write_pk_sidecar(
     use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
     use lance_core::cache::LanceCache;
     use lance_index::scalar::btree::train_btree_index;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
 
     use crate::dataset::mem_wal::util::pk_index_path;
 
@@ -624,9 +687,9 @@ pub async fn write_pk_sidecar(
         return Ok(());
     }
     let schema = training[0].schema();
-    let (object_store, base_path) = ObjectStore::from_uri(uri).await?;
+    let (storage, base_path) = Storage::from_uri(uri).await?;
     let store = LanceIndexStore::new(
-        object_store,
+        storage,
         pk_index_path(&base_path),
         Arc::new(LanceCache::no_cache()),
     );
@@ -955,7 +1018,7 @@ mod tests {
         use lance_core::cache::LanceCache;
         use lance_index::scalar::btree::train_btree_index;
         use lance_index::scalar::lance_format::LanceIndexStore;
-        use lance_io::object_store::ObjectStore;
+        use lance_io::storage::Storage;
 
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
         let batch = RecordBatch::try_new(
@@ -977,9 +1040,9 @@ mod tests {
         index.insert(&batch, 0).unwrap();
         index.insert(&batch, 0).unwrap();
         let training = index.pk_training_batches(8192).unwrap();
-        let (object_store, base_path) = ObjectStore::from_uri(&path).await.unwrap();
+        let (storage, base_path) = Storage::from_uri(&path).await.unwrap();
         let store = LanceIndexStore::new(
-            object_store,
+            storage,
             pk_index_path(&base_path),
             Arc::new(LanceCache::no_cache()),
         );

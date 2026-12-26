@@ -28,7 +28,7 @@ use crate::metrics::NoOpMetricsCollector;
 
 fn make_mem_store() -> Arc<LanceIndexStore> {
     let dir = tempfile::tempdir().unwrap();
-    let store = lance_io::object_store::ObjectStore::local();
+    let store = lance_io::storage::Storage::local();
     let path = lance_io::storage::Path::from_filesystem_path(dir.keep()).unwrap();
     Arc::new(LanceIndexStore::new(
         Arc::new(store),

@@ -42,7 +42,7 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{
     DocumentGranularity, FlatBm25FuzzyOptions, FlatBm25SearchOptions, FtsIdentityDomain,
-    MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
+    InvertedIndexParams, MemBM25Scorer, PreparedBm25Query, build_global_bm25_scorer,
     flat_bm25_search_stream_with_fuzzy_and_scorer, fts_schema,
 };
 use lance_select::MaskDomain;
@@ -689,6 +689,9 @@ impl ExecutionPlan for FlatMatchFilterExec {
 ///     if let Some(index_name) = exec.index_name() {
 ///         rebuilt = rebuilt.with_index_name(index_name).ok()?;
 ///     }
+///     if let Some(tokenizer_params) = exec.tokenizer_params() {
+///         rebuilt = rebuilt.with_tokenizer_params(tokenizer_params.clone());
+///     }
 ///     if let Some(scorer) = exec.base_scorer() {
 ///         rebuilt = rebuilt.with_base_scorer(scorer.clone());
 ///     }
@@ -716,6 +719,10 @@ pub struct FlatMatchQueryExec {
     /// [`MatchQueryExec::new_with_segments`].
     preset_segments: Option<Vec<IndexMetadata>>,
     index_name: Option<String>,
+    /// Explicit tokenizer override used instead of discovering an on-disk
+    /// index on `dataset` (for example, an SSTable whose index is absent or
+    /// superseded by newer table settings).
+    tokenizer_params: Option<InvertedIndexParams>,
     document_granularity: DocumentGranularity,
     document_column: String,
     schema: SchemaRef,
@@ -816,6 +823,7 @@ impl FlatMatchQueryExec {
             shared_scorer: None,
             preset_segments: None,
             index_name: None,
+            tokenizer_params: None,
             document_granularity,
             document_column,
             schema,
@@ -876,6 +884,7 @@ impl FlatMatchQueryExec {
             shared_scorer: None,
             preset_segments: Some(segments),
             index_name: None,
+            tokenizer_params: None,
             candidate_filter: PreFilterSource::None,
             document_granularity,
             document_column,
@@ -906,6 +915,14 @@ impl FlatMatchQueryExec {
         self
     }
 
+    /// Tokenize flat documents and queries with `params` directly, ignoring
+    /// any on-disk FTS index on `dataset`.
+    pub fn with_tokenizer_params(mut self, params: InvertedIndexParams) -> Self {
+        self.tokenizer_params = Some(params);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        self
+    }
+
     pub(super) fn uses_shared_scorer(&self, scorer: &Arc<SharedFtsScorer>) -> bool {
         self.shared_scorer
             .as_ref()
@@ -928,6 +945,7 @@ impl FlatMatchQueryExec {
             shared_scorer: Some(scorer),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
+            tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -999,6 +1017,10 @@ impl FlatMatchQueryExec {
         self.preset_segments.as_deref()
     }
 
+    pub fn tokenizer_params(&self) -> Option<&InvertedIndexParams> {
+        self.tokenizer_params.as_ref()
+    }
+
     /// Record `limit` in this node's params, keeping its input, candidate filter
     /// and scorers. Flat matching still emits every match, since a later row may
     /// score higher; the enclosing relevance `SortExec.fetch` makes the top-k cut.
@@ -1017,6 +1039,7 @@ impl FlatMatchQueryExec {
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
+            tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -1085,6 +1108,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
             shared_scorer: self.shared_scorer.clone(),
             preset_segments: self.preset_segments.clone(),
             index_name: self.index_name.clone(),
+            tokenizer_params: self.tokenizer_params.clone(),
             document_granularity: self.document_granularity,
             document_column: self.document_column.clone(),
             schema: self.schema.clone(),
@@ -1108,6 +1132,7 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let shared_scorer_producer = self.shared_scorer.clone().map(SharedFtsScorerProducer::new);
         let preset_segments = self.preset_segments.clone();
         let index_name = self.index_name.clone();
+        let tokenizer_params = self.tokenizer_params.clone();
         let metrics = Arc::new(
             FtsIndexMetrics::new(&self.metrics, partition)
                 .with_read_budget(&self.dataset.session, &context),
@@ -1146,33 +1171,42 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let stream = stream::once(async move {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
-                let segments = match preset_segments {
-                    Some(segments) => Some(segments),
-                    None => {
-                        load_segments_with_index_name(
-                            &ds,
-                            &column,
-                            document_granularity,
-                            index_name.as_deref(),
-                        )
-                        .await?
+                let segments = if tokenizer_params.is_some() {
+                    None
+                } else {
+                    match preset_segments {
+                        Some(segments) => Some(segments),
+                        None => {
+                            load_segments_with_index_name(
+                                &ds,
+                                &column,
+                                document_granularity,
+                                index_name.as_deref(),
+                            )
+                            .await?
+                        }
                     }
+                    .filter(|segments| !segments.is_empty())
                 };
-                let segments = segments.filter(|segments| !segments.is_empty());
                 let (doc_tokenizer, query_tokenizer, opened_indices, base_scorer) = match segments {
                     None => {
                         // A residual-only distributed scope must not implicitly
                         // open every committed segment. Read tokenizer metadata
                         // from the pinned snapshot without constructing an index
                         // or borrowing any of its document/term statistics.
-                        let (doc_tokenizer, mut query_tokenizer) = match load_fts_tokenizer_params(
-                            &ds,
-                            &column,
-                            document_granularity,
-                            index_name.as_deref(),
-                        )
-                        .await?
-                        {
+                        let resolved_params = match tokenizer_params {
+                            Some(params) => Some(params),
+                            None => {
+                                load_fts_tokenizer_params(
+                                    &ds,
+                                    &column,
+                                    document_granularity,
+                                    index_name.as_deref(),
+                                )
+                                .await?
+                            }
+                        };
+                        let (doc_tokenizer, mut query_tokenizer) = match resolved_params {
                             Some(params) => {
                                 let tokenizer = params.build()?;
                                 let query_tokenizer = params

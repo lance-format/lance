@@ -345,8 +345,7 @@ async fn test_merge_insert_partial_struct_does_not_read_omitted_field() {
     .unwrap();
     let ds = write_fragments(vec![initial], LanceFileVersion::V2_1, Route::Indexed).await;
     let io = IOTracker::default();
-    let ds =
-        Arc::new(ds.with_object_store_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]));
+    let ds = Arc::new(ds.with_backend_wrappers([Arc::new(io.clone()) as Arc<dyn BackendWrapper>]));
 
     let source_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),

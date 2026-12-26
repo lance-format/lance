@@ -52,7 +52,7 @@ use tokio::sync::OnceCell;
 use tracing::instrument;
 
 use crate::local::{LocalObjectReader, join_local_io, to_local_path};
-use crate::object_store::DIRECT_IO_MIN_IOP_SIZE;
+use crate::storage::DIRECT_IO_MIN_IOP_SIZE;
 use crate::traits::{ByteStream, Reader, buffer_length, checked_usize, range_length};
 use crate::utils::tracking_store::IOTracker;
 
@@ -62,8 +62,10 @@ use crate::utils::tracking_store::IOTracker;
 /// 4 KiB logical blocks.
 pub const DIRECT_IO_ALIGN: usize = 4096;
 
-// `MAX_READ_PADDING` is the padding of a read widened to the fallback alignment.
-const _: () = assert!(MAX_READ_PADDING == 2 * DIRECT_IO_ALIGN);
+// `MAX_READ_PADDING` is the padding of a read widened to the fallback alignment (two
+// units), plus the spare bytes of a pool block that had to be over-allocated to align it
+// (one unit).
+const _: () = assert!(MAX_READ_PADDING == 3 * DIRECT_IO_ALIGN);
 
 /// Minimum alignment of the buffer allocated for a direct read.
 ///
@@ -660,8 +662,8 @@ impl Reader for DirectObjectReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object_store::providers::local::FileStoreProvider;
-    use crate::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use crate::storage::providers::local::FileStoreProvider;
+    use crate::storage::{Storage, StorageParams, StorageRegistry};
     use futures::TryStreamExt;
     use rstest::rstest;
     use std::io::Write;
@@ -800,11 +802,11 @@ mod tests {
         let (_dir, path, data) = create_test_file(size);
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
         // `file+direct` is opt-in: it is not in the default registry.
-        assert!(ObjectStore::from_uri(&uri).await.is_err());
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        assert!(Storage::from_uri(&uri).await.is_err());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("file+direct", Arc::new(FileStoreProvider));
         let (store, object_path) =
-            ObjectStore::from_uri_and_params(registry, &uri, &ObjectStoreParams::default())
+            Storage::from_uri_and_params(registry, &uri, &StorageParams::default())
                 .await
                 .unwrap();
         assert!(store.is_local());
@@ -877,10 +879,10 @@ mod tests {
             return;
         }
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("file+direct", Arc::new(FileStoreProvider));
         let (store, object_path) =
-            ObjectStore::from_uri_and_params(registry, &uri, &ObjectStoreParams::default())
+            Storage::from_uri_and_params(registry, &uri, &StorageParams::default())
                 .await
                 .unwrap();
         let reader = store.open(&object_path).await.unwrap();
@@ -951,13 +953,13 @@ mod tests {
             return;
         }
         let uri = format!("file+direct://{}", path.canonicalize().unwrap().display());
-        let registry = Arc::new(ObjectStoreRegistry::default());
+        let registry = Arc::new(StorageRegistry::default());
         registry.insert("file+direct", Arc::new(FileStoreProvider));
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             block_size: Some(usize::MAX),
             ..Default::default()
         };
-        let (store, object_path) = ObjectStore::from_uri_and_params(registry, &uri, &params)
+        let (store, object_path) = Storage::from_uri_and_params(registry, &uri, &params)
             .await
             .unwrap();
         let reader = store.open(&object_path).await.unwrap();
@@ -1122,6 +1124,8 @@ mod tests {
     /// Lends 4096-aligned blocks of a fixed size, or of the requested length rounded up to
     /// 4096 when `block` is `None`, and reports the block size as the loan's capacity.
     struct SizedPoolAllocator {
+        // The pool is global, but only this thread's synchronous read should borrow from it.
+        test_thread: std::thread::ThreadId,
         block: Option<usize>,
         /// Whether to report the capacity (`with_capacity`) or not (`new`).
         report: bool,
@@ -1132,6 +1136,9 @@ mod tests {
     // capacity, which covers every `len` the test asks for, and stays valid until `release`.
     unsafe impl crate::buffer_pool::DirectBufAllocator for SizedPoolAllocator {
         fn alloc(&self, len: usize) -> Option<crate::buffer_pool::PoolBuf> {
+            if std::thread::current().id() != self.test_thread {
+                return None;
+            }
             let capacity = self.block.unwrap_or(len.next_multiple_of(4096));
             if len > capacity {
                 return None;
@@ -1175,6 +1182,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::buffer_pool::set_direct_buf_allocator(Some(Arc::new(SizedPoolAllocator {
+            test_thread: std::thread::current().id(),
             block,
             report,
             releases: releases.clone(),
@@ -1200,6 +1208,12 @@ mod tests {
             return;
         };
         assert_eq!(tight.len, size.next_multiple_of(4096));
+
+        // A pool that over-allocates by one alignment unit to align its blocks reports the
+        // extra unit, and the buffer is still within the limit consumers rely on.
+        let padded =
+            pool_read_extent(Some(size.next_multiple_of(4096) + 4096), true).expect("registered");
+        assert_eq!(padded.len, size.next_multiple_of(4096) + 4096);
 
         let oversized = pool_read_extent(Some(4 * 1024 * 1024), true).expect("registered");
         assert_eq!(oversized.len, 4 * 1024 * 1024);

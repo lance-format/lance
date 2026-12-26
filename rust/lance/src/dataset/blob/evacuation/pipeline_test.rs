@@ -18,7 +18,7 @@ use futures::{StreamExt, stream::BoxStream};
 use lance_arrow::BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult,
     MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path as ObjPath,
@@ -720,7 +720,7 @@ async fn evacuation_overlaps_io_across_all_phases_within_store_cap() {
     let probe = PhaseProbe::new(2);
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(4),
                 block_size: Some(64 * 1024),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
@@ -816,7 +816,7 @@ async fn evacuation_respects_tighter_registered_base_io_parallelism() {
     let base_probe = PhaseProbe::new(2);
     let mut ds = DatasetBuilder::from_uri(primary_dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(16),
                 ..Default::default()
             }),
@@ -824,7 +824,7 @@ async fn evacuation_respects_tighter_registered_base_io_parallelism() {
         })
         .with_base_store_params(
             &base_uri,
-            ObjectStoreParams {
+            StorageParams {
                 io_parallelism: Some(2),
                 block_size: Some(64 * 1024),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(base_probe.clone()))],
@@ -903,7 +903,7 @@ async fn evacuation_coalesces_sparse_pack_gets_and_preserves_pack_rotation(
     let probe = PhaseProbe::new(1);
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 block_size: Some(64 * 1024),
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
@@ -983,7 +983,7 @@ async fn evacuation_streams_oversized_blob_without_coalescing_buffer() {
     let probe = PhaseProbe::new(1);
     let ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 block_size: Some(64 * 1024),
                 io_parallelism: Some(4),
                 backend_wrappers: vec![Arc::new(PhaseProbeWrapper(probe.clone()))],
@@ -994,11 +994,8 @@ async fn evacuation_streams_oversized_blob_without_coalescing_buffer() {
         .load()
         .await
         .unwrap();
-    let capped_store = ds
-        .table_state
-        .object_store
-        .with_max_iop_size_for_test(64 * 1024);
-    let mut ds = ds.with_object_store(Arc::new(capped_store), None);
+    let capped_store = ds.table_state.storage.with_max_iop_size_for_test(64 * 1024);
+    let mut ds = ds.with_storage(Arc::new(capped_store), None);
 
     probe.start();
     let metrics = ds
@@ -1047,7 +1044,7 @@ async fn evacuation_concurrent_rewrite_failure_reclaims_completed_and_in_flight_
     let arrived = wrapper.arrived.clone();
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 io_parallelism: Some(2),
                 backend_wrappers: vec![wrapper],
                 ..Default::default()

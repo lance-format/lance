@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Float64Type, Int32Type, Int64Type, UInt8Type, UInt64Type};
+use arrow_array::types::{Float32Type, Float64Type, Int32Type, Int64Type, UInt8Type, UInt64Type};
 use arrow_array::{
     Array, FixedSizeListArray, Float32Array, LargeBinaryArray, RecordBatch, RecordBatchIterator,
     StructArray, record_batch,
@@ -18,13 +18,14 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_expr::{Volatility, create_udf};
 use datafusion_physical_plan::{ExecutionPlan, collect, displayable};
 use lance::dataset::WriteParams;
-use lance::dataset::udtf::HybridQueryUDTFBuilder;
+use lance::dataset::udtf::{HybridQueryUDTFBuilder, VectorQueryUDTFBuilder};
 use lance::index::vector::VectorIndexParams;
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance::io::exec::filtered_read::FilteredReadExec;
 use lance::io::exec::fts::{FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec};
 use lance::{BlobArrayBuilder, Dataset, blob_field};
-use lance_core::datatypes::BLOB_V2_DESC_TYPE;
+use lance_core::datatypes::{BLOB_V2_DESC_TYPE, BlobHandling};
+use lance_core::utils::address::RowAddress;
 use lance_datafusion::utils::PARTITIONS_SEARCHED_METRIC;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_index::IndexType;
@@ -111,6 +112,14 @@ fn context(dataset: Arc<Dataset>, partitions: usize, batch_size: usize) -> Sessi
             .with_batch_size(batch_size),
     );
     ctx.register_udtf(
+        "vector_search",
+        Arc::new(
+            VectorQueryUDTFBuilder::builder()
+                .register_table("docs", dataset.clone())
+                .build(),
+        ),
+    );
+    ctx.register_udtf(
         "hybrid",
         Arc::new(
             HybridQueryUDTFBuilder::builder()
@@ -119,6 +128,13 @@ fn context(dataset: Arc<Dataset>, partitions: usize, batch_size: usize) -> Sessi
         ),
     );
     ctx
+}
+
+fn vector_relation(options: Value) -> String {
+    format!(
+        r#"vector_search('docs', '{{"column":"embedding","q":[0,0]}}', '{}')"#,
+        options.to_string().replace('\'', "''")
+    )
 }
 
 fn relation(mut options: Value) -> String {
@@ -143,6 +159,132 @@ async fn query(ctx: &SessionContext, sql: &str) -> RecordBatch {
     let schema = frame.schema().as_arrow().clone();
     let batches = frame.collect().await.unwrap();
     arrow_select::concat::concat_batches(&Arc::new(schema), &batches).unwrap()
+}
+
+#[rstest]
+#[case::prefilter(json!({"limit":2, "filter":"id <> 0"}), "", vec![1, 2], vec![1.0, 9.0])]
+#[case::postfilter(json!({"limit":2}), "WHERE id <> 0", vec![1], vec![1.0])]
+#[tokio::test]
+async fn vector_search_dataset_sql(
+    #[case] options: Value,
+    #[case] where_clause: &str,
+    #[case] ids: Vec<i32>,
+    #[case] distances: Vec<f32>,
+) {
+    let data = dataset(false, false).await;
+    let sql = format!(
+        r#"SELECT id, _distance FROM vector_search(
+            'dataset', '{{"column":"embedding","q":[0,0]}}', '{options}'
+        ) {where_clause} ORDER BY _distance"#
+    );
+    let batches = data
+        .sql(&sql)
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    let result = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &ids);
+    assert_eq!(
+        result["_distance"].as_primitive::<Float32Type>().values(),
+        &distances
+    );
+}
+
+#[tokio::test]
+async fn vector_search_registered_index_and_unindexed_rows() {
+    let mut data = dataset(true, false).await;
+    add_vector_index(&mut data, true).await;
+    let mut flat = data.scan();
+    flat.nearest("embedding", &Float32Array::from(vec![3.0, 0.0]), 3)
+        .unwrap()
+        .use_index(false)
+        .project(&["_rowid", "_distance"])
+        .unwrap();
+    let expected = flat.try_into_batch().await.unwrap();
+
+    let ctx = context(Arc::new(data), 4, 1);
+    let sql = r#"SELECT _rowid, _distance FROM vector_search(
+        'docs', '{"column":"embedding","q":[3,0]}', '{"limit":3,"with_row_id":true}'
+    ) ORDER BY _distance, _rowid"#;
+    let plan = ctx
+        .sql(sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let display = displayable(plan.as_ref()).indent(true).to_string();
+    assert!(display.contains("ANN"), "{display}");
+    let schema = plan.schema();
+    let batches = collect(plan, ctx.task_ctx()).await.unwrap();
+    let hits = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+
+    // The appended row ties an indexed row. Compare with an exact scan
+    // independently of tie order and check that both row identities survive.
+    let distances = |batch: &RecordBatch| {
+        let ids = batch["_rowid"].as_primitive::<UInt64Type>();
+        let distances = batch["_distance"].as_primitive::<Float32Type>();
+        ids.iter().zip(distances).collect::<HashMap<_, _>>()
+    };
+    assert_eq!(
+        hits["_rowid"].as_primitive::<UInt64Type>().values(),
+        &[2, 4, 1]
+    );
+    assert_eq!(distances(&hits), distances(&expected));
+}
+
+#[tokio::test]
+async fn vector_search_projected_hits_and_metadata() {
+    let data = dataset(true, false).await;
+    let table = r#"vector_search('docs', '{"column":"embedding","q":[7,0]}', '{"limit":2}')"#;
+    let sql = format!("SELECT id FROM {table} ORDER BY id LIMIT 1");
+    let batches = data
+        .sql(&sql)
+        .table_name("docs")
+        .with_row_id(true)
+        .with_row_addr(true)
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    assert_eq!(batches[0]["id"].as_primitive::<Int32Type>().values(), &[2]);
+    assert_eq!(
+        batches[0]["_rowid"].as_primitive::<UInt64Type>().values(),
+        &[2]
+    );
+    assert_eq!(
+        batches[0]["_rowaddr"].as_primitive::<UInt64Type>().values(),
+        &[u64::from(RowAddress::new_from_parts(1, 0))]
+    );
+    let ctx = context(Arc::new(data), 2, 1);
+    let count = query(&ctx, &format!("SELECT count(*) AS n FROM {table}")).await;
+    assert_eq!(count["n"].as_primitive::<Int64Type>().value(0), 2);
+}
+
+#[rstest]
+#[case::zero(json!({"limit":0}), "positive i64")]
+#[case::missing(json!({}), "missing field")]
+#[case::unknown(json!({"limit":2, "fts_candidates":1}), "unknown field")]
+#[case::non_boolean(json!({"limit":2,"filter":"id"}), "Boolean")]
+#[case::volatile(json!({"limit":2,"filter":"random() > 0"}), "deterministic")]
+#[tokio::test]
+async fn vector_search_invalid_options(#[case] options: Value, #[case] message: &str) {
+    let ctx = context(Arc::new(dataset(false, false).await), 1, 1024);
+    let sql = format!("SELECT * FROM {}", vector_relation(options));
+    let error = ctx.sql(&sql).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DataFusionError::Plan(_) | DataFusionError::Context(_, _)
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains(message), "{error}");
 }
 
 #[rstest]
@@ -824,12 +966,7 @@ async fn hybrid_provider_projection_and_limit_hint() {
     }
 }
 
-#[rstest]
-#[case::indexed(false)]
-#[case::partial_coverage(true)]
-#[tokio::test]
-async fn hybrid_vector_index_and_residuals(#[case] append: bool) {
-    let mut data = dataset(true, true).await;
+async fn add_vector_index(data: &mut Dataset, append: bool) {
     data.create_index(
         &["embedding"],
         IndexType::IvfFlat,
@@ -848,6 +985,15 @@ async fn hybrid_vector_index_and_residuals(#[case] append: bool) {
         .await
         .unwrap();
     }
+}
+
+#[rstest]
+#[case::indexed(false)]
+#[case::partial_coverage(true)]
+#[tokio::test]
+async fn hybrid_vector_index_and_residuals(#[case] append: bool) {
+    let mut data = dataset(true, true).await;
+    add_vector_index(&mut data, append).await;
     let data = Arc::new(data);
     let mut candidate_sets = Vec::with_capacity(2);
     for use_index in [false, true] {
@@ -982,7 +1128,7 @@ async fn hybrid_invalid_vector(#[case] vector: Value, #[case] message: &str) {
 
 #[rstest]
 #[tokio::test]
-async fn hybrid_blob_descriptor_schema_and_filter(
+async fn search_blob_descriptor_schema_and_filter(
     #[values(LanceFileVersion::V2_2, LanceFileVersion::V2_3)] version: LanceFileVersion,
     #[values(false, true)] stable: bool,
 ) {
@@ -1042,6 +1188,23 @@ async fn hybrid_blob_descriptor_schema_and_filter(
         expected["nested"].as_struct()["blob"].data_type(),
         &*BLOB_V2_DESC_TYPE
     );
+    // Candidate filters use descriptors even when winner payloads are binary.
+    let table = vector_relation(json!({"limit":3,"filter":"direct['size'] > 1"}));
+    let binary = data
+        .sql(&format!("SELECT id, direct FROM {table} ORDER BY id"))
+        .table_name("docs")
+        .blob_handling(BlobHandling::AllBinary)
+        .build()
+        .await
+        .unwrap()
+        .into_batch_records()
+        .await
+        .unwrap();
+    let binary = arrow_select::concat::concat_batches(&binary[0].schema(), &binary).unwrap();
+    assert_eq!(binary["id"].as_primitive::<Int32Type>().values(), &[2, 3]);
+    assert_eq!(binary["direct"].as_binary::<i64>().value(0), b"ccc");
+    assert_eq!(binary["direct"].as_binary::<i64>().value(1), b"dddd");
+
     let ctx = context(data, 4, 1);
     let table = relation(json!({}));
     let frame = ctx
@@ -1103,7 +1266,7 @@ async fn hybrid_blob_descriptor_schema_and_filter(
 #[case::score_case("_ScOrE", 0)]
 #[case::distance_case("_DISTANCE", 1)]
 #[tokio::test]
-async fn hybrid_schema_collision(#[case] name: &str, #[case] index: usize) {
+async fn search_schema_collision(#[case] name: &str, #[case] index: usize) {
     let batch = batch();
     let mut fields = batch.schema().fields().to_vec();
     fields[index] = Arc::new(fields[index].as_ref().clone().with_name(name));
@@ -1120,6 +1283,25 @@ async fn hybrid_schema_collision(#[case] name: &str, #[case] index: usize) {
     .await
     .unwrap();
     let ctx = context(Arc::new(data), 1, 1024);
+    let sql = format!("SELECT * FROM {}", vector_relation(json!({"limit":1})));
+    if name.eq_ignore_ascii_case("_distance") {
+        let error = ctx.sql(&sql).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DataFusionError::Plan(_) | DataFusionError::Context(_, _)
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains(&format!("field {name}")),
+            "{error}"
+        );
+    } else {
+        let result = query(&ctx, &sql).await;
+        assert_eq!(result[name].as_primitive::<Int32Type>().value(0), 0);
+    }
+
     for options in [
         json!({}),
         json!({"with_row_id":false,"filter":"embedding IS NOT NULL"}),
@@ -1181,8 +1363,14 @@ async fn hybrid_respects_caller_memory_pool() {
 #[case::null("hybrid(NULL, '{}', '{}', '{}')", "argument 1")]
 #[case::unregistered("hybrid('missing', '{}', '{}', '{}')", "not registered")]
 #[case::invalid_json("hybrid('docs', '{', '{}', '{}')", "vector JSON")]
+#[case::vector_arity("vector_search('docs', '{}')", "requires")]
+#[case::vector_table("vector_search('missing', '{}', '{}')", "not registered")]
+#[case::vector_dimensions(
+    r#"vector_search('docs','{"column":"embedding","q":[1]}','{"limit":1}')"#,
+    "expected 2"
+)]
 #[tokio::test]
-async fn hybrid_argument_errors(#[case] call: &str, #[case] message: &str) {
+async fn search_argument_errors(#[case] call: &str, #[case] message: &str) {
     let ctx = context(Arc::new(dataset(false, false).await), 1, 1024);
     let error = ctx.sql(&format!("SELECT * FROM {call}")).await.unwrap_err();
     assert!(
@@ -1196,7 +1384,7 @@ async fn hybrid_argument_errors(#[case] call: &str, #[case] message: &str) {
 }
 
 #[tokio::test]
-async fn hybrid_null_vector_lexical_candidate() {
+async fn search_null_vector_lexical_candidate() {
     let batch = batch();
     let vector = batch["embedding"].as_fixed_size_list();
     let vector = FixedSizeListArray::try_new(
@@ -1221,6 +1409,9 @@ async fn hybrid_null_vector_lexical_candidate() {
     .await
     .unwrap();
     let ctx = context(Arc::new(data), 4, 1);
+    let table = vector_relation(json!({"limit":4}));
+    let hits = query(&ctx, &format!("SELECT id FROM {table} ORDER BY _distance")).await;
+    assert_eq!(hits["id"].as_primitive::<Int32Type>().values(), &[0, 1, 3]);
     let table = relation(json!({"filter":"id = 2"}));
     let result = query(&ctx, &format!("SELECT id, _relevance_score FROM {table}")).await;
     assert_eq!(result["id"].as_primitive::<Int32Type>().values(), &[2]);

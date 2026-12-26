@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use lance_core::Error;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::storage::{
     CopyOptions, Error as StorageError, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, PaginatedListOptions, PaginatedListResult, Path, PathPart, PutMultipartOptions,
@@ -138,8 +138,8 @@ impl StorageBackend for RecordingStore {
     }
 }
 
-async fn fixture(deny_list: bool) -> (Arc<ObjectStore>, Refs, Path, RequestLog) {
-    let (seed_store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+async fn fixture(deny_list: bool) -> (Arc<Storage>, Refs, Path, RequestLog) {
+    let (seed_store, base) = Storage::from_uri("memory:///table").await.unwrap();
     let log: RequestLog = Arc::new(Mutex::new(Vec::new()));
     let mut wrapped = seed_store.as_ref().clone();
     let log_for_wrapper = log.clone();
@@ -167,14 +167,14 @@ fn drain_log(log: &RequestLog) -> Vec<(&'static str, Path)> {
     std::mem::take(&mut *log.lock().unwrap())
 }
 
-async fn put_raw_tag(store: &ObjectStore, base: &Path, filename: &str, version: u64) -> Path {
+async fn put_raw_tag(store: &Storage, base: &Path, filename: &str, version: u64) -> Path {
     let path = base_tags_path(base).join(PathPart::parse(filename).unwrap());
     let json = format!(r#"{{"version":{version},"manifestSize":12}}"#);
     store.put(&path, json.as_bytes()).await.unwrap();
     path
 }
 
-async fn seed_standard_tags(store: &ObjectStore, base: &Path) -> Path {
+async fn seed_standard_tags(store: &Storage, base: &Path) -> Path {
     let dir = base_tags_path(base);
     put_raw_tag(store, base, "alpha.json", 1).await;
     let release_path = tag_path(base, "release");

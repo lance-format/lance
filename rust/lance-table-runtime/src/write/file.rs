@@ -24,11 +24,11 @@ use lance_file::{
         self as current_writer, FileWriteResult, FileWriteSummary, FileWriter, FileWriterOptions,
     },
 };
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::object_writer::{PendingSinglePutCollector, WriteResult};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Error as StorageError;
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_io::traits::Writer;
 use lance_io::utils::CachedFileSize;
 use lance_table::{
@@ -178,7 +178,7 @@ pub(super) struct V2WriterAdapter {
 }
 
 pub(super) struct FilePromotion {
-    object_store: ObjectStore,
+    storage: Storage,
     staging_path: Path,
     final_path: Path,
 }
@@ -186,7 +186,7 @@ pub(super) struct FilePromotion {
 impl FilePromotion {
     async fn promote(&self, written: FileWriteResult) -> Result<()> {
         match self
-            .object_store
+            .storage
             .copy_if_not_exists(&self.staging_path, &self.final_path)
             .await
         {
@@ -196,7 +196,7 @@ impl FilePromotion {
             }
             Err(error) => return Err(error.into()),
         }
-        self.object_store
+        self.storage
             .delete(&self.staging_path)
             .await
             .map_err(|error| Error::io(error.to_string()))?;
@@ -218,7 +218,7 @@ impl FilePromotion {
                 .into(),
             }))
         };
-        if self.object_store.size(&self.final_path).await? != size
+        if self.storage.size(&self.final_path).await? != size
             || !self.range_matches(0..descriptor_start).await?
         {
             return Err(conflict());
@@ -228,8 +228,8 @@ impl FilePromotion {
         }
 
         let scheduler = ScanScheduler::new(
-            Arc::new(self.object_store.clone()),
-            SchedulerConfig::max_bandwidth(&self.object_store),
+            Arc::new(self.storage.clone()),
+            SchedulerConfig::max_bandwidth(&self.storage),
         );
         let staged = scheduler
             .open_file(&self.staging_path, &CachedFileSize::new(size))
@@ -245,12 +245,12 @@ impl FilePromotion {
         }
         let descriptor_range = descriptor_start..descriptor_end;
         let staged = self
-            .object_store
-            .read_range(&self.staging_path, descriptor_range.clone())
+            .storage
+            .read_range_raw(&self.staging_path, descriptor_range.clone())
             .await?;
         let existing = self
-            .object_store
-            .read_range(&self.final_path, descriptor_range)
+            .storage
+            .read_range_raw(&self.final_path, descriptor_range)
             .await?;
         if !file_descriptors_match(&staged, &existing) {
             return Err(conflict());
@@ -264,12 +264,12 @@ impl FilePromotion {
         while start < range.end {
             let end = range.end.min(start.saturating_add(CHUNK_SIZE));
             let staged = self
-                .object_store
-                .read_range(&self.staging_path, start..end)
+                .storage
+                .read_range_raw(&self.staging_path, start..end)
                 .await?;
             let existing = self
-                .object_store
-                .read_range(&self.final_path, start..end)
+                .storage
+                .read_range_raw(&self.final_path, start..end)
                 .await?;
             if staged != existing {
                 return Ok(false);
@@ -280,7 +280,7 @@ impl FilePromotion {
     }
 
     async fn abort(&self) {
-        let _ = self.object_store.delete(&self.staging_path).await;
+        let _ = self.storage.delete(&self.staging_path).await;
     }
 }
 
@@ -527,8 +527,8 @@ pub struct WriterOptions {
     pub(super) external_base_resolver: Option<Arc<ExternalBaseResolver>>,
     pub(super) allow_external_blob_outside_bases: bool,
     pub(super) external_blob_mode: ExternalBlobMode,
-    pub(super) source_store_registry: Arc<ObjectStoreRegistry>,
-    pub(super) source_store_params: ObjectStoreParams,
+    pub(super) source_store_registry: Arc<StorageRegistry>,
+    pub(super) source_store_params: StorageParams,
     pub(super) blob_pack_file_size_threshold: Option<usize>,
     pub(super) file_writer_options: FileWriterOptions,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
@@ -538,7 +538,7 @@ pub struct WriterOptions {
 
 impl WriterOptions {
     pub(super) fn update(
-        source_store_registry: Arc<ObjectStoreRegistry>,
+        source_store_registry: Arc<StorageRegistry>,
         external_base_resolver: Option<Arc<ExternalBaseResolver>>,
         allow_external_blob_outside_bases: bool,
         file_writer_options: FileWriterOptions,
@@ -575,7 +575,7 @@ impl WriterOptions {
 }
 
 pub(super) async fn open_v1_writer(
-    object_store: &ObjectStore,
+    storage: &Storage,
     schema: &Schema,
     base_dir: &Path,
     options: WriterOptions,
@@ -593,7 +593,7 @@ pub(super) async fn open_v1_writer(
     );
     Ok(Box::new(V1WriterAdapter {
         writer: V1FileWriter::<ManifestDescribing>::try_new(
-            object_store,
+            storage,
             &full_path,
             schema.clone(),
             &Default::default(),
@@ -606,7 +606,7 @@ pub(super) async fn open_v1_writer(
 
 pub(super) async fn open_current_writer<F>(
     create_file_writer: F,
-    object_store: &ObjectStore,
+    storage: &Storage,
     schema: &Schema,
     base_dir: &Path,
     options: WriterOptions,
@@ -636,14 +636,14 @@ where
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
     let writer = if promotion_target.is_none() {
-        object_store
+        storage
             .create_new_data_file_with_pending_collector(&writer_path, pending_single_puts)
             .await?
     } else {
-        object_store.create(&writer_path).await?
+        storage.create(&writer_path).await?
     };
     let promotion = promotion_target.map(|final_path| FilePromotion {
-        object_store: object_store.clone(),
+        storage: storage.clone(),
         staging_path: writer_path,
         final_path,
     });
@@ -727,7 +727,7 @@ impl Writer for DeferredBlobWriter {
 }
 
 pub(super) async fn create_blob_data_writer(
-    store: &ObjectStore,
+    store: &Storage,
     path: &Path,
     resolver: Option<&ExternalBaseResolver>,
 ) -> Result<Box<dyn Writer>> {
@@ -735,17 +735,17 @@ pub(super) async fn create_blob_data_writer(
         let store = store.clone();
         let path = path.clone();
         Ok(Box::new(DeferredBlobWriter::Opening(Box::pin(
-            async move { store.create(&path).await },
+            async move { store.create(&path).await.map_err(Into::into) },
         ))))
     } else {
-        store.create(path).await
+        store.create(path).await.map_err(Into::into)
     }
 }
 
 pub(super) async fn open_current_blob_v2_writer<F>(
     version: ConcreteFileVersion,
     create_file_writer: F,
-    object_store: &ObjectStore,
+    storage: &Storage,
     schema: &Schema,
     base_dir: &Path,
     options: WriterOptions,
@@ -784,14 +784,10 @@ where
         final_path,
         preassigned_data_file_name.is_some(),
     );
-    let writer = create_blob_data_writer(
-        object_store,
-        &writer_path,
-        external_base_resolver.as_deref(),
-    )
-    .await?;
+    let writer =
+        create_blob_data_writer(storage, &writer_path, external_base_resolver.as_deref()).await?;
     let promotion = promotion_target.map(|final_path| FilePromotion {
-        object_store: object_store.clone(),
+        storage: storage.clone(),
         staging_path: writer_path,
         final_path,
     });
@@ -803,7 +799,7 @@ where
         file_writer_options,
     )?;
     let mut preprocessor = BlobPreprocessor::new(
-        object_store.clone(),
+        storage.clone(),
         data_dir,
         data_file_key,
         schema,
@@ -881,14 +877,14 @@ fn create_current_file_writer(
 
 pub async fn open_writer(
     version: ConcreteFileVersion,
-    object_store: &ObjectStore,
+    storage: &Storage,
     schema: &Schema,
     base_dir: &Path,
     options: WriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
     validate_decimal32_and_decimal64(schema, version)?;
     match version {
-        ConcreteFileVersion::V1 => open_v1_writer(object_store, schema, base_dir, options).await,
+        ConcreteFileVersion::V1 => open_v1_writer(storage, schema, base_dir, options).await,
         ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
             open_current_writer(
                 move |object_writer, schema, filename, base_id, options| {
@@ -901,7 +897,7 @@ pub async fn open_writer(
                         options,
                     )
                 },
-                object_store,
+                storage,
                 schema,
                 base_dir,
                 options,
@@ -923,15 +919,14 @@ pub async fn open_writer(
                 open_current_blob_v2_writer(
                     version,
                     create_file_writer,
-                    object_store,
+                    storage,
                     schema,
                     base_dir,
                     options,
                 )
                 .await
             } else {
-                open_current_writer(create_file_writer, object_store, schema, base_dir, options)
-                    .await
+                open_current_writer(create_file_writer, storage, schema, base_dir, options).await
             }
         }
     }
@@ -1065,7 +1060,7 @@ pub async fn open_update_writer_in_base_with_options(
         options.base_id = (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id);
         open_writer(
             version,
-            &base_info.object_store,
+            &base_info.storage,
             schema,
             &base_info.base_dir,
             options,
@@ -1074,7 +1069,7 @@ pub async fn open_update_writer_in_base_with_options(
     } else {
         open_writer(
             version,
-            &dataset.state.object_store,
+            &dataset.state.storage,
             schema,
             &dataset.state.base,
             options,
@@ -1102,11 +1097,11 @@ mod tests {
 
     #[tokio::test]
     async fn reserved_file_promotion_checks_data_and_allows_descriptor_map_order() {
-        let store = ObjectStore::memory();
+        let store = Storage::memory();
         let staging_path = Path::from("staging");
         let final_path = Path::from("reserved");
         let promotion = FilePromotion {
-            object_store: store.clone(),
+            storage: store.clone(),
             staging_path: staging_path.clone(),
             final_path: final_path.clone(),
         };

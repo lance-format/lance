@@ -24,9 +24,9 @@ use lance_index::prefilter::{NoFilter, PreFilter};
 use lance_index::vector::bq::storage::{RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN};
 use lance_index::vector::storage::{IndexFileKey, OriginLatencyClass, VectorStore};
 use lance_index::vector::{ApproxMode, PartitionSearchControl, Query};
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{BudgetReader, QueryId, ReadMemoryBudget};
 use lance_io::scheduler::IoStats;
+use lance_io::storage::StorageParams;
 use lance_io::utils::tracking_store::IoRequestRecord;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
@@ -127,7 +127,7 @@ fn session() -> Session {
 async fn open(uri: &str, uuid: Uuid, session: Session) -> (Dataset, Arc<dyn VectorIndex>) {
     let dataset = DatasetBuilder::from_uri(uri)
         .with_session(Arc::new(session))
-        .with_store_params(ObjectStoreParams {
+        .with_store_params(StorageParams {
             // Fit both manifest and data-file footers while limiting the
             // scheduler's coalescing gap for the physical I/O assertions.
             block_size: Some(lance_file::reader::FOOTER_LEN),
@@ -248,7 +248,7 @@ async fn declined_fast_and_full_share_cold_planes_then_reload_after_drop_and_evi
     let native = rabit_index(&index);
     assert!(native.uses_rabit_plane_cache());
     assert!(native.storage.supports_candidate_reads());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let full = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 2);
     let mut fast = full.clone();
     fast.approx_mode = ApproxMode::Fast;
@@ -285,7 +285,7 @@ async fn declined_fast_and_full_share_cold_planes_then_reload_after_drop_and_evi
         session().with_rabit_scan_factory(Arc::new(DeclineScan::new(RabitCacheLayout::Planes))),
     )
     .await;
-    let cold_store = &cold_dataset.table_state.object_store;
+    let cold_store = &cold_dataset.table_state.storage;
     cold_store.io_stats_incremental();
     let cold_full = probes
         .single_result(&cold_index, &full, Arc::new(NoFilter), None)
@@ -490,7 +490,7 @@ async fn declined_fast_reads_expected_code_columns(
         layout == RabitCacheLayout::Planes
     );
     assert!(native.storage.supports_candidate_reads());
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
     query.approx_mode = ApproxMode::Fast;
     let (partitions, distances) = index.find_partitions(&query).unwrap();
@@ -736,7 +736,7 @@ async fn factory_plane_reads_hold_session_budget() {
             recorder: recorder.clone(),
             io: io.clone(),
         });
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         store.io_stats_incremental();
         // Scope the native prepare trace without a finite task-pool reservation.
         let trace = Arc::new(SearchTrace::default());

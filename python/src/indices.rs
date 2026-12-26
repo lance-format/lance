@@ -25,11 +25,12 @@ use lance::index::{
     IndexScanIvfStatistics, IndexScanScalarStatistics, IndexScanSegmentStatistics,
     IndexScanStatistics, IndexSegment, IndexTermStatistics, IntoIndexSegment,
 };
-use lance::io::ObjectStore;
+use lance::io::Storage;
 use lance_arrow::list::ListArrayExt;
 use lance_core::ROW_ID;
 use lance_core::datatypes::Schema;
 use lance_index::progress::NoopIndexBuildProgress;
+use lance_index::resources::admission::check_unscoped_index_build;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::ivf::shuffler::{IvfShuffler, shuffle_vectors};
 use lance_index::vector::utils::is_finite;
@@ -59,7 +60,7 @@ use crate::dataset::scalar_value_to_py;
 use crate::fragment::FileFragment;
 use crate::utils::{PyJson, PyLance, parse_distance_type};
 use crate::{
-    dataset::Dataset, error::PythonErrorExt, file::object_store_from_uri_or_path_no_options, rt,
+    dataset::Dataset, error::PythonErrorExt, file::storage_from_uri_or_path_no_options, rt,
 };
 use lance::index::vector::ivf::write_ivf_pq_file_from_existing_index;
 use lance_index::{IndexDescription, IndexType};
@@ -445,8 +446,12 @@ async fn do_transform_vectors(
         .await
         .infer_error()?;
 
-    let (obj_store, path) = object_store_from_uri_or_path_no_options(dst_uri).await?;
-    let writer = obj_store.create(&path).await.infer_error()?;
+    let (obj_store, path) = storage_from_uri_or_path_no_options(dst_uri).await?;
+    let writer = obj_store
+        .create(&path)
+        .await
+        .map_err(lance_core::Error::from)
+        .infer_error()?;
     write_vector_storage(
         &dataset.ds,
         transform_input,
@@ -529,7 +534,9 @@ async fn do_shuffle_transformed_vectors(
     ivf_centroids: FixedSizeListArray,
     shuffle_output_root_filename: &str,
 ) -> PyResult<Vec<String>> {
-    let (obj_store, path) = ObjectStore::from_path(dir_path).infer_error()?;
+    let (obj_store, path) = Storage::from_path(dir_path)
+        .map_err(lance_core::Error::from)
+        .infer_error()?;
     if !obj_store.is_local() {
         return Err(PyValueError::new_err(
             "shuffle_vectors input and output path is currently required to be local",
@@ -689,7 +696,7 @@ async fn do_load_shuffled_vectors(
     ivf_model: IvfModel,
     pq_model: ProductQuantizer,
 ) -> PyResult<()> {
-    let (_, path) = object_store_from_uri_or_path_no_options(dir_path).await?;
+    let (_, path) = storage_from_uri_or_path_no_options(dir_path).await?;
     let streams = IvfShuffler::load_partitioned_shuffles(&path, filenames)
         .await
         .infer_error()?;
@@ -726,8 +733,8 @@ async fn do_load_shuffled_vectors(
 
     let mut ds = dataset.ds.as_ref().clone();
     let index_dir = ds.indices_dir().clone().join(index_id.to_string());
-    let object_store = ds.object_store(None).await.infer_error()?;
-    let files = list_index_files_with_sizes(object_store.as_ref(), &index_dir)
+    let storage = ds.storage(None).await.infer_error()?;
+    let files = list_index_files_with_sizes(storage.as_ref(), &index_dir)
         .await
         .infer_error()?;
     let row_ids = std::mem::take(&mut *row_ids.lock().unwrap());
@@ -782,6 +789,7 @@ pub fn load_shuffled_vectors(
     index_name: Option<&str>,
     num_bits: u32,
 ) -> PyResult<()> {
+    check_unscoped_index_build("IVF PQ shuffled write").infer_error()?;
     let mut default_idx_name = column.to_string();
     default_idx_name.push_str("_idx");
     let idx_name = index_name.unwrap_or(default_idx_name.as_str());
@@ -1480,4 +1488,134 @@ pub fn register_indices(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     indices.add_wrapped(wrap_pyfunction!(get_ivf_model))?;
     m.add_submodule(&indices)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path, process::Command};
+
+    use arrow_array::{RecordBatch, RecordBatchIterator, types::Float32Type};
+    use lance::{
+        IndexBuildCoordinatorConfig, IndexBuildOptions, IndexBuildResources,
+        configure_index_build_coordinator, index_build_process_stats,
+    };
+    use lance_core::utils::tempfile::TempStrDir;
+    use lance_table::format::IndexFile;
+    use pyo3::exceptions::PyNotImplementedError;
+
+    use super::*;
+
+    async fn index_files(dataset: &LanceDataset) -> Vec<IndexFile> {
+        let storage = dataset.storage(None).await.unwrap();
+        let mut files = list_index_files_with_sizes(&storage, &dataset.indices_dir())
+            .await
+            .unwrap();
+        files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        files
+    }
+
+    #[test]
+    fn shuffled_vectors_admission() {
+        const CHILD: &str = "LANCE_TEST_PYTHON_SHUFFLED_VECTORS_ADMISSION";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "indices::tests::shuffled_vectors_admission"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        Python::initialize();
+        let directory = TempStrDir::default();
+        let uri = directory.as_ref();
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..16).map(|row| Some([Some(row as f32), Some(-2.0 * row as f32)])),
+            2,
+        );
+        let batch = RecordBatch::try_from_iter([("vector", Arc::new(vectors.clone()) as ArrayRef)])
+            .unwrap();
+        let schema = batch.schema();
+        rt().block_on(
+            None,
+            LanceDataset::write(RecordBatchIterator::new([Ok(batch)], schema), uri, None),
+        )
+        .unwrap()
+        .unwrap();
+        let dataset = Python::attach(|py| {
+            py.get_type::<Dataset>()
+                .call1((uri,))
+                .unwrap()
+                .extract::<Dataset>()
+                .unwrap()
+        });
+        fs::create_dir(Path::new(uri).join("_indices")).unwrap();
+        let before_files = rt().block_on(None, index_files(&dataset.ds)).unwrap();
+        let before_version = dataset.ds.version().version;
+
+        const GRANT: usize = 1 << 20;
+        let mut config = IndexBuildCoordinatorConfig {
+            total_memory_limit_bytes: GRANT,
+            default_memory_limit_bytes: GRANT,
+            max_queued_builds: 1,
+        };
+        config.total_memory_limit_bytes += config.overhead_bytes().unwrap();
+        configure_index_build_coordinator(config).unwrap();
+        let _held = rt()
+            .block_on(
+                None,
+                IndexBuildResources::acquire(
+                    IndexBuildOptions::default(),
+                    dataset.ds.session().shared_spill_store(),
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        let before = index_build_process_stats().unwrap();
+        assert_eq!(before.admission.active_builds, 1);
+        assert_eq!(before.admission.granted_memory_bytes, GRANT);
+        assert_eq!(before.admission.queued_builds, 0);
+
+        let centroids = vectors.slice(0, 1);
+        for dir_path in [uri, "unregistered-shuffle-test://root"] {
+            let error = load_shuffled_vectors(
+                vec!["missing-shuffle.lance".to_owned()],
+                dir_path,
+                &dataset,
+                "vector",
+                PyArrowType(centroids.to_data()),
+                PyArrowType(vectors.to_data()),
+                2,
+                2,
+                "l2",
+                None,
+                4,
+            )
+            .unwrap_err();
+            Python::attach(|py| {
+                assert!(error.is_instance_of::<PyNotImplementedError>(py), "{error}")
+            });
+            assert!(
+                error.to_string().contains("IVF PQ shuffled write"),
+                "{error}"
+            );
+            assert_eq!(index_build_process_stats().unwrap(), before);
+        }
+
+        let reopened = rt()
+            .block_on(None, LanceDataset::open(uri))
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.version().version, before_version);
+        assert_eq!(
+            rt().block_on(None, index_files(&reopened)).unwrap(),
+            before_files
+        );
+    }
 }

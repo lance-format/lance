@@ -2073,7 +2073,7 @@ mod tests {
             })
         });
         let policy = Arc::new(Mutex::new(policy));
-        let mut store = dataset.table_state.object_store.as_ref().clone();
+        let mut store = dataset.table_state.storage.as_ref().clone();
         store.apply_wrapper(&TestBackendWrapper::new(|inner| {
             Arc::new(ProxyBackend::new(inner, policy.clone()))
         }));
@@ -2386,7 +2386,7 @@ mod tests {
                 // A commit recomputes a missing bitmap from any segment it can open.
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
                     .await
                     .unwrap();
@@ -2453,7 +2453,7 @@ mod tests {
                 let segment = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
                 dataset
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
                     .await
                     .unwrap();

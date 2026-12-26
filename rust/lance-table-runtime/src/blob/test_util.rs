@@ -11,19 +11,19 @@ use bytes::Bytes;
 use chrono::Utc;
 use futures::StreamExt;
 use lance_derive::async_trait;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::{
     Attributes, BackendConfig, CopyOptions, Error as StorageError, GetOptions, GetResult,
     GetResultPayload, ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions,
     PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result as StorageResult, StorageBackend,
 };
-use lance_io::utils::testing::TestObjectStoreProvider;
+use lance_io::storage::{Storage, StorageParams};
+use lance_io::utils::testing::TestStorageProvider;
 use tokio::sync::{Notify, Semaphore};
 use url::Url;
 
 #[derive(Debug)]
-pub struct RecordingRangeObjectStore {
+pub struct RecordingRangeStorage {
     pub data: Bytes,
     pub gate: Option<Arc<Semaphore>>,
     pub head_requests: AtomicUsize,
@@ -34,7 +34,7 @@ pub struct RecordingRangeObjectStore {
     pub request_started: Arc<Notify>,
 }
 
-impl RecordingRangeObjectStore {
+impl RecordingRangeStorage {
     pub fn new(data: Bytes) -> Self {
         Self {
             data,
@@ -98,14 +98,14 @@ impl RecordingRangeObjectStore {
     }
 }
 
-impl std::fmt::Display for RecordingRangeObjectStore {
+impl std::fmt::Display for RecordingRangeStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RecordingRangeObjectStore")
+        write!(f, "RecordingRangeStorage")
     }
 }
 
 #[async_trait]
-impl StorageBackend for RecordingRangeObjectStore {
+impl StorageBackend for RecordingRangeStorage {
     async fn put_opts(
         &self,
         _location: &Path,
@@ -247,18 +247,18 @@ pub fn recording_range_store_with_url_and_block_size(
     data: Bytes,
     url: &str,
     block_size: Option<usize>,
-) -> (Arc<ObjectStore>, Arc<RecordingRangeObjectStore>) {
+) -> (Arc<Storage>, Arc<RecordingRangeStorage>) {
     const TEST_RANGE_STORE_SIZE: usize = 128 * 1024;
     let mut padded = vec![0; TEST_RANGE_STORE_SIZE.max(data.len())];
     padded[..data.len()].copy_from_slice(data.as_ref());
-    let inner = Arc::new(RecordingRangeObjectStore::new(Bytes::from(padded)));
+    let inner = Arc::new(RecordingRangeStorage::new(Bytes::from(padded)));
     let parsed = Url::parse(url).unwrap();
     let mut config = BackendConfig::new(inner.clone(), parsed.scheme().to_string());
-    config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+    config.io_parallelism = lance_io::storage::DEFAULT_LOCAL_IO_PARALLELISM;
     config.is_remote = true;
-    let store = Arc::new(TestObjectStoreProvider(config).build(
+    let store = Arc::new(TestStorageProvider(config).build(
         parsed,
-        &ObjectStoreParams {
+        &StorageParams {
             block_size,
             ..Default::default()
         },
@@ -269,50 +269,45 @@ pub fn recording_range_store_with_url_and_block_size(
 pub fn recording_range_store_with_url(
     data: Bytes,
     url: &str,
-) -> (Arc<ObjectStore>, Arc<RecordingRangeObjectStore>) {
+) -> (Arc<Storage>, Arc<RecordingRangeStorage>) {
     recording_range_store_with_url_and_block_size(data, url, None)
 }
 
-pub fn recording_range_store(data: Bytes) -> (Arc<ObjectStore>, Arc<RecordingRangeObjectStore>) {
+pub fn recording_range_store(data: Bytes) -> (Arc<Storage>, Arc<RecordingRangeStorage>) {
     recording_range_store_with_url(data, "mock://recording/blob-range-tests")
 }
 
 pub fn gated_range_store(
     data: Bytes,
     url: &str,
-) -> (
-    Arc<ObjectStore>,
-    Arc<RecordingRangeObjectStore>,
-    Arc<Semaphore>,
-) {
+) -> (Arc<Storage>, Arc<RecordingRangeStorage>, Arc<Semaphore>) {
     const TEST_RANGE_STORE_SIZE: usize = 128 * 1024;
     let mut padded = vec![0; TEST_RANGE_STORE_SIZE.max(data.len())];
     padded[..data.len()].copy_from_slice(data.as_ref());
     let gate = Arc::new(Semaphore::new(0));
-    let inner = Arc::new(RecordingRangeObjectStore::with_gate(
+    let inner = Arc::new(RecordingRangeStorage::with_gate(
         Bytes::from(padded),
         gate.clone(),
     ));
     let parsed = Url::parse(url).unwrap();
     let mut config = BackendConfig::new(inner.clone(), parsed.scheme().to_string());
-    config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+    config.io_parallelism = lance_io::storage::DEFAULT_LOCAL_IO_PARALLELISM;
     config.is_remote = true;
-    let store =
-        Arc::new(TestObjectStoreProvider(config).build(parsed, &ObjectStoreParams::default()));
+    let store = Arc::new(TestStorageProvider(config).build(parsed, &StorageParams::default()));
     (store, inner, gate)
 }
 
 #[derive(Debug)]
-pub struct RejectEmptyRangeObjectStore;
+pub struct RejectEmptyRangeStorage;
 
-impl std::fmt::Display for RejectEmptyRangeObjectStore {
+impl std::fmt::Display for RejectEmptyRangeStorage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RejectEmptyRangeObjectStore")
+        write!(f, "RejectEmptyRangeStorage")
     }
 }
 
 #[async_trait]
-impl StorageBackend for RejectEmptyRangeObjectStore {
+impl StorageBackend for RejectEmptyRangeStorage {
     async fn put_opts(
         &self,
         _location: &Path,
@@ -336,7 +331,7 @@ impl StorageBackend for RejectEmptyRangeObjectStore {
         };
         if range.start == range.end {
             return Err(StorageError::Generic {
-                store: "RejectEmptyRangeObjectStore",
+                store: "RejectEmptyRangeStorage",
                 source: format!(
                     "Range started at {} and ended at {}",
                     range.start, range.end
@@ -410,13 +405,13 @@ impl StorageBackend for RejectEmptyRangeObjectStore {
     }
 }
 
-pub fn reject_empty_range_store() -> Arc<ObjectStore> {
+pub fn reject_empty_range_store() -> Arc<Storage> {
     let parsed = Url::parse("mock:///blob-tests").unwrap();
     let mut config = BackendConfig::new(
-        Arc::new(RejectEmptyRangeObjectStore),
+        Arc::new(RejectEmptyRangeStorage),
         parsed.scheme().to_string(),
     );
-    config.io_parallelism = lance_io::object_store::DEFAULT_LOCAL_IO_PARALLELISM;
+    config.io_parallelism = lance_io::storage::DEFAULT_LOCAL_IO_PARALLELISM;
     config.is_remote = true;
-    Arc::new(TestObjectStoreProvider(config).build(parsed, &ObjectStoreParams::default()))
+    Arc::new(TestStorageProvider(config).build(parsed, &StorageParams::default()))
 }

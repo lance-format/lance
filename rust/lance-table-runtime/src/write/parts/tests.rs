@@ -14,7 +14,7 @@ use arrow_array::{RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use futures::stream;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::utils::testing::{
     DelayConfig, DelayedBackend, ProxyBackend, ProxyBackendPolicy, TestBackendWrapper,
 };
@@ -31,7 +31,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
     let batch = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
     let params = WriteParams {
         data_storage_version: Some(LanceFileVersion::V2_2),
-        store_params: Some(ObjectStoreParams {
+        store_params: Some(StorageParams {
             block_size: Some(block_size),
             ..Default::default()
         }),
@@ -62,7 +62,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
         parts.push(part);
     }
 
-    assert_eq!(dataset.state.object_store.block_size(), block_size);
+    assert_eq!(dataset.state.storage.block_size(), block_size);
     assert!(parts.iter().all(|part| if block_size == 64 {
         part.size_bytes() > block_size as u64
     } else {
@@ -101,7 +101,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
     let active = active_opens.clone();
     let peak = peak_opens.clone();
     let request_count = requests.clone();
-    Arc::make_mut(&mut dataset.state.object_store).apply_wrapper(&TestBackendWrapper::new(
+    Arc::make_mut(&mut dataset.state.storage).apply_wrapper(&TestBackendWrapper::new(
         move |backend| {
             let delayed = Arc::new(DelayedBackend::new(
                 Arc::new(ProxyBackend::new(backend, completed_policy.clone())),
@@ -159,7 +159,7 @@ async fn opens_parts_concurrently_with_bounded_fanout_and_caller_order(#[case] b
     }
     let peak = peak_opens.load(Ordering::SeqCst);
     assert!(
-        peak > 1 || dataset.state.object_store.io_parallelism() == 1,
+        peak > 1 || dataset.state.storage.io_parallelism() == 1,
         "independent part opens stayed serial"
     );
     assert!(

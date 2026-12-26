@@ -31,12 +31,12 @@ async fn inventory_sweep(#[values(false, true)] fail: bool) -> Result<()> {
         .await?;
     let mut dataset = fixture.load().await?;
     dataset.update_config([("key", "value")]).await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let base = &dataset.table_state.base;
     let watermark = utc_now() - TimeDelta::days(10);
     let old = watermark - TimeDelta::days(2);
     let mut entries = store
-        .read_dir_all(base, None)
+        .list(Some(base))
         .map_ok(|meta| InventoryEntry {
             path: meta.location,
             size: meta.size,
@@ -153,7 +153,7 @@ async fn inventory_spill_counts_against_descriptor_budget() -> Result<()> {
     fixture.create_some_data().await?;
     let dataset = fixture.load().await?;
     let path = dataset.data_dir().join("orphan.lance");
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     store.put(&path, b"data").await?;
     let watermark = utc_now();
     let entry = InventoryEntry {
@@ -200,8 +200,8 @@ async fn inventory_protects_verified_young_objects() -> Result<()> {
     let old = fixture.load().await?;
     let mut entries = old
         .table_state
-        .object_store
-        .read_dir_all(&old.table_state.base, None)
+        .storage
+        .list(Some(&old.table_state.base))
         .try_filter(|m| future::ready(matches!(m.location.extension(), Some("blob" | "lance"))))
         .map_ok(|m| InventoryEntry {
             path: m.location,
@@ -219,7 +219,7 @@ async fn inventory_protects_verified_young_objects() -> Result<()> {
         ))
         .await?;
     let dataset = fixture.load().await?;
-    let store = &dataset.table_state.object_store;
+    let store = &dataset.table_state.storage;
     let protected = entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
     let watermark = utc_now() + TimeDelta::days(30);
     let operation = dataset
@@ -282,7 +282,7 @@ async fn inventory_cannot_admit_a_commit_after_discovery() -> Result<()> {
     let path = latest
         .data_dir()
         .join(latest.fragments().last().unwrap().files[0].path.as_str());
-    assert!(latest.table_state.object_store.exists(&path).await?);
+    assert!(latest.table_state.storage.exists(&path).await?);
     Ok(())
 }
 

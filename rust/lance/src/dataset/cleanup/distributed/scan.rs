@@ -91,7 +91,7 @@ impl Output<'_> {
                 "Expected one inventory stream per inventory task only",
             ));
         }
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let mut state = CleanupInspection {
             inspected_mem_wal_dir_id: owner.mem_wal_dir_id.clone(),
             mem_wal_blobs_watermark: owner.mem_wal_blobs_watermark,
@@ -221,7 +221,7 @@ impl Output<'_> {
                 return Ok(());
             }
             Scan::List(dir) => {
-                let mut listing = store.read_dir_all(&dir, None);
+                let mut listing = store.list(Some(&dir));
                 let blobs_dir = dataset.table_state.base.clone().join("_blobs");
                 let is_blobs = dir == blobs_dir;
                 let limited = dir == dataset.transactions_dir()
@@ -230,7 +230,7 @@ impl Output<'_> {
                     || is_blobs;
                 while let Some(item) = listing.next().await {
                     let meta = match item {
-                        Err(e) if e.is_not_found() => continue,
+                        Err(lance_io::storage::Error::NotFound { .. }) => continue,
                         other => other?,
                     };
                     telemetry::record_listed_object();
@@ -417,7 +417,7 @@ impl Fact {
     }
 }
 
-fn data_group(store: &ObjectStore, path: &Path) -> String {
+fn data_group(store: &Storage, path: &Path) -> String {
     format!("d{}", store.object_key(path))
 }
 
@@ -455,11 +455,7 @@ impl Owner {
 
     /// [`Self::vetoes_verified`] for a fast-path `_blobs/` object, reading its
     /// `last_modified` only when the guard needs it. `None` if it is gone.
-    async fn vetoes_verified_stored(
-        &self,
-        store: &ObjectStore,
-        path: &Path,
-    ) -> Result<Option<bool>> {
+    async fn vetoes_verified_stored(&self, store: &Storage, path: &Path) -> Result<Option<bool>> {
         if self.mem_wal_dir_id.is_none() || self.mem_wal_skip_blobs_orphan_gc {
             return Ok(Some(self.mem_wal_skip_blobs_orphan_gc));
         }
@@ -491,7 +487,7 @@ struct Admission {
 }
 impl Admission {
     async fn payload_group(&self, task: &CleanupTask<'_>, key: &str) -> Result<String> {
-        let store = &task.dataset.table_state.object_store;
+        let store = &task.dataset.table_state.storage;
         let data = task.dataset.data_dir();
         if is_local_scheme(store.scheme()) {
             if let Some(root) = self
@@ -522,7 +518,7 @@ impl Admission {
         source: Source,
     ) -> Result<Option<Fact>> {
         let dataset = task.dataset;
-        let store = &dataset.table_state.object_store;
+        let store = &dataset.table_state.storage;
         let (modified, young, guarded, verified) = match source {
             Source::Listing {
                 modified,
@@ -599,7 +595,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_sidecars_join_the_object_store_producer() {
+    fn native_sidecars_join_the_storage_producer() {
         for (relative, separator) in [(r"abc\0001.blob", '\\'), ("abc/0001.blob", '/')] {
             assert_eq!(
                 producer_group(relative, separator).as_deref(),

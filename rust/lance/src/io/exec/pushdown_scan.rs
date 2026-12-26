@@ -956,7 +956,7 @@ mod test {
             started_tx,
             completed_tx,
         });
-        let dataset = Arc::new(dataset.with_object_store_wrappers([Arc::new(
+        let dataset = Arc::new(dataset.with_backend_wrappers([Arc::new(
             BlockingDataFileStoreWrapper {
                 reads: reads.clone(),
             },

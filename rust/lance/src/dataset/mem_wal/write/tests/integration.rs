@@ -403,7 +403,7 @@ async fn test_mem_wal_maintained_fts_v1_flush_preserves_format() {
         .expect("Failed to write MemWAL batch");
     writer.close().await.expect("Failed to close writer");
 
-    let (store, base_path) = lance_io::object_store::ObjectStore::from_uri(&uri)
+    let (store, base_path) = lance_io::storage::Storage::from_uri(&uri)
         .await
         .expect("Failed to open store");
     let dir_id = dataset
@@ -1090,7 +1090,7 @@ async fn test_shard_writer_e2e_correctness() {
     );
 
     // Read and verify manifest
-    let (store, base_path) = lance_io::object_store::ObjectStore::from_uri(&uri)
+    let (store, base_path) = lance_io::storage::Storage::from_uri(&uri)
         .await
         .expect("Failed to open store");
     let dir_id = dataset
@@ -1185,21 +1185,12 @@ async fn test_shard_writer_e2e_correctness() {
         .expect("Failed to close new writer");
 }
 
-/// Regression: a base opened with a *path-bound* store binding (the
-/// deprecated `ObjectStoreParams::object_store`) must still flush and read
-/// generations at their own paths.
-///
-/// The binding pins a store to one location, and both
-/// `ObjectStore::from_uri_and_params` and `DatasetBuilder::build_object_store`
-/// take the path from it while ignoring the URI they were handed. Reusing the
-/// base's params verbatim therefore aimed every generation write and open at
-/// the base table itself: the flush failed ("dataset already exists") and any
-/// derived open returned base rows as generation rows.
+/// The base storage options must let each generation open at its own path.
 #[tokio::test]
-async fn test_flush_and_read_with_path_bound_object_store() {
+async fn test_flush_and_read_with_base_store_params() {
     use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use futures::TryStreamExt;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use tempfile::TempDir;
 
     let vector_dim = 8;
@@ -1218,9 +1209,8 @@ async fn test_flush_and_read_with_path_bound_object_store() {
         .await
         .expect("Failed to initialize MemWAL");
 
-    let store_params = ObjectStoreParams::default();
-    let dataset =
-        dataset.with_object_store(dataset.table_state.object_store.clone(), Some(store_params));
+    let store_params = StorageParams::default();
+    let dataset = dataset.with_storage(dataset.table_state.storage.clone(), Some(store_params));
 
     let shard_id = Uuid::new_v4();
     let writer = dataset
@@ -1346,7 +1336,7 @@ async fn test_store_params_reach_generation_write_and_read() {
     // the generation folder alone would pass vacuously: sidecars like
     // `{gen}/bloom_filter.bin` are written through the *base* dataset's
     // store, which is observable no matter what the params do. And the
-    // fragments can't be used either — `ObjectStore::create` writes local
+    // fragments can't be used either — `Storage::create` writes local
     // files through `tokio::fs`, bypassing the object store entirely, so
     // `{gen}/data/` never reaches a wrapper under `file://`. The manifest
     // goes through `put_opts`, and only the flusher's `Dataset::write` /
@@ -1390,15 +1380,12 @@ async fn test_store_params_reach_generation_write_and_read() {
     writer.close().await.unwrap();
 }
 
-/// A fresh-tier-only scanner reaches its store params through
-/// `with_store_params`, not `new()`, so the setter must strip the path-bound
-/// store binding too. Left raw, it redirects the generation open at the base
-/// table and the scan silently returns base rows as WAL rows.
+/// A fresh-tier-only scanner receives storage options through the setter.
 #[tokio::test]
-async fn test_fresh_tier_scan_with_path_bound_object_store() {
+async fn test_fresh_tier_scan_with_base_store_params() {
     use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
     use futures::TryStreamExt;
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use tempfile::TempDir;
 
     let vector_dim = 8;
@@ -1438,7 +1425,7 @@ async fn test_fresh_tier_scan_with_path_bound_object_store() {
         .with_current_generation(manifest.current_generation)
         .with_sstable(sstable.generation, sstable.path.clone());
 
-    let store_params = ObjectStoreParams::default();
+    let store_params = StorageParams::default();
 
     let arrow_schema: Arc<ArrowSchema> = schema.clone();
     let batches = LsmScanner::without_base_table(

@@ -920,7 +920,7 @@ mod tests {
     use lance_core::utils::tempfile::TempObjDir;
     use lance_encoding::constants::{STRUCTURAL_ENCODING_META_KEY, STRUCTURAL_ENCODING_MINIBLOCK};
     use lance_file::version::ConcreteFileVersion;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use rstest::rstest;
     use tokio::sync::{Notify, Semaphore};
 
@@ -1003,7 +1003,7 @@ mod tests {
             ConcreteFileVersion::V2_0
         };
         let store = LanceIndexStore::with_format_version(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
             version,

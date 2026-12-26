@@ -280,6 +280,7 @@ const PLAN_MISS: SegmentRemappingPlan =
 pub(crate) struct FriQueryPlan {
     pub(crate) segments: HashMap<Uuid, SegmentRemappingPlan>,
     fts_withdrawals: HashMap<Uuid, RoaringBitmap>,
+    zone_withdrawals: HashMap<Uuid, RoaringBitmap>,
 }
 
 impl DeepSizeOf for FriQueryPlan {
@@ -308,6 +309,11 @@ impl DeepSizeOf for FriQueryPlan {
             + self.segments.len() * std::mem::size_of::<(Uuid, SegmentRemappingPlan)>()
             + self
                 .fts_withdrawals
+                .values()
+                .map(RoaringBitmap::serialized_size)
+                .sum::<usize>()
+            + self
+                .zone_withdrawals
                 .values()
                 .map(RoaringBitmap::serialized_size)
                 .sum::<usize>()
@@ -430,8 +436,41 @@ async fn fri_query_plan_for_listing(
             (&full.indices, &full.unverifiable)
         }
     };
-    let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
-        stored.iter().map(|entry| (entry.uuid, entry)).collect();
+    let narrowed_zone = if dataset.manifest.uses_stable_row_ids()
+        && stored
+            .iter()
+            .any(IndexMetadata::zone_coverage_requires_verification)
+    {
+        Some(
+            Box::pin(dataset.verify_zone_coverage_in_listing(
+                Arc::new(stored.to_vec()),
+                Some(fri),
+                Some(mapping.as_ref()),
+            ))
+            .await?,
+        )
+    } else {
+        None
+    };
+    let (effective_stored, zone_withdrawals) = match &narrowed_zone {
+        Some((narrowed, _, bad_uuids)) => {
+            let withdrawals: HashMap<Uuid, RoaringBitmap> = stored
+                .iter()
+                .zip(narrowed.iter())
+                .filter(|(raw, _)| !bad_uuids.contains(&raw.uuid))
+                .filter_map(|(raw, nar)| {
+                    let removed = raw.fragment_bitmap.as_ref()? - nar.fragment_bitmap.as_ref()?;
+                    (!removed.is_empty()).then_some((raw.uuid, removed))
+                })
+                .collect();
+            (narrowed.as_slice(), withdrawals)
+        }
+        None => (stored, HashMap::new()),
+    };
+    let stored_by_uuid: HashMap<Uuid, &IndexMetadata> = effective_stored
+        .iter()
+        .map(|entry| (entry.uuid, entry))
+        .collect();
     // Group the filtered listing by logical index name; the
     // backtrack derives each member's sibling exclusions from the
     // stored provenance of the whole group in one pass, so
@@ -462,9 +501,14 @@ async fn fri_query_plan_for_listing(
             parts_by_uuid.insert(*uuid, parts);
         }
     }
-    let mut segments = HashMap::with_capacity(stored.len());
-    for source in stored.iter() {
-        let plan = if source
+    let mut segments = HashMap::with_capacity(effective_stored.len());
+    for source in effective_stored.iter() {
+        let plan = if narrowed_zone
+            .as_ref()
+            .is_some_and(|(_, _, uuids)| uuids.contains(&source.uuid))
+        {
+            SegmentRemappingPlan::MissingCoverage(MissingCoverageReason::Unverifiable)
+        } else if source
             .fragment_bitmap
             .as_ref()
             .is_some_and(|bitmap| bitmap.is_empty())
@@ -477,7 +521,7 @@ async fn fri_query_plan_for_listing(
         } else if let Some(entry) = filtered_by_uuid.get(&source.uuid)
             && let Some(bitmap) = &entry.fragment_bitmap
         {
-            let mut coverage = bitmap & dataset.table_state.fragment_bitmap.as_ref();
+            let mut coverage = bitmap & dataset.fragment_bitmap().as_ref();
             if let Some(removed) = fts_withdrawals.get(&source.uuid) {
                 coverage -= removed;
             }
@@ -503,7 +547,11 @@ async fn fri_query_plan_for_listing(
                 fingerprint,
                 keeps_live_addresses: false,
             }
-        } else if unverifiable.contains(&source.name) {
+        } else if unverifiable.contains(&source.name)
+            || narrowed_zone
+                .as_ref()
+                .is_some_and(|(_, names, _)| names.contains(&source.name))
+        {
             // This segment's own logical group lost a segment to an
             // unreadable marker, so its absence here says nothing
             // about its coverage. Re-probing could answer a definitive
@@ -522,6 +570,7 @@ async fn fri_query_plan_for_listing(
     let plan = Arc::new(FriQueryPlan {
         segments,
         fts_withdrawals,
+        zone_withdrawals,
     });
     // A reason of `Unverifiable`, or a listing that lost a segment to an
     // unreadable marker, holds for this call alone: caching the plan would
@@ -594,7 +643,7 @@ fn direct_coverage(
     segment: &IndexMetadata,
 ) -> lance_core::Result<RoaringBitmap> {
     segment
-        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+        .effective_fragment_bitmap(dataset.fragment_bitmap())
         .ok_or_else(|| {
             Error::invalid_input(format!(
                 "Index '{}' segment {} is missing fragment coverage",
@@ -623,6 +672,9 @@ pub(crate) fn tagged_segment_coverages(
                 })?;
                 let mut coverage = direct_coverage(dataset, stored)?;
                 if let Some(removed) = plan.fts_withdrawals.get(&segment.uuid) {
+                    coverage -= removed;
+                }
+                if let Some(removed) = plan.zone_withdrawals.get(&segment.uuid) {
                     coverage -= removed;
                 }
                 Ok(coverage)
@@ -757,6 +809,9 @@ pub(crate) async fn tagged_merge_claim(
                 .effective_fragment_bitmap(dataset.fragment_bitmap())
                 .map(|mut coverage| {
                     if let Some(removed) = plan.fts_withdrawals.get(&entry.uuid) {
+                        coverage -= removed;
+                    }
+                    if let Some(removed) = plan.zone_withdrawals.get(&entry.uuid) {
                         coverage -= removed;
                     }
                     coverage
@@ -1585,7 +1640,7 @@ mod tests {
     use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
     use lance_index::vector::ivf::IvfBuildParams;
     use lance_index::vector::sq::builder::SQBuildParams;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
     use lance_table::format::Fragment;
@@ -2166,14 +2221,7 @@ mod tests {
             .clone()
             .join(crate::dataset::TRANSACTIONS_DIR)
             .join(transaction_file);
-        assert!(
-            dataset
-                .table_state
-                .object_store
-                .exists(&path)
-                .await
-                .unwrap()
-        );
+        assert!(dataset.table_state.storage.exists(&path).await.unwrap());
     }
 
     /// A 0 -> 1 lift reinterprets the committed v0 bytes without re-encoding
@@ -2639,7 +2687,7 @@ mod tests {
             } else {
                 assert_eq!(
                     segment.fragment_bitmap.as_ref().unwrap(),
-                    dataset.table_state.fragment_bitmap.as_ref()
+                    dataset.fragment_bitmap().as_ref()
                 );
             }
 
@@ -3636,7 +3684,7 @@ mod tests {
         }
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.table_state.object_store.store_prefix,
+            store_identity: &dataset.table_state.storage.store_prefix,
             e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         dataset
@@ -3747,7 +3795,7 @@ mod tests {
         pub(super) async fn list_fri_map_dirs(dataset: &Dataset) -> Vec<String> {
             let prefix = dataset.table_state.base.clone().join("_fri");
             let mut ids = HashSet::new();
-            let mut stream = dataset.table_state.object_store.read_dir_all(&prefix, None);
+            let mut stream = dataset.table_state.storage.list(Some(&prefix));
             loop {
                 match stream.try_next().await {
                     Ok(Some(meta)) => {
@@ -3760,7 +3808,7 @@ mod tests {
                         ids.insert(relative.split('/').next().unwrap().to_string());
                     }
                     Ok(None) => break,
-                    Err(Error::NotFound { .. }) => break,
+                    Err(lance_io::storage::Error::NotFound { .. }) => break,
                     Err(e) => panic!("{e}"),
                 }
             }
@@ -3851,14 +3899,12 @@ mod tests {
             async fn resolve_latest_location(
                 &self,
                 base_path: &Path,
-                object_store: &ObjectStore,
+                storage: &Storage,
             ) -> lance_core::Result<ManifestLocation> {
                 if base_path.as_ref().ends_with(self.fail_suffix) {
                     return Err(Error::io("injected resolver outage"));
                 }
-                self.inner
-                    .resolve_latest_location(base_path, object_store)
-                    .await
+                self.inner.resolve_latest_location(base_path, storage).await
             }
 
             async fn commit(
@@ -3866,7 +3912,7 @@ mod tests {
                 manifest: &mut Manifest,
                 indices: Option<Vec<IndexMetadata>>,
                 base_path: &Path,
-                object_store: &ObjectStore,
+                storage: &Storage,
                 manifest_writer: ManifestWriter,
                 naming_scheme: ManifestNamingScheme,
                 transaction: Option<lance_table::format::Transaction>,
@@ -3876,7 +3922,7 @@ mod tests {
                         manifest,
                         indices,
                         base_path,
-                        object_store,
+                        storage,
                         manifest_writer,
                         naming_scheme,
                         transaction,
@@ -4300,7 +4346,7 @@ mod tests {
                 .clone()
                 .join(crate::dataset::INDICES_DIR);
             let mut ids = HashSet::new();
-            let mut stream = dataset.table_state.object_store.read_dir_all(&prefix, None);
+            let mut stream = dataset.table_state.storage.list(Some(&prefix));
             loop {
                 match stream.try_next().await {
                     Ok(Some(meta)) => {
@@ -4313,7 +4359,7 @@ mod tests {
                         ids.insert(relative.split('/').next().unwrap().to_string());
                     }
                     Ok(None) => break,
-                    Err(Error::NotFound { .. }) => break,
+                    Err(lance_io::storage::Error::NotFound { .. }) => break,
                     Err(e) => panic!("{e}"),
                 }
             }
@@ -4619,7 +4665,7 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 None,
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
@@ -4685,16 +4731,11 @@ mod tests {
             // own presence can catch this.
             dataset
                 .table_state
-                .object_store
+                .storage
                 .put(&map_dir.join("stray.bin"), b"x")
                 .await
                 .unwrap();
-            dataset
-                .table_state
-                .object_store
-                .delete(&mapping)
-                .await
-                .unwrap();
+            dataset.table_state.storage.delete(&mapping).await.unwrap();
 
             let version = dataset.manifest.version;
             let error = dataset
@@ -4719,7 +4760,7 @@ mod tests {
             let (mut dataset, _, mapping) = tagged_source(source_dir.as_str()).await;
             let bytes = dataset
                 .table_state
-                .object_store
+                .storage
                 .open(&mapping)
                 .await
                 .unwrap()
@@ -4728,7 +4769,7 @@ mod tests {
                 .unwrap();
             dataset
                 .table_state
-                .object_store
+                .storage
                 .put(&mapping, &bytes[..bytes.len() - 1])
                 .await
                 .unwrap();
@@ -4900,7 +4941,7 @@ mod tests {
             for ancestor in [dataset, shallow] {
                 ancestor
                     .table_state
-                    .object_store
+                    .storage
                     .remove_dir_all(ancestor.table_state.base.clone())
                     .await
                     .unwrap();
@@ -4976,7 +5017,7 @@ mod tests {
             // The persisted form (the manifest round-trip truncates
             // `created_at`), which is what byte-identical carry-over yields.
             let stored = lance_table::io::manifest::read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -5365,7 +5406,7 @@ mod tests {
             harness.destinations[destination].id,
             harness.read_version,
             &deletion_vector,
-            &harness.dataset.table_state.object_store,
+            &harness.dataset.table_state.storage,
             0,
         )
         .await
@@ -5565,7 +5606,7 @@ mod tests {
             0,
             dataset.manifest.version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5616,7 +5657,7 @@ mod tests {
             0,
             dataset.manifest.version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5643,7 +5684,7 @@ mod tests {
             destinations[1].id,
             read_version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5755,7 +5796,7 @@ mod tests {
             fragment.id,
             read_version,
             &deletion_vector,
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             0,
         )
         .await
@@ -5905,7 +5946,7 @@ mod tests {
                 frag.id,
                 base_version,
                 &deletion_vector,
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 0,
             )
             .await
@@ -6077,7 +6118,7 @@ mod tests {
             0,
             harness.read_version,
             &forged,
-            &harness.dataset.table_state.object_store,
+            &harness.dataset.table_state.storage,
             0,
         )
         .await

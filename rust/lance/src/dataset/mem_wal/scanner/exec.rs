@@ -32,7 +32,7 @@ pub use first_by_pk::FirstByPkExec;
 pub use generation_tag::{MEMTABLE_GEN_COLUMN, MemtableGenTagExec};
 pub use ordered_concat::OrderedConcatExec;
 pub use pk::{
-    ROW_ADDRESS_COLUMN, compute_pk_hash, is_supported_pk_type, resolve_pk_indices,
+    PkHashBatch, ROW_ADDRESS_COLUMN, compute_pk_hash, is_supported_pk_type, resolve_pk_indices,
     validate_pk_types,
 };
 pub use pk_block_filter::PkBlockFilterExec;

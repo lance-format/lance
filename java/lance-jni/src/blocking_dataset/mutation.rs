@@ -15,7 +15,8 @@ use jni::objects::{JMap, JObject, JString};
 use jni::sys::jlong;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::{CommitBuilder, ReadSnapshot};
-use lance::io::ObjectStoreParams;
+use lance::io::StorageParams;
+
 use lance::table::format::ClusteringDefinition;
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::LanceFileVersion;
@@ -28,7 +29,7 @@ impl BlockingDataset {
         &mut self,
         transaction: Transaction,
         commit_metadata: CommitMetadata,
-        store_params: ObjectStoreParams,
+        store_params: StorageParams,
         detached: bool,
         enable_v2_manifest_paths: bool,
         use_stable_row_ids: Option<bool>,

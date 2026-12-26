@@ -8,12 +8,12 @@ use std::time::Duration;
 use arrow_array::{Int32Array, record_batch};
 use futures::TryStreamExt;
 use lance_core::Error;
-use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
+use lance_io::storage::{StorageOptionsAccessor, StorageParams};
 use lance_io::utils::testing::{CountingBackend, memory_backend};
 use lance_table::io::commit::ManifestNamingScheme;
 use tokio::sync::Notify;
@@ -42,6 +42,10 @@ const FIRST_PAGE: ListRequest = ListRequest {
     max_keys: Some(2),
     continued: false,
 };
+const CATCH_UP_PAGE: ListRequest = ListRequest {
+    max_keys: Some(32),
+    continued: false,
+};
 const CONTINUATION: ListRequest = ListRequest {
     max_keys: None,
     continued: true,
@@ -56,6 +60,7 @@ struct PaginatedS3 {
     ordinary_lists: Arc<AtomicUsize>,
     pause_next: Arc<Mutex<Option<Arc<ListPause>>>>,
     disable_pagination: bool,
+    page_cap: usize,
 }
 
 impl Default for PaginatedS3 {
@@ -66,6 +71,8 @@ impl Default for PaginatedS3 {
             ordinary_lists: Arc::new(AtomicUsize::new(0)),
             pause_next: Arc::new(Mutex::new(None)),
             disable_pagination: false,
+            // Low enough to exercise more than one continuation.
+            page_cap: 3,
         }
     }
 }
@@ -174,8 +181,7 @@ impl StorageBackend for PaginatedS3 {
             // committed V2 manifest sorts before that position.
             objects.retain(|object| object.location.as_ref() > token.as_str());
         }
-        // Use a low backend cap to exercise more than one continuation.
-        let limit = options.max_keys.unwrap_or(3).min(3);
+        let limit = options.max_keys.unwrap_or(self.page_cap).min(self.page_cap);
         let page_token = (objects.len() > limit).then(|| objects[limit - 1].location.to_string());
         objects.truncate(limit);
 
@@ -204,7 +210,7 @@ impl StorageBackend for PaginatedS3 {
 }
 
 impl PaginatedS3 {
-    fn params(&self) -> ObjectStoreParams {
+    fn params(&self) -> StorageParams {
         let options = [
             ("aws_region", "us-east-1"),
             ("aws_endpoint", "http://127.0.0.1:1"),
@@ -213,7 +219,7 @@ impl PaginatedS3 {
             ("aws_secret_access_key", "test"),
             ("use_opendal", "false"),
         ];
-        ObjectStoreParams {
+        StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options
                     .into_iter()
@@ -318,10 +324,10 @@ async fn test_ordered_manifest_probes_continue_past_filtered_keys_and_check_hist
     if disable_pagination {
         assert!(append_requests.is_empty() && open_requests.is_empty());
     } else {
-        assert_eq!(append_requests, [FIRST_PAGE]);
+        assert_eq!(append_requests, [CATCH_UP_PAGE]);
         assert_eq!(open_requests, [FIRST_PAGE]);
     }
-    let io = head.object_store(None).await.unwrap();
+    let io = head.storage(None).await.unwrap();
     for marker in ["0000-staging", "0001-filtered"] {
         io.put(&head.versions_dir().join(marker), b"ignored".as_slice())
             .await
@@ -351,14 +357,29 @@ async fn test_ordered_manifest_probes_continue_past_filtered_keys_and_check_hist
     if disable_pagination {
         assert!(commit_requests.is_empty());
     } else {
-        assert_eq!(
-            commit_requests,
-            [FIRST_PAGE, CONTINUATION, CONTINUATION, CONTINUATION]
-        );
+        assert_eq!(commit_requests, [CATCH_UP_PAGE, CONTINUATION, CONTINUATION]);
     }
     let latest = reopen(&store).await;
     assert_eq!(latest.version_id(), 7);
     assert_eq!(read_values(&latest).await, [3, 4, 5, 6, 7]);
+}
+
+#[tokio::test]
+async fn test_commit_lists_the_versions_it_missed_in_one_request() {
+    let store = PaginatedS3 {
+        page_cap: 1_000,
+        ..Default::default()
+    };
+    let first = Arc::new(create(&store, ManifestNamingScheme::V2).await);
+    let stale = stage(first.clone(), 90).await;
+    let mut head = first.as_ref().clone();
+    for value in 2..=12 {
+        head = write(&head, value, WriteMode::Append).await;
+    }
+    store.take_requests();
+    let committed = CommitBuilder::new(first).execute(stale).await.unwrap();
+    assert_eq!(committed.version_id(), 13);
+    assert_eq!(store.take_requests(), [CATCH_UP_PAGE]);
 }
 
 #[tokio::test]
@@ -415,7 +436,7 @@ async fn test_v1_discovery_restarts_listing_to_check_intervening_overwrite() {
     assert!(
         bounded_requests
             .iter()
-            .all(|request| *request == FIRST_PAGE)
+            .all(|request| *request == CATCH_UP_PAGE)
     );
 
     let ordinary_lists = store.ordinary_lists.load(Ordering::Relaxed);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Wraps [`ObjectStore`](lance_io::object_store::ObjectStore)
+//! Wraps [`Storage`](lance_io::storage::Storage)
 pub use lance_core::io::object_store::*;

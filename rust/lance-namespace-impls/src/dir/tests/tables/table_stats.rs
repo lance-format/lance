@@ -9,7 +9,7 @@ use lance::dataset::transaction::Operation;
 use lance::index::CreateIndexBuilder;
 use lance_index::is_system_index;
 use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
-use lance_io::object_store::ObjectStoreProvider;
+use lance_io::storage::StorageProvider;
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 use lance_namespace::models::{GetTableStatsRequest, ListTableIndicesRequest};
 use lance_table::format::Manifest;
@@ -20,12 +20,8 @@ use std::path::Path as StdPath;
 struct CountingDataFileReads(Arc<Mutex<ProxyBackendPolicy>>);
 
 #[async_trait]
-impl ObjectStoreProvider for CountingDataFileReads {
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+impl StorageProvider for CountingDataFileReads {
+    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let mut config = FileStoreProvider.new_backend(base_path, params).await?;
         config.backend = Arc::new(ProxyBackend::new(config.backend, self.0.clone()));
         Ok(config)
@@ -35,12 +31,12 @@ impl ObjectStoreProvider for CountingDataFileReads {
         FileStoreProvider.extract_path(url)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
-        FileStoreProvider.calculate_object_store_prefix(url, storage_options)
+        FileStoreProvider.calculate_storage_prefix(url, storage_options)
     }
 }
 
@@ -275,7 +271,7 @@ async fn write_overlay(dataset: Dataset) -> Dataset {
 }
 
 async fn rewrite_manifest(dataset: &Dataset, manifest: &mut Manifest) {
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     write_manifest_file_to_path(
         &store,
         manifest,
@@ -316,7 +312,7 @@ async fn counting_reader(root: &StdPath) -> (DirectoryNamespace, Arc<AtomicUsize
             Ok(())
         }),
     );
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "file",
         Arc::new(CountingDataFileReads(Arc::new(Mutex::new(policy)))),

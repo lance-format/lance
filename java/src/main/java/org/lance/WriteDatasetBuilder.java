@@ -25,8 +25,6 @@ import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
-import org.apache.arrow.vector.FieldVector;
-import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.Schema;
 
@@ -477,6 +475,10 @@ public class WriteDatasetBuilder {
     if (mode == WriteParams.WriteMode.CREATE) {
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       declareRequest.setId(tableId);
+      if (!ignoreNamespaceStorageOptions) {
+        // The namespace spec lets a server skip credentials unless they are requested.
+        declareRequest.setVendCredentials(true);
+      }
       if (properties != null && !properties.isEmpty()) {
         declareRequest.setProperties(properties);
       }
@@ -495,6 +497,9 @@ public class WriteDatasetBuilder {
       // For APPEND/OVERWRITE modes, call namespaceClient.describeTable()
       DescribeTableRequest request = new DescribeTableRequest();
       request.setId(tableId);
+      if (!ignoreNamespaceStorageOptions) {
+        request.setVendCredentials(true);
+      }
 
       DescribeTableResponse response = namespaceClient.describeTable(request);
 
@@ -664,17 +669,9 @@ public class WriteDatasetBuilder {
   private static BufferAllocator resolveReaderExportAllocator(
       ArrowReader reader, BufferAllocator fallbackAllocator) {
     try {
-      VectorSchemaRoot root = reader.getVectorSchemaRoot();
-      if (root != null) {
-        for (FieldVector vector : root.getFieldVectors()) {
-          if (vector.getAllocator() != null) {
-            return vector.getAllocator();
-          }
-        }
-      }
+      return Utils.resolveExportAllocator(reader.getVectorSchemaRoot(), fallbackAllocator);
     } catch (IOException e) {
       throw new RuntimeException("Failed to initialize ArrowReader schema root", e);
     }
-    return fallbackAllocator;
   }
 }

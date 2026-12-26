@@ -104,8 +104,10 @@ pub struct TransactionRebase<'a> {
     /// child's id).
     current_schema: Option<lance_core::datatypes::Schema>,
     /// The fragments and schema at the read version, kept for a CreateIndex
-    /// to detect in-place column rewrites even after transaction cleanup,
-    /// and fields a concurrent `Merge` removed or retyped.
+    /// to detect in-place column rewrites even after transaction cleanup and
+    /// fields a concurrent `Merge` removed or retyped, and for a `Merge` to
+    /// detect fields it removes or retypes that a concurrent `CreateIndex`
+    /// depends on.
     read_fragments: Option<ReadFragments>,
     read_schema: Option<lance_core::datatypes::Schema>,
     /// For a `Rewrite` carrying a fragment reuse entry: what it adds relative
@@ -275,13 +277,7 @@ fn is_ordered_subsequence(sub: &[FragReuseVersion], sup: &[FragReuseVersion]) ->
 /// Whether two segments describe the same logical index: the same keyed and
 /// covering fields and the same index type.
 fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
-    let type_url = |index: &IndexMetadata| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| details.type_url.clone())
-    };
-    a.declares_same_fields(b) && type_url(a) == type_url(b)
+    a.declares_same_fields(b) && a.declares_same_type(b)
 }
 
 /// Whether `operation` may make a nullability-affecting schema change: a
@@ -346,6 +342,7 @@ mod check;
 mod finish;
 mod init;
 pub(crate) mod message;
+mod missing_config;
 mod staged_update;
 
 impl<'a> TransactionRebase<'a> {

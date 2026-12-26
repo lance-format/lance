@@ -41,6 +41,7 @@ pub async fn build_sq_model(
     distance_type: DistanceType,
     params: &SQBuildParams,
 ) -> Result<SqModel> {
+    lance_index::resources::admission::check_unscoped_index_build("SQ training")?;
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
     if !vector_shape_supports_metric(&vector_type, distance_type) {
         return Err(Error::invalid_input(format!(

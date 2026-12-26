@@ -94,5 +94,9 @@ harness = false
 name = "synthetic_distributions"
 harness = false
 
+[[bench]]
+name = "shifted_bitpacking"
+harness = false
+
 [lints]
 workspace = true

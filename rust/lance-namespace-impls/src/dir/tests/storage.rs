@@ -184,7 +184,7 @@ async fn test_list_versions_under_ordering_and_limit() {
         let table_path = ns.base_path.clone().join("lv_test.lance");
         for v in 1..=7u64 {
             let p = ManifestNamingScheme::V2.manifest_path(&table_path, v);
-            ns.object_store.put(&p, b"m".as_slice()).await.unwrap();
+            ns.storage.put(&p, b"m".as_slice()).await.unwrap();
         }
         // A retained staging blob (sorts ahead of every committed
         // manifest) and a detached manifest (sorts after) must be excluded
@@ -194,15 +194,9 @@ async fn test_list_versions_under_ordering_and_limit() {
             ManifestNamingScheme::V2.manifest_path(&table_path, 8)
         ))
         .unwrap();
-        ns.object_store
-            .put(&staging, b"s".as_slice())
-            .await
-            .unwrap();
+        ns.storage.put(&staging, b"s".as_slice()).await.unwrap();
         let detached = table_path.clone().join(VERSIONS_DIR).join("d123.manifest");
-        ns.object_store
-            .put(&detached, b"d".as_slice())
-            .await
-            .unwrap();
+        ns.storage.put(&detached, b"d".as_slice()).await.unwrap();
 
         let got = ns
             .list_versions_under(&table_path, true, Some(1))
@@ -277,7 +271,7 @@ async fn test_list_versions_under_ordering_and_limit() {
         let table_path = ns.base_path.clone().join("lv_test_v1.lance");
         for v in 1..=12u64 {
             let p = ManifestNamingScheme::V1.manifest_path(&table_path, v);
-            ns.object_store.put(&p, b"m".as_slice()).await.unwrap();
+            ns.storage.put(&p, b"m".as_slice()).await.unwrap();
         }
 
         let got = ns
@@ -303,12 +297,12 @@ async fn test_list_versions_under_ordering_and_limit() {
         .build()
         .await
         .unwrap();
-    assert!(ns_mem.object_store.list_is_lexically_ordered);
+    assert!(ns_mem.storage.list_is_lexically_ordered);
     seed_and_check(&ns_mem).await;
     seed_v1_and_check(&ns_mem).await;
 
     let (ns_fs, _tmp) = create_test_namespace().await;
-    assert!(!ns_fs.object_store.list_is_lexically_ordered);
+    assert!(!ns_fs.storage.list_is_lexically_ordered);
     seed_and_check(&ns_fs).await;
 }
 
@@ -333,14 +327,14 @@ async fn test_descending_pages_across_manifest_layouts(
         .build()
         .await
         .unwrap();
-    assert!(ns.object_store.list_is_lexically_ordered);
+    assert!(ns.storage.list_is_lexically_ordered);
     let table = ns.table_path("events");
     let manifests = v1_versions
         .iter()
         .map(|v| (V1, *v))
         .chain(v2_versions.iter().map(|v| (V2, *v)));
     for (scheme, version) in manifests {
-        ns.object_store
+        ns.storage
             .put(&scheme.manifest_path(&table, version), b"m")
             .await
             .unwrap();
@@ -399,7 +393,7 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
         (V1, 12),
         (V2, 20),
     ] {
-        ns.object_store
+        ns.storage
             .put(&scheme.manifest_path(&table, version), b"m")
             .await
             .unwrap();
@@ -411,13 +405,13 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
         "1.backup.manifest",
         "d9223372036854775809.manifest",
     ] {
-        ns.object_store
+        ns.storage
             .put(&dir.clone().join(filename), b"other")
             .await
             .unwrap();
     }
     let nested = dir.clone().join("staging").join("1.manifest");
-    ns.object_store.put(&nested, b"other").await.unwrap();
+    ns.storage.put(&nested, b"other").await.unwrap();
 
     let mut request = ListTableVersionsRequest {
         id: Some(vec!["events".into()]),
@@ -463,14 +457,14 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
         .await
         .unwrap();
     assert_eq!(deleted.deleted_count, Some(0));
-    ns.object_store.stat(&nested).await.unwrap();
-    ns.object_store
+    ns.storage.stat(&nested).await.unwrap();
+    ns.storage
         .stat(&dir.join("1.backup.manifest"))
         .await
         .unwrap();
     request.page_token = Some(first.page_token.expect("expected a continuation"));
     for (scheme, version) in [(V2, 5), (V1, 7)] {
-        ns.object_store
+        ns.storage
             .delete(&scheme.manifest_path(&table, version))
             .await
             .unwrap();
@@ -485,7 +479,7 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
     assert!(empty.page_token.is_none());
 
     // A logical cursor ending at 10 cannot distinguish two manifests for version 10.
-    ns.object_store
+    ns.storage
         .put(&V2.manifest_path(&table, 10), b"conflict")
         .await
         .unwrap();
@@ -601,12 +595,8 @@ struct EntryCountingMemoryProvider {
 }
 
 #[async_trait]
-impl lance_io::object_store::ObjectStoreProvider for EntryCountingMemoryProvider {
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        _params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+impl lance_io::storage::StorageProvider for EntryCountingMemoryProvider {
+    async fn new_backend(&self, base_path: Url, _params: &StorageParams) -> Result<BackendConfig> {
         let backend = Arc::new(EntryCountingStore {
             target: lance_io::utils::testing::memory_backend(),
             entries_listed: self.entries_listed.clone(),
@@ -620,19 +610,19 @@ impl lance_io::object_store::ObjectStoreProvider for EntryCountingMemoryProvider
     }
 
     fn extract_path(&self, url: &Url) -> Result<Path> {
-        use lance_io::object_store::providers::memory::MemoryStoreProvider;
+        use lance_io::storage::providers::memory::MemoryStoreProvider;
 
         MemoryStoreProvider.extract_path(url)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
-        use lance_io::object_store::providers::memory::MemoryStoreProvider;
+        use lance_io::storage::providers::memory::MemoryStoreProvider;
 
-        MemoryStoreProvider.calculate_object_store_prefix(url, storage_options)
+        MemoryStoreProvider.calculate_storage_prefix(url, storage_options)
     }
 }
 
@@ -649,7 +639,7 @@ async fn entry_counting_s3_namespace(
     let entries_listed = Arc::new(AtomicUsize::new(0));
     let list_calls = Arc::new(AtomicUsize::new(0));
     let list_with_offset_calls = Arc::new(AtomicUsize::new(0));
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "s3",
         Arc::new(EntryCountingMemoryProvider {
@@ -665,8 +655,8 @@ async fn entry_counting_s3_namespace(
         .build()
         .await
         .unwrap();
-    assert_eq!(ns.object_store.scheme(), "s3");
-    assert!(ns.object_store.list_is_lexically_ordered);
+    assert_eq!(ns.storage.scheme(), "s3");
+    assert!(ns.storage.list_is_lexically_ordered);
     (ns, entries_listed, list_calls, list_with_offset_calls)
 }
 
@@ -680,7 +670,7 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     let table_path = ns.base_path.clone().join("lv_count.lance");
     for v in 1..=100u64 {
         let p = ManifestNamingScheme::V2.manifest_path(&table_path, v);
-        ns.object_store.put(&p, b"m".as_slice()).await.unwrap();
+        ns.storage.put(&p, b"m".as_slice()).await.unwrap();
     }
     // Sorts ahead of every committed manifest: the first raw entry.
     let staging = Path::parse(format!(
@@ -688,10 +678,7 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
         ManifestNamingScheme::V2.manifest_path(&table_path, 101)
     ))
     .unwrap();
-    ns.object_store
-        .put(&staging, b"s".as_slice())
-        .await
-        .unwrap();
+    ns.storage.put(&staging, b"s".as_slice()).await.unwrap();
 
     let consumed_before = entries_listed.load(Ordering::SeqCst);
     let got = ns
@@ -712,7 +699,7 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
 
     // A large V1 version can sort inside the physical V2 run.
     let interleaved = 1_844_674_407_370_955_161;
-    ns.object_store
+    ns.storage
         .put(
             &ManifestNamingScheme::V1.manifest_path(&table_path, interleaved),
             b"m",
@@ -781,7 +768,7 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
 
     // An apparently complete V2 window still has to account for V1 aliases.
     let alias = ManifestNamingScheme::V1.manifest_path(&table_path, 37);
-    ns.object_store.put(&alias, b"m").await.unwrap();
+    ns.storage.put(&alias, b"m").await.unwrap();
     let expected = ns
         .list_versions_under(&table_path, true, None)
         .await
@@ -797,10 +784,10 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     );
     assert_eq!(mutation_error_code(err), ErrorCode::Internal);
 
-    ns.object_store.delete(&alias).await.unwrap();
+    ns.storage.delete(&alias).await.unwrap();
     for v in [35, 36] {
         let key = ManifestNamingScheme::V2.manifest_path(&table_path, v);
-        ns.object_store.delete(&key).await.unwrap();
+        ns.storage.delete(&key).await.unwrap();
     }
     let page = ns.list_table_versions(request).await.unwrap();
     assert_eq!(
@@ -815,11 +802,11 @@ async fn test_list_versions_under_early_stop_bounded_consumption() {
     use lance_table::io::commit::external_manifest::ExternalManifestStore;
     let mut ns = Arc::new(ns);
     for (name, scheme, ordered) in [("v1", V1, true), ("v2", V2, true), ("unordered", V2, false)] {
-        Arc::make_mut(&mut Arc::get_mut(&mut ns).unwrap().object_store).list_is_lexically_ordered =
+        Arc::make_mut(&mut Arc::get_mut(&mut ns).unwrap().storage).list_is_lexically_ordered =
             ordered;
         let base = ns.base_path.clone().join(format!("{name}.lance"));
         for version in 1..=205 {
-            ns.object_store
+            ns.storage
                 .put(&scheme.manifest_path(&base, version), b"m")
                 .await
                 .unwrap();
@@ -851,13 +838,13 @@ async fn test_descending_dense_continuation_bounded_consumption() {
     let table_path = ns.table_path("events");
     for v in 1..=200u64 {
         let p = V2.manifest_path(&table_path, v);
-        ns.object_store.put(&p, b"m".as_slice()).await.unwrap();
+        ns.storage.put(&p, b"m".as_slice()).await.unwrap();
     }
     // Large V1 versions sort inside the physical V2 run: `...147` sits
     // between V2(146) and V2(145) inside the queried [133, 149] window, and
     // `...161` sits between V2(6) and V2(5) outside it.
     for interleaved in [1_844_674_407_370_955_147, 1_844_674_407_370_955_161] {
-        ns.object_store
+        ns.storage
             .put(&V1.manifest_path(&table_path, interleaved), b"m")
             .await
             .unwrap();
@@ -897,7 +884,7 @@ async fn test_descending_dense_continuation_bounded_consumption() {
     );
 
     // Deleting a version inside the window triggers fallback to the full scan.
-    ns.object_store
+    ns.storage
         .delete(&V2.manifest_path(&table_path, 145))
         .await
         .unwrap();
@@ -955,7 +942,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
     // Case A: dense V2 history crossing 1000->999, 100->99, and 10->9.
     let dense = ns.table_path("dense");
     for v in 1..=1_010u64 {
-        ns.object_store
+        ns.storage
             .put(&V2.manifest_path(&dense, v), b"m")
             .await
             .unwrap();
@@ -1138,11 +1125,11 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
     // Unordered s3:// stores (such as S3 Express One Zone) must skip seeks.
     let (mut unordered_ns, _, unordered_list_calls, unordered_offset_calls) =
         entry_counting_s3_namespace("s3://lv-desc-unordered").await;
-    Arc::make_mut(&mut unordered_ns.object_store).list_is_lexically_ordered = false;
+    Arc::make_mut(&mut unordered_ns.storage).list_is_lexically_ordered = false;
     let unordered_table = unordered_ns.table_path("events");
     for v in 1..=200u64 {
         unordered_ns
-            .object_store
+            .storage
             .put(&V2.manifest_path(&unordered_table, v), b"m")
             .await
             .unwrap();
@@ -1173,12 +1160,12 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
     // V1+V2 duplicate version inside the sought window triggers fallback.
     let dup = ns.table_path("dup");
     for v in 1..=200u64 {
-        ns.object_store
+        ns.storage
             .put(&V2.manifest_path(&dup, v), b"m")
             .await
             .unwrap();
     }
-    ns.object_store
+    ns.storage
         .put(&V1.manifest_path(&dup, 140), b"m")
         .await
         .unwrap();
@@ -1211,7 +1198,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
         if v == 145 || v == 150 {
             continue;
         }
-        ns.object_store
+        ns.storage
             .put(&V2.manifest_path(&sparse, v), b"m")
             .await
             .unwrap();
@@ -1250,7 +1237,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
     let mixed = ns.table_path("mixed");
     let v1_versions: &[u64] = &[2, 7, 10, 12, 1_844_674_407_370_955_161];
     for &v in v1_versions {
-        ns.object_store
+        ns.storage
             .put(&V1.manifest_path(&mixed, v), b"m")
             .await
             .unwrap();
@@ -1259,7 +1246,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
         if v1_versions.contains(&v) {
             continue;
         }
-        ns.object_store
+        ns.storage
             .put(&V2.manifest_path(&mixed, v), b"m")
             .await
             .unwrap();
@@ -1495,12 +1482,8 @@ struct CountingFileStoreProvider {
 }
 
 #[async_trait]
-impl lance_io::object_store::ObjectStoreProvider for CountingFileStoreProvider {
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+impl lance_io::storage::StorageProvider for CountingFileStoreProvider {
+    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let provider = FileStoreProvider;
         let mut config = provider.new_backend(base_path, params).await?;
         config.backend = Arc::new(CountingBackend::new(
@@ -1515,13 +1498,13 @@ impl lance_io::object_store::ObjectStoreProvider for CountingFileStoreProvider {
         provider.extract_path(url)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
         let provider = FileStoreProvider;
-        provider.calculate_object_store_prefix(url, storage_options)
+        provider.calculate_storage_prefix(url, storage_options)
     }
 }
 
@@ -1535,7 +1518,7 @@ fn file_object_store_uri(path: &str) -> String {
 
 #[allow(dead_code)]
 fn build_listing_counting_session(listing_count: Arc<AtomicUsize>) -> Arc<Session> {
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "file-object-store",
         Arc::new(CountingFileStoreProvider { listing_count }),
@@ -1691,7 +1674,7 @@ impl StorageBackend for FailingListStore {
             && prefix.is_some_and(|path| path.as_ref().contains("%2F"))
         {
             return futures::stream::once(async {
-                Err(ObjectStoreError::NotSupported {
+                Err(StorageError::NotSupported {
                     source: "path parts containing an encoded slash are unsupported".into(),
                 })
             })
@@ -1739,22 +1722,22 @@ impl StorageBackend for FailingListStore {
             }),
             // Mirrors the object_store retry-exhaustion message shape for an
             // Azure ServerBusy response, which is what the incident produced.
-            Some(ListBehavior::Throttle) => Err(ObjectStoreError::Generic {
+            Some(ListBehavior::Throttle) => Err(StorageError::Generic {
                 store: "test",
                 source: "Error performing list request: response error, after 3 retries, \
                              max_retries: 3, retry_timeout: 180s - HTTP status server error \
                              (503 Service Unavailable): ServerBusy: The server is busy"
                     .into(),
             }),
-            Some(ListBehavior::ServiceUnavailable) => Err(ObjectStoreError::Generic {
+            Some(ListBehavior::ServiceUnavailable) => Err(StorageError::Generic {
                 store: "test",
                 source: "Error performing list request: 503 Service Unavailable".into(),
             }),
-            Some(ListBehavior::Internal) => Err(ObjectStoreError::Generic {
+            Some(ListBehavior::Internal) => Err(StorageError::Generic {
                 store: "test",
                 source: "Error performing list request: catastrophic unclassified failure".into(),
             }),
-            Some(ListBehavior::NotFound) => Err(ObjectStoreError::NotFound {
+            Some(ListBehavior::NotFound) => Err(StorageError::NotFound {
                 path: "test_table.lance".to_string(),
                 source: "entity not found".into(),
             }),
@@ -1784,12 +1767,8 @@ struct FailingListStoreProvider {
 }
 
 #[async_trait]
-impl lance_io::object_store::ObjectStoreProvider for FailingListStoreProvider {
-    async fn new_backend(
-        &self,
-        base_path: Url,
-        params: &ObjectStoreParams,
-    ) -> Result<BackendConfig> {
+impl lance_io::storage::StorageProvider for FailingListStoreProvider {
+    async fn new_backend(&self, base_path: Url, params: &StorageParams) -> Result<BackendConfig> {
         let mut config = FileStoreProvider.new_backend(base_path, params).await?;
         config.backend = Arc::new(FailingListStore {
             target: config.backend,
@@ -1802,17 +1781,17 @@ impl lance_io::object_store::ObjectStoreProvider for FailingListStoreProvider {
         FileStoreProvider.extract_path(url)
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &Url,
         storage_options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
-        FileStoreProvider.calculate_object_store_prefix(url, storage_options)
+        FileStoreProvider.calculate_storage_prefix(url, storage_options)
     }
 }
 
 fn build_failing_list_session(behavior: Arc<Mutex<Option<ListBehavior>>>) -> Arc<Session> {
-    let registry = Arc::new(ObjectStoreRegistry::default());
+    let registry = Arc::new(StorageRegistry::default());
     registry.insert(
         "file-object-store",
         Arc::new(FailingListStoreProvider { behavior }),
@@ -1952,7 +1931,7 @@ async fn test_describe_table_snapshot_selectors_recreated_branch() {
         dev.migrate_manifest_paths_v2().await.unwrap();
         dev.tags().create("release", 2).await.unwrap();
         let meta = reader
-            .object_store
+            .storage
             .stat(&dev.manifest_location().path)
             .await
             .unwrap();

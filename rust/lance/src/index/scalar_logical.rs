@@ -85,7 +85,7 @@ impl SegmentFanout {
             let limit = match by_base.entry(index.base_id) {
                 std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let store = dataset.object_store_for_index(index).await?;
+                    let store = dataset.storage_for_index(index).await?;
                     *entry.insert(store.is_local().then(|| store.io_parallelism()))
                 }
             };
@@ -415,9 +415,10 @@ fn combine_search_results(results: Vec<SearchResult>) -> Result<SearchResult> {
 }
 
 fn index_intersects_dataset(index: &IndexMetadata, dataset: &Dataset) -> bool {
-    index.fragment_bitmap.as_ref().is_some_and(|index_bitmap| {
-        index_bitmap.intersection_len(&dataset.table_state.fragment_bitmap) > 0
-    })
+    index
+        .fragment_bitmap
+        .as_ref()
+        .is_some_and(|index_bitmap| index_bitmap.intersection_len(dataset.fragment_bitmap()) > 0)
 }
 
 /// List the committed, dataset-intersecting segments of a named scalar index.
@@ -951,17 +952,14 @@ mod tests {
                 .unwrap();
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let combined_bitmap = scalar_index_fragment_bitmap(&dataset, "value", "value_zonemap")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            combined_bitmap,
-            dataset.table_state.fragment_bitmap.as_ref().clone()
-        );
+        assert_eq!(combined_bitmap, dataset.fragment_bitmap().as_ref().clone());
     }
 
     #[rstest]
@@ -974,9 +972,9 @@ mod tests {
         let dir = TempStrDir::default();
         let local_clone_dir = TempStrDir::default();
         let local_clone_url = url::Url::from_directory_path(local_clone_dir.as_str()).unwrap();
-        let object_store_clone_uri = format!("file-object-store://{}", local_clone_url.path());
+        let storage_clone_uri = format!("file-object-store://{}", local_clone_url.path());
         let (source_uri, clone_uri) = if local_source {
-            (dir.as_str(), object_store_clone_uri.as_str())
+            (dir.as_str(), storage_clone_uri.as_str())
         } else {
             ("memory:///fanout-source", dir.as_str())
         };
@@ -990,7 +988,10 @@ mod tests {
             let session = Arc::new(crate::session::Session::default());
             session.store_registry().insert(
                 "memory",
-                Arc::new(lance_io::object_store::providers::shared_memory::SharedMemoryStoreProvider::default()),
+                Arc::new(
+                    lance_io::storage::providers::shared_memory::SharedMemoryStoreProvider::default(
+                    ),
+                ),
             );
             params.session = Some(session);
             params.commit_handler = Some(Arc::new(
@@ -1028,12 +1029,12 @@ mod tests {
             open_named_scalar_index(&clone, "key", "key_idx", &NoOpMetricsCollector).await?;
         let logical = index.as_any().downcast_ref::<LogicalScalarIndex>().unwrap();
         let plan = &logical.fanout;
-        assert_eq!(clone.table_state.object_store.is_local(), !local_source);
+        assert_eq!(clone.table_state.storage.is_local(), !local_source);
         if local_source {
             assert_eq!(plan.local, [0, 1]);
             assert_eq!(
                 plan.local_limit,
-                source.table_state.object_store.io_parallelism()
+                source.table_state.storage.io_parallelism()
             );
             assert!(plan.remote.is_empty());
         } else {
@@ -1217,7 +1218,7 @@ mod tests {
         assert_eq!(logical.index_type(), IndexType::BTree);
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let query = SargableQuery::Equals(ScalarValue::Int32(Some(99)));
@@ -1242,10 +1243,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            combined_bitmap,
-            dataset.table_state.fragment_bitmap.as_ref().clone()
-        );
+        assert_eq!(combined_bitmap, dataset.fragment_bitmap().as_ref().clone());
     }
 
     #[tokio::test]
@@ -1531,7 +1529,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let logical =
@@ -1701,7 +1699,7 @@ mod tests {
         );
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let query = SargableQuery::Range(
@@ -1798,7 +1796,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_frags = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let live_frags = dataset.fragment_bitmap().as_ref().clone();
         assert!(!live_frags.contains(0), "compaction should retire frag 0");
 
         let merged = dataset
@@ -1892,7 +1890,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let live_frags = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let live_frags = dataset.fragment_bitmap().as_ref().clone();
         assert!(!live_frags.contains(0), "compaction should retire frag 0");
 
         let merged = dataset
@@ -2031,7 +2029,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
     }
 
@@ -2135,7 +2133,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
     }
 
@@ -2536,7 +2534,7 @@ mod tests {
                 )
             })
             .collect();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset
@@ -2546,9 +2544,10 @@ mod tests {
         let reads = store.io_stats_incremental();
         assert!(
             reads.requests.iter().all(|request| {
-                old_postings
-                    .iter()
-                    .all(|file| !request.path.as_ref().ends_with(file))
+                request.method == "head"
+                    || old_postings
+                        .iter()
+                        .all(|file| !request.path.as_ref().ends_with(file))
             }),
             "rebuilding must not read the old postings"
         );
@@ -2563,7 +2562,7 @@ mod tests {
         assert_eq!(committed[0].dataset_version, rebuild_version);
         assert_eq!(
             committed[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
 
         let logical =

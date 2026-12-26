@@ -24,7 +24,7 @@ use lance_core::utils::parse::str_is_truthy;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::{Error, Result};
 
-use crate::object_store::ObjectStore;
+use crate::storage::Storage;
 use crate::traits::Reader;
 use crate::utils::CachedFileSize;
 
@@ -1312,7 +1312,7 @@ impl FromStr for SchedulerErrorMode {
     }
 }
 
-/// An I/O scheduler which wraps an ObjectStore and throttles the amount of
+/// An I/O scheduler which wraps a Storage and throttles the amount of
 /// parallel I/O that can be run.
 ///
 /// The ScanScheduler will cancel any outstanding I/O requests when it is dropped.
@@ -1322,7 +1322,7 @@ impl FromStr for SchedulerErrorMode {
 /// using the ScanScheduler directly.
 pub struct ScanScheduler {
     tail_observer: Option<Arc<FileTailObserver>>,
-    object_store: Arc<ObjectStore>,
+    storage: Arc<Storage>,
     io_queue: IoQueueType,
     io_capacity: usize,
     stats: IoStats,
@@ -1336,7 +1336,7 @@ pub type FileTailObserver = dyn Fn(&Path, u64, &Bytes) + Send + Sync;
 impl Debug for ScanScheduler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ScanScheduler")
-            .field("object_store", &self.object_store)
+            .field("storage", &self.storage)
             .field("error_mode", &self.error_mode)
             .finish()
     }
@@ -1411,17 +1411,20 @@ pub struct SchedulerConfig {
     ///
     /// - `Some(true)` forces the lite scheduler (e.g. from env var or programmatic).
     /// - `Some(false)` forces the standard scheduler.
-    /// - `None` defers to the object store's preference (see [`ObjectStore::prefers_lite_scheduler`]).
+    /// - `None` defers to the object store's preference (see [`Storage::prefers_lite_scheduler`]).
     pub use_lite_scheduler: Option<bool>,
 }
 
 impl SchedulerConfig {
     pub fn new(io_buffer_size_bytes: u64) -> Self {
+        static USE_LITE_SCHEDULER: LazyLock<Option<bool>> = LazyLock::new(|| {
+            std::env::var("LANCE_USE_LITE_SCHEDULER")
+                .ok()
+                .map(|v| str_is_truthy(v.trim()))
+        });
         Self {
             io_buffer_size_bytes,
-            use_lite_scheduler: std::env::var("LANCE_USE_LITE_SCHEDULER")
-                .ok()
-                .map(|v| str_is_truthy(v.trim())),
+            use_lite_scheduler: *USE_LITE_SCHEDULER,
         }
     }
 
@@ -1441,7 +1444,7 @@ impl SchedulerConfig {
     }
 
     /// Select the process default read-ahead budget.
-    pub fn max_bandwidth(_store: &ObjectStore) -> Self {
+    pub fn max_bandwidth(_store: &Storage) -> Self {
         Self::new(Self::default_io_buffer_bytes())
     }
 
@@ -1466,15 +1469,15 @@ impl ScanScheduler {
     ///
     /// # Arguments
     ///
-    /// * object_store - the store to wrap
+    /// * storage - the store to wrap
     /// * config - configuration settings for the scheduler
     ///
     /// The error mode is inherited from the object store's
     /// `scheduler_error_mode` storage option and defaults to `best_effort` when
     /// the option is absent. Fail-fast cancellation is scoped to the physical
     /// tasks of one logical request and does not affect other requests.
-    pub fn new(object_store: Arc<ObjectStore>, config: SchedulerConfig) -> Arc<Self> {
-        Self::new_inner(object_store, config, None, None)
+    pub fn new(storage: Arc<Storage>, config: SchedulerConfig) -> Arc<Self> {
+        Self::new_inner(storage, config, None, None)
     }
 
     /// Create a scheduler with a caller-supplied request concurrency limit.
@@ -1482,60 +1485,59 @@ impl ScanScheduler {
     /// This selects the standard scheduler because the lite scheduler does not
     /// enforce a request concurrency limit.
     pub fn new_with_io_parallelism(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         config: SchedulerConfig,
         io_parallelism: NonZeroU32,
     ) -> Arc<Self> {
-        Self::new_inner(object_store, config, Some(io_parallelism), None)
+        Self::new_inner(storage, config, Some(io_parallelism), None)
     }
 
     /// Observe the suffix fetched by an ordinary file-metadata read in this scan.
     /// The observer runs synchronously on the reader's task. A metadata-cache hit
     /// can skip the read, so callers must handle files for which it never runs.
     pub fn new_with_file_tail_observer(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         config: SchedulerConfig,
         observer: Arc<FileTailObserver>,
     ) -> Arc<Self> {
-        Self::new_inner(object_store, config, None, Some(observer))
+        Self::new_inner(storage, config, None, Some(observer))
     }
 
     fn new_inner(
-        object_store: Arc<ObjectStore>,
+        storage: Arc<Storage>,
         config: SchedulerConfig,
         io_parallelism: Option<NonZeroU32>,
         tail_observer: Option<Arc<FileTailObserver>>,
     ) -> Arc<Self> {
-        let error_mode = object_store.scheduler_error_mode();
+        let error_mode = storage.scheduler_error_mode();
         let requested_capacity = io_parallelism
             .map(|io_parallelism| io_parallelism.get() as usize)
-            .unwrap_or_else(|| object_store.io_parallelism());
-        let store_io = object_store.io_parallelism();
-        let (io_capacity, per_file_io_capacity) = if object_store.is_cloud()
-            && requested_capacity > object_store.default_io_parallelism()
-        {
-            if object_store.has_explicit_io_parallelism() {
-                // Explicit store concurrency (`LANCE_IO_THREADS`,
-                // `ObjectStoreParams::io_parallelism`, or
-                // `with_io_parallelism`) must not be amplified above the
-                // configured limit, while still honoring any lower
-                // caller-supplied `io_parallelism` cap.
-                (requested_capacity.min(store_io), None)
+            .unwrap_or_else(|| storage.io_parallelism());
+        let store_io = storage.io_parallelism();
+        let (io_capacity, per_file_io_capacity) =
+            if storage.is_cloud() && requested_capacity > storage.default_io_parallelism() {
+                if storage.has_explicit_io_parallelism() {
+                    // Explicit store concurrency (`LANCE_IO_THREADS`,
+                    // `StorageParams::io_parallelism`, or
+                    // `with_io_parallelism`) must not be amplified above the
+                    // configured limit, while still honoring any lower
+                    // caller-supplied `io_parallelism` cap.
+                    (requested_capacity.min(store_io), None)
+                } else {
+                    // Unmodified cloud defaults may scale aggregate IOPs
+                    // across fragments while capping each individual file at
+                    // `store_io` so one heavy fragment cannot monopolize all
+                    // slots.
+                    (requested_capacity, u32::try_from(store_io).ok())
+                }
             } else {
-                // Unmodified cloud defaults may scale aggregate IOPs
-                // across fragments while capping each individual file at
-                // `store_io` so one heavy fragment cannot monopolize all
-                // slots.
-                (requested_capacity, u32::try_from(store_io).ok())
-            }
-        } else {
-            (requested_capacity, None)
-        };
+                (requested_capacity, None)
+            };
         let stats = IoStats::new();
         let use_lite = io_parallelism.is_none()
             && config
                 .use_lite_scheduler
-                .unwrap_or_else(|| object_store.prefers_lite_scheduler());
+                .unwrap_or_else(|| storage.prefers_lite_scheduler());
         let io_queue = if use_lite {
             let io_queue = Arc::new(lite::IoQueue::new(
                 io_capacity as u64,
@@ -1559,7 +1561,7 @@ impl ScanScheduler {
         };
         let scheduler = Arc::new(Self {
             tail_observer,
-            object_store,
+            storage,
             io_queue,
             io_capacity,
             stats,
@@ -1610,23 +1612,24 @@ impl ScanScheduler {
         let file_size_bytes = if let Some(size) = file_size_bytes.get() {
             u64::from(size)
         } else {
-            let size = self.object_store.size(path).await?;
+            let size = self.storage.size(path).await?;
             if let Some(size) = NonZero::new(size) {
                 file_size_bytes.set(size);
             }
             size
         };
         let reader = self
-            .object_store
+            .storage
             .open_with_size_u64(path, file_size_bytes)
             .await?;
-        let block_size = self.object_store.block_size() as u64;
-        let max_iop_size = self.object_store.max_iop_size();
+        let block_size = self.storage.block_size() as u64;
+        let max_iop_size = self.storage.max_iop_size();
         Ok(FileScheduler {
             reader: reader.into(),
             has_store_prefix: true,
+            file_size: Some(file_size_bytes),
             block_size,
-            has_explicit_block_size: self.object_store.has_explicit_block_size(),
+            has_explicit_block_size: self.storage.has_explicit_block_size(),
             root: self.clone(),
             base_priority,
             max_iop_size,
@@ -1666,7 +1669,7 @@ impl ScanScheduler {
     /// # }
     /// ```
     pub async fn open_file_for_ranges(self: &Arc<Self>, path: &Path) -> Result<FileScheduler> {
-        let reader = self.object_store.open(path).await?;
+        let reader = self.storage.open(path).await?;
         let mut file = self.open_reader(reader.into()).with_block_size(0);
         file.has_store_prefix = true;
         Ok(file)
@@ -1681,13 +1684,14 @@ impl ScanScheduler {
         size: &CachedFileSize,
         budget: Arc<dyn PayloadReadBudget>,
     ) -> Result<FileScheduler> {
+        let file_size = size.get().map(u64::from);
         let reader = self
-            .object_store
-            .open_admitted_range_reader(path, size.get().map(u64::from))
+            .storage
+            .open_admitted_range_reader(path, file_size)
             .await?;
-        self.open_reader(reader.into())
-            .with_priority(base_priority)
-            .with_payload_read_budget(budget)
+        let mut file = self.open_reader(reader.into()).with_priority(base_priority);
+        file.file_size = file_size;
+        file.with_payload_read_budget(budget)
     }
 
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
@@ -1704,11 +1708,12 @@ impl ScanScheduler {
         FileScheduler {
             reader,
             has_store_prefix: false,
-            block_size: self.object_store.block_size() as u64,
-            has_explicit_block_size: self.object_store.has_explicit_block_size(),
+            file_size: None,
+            block_size: self.storage.block_size() as u64,
+            has_explicit_block_size: self.storage.has_explicit_block_size(),
             root: self.clone(),
             base_priority: 0,
-            max_iop_size: self.object_store.max_iop_size(),
+            max_iop_size: self.storage.max_iop_size(),
             bypass_backpressure: false,
             extra_stats: None,
             metadata_read_size: None,
@@ -2001,14 +2006,25 @@ impl ScanScheduler {
         self.stats.snapshot()
     }
 
+    /// Whether the underlying storage supports whole-page reads without the
+    /// default chunk split.
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.storage.supports_whole_page_reads()
+    }
+
+    /// Maximum single range read size configured for the underlying storage.
+    pub fn max_iop_size(&self) -> u64 {
+        self.storage.max_iop_size()
+    }
+
     /// Whether this scheduler uses the lite queue, which cannot admit payload
     /// reads against a [`PayloadReadBudget`].
     ///
     /// ```
     /// # use std::sync::Arc;
-    /// # use lance_io::{object_store::ObjectStore, scheduler::{ScanScheduler, SchedulerConfig}};
+    /// # use lance_io::{storage::Storage, scheduler::{ScanScheduler, SchedulerConfig}};
     /// let config = SchedulerConfig::default_for_testing().with_lite_scheduler();
-    /// let scheduler = ScanScheduler::new(Arc::new(ObjectStore::memory()), config);
+    /// let scheduler = ScanScheduler::new(Arc::new(Storage::memory()), config);
     /// assert!(scheduler.uses_lite_scheduler());
     /// ```
     pub fn uses_lite_scheduler(&self) -> bool {
@@ -2060,6 +2076,8 @@ impl AsRef<[u8]> for ReservedReadBytes {
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     has_store_prefix: bool,
+    /// Size of the file in bytes, when it was known at open.
+    file_size: Option<u64>,
     root: Arc<ScanScheduler>,
     block_size: u64,
     has_explicit_block_size: bool,
@@ -2516,15 +2534,15 @@ impl FileScheduler {
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
-        let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
         let merged_requests = match &self.request_planner {
             Some(planner) => planned_requests(planner, request, self.block_size),
             None => {
                 let merged = coalesce_requests(request, self.block_size);
                 if self.allow_cloud_burst_coalescing
                     && matches!(self.root.io_queue, IoQueueType::Standard(_))
-                    && self.root.object_store.is_cloud()
-                    && self.root.object_store.scheme() != "file-object-store"
+                    && self.root.storage.is_cloud()
+                    && self.root.storage.scheme() != "file-object-store"
                     && !self.has_explicit_block_size
                     && !self.disable_prefetch
                     && self.block_size < CLOUD_BURST_COALESCE_MAX_GAP
@@ -2532,7 +2550,7 @@ impl FileScheduler {
                     let per_file_capacity = self
                         .root
                         .io_capacity
-                        .min(self.root.object_store.io_parallelism());
+                        .min(self.root.storage.io_parallelism());
                     let min_requests = per_file_capacity.saturating_mul(CLOUD_BURST_MIN_WAVES);
                     coalesce_cloud_burst_requests(
                         merged,
@@ -2658,7 +2676,7 @@ impl FileScheduler {
         // The final priority is a combination of the row offset and the file number
         let priority = ((self.base_priority as u128) << 64) + priority as u128;
 
-        if let Err(error) = validate_buffered_ranges(&request) {
+        if let Err(error) = self.validate_ranges(&request) {
             return Either::Left(std::future::ready(Err(error)));
         }
 
@@ -2957,7 +2975,7 @@ impl FileScheduler {
         if self.request_planner.is_some() || self.payload_read_budget.is_some() {
             return None;
         }
-        if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+        if let Err(error) = self.validate_ranges(std::slice::from_ref(range)) {
             return Some(Err(error));
         }
         if range.is_empty() {
@@ -3018,7 +3036,7 @@ impl FileScheduler {
         // Fast path for a single unsplit range with zero intermediate Vec allocations.
         if request.len() == 1 && self.request_planner.is_none() {
             let range = &request[0];
-            if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+            if let Err(error) = self.validate_ranges(std::slice::from_ref(range)) {
                 return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
             }
             if range.is_empty() {
@@ -3033,7 +3051,7 @@ impl FileScheduler {
                 );
             }
             let len = range.end - range.start;
-            let max_iop = self.max_iop_size.min(isize::MAX as u64);
+            let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
             if len <= max_iop {
                 let mut skip_sync_probe_idx = None;
                 if len <= MAX_SYNC_IOP_BYTES
@@ -3066,7 +3084,7 @@ impl FileScheduler {
             }
         }
 
-        if let Err(error) = validate_buffered_ranges(&request) {
+        if let Err(error) = self.validate_ranges(&request) {
             return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
         }
 
@@ -3245,7 +3263,29 @@ impl FileScheduler {
     /// reader may come from a different store, so its store identity is unknown.
     pub fn store_prefix(&self) -> Option<&str> {
         self.has_store_prefix
-            .then_some(self.root.object_store.store_prefix.as_str())
+            .then_some(self.root.storage.store_prefix.as_str())
+    }
+
+    /// Rejects ranges that cannot be read from this file.
+    ///
+    /// Every submit method runs this check. Call it directly only before splitting
+    /// ranges, which allocates in proportion to their size. The end-of-file check
+    /// is skipped if the file size was not known at open.
+    #[doc(hidden)]
+    pub fn validate_ranges(&self, ranges: &[Range<u64>]) -> Result<()> {
+        if let Some(file_size) = self.file_size
+            && let Some(range) = ranges
+                .iter()
+                .find(|range| range.end > file_size && !range.is_empty())
+        {
+            return Err(Error::corrupt_file(
+                self.reader.path().clone(),
+                format!(
+                    "read range {range:?} extends past the end of the file ({file_size} bytes)"
+                ),
+            ));
+        }
+        validate_buffered_ranges(ranges)
     }
 
     /// Largest single read this scheduler issues; larger requests are split.
@@ -3254,9 +3294,15 @@ impl FileScheduler {
     }
 
     /// Whether the underlying store reads with direct I/O. See
-    /// [`ObjectStore::is_direct_io`].
+    /// [`Storage::is_direct_io`].
     pub fn is_direct_io(&self) -> bool {
-        self.root.object_store.is_direct_io()
+        self.root.storage.is_direct_io()
+    }
+
+    /// Whether the underlying store supports whole-page reads.
+    /// See [`Storage::supports_whole_page_reads`].
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.root.storage.supports_whole_page_reads()
     }
 }
 
@@ -3281,13 +3327,11 @@ mod tests {
     use tokio::{runtime::Handle, time::timeout};
 
     use crate::{
-        object_store::{
-            DEFAULT_MAX_IOP_SIZE, ObjectStoreParams, ObjectStoreRegistry, StorageOptionsAccessor,
-        },
         storage::{
             BackendConfig, Error as StorageError, Result as StorageResult, StorageBackend,
             backend::object_store::from_object_store,
         },
+        storage::{DEFAULT_MAX_IOP_SIZE, StorageOptionsAccessor, StorageParams, StorageRegistry},
         testing::MockStorageBackend,
     };
 
@@ -3297,14 +3341,14 @@ mod tests {
         from_object_store(Arc::new(object_store::memory::InMemory::new()))
     }
 
-    fn test_object_store(
+    fn test_storage(
         inner: Arc<dyn StorageBackend>,
         scheme: &str,
         block_size: Option<usize>,
         io_parallelism: usize,
         is_remote: bool,
         storage_options: Option<&HashMap<String, String>>,
-    ) -> Arc<ObjectStore> {
+    ) -> Arc<Storage> {
         let mut config = BackendConfig::new(inner, scheme);
         config.block_size = block_size.unwrap_or(64 * 1024);
         config.io_parallelism = io_parallelism;
@@ -3312,14 +3356,14 @@ mod tests {
         config.is_local = false;
         config.is_remote = is_remote;
         config.list_is_lexically_ordered = true;
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: storage_options
                 .cloned()
                 .map(|opts| Arc::new(StorageOptionsAccessor::with_static_options(opts))),
             ..Default::default()
         };
         let error_mode = params.scheduler_error_mode().unwrap();
-        Arc::new(ObjectStoreRegistry::assemble(config, &params, scheme, error_mode).unwrap())
+        Arc::new(StorageRegistry::assemble(config, &params, scheme, error_mode).unwrap())
     }
 
     #[test]
@@ -3633,11 +3677,72 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::small(90..101)]
+    #[case::huge(0..(1 << 62))]
+    #[case::larger_than_a_buffer(0..u64::MAX)]
+    #[tokio::test]
+    async fn test_read_past_end_of_file_is_rejected(
+        #[case] range: Range<u64>,
+        #[values(false, true)] budgeted: bool,
+    ) {
+        let storage = Arc::new(Storage::memory());
+        let path = Path::from("foo");
+        storage.put(&path, &[0; 100]).await.unwrap();
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(false),
+            ..SchedulerConfig::default_for_testing()
+        };
+        let scheduler = ScanScheduler::new(storage, config);
+        let file = if budgeted {
+            let budget = Arc::new(TestPayloadBudget {
+                limit: 1024,
+                used: Arc::new(AtomicU64::new(0)),
+            });
+            let size = CachedFileSize::new(100);
+            scheduler
+                .open_file_with_payload_read_budget(&path, 0, &size, budget)
+                .await
+        } else {
+            scheduler.open_file(&path, &CachedFileSize::unknown()).await
+        }
+        .unwrap();
+
+        let mut results = vec![
+            file.submit_single(range.clone(), 0).await.map(|b| vec![b]),
+            file.submit_request(vec![0..10, range.clone()], 0).await,
+        ];
+        for request in [vec![range.clone()], vec![0..10, range.clone()]] {
+            results.push(match file.submit_request_or_sync(request, 0) {
+                SubmittedRequest::Ready(result, _) => result,
+                SubmittedRequest::Pending(fut) => fut.await,
+            });
+        }
+        results.extend(
+            file.try_submit_single_range_sync(&range)
+                .map(|result| result.map(|b| vec![b])),
+        );
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("past the end of the file (100 bytes)"),
+                "{error}"
+            );
+        }
+
+        assert_eq!(file.submit_single(90..100, 0).await.unwrap().len(), 10);
+        // An empty range reads nothing, so where it points does not matter.
+        assert!(file.submit_single(101..101, 0).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn test_full_seq_read() {
         let tmp_file = TempObjFile::default();
 
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
 
         // Write 1MiB of data
         const DATA_SIZE: u64 = 1024 * 1024;
@@ -3684,7 +3789,7 @@ mod tests {
     async fn test_open_reader_bridge() {
         let tmp_file = TempObjFile::default();
 
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
 
         const DATA_SIZE: u64 = 64 * 1024;
         let mut some_data = vec![0; DATA_SIZE as usize];
@@ -3754,7 +3859,7 @@ mod tests {
             use_lite_scheduler: Some(use_lite_scheduler),
             ..SchedulerConfig::default_for_testing()
         };
-        let scheduler = ScanScheduler::new(Arc::new(ObjectStore::memory()), config);
+        let scheduler = ScanScheduler::new(Arc::new(Storage::memory()), config);
         let reader = Arc::new(ShortReader {
             path: Path::parse("short-file").unwrap(),
         });
@@ -3781,7 +3886,7 @@ mod tests {
     async fn test_split_coalesce() {
         let tmp_file = TempObjFile::default();
 
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
 
         // Splits depend only on the ratio of request to max IOP size, so a
         // max IOP size 64 times under the default keeps the file small.
@@ -3967,10 +4072,10 @@ mod tests {
     ) {
         let path = Path::parse("overlapping-ranges").unwrap();
         let source = (0_u8..64).collect::<Vec<_>>();
-        let object_store = Arc::new(ObjectStore::memory());
-        object_store.put(&path, &source).await.unwrap();
+        let storage = Arc::new(Storage::memory());
+        storage.put(&path, &source).await.unwrap();
         let scheduler = ScanScheduler::new(
-            object_store,
+            storage,
             SchedulerConfig {
                 use_lite_scheduler: Some(use_lite_scheduler),
                 ..SchedulerConfig::default_for_testing()
@@ -4033,7 +4138,7 @@ mod tests {
         file.as_file()
             .write_all_at(b"abcdefghijk", boundary - 3)
             .unwrap();
-        let (store, path) = ObjectStore::from_uri(file.path().to_str().unwrap())
+        let (store, path) = Storage::from_uri(file.path().to_str().unwrap())
             .await
             .unwrap();
         let scheduler = ScanScheduler::new(
@@ -4089,7 +4194,7 @@ mod tests {
     #[case::too_large(0..isize::MAX as u64 + 1)]
     #[tokio::test]
     async fn invalid_buffered_range_is_rejected_before_scheduling(#[case] range: Range<u64>) {
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let path = Path::from("test");
         let reader: Arc<dyn Reader> = store.open(&path).await.unwrap().into();
         let scheduler = ScanScheduler::new(
@@ -4120,14 +4225,14 @@ mod tests {
     async fn test_unordered_ranges_are_rejected(#[case] use_lite_scheduler: bool) {
         let path = Path::parse("unordered-ranges").unwrap();
         let source = (0_u8..64).collect::<Vec<_>>();
-        let object_store = Arc::new(ObjectStore::memory());
-        object_store.put(&path, &source).await.unwrap();
+        let storage = Arc::new(Storage::memory());
+        storage.put(&path, &source).await.unwrap();
 
         let config = SchedulerConfig {
             use_lite_scheduler: Some(use_lite_scheduler),
             ..SchedulerConfig::default_for_testing()
         };
-        let scheduler = ScanScheduler::new(object_store, config);
+        let scheduler = ScanScheduler::new(storage, config);
         let file_scheduler = scheduler
             .open_file(&path, &CachedFileSize::unknown())
             .await
@@ -4148,7 +4253,7 @@ mod tests {
     #[tokio::test]
     async fn test_io_stats_sink() {
         let tmp_file = TempObjFile::default();
-        let obj_store = Arc::new(ObjectStore::local());
+        let obj_store = Arc::new(Storage::local());
 
         const DATA_SIZE: u64 = 1024 * 1024;
         let mut some_data = vec![0; DATA_SIZE as usize];
@@ -4285,10 +4390,10 @@ mod tests {
     #[tokio::test]
     async fn scoped_stats_can_observe_logical_to_physical_range_transform() {
         let path = Path::parse("range-transform").unwrap();
-        let object_store = Arc::new(ObjectStore::memory());
-        object_store.put(&path, &[0_u8; 16 * 1024]).await.unwrap();
+        let storage = Arc::new(Storage::memory());
+        storage.put(&path, &[0_u8; 16 * 1024]).await.unwrap();
         let scheduler = ScanScheduler::new(
-            object_store,
+            storage,
             SchedulerConfig {
                 use_lite_scheduler: Some(false),
                 ..SchedulerConfig::default_for_testing()
@@ -4319,7 +4424,7 @@ mod tests {
     #[tokio::test]
     async fn transport_body_path_requires_recorder_capability(#[case] use_lite: bool) {
         let scheduler = ScanScheduler::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             SchedulerConfig {
                 use_lite_scheduler: Some(use_lite),
                 ..SchedulerConfig::default_for_testing()
@@ -4400,10 +4505,10 @@ mod tests {
     #[tokio::test]
     async fn concurrent_io_stats_sinks_do_not_mix(#[case] use_lite_scheduler: bool) {
         let path = Path::parse("concurrent-stats").unwrap();
-        let object_store = Arc::new(ObjectStore::memory());
-        object_store.put(&path, &vec![0; 16_000]).await.unwrap();
+        let storage = Arc::new(Storage::memory());
+        storage.put(&path, &vec![0; 16_000]).await.unwrap();
         let scheduler = ScanScheduler::new(
-            object_store,
+            storage,
             SchedulerConfig {
                 use_lite_scheduler: Some(use_lite_scheduler),
                 ..SchedulerConfig::default_for_testing()
@@ -4558,10 +4663,10 @@ mod tests {
         // Concurrent reads on one shared FileScheduler/ScanScheduler with distinct
         // `IoStats::with_recorder` sinks must never cross-contaminate.
         let path = Path::parse("concurrent-wrapped-stats").unwrap();
-        let object_store = Arc::new(ObjectStore::memory());
-        object_store.put(&path, &vec![0; 16_000]).await.unwrap();
+        let storage = Arc::new(Storage::memory());
+        storage.put(&path, &vec![0; 16_000]).await.unwrap();
         let scheduler = ScanScheduler::new(
-            object_store,
+            storage,
             SchedulerConfig {
                 use_lite_scheduler: Some(use_lite_scheduler),
                 ..SchedulerConfig::default_for_testing()
@@ -4618,7 +4723,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn lite_lifecycle_stays_active_until_child_read_finishes() {
         let scheduler = ScanScheduler::new(
-            scheduler_test_object_store(),
+            scheduler_test_storage(),
             SchedulerConfig {
                 io_buffer_size_bytes: 1,
                 use_lite_scheduler: Some(true),
@@ -4676,7 +4781,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn read_lifecycle_balances_when_caller_is_cancelled(#[case] use_lite_scheduler: bool) {
         let scheduler = ScanScheduler::new(
-            scheduler_test_object_store(),
+            scheduler_test_storage(),
             SchedulerConfig {
                 use_lite_scheduler: Some(use_lite_scheduler),
                 ..SchedulerConfig::default_for_testing()
@@ -4739,7 +4844,7 @@ mod tests {
                 }
                 .boxed()
             });
-        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
+        let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let config = SchedulerConfig {
             io_buffer_size_bytes: 1024 * 1024,
@@ -4818,7 +4923,7 @@ mod tests {
                 }
                 .boxed()
             });
-        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
+        let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let scheduler = ScanScheduler::new(
             obj_store,
@@ -4937,7 +5042,7 @@ mod tests {
                 let base_store = base_store.clone();
                 async move { base_store.get_opts(&location, options).await }.boxed()
             });
-        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
+        let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         let config = SchedulerConfig {
             io_buffer_size_bytes: 10,
@@ -5252,7 +5357,7 @@ mod tests {
     #[tokio::test]
     async fn budgeted_payload_reads_reserve_coalesced_bytes_and_hold_slices() {
         let scheduler = ScanScheduler::new(
-            scheduler_test_object_store(),
+            scheduler_test_storage(),
             SchedulerConfig {
                 use_lite_scheduler: Some(false),
                 ..SchedulerConfig::default_for_testing()
@@ -5312,7 +5417,7 @@ mod tests {
                 let location = location.clone();
                 async move { base_store.get_opts(&location, opt).await }.boxed()
             });
-        let store = test_object_store(Arc::new(mock), "mem", Some(4096), 1, false, None);
+        let store = test_storage(Arc::new(mock), "mem", Some(4096), 1, false, None);
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -5349,7 +5454,7 @@ mod tests {
     ) {
         tokio::time::timeout(Duration::from_secs(5), async {
             let scheduler = ScanScheduler::new(
-                scheduler_test_object_store(),
+                scheduler_test_storage(),
                 SchedulerConfig {
                     use_lite_scheduler: Some(false),
                     ..SchedulerConfig::default_for_testing()
@@ -5397,7 +5502,7 @@ mod tests {
     #[tokio::test]
     async fn caller_drop_prunes_admitted_ranges_and_holds_active_payload_charge() {
         let scheduler = ScanScheduler::new_with_io_parallelism(
-            scheduler_test_object_store(),
+            scheduler_test_storage(),
             SchedulerConfig {
                 io_buffer_size_bytes: 8,
                 use_lite_scheduler: Some(false),
@@ -5440,12 +5545,12 @@ mod tests {
         assert_eq!(scheduler.reserved_bytes(), 0);
     }
 
-    fn scheduler_test_object_store() -> Arc<ObjectStore> {
-        test_object_store(memory_backend(), "mem", Some(1), 2, false, None)
+    fn scheduler_test_storage() -> Arc<Storage> {
+        test_storage(memory_backend(), "mem", Some(1), 2, false, None)
     }
 
-    async fn scheduler_test_object_store_with_error_mode(error_mode: &str) -> Arc<ObjectStore> {
-        let params = ObjectStoreParams {
+    async fn scheduler_test_storage_with_error_mode(error_mode: &str) -> Arc<Storage> {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 HashMap::from([(
                     SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
@@ -5454,22 +5559,18 @@ mod tests {
             ))),
             ..Default::default()
         };
-        ObjectStore::from_uri_and_params(
-            Arc::new(ObjectStoreRegistry::default()),
-            "memory:///",
-            &params,
-        )
-        .await
-        .unwrap()
-        .0
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), "memory:///", &params)
+            .await
+            .unwrap()
+            .0
     }
 
-    fn scheduler_test_object_store_from_assembled_config(error_mode: &str) -> Arc<ObjectStore> {
+    fn scheduler_test_storage_from_assembled_config(error_mode: &str) -> Arc<Storage> {
         let storage_options = HashMap::from([(
             SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
             error_mode.to_string(),
         )]);
-        test_object_store(
+        test_storage(
             memory_backend(),
             "mem",
             Some(1),
@@ -5481,35 +5582,35 @@ mod tests {
 
     #[tokio::test]
     async fn scheduler_inherits_storage_option_error_mode() {
-        let object_store = scheduler_test_object_store_with_error_mode("fail_fast").await;
+        let storage = scheduler_test_storage_with_error_mode("fail_fast").await;
         let config = SchedulerConfig {
             io_buffer_size_bytes: 2,
             use_lite_scheduler: Some(false),
         };
 
-        let scheduler = ScanScheduler::new(object_store, config);
+        let scheduler = ScanScheduler::new(storage, config);
         assert_eq!(scheduler.error_mode, SchedulerErrorMode::FailFast);
     }
 
     #[rstest]
     #[case::standard(false, false)]
     #[case::lite(true, false)]
-    #[case::public_object_store_constructor(false, true)]
+    #[case::public_storage_constructor(false, true)]
     #[tokio::test(flavor = "multi_thread")]
     async fn fail_fast_cancels_related_tasks_and_preserves_original_error(
         #[case] use_lite_scheduler: bool,
-        #[case] is_public_object_store_constructor: bool,
+        #[case] is_public_storage_constructor: bool,
     ) {
         let config = SchedulerConfig {
             io_buffer_size_bytes: 2,
             use_lite_scheduler: Some(use_lite_scheduler),
         };
-        let object_store = if is_public_object_store_constructor {
-            scheduler_test_object_store_from_assembled_config("fail_fast")
+        let storage = if is_public_storage_constructor {
+            scheduler_test_storage_from_assembled_config("fail_fast")
         } else {
-            scheduler_test_object_store_with_error_mode("fail_fast").await
+            scheduler_test_storage_with_error_mode("fail_fast").await
         };
-        let scheduler = ScanScheduler::new(object_store, config);
+        let scheduler = ScanScheduler::new(storage, config);
         let state = controlled_failure_state(1);
         let request = scheduler.submit_request(state.reader.clone(), vec![0..1, 1..2], 0, false);
         let request_handle = tokio::spawn(request);
@@ -5559,7 +5660,7 @@ mod tests {
             SCHEDULER_ERROR_MODE_STORAGE_OPTION.to_string(),
             "fail_fast".to_string(),
         )]);
-        let object_store = test_object_store(
+        let storage = test_storage(
             memory_backend(),
             "mem",
             Some(1),
@@ -5568,7 +5669,7 @@ mod tests {
             Some(&storage_options),
         );
         let scheduler = ScanScheduler::new(
-            object_store,
+            storage,
             SchedulerConfig {
                 io_buffer_size_bytes: 1024,
                 use_lite_scheduler: Some(false),
@@ -5646,7 +5747,7 @@ mod tests {
             io_buffer_size_bytes: 2,
             use_lite_scheduler: Some(false),
         };
-        let scheduler = ScanScheduler::new(scheduler_test_object_store(), config);
+        let scheduler = ScanScheduler::new(scheduler_test_storage(), config);
         let state = controlled_failure_state(1);
         let request = scheduler.submit_request(state.reader.clone(), vec![0..1, 1..2], 0, false);
         let mut request_handle = tokio::spawn(request);
@@ -5693,7 +5794,7 @@ mod tests {
             io_buffer_size_bytes: 2,
             use_lite_scheduler: Some(true),
         };
-        let scheduler = ScanScheduler::new(scheduler_test_object_store(), config);
+        let scheduler = ScanScheduler::new(scheduler_test_storage(), config);
         let state = controlled_failure_state(0);
         let stats = Arc::new(ReadLifecycleStats::default());
         let request = scheduler.submit_request_with_stats(
@@ -5743,7 +5844,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_same_priority_chunks_continue_after_higher_priority_request() {
-        let obj_store = test_object_store(memory_backend(), "mem", Some(4096), 1, false, None);
+        let obj_store = test_storage(memory_backend(), "mem", Some(4096), 1, false, None);
         let scheduler = ScanScheduler::new(
             obj_store,
             SchedulerConfig {
@@ -5861,7 +5962,7 @@ mod tests {
                 .boxed()
             });
         // The store allows 8 requests at once; the scheduler is limited to 2.
-        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(10), 8, false, None);
+        let obj_store = test_storage(Arc::new(obj_store), "mem", Some(10), 8, false, None);
         // Asking for the lite scheduler too must not lift the limit.
         let config = SchedulerConfig::default_for_testing().with_lite_scheduler();
         let scheduler =
@@ -5907,8 +6008,7 @@ mod tests {
             .await
             .unwrap();
 
-        let obj_store =
-            test_object_store(base_store, "mem", Some(10), u32::MAX as usize, false, None);
+        let obj_store = test_storage(base_store, "mem", Some(10), u32::MAX as usize, false, None);
 
         // Standard scheduler with NonZeroU32::MAX must not over-allocate.
         let config = SchedulerConfig::new(SchedulerConfig::max_bandwidth_bytes(u32::MAX as usize));
@@ -5936,7 +6036,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_lite_scheduler_submits_eagerly() {
-        let obj_store = Arc::new(ObjectStore::memory());
+        let obj_store = Arc::new(Storage::memory());
         let config = SchedulerConfig::default_for_testing().with_lite_scheduler();
         let scheduler = ScanScheduler::new(obj_store, config);
 
@@ -5962,11 +6062,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_object_store_selects_scheduler() {
+    async fn test_storage_selects_scheduler() {
         // Memory reads complete when issued, so memory stores use the lite
         // scheduler when config is None
         for uri in ["memory://", "shared-memory://scheduler-selection"] {
-            let (memory_store, _) = ObjectStore::from_uri(uri).await.unwrap();
+            let (memory_store, _) = Storage::from_uri(uri).await.unwrap();
             assert!(memory_store.prefers_lite_scheduler());
             let config = SchedulerConfig {
                 io_buffer_size_bytes: 256 * 1024 * 1024,
@@ -5985,7 +6085,7 @@ mod tests {
         }
 
         // A local file:// store keeps the standard scheduler
-        let local_store = Arc::new(ObjectStore::local());
+        let local_store = Arc::new(Storage::local());
         assert!(!local_store.prefers_lite_scheduler());
 
         // Only the built-in file provider declares io_uring, and it registers
@@ -5993,7 +6093,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             // A file+uring:// store should use the lite scheduler when config is None
-            let (uring_store, _) = ObjectStore::from_uri("file+uring:///tmp").await.unwrap();
+            let (uring_store, _) = Storage::from_uri("file+uring:///tmp").await.unwrap();
             assert!(uring_store.prefers_lite_scheduler());
             let config = SchedulerConfig {
                 io_buffer_size_bytes: 256 * 1024 * 1024,
@@ -6018,7 +6118,7 @@ mod tests {
         // regards to priority.  In other words, as long as all requests are consumed
         // in priority order then the backpressure mechanism should not deadlock
         let some_path = Path::parse("foo").unwrap();
-        let obj_store = Arc::new(ObjectStore::memory());
+        let obj_store = Arc::new(Storage::memory());
         obj_store
             .put(&some_path, vec![0; 100000].as_slice())
             .await
@@ -6052,7 +6152,7 @@ mod tests {
     async fn test_zero_buffer_size_no_backpressure(#[case] use_lite_scheduler: bool) {
         // With io_buffer_size_bytes=0 (no_backpressure=true), reads at any priority go
         // through without blocking, even though a zero budget would normally halt all I/O.
-        let obj_store = Arc::new(ObjectStore::memory());
+        let obj_store = Arc::new(Storage::memory());
         let config = SchedulerConfig {
             io_buffer_size_bytes: 0,
             use_lite_scheduler: Some(use_lite_scheduler),
@@ -6113,7 +6213,7 @@ mod tests {
         #[case] use_lite_scheduler: bool,
     ) {
         let scheduler = ScanScheduler::new(
-            Arc::new(ObjectStore::memory()),
+            Arc::new(Storage::memory()),
             SchedulerConfig {
                 io_buffer_size_bytes: 100,
                 use_lite_scheduler: Some(use_lite_scheduler),
@@ -6188,7 +6288,7 @@ mod tests {
                 let base_store = base_store.clone();
                 async move { base_store.get_opts(&location, options).await }.boxed()
             });
-        let obj_store = test_object_store(Arc::new(obj_store), "mem", Some(500), 1, false, None);
+        let obj_store = test_storage(Arc::new(obj_store), "mem", Some(500), 1, false, None);
 
         // Budget = 10 bytes.
         let config = SchedulerConfig {
@@ -6247,7 +6347,7 @@ mod tests {
     async fn caller_drop_prunes_queued_ranges_and_refunds_reservations(
         #[case] use_lite_scheduler: bool,
     ) {
-        let obj_store = test_object_store(memory_backend(), "mem", Some(1), 1, false, None);
+        let obj_store = test_storage(memory_backend(), "mem", Some(1), 1, false, None);
         let scheduler = ScanScheduler::new(
             obj_store,
             SchedulerConfig {
@@ -6409,7 +6509,7 @@ mod tests {
             async_reads: async_reads.clone(),
         });
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -6461,7 +6561,7 @@ mod tests {
             async_reads: async_reads.clone(),
         });
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -6513,7 +6613,7 @@ mod tests {
             async_reads: async_reads.clone(),
         });
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -6597,7 +6697,7 @@ mod tests {
             async_reads: async_reads.clone(),
         });
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -6723,7 +6823,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -6838,7 +6938,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(store, SchedulerConfig::new(4096));
         let file = scheduler
             .open_reader(Arc::new(ErrorOnSecondRangeReader {
@@ -6942,7 +7042,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -7071,7 +7171,7 @@ mod tests {
             }
         }
 
-        let store = Arc::new(ObjectStore::memory());
+        let store = Arc::new(Storage::memory());
         let scheduler = ScanScheduler::new(
             store,
             SchedulerConfig {
@@ -7294,11 +7394,11 @@ mod tests {
         let baseline_bytes = (num_ranges as u64) * range_len;
         let path = Path::from("burst_test.bin");
 
-        // Build a cloud-scheme ObjectStore (s3://) backed by InMemory.
+        // Build a cloud-scheme Storage (s3://) backed by InMemory.
         // Fix io_parallelism explicitly so LANCE_IO_THREADS cannot perturb the test.
         let mem = memory_backend();
         mem.put(&path, payload.clone().into()).await.unwrap();
-        let cloud_store = test_object_store(mem.clone(), "s3", None, 4, true, None);
+        let cloud_store = test_storage(mem.clone(), "s3", None, 4, true, None);
         assert!(cloud_store.is_cloud());
         assert!(!cloud_store.has_explicit_block_size());
 
@@ -7368,7 +7468,7 @@ mod tests {
             .unwrap();
         assert_eq!(scheduler.stats().iops - iops_before, num_ranges as u64);
 
-        // 5. Explicit ObjectStore::with_block_size disables burst coalescing (24 IOPs).
+        // 5. Explicit Storage::with_block_size disables burst coalescing (24 IOPs).
         let explicit_store = Arc::new(cloud_store.with_block_size(64 * 1024));
         let explicit_sched = ScanScheduler::new(explicit_store, standard_config);
         let explicit_store_file = explicit_sched
@@ -7394,8 +7494,7 @@ mod tests {
         assert_eq!(lite_sched.stats().iops, num_ranges as u64);
 
         // 7. Local file-object-store:// scheme never triggers burst coalescing (24 IOPs).
-        let file_obj_store =
-            test_object_store(mem.clone(), "file-object-store", None, 4, true, None);
+        let file_obj_store = test_storage(mem.clone(), "file-object-store", None, 4, true, None);
         let file_obj_sched = ScanScheduler::new(file_obj_store, standard_config);
         let file_obj_file = file_obj_sched
             .open_file(&path, &CachedFileSize::new(file_len))
@@ -7409,7 +7508,7 @@ mod tests {
         assert_eq!(file_obj_sched.stats().iops, num_ranges as u64);
 
         // 8. Non-cloud (memory://) store never triggers burst coalescing (24 IOPs).
-        let local_store = Arc::new(ObjectStore::memory().with_io_parallelism(4).unwrap());
+        let local_store = Arc::new(Storage::memory().with_io_parallelism(4).unwrap());
         local_store.put(&path, &payload).await.unwrap();
         let local_sched = ScanScheduler::new(local_store, standard_config);
         let local_file = local_sched

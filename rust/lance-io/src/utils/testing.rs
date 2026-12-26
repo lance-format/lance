@@ -390,37 +390,37 @@ where
     }
 }
 
-/// A test-only [`ObjectStoreProvider`](crate::object_store::ObjectStoreProvider) returning a
+/// A test-only [`StorageProvider`](crate::storage::StorageProvider) returning a
 /// fixed [`BackendConfig`](crate::storage::BackendConfig).
 #[derive(Debug, Clone)]
-pub struct TestObjectStoreProvider(pub crate::storage::BackendConfig);
+pub struct TestStorageProvider(pub crate::storage::BackendConfig);
 
 #[async_trait]
-impl crate::object_store::ObjectStoreProvider for TestObjectStoreProvider {
+impl crate::storage::StorageProvider for TestStorageProvider {
     async fn new_backend(
         &self,
         _url: url::Url,
-        _params: &crate::object_store::ObjectStoreParams,
+        _params: &crate::storage::StorageParams,
     ) -> Result<crate::storage::BackendConfig> {
         Ok(self.0.clone())
     }
 
-    fn calculate_object_store_prefix(
+    fn calculate_storage_prefix(
         &self,
         url: &url::Url,
         options: Option<&HashMap<String, String>>,
     ) -> Result<String> {
-        match crate::object_store::ObjectStoreRegistry::default().get_provider(url.scheme()) {
-            Some(provider) => provider.calculate_object_store_prefix(url, options),
+        match crate::storage::StorageRegistry::default().get_provider(url.scheme()) {
+            Some(provider) => provider.calculate_storage_prefix(url, options),
             None => Ok(format!("{}${}", url.scheme(), url.authority())),
         }
     }
 }
 
-impl TestObjectStoreProvider {
+impl TestStorageProvider {
     /// Register the fixture under its scheme in an isolated registry.
-    pub fn registry(&self) -> Arc<crate::object_store::ObjectStoreRegistry> {
-        let registry = Arc::new(crate::object_store::ObjectStoreRegistry::default());
+    pub fn registry(&self) -> Arc<crate::storage::StorageRegistry> {
+        let registry = Arc::new(crate::storage::StorageRegistry::default());
         registry.insert(&self.0.scheme, Arc::new(self.clone()));
         registry
     }
@@ -429,8 +429,8 @@ impl TestObjectStoreProvider {
     pub fn build(
         &self,
         url: url::Url,
-        params: &crate::object_store::ObjectStoreParams,
-    ) -> crate::object_store::ObjectStore {
+        params: &crate::storage::StorageParams,
+    ) -> crate::storage::Storage {
         use futures::FutureExt;
         self.registry()
             .new_store(url, params)

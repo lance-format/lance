@@ -27,7 +27,7 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_index::vector::{PartitionSearchResult, Query, VECTOR_RESULT_SCHEMA, VectorIndex};
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 use lance_io::storage::{
     BackendWrapper, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     PaginatedListOptions, PaginatedListResult, Path as ObjPath, PutMultipartOptions, PutOptions,
@@ -138,7 +138,7 @@ impl PreFilter for EmptyOnFirstWaitFilter {
     }
 }
 
-/// `ObjectStore` wrapper that gates reads on index files when `armed` is set.
+/// `Storage` wrapper that gates reads on index files when `armed` is set.
 #[derive(Debug)]
 struct GatedIndexReads {
     armed: Arc<AtomicBool>,
@@ -471,7 +471,7 @@ async fn hnsw_streaming_pending_empty_filter_counts_all_completed_probes() {
     let gate = Arc::new(GatedIndexReads::new());
     let ds = DatasetBuilder::from_uri(dir.as_str())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 backend_wrappers: vec![gate.clone()],
                 ..Default::default()
             }),
@@ -972,7 +972,7 @@ async fn physical_plan_entry_empty_prefilter_enforces_native_rq_refine_budget() 
             &indices,
             &query,
             PreFilterSource::FilteredRowIds(empty_filter_exec),
-            None,
+            Default::default(),
             None,
             None,
         )
@@ -1236,7 +1236,7 @@ async fn physical_plan_batch_and_zero_nprobe_enforce_refine_factor_zero() {
             &indices,
             &query,
             PreFilterSource::FilteredRowIds(Arc::new(EmptyExec::new(empty_rowids_schema.clone()))),
-            None,
+            Default::default(),
             None,
             None,
         )

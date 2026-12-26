@@ -128,7 +128,7 @@ async fn indexed_metadata_corruption_names_file_during_projection_preparation() 
     assert!(levels.repetition_index.is_some());
     levels.repetition_index_depth = 3;
     let mut bytes = fs
-        .object_store
+        .storage
         .read_one_all(&fs.tmp_path)
         .await
         .unwrap()
@@ -140,7 +140,7 @@ async fn indexed_metadata_corruption_names_file_during_projection_preparation() 
     let start = positions.next().unwrap();
     assert!(positions.next().is_none());
     bytes[start..start + original.len()].copy_from_slice(&layout.encode_to_vec());
-    fs.object_store.put(&fs.tmp_path, &bytes).await.unwrap();
+    fs.storage.put(&fs.tmp_path, &bytes).await.unwrap();
 
     let section = "miniblock repetition index";
     let all_metadata = FileReader::read_all_metadata(&open().await)

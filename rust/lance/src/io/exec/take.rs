@@ -358,7 +358,7 @@ impl TakeStream {
         }
         let io_parallelism = self
             .dataset
-            .object_store(None)
+            .storage(None)
             .await?
             .io_parallelism()
             .clamp(1, 16);
@@ -897,7 +897,7 @@ impl ExecutionPlan for TakeExec {
         // We aren't allowed to do work in `execute` and so we defer creation of the
         // TakeStream until the stream is polled.
         let lazy_take_stream = futures::stream::once(async move {
-            let obj_store = dataset.table_state.object_store.clone();
+            let obj_store = dataset.table_state.storage.clone();
             let scheduler_config = SchedulerConfig::max_bandwidth(&obj_store);
             // unwrap is safe since SchedulerConfig::max_bandwidth is always valid
             let scan_scheduler = ScanScheduler::new(obj_store, scheduler_config);
@@ -1391,8 +1391,8 @@ mod tests {
         .unwrap()
         .unwrap();
         let scheduler = ScanScheduler::new(
-            dataset.table_state.object_store.clone(),
-            SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
+            dataset.table_state.storage.clone(),
+            SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
         );
         let mut stream = TakeStream::new(
             dataset,

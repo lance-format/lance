@@ -14,8 +14,8 @@ use lance_file::version::ConcreteFileVersion;
 use lance_file::versions::reader_projection_from_field_ids;
 use lance_file::versions::v1::reader::FileReader as LegacyFileReader;
 use lance_io::ReadBatchParams;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_io::storage::Path;
+use lance_io::storage::{Storage, StorageParams};
 use lance_io::utils::read_struct_from_buf;
 use lance_table::format::{
     DataFile, Fragment, Manifest, pb, populate_manifest_schema_dictionaries,
@@ -29,7 +29,7 @@ use super::{CountBudget, Reservation, exhausted};
 use crate::session::Session;
 
 pub(super) struct Generation {
-    pub(super) store: Arc<ObjectStore>,
+    pub(super) store: Arc<Storage>,
     pub(super) base: Path,
     pub(super) manifest: Manifest,
     _manifest_memory: Reservation,
@@ -38,11 +38,11 @@ pub(super) struct Generation {
 pub(super) async fn scoped_store(
     uri: &str,
     session: &Session,
-    params: Option<&ObjectStoreParams>,
-) -> Result<(Arc<ObjectStore>, Path)> {
-    let default = ObjectStoreParams::default();
+    params: Option<&StorageParams>,
+) -> Result<(Arc<Storage>, Path)> {
+    let default = StorageParams::default();
     let (store, base) =
-        ObjectStore::from_uri_and_params(session.store_registry(), uri, params.unwrap_or(&default))
+        Storage::from_uri_and_params(session.store_registry(), uri, params.unwrap_or(&default))
             .await?;
     Ok((store, base))
 }
@@ -51,7 +51,7 @@ impl Generation {
     pub(super) async fn open(
         uri: &str,
         session: &Session,
-        params: Option<&ObjectStoreParams>,
+        params: Option<&StorageParams>,
         budget: &Arc<CountBudget>,
     ) -> Result<Self> {
         budget.check_caller()?;
@@ -191,7 +191,7 @@ impl Generation {
 }
 
 pub(super) struct GenerationRows<'a> {
-    store: &'a ObjectStore,
+    store: &'a Storage,
     path: Path,
     data: FileRows,
     pages: CountPageCache,
@@ -220,7 +220,7 @@ struct LegacyRows {
 
 impl LegacyRows {
     async fn open(
-        store: &ObjectStore,
+        store: &Storage,
         path: &Path,
         file: &DataFile,
         fragment: &Fragment,

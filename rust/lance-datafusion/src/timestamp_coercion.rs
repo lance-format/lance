@@ -81,7 +81,7 @@ impl WidenedTimestamp<'_> {
     }
 }
 
-fn units_per_second(unit: &TimeUnit) -> i64 {
+pub fn units_per_second(unit: &TimeUnit) -> i64 {
     match unit {
         TimeUnit::Second => 1,
         TimeUnit::Millisecond => 1_000,
@@ -95,7 +95,7 @@ fn units_per_second(unit: &TimeUnit) -> i64 {
 /// Arrow parses a zone as a fixed offset or, failing that, as an IANA name,
 /// case-sensitively; these are its spellings of a zero offset and the IANA
 /// names that alias UTC.
-fn is_utc(tz: &str) -> bool {
+pub fn is_utc(tz: &str) -> bool {
     const UTC_SPELLINGS: [&str; 24] = [
         "+00:00",
         "-00:00",
@@ -126,12 +126,13 @@ fn is_utc(tz: &str) -> bool {
 }
 
 fn widened_timestamp<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<WidenedTimestamp<'a>> {
-    // DataFusion unwraps `TRY_CAST` the same way as `CAST`.
-    let (inner, widened_type) = match expr {
-        Expr::Cast(cast) => (cast.expr.as_ref(), cast.field.data_type()),
-        Expr::TryCast(cast) => (cast.expr.as_ref(), cast.field.data_type()),
-        _ => return None,
+    // Only unwrap `CAST` (including coercion-inserted casts). `TRY_CAST`
+    // turns out-of-range timestamps into NULL when widening units and is
+    // preserved by `CastPreservingSimplifier`.
+    let Expr::Cast(cast) = expr else {
+        return None;
     };
+    let (inner, widened_type) = (cast.expr.as_ref(), cast.field.data_type());
     let inner_type = inner.get_type(schema).ok()?;
     let (
         DataType::Timestamp(column_unit, column_tz),

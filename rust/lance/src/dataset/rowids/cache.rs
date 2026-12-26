@@ -639,7 +639,7 @@ pub(super) mod tests {
                 *expected
             );
         }
-        let before = current.table_state.object_store.io_stats_snapshot();
+        let before = current.table_state.storage.io_stats_snapshot();
         for _ in 0..3 {
             for (snapshot, expected) in snapshots.iter().zip(&oracles) {
                 assert_eq!(
@@ -652,11 +652,7 @@ pub(super) mod tests {
             }
         }
         assert_eq!(
-            current
-                .table_state
-                .object_store
-                .io_stats_snapshot()
-                .read_bytes,
+            current.table_state.storage.io_stats_snapshot().read_bytes,
             before.read_bytes,
             "resident snapshots must share unchanged fragment lookups without rereading sources"
         );

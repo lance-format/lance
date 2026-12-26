@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use lance_core::Result;
+
 use super::{DecodeMiniBlockTask, PreambleAction};
 
 #[derive(Debug, Clone, Copy)]
@@ -104,8 +106,9 @@ enum CursorState {
 /// rescanning from level 0 on every selection (O(K * L)).
 ///
 /// Any `PreambleAction::Take`, non-monotonic selection (`range.start < current_row`),
-/// reversed range, out-of-bounds row start, or structurally irregular chunk safely falls
-/// back to [`DecodeMiniBlockTask::map_range`], preserving bit-identical output.
+/// reversed range, range that extends past the chunk's rows, or structurally irregular
+/// chunk falls back to [`DecodeMiniBlockTask::map_range`], so both return the same ranges
+/// or error.
 ///
 /// Callers must pass the same chunk's `(rep, def)` slices across all calls on a cursor.
 #[derive(Debug, Clone, Copy)]
@@ -132,9 +135,9 @@ impl ChunkRepDefCursor {
         rep: Option<&[u16]>,
         def: Option<&[u16]>,
         preamble_action: PreambleAction,
-    ) -> (Range<u64>, Range<u64>) {
+    ) -> Result<(Range<u64>, Range<u64>)> {
         let Some(rep) = rep else {
-            return (range.clone(), range);
+            return Ok((range.clone(), range));
         };
 
         let fallback = || {
@@ -164,8 +167,8 @@ impl ChunkRepDefCursor {
             return fallback();
         };
 
-        // Guard against `PreambleAction::Absent` on a chunk that actually starts with a
-        // preamble so debug assertions and behavior match `map_range`.
+        // A chunk that starts with a preamble must not be read as `Absent`; `map_range`
+        // reports the error.
         if preamble_action == PreambleAction::Absent && ready.first_row_start != 0 {
             return fallback();
         }
@@ -173,11 +176,10 @@ impl ChunkRepDefCursor {
         // Empty row ranges return the preamble boundary directly without advancing the
         // cursor, matching `DecodeMiniBlockTask::map_range`.
         if range.start == range.end {
-            debug_assert!(ready.items_in_preamble <= self.total_items);
-            return (
+            return Ok((
                 ready.items_in_preamble..ready.items_in_preamble,
                 ready.first_row_start as u64..ready.first_row_start as u64,
-            );
+            ));
         }
 
         // Fall back on reversed, non-monotonic, or already-exhausted cursor positions.
@@ -190,8 +192,7 @@ impl ChunkRepDefCursor {
 
         if range.start > ready.current_row {
             ready.advance_to(rep, def, self.max_rep, self.max_visible_def, range.start);
-            // If `range.start` lies at or beyond the end of the chunk's rows, delegate to
-            // `map_range` to preserve exact behavior on corrupt selections.
+            // `range.start` is past the chunk's last row; `map_range` reports the error.
             if ready.level_idx >= rep.len() {
                 return fallback();
             }
@@ -200,20 +201,16 @@ impl ChunkRepDefCursor {
         let start_item = ready.item_idx;
         let start_level = ready.level_idx as u64;
 
-        if def.is_none() && range.end >= self.total_items {
-            // Without definition levels, `rep.len() == total_items >= num_rows_in_chunk`,
-            // so `range.end >= total_items` always reaches the end of the chunk.
-            ready.level_idx = rep.len();
-            ready.item_idx = rep.len() as u64;
-        } else {
-            ready.advance_to(rep, def, self.max_rep, self.max_visible_def, range.end);
+        ready.advance_to(rep, def, self.max_rep, self.max_visible_def, range.end);
+        if ready.current_row < range.end {
+            // The chunk ran out of rows; `map_range` reports the error.
+            return fallback();
         }
 
         let end_item = ready.item_idx;
         let end_level = ready.level_idx as u64;
 
-        debug_assert!(end_item <= self.total_items);
-        (start_item..end_item, start_level..end_level)
+        Ok((start_item..end_item, start_level..end_level))
     }
 
     fn init_state(&self, rep: &[u16], def: Option<&[u16]>) -> CursorState {
