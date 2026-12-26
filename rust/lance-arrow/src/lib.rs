@@ -813,9 +813,9 @@ impl RecordBatchExt for RecordBatch {
     }
 
     fn with_metadata(&self, metadata: HashMap<String, String>) -> Result<RecordBatch> {
-        let mut schema = self.schema_ref().as_ref().clone();
-        schema.metadata = metadata;
-        Self::try_new(schema.into(), self.columns().into())
+        let mut batch = self.clone();
+        *batch.schema_metadata_mut() = metadata;
+        Ok(batch)
     }
 
     fn take(&self, indices: &UInt32Array) -> Result<Self> {
@@ -3527,6 +3527,42 @@ mod tests {
     fn test_decimal_is_fixed_stride(#[case] data_type: DataType, #[case] byte_width: usize) {
         assert!(data_type.is_fixed_stride(), "{data_type}");
         assert_eq!(data_type.byte_width_opt(), Some(byte_width), "{data_type}");
+    }
+
+    #[rstest::rstest]
+    #[case::zero_columns(&[])]
+    #[case::one_column(&[0])]
+    fn test_record_batch_metadata(#[case] indices: &[usize], #[values(0, 2)] num_rows: usize) {
+        let mut batch = arrow_array::record_batch!(("id", Int32, [1, 2]))
+            .unwrap()
+            .slice(0, num_rows)
+            .project(indices)
+            .unwrap();
+        let original_metadata = HashMap::from([("existing".into(), "value".into())]);
+        *batch.schema_metadata_mut() = original_metadata.clone();
+
+        let replacement = HashMap::from([("key".into(), "value".into())]);
+        let updated = batch.with_metadata(replacement.clone()).unwrap();
+        assert_eq!(updated.num_rows(), num_rows);
+        assert_eq!(updated.columns(), batch.columns());
+        assert_eq!(updated.schema().fields(), batch.schema().fields());
+        assert_eq!(updated.metadata(), &replacement);
+
+        let added = batch.add_metadata("key".into(), "value".into()).unwrap();
+        let mut expected_metadata = original_metadata.clone();
+        expected_metadata.extend(replacement);
+        assert_eq!(added.num_rows(), num_rows);
+        assert_eq!(added.columns(), batch.columns());
+        assert_eq!(added.schema().fields(), batch.schema().fields());
+        assert_eq!(added.metadata(), &expected_metadata);
+
+        let cleared = added.with_metadata(HashMap::new()).unwrap();
+        assert_eq!(cleared.num_rows(), num_rows);
+        assert_eq!(cleared.columns(), batch.columns());
+        assert_eq!(cleared.schema().fields(), batch.schema().fields());
+        assert!(cleared.metadata().is_empty());
+        assert_eq!(batch.metadata(), &original_metadata);
+        assert_eq!(added.metadata(), &expected_metadata);
     }
 
     #[test]
