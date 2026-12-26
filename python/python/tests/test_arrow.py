@@ -7,6 +7,7 @@ import os
 import pickle
 import re
 import sys
+from array import array as buffer_array
 from pathlib import Path
 
 import lance
@@ -204,6 +205,24 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
         pytest.param([3, 1, -4, 3], [4.0, None, 1.0, 4.0], id="integer-list"),
         pytest.param(np.array([2, 0]), [2.5, 1.0], id="integer-array"),
         pytest.param([], [], id="empty-indexer"),
+        pytest.param(pa.array([], type=pa.uint64()), [], id="empty-arrow"),
+        pytest.param(
+            pa.chunked_array([], type=pa.uint64()), [], id="empty-chunked-arrow"
+        ),
+        pytest.param(
+            pa.array([3, 0], type=pa.uint64()), [4.0, 1.0], id="unsigned-arrow"
+        ),
+        pytest.param(
+            pa.chunked_array([[3], [0]], type=pa.uint64()),
+            [4.0, 1.0],
+            id="unsigned-chunked-arrow",
+        ),
+        pytest.param(buffer_array("Q", [3, 0]), [4.0, 1.0], id="unsigned-buffer"),
+        pytest.param(
+            memoryview(buffer_array("Q", [3, 0])),
+            [4.0, 1.0],
+            id="unsigned-memoryview",
+        ),
         pytest.param([True, False, True, False], [1.0, 2.5], id="boolean-list"),
         pytest.param(
             pd.array([True, pd.NA, True, False], dtype="boolean"),
@@ -220,6 +239,85 @@ def test_bf16_pandas_array_indexers(indexer, expected):
 
     assert isinstance(actual, PandasBFloat16Array)
     assert actual.tolist() == bfloat16_array(expected).to_pylist()
+
+
+@pytest.mark.parametrize(
+    "make_indices",
+    [
+        pytest.param(lambda values: pa.array(values, type=pa.uint64()), id="arrow"),
+        pytest.param(
+            lambda values: pa.chunked_array([[0], values], type=pa.uint64()),
+            id="chunked-arrow",
+        ),
+        pytest.param(lambda values: buffer_array("Q", values), id="buffer"),
+        pytest.param(
+            lambda values: memoryview(buffer_array("Q", values)), id="memoryview"
+        ),
+    ],
+)
+@pytest.mark.parametrize("position", [2, 2**63, 2**64 - 2, 2**64 - 1])
+@pytest.mark.parametrize("operation", ["getitem", "take", "take-fill"])
+def test_bf16_pandas_unsigned_indices_out_of_bounds(make_indices, position, operation):
+    array = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    indices = make_indices([position])
+
+    with pytest.raises(IndexError, match="out-of-bounds"):
+        if operation == "getitem":
+            array[indices]
+        else:
+            array.take(indices, allow_fill=operation == "take-fill")
+
+
+@pytest.mark.parametrize("values", [[None, 1], [None, None]])
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dtype", [pa.uint64(), pa.int64()])
+@pytest.mark.parametrize("operation", ["getitem", "take", "take-fill"])
+def test_bf16_pandas_arrow_null_indices(values, chunked, dtype, operation):
+    array = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    if chunked:
+        indices = pa.chunked_array([values[:1], values[1:]], type=dtype)
+    else:
+        indices = pa.array(values, type=dtype)
+
+    with pytest.raises(ValueError, match="missing values"):
+        if operation == "getitem":
+            array[indices]
+        else:
+            array.take(indices, allow_fill=operation == "take-fill")
+
+
+@pytest.mark.parametrize(
+    ("indices", "fill_expected"),
+    [
+        pytest.param(pa.array([-1, 0], type=pa.int64()), None, id="signed-arrow"),
+        pytest.param(
+            pa.chunked_array([[-1], [0]], type=pa.int64()),
+            None,
+            id="signed-chunked-arrow",
+        ),
+        pytest.param(buffer_array("q", [-1, 0]), None, id="signed-buffer"),
+        pytest.param(
+            memoryview(buffer_array("q", [-1, 0])), None, id="signed-memoryview"
+        ),
+        pytest.param(pa.array([1, 0], type=pa.uint64()), 2.0, id="unsigned-arrow"),
+        pytest.param(
+            pa.chunked_array([[1], [0]], type=pa.uint64()),
+            2.0,
+            id="unsigned-chunked-arrow",
+        ),
+        pytest.param(buffer_array("Q", [1, 0]), 2.0, id="unsigned-buffer"),
+        pytest.param(
+            memoryview(buffer_array("Q", [1, 0])), 2.0, id="unsigned-memoryview"
+        ),
+    ],
+)
+@pytest.mark.parametrize("allow_fill", [False, True])
+def test_bf16_pandas_take_indices(indices, fill_expected, allow_fill):
+    array = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    expected = bfloat16_array([fill_expected if allow_fill else 2.0, 1.0]).to_pylist()
+
+    assert array.take(indices, allow_fill=allow_fill).tolist() == expected
+    assert array[indices].tolist() == bfloat16_array([2.0, 1.0]).to_pylist()
 
 
 def test_bf16_pandas_to_numpy_from_table(provide_pandas):

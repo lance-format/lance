@@ -140,7 +140,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer, is_iterator
+    from pandas.api.types import is_integer, is_iterator, is_unsigned_integer_dtype
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -198,6 +198,7 @@ if _PANDAS_AVAILABLE:
             if isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
 
+            self._check_indices(item)
             item = check_array_indexer(self, item)
             if not isinstance(item, np.ndarray):
                 raise NotImplementedError()
@@ -212,7 +213,30 @@ if _PANDAS_AVAILABLE:
         def nbytes(self):
             return self.data.nbytes
 
+        def _check_indices(self, indices):
+            # Signed casts can wrap unsigned positions or discard Arrow nulls.
+            # Validate first so neither can be interpreted as a row or fill index.
+            if (
+                isinstance(indices, (pa.Array, pa.ChunkedArray))
+                and pa.types.is_integer(indices.type)
+                and indices.null_count
+            ):
+                raise ValueError(
+                    f"integer indices of type {indices.type} "
+                    "must not contain missing values"
+                )
+            if not hasattr(indices, "dtype"):
+                indices = np.asarray(indices)
+            if (
+                is_unsigned_integer_dtype(indices.dtype)
+                and (indices >= len(self)).any()
+            ):
+                raise IndexError(
+                    f"indices are out-of-bounds for array of length {len(self)}"
+                )
+
         def take(self, indices, *, allow_fill=False, fill_value=None):
+            self._check_indices(indices)
             indices = np.asarray(indices, dtype=np.intp)
             n = len(self)
             if allow_fill:
