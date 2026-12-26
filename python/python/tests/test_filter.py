@@ -8,6 +8,7 @@ import random
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import reduce
+from operator import and_, or_
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1472,21 +1473,64 @@ def test_long_filter_with_mixed_operators(tmp_path):
         assert ds.to_table(filter=expr) == ds.to_table().filter(expr), expr
 
 
+@pytest.mark.parametrize("nested_first", [False, True])
+def test_balance_and_or_with_nested_operands(nested_first):
+    """An operand that is nested itself has to stay near the top of its chain."""
+    from pyarrow.substrait import serialize_expressions
+
+    fields = [pc.field(f"x{i}") for i in range(45)]
+    schema = pa.schema([(f"x{i}", pa.bool_()) for i in range(45)])
+
+    def group(operands, combine):
+        if len(operands) == 1:
+            return operands[0]
+        middle = len(operands) // 2
+        return combine(
+            group(operands[:middle], combine), group(operands[middle:], combine)
+        )
+
+    # Every level combines a balanced group of 8 conditions with the levels before.
+    nested = fields[0]
+    for i, combine in enumerate([or_, and_, or_, and_]):
+        balanced = group(fields[8 * i + 1 : 8 * i + 9], combine)
+        nested = (
+            combine(nested, balanced) if nested_first else combine(balanced, nested)
+        )
+    size = len(serialize_expressions([nested], ["my_filter"], schema))
+    assert len(_serialize_expression(nested, schema)) == size
+
+    longer = reduce(or_, fields[33:], nested)
+    assert len(_serialize_expression(longer, schema)) < 5 * size
+
+
 def test_balance_and_or_keeps_other_filters():
-    a = pc.field("a")
+    a, b = pc.field("a"), pc.field("b")
     chain = [a == i for i in range(8)]
+    # PyArrow converts the arguments of `if_else` once, and of `&` and `|` twice.
+    conditions = nested = b
+    for i in range(8):
+        conditions = pc.if_else(a == i, conditions, b)
+        nested = (nested & b) | b
     for expr in [
         a.is_null(),
         reduce(lambda x, y: x | y, chain),
+        # Converting these values more often takes more time than the levels save.
+        reduce(lambda x, y: x | y, [*chain, a == 8, a.isin(pa.array(range(100_000)))]),
+        reduce(lambda x, y: x | y, [*[conditions] * 8, nested & b]),
         # Such a filter cannot be pickled.
         reduce(lambda x, y: x | y, [pc.field(0) == i for i in range(12)]),
         # The `|` operator gives neither of these calls.
         pc.Expression._call("or_kleene", chain + chain),
-        pc.Expression._call("or_kleene", chain[:2], pc.NullOptions())
-        & reduce(lambda x, y: x | y, chain + chain),
+        pc.Expression._call("or_kleene", chain[:2], pc.NullOptions()),
         pc.Expression._call("and_kleene", []),
     ]:
         assert balance_and_or(expr) is expr
-    long_chain = reduce(lambda x, y: x | y, [*chain, a == 8])
-    assert str(balance_and_or(long_chain)).count("(") == str(long_chain).count("(")
-    assert not balance_and_or(long_chain).equals(long_chain)
+    for conditions in (
+        [*chain, *(a == i for i in range(8, 12))],
+        [a.isin(range(i, i + 200)) for i in range(12)],
+        [pc.field("s") == str(i) * 1000 for i in range(12)],
+    ):
+        long_chain = reduce(lambda x, y: x | y, conditions)
+        balanced = balance_and_or(long_chain)
+        assert str(balanced).count("(") == str(long_chain).count("(")
+        assert not balanced.equals(long_chain)
