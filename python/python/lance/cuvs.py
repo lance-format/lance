@@ -76,6 +76,14 @@ def _call_with_dataset_version(backend, api, dataset_uri, column, version, **kwa
                 "this Lance build. The backend must accept 'dataset_version' to read "
                 "the dataset snapshot being indexed."
             ) from exc
+        if "bucket_buffer_rows" in kwargs and str(exc).endswith(
+            f"{unexpected} 'bucket_buffer_rows'"
+        ):
+            raise ImportError(
+                "Upgrade 'pylance-cuvs' and its backend to versions compatible with "
+                "this Lance build. The backend must accept 'bucket_buffer_rows' to "
+                "honor cuvs_bucket_buffer_rows."
+            ) from exc
         raise
 
 
@@ -137,6 +145,7 @@ def build_vector_index_on_cuvs(
     filter_nan: bool,
     storage_options: dict[str, str] | None,
     direct_io: bool = False,
+    bucket_buffer_rows: int | None = None,
 ) -> tuple[str, pa.FixedSizeListArray, pa.FixedSizeListArray]:
     """Encode a snapshot and return its artifact URI, IVF centroids and PQ codebook.
 
@@ -157,6 +166,11 @@ def build_vector_index_on_cuvs(
     does this by handing the backend a ``file+direct://`` dataset URI, so the
     backend must register that scheme (recent ``pylance-cuvs`` backends do).
     The artifact and the later merge keep their buffered stores.
+
+    ``bucket_buffer_rows`` sets the rows staged per bucket before the artifact
+    writer flushes. It is passed to ``build_ivf_pq_artifact`` only when it is
+    not ``None``, so backends that predate the argument keep working until it
+    is requested.
     """
     backend = _require_lance_cuvs()
     if direct_io:
@@ -183,6 +197,9 @@ def build_vector_index_on_cuvs(
         num_sub_vectors=num_sub_vectors,
         num_bits=num_bits,
     )
+    artifact_options = {}
+    if bucket_buffer_rows is not None:
+        artifact_options["bucket_buffer_rows"] = bucket_buffer_rows
     artifact = _call_with_dataset_version(
         backend,
         "build_ivf_pq_artifact",
@@ -194,6 +211,7 @@ def build_vector_index_on_cuvs(
         batch_size=batch_size,
         filter_nan=filter_nan,
         storage_options=storage_options,
+        **artifact_options,
     )
     return artifact.artifact_uri, ivf_centroids, pq_codebook
 

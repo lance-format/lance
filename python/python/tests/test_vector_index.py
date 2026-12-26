@@ -2016,6 +2016,9 @@ def _fake_cuvs_training(num_bits, *, num_partitions=2, num_sub_vectors=4):
         # Direct I/O is requested through the dataset URI the backend receives.
         ("cuvs", {"cuvs_direct_io": True}, 131072, True),
         ("cuvs", {"cuvs_direct_io": False}, 131072, False),
+        # The bucket buffer size reaches the backend only when it is set.
+        ("cuvs", {"cuvs_bucket_buffer_rows": 65536}, 131072, False),
+        ("cuvs", {"cuvs_bucket_buffer_rows": None}, 131072, False),
     ],
 )
 def test_create_index_cuvs_hands_artifact_to_native(
@@ -2036,6 +2039,11 @@ def test_create_index_cuvs_hands_artifact_to_native(
     training = _fake_cuvs_training(num_bits=4)
     storage_options = {"scheduler_error_mode": "best_effort", "region": "test"}
     train = Mock(return_value=training)
+    expected_bucket_options = (
+        {"bucket_buffer_rows": batch_options["cuvs_bucket_buffer_rows"]}
+        if batch_options.get("cuvs_bucket_buffer_rows") is not None
+        else {}
+    )
 
     def write_invalid_artifact(dataset_uri, column, *, artifact_uri, **kwargs):
         output = Path(artifact_uri) / "encoded"
@@ -2092,6 +2100,7 @@ def test_create_index_cuvs_hands_artifact_to_native(
         batch_size=batch_size,
         filter_nan=False,
         storage_options=storage_options,
+        **expected_bucket_options,
     )
     assert not Path(artifact_dir).exists()
     assert dataset.version == version
@@ -2271,6 +2280,42 @@ def test_create_index_cuvs_requires_version_aware_backend(
         )
 
 
+def test_create_index_cuvs_requires_bucket_buffer_rows_aware_backend(
+    tmp_path, monkeypatch
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+
+    def build_ivf_pq_artifact(
+        dataset_uri,
+        column,
+        *,
+        dataset_version,
+        training,
+        artifact_uri,
+        batch_size,
+        filter_nan,
+        storage_options,
+    ):
+        pytest.fail("A backend without bucket_buffer_rows must not be called")
+
+    backend = SimpleNamespace(
+        train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
+        build_ivf_pq_artifact=build_ivf_pq_artifact,
+    )
+    monkeypatch.setitem(sys.modules, "lance_cuvs", backend)
+    with pytest.raises(
+        ImportError, match="Upgrade 'pylance-cuvs'.*'bucket_buffer_rows'"
+    ):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            accelerator="cuvs",
+            num_partitions=2,
+            num_sub_vectors=4,
+            cuvs_bucket_buffer_rows=65536,
+        )
+
+
 def test_cuvs_direct_io_uri(caplog):
     from lance.cuvs import _direct_io_uri
 
@@ -2320,6 +2365,32 @@ def test_create_index_cuvs_rejects_non_bool_direct_io(tmp_path, monkeypatch):
             num_partitions=2,
             num_sub_vectors=4,
             cuvs_direct_io="yes",
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (0, ValueError, "cuvs_bucket_buffer_rows must be greater than zero"),
+        (-1, ValueError, "cuvs_bucket_buffer_rows must be greater than zero"),
+        (True, TypeError, "cuvs_bucket_buffer_rows must be an integer, not bool"),
+        ("64", TypeError, "cannot be interpreted as an integer"),
+        (1.5, TypeError, "cannot be interpreted as an integer"),
+    ],
+)
+def test_create_index_cuvs_rejects_invalid_bucket_buffer_rows(
+    tmp_path, monkeypatch, value, error, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            accelerator="cuvs",
+            num_partitions=2,
+            num_sub_vectors=4,
+            cuvs_bucket_buffer_rows=value,
         )
 
 
