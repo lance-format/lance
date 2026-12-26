@@ -1621,7 +1621,10 @@ impl InvertedIndexBuilder {
                     && !is_legacy_positions
                     && (!part_with_position || part_format_version.uses_shared_position_stream());
 
-                let stored_bytes = if !can_stream {
+                let mut known_posting_file_bytes = known_posting_file_bytes;
+                let mut known_tokens_file_bytes = known_tokens_file_bytes;
+                let mut known_doc_file_bytes = known_doc_file_bytes;
+                let mut stored_bytes = if !can_stream {
                     match known_stored_bytes {
                         Some(bytes) => bytes,
                         None => src_store
@@ -1645,7 +1648,7 @@ impl InvertedIndexBuilder {
                 } else {
                     known_stored_bytes.unwrap_or(0)
                 };
-                let tokens_file_bytes =
+                let mut tokens_file_bytes =
                     known_tokens_file_bytes.unwrap_or_else(|| posting_rows.saturating_mul(64));
 
                 let target_posting_schema = inverted_list_schema_for_version_with_block_size(
@@ -1698,7 +1701,7 @@ impl InvertedIndexBuilder {
                     .saturating_add(doc_load_chunk_bytes.max(translation_peak_bytes))
                     .saturating_add(removed_docs_bytes);
                 let removed_tokens_bytes = posting_rows.saturating_mul(4);
-                let token_phase_bytes = existing_token_set
+                let mut token_phase_bytes = existing_token_set
                     .as_ref()
                     .map(|t| t.deep_size_of().saturating_mul(2))
                     .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4))
@@ -1725,7 +1728,7 @@ impl InvertedIndexBuilder {
                     mut write_queue_size,
                     mut max_chunk_tokens,
                     mut posting_batch_rows,
-                    read_window_bytes: _,
+                    mut read_window_bytes,
                     mut output_pipeline_bytes,
                     mut needed_bytes,
                 } = plan_stream_remap_knobs(&StreamRemapKnobInputs {
@@ -2025,51 +2028,14 @@ impl InvertedIndexBuilder {
                                     } else {
                                         [0usize; 2]
                                     };
-                                    let doc_upload_bound = if covered.is_empty()
-                                        && let Some((doc_cols, _)) = document_columns(write_store)
-                                    {
-                                        let base_schema = docs.batch_schema(docs.identity_column());
-                                        let full_schema = doc_cols.schema(&base_schema);
-                                        let fixed_extra_row_bytes: Option<usize> = full_schema
-                                            .fields
-                                            .iter()
-                                            .skip(base_schema.fields.len())
-                                            .try_fold(0usize, |acc, field| {
-                                                acc.checked_add(fixed_data_type_width(
-                                                    field.data_type(),
-                                                )?)
-                                            });
-                                        let base_bytes =
-                                            d_sz.unwrap_or(0).max(doc_resident_bytes as u64);
-                                        match fixed_extra_row_bytes {
-                                            Some(extra_per_row) => {
-                                                let est_output = base_bytes.saturating_add(
-                                                    (doc_rows as u64)
-                                                        .saturating_mul(extra_per_row as u64),
-                                                );
-                                                index_file_write_upload_bound_bytes(
-                                                    write_store,
-                                                    Some(est_output),
-                                                )
-                                            }
-                                            None => {
-                                                index_file_write_unknown_covering_upload_bound_bytes(
-                                                    write_store,
-                                                    base_bytes,
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        let doc_output_size = if !covered.is_empty() {
-                                            d_sz.map(|s| s.max(doc_resident_bytes as u64))
-                                        } else {
-                                            Some(d_sz.unwrap_or(0).max(doc_resident_bytes as u64))
-                                        };
-                                        index_file_write_upload_bound_bytes(
-                                            write_store,
-                                            doc_output_size,
-                                        )
-                                    };
+                                    let doc_upload_bound = estimate_doc_write_upload_bound(
+                                        write_store,
+                                        &docs,
+                                        orig_num_docs,
+                                        doc_row_bytes,
+                                        covered,
+                                        d_sz,
+                                    );
                                     let doc_rewrite_with_upload_bytes = doc_load_peak_bytes
                                         .max(
                                             doc_resident_bytes
@@ -2269,6 +2235,11 @@ impl InvertedIndexBuilder {
                             .copied()
                             .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
                             .or(known_posting_file_bytes);
+                        let refined_doc_bytes = by_path
+                            .get(&doc_src)
+                            .copied()
+                            .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+                            .or(known_doc_file_bytes);
                         let refined_stored_bytes: u64 = if stored_bytes > 0 {
                             stored_bytes
                         } else {
@@ -2295,6 +2266,12 @@ impl InvertedIndexBuilder {
                         } else {
                             refined_token_phase.saturating_add(doc_write_phase_bytes)
                         };
+                        known_posting_file_bytes = refined_posting_bytes;
+                        known_tokens_file_bytes = Some(refined_tokens_bytes);
+                        known_doc_file_bytes = refined_doc_bytes;
+                        tokens_file_bytes = refined_tokens_bytes;
+                        stored_bytes = refined_stored_bytes;
+                        token_phase_bytes = refined_token_phase;
                         let refined_plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
                             can_stream,
                             exclusive_mode,
@@ -2324,6 +2301,7 @@ impl InvertedIndexBuilder {
                                 write_queue_size = refined_plan.write_queue_size;
                                 max_chunk_tokens = refined_plan.max_chunk_tokens;
                                 posting_batch_rows = refined_plan.posting_batch_rows;
+                                read_window_bytes = refined_plan.read_window_bytes;
                                 output_pipeline_bytes = refined_plan.output_pipeline_bytes;
                                 reserved_full_rewrite = true;
                             } else {
@@ -2346,6 +2324,170 @@ impl InvertedIndexBuilder {
                     }
                 }
 
+                // Enforce destination upload buffer bounds on partial-deletion
+                // rewrites (`invert.lance`, `tokens.lance`, `docs.lance`) before
+                // writing any destination file so strict budgets cannot be
+                // bypassed by deleting a single document.
+                let mut preopened_token_reader: Option<Arc<dyn IndexReader>> = None;
+                let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
+                let mut posting_upload_bound = 0usize;
+                if strict_memory_limit {
+                    let need_upload_sizes = !index_file_write_uses_local_writer(write_store);
+                    let mut posting_size_known = known_posting_file_bytes
+                        .map(|b| b as u64)
+                        .or_else(|| posting_reader_raw.file_size_bytes());
+                    let mut token_size_known = known_tokens_file_bytes.map(|b| b as u64);
+                    let mut doc_size_known = known_doc_file_bytes
+                        .map(|b| b as u64)
+                        .or_else(|| doc_reader.file_size_bytes());
+
+                    if need_upload_sizes
+                        && token_size_known.is_none()
+                        && existing_token_set.is_none()
+                    {
+                        let reader = src_store.open_index_file(&token_src).await?;
+                        token_size_known = reader.file_size_bytes();
+                        preopened_token_reader = Some(reader);
+                    }
+
+                    if need_upload_sizes
+                        && (posting_size_known.is_none()
+                            || (token_size_known.is_none() && existing_token_set.is_none())
+                            || doc_size_known.is_none())
+                    {
+                        let files = src_store.list_files_with_sizes().await?;
+                        let sizes: HashMap<String, u64> =
+                            files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                        posting_size_known =
+                            posting_size_known.or_else(|| sizes.get(&posting_src).copied());
+                        token_size_known =
+                            token_size_known.or_else(|| sizes.get(&token_src).copied());
+                        doc_size_known = doc_size_known.or_else(|| sizes.get(&doc_src).copied());
+                    }
+
+                    let surviving_docs = docs.len() as u64;
+                    let scale_by_surviving = |sz: u64| -> u64 {
+                        if orig_num_docs == 0 || surviving_docs >= orig_num_docs as u64 {
+                            sz
+                        } else {
+                            sz.saturating_mul(surviving_docs)
+                                .div_ceil(orig_num_docs as u64)
+                        }
+                    };
+                    let est_posting_output = posting_size_known.map(scale_by_surviving);
+                    posting_upload_bound =
+                        index_file_write_upload_bound_bytes(write_store, est_posting_output);
+                    let est_token_output = token_size_known
+                        .or_else(|| {
+                            existing_token_set
+                                .as_ref()
+                                .map(|_| tokens_file_bytes as u64)
+                        })
+                        .or_else(|| (!need_upload_sizes).then_some(tokens_file_bytes as u64));
+                    let token_upload_bound =
+                        index_file_write_upload_bound_bytes(write_store, est_token_output);
+                    let doc_upload_bound = estimate_doc_write_upload_bound(
+                        write_store,
+                        &docs,
+                        orig_num_docs,
+                        doc_row_bytes,
+                        covered,
+                        doc_size_known,
+                    );
+
+                    let token_phase_with_upload =
+                        token_phase_bytes.saturating_add(token_upload_bound);
+                    let doc_phase_with_upload =
+                        doc_write_phase_bytes.saturating_add(doc_upload_bound);
+                    let resident_common = doc_resident_bytes
+                        .saturating_add(removed_docs_bytes)
+                        .saturating_add(removed_tokens_bytes);
+                    let stage1_with_upload = resident_common
+                        .saturating_add(read_window_bytes)
+                        .saturating_add(output_pipeline_bytes)
+                        .saturating_add(writer_retained_bytes)
+                        .saturating_add(posting_upload_bound)
+                        .saturating_add(scratch_overhead_bytes)
+                        .saturating_add(covering_bytes);
+                    let stage2_parallel_with_upload = resident_common
+                        .saturating_add(token_phase_with_upload)
+                        .saturating_add(doc_phase_with_upload)
+                        .saturating_add(covering_bytes)
+                        .saturating_add(scratch_overhead_bytes);
+                    let allowed_bytes = if exclusive_mode {
+                        available_budget_bytes
+                    } else {
+                        reserve_bytes
+                    };
+                    if !serialize_token_and_doc_writes
+                        && stage2_parallel_with_upload > allowed_bytes
+                    {
+                        serialize_token_and_doc_writes = true;
+                    }
+                    let post_stream_phase_with_upload = if serialize_token_and_doc_writes {
+                        token_phase_with_upload.max(doc_phase_with_upload)
+                    } else {
+                        token_phase_with_upload.saturating_add(doc_phase_with_upload)
+                    };
+                    let stage2_with_upload = resident_common
+                        .saturating_add(post_stream_phase_with_upload)
+                        .saturating_add(covering_bytes)
+                        .saturating_add(scratch_overhead_bytes);
+                    let rewrite_upload_peak = stage1_with_upload.max(stage2_with_upload);
+                    if rewrite_upload_peak > allowed_bytes {
+                        let upload_plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+                            can_stream,
+                            exclusive_mode,
+                            max_concurrency,
+                            posting_rows,
+                            known_posting_file_bytes,
+                            stored_bytes,
+                            doc_load_peak_bytes,
+                            doc_resident_bytes,
+                            removed_docs_bytes,
+                            removed_tokens_bytes,
+                            writer_retained_bytes: writer_retained_bytes
+                                .saturating_add(posting_upload_bound),
+                            post_stream_phase_bytes: post_stream_phase_with_upload,
+                            covering_bytes,
+                            scratch_overhead_bytes,
+                            base_chunk_bytes,
+                            base_posting_batch_bytes: policy.write_options.posting_batch_bytes,
+                            base_write_queue_size: policy.write_options.write_queue_size,
+                            base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
+                            available_budget_bytes,
+                            partition_pool_bytes,
+                        });
+                        let upload_needed_bytes = if can_stream {
+                            upload_plan.needed_bytes
+                        } else {
+                            upload_plan.needed_bytes.max(stage2_with_upload)
+                        };
+                        if upload_needed_bytes > available_budget_bytes {
+                            drop(docs);
+                            drop(_budget_permit);
+                            return Err(Error::backpressure(format!(
+                                "FTS remap partition {part_id} rewrite requires {upload_needed_bytes} bytes \
+                                 (posting_upload={posting_upload_bound}, \
+                                 token_upload={token_upload_bound}, \
+                                 doc_upload={doc_upload_bound}), exceeding strict memory \
+                                 budget of {available_budget_bytes} bytes"
+                            )));
+                        }
+                        if !exclusive_mode && upload_needed_bytes > reserve_bytes {
+                            drop(docs);
+                            drop(_budget_permit);
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
+                        target_chunk_bytes = upload_plan.target_chunk_bytes;
+                        posting_batch_bytes = upload_plan.posting_batch_bytes;
+                        write_queue_size = upload_plan.write_queue_size;
+                        max_chunk_tokens = upload_plan.max_chunk_tokens;
+                        posting_batch_rows = upload_plan.posting_batch_rows;
+                        output_pipeline_bytes = upload_plan.output_pipeline_bytes;
+                    }
+                }
+
                 // Fast Path 3: Modern streaming remap (no whole-partition
                 // PostingListBuilder or TokenDictionary materialization).
                 if can_stream {
@@ -2356,7 +2498,9 @@ impl InvertedIndexBuilder {
                     let (posting_list_reader, opened_token_reader) = tokio::try_join!(
                         PostingListReader::try_new(posting_reader_raw, &no_cache),
                         async {
-                            if existing_token_set.is_some() {
+                            if let Some(reader) = preopened_token_reader {
+                                Result::Ok(Some(reader))
+                            } else if existing_token_set.is_some() {
                                 Result::Ok(None)
                             } else {
                                 src_store.open_index_file(&token_src).await.map(Some)
@@ -2375,7 +2519,8 @@ impl InvertedIndexBuilder {
                         doc_resident_bytes
                             .saturating_add(removed_docs_bytes)
                             .saturating_add(removed_tokens_bytes)
-                            .saturating_add(writer_retained_bytes),
+                            .saturating_add(writer_retained_bytes)
+                            .saturating_add(posting_upload_bound),
                     );
                     let mut cur_target_chunk_bytes = target_chunk_bytes;
                     let mut cur_max_chunk_tokens = max_chunk_tokens;
@@ -3615,6 +3760,55 @@ impl InnerBuilder {
                 docs.total_tokens_num().to_string(),
             )]))
             .await
+    }
+}
+
+fn estimate_doc_write_upload_bound(
+    write_store: &dyn IndexStore,
+    docs: &DocSet,
+    orig_num_docs: u32,
+    doc_row_bytes: usize,
+    covered: &[i32],
+    src_doc_file_bytes: Option<u64>,
+) -> usize {
+    let surviving_docs = docs.len() as u64;
+    let surviving_resident = docs.len().saturating_mul(doc_row_bytes) as u64;
+    let scaled_src_doc_bytes = src_doc_file_bytes.map(|sz| {
+        if orig_num_docs == 0 || surviving_docs >= orig_num_docs as u64 {
+            sz
+        } else {
+            sz.saturating_mul(surviving_docs)
+                .div_ceil(orig_num_docs as u64)
+        }
+    });
+    if covered.is_empty()
+        && let Some((doc_cols, _)) = document_columns(write_store)
+    {
+        let base_schema = docs.batch_schema(docs.identity_column());
+        let full_schema = doc_cols.schema(&base_schema);
+        let fixed_extra_row_bytes: Option<usize> = full_schema
+            .fields
+            .iter()
+            .skip(base_schema.fields.len())
+            .try_fold(0usize, |acc, field| {
+                acc.checked_add(fixed_data_type_width(field.data_type())?)
+            });
+        let base_bytes = scaled_src_doc_bytes.unwrap_or(0).max(surviving_resident);
+        match fixed_extra_row_bytes {
+            Some(extra_per_row) => {
+                let est_output =
+                    base_bytes.saturating_add(surviving_docs.saturating_mul(extra_per_row as u64));
+                index_file_write_upload_bound_bytes(write_store, Some(est_output))
+            }
+            None => index_file_write_unknown_covering_upload_bound_bytes(write_store, base_bytes),
+        }
+    } else {
+        let doc_output_size = if !covered.is_empty() {
+            scaled_src_doc_bytes.map(|s| s.max(surviving_resident))
+        } else {
+            Some(scaled_src_doc_bytes.unwrap_or(0).max(surviving_resident))
+        };
+        index_file_write_upload_bound_bytes(write_store, doc_output_size)
     }
 }
 

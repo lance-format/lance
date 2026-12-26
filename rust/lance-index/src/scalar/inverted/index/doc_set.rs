@@ -496,6 +496,20 @@ impl DocSet {
         range: std::ops::Range<usize>,
     ) -> Result<RecordBatch> {
         let schema = self.batch_schema(identity_column);
+        if range.start > range.end
+            || range.end > self.row_ids.len()
+            || range.end > self.num_tokens.len()
+            || self.doc_indices.iter().any(|c| range.end > c.len())
+        {
+            return Err(Error::invalid_input(format!(
+                "DocSet::to_batch_range({}..{}) out of bounds for row_ids={}, num_tokens={}, doc_indices={:?}",
+                range.start,
+                range.end,
+                self.row_ids.len(),
+                self.num_tokens.len(),
+                self.doc_indices.iter().map(Vec::len).collect::<Vec<_>>(),
+            )));
+        }
         let row_id_col = UInt64Array::from_iter_values(self.row_ids[range.clone()].iter().copied());
         let num_tokens_col =
             UInt32Array::from_iter_values(self.num_tokens[range.clone()].iter().copied());
@@ -1276,5 +1290,25 @@ impl DocSet {
                 .map(|coordinates| coordinates.capacity() * std::mem::size_of::<u32>())
                 .sum::<usize>()
             + self.inv.capacity() * std::mem::size_of::<(u64, u32)>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_from_num_tokens_only_to_batch_returns_error() {
+        let docs = DocSet::from_num_tokens_only(&UInt32Array::from(vec![3u32, 5]));
+        let err = docs
+            .to_batch(ROW_ADDR)
+            .expect_err("DocSet without row identities must return an error from to_batch");
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+
+        let empty = DocSet::from_num_tokens_only(&UInt32Array::from(Vec::<u32>::new()));
+        let batch = empty
+            .to_batch(ROW_ADDR)
+            .expect("empty DocSet should convert");
+        assert_eq!(batch.num_rows(), 0);
     }
 }

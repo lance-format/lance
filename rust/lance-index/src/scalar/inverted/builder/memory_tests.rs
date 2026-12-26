@@ -2716,7 +2716,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             .await?;
     }
     let mem_dest_store = Arc::new(LanceIndexStore::new(
-        mem_obj,
+        mem_obj.clone(),
         lance_io::storage::Path::from("covering_upload_mem_dest"),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -2735,7 +2735,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
     let err = remote_remapper
         .remap_with(
             (&remap_map).into(),
-            mem_src_store,
+            mem_src_store.clone(),
             mem_dest_store.as_ref(),
             &[1],
         )
@@ -2786,7 +2786,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
 
     let dest_with_covering = Arc::new(
         LanceIndexStore::new(
-            plain_mem_obj,
+            plain_mem_obj.clone(),
             lance_io::storage::Path::from("dest_with_new_covering"),
             Arc::new(LanceCache::no_cache()),
         )
@@ -2805,7 +2805,11 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         RoaringBitmap::new(),
     );
     let err = dest_covering_remapper
-        .remap(&remap_map, plain_src_store, dest_with_covering.as_ref())
+        .remap(
+            &remap_map,
+            plain_src_store.clone(),
+            dest_with_covering.as_ref(),
+        )
         .await
         .expect_err(
             "public remap appending >= 5 MiB destination covering payload must fail under 4 MiB",
@@ -2815,6 +2819,97 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
     assert!(
         !dest_covering_files.iter().any(|f| f.path == doc_path),
         "rejected destination-covering remap must not have written {doc_path}"
+    );
+
+    // Subcase 4: partial deletion (deleting 1 of 1,500 docs) bypasses Fast Path 1
+    // and enters the streaming rewrite path. Both carried covering columns and
+    // destination-attached covering columns (~5.86 MiB surviving payload) must
+    // still enforce the upload bound and reject with `Error::Backpressure` under
+    // strict 4 MiB budget before writing any destination file.
+    let mut partial_delete_mapping = HashMap::with_capacity(num_docs as usize);
+    for d in 0..num_docs {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        if d == 0 {
+            partial_delete_mapping.insert(old_addr, None);
+        } else {
+            partial_delete_mapping
+                .insert(old_addr, Some(u64::from(RowAddress::new_from_parts(2, d))));
+        }
+    }
+    let partial_delete_map =
+        lance_core::utils::row_addr_remap::RowAddrRemap::direct(partial_delete_mapping);
+
+    let mem_partial_dest = Arc::new(LanceIndexStore::new(
+        mem_obj,
+        lance_io::storage::Path::from("covering_upload_mem_partial_dest"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut partial_carried_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(mem_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = partial_carried_remapper
+        .remap_with(
+            (&partial_delete_map).into(),
+            mem_src_store,
+            mem_partial_dest.as_ref(),
+            &[1],
+        )
+        .await
+        .expect_err(
+            "partial-delete remote remap carrying >= 5 MiB covering payload must fail under 4 MiB",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        mem_partial_dest.list_files_with_sizes().await?.is_empty(),
+        "rejected partial-delete covering remap must not have written any destination file"
+    );
+
+    let dest_partial_with_covering = Arc::new(
+        LanceIndexStore::new(
+            plain_mem_obj,
+            lance_io::storage::Path::from("dest_partial_with_new_covering"),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(Arc::new(WideIncompressibleCovering)),
+    );
+    let mut partial_dest_covering_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(plain_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = partial_dest_covering_remapper
+        .remap(
+            &partial_delete_map,
+            plain_src_store,
+            dest_partial_with_covering.as_ref(),
+        )
+        .await
+        .expect_err(
+            "partial-delete public remap appending >= 5 MiB covering payload must fail under 4 MiB",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        dest_partial_with_covering
+            .list_files_with_sizes()
+            .await?
+            .is_empty(),
+        "rejected partial-delete destination-covering remap must not have written any file"
     );
     Ok(())
 }
