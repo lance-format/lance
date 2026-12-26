@@ -14,6 +14,7 @@ and a CustomNamespace wrapper to verify Python-Rust binding works correctly for
 custom namespace implementations.
 """
 
+import copy
 import pickle
 import posixpath
 import shutil
@@ -34,6 +35,8 @@ import pyarrow as pa
 import pytest
 from lance.namespace import LanceNamespace
 from lance_namespace import (
+    AlterTableAlterColumnsRequest,
+    AlterTransactionRequest,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
     CountTableRowsRequest,
@@ -61,6 +64,7 @@ from lance_namespace import (
     DescribeTableResponse,
     DescribeTableVersionRequest,
     DescribeTableVersionResponse,
+    DescribeTransactionRequest,
     DropNamespaceRequest,
     DropNamespaceResponse,
     DropTableRequest,
@@ -98,7 +102,7 @@ from lance_namespace.errors import (
     TableNotFoundError,
     ThrottlingError,
 )
-from lance_namespace_urllib3_client import VersionRange
+from lance_namespace_urllib3_client import AlterColumnsEntry, VersionRange
 
 
 class CustomNamespace(LanceNamespace):
@@ -679,6 +683,35 @@ class TestTableBranchOperations:
         assert listed.branches["child"].parent_branch == "dev"
 
 
+def test_alter_transaction_applies_actions(tmp_path):
+    ns = lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    location = ns.create_table(
+        CreateTableRequest(id=["table"]), table_to_ipc_bytes(create_test_data())
+    ).location
+    txn_id = ["table", lance.dataset(location).read_transaction(1).uuid]
+
+    def alter(*actions):
+        request = AlterTransactionRequest.from_dict({"id": txn_id, "actions": actions})
+        response = ns.alter_transaction(request)
+        described = ns.describe_transaction(DescribeTransactionRequest(id=txn_id))
+        assert response.status == described.status
+        assert response.properties == described.properties
+        return described
+
+    altered = alter(
+        {"setStatusAction": {"status": "Canceled"}},
+        {"setPropertyAction": {"key": "owner", "value": "etl"}},
+        {"setPropertyAction": {"key": "reason", "value": "duplicate"}},
+    )
+    assert altered.status.upper() == "CANCELED"
+    assert altered.properties["owner"] == "etl"
+    assert altered.properties["reason"] == "duplicate"
+
+    altered = alter({"unsetPropertyAction": {"key": "owner"}})
+    assert "owner" not in altered.properties
+    assert altered.properties["reason"] == "duplicate"
+
+
 class _ForeignCodeError(Exception):
     """Not a LanceNamespaceError, but carries the same integer code as
     TABLE_NOT_FOUND."""
@@ -697,6 +730,35 @@ class _RaisingNamespace(LanceNamespace):
 
     def describe_table(self, request: DescribeTableRequest) -> DescribeTableResponse:
         raise self._exc
+
+
+def test_alter_columns_data_type(tmp_path):
+    """The type of a column is a JSON Arrow type object, as in a table schema."""
+    client = connect("dir", {"root": str(tmp_path)})
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int32()),
+            "vector": pa.array([[1.0, 2.0], [3.0, 4.0]], pa.list_(pa.float32())),
+        }
+    )
+    client.create_table(CreateTableRequest(id=["t"]), table_to_ipc_bytes(data))
+
+    item = {"name": "item", "nullable": True, "type": {"type": "float32"}}
+    vector_type = {"type": "fixed_size_list", "length": 2, "fields": [item]}
+    client.alter_table_alter_columns(
+        AlterTableAlterColumnsRequest(
+            id=["t"],
+            alterations=[
+                AlterColumnsEntry(path="id", data_type={"type": "int64"}),
+                AlterColumnsEntry(path="vector", data_type=vector_type),
+            ],
+        )
+    )
+
+    actual = lance.dataset(namespace_client=client, table_id=["t"]).to_table()
+    assert actual.schema.field("id").type == pa.int64()
+    assert actual.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert actual.to_pylist() == data.to_pylist()
 
 
 class TestPythonNamespaceErrorMapping:
@@ -1196,6 +1258,81 @@ def test_external_manifest_store_invokes_namespace_apis(use_custom):
         ), "describe_table_version should be called once when opening version 1"
 
 
+@pytest.mark.parametrize("access", ["fields", "mapping"])
+def test_managed_namespace_reads_version_requests(tmp_path, access):
+    """A catalog can read version requests by field, as typed, or by key."""
+
+    class Catalog(CustomNamespace):
+        detached = []
+
+        def list_table_versions(self, request):
+            assert request["id"] == request.get("id") == ["t"]
+            for copied in (
+                copy.copy(request),
+                copy.deepcopy(request),
+                pickle.loads(pickle.dumps(request)),
+            ):
+                assert copied == request
+                assert copied.id == ["t"]
+            if access == "fields":
+                assert request.id == ["t"]
+                request = ListTableVersionsRequest(
+                    id=request.id,
+                    branch=request.branch,
+                    page_token=request.page_token,
+                    limit=request.limit,
+                    descending=request.descending,
+                )
+            response = super().list_table_versions(request)
+            # A catalog may list detached versions too.
+            response.versions = [*self.detached, *response.versions]
+            return response
+
+        def create_table_version(self, request):
+            if access == "fields":
+                request = CreateTableVersionRequest(
+                    id=request.id,
+                    version=request.version,
+                    branch=request.branch,
+                    manifest_path=request.manifest_path,
+                    manifest_size=request.manifest_size,
+                    e_tag=request.e_tag,
+                    naming_scheme=request.naming_scheme,
+                )
+            else:
+                request = dict(request)
+            response = super().create_table_version(request)
+            if response.version.version >= 2**63:
+                self.detached.append(response.version)
+            return response
+
+    client = Catalog(
+        lance.namespace.DirectoryNamespace(
+            root=str(tmp_path), table_version_tracking_enabled="true"
+        )
+    )
+    table = {"namespace_client": client, "table_id": ["t"]}
+    lance.write_dataset(pa.table({"a": [1]}), **table)
+    dataset = lance.write_dataset(pa.table({"a": [2]}), mode="append", **table)
+
+    fragments = lance.fragment.write_fragments(pa.table({"a": [3]}), dataset)
+    detached = lance.LanceDataset.commit(
+        dataset,
+        lance.LanceOperation.Append(fragments),
+        read_version=dataset.version,
+        detached=True,
+    )
+    assert [record.version for record in client.detached] == [detached.version]
+    described = client.describe_table_version(
+        DescribeTableVersionRequest(id=["t"], version=detached.version)
+    )
+    assert described.version.version == detached.version
+
+    latest = lance.dataset(**table)
+    assert latest.version == 2
+    assert latest.to_table()["a"].to_pylist() == [1, 2]
+
+
 @pytest.fixture
 def managed_tag_history(tmp_path):
     namespace = CustomNamespace(
@@ -1420,6 +1557,64 @@ def test_managed_tag_retention_rebound_table(
     assert fresh.to_table()["id"].to_pylist() == [99]
 
 
+def test_managed_asof_current_branch(managed_tag_history, monkeypatch):
+    namespace, _, main = managed_tag_history
+    dev = main.create_branch("dev")
+    dev = lance.write_dataset(pa.table({"id": [5]}), dev, mode="append")
+    requests = []
+
+    def list_versions(request):
+        requests.append(("list", request.model_dump().get("branch")))
+        return namespace._inner.list_table_versions(request)
+
+    def describe_version(request):
+        requests.append(("describe", request.model_dump().get("branch")))
+        return namespace._inner.describe_table_version(request)
+
+    monkeypatch.setattr(namespace, "list_table_versions", list_versions)
+    monkeypatch.setattr(namespace, "describe_table_version", describe_version)
+    snapshot = dev.checkout_asof(dev.get_version()["timestamp"])
+    assert snapshot.version == 4
+    assert snapshot.uri == dev.uri
+    assert snapshot.to_table()["id"].to_pylist() == [4]
+    assert ("list", "dev") in requests
+    assert ("describe", "dev") in requests
+
+
+def test_versions_before_managed_history(managed_tag_history, monkeypatch):
+    namespace, table, dataset = managed_tag_history
+    request = DescribeTableVersionRequest(id=table["table_id"], version=4)
+    head = namespace._inner.describe_table_version(request)
+    canonical = Path("/") / head.version.manifest_path
+    nested = canonical.parent / "0" / canonical.name
+    nested.parent.mkdir()
+    canonical.rename(nested)
+    head.version.manifest_path = nested.as_posix().lstrip("/")
+
+    # Only the head is registered. Older versions predate registration.
+    monkeypatch.setattr(
+        namespace,
+        "list_table_versions",
+        lambda _: ListTableVersionsResponse(versions=[head.version]),
+    )
+    monkeypatch.setattr(namespace, "describe_table_version", lambda _: head)
+    backup = canonical.with_name("3.backup.manifest")
+    shutil.copyfile(nested, backup)
+    assert dataset.count_versions() == 5
+    page = dataset.versions_before(5, limit=2)
+    assert [v["version"] for v in page] == [4, 3]
+    assert [v["version"] for v in dataset.versions_before(3)] == [2, 1]
+    backup.unlink()
+
+    # A maintenance pass must retain the registered head and its data.
+    assert dataset.cleanup_old_versions(older_than=timedelta(days=1)).old_versions == 0
+    assert lance.dataset(**table, version=4).to_table()["id"].to_pylist() == [4]
+    nested.unlink()
+    assert [v["version"] for v in dataset.versions_before(4, limit=1)] == [3]
+    with pytest.raises(ValueError, match="Not found"):
+        dataset.versions_before(5, limit=1)
+
+
 def _register_manifest(namespace, table, monkeypatch, version):
     # Detached versions have no directory catalog record. Locate their
     # manifest next to the latest attached one.
@@ -1592,6 +1787,63 @@ def test_dataset_namespace_open_does_not_pass_version_to_describe_table():
         assert version_one.version == 1
         assert ns_client.describe_versions
         assert all(version is None for version in ns_client.describe_versions)
+
+
+def test_dataset_namespace_requests_vended_credentials(tmp_path):
+    """Opening and writing a namespace table ask the namespace for credentials.
+
+    The spec lets a namespace skip vended credentials when ``vend_credentials``
+    is unset, so a server that vends only when asked must still hand them to
+    ``lance.dataset`` and ``lance.write_dataset``.
+    """
+
+    class VendOnRequestNamespace(CustomNamespace):
+        def __init__(self, inner: lance.namespace.DirectoryNamespace):
+            super().__init__(inner)
+            self.requests = []
+
+        def _vend(self, operation, request, response):
+            self.requests.append((operation, request.vend_credentials))
+            response.storage_options = (
+                {"test_credential": "vended"} if request.vend_credentials else None
+            )
+            return response
+
+        def declare_table(self, request: DeclareTableRequest) -> DeclareTableResponse:
+            return self._vend("declare_table", request, super().declare_table(request))
+
+        def describe_table(
+            self, request: DescribeTableRequest
+        ) -> DescribeTableResponse:
+            return self._vend(
+                "describe_table", request, super().describe_table(request)
+            )
+
+    ns_client = VendOnRequestNamespace(
+        lance.namespace.DirectoryNamespace(root=str(tmp_path))
+    )
+    table_id = ["test_table"]
+
+    def assert_vended(ds):
+        accessor = ds.storage_options_accessor
+        assert accessor is not None and accessor.has_provider()
+        assert accessor.get_storage_options()["test_credential"] == "vended"
+
+    for mode in ["create", "append", "overwrite"]:
+        ds = lance.write_dataset(
+            pa.table({"a": [1, 2]}),
+            namespace_client=ns_client,
+            table_id=table_id,
+            mode=mode,
+        )
+        assert_vended(ds)
+
+    ds = lance.dataset(namespace_client=ns_client, table_id=table_id)
+    assert_vended(ds)
+    assert ds.to_table() == pa.table({"a": [1, 2]})
+
+    assert ns_client.requests[0] == ("declare_table", True)
+    assert all(vend is True for _, vend in ns_client.requests), ns_client.requests
 
 
 @pytest.mark.skipif(

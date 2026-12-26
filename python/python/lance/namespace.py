@@ -150,16 +150,23 @@ class _ModelCallbackRequest(_NamespaceCallbackRequest):
     def __init__(self, values: dict[str, Any], model):
         super().__init__(values)
         # Mapping callbacks receive the native signed ID. The SDK exposes u64.
-        if (
-            model is DescribeTableVersionRequest
-            and (version := values.get("version")) is not None
-            and version < -1
-        ):
-            values = {**values, "version": version + 2**64}
+        if model in (CreateTableVersionRequest, DescribeTableVersionRequest):
+            values = _with_sdk_version(values)
         self._request = model(**values)
 
     def __getattr__(self, field: str) -> Any:
+        # copy and pickle look up special methods, also before _request is set.
+        if field.startswith("__") or field == "_request":
+            raise AttributeError(field)
         return getattr(self._request, field)
+
+
+def _with_sdk_version(record):
+    """Undo ``_with_native_version``."""
+    version = record.get("version")
+    if version is not None and version < -1:
+        return {**record, "version": version + 2**64}
+    return record
 
 
 def _with_native_version(record):
@@ -184,29 +191,42 @@ def _call_from_native(client: LanceNamespace, method: str, payload: str) -> str:
         tags = {name: _with_native_version(tag) for name, tag in page["tags"].items()}
         return json.dumps({**page, "tags": tags})
     models = {
+        "create_table_version": CreateTableVersionRequest,
         "describe_table": DescribeTableRequest,
         "describe_table_version": DescribeTableVersionRequest,
+        "list_table_versions": ListTableVersionsRequest,
     }
-    request = (
-        _ModelCallbackRequest(values, models[method])
-        if method in models
-        else _NamespaceCallbackRequest(values)
-    )
-    response = getattr(client, method)(request)
+    response = getattr(client, method)(_ModelCallbackRequest(values, models[method]))
     result = response.model_dump() if hasattr(response, "model_dump") else response
-    if method == "describe_table_version":
+    if method == "list_table_versions":
+        versions = [_with_native_version(version) for version in result["versions"]]
+        result = {**result, "versions": versions}
+    elif method != "describe_table" and result.get("version") is not None:
         result = {**result, "version": _with_native_version(result["version"])}
     return json.dumps(result)
+
+
+def _create_table_version(inner, request) -> CreateTableVersionResponse:
+    if isinstance(request, CreateTableVersionRequest):
+        request = request.model_dump()
+    response = inner.create_table_version(_with_native_version(request))
+    if response.get("version") is not None:
+        response["version"] = _with_sdk_version(response["version"])
+    return CreateTableVersionResponse.from_dict(response)
 
 
 def _describe_table_version(inner, request) -> DescribeTableVersionResponse:
     if isinstance(request, DescribeTableVersionRequest):
         request = request.model_dump()
     response = inner.describe_table_version(_with_native_version(request))
-    version = response["version"]["version"]
-    if version < -1:
-        response["version"]["version"] = version + 2**64
+    response["version"] = _with_sdk_version(response["version"])
     return DescribeTableVersionResponse.from_dict(response)
+
+
+def _list_table_versions(inner, request) -> ListTableVersionsResponse:
+    response = inner.list_table_versions(request.model_dump())
+    response["versions"] = [_with_sdk_version(v) for v in response["versions"]]
+    return ListTableVersionsResponse.from_dict(response)
 
 
 def _tag_page_from_native(page: dict) -> ListTableTagsResponse:
@@ -569,8 +589,7 @@ class DirectoryNamespace(LanceNamespace):
     def list_table_versions(
         self, request: ListTableVersionsRequest
     ) -> ListTableVersionsResponse:
-        response_dict = self._inner.list_table_versions(request.model_dump())
-        return ListTableVersionsResponse.from_dict(response_dict)
+        return _list_table_versions(self._inner, request)
 
     def create_table_version(
         self, request: Union[CreateTableVersionRequest, Mapping[str, Any]]
@@ -588,10 +607,7 @@ class DirectoryNamespace(LanceNamespace):
         CreateTableVersionResponse
             Response with the created version and optional transaction id
         """
-        if isinstance(request, CreateTableVersionRequest):
-            request = request.model_dump()
-        response_dict = self._inner.create_table_version(request)
-        return CreateTableVersionResponse.from_dict(response_dict)
+        return _create_table_version(self._inner, request)
 
     def describe_table_version(
         self, request: Union[DescribeTableVersionRequest, Mapping[str, Any]]
@@ -841,7 +857,8 @@ class DirectoryNamespace(LanceNamespace):
         AlterTransactionResponse
             Response confirming the action
         """
-        response_dict = self._inner.alter_transaction(request.model_dump())
+        # The native request reads each action by its wire name (setStatusAction).
+        response_dict = self._inner.alter_transaction(request.model_dump(by_alias=True))
         return AlterTransactionResponse.from_dict(response_dict)
 
     # Additional index operations
@@ -1177,8 +1194,7 @@ class RestNamespace(LanceNamespace):
     def list_table_versions(
         self, request: ListTableVersionsRequest
     ) -> ListTableVersionsResponse:
-        response_dict = self._inner.list_table_versions(request.model_dump())
-        return ListTableVersionsResponse.from_dict(response_dict)
+        return _list_table_versions(self._inner, request)
 
     def create_table_version(
         self, request: Union[CreateTableVersionRequest, Mapping[str, Any]]
@@ -1196,10 +1212,7 @@ class RestNamespace(LanceNamespace):
         CreateTableVersionResponse
             Response with the created version and optional transaction id
         """
-        if isinstance(request, CreateTableVersionRequest):
-            request = request.model_dump()
-        response_dict = self._inner.create_table_version(request)
-        return CreateTableVersionResponse.from_dict(response_dict)
+        return _create_table_version(self._inner, request)
 
     def describe_table_version(
         self, request: Union[DescribeTableVersionRequest, Mapping[str, Any]]
@@ -1491,7 +1504,8 @@ class RestNamespace(LanceNamespace):
         AlterTransactionResponse
             Response confirming the action
         """
-        response_dict = self._inner.alter_transaction(request.model_dump())
+        # The native request reads each action by its wire name (setStatusAction).
+        response_dict = self._inner.alter_transaction(request.model_dump(by_alias=True))
         return AlterTransactionResponse.from_dict(response_dict)
 
     # Additional index operations

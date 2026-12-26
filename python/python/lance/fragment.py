@@ -49,7 +49,12 @@ from .lance import (
 )
 from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
-from .types import _coerce_merge_reader, _coerce_reader
+from .types import (
+    _coerce_merge_reader,
+    _coerce_reader,
+    _nested_struct_indices,
+    _rebase_nested_structs,
+)
 from .udf import BatchUDF, normalize_transform
 from .util import _check_take_indices
 
@@ -639,7 +644,7 @@ class LanceFragment(pa.dataset.Fragment):
         blob_handling: Optional[
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
-        order_by: Optional[List[ColumnOrdering]] = None,
+        order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[List[str]] = None,
         io_buffer_size: Optional[int] = None,
@@ -661,9 +666,12 @@ class LanceFragment(pa.dataset.Fragment):
         from ._dataset.scanner import (
             ColumnOrdering,
             LanceScanner,
+            ScannerBuilder,
             _check_non_negative,
             _check_positive,
+            _normalize_orderings,
             _serialize_expression,
+            _snapshot_scanner_builder,
         )
 
         _check_positive("batch_size", batch_size)
@@ -688,7 +696,7 @@ class LanceFragment(pa.dataset.Fragment):
             # Native scan and pandas replay must use the same captured sort keys.
             order_by = [
                 ColumnOrdering(order.column_name, order.ascending, order.nulls_first)
-                for order in order_by
+                for order in _normalize_orderings(order_by)
             ]
         s = self._fragment.scanner(
             batch_size=batch_size,
@@ -712,6 +720,8 @@ class LanceFragment(pa.dataset.Fragment):
             **columns_arg,
         )
         snapshot = {
+            # The defaults of the options that a fragment scan does not take.
+            **_snapshot_scanner_builder(ScannerBuilder(self._ds)),
             "_limit": limit,
             "_filter": filter_str,
             "_search_filter": None,
@@ -794,7 +804,7 @@ class LanceFragment(pa.dataset.Fragment):
         blob_handling: Optional[
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
-        order_by: Optional[List[ColumnOrdering]] = None,
+        order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         use_scalar_index: Optional[bool] = None,
         ignored_scalar_indices: Optional[List[str]] = None,
         io_buffer_size: Optional[int] = None,
@@ -834,7 +844,7 @@ class LanceFragment(pa.dataset.Fragment):
         blob_handling: Optional[
             Literal["all_binary", "blobs_descriptions", "all_descriptions"]
         ] = None,
-        order_by: Optional[List[ColumnOrdering]] = None,
+        order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         use_scalar_index: Optional[bool] = None,
         io_buffer_size: Optional[int] = None,
         late_materialization: Optional[bool | List[str]] = None,
@@ -871,7 +881,7 @@ class LanceFragment(pa.dataset.Fragment):
         with_row_id: bool = False,
         with_row_address: bool = False,
         blob_mode: str = "lazy",
-        order_by: Optional[List[ColumnOrdering]] = None,
+        order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         *,
         batch_size_bytes: Optional[int] = None,
         use_scalar_index: Optional[bool] = None,
@@ -1343,6 +1353,12 @@ class LanceFragment(pa.dataset.Fragment):
         fragment is created.  The new schema of the fragment is returned as well.
         These can be used in a later operation to commit the changes to the dataset.
 
+        A child added to a stored ``list<struct>`` column needs lists of the same
+        length as the stored lists in every row. A child added to a stored struct
+        must not leave a row without a value for a required field: see
+        :meth:`lance.LanceDataset.add_columns`. Otherwise this raises ``ValueError`` and
+        the new data file is removed.
+
         Set ``return_cleanup=True`` to also return a cleanup token that owns only
         the files staged by this operation. Retain the token until the outer merge
         commits. If the commit definitively fails, call ``cleanup.cleanup()``.
@@ -1532,6 +1548,36 @@ class LanceFragment(pa.dataset.Fragment):
         """Return the deletion file, if any"""
         return self._fragment.deletion_file()
 
+    def deletion_vector(self) -> Optional[Bitmap]:
+        """Return the deleted physical row offsets in this fragment.
+
+        Offsets are fragment-local, matching the Rust deletion vector. Returns
+        ``None`` when this fragment has no deletion file. Inline deletion
+        vectors stored in fragment metadata are included. Existing APIs
+        :meth:`deletion_file`, :attr:`num_deletions`, and
+        :attr:`~lance.fragment.DeletionFile.num_deleted_rows` are unchanged.
+
+        Returns
+        -------
+        Bitmap or None
+            Deleted physical offsets, or ``None`` if this fragment has no
+            deletions.
+
+        Examples
+        --------
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> tab = pa.table({"a": [1, 2, 3]})
+        >>> dataset = lance.write_dataset(tab, "dataset")
+        >>> frag = dataset.get_fragment(0)
+        >>> frag.deletion_vector() is None
+        True
+        >>> _ = dataset.delete("a = 2")
+        >>> dataset.get_fragment(0).deletion_vector() == [1]
+        True
+        """
+        return self._fragment.deletion_vector()
+
     @property
     def metadata(self) -> FragmentMetadata:
         """Return the metadata of this fragment.
@@ -1592,9 +1638,14 @@ class OverlayWriter:
             is written one record batch at a time.
         """
         if isinstance(batch, pa.Table):
+            indices = _nested_struct_indices(batch.schema)
             for record_batch in batch.to_batches():
+                if indices:
+                    record_batch = _rebase_nested_structs(record_batch, indices)
                 self._writer.write_batch(record_batch)
         else:
+            if isinstance(batch, pa.RecordBatch):
+                batch = _rebase_nested_structs(batch)
             self._writer.write_batch(batch)
 
     def finish(self) -> Optional[LanceOperation.DataOverlayGroup]:
@@ -1797,12 +1848,13 @@ def write_fragments(
         **Only valid in CREATE mode**. Will raise an error if used with
         APPEND/OVERWRITE modes.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by exact base path URI.
-        Each value is a dict of storage options for that base. These settings
-        are not persisted to the manifest. When a base has no explicit entry,
-        top-level ``storage_options`` is used as a fallback. If ``dataset_uri``
-        is a LanceDataset and this is omitted, the dataset's base store params
-        are inherited.
+        Runtime-only object store parameters keyed by base path URI or URI
+        prefix. Each value is a dict of storage options for the bases it
+        matches; the most specific match applies. These settings are not
+        persisted to the manifest. When no entry matches a base, top-level
+        ``storage_options`` is used as a fallback. If ``dataset_uri`` is a
+        LanceDataset and this is omitted, the dataset's base store params are
+        inherited.
     external_blob_mode: {"reference", "ingest"}, default "reference"
         How external blob URIs are handled on write.
 

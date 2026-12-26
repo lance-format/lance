@@ -36,14 +36,14 @@ use lance_core::utils::tokio::{
 };
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_index_core::remapping::RowAddrTranslator;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Path;
+use lance_io::storage::Storage;
 use lance_select::RowSetOps;
 pub(super) use memory::constrained_posting_read_chunk_target_bytes;
 use memory::{
     FtsBuildMemoryPolicy, PartitionWriteOptions, bounded_write_store, resolve_build_memory_policy,
     resolve_finalize_budget_bytes, resolve_num_workers_with_cgroup,
 };
-use object_store::path::Path;
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashMap};
@@ -63,29 +63,17 @@ pub const BLOCK_SIZE: usize = BitPacker4x::BLOCK_LEN;
 // By default this is roughly `num_cpus / 2`, but it can be overridden
 // with `LANCE_FTS_NUM_SHARDS`.
 pub static LANCE_FTS_NUM_SHARDS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_NUM_SHARDS")
-        .unwrap_or_else(|_| default_num_workers().to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_NUM_SHARDS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_NUM_SHARDS", default_num_workers(), 0)
 });
 // The default per-worker memory limit in MiB for FTS builds.
 pub static LANCE_FTS_PARTITION_SIZE: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_PARTITION_SIZE")
-        .unwrap_or_else(|_| "2048".to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_PARTITION_SIZE")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_PARTITION_SIZE", 2048, 0)
 });
 static LANCE_FTS_WRITE_QUEUE_SIZE: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_WRITE_QUEUE_SIZE")
-        .unwrap_or_else(|_| "4".to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_WRITE_QUEUE_SIZE")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_WRITE_QUEUE_SIZE", 4, 0)
 });
 static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_FTS_POSTING_BATCH_ROWS")
-        .unwrap_or_else(|_| "4096".to_string())
-        .parse()
-        .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
+    lance_core::utils::parse::parse_env_int_or("LANCE_FTS_POSTING_BATCH_ROWS", 4096, 0)
 });
 const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 // Bound the payload copied into each v3 write batch. A single posting can
@@ -376,6 +364,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS builder")?;
         self.validate_build()?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -419,6 +408,7 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS builder")?;
         if old_data_filters.len() != old_segments.len() {
             return Err(Error::invalid_input(format!(
                 "inverted merge: expected one old-data filter per source segment \
@@ -452,6 +442,7 @@ impl InvertedIndexBuilder {
         >,
         total_partitions: Option<u64>,
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS source update")?;
         self.validate_build()?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -531,8 +522,8 @@ impl InvertedIndexBuilder {
                     .extend(index.deleted_fragments().iter());
             }
             let partitions = match Arc::try_unwrap(index) {
-                Ok(owned) => owned.partitions,
-                Err(shared) => shared.partitions.clone(),
+                Ok(owned) => Arc::unwrap_or_clone(owned.partitions),
+                Err(shared) => shared.partitions.as_ref().clone(),
             };
             for partition in partitions {
                 let partition = Arc::unwrap_or_clone(partition);
@@ -1138,6 +1129,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         self.validate_build()?;
         let posting_schema = inverted_list_schema_for_version_with_block_size(
             self.params.with_position,
@@ -1821,6 +1813,7 @@ impl InnerBuilder {
         &mut self,
         mapping: RowAddrTranslatorRef<'_>,
     ) -> Result<Vec<u32>> {
+        crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         // One partition's documents are the unit of translation.
         let mapping = mapping.resolve(self.docs.row_ids().iter().copied()).await?;
         // for the docs, we need to remove the rows that are removed from the doc set,
@@ -1989,6 +1982,7 @@ impl InnerBuilder {
     }
 
     pub async fn write(&mut self, store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("FTS partition write")?;
         self.write_with_options(store, PartitionWriteOptions::default())
             .await
     }
@@ -3579,7 +3573,7 @@ impl BudgetLease {
 /// directing callers to the independent segment workflow.
 #[deprecated(note = "Build and commit independent FTS segments")]
 pub async fn merge_index_files(
-    _object_store: &ObjectStore,
+    _storage: &Storage,
     _index_dir: &Path,
     _store: Arc<dyn IndexStore>,
     _progress: Arc<dyn IndexBuildProgress>,
@@ -3594,7 +3588,7 @@ pub async fn merge_index_files(
 /// directing callers to the independent segment workflow.
 #[deprecated(note = "Build and commit independent FTS segments")]
 pub async fn merge_index_files_with_options(
-    _object_store: &ObjectStore,
+    _storage: &Storage,
     _index_dir: &Path,
     _store: Arc<dyn IndexStore>,
     _options: FinalizeOptions,
@@ -4403,12 +4397,12 @@ mod tests {
         let src_dir = TempDir::default();
         let dest_dir = TempDir::default();
         let src_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             src_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
         let dest_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dest_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4514,12 +4508,12 @@ mod tests {
         let src_dir = TempDir::default();
         let dest_dir = TempDir::default();
         let src_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             src_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
         let dest_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dest_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4576,7 +4570,7 @@ mod tests {
         let updated =
             InvertedIndex::load(dest_store.clone(), None, &LanceCache::no_cache()).await?;
         assert_eq!(updated.partitions.len(), 1);
-        for partition in &updated.partitions {
+        for partition in updated.partitions.iter() {
             assert_eq!(
                 partition.inverted_list.posting_tail_codec(),
                 posting_tail_codec
@@ -4649,7 +4643,7 @@ mod tests {
     async fn test_inverted_index_without_positions_tracks_frequency() -> Result<()> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4704,7 +4698,7 @@ mod tests {
     ) -> Result<()> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4765,7 +4759,7 @@ mod tests {
     async fn test_all_empty_string_documents_build_empty_index() -> Result<()> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4798,7 +4792,7 @@ mod tests {
     async fn test_zero_token_coordinate_documents_are_preserved_in_corpus_stats() -> Result<()> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -4908,7 +4902,7 @@ mod tests {
     async fn test_builder_workers_inherit_compute_concurrency() -> Result<()> {
         let index_dir = TempDir::default();
         let store = LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         );
@@ -5015,7 +5009,7 @@ mod tests {
     async fn test_builder_reports_progress_stages() -> Result<()> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5114,7 +5108,7 @@ mod tests {
     async fn test_builder_default_path_skips_merge_stage() -> Result<()> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5149,7 +5143,7 @@ mod tests {
     async fn test_worker_memory_limit_rejects_single_large_doc() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5607,7 +5601,7 @@ mod tests {
     async fn test_pipeline_worker_failure_stops_pending_input() -> Result<()> {
         let directory = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             directory.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5829,14 +5823,14 @@ mod tests {
         }
         let reference_dir = TempDir::default();
         let pipeline_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let reference_store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             reference_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
         let pipeline_store = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             pipeline_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -5916,7 +5910,7 @@ mod tests {
     ) -> Result<()> {
         let directory = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            Arc::new(ObjectStore::local()),
+            Arc::new(Storage::local()),
             directory.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6052,7 +6046,7 @@ mod tests {
     ) -> Result<(TempDir, Arc<InvertedIndex>)> {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6300,7 +6294,7 @@ mod tests {
     async fn test_load_fst_recomputes_stale_next_id() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6317,7 +6311,7 @@ mod tests {
     async fn test_merge_with_stale_next_id_token_file_does_not_panic() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6355,7 +6349,7 @@ mod tests {
         let num_batches = (*LANCE_FTS_NUM_SHARDS * 2 + 1) as u64;
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6387,7 +6381,7 @@ mod tests {
     async fn test_update_index_joins_workers_before_returning_stream_error() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6480,7 +6474,7 @@ mod tests {
     async fn test_new_index_has_empty_deleted_fragments() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6507,12 +6501,12 @@ mod tests {
         let src_dir = TempDir::default();
         let dest_dir = TempDir::default();
         let src_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             src_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
         let dest_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dest_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6563,7 +6557,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remap_copies_only_partitions_without_deletions() -> Result<()> {
-        let objects = Arc::new(ObjectStore::memory());
+        let objects = Arc::new(Storage::memory());
         let source = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
             objects.clone(),
             Path::from("source"),
@@ -6647,7 +6641,7 @@ mod tests {
     async fn write_remap_source() -> Result<(TempDir, Arc<LanceIndexStore>)> {
         let source_dir = TempDir::default();
         let source = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             source_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6702,7 +6696,7 @@ mod tests {
             async move {
                 let dir = TempDir::default();
                 let dest = LanceIndexStore::new(
-                    ObjectStore::local().into(),
+                    Storage::local().into(),
                     dir.obj_path(),
                     Arc::new(LanceCache::no_cache()),
                 );
@@ -6766,7 +6760,7 @@ mod tests {
         assert_eq!(concurrency(source, 2).await, expected);
         let empty_dir = TempDir::default();
         let empty = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             empty_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6787,7 +6781,7 @@ mod tests {
     async fn test_update_grows_deleted_fragments_from_old_data_filter() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6808,7 +6802,7 @@ mod tests {
 
         let update_dir = TempDir::default();
         let update_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             update_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6845,7 +6839,7 @@ mod tests {
     async fn test_update_accumulates_deleted_fragments() {
         let dir1 = TempDir::default();
         let store1 = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir1.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6865,7 +6859,7 @@ mod tests {
 
         let dir2 = TempDir::default();
         let store2 = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir2.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6899,7 +6893,7 @@ mod tests {
 
         let dir3 = TempDir::default();
         let store3 = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dir3.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6935,7 +6929,7 @@ mod tests {
     async fn test_update_with_rowid_filter_does_not_grow_deleted_fragments() {
         let index_dir = TempDir::default();
         let store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -6953,7 +6947,7 @@ mod tests {
 
         let update_dir = TempDir::default();
         let update_store = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             update_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7302,7 +7296,7 @@ mod tests {
             .num_workers(1)
             .format_version(format_version);
         let root = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let mut previous: Option<Arc<InvertedIndex>> = None;
         let mut previous_store: Option<Arc<NoRenameStore>> = None;
         let mut batches = Vec::new();
@@ -7322,7 +7316,7 @@ mod tests {
             )?;
             batches.push(batch.clone());
             let store = Arc::new(NoRenameStore::new(Arc::new(LanceIndexStore::new(
-                object_store.clone(),
+                storage.clone(),
                 root.obj_path().join(step.to_string()),
                 Arc::new(LanceCache::no_cache()),
             ))));
@@ -7415,7 +7409,7 @@ mod tests {
             previous_store = Some(store);
         }
         let reference_store = Arc::new(LanceIndexStore::new(
-            object_store,
+            storage,
             root.obj_path().join("reference"),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7441,12 +7435,12 @@ mod tests {
         let source_dir = TempDir::default();
         let dest_dir = TempDir::default();
         let source = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             source_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
         let dest = Arc::new(LanceIndexStore::new(
-            ObjectStore::local().into(),
+            Storage::local().into(),
             dest_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
@@ -7534,9 +7528,9 @@ mod tests {
     async fn test_consolidate_group_splits_on_decoded_memory_guard() -> Result<()> {
         let corpus = consolidation_corpus(3, 5);
         let index_dir = TempDir::default();
-        let object_store = Arc::new(ObjectStore::local());
+        let storage = Arc::new(Storage::local());
         let store = Arc::new(LanceIndexStore::new(
-            object_store.clone(),
+            storage.clone(),
             index_dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));

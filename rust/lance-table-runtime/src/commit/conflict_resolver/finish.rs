@@ -29,24 +29,40 @@ impl<'a> TransactionRebase<'a> {
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
     ) -> Result<(Transaction, Option<Arc<TaggedRewriteAssembly>>)> {
-        match &self.transaction.operation {
-            Operation::Rewrite { .. } => self.finish_rewrite(dataset, index_hook).await,
-            _ => Ok((self.finish_other(dataset, index_hook).await?, None)),
+        let (transaction, assembly, _) = self.finish_with_stats(dataset, index_hook).await?;
+        Ok((transaction, assembly))
+    }
+
+    /// [`Self::finish_with_index_hook`], also returning what only the resolver
+    /// can count: for a Delete, the rows this commit removes that no earlier
+    /// version had removed.
+    pub async fn finish_with_stats(
+        self,
+        dataset: &Table,
+        index_hook: Option<&dyn CommitIndexHook>,
+    ) -> Result<(Transaction, Option<Arc<TaggedRewriteAssembly>>, Option<u64>)> {
+        if matches!(&self.transaction.operation, Operation::Rewrite { .. }) {
+            let (transaction, assembly) = self.finish_rewrite(dataset, index_hook).await?;
+            return Ok((transaction, assembly, None));
         }
+        let (transaction, newly_deleted_rows) = self.finish_other(dataset, index_hook).await?;
+        Ok((transaction, None, newly_deleted_rows))
     }
 
     async fn finish_other(
         self,
         dataset: &Table,
         index_hook: Option<&dyn CommitIndexHook>,
-    ) -> Result<Transaction> {
+    ) -> Result<(Transaction, Option<u64>)> {
         match &self.transaction.operation {
             Operation::Delete { .. } | Operation::Update { .. } => {
                 self.finish_delete_update(dataset).await
             }
-            Operation::CreateIndex { .. } => self.finish_create_index(dataset, index_hook).await,
+            Operation::CreateIndex { .. } => {
+                Ok((self.finish_create_index(dataset, index_hook).await?, None))
+            }
             Operation::Rewrite { .. } => unreachable!("finish_with_tagged_rewrite handles Rewrite"),
-            Operation::DataOverlay { .. } => self.finish_data_overlay(dataset).await,
+            Operation::DataOverlay { .. } => Ok((self.finish_data_overlay(dataset).await?, None)),
             Operation::Append { .. }
             | Operation::Overwrite { .. }
             | Operation::DataReplacement { .. }
@@ -57,13 +73,13 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Clone { .. }
             | Operation::UpdateConfig { .. }
             | Operation::UpdateMemWalState { .. }
-            | Operation::UpdateBases { .. } => Ok(self.transaction),
+            | Operation::UpdateBases { .. } => Ok((self.transaction, None)),
             // The check already left out the fields dropped since it read.
             // Otherwise an action set needs no rewriting to move to a newer
             // version: its minted ids are allocated when the actions are
             // applied, against whichever manifest they land on, and its
             // committed references name coordinates that do not move.
-            Operation::CompositeOperation(_) => Ok(self.transaction),
+            Operation::CompositeOperation(_) => Ok((self.transaction, None)),
             Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be committed by this version",
@@ -72,8 +88,22 @@ impl<'a> TransactionRebase<'a> {
         }
     }
 
-    async fn finish_delete_update(mut self, dataset: &Table) -> Result<Transaction> {
+    async fn finish_delete_update(mut self, dataset: &Table) -> Result<(Transaction, Option<u64>)> {
         self.check_row_history(dataset).await?;
+        if let Operation::Delete {
+            updated_fragments, ..
+        } = &mut self.transaction.operation
+        {
+            for updated in updated_fragments {
+                if let Some(current) = dataset.manifest.find_present_fragment(updated.id)
+                    && updated.files != current.files
+                {
+                    // The manifest applies only the deletion file to the current
+                    // fragment. Record its file layout for later conflict checks.
+                    updated.files.clone_from(&current.files);
+                }
+            }
+        }
         if dataset.manifest.uses_stable_row_ids()
             && let Operation::Update {
                 updated_fragments,
@@ -106,7 +136,8 @@ impl<'a> TransactionRebase<'a> {
                 // Then we do the rebase
 
                 // 1. Load the deletion files that need a rewrite.
-                // 2. Validate there is no overlap with the affected rows. (if there is, return retryable conflict error)
+                // 2. For an update, validate there is no overlap with the
+                //    affected rows; for a delete, overlap unions harmlessly.
                 // 3. Write out new deletion files with existing deletes | affected rows.
                 // 4. Update the transaction with the new deletion files.
 
@@ -121,20 +152,34 @@ impl<'a> TransactionRebase<'a> {
                         }
                     })
                     .collect::<Vec<_>>();
-                // We are rewriting the deletion files on the *current* dataset.
-                let files_to_rewrite = dataset
+                // A delete has to count every affected fragment, not just the ones
+                // this attempt rewrites: a retry can rewrite a different fragment
+                // than the earlier attempt did, and the count still has to exclude
+                // every row a concurrent delete removed.
+                let mut fragments_to_read = fragments_ids_to_rewrite.clone();
+                if matches!(&self.transaction.operation, Operation::Delete { .. }) {
+                    fragments_to_read.extend(
+                        affected_rows
+                            .iter()
+                            .map(|(fragment_id, _)| u64::from(*fragment_id)),
+                    );
+                    fragments_to_read.sort_unstable();
+                    fragments_to_read.dedup();
+                }
+                // We read the deletion files on the *current* dataset.
+                let files_to_read = dataset
                     .fragments()
                     .as_slice()
                     .iter()
                     .filter_map(|fragment| {
-                        if fragments_ids_to_rewrite.contains(&fragment.id) {
+                        if fragments_to_read.contains(&fragment.id) {
                             Some((fragment.id, fragment.deletion_file.clone()))
                         } else {
                             None
                         }
                     })
                     .collect::<Vec<_>>();
-                let existing_deletion_vecs = futures::stream::iter(files_to_rewrite)
+                let existing_deletion_vecs = futures::stream::iter(files_to_read)
                     .map(|(fragment_id, deletion_file)| async move {
                         let dv = match deletion_file {
                             Some(file) => {
@@ -144,30 +189,41 @@ impl<'a> TransactionRebase<'a> {
                         };
                         Ok::<_, Error>((fragment_id, dv))
                     })
-                    .buffered(dataset.state.object_store.as_ref().io_parallelism())
+                    .buffered(dataset.state.storage.as_ref().io_parallelism())
                     .try_collect::<Vec<_>>()
                     .await?;
 
-                // Check for row-level conflicts
+                // Rows the current version already deleted, by fragment.
                 let mut existing_deletions = RowAddrTreeMap::new();
                 for (fragment_id, deletion_vec) in existing_deletion_vecs {
                     existing_deletions
                         .insert_bitmap(fragment_id as u32, deletion_vec.as_ref().into());
                 }
-                let conflicting_rows = existing_deletions.clone() & affected_rows.clone();
-                if conflicting_rows.len().map(|v| v > 0).unwrap_or(true) {
-                    let sample_addressed = conflicting_rows
-                        .row_addrs()
-                        .unwrap()
-                        .take(5)
-                        .collect::<Vec<_>>();
-                    return Err(Error::retryable_commit_conflict_source(dataset.manifest.version, format!(
-                        "This {} transaction was preempted by concurrent transaction {} (both modified rows at addresses {:?}). Please retry",
-                        self.transaction.uuid,
-                        dataset.manifest.version,
-                        sample_addressed.as_slice()
-                    )
-                        .into()));
+
+                // Check for row-level conflicts. A delete only marks rows
+                // removed, so a row a concurrent delete already removed needs no
+                // conflict: the two deletion sets union, and deleting an
+                // already-deleted row is a no-op. A concurrent update may have
+                // moved or changed the row before this delete read it, so it
+                // keeps the check.
+                let deletion_only = matches!(&self.transaction.operation, Operation::Delete { .. })
+                    && !self.delete_row_overlap_requires_retry;
+                if !deletion_only {
+                    let conflicting_rows = existing_deletions.clone() & affected_rows.clone();
+                    if conflicting_rows.len().map(|v| v > 0).unwrap_or(true) {
+                        let sample_addressed = conflicting_rows
+                            .row_addrs()
+                            .unwrap()
+                            .take(5)
+                            .collect::<Vec<_>>();
+                        return Err(Error::retryable_commit_conflict_source(dataset.manifest.version, format!(
+                            "This {} transaction was preempted by concurrent transaction {} (both modified rows at addresses {:?}). Please retry",
+                            self.transaction.uuid,
+                            dataset.manifest.version,
+                            sample_addressed.as_slice()
+                        )
+                            .into()));
+                    }
                 }
 
                 let merged = existing_deletions.clone() | affected_rows.clone();
@@ -206,7 +262,7 @@ impl<'a> TransactionRebase<'a> {
                         *fragment_id,
                         dataset.manifest.version,
                         &dv,
-                        dataset.state.object_store.as_ref(),
+                        dataset.state.storage.as_ref(),
                         inline_deletions_max_bytes(&dataset.manifest)?,
                     )
                     .await?;
@@ -250,10 +306,27 @@ impl<'a> TransactionRebase<'a> {
                     _ => {}
                 }
 
-                Ok(Transaction {
-                    read_version: dataset.manifest.version,
-                    ..self.transaction
-                })
+                // Rows this delete removes that no earlier version had removed.
+                // Only the resolver knows this: a concurrent delete can have
+                // removed some of the rows this transaction selected.
+                let newly_deleted_rows =
+                    if matches!(&self.transaction.operation, Operation::Delete { .. }) {
+                        let already_deleted = existing_deletions.clone() & affected_rows.clone();
+                        affected_rows
+                            .len()
+                            .zip(already_deleted.len())
+                            .map(|(affected, already)| affected.saturating_sub(already))
+                    } else {
+                        None
+                    };
+
+                Ok((
+                    Transaction {
+                        read_version: dataset.manifest.version,
+                        ..self.transaction
+                    },
+                    newly_deleted_rows,
+                ))
             } else {
                 // We shouldn't hit this.
                 Err(Error::internal(
@@ -261,10 +334,13 @@ impl<'a> TransactionRebase<'a> {
                 ))
             }
         } else {
-            Ok(Transaction {
-                read_version: dataset.manifest.version,
-                ..self.transaction
-            })
+            Ok((
+                Transaction {
+                    read_version: dataset.manifest.version,
+                    ..self.transaction
+                },
+                None,
+            ))
         }
     }
 
@@ -365,6 +441,82 @@ impl<'a> TransactionRebase<'a> {
             ..
         } = &mut self.transaction.operation
         {
+            // An exact-source commit is a compare-and-swap on its removal set,
+            // and this is the last point that sees the manifest the current
+            // attempt publishes onto. Per-operation checks cannot express it (a
+            // rebased `Merge` shows no evidence an indexed column was rewritten
+            // in place), so re-prove every removed source here, on every attempt.
+            let exact_source_cas = self
+                .transaction
+                .transaction_properties
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key(lance_table::transaction::EXACT_SOURCE_CAS_PROPERTY)
+                });
+            if exact_source_cas {
+                let live = load_all_indices(dataset, index_hook).await?;
+                for removed in removed_indices.iter() {
+                    let current = live.iter().find(|segment| segment.uuid == removed.uuid);
+                    let unchanged = current.is_some_and(|segment| {
+                        segment.fragment_bitmap == removed.fragment_bitmap
+                            && segment.dataset_version == removed.dataset_version
+                            && segment.base_id == removed.base_id
+                    });
+                    if !unchanged {
+                        return Err(Error::invalid_input(format!(
+                            "commit_index_merge_results: source segment {} of index '{}' \
+                             changed while the commit was in flight; a concurrent commit \
+                             replaced or pruned it, so this merge would republish stale \
+                             entries. Re-plan the merge.",
+                            removed.uuid, removed.name
+                        )));
+                    }
+                }
+                // Manifest construction drops any existing entry, in any index,
+                // whose id a new segment reuses, so output freshness must also be
+                // re-proven against the manifest this attempt publishes onto.
+                let removed_ids = removed_indices
+                    .iter()
+                    .map(|segment| segment.uuid)
+                    .collect::<HashSet<_>>();
+                for new_index in new_indices.iter() {
+                    if !removed_ids.contains(&new_index.uuid)
+                        && live.iter().any(|segment| segment.uuid == new_index.uuid)
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "commit_index_merge_results: output segment {} of index '{}' \
+                             is already a committed segment; publishing it would silently \
+                             drop that segment. Re-plan the merge.",
+                            new_index.uuid, new_index.name
+                        )));
+                    }
+                }
+                // The name-conflict rule is waived for this commit, so coverage
+                // overlap with same-name segments that landed in the window
+                // must be re-proven here as well.
+                for new_index in new_indices.iter() {
+                    let Some(new_bitmap) = new_index.fragment_bitmap.as_ref() else {
+                        continue;
+                    };
+                    for segment in live.iter() {
+                        if segment.name == new_index.name
+                            && !removed_ids.contains(&segment.uuid)
+                            && segment
+                                .fragment_bitmap
+                                .as_ref()
+                                .is_some_and(|bitmap| !bitmap.is_disjoint(new_bitmap))
+                        {
+                            return Err(Error::invalid_input(format!(
+                                "commit_index_merge_results: output segment {} of index \
+                                 '{}' overlaps segment {} committed while the merge was \
+                                 in flight. Re-plan the merge.",
+                                new_index.uuid, new_index.name, segment.uuid
+                            )));
+                        }
+                    }
+                }
+            }
+
             // A tagged trim is re-derived against the CURRENT entry whenever
             // this attempt builds on a version newer than the one it read,
             // mirroring the stable-partition rewrite's assemble-at-attempt:
@@ -486,7 +638,7 @@ impl<'a> TransactionRebase<'a> {
                     new_indices,
                     rewrites,
                     dataset.schema(),
-                    dataset.state.fragment_bitmap.as_ref(),
+                    dataset.fragment_bitmap().as_ref(),
                     self.current_lineage.as_ref(),
                 );
 

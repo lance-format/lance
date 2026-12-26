@@ -3,6 +3,7 @@
 
 """Bfloat16 support."""
 
+import sys
 from typing import Any, Optional, Union
 
 import pyarrow as pa
@@ -92,13 +93,11 @@ class BFloat16Scalar(pa.ExtensionScalar):
             return BFloat16.from_bytes(self.value.as_py(**kwargs))
 
     def __eq__(self, other: Any):
-        from ml_dtypes import bfloat16
-
         if isinstance(other, BFloat16):
             return self.as_py() == other
         elif isinstance(other, BFloat16Scalar):
             return self.as_py() == other.as_py()
-        elif isinstance(other, bfloat16):
+        elif isinstance(other, getattr(sys.modules.get("ml_dtypes"), "bfloat16", ())):
             return self.as_py() == BFloat16.from_bytes(other.tobytes())
         else:
             return False
@@ -133,7 +132,7 @@ class BFloat16Type(pa.ExtensionType):
 
 
 if _PANDAS_AVAILABLE:
-    from pandas import isna
+    from pandas import NA, isna
     from pandas.api.extensions import (
         ExtensionArray,
         ExtensionDtype,
@@ -141,7 +140,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer
+    from pandas.api.types import is_integer, is_iterator
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -178,7 +177,20 @@ if _PANDAS_AVAILABLE:
         def _from_sequence(
             cls, scalars, *, dtype: PandasBFloat16Type, copy: bool = False
         ):
-            return PandasBFloat16Array(bfloat16_array(scalars))
+            if is_iterator(scalars):
+                # The NA fallback below reads the values more than once.
+                scalars = list(scalars)
+            try:
+                data = bfloat16_array(scalars)
+            except TypeError:
+                # Nullable pandas columns use NA where the native constructor
+                # expects None. A floating NaN is a valid bfloat16 value.
+                if not any(value is NA for value in scalars):
+                    raise
+                data = bfloat16_array(
+                    [None if value is NA else value for value in scalars]
+                )
+            return PandasBFloat16Array(data)
 
         def __getitem__(self, item):
             if isinstance(item, int) or is_integer(item):
@@ -240,6 +252,25 @@ if _PANDAS_AVAILABLE:
         def isna(self):
             return self.data.is_null().to_numpy(zero_copy_only=False)
 
+        def astype(self, dtype, copy=True):
+            if (
+                len(self)
+                and isinstance(dtype, np.dtype)
+                and dtype in (np.float32, np.float64)
+            ):
+                try:
+                    # Scalar conversion quiets signaling NaNs. Only use the bulk
+                    # result when all its NaNs came from Arrow nulls.
+                    with np.errstate(invalid="ignore"):
+                        result = self.to_numpy(dtype=dtype)
+                        if np.count_nonzero(np.isnan(result)) == self.data.null_count:
+                            return result
+                        del result
+                except ImportError:
+                    # pandas casts also work without the optional ml_dtypes.
+                    pass
+            return super().astype(dtype, copy=copy)
+
         def to_numpy(self, dtype=None, copy=False, na_value=no_default):
             from ml_dtypes import bfloat16
 
@@ -258,8 +289,21 @@ if _PANDAS_AVAILABLE:
             if data.null_count > 0:
                 if na_value is no_default:
                     na_value = self.dtype.na_value
+                mask = storage.is_null().to_numpy(zero_copy_only=False)
+                if (
+                    na_value is None
+                    and dtype is not None
+                    and np.dtype(dtype) in (np.float32, np.float64)
+                ):
+                    # Keep NumPy's object-cast behavior for signaling NaNs.
+                    with np.errstate(invalid="ignore"):
+                        has_nan = np.isnan(values).any()
+                    if not has_nan:
+                        result = values.astype(dtype)
+                        result[mask] = np.nan
+                        return result
                 values = values.astype(object)
-                values[storage.is_null().to_numpy(zero_copy_only=False)] = na_value
+                values[mask] = na_value
                 if dtype is None:
                     # A NaN fill fits in bfloat16; anything else (None, pd.NA)
                     # needs an object array, as before.

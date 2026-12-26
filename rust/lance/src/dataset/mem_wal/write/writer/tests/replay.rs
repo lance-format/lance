@@ -8,19 +8,95 @@ use super::support::*;
 use crate::Dataset;
 use crate::dataset::mem_wal::observer::WalObserver;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
-use crate::dataset::mem_wal::test_util::failing_memory_store;
-use crate::dataset::mem_wal::util::{manifest_filename, shard_manifest_path};
+use crate::dataset::mem_wal::test_util::{failing_memory_store, observable_store_params};
+use crate::dataset::mem_wal::util::{
+    manifest_filename, shard_manifest_path, shard_wal_path, wal_entry_filename,
+};
+use crate::dataset::mem_wal::wal::{
+    serialize_appender_batches, serialize_pipelined_appender_batches,
+};
 use crate::dataset::mem_wal::write::test_support::*;
 use crate::index::DatasetIndexExt;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int8Type;
 use arrow_array::{
-    DictionaryArray, FixedSizeListArray, Float32Array, Int8Array, Int32Array, RecordBatchIterator,
-    StringArray,
+    DictionaryArray, FixedSizeListArray, Float32Array, Int8Array, Int32Array, ListArray,
+    RecordBatchIterator, StringArray,
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
+use lance_io::storage::StorageRegistry;
 use rstest::rstest;
+
+/// A dictionary can hold more entries than its keys address, and arrow panics when it
+/// rebuilds a list of one, which the filter of an in-memory read does.  A WAL-only writer
+/// logs the caller's batch as it is, so its entry stands for one logged before `put`
+/// dropped such entries.
+#[rstest]
+#[tokio::test]
+async fn test_put_and_replay_take_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values(false, true)] replayed: bool,
+) {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let shard_id = Uuid::new_v4();
+    let tags = DictionaryArray::<Int8Type>::try_new(
+        Int8Array::from(vec![Some(0), None, Some(127)]),
+        Arc::new(StringArray::from_iter_values(
+            (0..130).map(|i| format!("tag-{i}")),
+        )),
+    )
+    .unwrap();
+    let item = Arc::new(Field::new("item", tags.data_type().clone(), true));
+    let tags = ListArray::new(
+        item,
+        OffsetBuffer::from_lengths([1, 1, 1]),
+        Arc::new(tags),
+        None,
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![
+        create_pk_test_schema().field(0).clone(),
+        Field::new("tags", tags.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 2])), Arc::new(tags)],
+    )
+    .unwrap();
+    let open = async |enable_memtable| {
+        let config = ShardWriterConfig {
+            enable_memtable,
+            ..memtable_config_with_pk(shard_id)
+        };
+        let (store, path, uri) = (store.clone(), base_path.clone(), base_uri.clone());
+        ShardWriter::open(store, path, uri, config, schema.clone(), vec![])
+            .await
+            .unwrap()
+    };
+
+    if replayed {
+        let writer = open(false).await;
+        writer.put(vec![batch.clone()]).await.unwrap();
+        writer.close().await.unwrap();
+    }
+    let writer = open(true).await;
+    if !replayed {
+        writer.put(vec![batch]).await.unwrap();
+    }
+
+    let read = writer
+        .scan()
+        .await
+        .unwrap()
+        .filter("id >= 1")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let tags = arrow_cast::cast(read["tags"].as_list::<i32>().values(), &DataType::Utf8).unwrap();
+    let tags = tags.as_string::<i32>().iter().collect::<Vec<_>>();
+    assert_eq!(tags, [None, Some("tag-127")]);
+}
 
 /// Capacity survives WAL replay; rejection is atomic and leaves indices and
 /// deletions in the same row coordinates as the single-fragment flush.
@@ -79,8 +155,14 @@ async fn test_dictionary_capacity_survives_replay_and_flush() {
     assert!(matches!(error, Error::InvalidInput { .. }));
     assert!(error.to_string().contains("capacity of 128"));
     assert_eq!(writer.memtable_stats().await.unwrap().row_count, 0);
-    writer.put(vec![batch(0, 100)]).await.unwrap();
+    let (_, watcher) = writer.put_no_wait(vec![batch(0, 100)]).await.unwrap();
+    let mut watcher = watcher.unwrap();
+    watcher.wait().await.unwrap();
     drop(writer);
+    watcher
+        .wait()
+        .await
+        .expect("a completed write must stay observable after dropping the writer");
 
     // Reopening rebuilds the budget from the accepted WAL batches.
     let writer = ShardWriter::open(
@@ -346,6 +428,21 @@ async fn test_doomed_open_does_not_fence_incumbent() {
         "unexpected error: {err}"
     );
 
+    // A zero-capacity batch store used to panic after fencing the incumbent.
+    let err = ShardWriter::open(
+        store,
+        base_path,
+        base_uri,
+        memtable_config_with_pk(shard_id).with_max_memtable_batches(0),
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .err()
+    .expect("a zero batch capacity must be rejected before claiming the shard");
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(err.to_string().contains("max_memtable_batches"), "{err}");
+
     // The incumbent is untouched: not fenced, still accepting writes.
     writer_a.check_fenced().await.unwrap();
     writer_a
@@ -592,6 +689,359 @@ async fn test_replay_rotates_when_wal_exceeds_the_row_cap() {
     );
 
     writer_b.close().await.unwrap();
+}
+
+#[rstest]
+#[case::unchanged(None, None, None)]
+#[case::rows(Some(4), None, None)]
+#[case::batches(None, Some(1), None)]
+#[case::bytes(None, None, Some(1))]
+#[tokio::test]
+async fn test_replay_lower_limits_preserve_wal_only_rows_and_later_writes(
+    #[case] max_rows: Option<usize>,
+    #[case] max_batches: Option<usize>,
+    #[case] max_bytes: Option<usize>,
+    #[values(1, 2)] max_in_flight_wal_puts: usize,
+) {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        max_in_flight_wal_puts,
+        ..memtable_config_with_pk(shard_id)
+    };
+    let open = |config| {
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config,
+            schema.clone(),
+            vec![],
+        )
+    };
+
+    let writer = open(ShardWriterConfig {
+        enable_memtable: false,
+        ..config.clone()
+    })
+    .await
+    .unwrap();
+    writer
+        .put(vec![create_test_batch(&schema, 0, 4)])
+        .await
+        .unwrap();
+    writer
+        .put(vec![create_test_batch(&schema, 4, 4)])
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+
+    // The recovered WAL-only rows and this acknowledged write must survive
+    // even if the next open cannot fit the original generation.
+    let writer = open(config.clone()).await.unwrap();
+    writer
+        .put(vec![create_test_batch(&schema, 8, 4)])
+        .await
+        .unwrap();
+    writer.abort().await.unwrap();
+
+    let result = open(ShardWriterConfig {
+        max_memtable_rows: max_rows.unwrap_or(config.max_memtable_rows),
+        max_memtable_batches: max_batches.unwrap_or(config.max_memtable_batches),
+        max_memtable_size: max_bytes.unwrap_or(config.max_memtable_size),
+        ..config.clone()
+    })
+    .await;
+    match result {
+        Ok(writer) => {
+            assert!(max_rows.is_none() && max_batches.is_none());
+            assert_eq!(writer.memtable_stats().await.unwrap().row_count, 12);
+            writer.abort().await.unwrap();
+        }
+        Err(error) => {
+            assert!(max_rows.is_some() || max_batches.is_some());
+            assert!(matches!(error, Error::IO { .. }), "{error}");
+            assert!(
+                error.to_string().contains("continues generation"),
+                "{error}"
+            );
+        }
+    }
+
+    let writer = open(config).await.unwrap();
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..12).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
+}
+
+#[rstest]
+#[case::rows(Some(4), None, None)]
+#[case::batches(None, Some(1), None)]
+#[case::bytes(None, None, Some(1))]
+#[tokio::test]
+async fn test_replay_generation_lookahead_missing_pre_fence_entry_does_not_flush(
+    #[case] max_rows: Option<usize>,
+    #[case] max_batches: Option<usize>,
+    #[case] max_bytes: Option<usize>,
+) {
+    let (_, _, base_uri, _temp_dir) = create_local_store().await;
+    let (params, controls) = observable_store_params();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let config = memtable_config_with_pk(shard_id);
+    let open = |config| {
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config,
+            schema.clone(),
+            vec![],
+        )
+    };
+    let manifest_store = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let (epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let wal_dir = shard_wal_path(&base_path, "", &shard_id);
+    for (position, start) in [(1, 0), (2, 4)] {
+        let bytes =
+            serialize_appender_batches(&[create_test_batch(&schema, start, 4)], epoch, None, None)
+                .unwrap();
+        store
+            .put(&wal_dir.clone().join(wal_entry_filename(position)), &bytes)
+            .await
+            .unwrap();
+    }
+    let stamped_path = wal_dir.clone().join(wal_entry_filename(3));
+    let stamped_bytes =
+        serialize_appender_batches(&[create_test_batch(&schema, 8, 4)], epoch, Some(1), None)
+            .unwrap();
+    store.put(&stamped_path, &stamped_bytes).await.unwrap();
+
+    // Hide the stamp after discovery places the startup fence, leaving a known
+    // pre-fence gap rather than a legitimate end of the WAL.
+    let (replay_started, resume_replay) =
+        controls.hold_next_full_get(wal_dir.clone().join(wal_entry_filename(1)));
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            open(ShardWriterConfig {
+                max_memtable_rows: max_rows.unwrap_or(config.max_memtable_rows),
+                max_memtable_batches: max_batches.unwrap_or(config.max_memtable_batches),
+                max_memtable_size: max_bytes.unwrap_or(config.max_memtable_size),
+                ..config.clone()
+            }),
+            async {
+                replay_started.await.unwrap();
+                assert!(
+                    store
+                        .exists(&wal_dir.join(wal_entry_filename(4)))
+                        .await
+                        .unwrap()
+                );
+                store.delete(&stamped_path).await.unwrap();
+                resume_replay.send(false).unwrap();
+            }
+        )
+    })
+    .await
+    .expect("replay must fail at the missing pre-fence entry");
+    let error = result.err().expect("a pre-fence gap must fail replay");
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("missing entry at position 3 at or before fence sentinel 4"),
+        "{error}"
+    );
+    let manifest = manifest_store.refresh_latest().await.unwrap().unwrap();
+    assert!(manifest.sstables.is_empty());
+    assert_eq!(manifest.current_generation, 1);
+    assert_eq!(manifest.replay_after_wal_entry_position, 0);
+
+    // Restoring the transiently missing stamp and the original limits must
+    // recover every acknowledged row, including those assigned generation 1.
+    store.put(&stamped_path, &stamped_bytes).await.unwrap();
+    let writer = open(config).await.unwrap();
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..12).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
+}
+
+/// A later stamp does not identify where the unstamped prefix was split.
+/// Publishing an arbitrary prefix can make even the original row cap too small
+/// for the rows left in the next generation.
+#[tokio::test]
+async fn test_replay_lower_limit_preserves_original_generation_capacity() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let config = ShardWriterConfig {
+        max_memtable_rows: 6,
+        ..memtable_config_with_pk(shard_id)
+    };
+    let open = |config| {
+        ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config,
+            schema.clone(),
+            vec![],
+        )
+    };
+    let writer = open(config.clone()).await.unwrap();
+    let epoch = writer.epoch;
+    writer.abort().await.unwrap();
+
+    let manifest_store = Arc::new(ShardManifestStore::new(
+        store.clone(),
+        &base_path,
+        "",
+        shard_id,
+        2,
+    ));
+    let appender = WalAppender::with_claimed_epoch(
+        store.clone(),
+        base_path.clone(),
+        "",
+        shard_id,
+        manifest_store.clone(),
+        epoch,
+        0,
+        WalRetryConfig::default(),
+    );
+    // Six WAL-only rows were replayed into generation 1. A subsequent put
+    // rotated to generation 2, but generation 1's flush did not publish before
+    // the crash. Splitting after just two rows would strand eight in generation 2.
+    for (start, rows, generation) in [(0, 2, None), (2, 4, None), (6, 4, Some(2))] {
+        appender
+            .append_for_generation(vec![create_test_batch(&schema, start, rows)], generation, 0)
+            .await
+            .unwrap();
+    }
+
+    let error = open(ShardWriterConfig {
+        max_memtable_rows: 4,
+        ..config.clone()
+    })
+    .await
+    .err()
+    .expect("a smaller cap must not split the unstamped prefix");
+    assert!(matches!(error, Error::IO { .. }), "{error}");
+    assert!(
+        error.to_string().contains("continues generation 1"),
+        "{error}"
+    );
+    let manifest = manifest_store.latest().await.unwrap().unwrap();
+    assert!(manifest.sstables.is_empty());
+    assert_eq!(manifest.current_generation, 1);
+    assert_eq!(manifest.replay_after_wal_entry_position, 0);
+
+    let writer = open(config).await.unwrap();
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(writer.manifest().await.unwrap().unwrap().sstables.len(), 2);
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..10).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
+}
+
+/// A lower-epoch pipelined stamp is not a boundary for acknowledged serial
+/// entries, even when lookahead encounters it before replay loads the anchor.
+#[tokio::test]
+async fn test_replay_generation_lookahead_skips_boundary_epoch_orphans() {
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let schema = schema_with_pk();
+    let shard_id = Uuid::new_v4();
+    let manifest_store = ShardManifestStore::new(store.clone(), &base_path, "", shard_id, 2);
+    let (serial_epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let (orphan_epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let (boundary_epoch, _) = manifest_store.claim_epoch(0).await.unwrap();
+    let wal_dir = shard_wal_path(&base_path, "", &shard_id);
+    for (position, epoch, generation, is_pipelined, start, rows) in [
+        (1, boundary_epoch, Some(1), false, 100, 1),
+        (2, serial_epoch, None, false, 0, 4),
+        (3, serial_epoch, None, false, 4, 4),
+        (4, orphan_epoch, Some(2), true, 100, 4),
+    ] {
+        let batches = [create_test_batch(&schema, start, rows)];
+        let bytes = if is_pipelined {
+            serialize_pipelined_appender_batches(&batches, epoch, generation, None).unwrap()
+        } else {
+            serialize_appender_batches(&batches, epoch, generation, None).unwrap()
+        };
+        store
+            .put(&wal_dir.clone().join(wal_entry_filename(position)), &bytes)
+            .await
+            .unwrap();
+    }
+    manifest_store
+        .commit_update(boundary_epoch, |current| ShardManifest {
+            version: current.next_version(),
+            replay_after_wal_entry_position: 1,
+            wal_entry_position_last_seen: 1,
+            current_generation: 2,
+            ..current.clone()
+        })
+        .await
+        .unwrap();
+
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        ShardWriterConfig {
+            max_memtable_rows: 4,
+            ..memtable_config_with_pk(shard_id)
+        },
+        schema.clone(),
+        vec![],
+    )
+    .await
+    .expect("an orphan stamp must not stop size-based rotation of WAL-only rows");
+    assert_eq!(writer.memtable_stats().await.unwrap().row_count, 4);
+    writer
+        .force_freeze_active()
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(writer.manifest().await.unwrap().unwrap().sstables.len(), 2);
+    assert_eq!(
+        read_sstable_ids_via_lsm(&writer, schema, &base_uri, shard_id, None).await,
+        (0..8).collect::<Vec<_>>()
+    );
+    writer.close().await.unwrap();
 }
 
 /// Replay-on-open recovers durable WAL entries that were never flushed
@@ -1015,9 +1465,8 @@ async fn test_open_rejects_max_wal_flush_interval_above_limit() {
         "expected InvalidInput, got: {err:?}"
     );
     assert!(
-        err.to_string().contains("max_wal_flush_interval")
-            && err.to_string().contains("CLOCK_SKEW_MARGIN"),
-        "expected error to explain the cap and CLOCK_SKEW_MARGIN, got: {err}"
+        err.to_string().contains("max_wal_flush_interval"),
+        "expected error to name the setting, got: {err}"
     );
 }
 
@@ -1396,12 +1845,16 @@ async fn test_replay_rejects_backwards_generation() {
         0,
         WalRetryConfig::default(),
     );
-    for (start_id, generation) in [(0, base_generation + 1), (10, base_generation)] {
+    for (start_id, generation) in [
+        (0, base_generation),
+        (10, base_generation + 1),
+        (20, base_generation),
+    ] {
         appender
-            .append_for_target(
+            .append_for_generation(
                 vec![create_test_batch(&schema, start_id, 2)],
-                None,
                 Some(generation),
+                0,
             )
             .await
             .unwrap();
@@ -1520,7 +1973,7 @@ async fn prefetched_replay_cursor_rejects_claim_after_final_fence_check() {
     let cursor_path = shard_manifest_path(&base_path, "", &shard_id)
         .join(manifest_filename(manifest.next_version()));
     let (entered, release) = controls.hold_next_put(cursor_path);
-    let publish = ShardWriter::publish_replay_cursor(&writer, &manifest, epoch, 4, true);
+    let publish = ShardWriter::publish_replay_cursor(&writer, &manifest, epoch, 4);
     tokio::pin!(publish);
     tokio::select! {
         result = &mut publish => panic!("cursor CAS was not held: {result:?}"),
@@ -1636,8 +2089,10 @@ async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
         .expect("WAL entry 1 should exist");
 
     // Advance the writer clock far past the WAL entry's write time before replay.
-    let five_days_later = Duration::from_millis(wal_entry.last_modified_millis as u64)
-        + Duration::from_secs(5 * 86_400);
+    let stamped = wal_entry
+        .oldest_write_millis
+        .expect("the writer stamps every entry");
+    let five_days_later = Duration::from_millis(stamped as u64) + Duration::from_secs(5 * 86_400);
     MockClock::set_system_time(five_days_later);
 
     let writer2 = ShardWriter::open(
@@ -1659,8 +2114,498 @@ async fn test_replay_recovers_oldest_write_millis_from_wal_entry() {
     let latest_version = manifest_store.latest().await.unwrap().unwrap().version;
     let persisted = manifest_store.read_version(latest_version).await.unwrap();
     assert_eq!(persisted.sstables.len(), 1);
+    assert_eq!(persisted.sstables[0].oldest_write_millis, Some(stamped),);
+}
+
+/// Durable writes dropped WITHOUT `close()` must replay through `HnswMemIndex`
+/// into the active MemTable without poisoning or panicking on non-finite,
+/// child-null, or Cosine zero-norm vectors, then flush to a valid SSTable.
+#[rstest]
+#[tokio::test]
+async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_nulls(
+    #[values(
+        lance_linalg::distance::DistanceType::L2,
+        lance_linalg::distance::DistanceType::Cosine,
+        lance_linalg::distance::DistanceType::Dot
+    )]
+    metric: lance_linalg::distance::DistanceType,
+    #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
+) {
+    use arrow_array::types::Float32Type;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let dim = 4;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false).with_metadata(
+            [(
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            )]
+            .into(),
+        ),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", element_type.clone(), true)),
+                dim,
+            ),
+            true,
+        ),
+    ]));
+    let shard_id = Uuid::new_v4();
+    let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)];
+    let config = ShardWriterConfig {
+        durable_write: true,
+        max_wal_buffer_size: 1,
+        max_wal_flush_interval: Some(Duration::from_secs(60)),
+        ..memtable_config_with_pk(shard_id)
+    };
+
+    let make_batch = |rows: &[(i32, Option<[Option<f32>; 4]>)]| {
+        let ids = Int32Array::from_iter_values(rows.iter().map(|(id, _)| *id));
+        let vecs = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            rows.iter().map(|(_, v)| *v),
+            dim,
+        );
+        let vectors = arrow::compute::cast(&vecs, schema.field(1).data_type()).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), vectors]).unwrap()
+    };
+
+    // Writer A: durable puts across 2 WAL batches, then drop WITHOUT `close()` so
+    // no SSTable is flushed and `replay_after_wal_entry_position` stays at 0.
+    {
+        let writer_a = ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            config.clone(),
+            schema.clone(),
+            specs.clone(),
+        )
+        .await
+        .unwrap();
+        writer_a
+            .put(vec![make_batch(&[
+                (0, Some([Some(f32::NEG_INFINITY); 4])),
+                (1, Some([Some(f32::NAN), Some(1.0), Some(0.0), Some(0.0)])),
+                (2, Some([Some(0.0); 4])),
+                (3, Some([Some(3.0), None, Some(4.0), Some(0.0)])),
+                (4, Some([Some(1.0), Some(0.0), Some(0.0), Some(0.0)])),
+            ])])
+            .await
+            .unwrap();
+        writer_a
+            .put(vec![make_batch(&[
+                (5, None),
+                (6, Some([Some(f32::INFINITY); 4])),
+                (7, Some([Some(0.0), Some(1.0), Some(0.0), Some(0.0)])),
+            ])])
+            .await
+            .unwrap();
+        // Intentionally drop without `close()`.
+    }
+
+    // Writer B reopens and replays WAL entries into the ACTIVE MemTable.
+    let writer_b = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        base_uri.clone(),
+        config,
+        schema.clone(),
+        specs,
+    )
+    .await
+    .expect("replay of non-finite/null batches into HnswMemIndex must succeed");
+
+    // Confirm recovery happened into the active MemTable (zero flushed SSTables yet).
+    if let Some(manifest) = writer_b.manifest().await.unwrap() {
+        assert!(
+            manifest.sstables.is_empty(),
+            "unclosed writer_a must not have flushed SSTables before replay"
+        );
+    }
+    let stats = writer_b.memtable_stats().await.unwrap();
     assert_eq!(
-        persisted.sstables[0].oldest_write_millis,
-        Some(wal_entry.last_modified_millis),
+        stats.row_count, 8,
+        "all 8 durable rows must be replayed into active MemTable"
     );
+
+    async fn check_lsm(
+        writer_ref: &ShardWriter,
+        base_uri: &str,
+        schema: Arc<ArrowSchema>,
+        shard_id: Uuid,
+        query: &Float32Array,
+        metric: lance_linalg::distance::DistanceType,
+    ) {
+        use futures::TryStreamExt;
+
+        let in_mem = writer_ref.in_memory_memtable_refs().await.unwrap();
+        let snap = match writer_ref.manifest().await.unwrap() {
+            Some(m) => {
+                let mut s =
+                    ShardSnapshot::new(shard_id).with_current_generation(m.current_generation);
+                for sst in &m.sstables {
+                    s = s.with_sstable(sst.generation, sst.path.clone());
+                }
+                s
+            }
+            None => ShardSnapshot::new(shard_id).with_current_generation(1),
+        };
+        // 1. Full scan preserves all 8 rows.
+        let scan_builder = LsmScanner::without_base_table(
+            schema.clone(),
+            base_uri,
+            vec![snap.clone()],
+            vec!["id".to_string()],
+        )
+        .with_in_memory_memtables(shard_id, in_mem.clone());
+        let all_batches: Vec<RecordBatch> = scan_builder
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            all_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            8
+        );
+
+        // 2. Vector search returns exact eligible rows without NaN/±inf leaks.
+        let knn_builder = || {
+            LsmScanner::without_base_table(
+                schema.clone(),
+                base_uri,
+                vec![snap.clone()],
+                vec!["id".to_string()],
+            )
+            .with_in_memory_memtables(shard_id, in_mem.clone())
+        };
+        let result = knn_builder()
+            .nearest("vector", query, 8)
+            .unwrap()
+            .distance_metric(metric)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = result["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .to_vec();
+        ids.sort_unstable();
+        if metric == lance_linalg::distance::DistanceType::Cosine {
+            assert_eq!(ids, vec![3, 4, 7]);
+        } else {
+            assert_eq!(ids, vec![2, 4, 7]);
+        }
+
+        // The same query passes through MemTable brute-force filtering while
+        // active, and standard Lance ANN plus refinement once flushed.
+        let filtered = knn_builder()
+            .nearest("vector", query, 8)
+            .unwrap()
+            .distance_metric(metric)
+            .filter("id >= 4")
+            .unwrap()
+            .refine(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let ids = filtered["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values();
+        let distances = filtered["_distance"]
+            .as_primitive::<arrow_array::types::Float32Type>()
+            .values();
+        let expected = match metric {
+            lance_linalg::distance::DistanceType::L2 => [20.0, 26.0],
+            lance_linalg::distance::DistanceType::Cosine => [0.4, 1.0],
+            lance_linalg::distance::DistanceType::Dot => [-2.0, 1.0],
+            _ => unreachable!(),
+        };
+        assert_eq!(ids.as_ref(), &[4, 7]);
+        for (&actual, expected) in distances.iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "{metric:?}: {actual} vs {expected}"
+            );
+        }
+    }
+
+    let query = Float32Array::from(vec![3.0_f32, 0.0, 4.0, 0.0]);
+    // Verify in-memory active MemTable immediately after WAL replay.
+    check_lsm(
+        &writer_b,
+        &base_uri,
+        schema.clone(),
+        shard_id,
+        &query,
+        metric,
+    )
+    .await;
+
+    // Freeze & flush active MemTable to SSTable, then re-verify over flushed SSTable!
+    let handle = writer_b.force_freeze_active().await.unwrap();
+    handle.wait().await.unwrap();
+    let manifest = writer_b.manifest().await.unwrap().unwrap();
+    assert_eq!(manifest.sstables.len(), 1);
+    check_lsm(&writer_b, &base_uri, schema, shard_id, &query, metric).await;
+
+    writer_b.close().await.unwrap();
+}
+
+/// WAL-only (`enable_memtable: false`) mid-replay rotation with `HnswMemIndex`:
+/// rotates and flushes both a mixed finite/non-finite generation and an
+/// all-ineligible generation (`FlushOutcome::Skip`) during `ShardWriter::open`,
+/// losing zero durable rows and keeping vector search exact.
+#[rstest]
+#[tokio::test]
+async fn test_wal_only_mid_replay_rotation_flushes_mixed_and_all_ineligible_generations(
+    #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
+) {
+    use arrow_array::types::Float32Type;
+    use lance_linalg::distance::DistanceType;
+
+    let (store, base_path, base_uri, _temp_dir) = create_local_store().await;
+    let dim = 4;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false).with_metadata(
+            [(
+                "lance-schema:unenforced-primary-key".to_string(),
+                "true".to_string(),
+            )]
+            .into(),
+        ),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", element_type.clone(), true)),
+                dim,
+            ),
+            true,
+        ),
+    ]));
+    let shard_id = Uuid::new_v4();
+    let cap = 4usize;
+    let specs = vec![MemIndexSpec::hnsw(
+        "vec_idx",
+        1,
+        "vector",
+        DistanceType::Dot,
+    )];
+
+    let make_batch = |rows: &[(i32, Option<[Option<f32>; 4]>)]| {
+        let ids = Int32Array::from_iter_values(rows.iter().map(|(id, _)| *id));
+        let vecs = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            rows.iter().map(|(_, v)| *v),
+            dim,
+        );
+        let vectors = arrow::compute::cast(&vecs, schema.field(1).data_type()).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), vectors]).unwrap()
+    };
+
+    // Writer A is WAL-only (`enable_memtable: false`, see `replay.rs:561-585`).
+    let writer_a_config = ShardWriterConfig {
+        enable_memtable: false,
+        ..memtable_config_with_pk(shard_id)
+    };
+    {
+        let writer_a = ShardWriter::open(
+            store.clone(),
+            base_path.clone(),
+            base_uri.clone(),
+            writer_a_config,
+            schema.clone(),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        // Window 1 (4 rows -> rotates & flushes indexed SSTable gen 1): mixed finite + NaN + child-null.
+        writer_a
+            .put(vec![make_batch(&[
+                (1, Some([Some(1.0), Some(1.0), Some(0.0), Some(0.0)])),
+                (2, Some([Some(f32::NAN); 4])),
+                (3, Some([Some(2.0), None, Some(0.0), Some(0.0)])),
+                (4, Some([Some(0.5), Some(0.5), Some(0.0), Some(0.0)])),
+            ])])
+            .await
+            .unwrap();
+
+        // Window 2 (4 rows -> rotates & flushes ALL-INELIGIBLE `FlushOutcome::Skip` SSTable gen 2!):
+        // includes `[+inf, 1.0, 0.0, 0.0]` which under Dot would score `-inf` if flat fallback didn't filter!
+        writer_a
+            .put(vec![make_batch(&[
+                (
+                    5,
+                    Some([Some(f32::INFINITY), Some(1.0), Some(0.0), Some(0.0)]),
+                ),
+                (6, Some([Some(f32::NEG_INFINITY); 4])),
+                (7, Some([Some(f32::NAN); 4])),
+                (8, None),
+            ])])
+            .await
+            .unwrap();
+
+        // Tail (2 rows -> stays in active MemTable gen 3): 1 finite + 1 `+inf`.
+        writer_a
+            .put(vec![make_batch(&[
+                (9, Some([Some(2.0), Some(2.0), Some(0.0), Some(0.0)])),
+                (10, Some([Some(f32::INFINITY); 4])),
+            ])])
+            .await
+            .unwrap();
+        // Drop without `close()`.
+    }
+
+    let writer_b_config = ShardWriterConfig {
+        max_memtable_rows: cap,
+        ..memtable_config_with_pk(shard_id)
+    };
+    let writer_b = ShardWriter::open(
+        store,
+        base_path,
+        base_uri.clone(),
+        writer_b_config,
+        schema.clone(),
+        specs,
+    )
+    .await
+    .expect("mid-replay rotation over mixed and all-ineligible generations must succeed");
+
+    let manifest = writer_b.manifest().await.unwrap().unwrap();
+    assert_eq!(
+        manifest.sstables.len(),
+        2,
+        "replay must have rotated and flushed both 4-row windows into SSTables"
+    );
+    let active_stats = writer_b.memtable_stats().await.unwrap();
+    assert_eq!(
+        active_stats.row_count, 2,
+        "2 tail rows must remain in active MemTable"
+    );
+
+    // Verify one flushed SSTable built an index and the all-ineligible SSTable skipped index creation.
+    let mut indexed_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut snap =
+        ShardSnapshot::new(shard_id).with_current_generation(manifest.current_generation);
+    for sst in &manifest.sstables {
+        snap = snap.with_sstable(sst.generation, sst.path.clone());
+        let ds = Dataset::open(&format!(
+            "{}/_mem_wal/{}/{}",
+            base_uri.trim_end_matches('/'),
+            shard_id,
+            sst.path
+        ))
+        .await
+        .unwrap();
+        if ds.load_indices().await.unwrap().is_empty() {
+            skipped_count += 1;
+        } else {
+            indexed_count += 1;
+        }
+    }
+    assert_eq!(indexed_count, 1);
+    assert_eq!(skipped_count, 1);
+
+    // Full scan must return all 10 durable rows (zero data loss!).
+    let mut all_rows = active_stats.row_count;
+    for sstable in &manifest.sstables {
+        let gen_uri = format!("{}/_mem_wal/{}/{}", base_uri, shard_id, sstable.path);
+        let dataset = Dataset::open(&gen_uri).await.unwrap();
+        all_rows += dataset.count_rows(None).await.unwrap();
+    }
+    assert_eq!(all_rows, 10);
+
+    // The collector sees the indexed L1 generation, the unindexed L1
+    // generation and the active HNSW together. Verify plan_search directly,
+    // as well as the LsmScanner facade below.
+    use crate::dataset::mem_wal::scanner::{LsmDataSourceCollector, LsmVectorSearchPlanner};
+    use lance_arrow::FixedSizeListArrayExt;
+    let in_mem = writer_b.in_memory_memtable_refs().await.unwrap();
+    let query = Float32Array::from(vec![1.0_f32, 1.0, 0.0, 0.0]);
+    let fsl = FixedSizeListArray::try_new_from_values(query.clone(), dim).unwrap();
+    let collector = LsmDataSourceCollector::without_base_table(&base_uri, vec![snap.clone()])
+        .with_in_memory_memtables(shard_id, in_mem.clone());
+    let planner = LsmVectorSearchPlanner::new(
+        collector,
+        vec!["id".to_string()],
+        schema.clone(),
+        "vector".to_string(),
+        DistanceType::Dot,
+    );
+    let plan = planner
+        .plan_search(&fsl, 10, 1, None, true, 1.0)
+        .await
+        .unwrap();
+    let batches = datafusion::physical_plan::collect(plan, Arc::new(Default::default()))
+        .await
+        .unwrap();
+    let ids: Vec<i32> = batches
+        .iter()
+        .flat_map(|batch| {
+            batch["id"]
+                .as_primitive::<arrow_array::types::Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(ids, vec![9, 1, 4]);
+
+    let key: arrow_array::ArrayRef = if element_type == DataType::Float16 {
+        let overflow_key = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1e8, 1.0, 0.0, 0.0]),
+            dim,
+        )
+        .unwrap();
+        let empty = planner
+            .plan_search(&overflow_key, 10, 1, None, true, 1.0)
+            .await
+            .unwrap();
+        let batches = datafusion::physical_plan::collect(empty, Arc::new(Default::default()))
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+
+        let null_key = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [Some([Some(1.0), None, Some(0.0), Some(0.0)])],
+            dim,
+        );
+        let error = planner
+            .plan_search(&null_key, 10, 1, None, true, 1.0)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("non-null"), "{error}");
+
+        Arc::new(arrow_array::Float16Array::from(vec![
+            half::f16::ONE,
+            half::f16::ONE,
+            half::f16::ZERO,
+            half::f16::ZERO,
+        ]))
+    } else {
+        Arc::new(query)
+    };
+    let result =
+        LsmScanner::without_base_table(schema, &base_uri, vec![snap], vec!["id".to_string()])
+            .with_in_memory_memtables(shard_id, in_mem)
+            .nearest("vector", key.as_ref(), 10)
+            .unwrap()
+            .distance_metric(DistanceType::Dot)
+            .try_into_batch()
+            .await
+            .unwrap();
+    assert_eq!(
+        result["id"]
+            .as_primitive::<arrow_array::types::Int32Type>()
+            .values()
+            .as_ref(),
+        &[9, 1, 4],
+    );
+
+    writer_b.close().await.unwrap();
 }

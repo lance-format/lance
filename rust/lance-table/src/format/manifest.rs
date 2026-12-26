@@ -10,8 +10,8 @@ use lance_file::version::{ConcreteFileVersion, stable_file_version};
 use lance_file::versions::v1::{
     encoding::populate_schema_dictionaries, reader::FileReader as V1FileReader,
 };
+use lance_io::storage::Path;
 use lance_io::traits::{ProtoStruct, Reader};
-use object_store::path::Path;
 use prost::Message;
 use prost_types::Timestamp;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,13 +22,15 @@ use uuid::Uuid;
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
 use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
 use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
-use crate::feature_flags::{FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag};
+use crate::feature_flags::{
+    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+};
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::{Projectable, Schema};
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::storage::{Storage, StorageRegistry};
 use lance_io::utils::read_struct;
 
 /// Manifest of a dataset
@@ -135,6 +137,14 @@ impl Projectable for Manifest {
     fn schema(&self) -> &Schema {
         &self.schema
     }
+
+    fn supports_list_element_pruning(&self) -> bool {
+        // Overlays splice list values atomically. An automatically narrowed
+        // base list would not match the overlay's full element type.
+        self.fragments
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
+    }
 }
 
 // We use the most significant bit to indicate that a transaction is detached
@@ -209,6 +219,18 @@ impl Manifest {
         self.reader_feature_flags & crate::feature_flags::FLAG_MANAGED_BLOBS != 0
     }
 
+    /// Whether fragment records for this manifest live in a fragment tree.
+    ///
+    /// Reader feature flag bit 12 ([`FLAG_FRAGMENT_TREE`]) is the bit the format
+    /// assigns to that layout: the fragments list is empty and the records live
+    /// in the protobuf `fragment_tree`. This runtime does not keep the tree.
+    /// Readers reject the flag, and decoding a manifest drops the field, so the
+    /// value here is only that reader bit. The same bit on the writer flags is
+    /// the writer requirement and does not by itself relocate the records.
+    pub fn uses_fragment_tree(&self) -> bool {
+        self.reader_feature_flags & FLAG_FRAGMENT_TREE != 0
+    }
+
     /// Whether this table has activated version 1 zone write seeds.
     pub fn has_zone_write_seeds(&self) -> bool {
         self.reader_feature_flags & crate::feature_flags::FLAG_ZONE_WRITE_SEEDS != 0
@@ -272,7 +294,12 @@ impl Manifest {
             tag: None,
             reader_feature_flags: previous.reader_feature_flags & STICKY_READER_FLAGS,
             writer_feature_flags: previous.writer_feature_flags & STICKY_WRITER_FLAGS,
-            max_fragment_id: previous.max_fragment_id,
+            // Legacy manifests written before 0.31.0 omit `max_fragment_id`
+            // when it is 0. Infer it from `previous` so deleting fragments
+            // cannot reset the high-water mark and reuse an already-allocated ID.
+            max_fragment_id: previous
+                .max_fragment_id()
+                .and_then(|id| u32::try_from(id).ok()),
             max_allocated_field_id: previous.max_allocated_field_id,
             transaction_file: None,
             transaction_section: None,
@@ -352,7 +379,7 @@ impl Manifest {
                 & (COVERING_FLAGS | STICKY_WRITER_FLAGS | FLAG_STABLE_ROW_IDS),
             max_fragment_id: self.max_fragment_id,
             max_allocated_field_id: self.max_allocated_field_id,
-            transaction_file: Some(transaction_file),
+            transaction_file: (!transaction_file.is_empty()).then_some(transaction_file),
             transaction_section: None,
             fragment_offsets: self.fragment_offsets.clone(),
             next_row_id: self.next_row_id,
@@ -389,6 +416,15 @@ impl Manifest {
     ) {
         self.encoded_fragments =
             EncodedFragmentCache::new(&self.fragments, encoded, retained_bytes);
+    }
+
+    /// Detach cached encodings matching the current fragment list so the caller
+    /// can mutate `fragments` in place without cloning the `Vec`.
+    pub(crate) fn take_encoded_fragments(&mut self) -> Option<(Vec<Option<Bytes>>, usize)> {
+        let retained_bytes = self.encoded_fragments.retained_bytes();
+        let encoded = self.encoded_fragments.get(&self.fragments)?.to_vec();
+        self.encoded_fragments = EncodedFragmentCache::default();
+        Some((encoded, retained_bytes))
     }
 
     /// Reuse `previous`'s encoded bytes for every fragment of this manifest
@@ -836,8 +872,8 @@ impl BasePath {
     /// Extract the object store path from this BasePath's URI.
     ///
     /// This is a synchronous operation that parses the URI without initializing an object store.
-    pub fn extract_path(&self, registry: Arc<ObjectStoreRegistry>) -> Result<Path> {
-        ObjectStore::extract_path_from_uri(registry, &self.path)
+    pub fn extract_path(&self, registry: Arc<StorageRegistry>) -> Result<Path> {
+        Storage::extract_path_from_uri(registry, &self.path).map_err(Into::into)
     }
 }
 
@@ -1576,14 +1612,14 @@ pub trait SelfDescribingFileReader {
     /// When loading files from a dataset it is preferable to use
     /// the fragment reader to avoid this overhead.
     async fn try_new_self_described(
-        object_store: &ObjectStore,
+        storage: &Storage,
         path: &Path,
         cache: Option<&LanceCache>,
     ) -> Result<Self>
     where
         Self: Sized,
     {
-        let reader = object_store.open(path).await?;
+        let reader = storage.open(path).await?;
         Self::try_new_self_described_from_reader(reader.into(), cache).await
     }
 
@@ -1627,8 +1663,8 @@ impl SelfDescribingFileReader for V1FileReader {
 #[cfg(test)]
 mod tests {
     use crate::feature_flags::{
-        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_NON_REUSABLE_FIELD_IDS,
-        FLAG_USE_V2_FORMAT_DEPRECATED,
+        CoveringContract, FLAG_COVERED_INDEX_METADATA, FLAG_FRAGMENT_TREE,
+        FLAG_NON_REUSABLE_FIELD_IDS, FLAG_USE_V2_FORMAT_DEPRECATED,
     };
     use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
     use crate::format::{DataFile, DeletionFile, DeletionFileType, IndexMetadata};
@@ -1848,6 +1884,8 @@ mod tests {
             Some(7),
             "the overlay's data file resolves against the parent as well"
         );
+        // An empty name means that there is no transaction file.
+        assert_eq!(cloned.transaction_file, None);
     }
 
     #[test]
@@ -2706,5 +2744,40 @@ mod tests {
             Some(100)
         );
         assert_eq!(manifest.find_present_fragment(8).map(|f| f.id), Some(8));
+    }
+
+    #[test]
+    fn uses_fragment_tree_reads_the_reader_flag_bit() {
+        let mut manifest = manifest_with_fragments(vec![]);
+        assert!(!manifest.uses_fragment_tree());
+
+        // The writer bit is the writer requirement. It does not relocate records.
+        manifest.writer_feature_flags = FLAG_FRAGMENT_TREE;
+        assert!(!manifest.uses_fragment_tree());
+
+        manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
+        assert!(manifest.uses_fragment_tree());
+    }
+
+    #[test]
+    fn new_from_previous_preserves_inferred_and_stored_max_fragment_id() {
+        for (prev_ids, stored_max, next_ids, expected) in [
+            (&[0u64][..], None, &[][..], Some(0)),
+            (&[0, 1, 2], None, &[0, 1], Some(2)),
+            (&[], None, &[], None),
+            (&[0, 1], Some(5), &[0], Some(5)),
+            (&[0, 1], Some(5), &[], Some(5)),
+        ] {
+            let mut prev =
+                manifest_with_fragments(prev_ids.iter().copied().map(Fragment::new).collect());
+            prev.max_fragment_id = stored_max;
+            let next = Manifest::new_from_previous(
+                &prev,
+                prev.schema.clone(),
+                Arc::new(next_ids.iter().copied().map(Fragment::new).collect()),
+            );
+            assert_eq!(next.max_fragment_id, expected);
+            assert_eq!(next.max_fragment_id(), expected.map(u64::from));
+        }
     }
 }

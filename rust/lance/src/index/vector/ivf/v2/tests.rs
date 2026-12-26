@@ -70,7 +70,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datagen::{BatchCount, Dimension, RowCount, Seed, array, gen_batch};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
@@ -102,8 +102,8 @@ use lance_index::{
     metrics::{LocalMetricsCollector, NoOpMetricsCollector},
 };
 use lance_io::{
-    object_store::{ObjectStore, ObjectStoreParams},
     scheduler::{ScanScheduler, SchedulerConfig},
+    storage::{Storage, StorageParams},
     utils::CachedFileSize,
 };
 use lance_linalg::distance::DistanceType;
@@ -133,6 +133,7 @@ const LIGHTWEIGHT_PQ_ROWS: usize = 256;
 const LIGHTWEIGHT_PQ_SUB_VECTORS: usize = 4;
 
 mod pq_cache_tests;
+mod segment_merge_tests;
 
 /// How many partitions `rows` supports when each one is trained on
 /// `sample_rate` vectors. At least 1, and never more than `requested`.
@@ -697,7 +698,7 @@ async fn test_state_entry_carries_quantizer_before_admission() {
         entry
             .state
             .reconstruct(
-                dataset.table_state.object_store.clone(),
+                dataset.table_state.storage.clone(),
                 dataset.table_state.metadata_cache.as_ref(),
                 LanceCache::no_cache(),
                 None,
@@ -763,7 +764,7 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         let index = index.as_any().downcast_ref::<IvfFlatIndex>().unwrap();
         (Arc::new(index.to_state_entry()), index.index_path.clone())
     };
-    let object_store = dataset.table_state.object_store.clone();
+    let storage = dataset.table_state.storage.clone();
     let metadata_cache = dataset.table_state.metadata_cache.clone();
     dataset.index_cache.clear().await;
     drop(dataset);
@@ -783,16 +784,20 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         .downcast::<IvfStateEntryBox>()
         .unwrap();
 
-    let key = IvfIndexStateCacheKey::new(&uuid, &object_store.store_prefix, &index_path);
+    let key = IvfIndexStateCacheKey::new(&uuid, &storage.store_prefix, &index_path);
     for entry in [exported, decoded] {
-        let cache = LanceCache::with_capacity(64 * 1024 * 1024);
+        // Quick drops entries during clear(). Moka can defer their destruction
+        // until unrelated readers leave the current epoch.
+        let cache = LanceCache::with_backend(Arc::new(
+            lance_core::cache::QuickCacheBackend::with_shared_capacity(64 * 1024 * 1024),
+        ));
         cache.insert_with_key(&key, entry).await;
         let charged = cache.size_bytes().await;
         let entry = cache.get_with_key(&key).await.unwrap();
         let index = entry
             .state
             .reconstruct(
-                object_store.clone(),
+                storage.clone(),
                 metadata_cache.as_ref(),
                 LanceCache::no_cache(),
                 None,
@@ -820,8 +825,6 @@ async fn test_state_entry_accounts_for_retained_query_scratch() {
         );
         cache.clear().await;
         assert!(cache.get_with_key(&key).await.is_none());
-        // Dropping Moka also flushes deferred reclamation of invalidated entries.
-        drop(cache);
         assert!(pool.upgrade().is_none());
     }
 }
@@ -1324,7 +1327,7 @@ async fn open_rq_aux_reader(
 /// The names of the columns a segment's auxiliary file was written with.
 async fn aux_file_columns(dataset: &Dataset, index_uuid: &str) -> Vec<String> {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.object_store.clone(),
+        dataset.table_state.storage.clone(),
         SchedulerConfig::default_for_testing(),
     );
     let reader = open_rq_aux_reader(dataset, scheduler, index_uuid).await;
@@ -1379,7 +1382,7 @@ async fn get_sq_metadata(
 }
 
 async fn assert_rq_rotation_type(dataset: &Dataset, expected: RQRotationType) {
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
     let indices = dataset.load_indices().await.unwrap();
     assert!(!indices.is_empty(), "Expected at least one vector index");
@@ -1785,7 +1788,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         Some(WriteParams {
             // Keep this tiny fixture out of the whole-file read cache so
             // the source-I/O assertion also exercises PQ4 preparation.
-            store_params: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 block_size: Some(64),
                 ..Default::default()
             }),
@@ -1833,18 +1836,14 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .unwrap();
     let session = dataset.session();
     let store = session.spill_store();
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let memory = index
         .prepare_pairwise_partition(0, BATCH_SIZE, 16 * 1024 * 1024, store)
         .await
         .unwrap();
     let memory_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -1854,7 +1853,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         .unwrap();
     let spilled_bytes = dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental()
         .read_bytes;
@@ -1866,11 +1865,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         spilled_bytes < 2 * memory_bytes,
         "spilled preparation read {spilled_bytes} bytes, in-memory {memory_bytes}"
     );
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     let mut seen = HashSet::new();
     for _ in 0..3 {
         for batch_id in 0..NUM_ROWS.div_ceil(BATCH_SIZE) {
@@ -1886,11 +1881,7 @@ async fn test_pairwise_partition_replay_has_no_source_io(#[case] bits: Option<us
         }
     }
     assert_eq!(seen, (0..NUM_ROWS as u64).collect::<HashSet<u64>>());
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_eq!(
         stats.read_iops, 0,
         "replay must not reread the source index"
@@ -2640,6 +2631,29 @@ async fn write_dataset_from_batches_with_max_rows(
         .unwrap()
 }
 
+fn fixed_ivf_pq_params() -> VectorIndexParams {
+    // Fix both models so random training cannot introduce a tie at K.
+    // Each segment's heap can keep a different row at a tied cutoff.
+    let centers = generate_random_array_with_seed::<Float32Type>(
+        TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
+        [7; 32],
+    );
+    let centers = FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
+    let ivf_params =
+        IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers)).unwrap();
+    let codebook = generate_random_array_with_seed::<Float32Type>(
+        TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
+        [8; 32],
+    );
+    let residuals: Float32Array = codebook.unary(|x| x - 0.5);
+    let pq_params = PQBuildParams::with_codebook(
+        TWO_FRAG_NUM_SUBVECTORS,
+        TWO_FRAG_NUM_BITS,
+        Arc::new(residuals),
+    );
+    VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
+}
+
 async fn prepare_global_ivf_pq(
     dataset: &Dataset,
     vector_column: &str,
@@ -2768,18 +2782,11 @@ async fn build_segments_for_fragment_groups(
 async fn build_ivfpq_for_fragment_groups(
     dataset: &mut Dataset,
     fragment_groups: Vec<Vec<u32>>, // each group is a set of fragment ids
-    ivf_params: &IvfBuildParams,
-    pq_params: &PQBuildParams,
+    params: &VectorIndexParams,
     index_name: &str,
 ) {
-    let params = VectorIndexParams::with_ivf_pq_params(
-        DistanceType::L2,
-        ivf_params.clone(),
-        pq_params.clone(),
-    );
-
     let segments =
-        build_segments_for_fragment_groups(dataset, fragment_groups, &params, index_name).await;
+        build_segments_for_fragment_groups(dataset, fragment_groups, params, index_name).await;
     let committed_segments =
         build_distributed_segments(dataset, segments, params.index_type(), index_name).await;
     assert!(!committed_segments.is_empty());
@@ -2901,31 +2908,17 @@ async fn test_ivfpq_recall_performance_on_two_frags_single_vs_split() {
         fragments_split.len()
     );
 
-    let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
+    let params = fixed_ivf_pq_params();
 
     let group_single = vec![
         fragments_single[0].id() as u32,
         fragments_single[1].id() as u32,
     ];
-    build_ivfpq_for_fragment_groups(
-        &mut ds_single,
-        vec![group_single],
-        &ivf_params,
-        &pq_params,
-        INDEX_NAME,
-    )
-    .await;
+    build_ivfpq_for_fragment_groups(&mut ds_single, vec![group_single], &params, INDEX_NAME).await;
 
     let group0 = vec![fragments_split[0].id() as u32];
     let group1 = vec![fragments_split[1].id() as u32];
-    build_ivfpq_for_fragment_groups(
-        &mut ds_split,
-        vec![group0, group1],
-        &ivf_params,
-        &pq_params,
-        INDEX_NAME,
-    )
-    .await;
+    build_ivfpq_for_fragment_groups(&mut ds_split, vec![group0, group1], &params, INDEX_NAME).await;
 
     let stats_single_json = ds_single.index_statistics(INDEX_NAME).await.unwrap();
     let stats_split_json = ds_split.index_statistics(INDEX_NAME).await.unwrap();
@@ -3034,10 +3027,7 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
-        IndexType::IvfPq => {
-            let (ivf_params, pq_params) = prepare_global_ivf_pq(&ds_single, "vector").await;
-            VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
-        }
+        IndexType::IvfPq => fixed_ivf_pq_params(),
         IndexType::IvfSq => {
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_sq_params(
@@ -3092,7 +3082,7 @@ async fn test_distributed_vector_build_commits_multiple_segments_and_preserves_q
         assert!(
             ds_split
                 .table_state
-                .object_store
+                .storage
                 .as_ref()
                 .exists(&segment_index)
                 .await
@@ -3204,30 +3194,7 @@ async fn test_distributed_vector_grouped_build_allows_concurrent_group_execution
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf_params)
         }
-        IndexType::IvfPq => {
-            // Fix both models so random training cannot introduce a tie at K.
-            // Each segment's heap can keep a different row at a tied cutoff.
-            let centers = generate_random_array_with_seed::<Float32Type>(
-                TWO_FRAG_NUM_PARTITIONS * TWO_FRAG_DIM,
-                [7; 32],
-            );
-            let centers =
-                FixedSizeListArray::try_new_from_values(centers, TWO_FRAG_DIM as i32).unwrap();
-            let ivf_params =
-                IvfBuildParams::try_with_centroids(TWO_FRAG_NUM_PARTITIONS, Arc::new(centers))
-                    .unwrap();
-            let codebook = generate_random_array_with_seed::<Float32Type>(
-                TWO_FRAG_DIM * (1 << TWO_FRAG_NUM_BITS),
-                [8; 32],
-            );
-            let residuals: Float32Array = codebook.unary(|x| x - 0.5);
-            let pq_params = PQBuildParams::with_codebook(
-                TWO_FRAG_NUM_SUBVECTORS,
-                TWO_FRAG_NUM_BITS,
-                Arc::new(residuals),
-            );
-            VectorIndexParams::with_ivf_pq_params(DistanceType::L2, ivf_params, pq_params)
-        }
+        IndexType::IvfPq => fixed_ivf_pq_params(),
         IndexType::IvfSq => {
             let ivf_params = prepare_global_ivf(&ds_single, "vector").await;
             VectorIndexParams::with_ivf_sq_params(
@@ -4354,7 +4321,7 @@ async fn test_raw_index_commit_reads_each_segment_of_a_mixed_index(
     if matches!(commit, MixedIndexCommit::AddAfterACommit) {
         dataset.delete("false").await.unwrap();
         let saved = lance_table::io::manifest::read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -4479,14 +4446,14 @@ async fn test_raw_index_commit_reads_cloned_segment_through_its_base() {
     let base_tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
     let own_tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
     let mut cloned = crate::DatasetBuilder::from_uri(&clone_uri)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(own_tracker.clone()),
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![own_tracker.clone()],
             ..Default::default()
         })
         .with_base_store_params(
             &base.path,
-            ObjectStoreParams {
-                object_store_wrapper: Some(base_tracker.clone()),
+            StorageParams {
+                backend_wrappers: vec![base_tracker.clone()],
                 ..Default::default()
             },
         )
@@ -4776,14 +4743,14 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     .await
     .unwrap();
     dataset.load_indices().await.unwrap();
-    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let _ = dataset.table_state.storage.io_stats_incremental();
     let uuids = [flat_uuid, rq_uuid, flat_uuid];
     let expected = vec![IndexType::IvfFlat, IndexType::IvfRq, IndexType::IvfFlat];
     assert_eq!(
         dataset.vector_index_types("vector", &uuids).await.unwrap(),
         expected
     );
-    let cold = dataset.table_state.object_store.io_stats_incremental();
+    let cold = dataset.table_state.storage.io_stats_incremental();
     assert!(!cold.requests.is_empty());
     for uuid in [flat_uuid, rq_uuid] {
         let path = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
@@ -4803,11 +4770,7 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
         expected
     );
     assert_eq!(
-        dataset
-            .table_state
-            .object_store
-            .io_stats_incremental()
-            .read_iops,
+        dataset.table_state.storage.io_stats_incremental().read_iops,
         0
     );
     assert!(dataset.vector_index_types("vector2", &uuids).await.is_err());
@@ -4964,10 +4927,10 @@ async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
         .await
         .unwrap();
     dataset.load_indices().await.unwrap();
-    let _ = dataset.table_state.object_store.io_stats_incremental();
+    let _ = dataset.table_state.storage.io_stats_incremental();
     for (uuid, shape) in &expected {
         assert_eq!(dataset.ivf_partition_shape(uuid).await.unwrap(), *shape);
-        let cold = dataset.table_state.object_store.io_stats_incremental();
+        let cold = dataset.table_state.storage.io_stats_incremental();
         let filename = format!("/{uuid}/{}", lance_index::INDEX_FILE_NAME);
         assert!(!cold.requests.is_empty());
         assert!(
@@ -4977,11 +4940,7 @@ async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
         );
         assert_eq!(dataset.ivf_partition_shape(uuid).await.unwrap(), *shape);
         assert_eq!(
-            dataset
-                .table_state
-                .object_store
-                .io_stats_incremental()
-                .read_iops,
+            dataset.table_state.storage.io_stats_incremental().read_iops,
             0
         );
     }
@@ -5036,7 +4995,7 @@ async fn index_file_version(dataset: &Dataset, segment: &IndexMetadata) -> (u16,
         .unwrap()
         .join(segment.uuid.to_string())
         .join(lance_index::INDEX_FILE_NAME);
-    let reader = dataset.table_state.object_store.open(&path).await.unwrap();
+    let reader = dataset.table_state.storage.open(&path).await.unwrap();
     let footer = lance_io::utils::read_last_block(reader.as_ref())
         .await
         .unwrap();
@@ -5504,7 +5463,7 @@ async fn test_merge_segments_reports_progress() {
 
     let progress = Arc::new(RecordingProgress::default());
     let merged_segment = crate::index::vector::ivf::merge_segments_with_progress(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
         progress.clone(),
@@ -5638,7 +5597,7 @@ async fn test_distributed_ivf_sq_worker_training_respects_fragment_filter() {
         .unwrap();
 
     let scheduler = ScanScheduler::new(
-        Arc::new(dataset.table_state.object_store.as_ref().clone()),
+        Arc::new(dataset.table_state.storage.as_ref().clone()),
         SchedulerConfig::default_for_testing(),
     );
     let sq_meta = get_sq_metadata(&dataset, scheduler, &segment.uuid.to_string()).await;
@@ -5904,13 +5863,14 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     // let recall_requirement = recall_requirement * 0.99;
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
-    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range.clone()).await;
+    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range).await;
 
     let vector_column = "vector";
     dataset
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let indexed_version = dataset.version().version;
 
     let query = vectors.value(0);
     // delete half rows to trigger compact
@@ -5975,11 +5935,9 @@ async fn test_remap_impl<T: ArrowPrimitiveType>(
     );
 
     // delete so that only one row left, to trigger remap and there must be some empty partitions
-    let (mut dataset, _) = generate_test_dataset::<T>(test_uri, range).await;
-    dataset
-        .create_index(&[vector_column], IndexType::Vector, None, &params, true)
-        .await
-        .unwrap();
+    let mut dataset = dataset.checkout_version(indexed_version).await.unwrap();
+    dataset.restore().await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), NUM_ROWS);
     assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
     dataset.delete("id > 0").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
@@ -6019,13 +5977,14 @@ async fn test_delete_all_rows_impl<T: ArrowPrimitiveType>(
 {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
-    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range.clone()).await;
+    let (mut dataset, vectors) = generate_test_dataset::<T>(test_uri, range).await;
 
     let vector_column = "vector";
     dataset
         .create_index(&[vector_column], IndexType::Vector, None, &params, true)
         .await
         .unwrap();
+    let indexed_version = dataset.version().version;
 
     dataset.delete("id >= 0").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
@@ -6047,15 +6006,10 @@ async fn test_delete_all_rows_impl<T: ArrowPrimitiveType>(
     assert_eq!(results.num_rows(), 0);
 
     // compact after delete all rows
-    let test_dir = TempStrDir::default();
-    let test_uri = test_dir.as_str();
-    let (mut dataset, _) = generate_test_dataset::<T>(test_uri, range).await;
-
-    let vector_column = "vector";
-    dataset
-        .create_index(&[vector_column], IndexType::Vector, None, &params, true)
-        .await
-        .unwrap();
+    let mut dataset = dataset.checkout_version(indexed_version).await.unwrap();
+    dataset.restore().await.unwrap();
+    assert_eq!(dataset.count_rows(None).await.unwrap(), NUM_ROWS);
+    assert_eq!(dataset.load_indices().await.unwrap().len(), 1);
 
     dataset.delete("id >= 0").await.unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 0);
@@ -6600,13 +6554,17 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         rq_graph_scoring: Default::default(),
         segment_ef: Default::default(),
     };
+    // Training may change which partition ranks first. The scoring check needs
+    // distinct offsets and a top-k cutoff, so use the nearest eligible partition.
+    let candidate_limit = 5;
     let (partition_ids, centroid_distances) = index.find_partitions(&query).unwrap();
     let partition_position = (0..partition_ids.len())
-        .find(|&position| index.partition_size(partition_ids.value(position) as usize) > 0)
-        .expect("the test index should contain a non-empty partition");
+        .find(|&position| {
+            index.partition_size(partition_ids.value(position) as usize) > candidate_limit
+        })
+        .expect("the test index should contain a partition larger than the candidate limit");
     let partition_id = partition_ids.value(partition_position) as usize;
     let partition_len = index.partition_size(partition_id);
-    assert!(partition_len >= 3);
 
     let partition_batches = index
         .partition_reader(partition_id, false, &NoOpMetricsCollector)
@@ -6633,7 +6591,6 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
         &indices,
         None,
     ));
-    let candidate_limit = partition_len.min(5);
     let partition_search = index
         .search_in_partition_with_candidates(
             partition_id,
@@ -6647,6 +6604,8 @@ async fn test_score_partition_candidates_matches_accurate_native_search(
     assert_eq!(partition_search.batch.num_rows(), candidate_limit);
     assert_eq!(partition_search.candidates.len(), candidate_limit);
     let candidate_row_ids = partition_search.batch[ROW_ID].as_primitive::<UInt64Type>();
+    let unique_candidate_row_ids = candidate_row_ids.values().iter().collect::<HashSet<_>>();
+    assert_eq!(unique_candidate_row_ids.len(), candidate_limit);
     for (position, candidate) in partition_search.candidates.iter().enumerate() {
         assert_eq!(candidate.partition_id as usize, partition_id);
         assert_eq!(
@@ -6858,12 +6817,25 @@ async fn test_build_ivf_rq(
     let ivf_params = IvfBuildParams::new(nlist);
     let rq_params = RQBuildParams::with_rotation_type(5, rotation_type);
     let params = VectorIndexParams::with_ivf_rq_params(distance_type, ivf_params, rq_params);
-    // Boxed for CI clippy `large_futures`: the build-and-search future grew past 16 KiB.
-    Box::pin(test_index(params.clone(), nlist, recall_requirement, None)).await;
-    if distance_type == DistanceType::Cosine {
-        test_index_multivec(params.clone(), nlist, recall_requirement).await;
+    // f64 vectors and remap don't depend on the metric, so only the L2 cases
+    // run them, as in test_create_ivf_hnsw_rq.
+    if distance_type == DistanceType::L2 {
+        // Boxed for CI clippy `large_futures`: the build-and-search future grew past 16 KiB.
+        Box::pin(test_index(params.clone(), nlist, recall_requirement, None)).await;
+        test_remap(params.clone(), nlist, recall_requirement).await;
+    } else {
+        Box::pin(test_index_impl::<Float32Type>(
+            params.clone(),
+            nlist,
+            recall_requirement,
+            0.0..1.0,
+            None,
+        ))
+        .await;
     }
-    test_remap(params.clone(), nlist, recall_requirement).await;
+    if distance_type == DistanceType::Cosine {
+        test_index_multivec(params, nlist, recall_requirement).await;
+    }
 }
 
 #[rstest]
@@ -6893,7 +6865,7 @@ async fn test_build_ivf_rq_multi_bit_persists_split_codes_and_searches(
 
     let indices = dataset.load_indices().await.unwrap();
     assert_eq!(indices.len(), 1);
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let scheduler = ScanScheduler::new(obj_store, SchedulerConfig::default_for_testing());
     let index_uuid = indices[0].uuid.to_string();
     let rq_meta = get_rq_metadata(&dataset, scheduler.clone(), &index_uuid).await;
@@ -7354,7 +7326,7 @@ const HNSW_NEIGHBORS_COL: &str = "__neighbors";
 /// overlap, so a delay is what makes concurrency observable at all.
 #[derive(Debug)]
 struct ConcurrencyProbeStore {
-    target: Arc<dyn object_store::ObjectStore>,
+    target: Arc<dyn lance_io::storage::StorageBackend>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
 }
@@ -7375,38 +7347,38 @@ impl ConcurrencyProbeStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for ConcurrencyProbeStore {
+impl lance_io::storage::StorageBackend for ConcurrencyProbeStore {
     async fn put_opts(
         &self,
-        location: &object_store::path::Path,
-        payload: object_store::PutPayload,
-        opts: object_store::PutOptions,
-    ) -> object_store::Result<object_store::PutResult> {
+        location: &lance_io::storage::Path,
+        payload: lance_io::storage::PutPayload,
+        opts: lance_io::storage::PutOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PutResult> {
         self.target.put_opts(location, payload, opts).await
     }
 
     async fn put_multipart_opts(
         &self,
-        location: &object_store::path::Path,
-        opts: object_store::PutMultipartOptions,
-    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        location: &lance_io::storage::Path,
+        opts: lance_io::storage::PutMultipartOptions,
+    ) -> lance_io::storage::Result<Box<dyn lance_io::storage::MultipartUpload>> {
         self.target.put_multipart_opts(location, opts).await
     }
 
     async fn get_opts(
         &self,
-        location: &object_store::path::Path,
-        options: object_store::GetOptions,
-    ) -> object_store::Result<object_store::GetResult> {
+        location: &lance_io::storage::Path,
+        options: lance_io::storage::GetOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::GetResult> {
         self.enter().await;
         self.target.get_opts(location, options).await
     }
 
     async fn get_ranges(
         &self,
-        location: &object_store::path::Path,
+        location: &lance_io::storage::Path,
         ranges: &[Range<u64>],
-    ) -> object_store::Result<Vec<bytes::Bytes>> {
+    ) -> lance_io::storage::Result<Vec<bytes::Bytes>> {
         self.enter().await;
         self.target.get_ranges(location, ranges).await
     }
@@ -7415,33 +7387,61 @@ impl object_store::ObjectStore for ConcurrencyProbeStore {
         &self,
         locations: futures::stream::BoxStream<
             'static,
-            object_store::Result<object_store::path::Path>,
+            lance_io::storage::Result<lance_io::storage::Path>,
         >,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::Path>>
+    {
         self.target.delete_stream(locations)
     }
 
     fn list(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
         self.target.list(prefix)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&lance_io::storage::Path>,
+        offset: &lance_io::storage::Path,
+    ) -> futures::stream::BoxStream<'static, lance_io::storage::Result<lance_io::storage::ObjectMeta>>
+    {
+        self.target.list_with_offset(prefix, offset)
     }
 
     async fn list_with_delimiter(
         &self,
-        prefix: Option<&object_store::path::Path>,
-    ) -> object_store::Result<object_store::ListResult> {
+        prefix: Option<&lance_io::storage::Path>,
+    ) -> lance_io::storage::Result<lance_io::storage::ListResult> {
         self.target.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: lance_io::storage::PaginatedListOptions,
+    ) -> lance_io::storage::Result<lance_io::storage::PaginatedListResult> {
+        self.target.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(
         &self,
-        from: &object_store::path::Path,
-        to: &object_store::path::Path,
-        opts: object_store::CopyOptions,
-    ) -> object_store::Result<()> {
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::CopyOptions,
+    ) -> lance_io::storage::Result<()> {
         self.target.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &lance_io::storage::Path,
+        to: &lance_io::storage::Path,
+        opts: lance_io::storage::RenameOptions,
+    ) -> lance_io::storage::Result<()> {
+        self.target.rename_opts(from, to, opts).await
     }
 }
 
@@ -7466,12 +7466,18 @@ async fn test_storage_open_fetches_ivf_and_quantizer_buffers_together() {
 
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
-    let mut probed = dataset.table_state.object_store.as_ref().clone();
-    probed.inner = Arc::new(ConcurrencyProbeStore {
-        target: probed.inner.clone(),
-        in_flight: in_flight.clone(),
-        max_in_flight: max_in_flight.clone(),
-    });
+    let mut probed = dataset.table_state.storage.as_ref().clone();
+    let in_flight_clone = in_flight.clone();
+    let max_in_flight_clone = max_in_flight.clone();
+    probed.apply_wrapper(&lance_io::utils::testing::TestBackendWrapper::new(
+        move |target| {
+            Arc::new(ConcurrencyProbeStore {
+                target,
+                in_flight: in_flight_clone.clone(),
+                max_in_flight: max_in_flight_clone.clone(),
+            })
+        },
+    ));
     let probed = Arc::new(probed);
     let scheduler = ScanScheduler::new(probed, SchedulerConfig::default_for_testing());
     let reader = open_rq_aux_reader(&dataset, scheduler, &indices[0].uuid.to_string()).await;
@@ -7670,7 +7676,7 @@ async fn test_hnsw_read_projection_moves_fewer_bytes() {
 
     let row_range = hnsw.ivf.row_range(0);
     assert!(!row_range.is_empty(), "partition 0 should hold rows");
-    let store = dataset.table_state.object_store.as_ref();
+    let store = dataset.table_state.storage.as_ref();
 
     let read_bytes_for = async |projection: lance_file::reader::ReaderProjection| {
         let _ = store.io_stats_incremental();
@@ -8605,7 +8611,7 @@ async fn test_recall<T: ArrowPrimitiveType>(
 async fn rewrite_pq_storage(dataset: &mut Dataset, old_meta: &IndexMetadata) -> Result<()> {
     use crate::dataset::transaction::{Operation, Transaction};
 
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let old_dir = dataset.indices_dir().join(old_meta.uuid.to_string());
     let new_uuid = uuid::Uuid::new_v4();
     let new_dir = dataset.indices_dir().join(new_uuid.to_string());
@@ -8756,7 +8762,7 @@ async fn test_pq_storage_backwards_compat() {
         .unwrap();
     assert_eq!(search_result.num_rows(), 5);
 
-    let obj_store = Arc::new(ObjectStore::local());
+    let obj_store = Arc::new(Storage::local());
     let scheduler = ScanScheduler::new(obj_store.clone(), SchedulerConfig::default_for_testing());
 
     async fn get_pq_metadata(
@@ -9126,7 +9132,8 @@ async fn test_compaction_remaps_second_delta_with_shared_partition_topology() {
     compact_files(
         &mut dataset,
         CompactionOptions {
-            target_rows_per_fragment: 5_000,
+            // Leave out the base fragment, so that only the delta is remapped.
+            target_rows_per_fragment: 4_000,
             ..Default::default()
         },
         None,
@@ -9974,11 +9981,7 @@ async fn test_prewarm_vector_index(
     let before_prewarm = dataset.session().cache_diagnostics();
 
     // Reset IO stats after index creation.
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
 
     // Concurrent requests must leave a complete warm cache for both callers.
     let (first, second) = Box::pin(tokio::time::timeout(
@@ -9989,11 +9992,7 @@ async fn test_prewarm_vector_index(
     .expect("concurrent prewarms deadlocked");
     first.unwrap();
     second.unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert!(
         stats.read_iops > 0,
         "prewarm should have read from disk, but read_iops was 0"
@@ -10022,11 +10021,7 @@ async fn test_prewarm_vector_index(
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -10052,11 +10047,7 @@ async fn test_prewarm_vector_index(
         "prewarm need not reload resident partitions"
     );
     if !scoped {
-        let stats = dataset
-            .table_state
-            .object_store
-            .as_ref()
-            .io_stats_incremental();
+        let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
         assert_io_eq!(stats, read_iops, 0, "second prewarm should not perform IO");
     }
 }
@@ -10102,7 +10093,7 @@ async fn test_prewarm_selected_vector_partitions(#[case] params: VectorIndexPara
         .await
         .unwrap();
     assert_eq!(index.total_partitions(), 4);
-    let store = dataset.object_store(None).await.unwrap();
+    let store = dataset.storage(None).await.unwrap();
     store.io_stats_incremental();
     let before = dataset.session().cache_diagnostics();
 
@@ -10492,7 +10483,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
     let session = Arc::new(crate::session::Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = crate::DatasetBuilder::from_uri(test_uri)
         .with_session(session)
@@ -10517,7 +10508,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
     );
     let query_key = QueryIndexListingKey(DerivedIndexListingKey {
         version: dataset.manifest.version,
-        store_identity: &dataset.table_state.object_store.store_prefix,
+        store_identity: &dataset.table_state.storage.store_prefix,
         e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
     });
     assert!(
@@ -10540,7 +10531,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
     let session = Arc::new(crate::session::Session::with_index_cache_backend(
         backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = crate::DatasetBuilder::from_uri(test_uri)
         .with_session(session)
@@ -10599,11 +10590,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
         "serialized IVF query recall is below threshold: {recall}"
     );
 
-    dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    dataset.table_state.storage.as_ref().io_stats_incremental();
     dataset
         .scan()
         .nearest("vector", &q, 10)
@@ -10615,11 +10602,7 @@ async fn test_prewarm_and_query_with_serializing_backend(
         .try_into_batch()
         .await
         .unwrap();
-    let stats = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let stats = dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(
         stats,
         read_iops,
@@ -11210,103 +11193,9 @@ async fn test_vector_index_keeps_legacy_version_without_stable_row_ids() {
     );
 }
 
-/// A query reads every segment of an index and merges their hits on the stored
-/// identifier alone, so a set that disagrees on the domain is refused by name
-/// rather than silently comparing a row id against a row address.
-#[tokio::test]
-async fn test_vector_search_rejects_mixed_identity_domains() {
-    const ROWS: usize = 256;
-    let dir = TempStrDir::default();
-    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
-    dataset
-        .create_index(
-            &["vector"],
-            IndexType::Vector,
-            None,
-            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
-            false,
-        )
-        .await
-        .unwrap();
-    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
-    let mut mixed = segments.clone();
-    mixed.push(crate::utils::test::as_legacy_row_id_segment(
-        IndexMetadata {
-            uuid: uuid::Uuid::new_v4(),
-            ..segments[0].clone()
-        },
-    ));
-
-    let index = dataset
-        .open_vector_index("vector", &segments[0].uuid, &NoOpMetricsCollector)
-        .await
-        .unwrap();
-    let error = crate::index::vector::LogicalVectorIndex::try_new(
-        "vector_idx".to_string(),
-        "vector".to_string(),
-        mixed
-            .iter()
-            .map(|segment| (segment.clone(), index.clone()))
-            .collect(),
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(
-        error.contains("disagree on the identity domain they store")
-            && error.contains("stores row addresses")
-            && error.contains("stores row ids"),
-        "the error must name both offenders: {error}"
-    );
-    let _ = batch;
-}
-
-/// A filtered vector search consults its prefilter against the addresses the
-/// index stores, so the mask has to be translated out of the row-id domain the
-/// plan builds it in. Without that, a row whose id collides with another row's
-/// address is admitted or excluded in its place.
-#[tokio::test]
-async fn test_filtered_vector_search_matches_the_filter_under_stable_row_ids() {
-    const ROWS: usize = 256;
-    let dir = TempStrDir::default();
-    let (mut dataset, batch) = multi_fragment_stable_row_id_dataset(dir.as_str(), ROWS).await;
-    dataset
-        .create_index(
-            &["vector"],
-            IndexType::Vector,
-            None,
-            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
-            false,
-        )
-        .await
-        .unwrap();
-
-    // Only the last fragment's rows pass, which is exactly where a row id and
-    // a row address are furthest apart.
-    let predicate = format!("id >= {}", ROWS - ROWS / 4);
-    let allowed = row_ids_matching(&dataset, &predicate).await;
-    let mut scan = dataset.scan();
-    scan.nearest("vector", &batch["vector"].as_fixed_size_list().value(0), 16)
-        .unwrap()
-        .filter(&predicate)
-        .unwrap()
-        .prefilter(true)
-        .with_row_id();
-    let results = scan.try_into_batch().await.unwrap();
-    let hits = results[ROW_ID]
-        .as_primitive::<UInt64Type>()
-        .values()
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
-    assert_eq!(hits.len(), 16);
-    assert!(
-        hits.is_subset(&allowed),
-        "the prefilter admitted rows outside {predicate}: {:?}",
-        hits.difference(&allowed).collect::<Vec<_>>()
-    );
-}
-
 mod empty_prefilter_tests;
+mod legacy_part_id_tests;
+mod multivector_filter_tests;
 mod native_fast_cache_tests;
 mod native_prewarm_tests;
 mod native_resident_tests;
@@ -11314,6 +11203,7 @@ mod native_scan_tests;
 mod native_share_tests;
 mod native_storage_tests;
 mod row_address_domain_tests;
+mod row_id_only_reader_tests;
 
 struct BudgetedMetrics(lance_io::read_budget::BudgetReader);
 

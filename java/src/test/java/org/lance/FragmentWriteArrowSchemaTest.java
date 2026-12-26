@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.ipc.LanceScanner;
+import org.lance.operation.Overwrite;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 
@@ -21,8 +22,10 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -239,6 +242,58 @@ public class FragmentWriteArrowSchemaTest {
 
       assertEquals(ids(expected), ids(actual));
       assertEquals(expected.asArrowSchemaWithFieldIds(), actual.asArrowSchemaWithFieldIds());
+    }
+  }
+
+  @Test
+  public void keepsTimestampsWithoutATimezone() {
+    String uri = tempDir.resolve("timestamp-types.lance").toString();
+    List<Field> fields = new ArrayList<>();
+    for (TimeUnit unit : TimeUnit.values()) {
+      fields.add(Field.nullable("naive_" + unit, new ArrowType.Timestamp(unit, null)));
+      fields.add(Field.nullable("utc_" + unit, new ArrowType.Timestamp(unit, "UTC")));
+    }
+    fields.add(
+        new Field(
+            "list",
+            FieldType.nullable(ArrowType.List.INSTANCE),
+            Arrays.asList(
+                Field.nullable("item", new ArrowType.Timestamp(TimeUnit.MICROSECOND, null)))));
+    Schema schema = new Schema(fields);
+
+    try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        Dataset dataset = Dataset.write().allocator(allocator).uri(uri).schema(schema).execute();
+        Transaction transaction = dataset.readTransaction().get()) {
+      assertEquals(schema, dataset.getSchema());
+      assertEquals(schema, dataset.getLanceSchema().asArrowSchema());
+      assertEquals(schema, ((Overwrite) transaction.operation()).schema());
+    }
+  }
+
+  @Test
+  public void writesTimestampsWithTheSchemaOfTheTable() throws Exception {
+    String uri = tempDir.resolve("timestamp-write.lance").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("ts", new ArrowType.Timestamp(TimeUnit.MICROSECOND, null))));
+    try (BufferAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      Schema tableSchema;
+      try (Dataset dataset =
+          Dataset.write().allocator(allocator).uri(uri).schema(schema).execute()) {
+        tableSchema = dataset.getLanceSchema().asArrowSchema();
+      }
+
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(tableSchema, allocator)) {
+        root.allocateNew();
+        ((TimeStampVector) root.getVector("ts")).setSafe(0, 1_000_000L);
+        root.setRowCount(1);
+        commit(uri, Fragment.write().datasetUri(uri).allocator(allocator).data(root).execute());
+      }
+
+      try (Dataset dataset = Dataset.open().uri(uri).build()) {
+        assertEquals(1, dataset.countRows("ts = timestamp '1970-01-01 00:00:01'"));
+      }
     }
   }
 

@@ -15,27 +15,61 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.WriteParams;
+import org.lance.namespace.errors.InvalidInputException;
+import org.lance.namespace.errors.TableBranchAlreadyExistsException;
+import org.lance.namespace.errors.TableBranchNotFoundException;
+import org.lance.namespace.model.AddColumnsEntry;
+import org.lance.namespace.model.AlterColumnsEntry;
+import org.lance.namespace.model.AlterTableAddColumnsRequest;
+import org.lance.namespace.model.AlterTableAlterColumnsRequest;
+import org.lance.namespace.model.BatchCommitTablesRequest;
+import org.lance.namespace.model.BatchCommitTablesResponse;
+import org.lance.namespace.model.BatchCreateTableVersionsRequest;
+import org.lance.namespace.model.BatchCreateTableVersionsResponse;
+import org.lance.namespace.model.BranchContents;
+import org.lance.namespace.model.CommitTableOperation;
+import org.lance.namespace.model.CreateMaterializedViewRequest;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
+import org.lance.namespace.model.CreateTableBranchRequest;
+import org.lance.namespace.model.CreateTableIndexRequest;
 import org.lance.namespace.model.CreateTableRequest;
 import org.lance.namespace.model.CreateTableResponse;
+import org.lance.namespace.model.CreateTableVersionEntry;
+import org.lance.namespace.model.DeclareTableRequest;
+import org.lance.namespace.model.DeleteTableBranchRequest;
 import org.lance.namespace.model.DescribeNamespaceRequest;
 import org.lance.namespace.model.DescribeNamespaceResponse;
+import org.lance.namespace.model.DescribeTableIndexStatsRequest;
+import org.lance.namespace.model.DescribeTableIndexStatsResponse;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.DropNamespaceRequest;
 import org.lance.namespace.model.DropNamespaceResponse;
+import org.lance.namespace.model.DropTableIndexRequest;
+import org.lance.namespace.model.DropTableIndexResponse;
 import org.lance.namespace.model.DropTableRequest;
 import org.lance.namespace.model.DropTableResponse;
+import org.lance.namespace.model.JsonArrowField;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableBranchesRequest;
+import org.lance.namespace.model.ListTableBranchesResponse;
+import org.lance.namespace.model.ListTableIndicesRequest;
+import org.lance.namespace.model.ListTableIndicesResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.ListTablesResponse;
+import org.lance.namespace.model.MaterializedViewUdtfEntry;
 import org.lance.namespace.model.NamespaceExistsRequest;
 import org.lance.namespace.model.RenameTableRequest;
 import org.lance.namespace.model.RenameTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -52,6 +86,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -62,9 +98,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
@@ -376,6 +415,105 @@ public class RestNamespaceTest {
     assertThrows(RuntimeException.class, () -> namespace.tableExists(existsReq));
   }
 
+  @ParameterizedTest
+  @ValueSource(strings = {"dir", "rest"})
+  void testAddAndAlterColumns(String impl) throws Exception {
+    List<String> tableId = Arrays.asList("test_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    // "dir" opens the directory the adapter serves; "rest" goes through HTTP.
+    try (DirectoryNamespace directory = new DirectoryNamespace()) {
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      LanceNamespace client = impl.equals("dir") ? directory : namespace;
+
+      client.alterTableAddColumns(
+          new AlterTableAddColumnsRequest()
+              .id(tableId)
+              .addNewColumnsItem(new AddColumnsEntry().name("doubled").expression("id * 2")));
+      // Each entry leaves the other nullable fields unset, so both states are covered.
+      client.alterTableAlterColumns(
+          new AlterTableAlterColumnsRequest()
+              .id(tableId)
+              .addAlterationsItem(new AlterColumnsEntry().path("name").rename("full_name"))
+              .addAlterationsItem(new AlterColumnsEntry().path("doubled").nullable(false)));
+
+      Map<String, Boolean> nullableByName = new HashMap<>();
+      for (JsonArrowField field :
+          client
+              .describeTable(new DescribeTableRequest().id(tableId).loadDetailedMetadata(true))
+              .getSchema()
+              .getFields()) {
+        nullableByName.put(field.getName(), field.getNullable());
+      }
+      assertEquals(
+          Map.of("id", true, "full_name", true, "age", true, "doubled", false), nullableByName);
+    }
+  }
+
+  @Test
+  void testCreateMaterializedViewNullableFields() throws Exception {
+    // No Lance backend implements materialized views, so a stub server answers the request.
+    byte[] answer = "{\"version\":1,\"job_id\":\"job-1\"}".getBytes(StandardCharsets.UTF_8);
+    List<JsonNode> received = new CopyOnWriteArrayList<>();
+    ObjectMapper mapper = new ObjectMapper();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/materialized_view/",
+        exchange -> {
+          try {
+            received.add(mapper.readTree(exchange.getRequestBody()));
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, answer.length);
+            exchange.getResponseBody().write(answer);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+
+    CreateMaterializedViewRequest request =
+        new CreateMaterializedViewRequest()
+            .id(Arrays.asList("view"))
+            .kind(CreateMaterializedViewRequest.KindEnum.QUERY)
+            .sourceQuery("query")
+            .outputSchema("schema")
+            .autoRefresh(true);
+    try (RestNamespace client = new RestNamespace();
+        DirectoryNamespace directory = new DirectoryNamespace()) {
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      assertEquals("job-1", client.createMaterializedView(request).getJobId());
+      assertFalse(received.get(0).has("udtf_spec"));
+      assertTrue(received.get(0).get("auto_refresh").asBoolean());
+
+      // A set value, an explicit null and an unset field must stay distinct on the wire.
+      client.createMaterializedView(
+          request
+              .kind(CreateMaterializedViewRequest.KindEnum.UDTF)
+              .udtfSpec(
+                  new MaterializedViewUdtfEntry()
+                      .kind(MaterializedViewUdtfEntry.KindEnum.UDTF)
+                      .udtf("udtf")
+                      .udtfSha("sha")
+                      .udtfName("name")
+                      .udtfVersion("1")
+                      .partitionBy("region")
+                      .manifest(null)));
+      JsonNode spec = received.get(1).get("udtf_spec");
+      assertEquals("region", spec.get("partition_by").asText());
+      assertTrue(spec.get("manifest").isNull());
+      assertFalse(spec.has("num_cpus"));
+
+      // The directory backend has no materialized views, but the request must still parse.
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      RuntimeException e =
+          assertThrows(RuntimeException.class, () -> directory.createMaterializedView(request));
+      assertTrue(e.getMessage().contains("create_materialized_view not implemented"));
+    } finally {
+      server.stop(0);
+    }
+  }
+
   @Test
   void testRenameTable() throws Exception {
     // Create parent namespace
@@ -408,6 +546,142 @@ public class RestNamespaceTest {
     TableExistsRequest existsReq =
         new TableExistsRequest().id(Arrays.asList("workspace", "test_table_renamed"));
     assertDoesNotThrow(() -> namespace.tableExists(existsReq));
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"dir", "rest"})
+  void testTableBranchOperations(String impl) throws Exception {
+    List<String> tableId = Arrays.asList("test_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+
+    // "dir" opens the directory the adapter serves; "rest" goes through HTTP.
+    try (DirectoryNamespace directory = new DirectoryNamespace()) {
+      directory.initialize(Map.of("root", tempDir.toString()), allocator);
+      LanceNamespace client = impl.equals("dir") ? directory : namespace;
+
+      client.createTableBranch(
+          new CreateTableBranchRequest().id(tableId).name("dev").fromVersion(1L));
+      client.createTableBranch(
+          new CreateTableBranchRequest().id(tableId).name("child").fromBranch("dev"));
+
+      Map<String, BranchContents> branches =
+          client.listTableBranches(new ListTableBranchesRequest().id(tableId)).getBranches();
+      assertEquals(Set.of("dev", "child"), branches.keySet());
+      assertNull(branches.get("dev").getParentBranch());
+      assertEquals(Long.valueOf(1), branches.get("dev").getParentVersion());
+      assertEquals("dev", branches.get("child").getParentBranch());
+
+      ListTableBranchesResponse firstPage =
+          client.listTableBranches(new ListTableBranchesRequest().id(tableId).limit(1));
+      assertEquals(1, firstPage.getBranches().size());
+      assertNotNull(firstPage.getPageToken());
+      ListTableBranchesResponse secondPage =
+          client.listTableBranches(
+              new ListTableBranchesRequest()
+                  .id(tableId)
+                  .limit(1)
+                  .pageToken(firstPage.getPageToken()));
+      Set<String> paged = new HashSet<>(firstPage.getBranches().keySet());
+      paged.addAll(secondPage.getBranches().keySet());
+      assertEquals(branches.keySet(), paged);
+      assertNull(secondPage.getPageToken());
+
+      assertThrows(
+          TableBranchAlreadyExistsException.class,
+          () -> client.createTableBranch(new CreateTableBranchRequest().id(tableId).name("dev")));
+      assertThrows(
+          InvalidInputException.class,
+          () ->
+              client.createTableBranch(
+                  new CreateTableBranchRequest().id(tableId).name("orphan").fromBranch("missing")));
+
+      DeleteTableBranchRequest deleteChild =
+          new DeleteTableBranchRequest().id(tableId).name("child");
+      client.deleteTableBranch(deleteChild);
+      assertEquals(
+          Set.of("dev"),
+          client
+              .listTableBranches(new ListTableBranchesRequest().id(tableId))
+              .getBranches()
+              .keySet());
+      assertThrows(TableBranchNotFoundException.class, () -> client.deleteTableBranch(deleteChild));
+    }
+  }
+
+  @Test
+  void testBatchOperationsReachTheServer() throws Exception {
+    // No Lance backend implements the batch operations, so a stub server answers them.
+    Map<String, String> answers =
+        Map.of(
+            "/v1/table/version/batch-create",
+            "{\"transaction_id\":\"txn-1\","
+                + "\"versions\":[{\"version\":2,\"manifest_path\":\"final\"}]}",
+            "/v1/table/batch-commit",
+            "{\"transaction_id\":\"txn-2\","
+                + "\"results\":[{\"declare_table\":{\"location\":\"loc\"}}]}");
+    Map<String, JsonNode> requests = new ConcurrentHashMap<>();
+    ObjectMapper mapper = new ObjectMapper();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/",
+        exchange -> {
+          try {
+            String path = exchange.getRequestURI().getPath();
+            requests.put(path, mapper.readTree(exchange.getRequestBody()));
+            byte[] answer = answers.getOrDefault(path, "{}").getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, answer.length);
+            exchange.getResponseBody().write(answer);
+          } finally {
+            exchange.close();
+          }
+        });
+    server.start();
+    try (RestNamespace client = new RestNamespace()) {
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      List<String> tableId = Arrays.asList("workspace", "test_table");
+
+      BatchCreateTableVersionsResponse created =
+          client.batchCreateTableVersions(
+              new BatchCreateTableVersionsRequest()
+                  .addEntriesItem(
+                      new CreateTableVersionEntry()
+                          .id(tableId)
+                          .version(2L)
+                          .manifestPath("staged")));
+      assertEquals("txn-1", created.getTransactionId());
+      assertEquals("final", created.getVersions().get(0).getManifestPath());
+      JsonNode entry = requests.get("/v1/table/version/batch-create").get("entries").get(0);
+      assertEquals("test_table", entry.get("id").get(1).asText());
+      assertEquals(2, entry.get("version").asLong());
+      assertEquals("staged", entry.get("manifest_path").asText());
+
+      BatchCommitTablesResponse committed =
+          client.batchCommitTables(
+              new BatchCommitTablesRequest()
+                  .addOperationsItem(
+                      new CommitTableOperation()
+                          .declareTable(new DeclareTableRequest().id(tableId))));
+      assertEquals("txn-2", committed.getTransactionId());
+      assertEquals("loc", committed.getResults().get(0).getDeclareTable().getLocation());
+      JsonNode operation = requests.get("/v1/table/batch-commit").get("operations").get(0);
+      assertEquals("test_table", operation.get("declare_table").get("id").get(1).asText());
+    } finally {
+      server.stop(0);
+    }
+
+    // An adapter whose backend lacks the operation reports the typed unsupported error.
+    org.lance.namespace.errors.UnsupportedOperationException unsupported =
+        assertThrows(
+            org.lance.namespace.errors.UnsupportedOperationException.class,
+            () ->
+                namespace.batchCommitTables(
+                    new BatchCommitTablesRequest().operations(new ArrayList<>())));
+    // The message comes from the server, so the request left the client.
+    assertTrue(
+        unsupported.getMessage().contains("batch_commit_tables not implemented"),
+        unsupported.getMessage());
   }
 
   @Test
@@ -616,5 +890,121 @@ public class RestNamespaceTest {
     // Outside the callback the namespace closes normally.
     client.close();
     assertThrows(IllegalStateException.class, client::namespaceId);
+  }
+
+  @Test
+  void testDescribeAndDropTableIndexForwardIndexNameWithoutMutation() throws Exception {
+    List<String> tableId = Arrays.asList("index_param_table");
+    namespace.createTable(new CreateTableRequest().id(tableId), createTestTableData());
+    namespace.createTableIndex(
+        new CreateTableIndexRequest().id(tableId).column("id").indexType("BTREE").name("idx_a"));
+    namespace.createTableIndex(
+        new CreateTableIndexRequest().id(tableId).column("age").indexType("BITMAP").name("idx_b"));
+
+    // Explicit indexName populates missing request.indexName without mutating the request.
+    DescribeTableIndexStatsRequest nullNameStatsReq =
+        new DescribeTableIndexStatsRequest().id(tableId);
+    DescribeTableIndexStatsResponse statsA =
+        namespace.describeTableIndexStats(nullNameStatsReq, "idx_a");
+    assertNotNull(statsA);
+    assertEquals(Long.valueOf(3L), statsA.getNumIndexedRows());
+    assertNull(nullNameStatsReq.getIndexName());
+
+    DescribeTableIndexStatsResponse statsB =
+        namespace.describeTableIndexStats(nullNameStatsReq, "idx_b");
+    assertNotNull(statsB);
+    assertEquals(Long.valueOf(3L), statsB.getNumIndexedRows());
+    assertNotEquals(statsA.getIndexType(), statsB.getIndexType());
+    assertNull(nullNameStatsReq.getIndexName());
+
+    // Explicit indexName overrides a differing request.indexName without mutating the request.
+    DescribeTableIndexStatsRequest statsReqWithIdxA =
+        new DescribeTableIndexStatsRequest().id(tableId).indexName("idx_a");
+    DescribeTableIndexStatsResponse overriddenStats =
+        namespace.describeTableIndexStats(statsReqWithIdxA, "idx_b");
+    assertEquals(statsB.getIndexType(), overriddenStats.getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Matching indexName succeeds and leaves request unchanged.
+    DescribeTableIndexStatsResponse matchingStats =
+        namespace.describeTableIndexStats(statsReqWithIdxA, "idx_a");
+    assertEquals(statsA.getIndexType(), matchingStats.getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Null or empty indexName falls back to request.indexName.
+    assertEquals(
+        statsA.getIndexType(),
+        namespace.describeTableIndexStats(statsReqWithIdxA, null).getIndexType());
+    assertEquals(
+        statsA.getIndexType(),
+        namespace.describeTableIndexStats(statsReqWithIdxA, "").getIndexType());
+    assertEquals("idx_a", statsReqWithIdxA.getIndexName());
+
+    // Explicit indexName on dropTableIndex targets idx_b, leaving idx_a intact and request clean.
+    DropTableIndexRequest dropReqWithIdxA =
+        new DropTableIndexRequest().id(tableId).indexName("idx_a");
+    DropTableIndexResponse dropBResp = namespace.dropTableIndex(dropReqWithIdxA, "idx_b");
+    assertNotNull(dropBResp);
+    assertEquals("idx_a", dropReqWithIdxA.getIndexName());
+
+    ListTableIndicesResponse afterDropB =
+        namespace.listTableIndices(new ListTableIndicesRequest().id(tableId));
+    assertEquals(1, afterDropB.getIndexes().size());
+    assertEquals("idx_a", afterDropB.getIndexes().get(0).getIndexName());
+
+    // Explicit indexName on dropTableIndex with null request.indexName drops idx_a.
+    DropTableIndexRequest nullNameDropReq = new DropTableIndexRequest().id(tableId);
+    assertNotNull(namespace.dropTableIndex(nullNameDropReq, "idx_a"));
+    assertNull(nullNameDropReq.getIndexName());
+
+    ListTableIndicesResponse afterDropA =
+        namespace.listTableIndices(new ListTableIndicesRequest().id(tableId));
+    assertEquals(0, afterDropA.getIndexes().size());
+  }
+
+  @Test
+  void testWriteDatasetBuilderEmptySchemaManagedVersioning(@TempDir Path managedDir)
+      throws Exception {
+    Map<String, String> backendConfig = new HashMap<>();
+    backendConfig.put("root", managedDir.toString());
+    backendConfig.put("table_version_tracking_enabled", "true");
+    backendConfig.put("manifest_enabled", "true");
+    backendConfig.put("ops_metrics_enabled", "true");
+
+    List<String> tableId = Arrays.asList("empty_rest_managed");
+    Schema schema = new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    try (RestAdapter managedAdapter = new RestAdapter("dir", backendConfig, "127.0.0.1", 0)) {
+      managedAdapter.start();
+      Map<String, String> clientConfig = new HashMap<>();
+      clientConfig.put("uri", "http://127.0.0.1:" + managedAdapter.getPort());
+      try (RestNamespace restNs = new RestNamespace()) {
+        restNs.initialize(clientConfig, allocator);
+
+        try (Dataset created =
+            Dataset.write()
+                .schema(schema)
+                .namespaceClient(restNs)
+                .tableId(tableId)
+                .mode(WriteParams.WriteMode.CREATE)
+                .execute()) {
+          assertEquals(1, created.version());
+          assertEquals(0, created.countRows());
+          assertEquals(schema, created.getSchema());
+        }
+
+        ListTableVersionsResponse versions =
+            restNs.listTableVersions(new ListTableVersionsRequest().id(tableId));
+        assertTrue(
+            versions.getVersions().stream().anyMatch(v -> Long.valueOf(1L).equals(v.getVersion())),
+            "Expected version 1 in listTableVersions after REST schema-only CREATE");
+
+        try (Dataset reopened = Dataset.open().namespaceClient(restNs).tableId(tableId).build()) {
+          assertEquals(1, reopened.version());
+          assertEquals(0, reopened.countRows());
+          assertEquals(schema, reopened.getSchema());
+        }
+      }
+    }
   }
 }

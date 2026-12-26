@@ -7,7 +7,7 @@ use futures::stream;
 use lance_core::ROW_ADDR;
 use lance_core::cache::{LanceCache, QuickCacheBackend};
 use lance_core::utils::tempfile::TempObjDir;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 
 use crate::metrics::{LocalMetricsCollector, NoOpMetricsCollector};
 use crate::prefilter::NoFilter;
@@ -171,16 +171,18 @@ async fn write_test_metadata(
 /// for the lazily iterated group.
 fn with_eager_same_position_union(index: &InvertedIndex) -> Arc<InvertedIndex> {
     let mut eager = index.clone();
-    eager.partitions = index
-        .partitions
-        .iter()
-        .map(|partition| {
-            Arc::new(InvertedPartition {
-                is_same_position_union_eager: true,
-                ..partition.as_ref().clone()
+    eager.partitions = Arc::new(
+        index
+            .partitions
+            .iter()
+            .map(|partition| {
+                Arc::new(InvertedPartition {
+                    is_same_position_union_eager: true,
+                    ..partition.as_ref().clone()
+                })
             })
-        })
-        .collect();
+            .collect(),
+    );
     Arc::new(eager)
 }
 

@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Dict, Literal, Union
 
+import pyarrow as pa
+
+from ..types import _rebase_nested_structs, _rebase_reader
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    import pyarrow as pa
 
 
 class SqlQuery:
@@ -90,6 +92,8 @@ class SqlQueryBuilder:
                 "SELECT * FROM dataset WHERE name = $name"
             ).parameters({"name": "O'Reilly"}).build()
         """
+        if isinstance(parameters, pa.RecordBatch):
+            parameters = _rebase_nested_structs(parameters)
         self._builder = self._builder.parameters(parameters)
         return self
 
@@ -187,6 +191,12 @@ class SqlQueryBuilder:
                 .to_batch_records()
             )
         """
+        if isinstance(data, pa.RecordBatch):
+            data = pa.RecordBatchReader.from_batches(data.schema, [data])
+        elif isinstance(data, pa.Table):
+            data = data.to_reader()
+        if isinstance(data, pa.RecordBatchReader):
+            data = _rebase_reader(data)
         self._builder = self._builder.register_arrow(name, data)
         return self
 

@@ -868,6 +868,7 @@ fn direct_bitpacking_matches_generic_across_chunks(#[case] has_large_chunk: bool
             instruction(1, 1, 0, 1),
         ],
         has_large_chunk,
+        variable_plan: Default::default(),
     };
     CHUNK_PARSES.set(0);
     let direct = Box::new(make_task(Arc::new(InlineBitpacking::new(32))))
@@ -992,6 +993,7 @@ fn direct_bitpacking_supports_sparse_nullable_and_dictionary() {
             inst(1, 300, 299, 1),
         ],
         has_large_chunk: false,
+        variable_plan: Default::default(),
     };
 
     CHUNK_PARSES.set(0);

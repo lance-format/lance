@@ -18,11 +18,11 @@ use futures::{Stream, StreamExt};
 
 use crate::dataset::Dataset;
 use crate::session::caches::DSMetadataCache;
-use lance_core::cache::{CacheKey, LanceCache};
+use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::deepsize::DeepSizeOf;
 
 // A shared manifest also covers older snapshots without a transaction UUID.
-pub(super) fn same_snapshot(source: &Dataset, target: &Dataset) -> bool {
+pub fn same_snapshot(source: &Dataset, target: &Dataset) -> bool {
     std::ptr::eq(source.manifest(), target.manifest())
         || source
             .snapshot_identity()
@@ -80,6 +80,40 @@ pub struct MeasuredWidthKey<'a> {
     pub layout: &'a DataType,
 }
 
+fn write_layout_key(layout: &DataType, builder: &mut KeyBuilder) {
+    match layout {
+        DataType::Null => builder.write_variant(0),
+        DataType::Boolean => builder.write_variant(1),
+        DataType::Int8 => builder.write_variant(2),
+        DataType::Int16 => builder.write_variant(3),
+        DataType::Int32 => builder.write_variant(4),
+        DataType::Int64 => builder.write_variant(5),
+        DataType::UInt8 => builder.write_variant(6),
+        DataType::UInt16 => builder.write_variant(7),
+        DataType::UInt32 => builder.write_variant(8),
+        DataType::UInt64 => builder.write_variant(9),
+        DataType::Float16 => builder.write_variant(10),
+        DataType::Float32 => builder.write_variant(11),
+        DataType::Float64 => builder.write_variant(12),
+        DataType::Utf8 => builder.write_variant(13),
+        DataType::LargeUtf8 => builder.write_variant(14),
+        DataType::Utf8View => builder.write_variant(15),
+        DataType::Binary => builder.write_variant(16),
+        DataType::LargeBinary => builder.write_variant(17),
+        DataType::BinaryView => builder.write_variant(18),
+        DataType::FixedSizeBinary(len) => {
+            builder.write_variant(19);
+            builder.write_i32(*len);
+        }
+        DataType::Date32 => builder.write_variant(20),
+        DataType::Date64 => builder.write_variant(21),
+        _ => {
+            builder.write_variant(255);
+            builder.write_str(&format!("{layout:?}"));
+        }
+    }
+}
+
 impl CacheKey for MeasuredWidthKey<'_> {
     type ValueType = MeasuredWidth;
 
@@ -94,6 +128,23 @@ impl CacheKey for MeasuredWidthKey<'_> {
     fn type_name() -> &'static str {
         "MeasuredWidth"
     }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.io.column-width.measured-width-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u64(self.version);
+        builder.write_str(self.generation);
+        builder.write_str(self.column);
+        write_layout_key(self.layout, builder);
+    }
+}
+
+#[derive(Clone, Debug)]
+enum WidthEntry {
+    Single(DataType, f64),
+    Multiple(Vec<(DataType, f64)>),
 }
 
 /// Widths already measured for the top-level columns a node reports on.
@@ -101,34 +152,62 @@ impl CacheKey for MeasuredWidthKey<'_> {
 /// Resolved once when the node is built, since `partition_statistics` is sync.
 /// Empty on a cold cache, which leaves every column to what its schema fixes.
 #[derive(Clone, Debug, Default)]
-pub struct MeasuredWidths(HashMap<String, f64>);
-
-/// Identifies a column by name and Arrow layout, which together are what a
-/// measured width describes.
-fn identity(field: &arrow_schema::Field) -> String {
-    format!("{}|{:?}", field.name(), field.data_type())
-}
+pub struct MeasuredWidths(HashMap<String, WidthEntry>);
 
 impl MeasuredWidths {
     /// The width measured for `field`, if one has been for this exact layout.
     pub fn get(&self, field: &arrow_schema::Field) -> Option<f64> {
-        self.0.get(&identity(field)).copied()
+        match self.0.get(field.name().as_str())? {
+            WidthEntry::Single(layout, width) => (layout == field.data_type()).then_some(*width),
+            WidthEntry::Multiple(entries) => entries
+                .iter()
+                .find(|(layout, _)| layout == field.data_type())
+                .map(|(_, width)| *width),
+        }
     }
 
     /// True when nothing has been measured, so every column falls back.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    fn insert(&mut self, field: &arrow_schema::Field, width: f64) {
+        let layout = field.data_type();
+        if let Some(entry) = self.0.get_mut(field.name().as_str()) {
+            match entry {
+                WidthEntry::Single(existing_layout, existing_width) => {
+                    if existing_layout == layout {
+                        *existing_width = width;
+                    } else {
+                        let prev = (existing_layout.clone(), *existing_width);
+                        *entry = WidthEntry::Multiple(vec![prev, (layout.clone(), width)]);
+                    }
+                }
+                WidthEntry::Multiple(entries) => {
+                    if let Some((_, existing_width)) = entries.iter_mut().find(|(l, _)| l == layout)
+                    {
+                        *existing_width = width;
+                    } else {
+                        entries.push((layout.clone(), width));
+                    }
+                }
+            }
+        } else {
+            self.0.insert(
+                field.name().clone(),
+                WidthEntry::Single(layout.clone(), width),
+            );
+        }
+    }
 }
 
 impl FromIterator<(arrow_schema::Field, f64)> for MeasuredWidths {
     fn from_iter<I: IntoIterator<Item = (arrow_schema::Field, f64)>>(widths: I) -> Self {
-        Self(
-            widths
-                .into_iter()
-                .map(|(field, width)| (identity(&field), width))
-                .collect(),
-        )
+        let mut result = Self::default();
+        for (field, width) in widths {
+            result.insert(&field, width);
+        }
+        result
     }
 }
 
@@ -237,7 +316,7 @@ pub async fn resolve<'a>(
     let Some(generation) = generation else {
         return MeasuredWidths::default();
     };
-    let mut widths = HashMap::new();
+    let mut widths = MeasuredWidths::default();
     for field in fields {
         let key = MeasuredWidthKey {
             generation,
@@ -246,10 +325,10 @@ pub async fn resolve<'a>(
             layout: field.data_type(),
         };
         if let Some(measured) = cache.get_with_key(&key).await {
-            widths.insert(identity(field), measured.0);
+            widths.insert(field, measured.0);
         }
     }
-    MeasuredWidths(widths)
+    widths
 }
 
 #[cfg(test)]
@@ -516,5 +595,18 @@ mod tests {
         let mut empty = ColumnBytes::default();
         empty.observe(4096, 0);
         assert_eq!(empty.bytes_per_row(), None);
+    }
+
+    #[test]
+    fn measured_widths_distinguishes_multiple_layouts_for_same_column_name() {
+        let f_utf8 = arrow_schema::Field::new("col", DataType::Utf8, true);
+        let f_bin = arrow_schema::Field::new("col", DataType::LargeBinary, true);
+        let f_int = arrow_schema::Field::new("col", DataType::Int64, true);
+        let widths: MeasuredWidths = [(f_utf8.clone(), 42.0), (f_bin.clone(), 1024.0)]
+            .into_iter()
+            .collect();
+        assert_eq!(widths.get(&f_utf8), Some(42.0));
+        assert_eq!(widths.get(&f_bin), Some(1024.0));
+        assert_eq!(widths.get(&f_int), None);
     }
 }

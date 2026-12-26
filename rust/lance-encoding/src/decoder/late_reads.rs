@@ -12,7 +12,10 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use lance_core::Result;
 
-use super::{BatchShared, BatchState, IO_REQUEST_BATCH_BYTES, PendingRead, RequestBatch};
+use super::{
+    BatchDecodeReservation, BatchShared, BatchState, IO_REQUEST_BATCH_BYTES, PendingRead,
+    RequestBatch,
+};
 use crate::EncodingsIo;
 
 /// Bounds the late reads that a 2.0 run, with its nested list batches, has sent
@@ -125,6 +128,34 @@ impl Drop for LateReadGuard {
 }
 
 impl EncodingsIo for LateReadGuard {
+    fn has_payload_read_budget(&self) -> bool {
+        self.batch.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.batch.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.batch.max_iop_size()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.batch.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.batch.with_decode_budget(bytes)
+    }
+
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.batch.reserve_payload_workspace(bytes)
+    }
+
+    fn reserve_decode_batch(&self, inputs: usize) -> Result<BatchDecodeReservation> {
+        self.batch.reserve_decode_batch(inputs)
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.batch.scoped_io_stats()
     }
@@ -135,6 +166,44 @@ impl EncodingsIo for LateReadGuard {
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
         self.batch.submit_request(ranges, priority)
+    }
+
+    fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_bypass_backpressure()
+    }
+
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_io_stats(stats)
+    }
+
+    fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_coalesce_gap(gap)
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_request_planner(planner)
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.batch.with_cloud_burst_coalescing()
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.batch.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.batch.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.batch.coalesce_gap()
     }
 }
 
@@ -189,10 +258,14 @@ impl BatchShared {
         // scheduler's dispatch.
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                let batch = self.clone();
+                // Each pending read owns the batch. If the decoder drains it
+                // during the yield, don't keep its I/O and memory reservation alive.
+                let batch = Arc::downgrade(self);
                 runtime.spawn(async move {
                     tokio::task::yield_now().await;
-                    batch.flush_late();
+                    if let Some(batch) = batch.upgrade() {
+                        batch.flush_late();
+                    }
                 });
             }
             // Off a Tokio runtime there is nothing to spawn the yield on, so
@@ -307,6 +380,34 @@ impl RequestBatch {
 struct NestedSteps(RequestBatch);
 
 impl EncodingsIo for NestedSteps {
+    fn has_payload_read_budget(&self) -> bool {
+        self.0.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.0.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.0.max_iop_size()
+    }
+
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.0.decode_reservation()
+    }
+
+    fn with_decode_budget(&self, bytes: u64) -> Result<Option<Arc<dyn EncodingsIo>>> {
+        self.0.with_decode_budget(bytes)
+    }
+
+    fn reserve_payload_workspace(&self, bytes: u64) -> Result<Option<Arc<dyn Send + Sync>>> {
+        self.0.reserve_payload_workspace(bytes)
+    }
+
+    fn reserve_decode_batch(&self, inputs: usize) -> Result<BatchDecodeReservation> {
+        self.0.reserve_decode_batch(inputs)
+    }
+
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
         self.0.scoped_io_stats()
     }
@@ -317,6 +418,44 @@ impl EncodingsIo for NestedSteps {
         priority: u64,
     ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
         self.0.queue(ranges, priority, true)
+    }
+
+    fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_bypass_backpressure()
+    }
+
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_io_stats(stats)
+    }
+
+    fn with_coalesce_gap(&self, gap: u64) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_coalesce_gap(gap)
+    }
+
+    fn with_request_planner(
+        &self,
+        planner: Arc<lance_core::utils::request_planner::RequestPlanner>,
+    ) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_request_planner(planner)
+    }
+
+    fn with_cloud_burst_coalescing(&self) -> Option<Arc<dyn EncodingsIo>> {
+        self.0.with_cloud_burst_coalescing()
+    }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.0.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.0.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.0.coalesce_gap()
     }
 }
 
@@ -439,6 +578,30 @@ mod tests {
         for (read, start) in [(early, 100_u64), (late, 300), (first, 500), (second, 700)] {
             assert_eq!(read.await.unwrap()[0].as_ref(), &start.to_le_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn queued_flush_does_not_keep_a_drained_batch_alive() {
+        let io = Arc::new(RecordingIo::default());
+        let weak_io = Arc::downgrade(&io);
+        let batch = Arc::new(RequestBatch::new(io));
+        let guard = batch.late_read_guard();
+        batch.finish_scheduling();
+        let mut read = guard.submit_request(vec![100..108], 1);
+        drop(guard);
+        drop(batch);
+
+        // Drive the decoder past its yield before the background flush can run.
+        assert!(futures::poll!(&mut read).is_pending());
+        let bytes = read
+            .now_or_never()
+            .expect("the decoder should submit the read itself")
+            .unwrap();
+        assert_eq!(bytes[0].as_ref(), &100_u64.to_le_bytes());
+        assert!(
+            weak_io.upgrade().is_none(),
+            "the queued flush retained the I/O"
+        );
     }
 
     #[tokio::test]

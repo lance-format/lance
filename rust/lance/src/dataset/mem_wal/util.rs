@@ -3,10 +3,11 @@
 
 //! Utility functions for MemWAL operations.
 
-use lance_io::object_store::ObjectStoreParams;
-use object_store::path::Path;
+use lance_io::storage::Path;
+use lance_io::storage::StorageParams;
 use uuid::Uuid;
 
+pub(crate) use lance_table::system_index::mem_wal::generate_mem_wal_dir_id;
 pub use lance_table::system_index::mem_wal::mem_wal_dir_name;
 
 // ============================================================================
@@ -135,33 +136,8 @@ pub fn parse_bit_reversed_filename(filename: &str) -> Option<u64> {
 
 /// Adapt the store params a base dataset was opened with for use on a URI
 /// *derived* from it (an SSTable under `_mem_wal/`).
-///
-/// The deprecated `object_store` binding pins a store to one location: given
-/// `Some((store, url))`, both `ObjectStore::from_uri_and_params` and
-/// `DatasetBuilder::build_object_store` take the path from `url` and ignore the
-/// URI they were asked to open. Carried onto a generation URI it would silently
-/// redirect the open — and, on the flush path, the write — at the base table
-/// itself. Drop it so the generation URI resolves its own store; everything
-/// else (storage options, wrapper, credentials, block size) still carries over.
-///
-/// Only the base's *own* URI may reuse the params verbatim.
-pub(crate) fn derived_store_params(params: &ObjectStoreParams) -> ObjectStoreParams {
-    #[allow(deprecated)]
-    ObjectStoreParams {
-        object_store: None,
-        ..params.clone()
-    }
-}
-
-/// Mint a random 8-hex-character `dir_id`; callers re-mint on collision.
-pub(crate) fn generate_mem_wal_dir_id(base_uri: &str) -> String {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-
-    let random: u64 = rand::random();
-    let mut hasher = DefaultHasher::new();
-    random.hash(&mut hasher);
-    base_uri.hash(&mut hasher);
-    format!("{:08x}", hasher.finish() as u32)
+pub(crate) fn derived_store_params(params: &StorageParams) -> StorageParams {
+    params.clone()
 }
 
 /// Path to the MemWAL root directory.
@@ -190,6 +166,30 @@ pub fn shard_wal_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
 /// Returns: `{base_path}/{mem_wal_dir}/{shard_id}/manifest/`
 pub fn shard_manifest_path(base_path: &Path, dir_id: &str, shard_id: &Uuid) -> Path {
     shard_base_path(base_path, dir_id, shard_id).join("manifest")
+}
+
+/// Registered `base_paths` ID used by MemWAL SSTables for the base table's
+/// managed Blob v2 root (`{base_uri}`).
+///
+/// Managed Blob v2 payloads written by MemWAL live directly under
+/// `{base_path}/_blobs/` so SSTable→base compaction can adopt them without
+/// copying payload bytes and standard `cleanup_old_versions` GC owns their
+/// lifecycle. Distinct from `PRIMARY_BASE_ID` (0), which identifies the
+/// SSTable's own root.
+pub const MEM_WAL_BLOB_BASE_ID: u32 = 1;
+
+/// Base table URI suitable for registering as a MemWAL SSTable's
+/// [`MEM_WAL_BLOB_BASE_ID`] base path.
+///
+/// Strips any query string (e.g. external manifest parameters) and trailing
+/// slashes from `base_uri`.
+pub(crate) fn base_blobs_uri(base_uri: &str) -> String {
+    base_uri
+        .split('?')
+        .next()
+        .unwrap_or(base_uri)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// Path to an SSTable directory.
@@ -342,6 +342,15 @@ mod tests {
             "my/dataset/_mem_wal/550e8400-e29b-41d4-a716-446655440000/a1b2c3d4_gen_5"
         );
 
+        assert_eq!(
+            base_blobs_uri("s3://bucket/my/dataset/"),
+            "s3://bucket/my/dataset"
+        );
+        assert_eq!(
+            base_blobs_uri("s3+ddb://bucket/my/dataset/?ddbTableName=meta"),
+            "s3+ddb://bucket/my/dataset"
+        );
+
         // Test with empty base path
         let empty_base = Path::from("");
         assert_eq!(
@@ -423,19 +432,13 @@ mod tests {
         assert_eq!(handle.await.unwrap(), None);
     }
 
-    /// The path-bound store binding is the only thing dropped — credentials and
-    /// storage options must still reach the generation's store.
+    /// Credentials and storage options must reach the generation store.
     #[test]
-    fn test_derived_store_params_drops_only_the_path_bound_store() {
-        let accessor = lance_io::object_store::StorageOptionsAccessor::with_static_options(
+    fn test_derived_store_params_preserves_options() {
+        let accessor = lance_io::storage::StorageOptionsAccessor::with_static_options(
             std::collections::HashMap::from([("access_key_id".to_string(), "key".to_string())]),
         );
-        #[allow(deprecated)]
-        let params = ObjectStoreParams {
-            object_store: Some((
-                std::sync::Arc::new(object_store::memory::InMemory::new()),
-                url::Url::parse("memory:///base").unwrap(),
-            )),
+        let params = StorageParams {
             block_size: Some(1234),
             storage_options_accessor: Some(std::sync::Arc::new(accessor)),
             ..Default::default()
@@ -443,13 +446,6 @@ mod tests {
 
         let derived = derived_store_params(&params);
 
-        #[allow(deprecated)]
-        {
-            assert!(
-                derived.object_store.is_none(),
-                "a store pinned to the base path must not be reused for a generation URI"
-            );
-        }
         assert_eq!(derived.block_size, Some(1234));
         assert_eq!(
             derived

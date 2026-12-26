@@ -17,7 +17,7 @@ use crate::{Index, pbold::InvertedIndexDetails};
 async fn test_calculate_included_frags_is_unsupported() -> Result<()> {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -106,12 +106,12 @@ async fn build_multi_partition_index(
 async fn test_posting_data_size_bytes_uses_file_length() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let (index, _cache) = build_multi_partition_index(&store, 3).await;
-    for part in &index.partitions {
+    for part in index.partitions.iter() {
         // File length is reported by object metadata at open time; it must be
         // non-trivial for a partition that actually holds postings.
         let est = part.inverted_list.posting_data_size_bytes();
@@ -132,7 +132,7 @@ async fn test_posting_data_size_bytes_uses_file_length() {
 async fn test_partitions_load_with_distinct_priorities() {
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -167,12 +167,12 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
     let src_dir = TempObjDir::default();
     let dest_dir = TempObjDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         src_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -243,7 +243,7 @@ async fn test_update_preserves_v2_format_version() -> Result<()> {
     assert_eq!(updated.index_version(), INVERTED_INDEX_VERSION_V2);
     // Consolidating the two tiny partitions must preserve their V2 format.
     assert_eq!(updated.partitions.len(), 1);
-    for partition in &updated.partitions {
+    for partition in updated.partitions.iter() {
         assert_eq!(
             partition.inverted_list.posting_tail_codec(),
             posting_tail_codec
@@ -258,12 +258,12 @@ async fn test_block_size_256_writes_v3_metadata_and_index_version() -> Result<()
     let src_dir = TempObjDir::default();
     let dest_dir = TempObjDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         src_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -320,12 +320,12 @@ async fn test_merge_segments_preserves_arrow_token_set_format() -> Result<()> {
     let src_dir = TempObjDir::default();
     let dest_dir = TempObjDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         src_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -414,12 +414,12 @@ async fn test_maintenance_preserves_format_version(
     let src_dir = TempObjDir::default();
     let dest_dir = TempObjDir::default();
     let src_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         src_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -488,7 +488,7 @@ async fn test_maintenance_preserves_format_version(
         Some(reopened.format_version().index_version())
     );
 
-    for partition in &reopened.partitions {
+    for partition in reopened.partitions.iter() {
         let reader = dest_store
             .open_index_file(&posting_file_path(partition.id()))
             .await?;
@@ -527,17 +527,17 @@ async fn test_merge_v1_segments_with_empty_segment(#[case] is_empty_first: bool)
     let populated_dir = TempObjDir::default();
     let dest_dir = TempObjDir::default();
     let empty_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         empty_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let populated_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         populated_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -606,17 +606,17 @@ async fn test_merge_segments_uses_memory_limit_for_old_partitions() -> Result<()
     let src_dir_2 = TempObjDir::default();
     let dest_dir = TempObjDir::default();
     let src_store_1 = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         src_dir_1.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let src_store_2 = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         src_dir_2.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let dest_store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -672,7 +672,7 @@ async fn test_modern_index_without_deleted_col_has_empty_bitmap() {
     // The load path should gracefully handle this with an empty bitmap.
     let tmpdir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         tmpdir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -719,7 +719,7 @@ async fn test_modern_index_without_deleted_col_has_empty_bitmap() {
 async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result<()> {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -746,7 +746,9 @@ async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result
         Some(5)
     );
     let mut overlapping = index.as_ref().clone();
-    overlapping.partitions.push(part.clone());
+    let mut parts = index.partitions.as_ref().clone();
+    parts.push(part.clone());
+    overlapping.partitions = Arc::new(parts);
     assert_eq!(
         overlapping
             .try_count_term_rows(&terms, &RowAddrMask::default(), 6)
@@ -773,7 +775,7 @@ async fn fts_total_hits_resident_evidence_and_overlapping_partitions() -> Result
 async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -> Result<()> {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
@@ -821,7 +823,7 @@ async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -
     assert_eq!(index.index_version(), expected_version);
     // Read the column off the file rather than the loaded index, whose own
     // name is derived from the declared version and so would agree either way.
-    for partition in &index.partitions {
+    for partition in index.partitions.iter() {
         let reader = store
             .open_index_file(&crate::scalar::inverted::builder::doc_file_path(
                 partition.id(),
@@ -843,7 +845,7 @@ async fn train_names_the_identity_column_for_its_version(#[case] legacy: bool) -
 async fn train_rejects_a_version_it_does_not_write() {
     let dir = TempObjDir::default();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
+        Storage::local().into(),
         dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));

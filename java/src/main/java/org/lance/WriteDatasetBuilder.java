@@ -28,6 +28,7 @@ import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.Schema;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -95,7 +96,8 @@ public class WriteDatasetBuilder {
   /**
    * Sets the buffer allocator to use for Arrow operations.
    *
-   * <p>If not provided, a default RootAllocator will be created automatically.
+   * <p>If not provided, a default RootAllocator is created automatically and closed when the
+   * returned dataset closes or if execution fails.
    *
    * @param allocator The buffer allocator
    * @return this builder instance
@@ -402,11 +404,6 @@ public class WriteDatasetBuilder {
    *     dataset already exists at the target location
    */
   public Dataset execute() {
-    // Auto-create allocator if not provided
-    if (allocator == null) {
-      allocator = new RootAllocator(Long.MAX_VALUE);
-    }
-
     // Validate that exactly one of uri or namespaceClient is provided
     boolean hasUri = uri != null;
     boolean hasNamespaceClient = namespaceClient != null && tableId != null;
@@ -444,16 +441,32 @@ public class WriteDatasetBuilder {
               + "Use only one of: reader(), stream(), or schema().");
     }
 
-    // Handle namespace client-based writing
-    if (hasNamespaceClient) {
-      return executeWithNamespaceClient();
+    boolean ownsAllocator = (this.allocator == null);
+    BufferAllocator effectiveAllocator =
+        ownsAllocator ? new RootAllocator(Long.MAX_VALUE) : this.allocator;
+    Dataset dataset;
+    try {
+      dataset =
+          hasNamespaceClient
+              ? executeWithNamespaceClient(effectiveAllocator)
+              : executeWithUri(effectiveAllocator);
+    } catch (Throwable t) {
+      if (ownsAllocator) {
+        try {
+          effectiveAllocator.close();
+        } catch (Throwable closeError) {
+          t.addSuppressed(closeError);
+        }
+      }
+      throw t;
     }
-
-    // Handle URI-based writing
-    return executeWithUri();
+    if (ownsAllocator) {
+      dataset.ownAllocator(effectiveAllocator, true);
+    }
+    return dataset;
   }
 
-  private Dataset executeWithNamespaceClient() {
+  private Dataset executeWithNamespaceClient(BufferAllocator effectiveAllocator) {
     String tableUri;
     Map<String, String> namespaceStorageOptions = null;
     boolean namespaceClientManagedVersioning = false;
@@ -462,6 +475,10 @@ public class WriteDatasetBuilder {
     if (mode == WriteParams.WriteMode.CREATE) {
       DeclareTableRequest declareRequest = new DeclareTableRequest();
       declareRequest.setId(tableId);
+      if (!ignoreNamespaceStorageOptions) {
+        // The namespace spec lets a server skip credentials unless they are requested.
+        declareRequest.setVendCredentials(true);
+      }
       if (properties != null && !properties.isEmpty()) {
         declareRequest.setProperties(properties);
       }
@@ -480,6 +497,9 @@ public class WriteDatasetBuilder {
       // For APPEND/OVERWRITE modes, call namespaceClient.describeTable()
       DescribeTableRequest request = new DescribeTableRequest();
       request.setId(tableId);
+      if (!ignoreNamespaceStorageOptions) {
+        request.setVendCredentials(true);
+      }
 
       DescribeTableResponse response = namespaceClient.describeTable(request);
 
@@ -521,25 +541,30 @@ public class WriteDatasetBuilder {
 
     WriteParams params = paramsBuilder.build();
 
-    // Pass namespaceClient, tableId, and namespaceClientManagedVersioning to JNI
-    // Rust will automatically create a storage options provider when namespaceClient/tableId
-    // are non-null for credential refresh, and will create an external manifest commit handler
-    // when namespaceClientManagedVersioning is true
-    if (namespaceClientManagedVersioning) {
+    // Pass namespaceClient, tableId, namespaceClientManagedVersioning, and
+    // enableNamespaceStorageOptions to JNI.
+    // Rust installs ExternalManifestCommitHandler when namespaceClientManagedVersioning is true,
+    // and installs LanceNamespaceStorageOptionsProvider only when enableNamespaceStorageOptions is
+    // true. Managed-versioning writes keep credential refresh enabled even when the initial
+    // response omits storageOptions, unless the caller explicitly sets
+    // ignoreNamespaceStorageOptions(true).
+    boolean enableNamespaceStorageOptions =
+        !ignoreNamespaceStorageOptions
+            && (namespaceClientManagedVersioning || namespaceStorageOptions != null);
+    if (namespaceClientManagedVersioning || enableNamespaceStorageOptions) {
       return createDatasetWithStreamAndNamespaceClient(
-          tableUri, params, namespaceClient, tableId, true);
-    } else {
-      // Even without managed versioning, pass namespaceClient for credential refresh
-      // when namespace client vends credentials (storage options was non-null)
-      if (!ignoreNamespaceStorageOptions && namespaceStorageOptions != null) {
-        return createDatasetWithStreamAndNamespaceClient(
-            tableUri, params, namespaceClient, tableId, false);
-      }
-      return createDatasetWithStream(tableUri, params);
+          effectiveAllocator,
+          tableUri,
+          params,
+          namespaceClient,
+          tableId,
+          namespaceClientManagedVersioning,
+          enableNamespaceStorageOptions);
     }
+    return createDatasetWithStream(effectiveAllocator, tableUri, params);
   }
 
-  private Dataset executeWithUri() {
+  private Dataset executeWithUri(BufferAllocator effectiveAllocator) {
     WriteParams.Builder paramsBuilder =
         new WriteParams.Builder()
             .withMode(mode)
@@ -560,70 +585,93 @@ public class WriteDatasetBuilder {
 
     WriteParams params = paramsBuilder.build();
 
-    return createDatasetWithStream(uri, params);
+    return createDatasetWithStream(effectiveAllocator, uri, params);
   }
 
-  private Dataset createDatasetWithStream(String path, WriteParams params) {
+  private Dataset createDatasetWithStream(
+      BufferAllocator effectiveAllocator, String path, WriteParams params) {
     // If stream is directly provided, use it
     if (stream != null) {
-      return Dataset.create(allocator, stream, path, params);
+      return Dataset.create(effectiveAllocator, stream, path, params);
     }
 
     // If reader is provided, convert to stream
     if (reader != null) {
-      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(allocator)) {
-        Data.exportArrayStream(allocator, reader, tempStream);
-        return Dataset.create(allocator, tempStream, path, params);
+      BufferAllocator exportAllocator = resolveReaderExportAllocator(reader, effectiveAllocator);
+      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(effectiveAllocator)) {
+        Data.exportArrayStream(exportAllocator, reader, tempStream);
+        return Dataset.create(effectiveAllocator, tempStream, path, params);
       }
     }
 
     // If only schema is provided (empty table), use Dataset.create with schema
     if (schema != null) {
-      return Dataset.create(allocator, path, schema, params);
+      return Dataset.create(effectiveAllocator, path, schema, params);
     }
 
     throw new IllegalStateException("No data source provided");
   }
 
   private Dataset createDatasetWithStreamAndNamespaceClient(
+      BufferAllocator effectiveAllocator,
       String path,
       WriteParams params,
       LanceNamespace namespaceClient,
       List<String> tableId,
-      boolean namespaceClientManagedVersioning) {
+      boolean namespaceClientManagedVersioning,
+      boolean enableNamespaceStorageOptions) {
     // If stream is directly provided, use it
     if (stream != null) {
       return Dataset.create(
-          allocator,
+          effectiveAllocator,
           stream,
           path,
           params,
           namespaceClient,
           tableId,
-          namespaceClientManagedVersioning);
+          namespaceClientManagedVersioning,
+          enableNamespaceStorageOptions);
     }
 
     // If reader is provided, convert to stream
     if (reader != null) {
-      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(allocator)) {
-        Data.exportArrayStream(allocator, reader, tempStream);
+      BufferAllocator exportAllocator = resolveReaderExportAllocator(reader, effectiveAllocator);
+      try (ArrowArrayStream tempStream = ArrowArrayStream.allocateNew(effectiveAllocator)) {
+        Data.exportArrayStream(exportAllocator, reader, tempStream);
         return Dataset.create(
-            allocator,
+            effectiveAllocator,
             tempStream,
             path,
             params,
             namespaceClient,
             tableId,
-            namespaceClientManagedVersioning);
+            namespaceClientManagedVersioning,
+            enableNamespaceStorageOptions);
       }
     }
 
     // If only schema is provided (empty table), use Dataset.create with schema
-    // Note: Schema-only creation doesn't support namespace client-based commit handling
     if (schema != null) {
-      return Dataset.create(allocator, path, schema, params);
+      return Dataset.create(
+          effectiveAllocator,
+          path,
+          schema,
+          params,
+          namespaceClient,
+          tableId,
+          namespaceClientManagedVersioning,
+          enableNamespaceStorageOptions);
     }
 
     throw new IllegalStateException("No data source provided");
+  }
+
+  private static BufferAllocator resolveReaderExportAllocator(
+      ArrowReader reader, BufferAllocator fallbackAllocator) {
+    try {
+      return Utils.resolveExportAllocator(reader.getVectorSchemaRoot(), fallbackAllocator);
+    } catch (IOException e) {
+      throw new RuntimeException("Failed to initialize ArrowReader schema root", e);
+    }
   }
 }

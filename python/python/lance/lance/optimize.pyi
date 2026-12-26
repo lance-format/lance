@@ -32,6 +32,24 @@ class CompactionMetrics:
     files_removed: int
     files_added: int
 
+class PackEvacuationMetrics:
+    def __init__(
+        self,
+        fragments_rewritten: int,
+        objects_evacuated: int,
+        live_bytes_rewritten: int,
+        estimated_bytes_reclaimed: int,
+        packs_written: int,
+    ) -> None: ...
+    fragments_rewritten: int
+    objects_evacuated: int
+    live_bytes_rewritten: int
+    estimated_bytes_reclaimed: int
+    packs_written: int
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __ne__(self, other: object) -> bool: ...
+
 class RewriteResult:
     read_version: int
     metrics: CompactionMetrics

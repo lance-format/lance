@@ -9,8 +9,12 @@ use lance_core::{
     deepsize::{Context, DeepSizeOf},
 };
 use lance_encoding::encodings::{
-    logical::primitive::MiniBlockScheduler,
+    logical::primitive::{MiniBlockBuffers, MiniBlockScheduler},
     physical::binary::{BinaryValueLocation, PreparedBinaryValue},
+};
+use lance_encoding::{
+    decoder::{PageEncoding, PageInfo},
+    format::metadata::{compressive_encoding::Compression, page_layout::Layout},
 };
 
 use super::{FileReader, with_file_context};
@@ -97,6 +101,11 @@ impl FileReader {
         column_index: usize,
         row: u64,
     ) -> Result<Option<PreparedBinaryValue>> {
+        if self.core.admitted_flat_scope.is_some() {
+            return Err(Error::backpressure(
+                "admitted flat index reader cannot prepare binary value slices",
+            ));
+        }
         let column = self
             .metadata
             .column_infos
@@ -114,13 +123,35 @@ impl FileReader {
                     .core
                     .cache
                     .get_or_insert_with_key(BinaryLocationKey { column_index, row }, || async {
-                        let value = MiniBlockScheduler::try_prepare_binary_value(
-                            page,
-                            page_row,
-                            &self.core.scheduler,
-                        )
-                        .await
-                        .map_err(|error| with_file_context(&self.core.path, error))?;
+                        if self.core.scheduler.has_payload_read_budget()
+                            && let Some(value) = PreparedBinaryValue::try_from_plain_full_zip(
+                                page,
+                                self.core.scheduler.clone(),
+                            )
+                            .await
+                            .map_err(|error| with_file_context(&self.core.path, error))?
+                        {
+                            return Ok(CachedBinaryLocation(Some(value.location())));
+                        }
+                        let scoped_io;
+                        let io = if self.core.scheduler.has_payload_read_budget() {
+                            let Some(bytes) = binary_location_workspace(page)? else {
+                                return Ok(CachedBinaryLocation(None));
+                            };
+                            let Some(io) = self.core.scheduler.with_decode_budget(bytes)? else {
+                                return Err(Error::backpressure(
+                                    "binary position inspection requires a workspace reservation",
+                                ));
+                            };
+                            scoped_io = io;
+                            &scoped_io
+                        } else {
+                            &self.core.scheduler
+                        };
+                        let value =
+                            MiniBlockScheduler::try_prepare_binary_value(page, page_row, io)
+                                .await
+                                .map_err(|error| with_file_context(&self.core.path, error))?;
                         Ok::<_, Error>(CachedBinaryLocation(value.map(|value| value.location())))
                     })
                     .await?;
@@ -135,6 +166,52 @@ impl FileReader {
             "binary byte read row {row} is outside physical column {column_index}"
         )))
     }
+}
+
+fn binary_location_workspace(page: &PageInfo) -> Result<Option<u64>> {
+    let PageEncoding::Structural(layout) = &page.encoding else {
+        return Ok(None);
+    };
+    let Some(Layout::MiniBlockLayout(layout)) = &layout.layout else {
+        return Ok(None);
+    };
+    let Some(Compression::Variable(variable)) = layout
+        .value_compression
+        .as_ref()
+        .and_then(|codec| codec.compression.as_ref())
+    else {
+        return Ok(None);
+    };
+    let Some(Compression::Flat(offsets)) = variable
+        .offsets
+        .as_deref()
+        .and_then(|codec| codec.compression.as_ref())
+    else {
+        return Ok(None);
+    };
+    if layout.rep_compression.is_some()
+        || layout.def_compression.is_some()
+        || layout.dictionary.is_some()
+        || layout.repetition_index_depth != 0
+        || layout.num_items != page.num_rows
+        || !matches!(offsets.bits_per_value, 32 | 64)
+    {
+        return Ok(None);
+    }
+    let descriptor = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
+    // The chunk roster and decoded offset table are bounded by the physical
+    // chunk count and the number of items in the page. Include overlapping
+    // offset vectors and the wider u64 chunk-index representation.
+    let roster_bytes = descriptor.num_chunks().checked_mul(8 * 8);
+    let offset_bytes = page
+        .num_rows
+        .checked_add(1)
+        .and_then(|rows| rows.checked_mul(4 * (offsets.bits_per_value / 8)));
+    let bytes = roster_bytes
+        .and_then(|roster| roster.checked_add(offset_bytes?))
+        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<MiniBlockScheduler>() as u64))
+        .ok_or_else(|| Error::backpressure("binary position inspection workspace overflow"))?;
+    Ok(Some(bytes))
 }
 
 #[cfg(test)]

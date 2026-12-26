@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import io
+import math
 import os
 import pickle
 import re
+import sys
 from pathlib import Path
 
 import lance
@@ -15,11 +18,15 @@ import pytest
 from lance.arrow import (
     BFloat16,
     BFloat16Array,
+    BFloat16Type,
+    EncodedImageType,
     FixedShapeImageTensorArray,
     FixedShapeImageTensorType,
     ImageArray,
     ImageURIArray,
     PandasBFloat16Array,
+    Statistics,
+    StatisticsAccumulator,
     bfloat16_array,
 )
 from lance.file import LanceFileReader
@@ -30,6 +37,7 @@ def test_bf16_value():
     val = BFloat16(1.124565)
     assert val == BFloat16(1.124565)
     assert str(val) == "1.125"
+    assert float(val) == val.as_float() == 1.125
 
     should_be_true = [
         BFloat16(1.1) > BFloat16(1.0),
@@ -48,6 +56,18 @@ def test_bf16_value():
         BFloat16(1.0) >= BFloat16(1.1),
     ]
     assert not any(comparison for comparison in should_be_false)
+
+
+def test_bf16_scalar_equality_without_ml_dtypes(monkeypatch):
+    values = bfloat16_array([1.5, None, 1.5])
+    assert values[0] == bfloat16(1.5)
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    assert values[0] == values[2]
+    assert values[0] == BFloat16(1.5)
+    assert values[1] == values[1]
+    assert not (values[0] == values[1])
+    assert not (values[0] == 1.5)
 
 
 def test_bf16_from_bytes_roundtrip():
@@ -128,6 +148,30 @@ def test_bf16_pandas(provide_pandas):
     pd.testing.assert_series_equal(arr_arrow.to_pandas(), arr_pandas)
 
 
+@pytest.mark.parametrize("dtype", ["Float32", "Int64", "float32[pyarrow]"])
+def test_bf16_pandas_nullable_input(dtype):
+    series = pd.Series([1, pd.NA, -2], dtype=dtype).astype("lance.bfloat16")
+    assert pa.array(series) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_nullable_iterator():
+    # pandas accepts iterators here, but its annotation does not list them.
+    array = pd.array(
+        iter([1, pd.NA, -2]),  # ty: ignore[invalid-argument-type]
+        dtype="lance.bfloat16",
+    )
+    assert pa.array(array) == bfloat16_array([1, None, -2])
+
+
+def test_bf16_pandas_missing_scalars():
+    series = pd.Series([pd.NA, None, np.nan], dtype="lance.bfloat16")
+    assert series.isna().tolist() == [True, True, False]
+    assert math.isnan(series.iloc[2].as_float())
+
+    with pytest.raises(TypeError):
+        pd.Series([pd.NA, "invalid"], dtype="lance.bfloat16")
+
+
 def test_bf16_pandas_dataframe_ops(provide_pandas):
     table = pa.table({"x": bfloat16_array([1.0, 2.5, None, 4.0]), "i": [1, 2, 3, 4]})
     df = table.to_pandas()
@@ -135,6 +179,9 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
     pos = df["i"].to_numpy().argmax()
     assert df["x"].iloc[pos] == BFloat16(4.0)
     assert df["x"].iloc[np.int64(-2)] is None
+    converted = df["x"].astype("float32")
+    assert converted.dtype == np.float32
+    np.testing.assert_array_equal(converted.to_numpy(), [1.0, 2.5, np.nan, 4.0])
     assert df.head(2)["x"].tolist() == [BFloat16(1.0), BFloat16(2.5)]
     assert df.copy()["x"].tolist() == [
         BFloat16(1.0),
@@ -200,6 +247,74 @@ def test_bf16_pandas_to_numpy_from_table(provide_pandas):
     )
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_astype_empty(provide_pandas, dtype):
+    storage = pa.Array.from_buffers(pa.binary(2), 0, [None, None])
+    array = pa.ExtensionArray.from_storage(BFloat16Type(), storage)
+    result = array.to_pandas().astype(dtype)
+    assert result.empty
+    assert result.dtype == np.dtype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_astype_signaling_nan(provide_pandas, dtype):
+    values = np.array([0x7F81], dtype=np.uint16).view(np.dtype(bfloat16))
+    series = BFloat16Array.from_numpy(values).to_pandas()
+    with np.errstate(all="raise"):
+        expected = np.array(series.tolist(), dtype=dtype)
+        assert series.astype(dtype).to_numpy().tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_bf16_pandas_nullable_float_export(provide_pandas, dtype, monkeypatch):
+    chunks = [bfloat16_array([3.0, -0.0]), bfloat16_array([None, 1.5])]
+    series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
+    result = series.to_numpy(dtype=dtype)
+    assert result.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(result, [3.0, -0.0, np.nan, 1.5])
+    assert np.signbit(result[1])
+    cast = series.astype(dtype)
+    assert cast.dtype == result.dtype
+    np.testing.assert_array_equal(cast.to_numpy(), result)
+    assert np.signbit(cast.iloc[1])
+    cast.iloc[0] = 0
+    result[0] = 0
+    np.testing.assert_array_equal(
+        series.to_numpy(dtype=dtype, na_value=-2.5), [3.0, -0.0, -2.5, 1.5]
+    )
+
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    np.testing.assert_array_equal(
+        series.astype(dtype).to_numpy(), [3.0, -0.0, np.nan, 1.5]
+    )
+
+
+@pytest.mark.parametrize(
+    "bits, fill",
+    [
+        pytest.param(0x7F81, None, id="signaling-nan"),
+        pytest.param(0x3F80, 1e-100, id="underflow"),
+    ],
+)
+def test_bf16_pandas_strict_float_export(provide_pandas, bits, fill):
+    values = np.array([bits, 0], dtype=np.uint16).view(np.dtype(bfloat16))
+    chunks = [BFloat16Array.from_numpy(values[:1]), bfloat16_array([None])]
+    series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
+
+    # NumPy versions differ in which floating-point exceptions they report.
+    with np.errstate(all="raise"):
+        try:
+            expected = values.astype(object)
+            expected[1] = fill
+            expected = expected.astype("float32")
+        except FloatingPointError:
+            with pytest.raises(FloatingPointError):
+                series.to_numpy(dtype="float32", na_value=fill)
+        else:
+            result = series.to_numpy(dtype="float32", na_value=fill)
+            assert result.tobytes() == expected.tobytes()
+
+
 def test_bf16_numpy():
     import numpy as np
     from ml_dtypes import bfloat16
@@ -222,11 +337,18 @@ def test_bf16_numpy():
     np.testing.assert_array_equal(arr_arrow.to_numpy(), expected)
 
 
+def test_float_cast_without_ml_dtypes(monkeypatch):
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    values = pa.array([1.5, None, -2.0], type=pa.float64())
+    assert lance.arrow.cast(values, pa.float32()) == values.cast(pa.float32())
+
+
 def test_bf16_array_cast():
     for dt in [np.float16, np.float32, np.float64]:
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
+        assert not bf16_arr.to_numpy().flags.writeable
         assert bf16_arr[0] == BFloat16(1.0)
         assert bf16_arr[0] == bfloat16(1.0)
 
@@ -236,13 +358,15 @@ def test_bf16_array_cast():
         assert lance.arrow.cast(bf16_arr, dt.__name__) == floats
 
     bf16_arr = lance.arrow.cast(pa.array([1.0], pa.float32()), "bfloat16")
-    with pytest.raises(ValueError, match="floating"):
-        lance.arrow.cast(bf16_arr, "int32")
+    for invalid_src in (bf16_arr, pa.chunked_array([], type=BFloat16Type())):
+        with pytest.raises(ValueError, match="floating"):
+            lance.arrow.cast(invalid_src, "int32")
 
 
 def test_bf16_array_cast_with_nulls():
     for dt in [pa.float16(), pa.float32(), pa.float64()]:
-        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        scalar = dt.to_pandas_dtype()
+        floats = pa.array([scalar(1), None, scalar(3), scalar(4), None], dt).slice(1)
         bf16_arr = lance.arrow.cast(floats, "bfloat16")
         assert isinstance(bf16_arr, BFloat16Array)
         assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
@@ -305,6 +429,99 @@ def test_fixed_size_list_cast_without_nulls():
     casted = lance.arrow.cast(fsl, pa.list_(pa.float64(), 2))
     assert casted.null_count == 0
     assert casted.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
+
+
+def test_bf16_self_cast_and_string_target_edge_cases(monkeypatch):
+    bf16_arr = lance.arrow.cast(pa.array([1.0, None, 3.0], pa.float32()), "bf16")
+    bf16_fsl = pa.FixedSizeListArray.from_arrays(bf16_arr.slice(0, 2), 2)
+
+    # Casting bfloat16 (or FixedSizeList<bfloat16>) to itself should be a no-op
+    # and should not require ml_dtypes.
+    monkeypatch.setitem(sys.modules, "ml_dtypes", None)
+    for target in [BFloat16Type(), "bfloat16", "bf16"]:
+        same = lance.arrow.cast(bf16_arr, target)
+        assert same == bf16_arr
+        assert same.is_null().to_pylist() == [False, True, False]
+
+    same_fsl = lance.arrow.cast(bf16_fsl, pa.list_(BFloat16Type(), 2))
+    assert same_fsl == bf16_fsl
+    chunked_bf16 = pa.chunked_array([bf16_arr])
+    assert lance.arrow.cast(chunked_bf16, "bfloat16") is chunked_bf16
+
+    # String target types on FixedSizeList should fall back to pyarrow instead of
+    # raising AttributeError inside pa.types.is_fixed_size_list(target_type).
+    fsl_f32 = pa.FixedSizeListArray.from_arrays(pa.array([1.0, 2.0], pa.float32()), 2)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        lance.arrow.cast(fsl_f32, "float32")
+
+    # Zero-width non-null FixedSizeList, target child field metadata, and cast kwargs.
+    fsl_zero = pa.array([[], [], []], type=pa.list_(pa.float32(), 0))
+    casted_zero = lance.arrow.cast(fsl_zero, pa.list_(pa.float64(), 0))
+    assert len(casted_zero) == 3
+    assert casted_zero.type == pa.list_(pa.float64(), 0)
+    assert casted_zero.to_pylist() == [[], [], []]
+
+    custom_type = pa.list_(pa.field("v", pa.float64(), nullable=True), 2)
+    assert lance.arrow.cast(fsl_f32, custom_type).type == custom_type
+
+    fsl_f64 = pa.FixedSizeListArray.from_arrays(pa.array([1.5, 2.5], pa.float64()), 2)
+    for arr in (fsl_f64, pa.chunked_array([fsl_f64])):
+        assert lance.arrow.cast(
+            arr, pa.list_(pa.int32(), 2), safe=False
+        ).to_pylist() == [[1, 2]]
+
+
+@pytest.mark.parametrize(
+    ("values", "src_type", "target"),
+    [
+        ([1.0, None, 3.0], BFloat16Type(), "halffloat"),
+        ([1.0, None, 3.0], pa.float32(), "bfloat16"),
+        ([1.0, 2.0, 3.0], pa.float32(), "bf16"),
+        (
+            [[[1.0, None]], None, [[3.0, 4.0]]],
+            pa.list_(pa.list_(pa.float32(), 2), 1),
+            pa.list_(pa.list_(BFloat16Type(), 2), 1),
+        ),
+    ],
+)
+def test_cast_chunked_array(values, src_type, target):
+    if isinstance(src_type, BFloat16Type):
+        chunks = [bfloat16_array(values[:2]), bfloat16_array(values[1:]).slice(1)]
+    else:
+        chunks = [pa.array(values[:2], src_type), pa.array(values[1:], src_type)[1:]]
+    column = pa.table({"col": pa.chunked_array(chunks)})["col"]
+    casted = lance.arrow.cast(column, target)
+    expected = pa.chunked_array([lance.arrow.cast(part, target) for part in chunks])
+    assert isinstance(casted, pa.ChunkedArray) and casted == expected
+    empty = lance.arrow.cast(pa.chunked_array([], type=src_type), target)
+    assert empty.num_chunks == 0 and empty.type == expected.type
+
+
+@pytest.mark.parametrize(
+    "kind", ["string", "large_string", "binary", "large_binary", "tensor", "permuted"]
+)
+def test_image_array_from_chunked_columns(kind):
+    if kind in ("tensor", "permuted"):
+        perm = [1, 0] if kind == "permuted" else None
+        dtype = pa.fixed_shape_tensor(pa.uint8(), [2, 2], permutation=perm)
+        values, storage = [list(range(4)), None, list(range(4, 8))], dtype.storage_type
+    else:
+        dtype = storage = getattr(pa, kind)()
+        values = ["a", None, "b"] if "string" in kind else [b"a", None, b"b"]
+    chunks = [pa.array(values[:2], storage), pa.array(values[1:], storage).slice(1)]
+    if kind in ("tensor", "permuted"):
+        chunks = [pa.ExtensionArray.from_storage(dtype, part) for part in chunks]
+    column = pa.table({"col": pa.chunked_array(chunks)})["col"]
+    expected = ImageArray.from_array(column.combine_chunks())
+    empty_img = ImageArray.from_array(pa.nulls(0, type=dtype))
+    image_col = pa.chunked_array([ImageArray.from_array(part) for part in chunks])
+    assert ImageArray.from_array(column) == ImageArray.from_array(image_col) == expected
+    for empty_type in (dtype, expected.type):
+        assert ImageArray.from_array(pa.chunked_array([], type=empty_type)) == empty_img
+    if "string" in kind:
+        uris = ImageURIArray.from_uris(column)
+        assert uris == expected and uris.to_pylist() == values
+        assert ImageURIArray.from_uris(pa.chunked_array([], type=dtype)) == empty_img
 
 
 def test_bf16_roundtrip(tmp_path: Path):
@@ -425,6 +642,13 @@ def test_image_uri_arrays_with_nulls(png_uris):
     expected = ImageURIArray.from_uris(png_uris[:1]).read_uris()[0].as_py()
     assert encoded.to_pylist() == [expected, None, expected]
 
+    dict_col = pa.table({"uri": pa.array(["a", None]).dictionary_encode()})["uri"]
+    assert ImageURIArray.from_uris(dict_col).to_pylist() == ["a", None]
+    assert ImageArray.from_array(dict_col).to_pylist() == ["a", None]
+    assert ImageArray.from_array(dict_col.combine_chunks()).to_pylist() == ["a", None]
+    scalars = [pa.scalar("a", pa.string()), pa.scalar(None, pa.string())]
+    assert ImageURIArray.from_uris(scalars).to_pylist() == ["a", None]
+
 
 def test_image_tensor_arrays(tmp_path: Path, png_uris):
     n = 10
@@ -544,6 +768,18 @@ def test_image_array_from_permuted_tensor_array():
     assert np.array_equal(images.to_numpy(), pixels)
 
 
+def test_permuted_image_slice_owns_pixels():
+    pixels = np.arange(24, dtype=np.uint8)
+    storage = pa.FixedSizeListArray.from_arrays(pixels, 6)
+    tensor_type = pa.fixed_shape_tensor(pa.uint8(), [2, 1, 3], permutation=[1, 0, 2])
+    tensors = pa.ExtensionArray.from_storage(tensor_type, storage)
+
+    images = ImageArray.from_array(tensors.slice(1, 2))
+    pixels.fill(0)
+    assert list(images.type.shape) == [1, 2, 3]
+    assert images.to_pylist() == [list(range(6, 12)), list(range(12, 18))]
+
+
 def test_image_to_tensor_keeps_singleton_axis(png_uris):
     encoded_image_array = ImageURIArray.from_uris(png_uris[:2]).read_uris()
     # The stride of a singleton axis is never used, so these strides are
@@ -594,6 +830,71 @@ def test_image_to_tensor_default_decoder_keeps_null_images(png_uris):
     assert tensor_image_array.to_pylist() == [pixel, None, pixel]
 
 
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+@pytest.mark.parametrize("custom_encoder", [False, True])
+@pytest.mark.parametrize("nulls", [[1], [0, 3], [0, 1, 2, 3]])
+def test_image_to_encoded_keeps_null_images(
+    tmp_path: Path, nulls, custom_encoder, storage_type
+):
+    Image = pytest.importorskip("PIL.Image")
+    pixels = np.arange(4 * 2 * 3 * 3, dtype=np.uint8).reshape(4, 2, 3, 3)
+    valid = [i not in nulls for i in range(4)]
+    storage = pa.array(
+        [img.reshape(-1).tolist() if ok else None for img, ok in zip(pixels, valid)],
+        pa.list_(pa.uint8(), 18),
+    )
+    image_type = FixedShapeImageTensorType(pa.uint8(), [2, 3, 3])
+    tensors = pa.ExtensionArray.from_storage(image_type, storage)
+    ds = lance.write_dataset(pa.table({"image": tensors}), tmp_path)
+    tensors = ds.to_table()["image"].combine_chunks()
+
+    def encode(images):
+        out = []
+        for image in images:
+            buf = io.BytesIO()
+            Image.fromarray(image).save(buf, format="PNG")
+            out.append(buf.getvalue())
+        return pa.array(out, type=storage_type)
+
+    for offset in range(3):
+        encoded = tensors[offset:].to_encoded(
+            encode if custom_encoder else None, storage_type=storage_type
+        )
+        assert encoded.type == EncodedImageType(storage_type)
+        assert encoded.is_valid().to_pylist() == valid[offset:]
+        for data, expected in zip(encoded.storage.to_pylist(), pixels[offset:]):
+            if data is not None:
+                decoded = np.asarray(Image.open(io.BytesIO(data)))
+                np.testing.assert_array_equal(decoded, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.int8, np.int16, np.int32, np.uint32, np.int64, np.float32]
+)
+def test_image_to_encoded_rejects_dtypes_png_cannot_hold(dtype):
+    pytest.importorskip("PIL.Image")
+    pixels = np.array([[[-1, 0, 70000], [2**31 - 1, 255, 1]]]).astype(dtype)
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    with pytest.raises(ValueError, match=rf"got {np.dtype(dtype).name}\."):
+        tensors.to_encoded()
+
+
+@pytest.mark.parametrize(
+    "pixels",
+    [
+        np.array([[[0, 1, 255], [7, 128, 254]]], dtype=np.uint8),
+        np.array([[[0, 1, 65535], [256, 32768, 65534]]], dtype=np.uint16),
+    ],
+    ids=["uint8", "uint16"],
+)
+def test_image_to_encoded_round_trips_png_dtypes(pixels):
+    pytest.importorskip("PIL.Image")
+    tensors = ImageArray.from_array(pa.FixedShapeTensorArray.from_numpy_ndarray(pixels))
+    decoded = tensors.to_encoded().to_tensor()
+    assert decoded.type == tensors.type
+    np.testing.assert_array_equal(decoded.to_numpy(), pixels)
+
+
 def test_roundtrip_image_tensor(tmp_path: Path):
     import os
 
@@ -635,3 +936,237 @@ def test_image_array_pickle(tmp_path: Path, png_uris):
         data = pickle.dumps(arr)
         arr2 = pickle.loads(data)
         assert arr == arr2
+
+
+def _scalar_value(scalar: pa.Scalar | None):
+    assert isinstance(scalar, pa.Scalar)
+    return scalar.as_py()
+
+
+def test_statistics_accumulator_int32_with_null():
+    # Matches the Rust StatisticsAccumulator doctest.
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([1, None, 3], type=pa.int32()))
+    stats = acc.statistics()
+
+    assert isinstance(stats, Statistics)
+    assert stats.null_count == 1
+    assert stats.nan_count is None
+    assert stats.negative_nan_count is None
+    assert stats.item_nulls is None
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 3
+    assert isinstance(stats.buffer_memory, int)
+    assert stats.buffer_memory > 0
+    # statistics() does not consume the accumulator.
+    assert _scalar_value(acc.statistics().max) == 3
+
+
+def test_statistics_accumulator_float_nan_sign():
+    negative_nan = math.copysign(float("nan"), -1.0)
+    acc = StatisticsAccumulator(pa.float64())
+    acc.update(
+        pa.array([2.0, float("nan"), negative_nan, None, -7.0], type=pa.float64())
+    )
+    stats = acc.statistics()
+
+    assert stats.null_count == 1
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.item_nulls is None
+    assert _scalar_value(stats.min) == -7.0
+    assert _scalar_value(stats.max) == 2.0
+
+
+def test_statistics_accumulator_list_item_nulls():
+    values = pa.array([[1, None, 5], [None, 3]], type=pa.list_(pa.int32()))
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.null_count == 0
+    assert stats.item_nulls == 2
+    assert stats.nan_count is None
+    assert stats.negative_nan_count is None
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 5
+
+
+def test_statistics_accumulator_batches_accumulate():
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([5, 3], type=pa.int32()))
+    first = acc.statistics()
+    assert _scalar_value(first.min) == 3
+    assert _scalar_value(first.max) == 5
+    assert first.null_count == 0
+    first_bytes = first.buffer_memory
+
+    acc.update(pa.array([1, None, 7], type=pa.int32()))
+    stats = acc.statistics()
+    assert _scalar_value(stats.min) == 1
+    assert _scalar_value(stats.max) == 7
+    assert stats.null_count == 1
+    assert stats.buffer_memory > first_bytes
+
+
+def test_statistics_accumulator_dtype_mismatch():
+    acc = StatisticsAccumulator(pa.int32())
+    with pytest.raises(ValueError, match="Type mismatch"):
+        acc.update(pa.array([1.0], type=pa.float64()))
+    stats = acc.statistics()
+    assert stats.null_count == 0
+    assert stats.min is None
+    assert stats.max is None
+
+
+def test_statistics_accumulator_finish_consumes():
+    acc = StatisticsAccumulator(pa.int32())
+    acc.update(pa.array([4], type=pa.int32()))
+    stats = acc.finish()
+    assert _scalar_value(stats.min) == 4
+    assert _scalar_value(stats.max) == 4
+    with pytest.raises(ValueError, match="consumed"):
+        acc.update(pa.array([5], type=pa.int32()))
+    with pytest.raises(ValueError, match="consumed"):
+        acc.statistics()
+
+
+def test_statistics_accumulator_bfloat16_numeric_order():
+    # 1.0 is bytes 80 3f and 2.0 is bytes 00 40, so byte order reverses them.
+    acc = StatisticsAccumulator(BFloat16Type())
+    assert "lance.bfloat16" in repr(acc)
+    assert "FixedSizeBinary" not in repr(acc)
+    acc.update(bfloat16_array([1.0, 2.0]))
+    stats = acc.statistics()
+
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+    assert stats.nan_count == 0
+    assert stats.negative_nan_count == 0
+
+
+def test_statistics_accumulator_bfloat16_nan_excluded():
+    negative_nan = math.copysign(float("nan"), -1.0)
+    acc = StatisticsAccumulator(BFloat16Type())
+    acc.update(bfloat16_array([1.0, float("nan"), negative_nan, None, 2.0]))
+    stats = acc.statistics()
+
+    assert stats.null_count == 1
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+
+
+def test_statistics_accumulator_bfloat16_rejects_plain_binary():
+    plain = pa.array(
+        [bytes([0x80, 0x3F]), bytes([0x00, 0x40])],
+        type=pa.binary(2),
+    )
+    bf16_acc = StatisticsAccumulator(BFloat16Type())
+    with pytest.raises(ValueError, match="Type mismatch"):
+        bf16_acc.update(plain)
+
+    binary_acc = StatisticsAccumulator(pa.binary(2))
+    with pytest.raises(ValueError, match="Type mismatch"):
+        binary_acc.update(bfloat16_array([1.0, 2.0]))
+
+
+def test_statistics_accumulator_fixed_size_binary_keeps_byte_order():
+    # Unsigned byte order: 00 40 sorts below 80 3f.
+    values = pa.array(
+        [bytes([0x80, 0x3F]), bytes([0x00, 0x40])],
+        type=pa.binary(2),
+    )
+    acc = StatisticsAccumulator(pa.binary(2))
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.nan_count is None
+    assert _scalar_value(stats.min) == bytes([0x00, 0x40])
+    assert _scalar_value(stats.max) == bytes([0x80, 0x3F])
+
+
+def _bfloat16_nested(kind: str, values: list[float | None]):
+    storage = bfloat16_array(values)
+    if kind == "fixed_size_list":
+        return pa.FixedSizeListArray.from_arrays(storage, len(values))
+    offset_type = pa.int32() if kind == "list" else pa.int64()
+    offsets = pa.array([0, len(values)], type=offset_type)
+    if kind == "list":
+        return pa.ListArray.from_arrays(offsets, storage)
+    return pa.LargeListArray.from_arrays(offsets, storage)
+
+
+def _plain_binary_nested(kind: str, values: list[bytes]):
+    storage = pa.array(values, type=pa.binary(2))
+    if kind == "fixed_size_list":
+        return pa.FixedSizeListArray.from_arrays(storage, len(values))
+    offset_type = pa.int32() if kind == "list" else pa.int64()
+    offsets = pa.array([0, len(values)], type=offset_type)
+    if kind == "list":
+        return pa.ListArray.from_arrays(offsets, storage)
+    return pa.LargeListArray.from_arrays(offsets, storage)
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_numeric_order(kind: str):
+    # 1.0 is bytes 80 3f and 2.0 is bytes 00 40, so byte order reverses them.
+    values = _bfloat16_nested(kind, [1.0, 2.0])
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+    assert stats.nan_count == 0
+    assert stats.negative_nan_count == 0
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_nan_excluded(kind: str):
+    negative_nan = math.copysign(float("nan"), -1.0)
+    values = _bfloat16_nested(kind, [1.0, float("nan"), negative_nan, 2.0])
+    acc = StatisticsAccumulator(values.type)
+    acc.update(values)
+    stats = acc.statistics()
+
+    assert stats.nan_count == 2
+    assert stats.negative_nan_count == 1
+    assert stats.min is not None
+    assert stats.max is not None
+    assert stats.min.type == BFloat16Type()
+    assert stats.max.type == BFloat16Type()
+    assert stats.min.as_py() == BFloat16(1.0)
+    assert stats.max.as_py() == BFloat16(2.0)
+
+
+@pytest.mark.parametrize("kind", ["fixed_size_list", "list", "large_list"])
+def test_statistics_accumulator_nested_bfloat16_rejects_plain_binary(kind: str):
+    bf16_values = _bfloat16_nested(kind, [1.0, 2.0])
+    plain_values = _plain_binary_nested(
+        kind, [bytes([0x80, 0x3F]), bytes([0x00, 0x40])]
+    )
+
+    bf16_acc = StatisticsAccumulator(bf16_values.type)
+    with pytest.raises(ValueError, match="Type mismatch"):
+        bf16_acc.update(plain_values)
+
+    binary_acc = StatisticsAccumulator(plain_values.type)
+    with pytest.raises(ValueError, match="Type mismatch"):
+        binary_acc.update(bf16_values)
+    binary_acc.update(plain_values)
+    stats = binary_acc.statistics()
+    assert stats.nan_count is None
+    assert _scalar_value(stats.min) == bytes([0x00, 0x40])
+    assert _scalar_value(stats.max) == bytes([0x80, 0x3F])

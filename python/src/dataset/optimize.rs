@@ -17,12 +17,16 @@ use lance::dataset::{
     optimize::{
         CompactionCommitError, CompactionMetrics, CompactionMode, CompactionOptions,
         CompactionPhaseOutcome, CompactionPlan, CompactionPlanningResult, CompactionScope,
-        CompactionTask, CompactionTaskKind, DefaultCompactionPlanner, RewriteResult,
-        SourceBudgetMode, commit_compaction_with_outcome, compact_files,
-        compact_files_with_planner,
+        CompactionTask, CompactionTaskKind, DefaultCompactionPlanner, PackEvacuationMetrics,
+        PackEvacuationOptions, RewriteResult, SourceBudgetMode, commit_compaction_with_outcome,
+        compact_files, compact_files_with_planner,
     },
 };
-use pyo3::{exceptions::PyNotImplementedError, pyclass::CompareOp, types::PyTuple};
+use pyo3::{
+    exceptions::{PyNotImplementedError, PyTypeError},
+    pyclass::CompareOp,
+    types::{PyBool, PyBytes, PyString, PyTuple, PyTypeMethods},
+};
 
 use super::*;
 
@@ -688,7 +692,7 @@ impl PyCompaction {
         if new_ds.manifest.version != dataset.ds.manifest.version {
             set_committed_dataset(&dataset_ref, Arc::new(new_ds));
         }
-        let metrics = result?.map_err(|err| PyIOError::new_err(err.to_string()))?;
+        let metrics = result?.io_or_commit_conflict_error()?;
         Ok(metrics.into())
     }
 
@@ -817,4 +821,236 @@ impl PyCompaction {
             Err(error) => Err(compaction_commit_error(dataset_ref.py(), *error)?),
         }
     }
+}
+
+/// Payload accounting returned by :py:meth:`lance.dataset.DatasetOptimizer.evacuate_blob_packs`.
+#[pyclass(name = "PackEvacuationMetrics", module = "lance.optimize")]
+pub struct PyPackEvacuationMetrics {
+    /// int : Distinct fragments with replacement files.
+    #[pyo3(get)]
+    pub fragments_rewritten: usize,
+    /// int : Distinct source objects selected, including fully dead objects.
+    #[pyo3(get)]
+    pub objects_evacuated: usize,
+    /// int : Relocated pack bytes after coalescing shared ranges, excluding Inline values.
+    #[pyo3(get)]
+    pub live_bytes_rewritten: u64,
+    /// int : Source bytes minus copied bytes, assuming all old references expire.
+    #[pyo3(get)]
+    pub estimated_bytes_reclaimed: u64,
+    /// int : New independently addressed payload objects.
+    #[pyo3(get)]
+    pub packs_written: usize,
+}
+
+#[pymethods]
+impl PyPackEvacuationMetrics {
+    #[new]
+    fn new(
+        fragments_rewritten: usize,
+        objects_evacuated: usize,
+        live_bytes_rewritten: u64,
+        estimated_bytes_reclaimed: u64,
+        packs_written: usize,
+    ) -> Self {
+        Self {
+            fragments_rewritten,
+            objects_evacuated,
+            live_bytes_rewritten,
+            estimated_bytes_reclaimed,
+            packs_written,
+        }
+    }
+
+    fn __getnewargs__(&self) -> (usize, usize, u64, u64, usize) {
+        (
+            self.fragments_rewritten,
+            self.objects_evacuated,
+            self.live_bytes_rewritten,
+            self.estimated_bytes_reclaimed,
+            self.packs_written,
+        )
+    }
+
+    fn __repr__(&self) -> PyResult<String> {
+        Ok(format!(
+            "PackEvacuationMetrics(fragments_rewritten={}, objects_evacuated={}, live_bytes_rewritten={}, estimated_bytes_reclaimed={}, packs_written={})",
+            self.fragments_rewritten,
+            self.objects_evacuated,
+            self.live_bytes_rewritten,
+            self.estimated_bytes_reclaimed,
+            self.packs_written
+        ))
+    }
+
+    fn __richcmp__(&self, other: PyRef<'_, Self>, op: CompareOp) -> PyResult<bool> {
+        let eq = self.fragments_rewritten == other.fragments_rewritten
+            && self.objects_evacuated == other.objects_evacuated
+            && self.live_bytes_rewritten == other.live_bytes_rewritten
+            && self.estimated_bytes_reclaimed == other.estimated_bytes_reclaimed
+            && self.packs_written == other.packs_written;
+        match op {
+            CompareOp::Eq => Ok(eq),
+            CompareOp::Ne => Ok(!eq),
+            _ => Err(PyNotImplementedError::new_err(
+                "Only == and != are supported for PackEvacuationMetrics",
+            )),
+        }
+    }
+}
+
+impl From<PackEvacuationMetrics> for PyPackEvacuationMetrics {
+    fn from(metrics: PackEvacuationMetrics) -> Self {
+        Self {
+            fragments_rewritten: metrics.fragments_rewritten,
+            objects_evacuated: metrics.objects_evacuated,
+            live_bytes_rewritten: metrics.live_bytes_rewritten,
+            estimated_bytes_reclaimed: metrics.estimated_bytes_reclaimed,
+            packs_written: metrics.packs_written,
+        }
+    }
+}
+
+fn extract_evacuation_columns(value: &Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    if value.is_instance_of::<PyString>() || value.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "columns must be an iterable of str, not a single str or bytes",
+        ));
+    }
+    let mut columns = Vec::new();
+    for item in value.try_iter()? {
+        let item = item?;
+        if !item.is_instance_of::<PyString>() {
+            return Err(PyTypeError::new_err(format!(
+                "columns entries must be str, got {}",
+                item.get_type().name()?
+            )));
+        }
+        columns.push(item.extract::<String>()?);
+    }
+    Ok(columns)
+}
+
+fn extract_ratio(py: Python<'_>, name: &str, value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a real number, not bool"
+        )));
+    }
+    let real_type = py.import("numbers")?.getattr("Real")?;
+    if !value.is_instance(&real_type)? {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a real number, got {}",
+            value.get_type().name()?
+        )));
+    }
+    value.extract::<f64>()
+}
+
+fn extract_max_bytes_to_rewrite(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "max_bytes_to_rewrite must be an integer, not bool",
+        ));
+    }
+    let integral_type = py.import("numbers")?.getattr("Integral")?;
+    if !value.is_instance(&integral_type)? {
+        return Err(PyTypeError::new_err(format!(
+            "max_bytes_to_rewrite must be an integer, got {}",
+            value.get_type().name()?
+        )));
+    }
+    let index = py.import("operator")?.call_method1("index", (value,))?;
+    extract_in_range::<u64>("max_bytes_to_rewrite", &index)
+}
+
+fn extract_strict_bool(name: &str, value: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if !value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a bool, got {}",
+            value.get_type().name()?
+        )));
+    }
+    value.extract::<bool>()
+}
+
+fn parse_pack_evacuation_options(
+    py: Python<'_>,
+    columns: Option<&Bound<'_, PyAny>>,
+    min_dead_bytes_ratio: Option<&Bound<'_, PyAny>>,
+    min_reclaim_to_rewrite_ratio: Option<&Bound<'_, PyAny>>,
+    max_bytes_to_rewrite: Option<&Bound<'_, PyAny>>,
+    force: Option<&Bound<'_, PyAny>>,
+) -> PyResult<PackEvacuationOptions> {
+    let force = match force {
+        Some(val) if !val.is_none() => extract_strict_bool("force", val)?,
+        _ => false,
+    };
+    let mut opts = PackEvacuationOptions {
+        force,
+        ..PackEvacuationOptions::default()
+    };
+    if let Some(cols) = columns
+        && !cols.is_none()
+    {
+        opts.columns = extract_evacuation_columns(cols)?;
+    }
+    if let Some(val) = min_dead_bytes_ratio
+        && !val.is_none()
+    {
+        opts.min_dead_bytes_ratio = extract_ratio(py, "min_dead_bytes_ratio", val)?;
+    }
+    if let Some(val) = min_reclaim_to_rewrite_ratio
+        && !val.is_none()
+    {
+        opts.min_reclaim_to_rewrite_ratio = extract_ratio(py, "min_reclaim_to_rewrite_ratio", val)?;
+    }
+    if let Some(val) = max_bytes_to_rewrite
+        && !val.is_none()
+    {
+        opts.max_bytes_to_rewrite = Some(extract_max_bytes_to_rewrite(py, val)?);
+    }
+    Ok(opts)
+}
+
+#[pyfunction]
+#[pyo3(
+    name = "_evacuate_blob_packs",
+    signature = (
+        dataset,
+        *,
+        columns = None,
+        min_dead_bytes_ratio = None,
+        min_reclaim_to_rewrite_ratio = None,
+        max_bytes_to_rewrite = None,
+        force = None,
+    )
+)]
+pub(crate) fn evacuate_blob_packs(
+    py: Python<'_>,
+    dataset: Bound<'_, PyAny>,
+    columns: Option<Bound<'_, PyAny>>,
+    min_dead_bytes_ratio: Option<Bound<'_, PyAny>>,
+    min_reclaim_to_rewrite_ratio: Option<Bound<'_, PyAny>>,
+    max_bytes_to_rewrite: Option<Bound<'_, PyAny>>,
+    force: Option<Bound<'_, PyAny>>,
+) -> PyResult<PyPackEvacuationMetrics> {
+    let opts = parse_pack_evacuation_options(
+        py,
+        columns.as_ref(),
+        min_dead_bytes_ratio.as_ref(),
+        min_reclaim_to_rewrite_ratio.as_ref(),
+        max_bytes_to_rewrite.as_ref(),
+        force.as_ref(),
+    )?;
+    let dataset_ref = unwrap_dataset(dataset)?;
+    let dataset = dataset_ref.try_borrow()?.clone();
+    let mut new_ds = dataset.ds.as_ref().clone();
+    let metrics = rt()
+        .block_on(Some(py), new_ds.evacuate_blob_packs(opts))?
+        .infer_error()?;
+    if !Arc::ptr_eq(&new_ds.manifest, &dataset.ds.manifest) {
+        set_committed_dataset(&dataset_ref, Arc::new(new_ds));
+    }
+    Ok(metrics.into())
 }

@@ -11,14 +11,11 @@ use crate::dataset::transaction::{Operation, TransactionBuilder};
 #[cfg(test)]
 use crate::index::frag_reuse::load_frag_reuse_index_details;
 use crate::index::frag_reuse::{
-    build_frag_reuse_index_metadata, decode_frag_reuse_ledger_from_content,
-    load_raw_frag_reuse_content,
+    decode_frag_reuse_ledger_from_content, load_raw_frag_reuse_content,
 };
 use crate::index::loading::DatasetIndexInternalExt;
 use lance_core::{Error, Result};
-use lance_index::frag_reuse::{
-    CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, FragReuseIndexDetails,
-};
+use lance_index::frag_reuse::{CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME};
 use lance_index::is_system_index;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
@@ -33,7 +30,7 @@ use lance_table::system_index::frag_reuse::retention::{
 };
 use lance_table_runtime::frag_reuse::{
     SUPERSEDED_PRUNE_PROPERTY, SUPERSEDED_PRUNE_REBASED_TO_NOOP, TAGGED_TRIM_REBASED_TO_NOOP,
-    TaggedTrimOutcome,
+    TaggedTrimOutcome, build_frag_reuse_entry,
 };
 use roaring::RoaringBitmap;
 
@@ -175,16 +172,13 @@ pub async fn cleanup_frag_reuse_index_with_transaction_properties(
         return Ok(());
     };
     // The entry is kept even when every version is removed; the commit
-    // validates the trim against the manifest it publishes.
-    let retained = FragReuseIndexDetails {
-        versions: trimmed.legacy_versions().cloned().collect(),
-    };
-    let fragment_bitmap = retained.new_frag_bitmap();
-    let new_index_meta = build_frag_reuse_index_metadata(
-        dataset,
-        Some(frag_reuse_index_meta),
-        retained,
-        fragment_bitmap,
+    // validates the trim against the manifest it publishes. v0 entries have
+    // always been stamped with only the destination fragments.
+    let new_index_meta = build_frag_reuse_entry(
+        &dataset.table_view().to_table(),
+        format,
+        &trimmed.content(),
+        trimmed.destination_fragments(),
     )
     .await?;
     let transaction = TransactionBuilder::new(
@@ -280,7 +274,7 @@ pub(crate) async fn derive_superseded_segments(
                 .map(|bitmap| (idx.uuid, bitmap))
         })
         .collect();
-    let live = dataset.table_state.fragment_bitmap.as_ref();
+    let live = dataset.fragment_bitmap().as_ref();
 
     let mut groups: HashMap<&str, Vec<&IndexMetadata>> = HashMap::new();
     for index in stored.iter() {
@@ -467,9 +461,9 @@ pub(crate) mod tests {
     use lance_datagen::Dimension;
     use lance_derive::async_trait;
     use lance_index::IndexType;
-    use lance_index::frag_reuse::FragReuseVersion;
+    use lance_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
     use lance_index::scalar::ScalarIndexParams;
-    use lance_io::object_store::ObjectStore;
+    use lance_io::storage::Storage;
     use lance_table::format::Manifest;
     use lance_table::format::pb;
     use lance_table::format::pb::transaction::Operation as PbOperation;
@@ -900,7 +894,7 @@ pub(crate) mod tests {
         dataset.checkout_latest().await.unwrap();
 
         let raw_indices = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -1324,8 +1318,8 @@ pub(crate) mod tests {
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
-            object_store: &ObjectStore,
+            base_path: &lance_io::storage::Path,
+            storage: &Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
             transaction: Option<lance_table::format::Transaction>,
@@ -1346,7 +1340,7 @@ pub(crate) mod tests {
                     manifest,
                     indices,
                     base_path,
-                    object_store,
+                    storage,
                     manifest_writer,
                     naming_scheme,
                     transaction,
@@ -1910,7 +1904,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let raw_indices = read_manifest_indexes(
-            &dataset.table_state.object_store,
+            &dataset.table_state.storage,
             &dataset.table_state.manifest_location,
             &dataset.manifest,
         )
@@ -2001,7 +1995,7 @@ pub(crate) mod tests {
             .unwrap();
 
             let indices = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -2325,7 +2319,7 @@ pub(crate) mod tests {
         assert_eq!(fri.index_version, 0);
         let raw_key = IndexMetadataKey {
             version: dataset.manifest.version,
-            store_identity: &dataset.table_state.object_store.store_prefix,
+            store_identity: &dataset.table_state.storage.store_prefix,
             e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         let remapped_key = DerivedIndexListingKey {
@@ -3319,7 +3313,7 @@ pub(crate) mod tests {
 
         async fn stored_segments(dataset: &Dataset, name: &str) -> Vec<IndexMetadata> {
             read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )
@@ -3373,7 +3367,7 @@ pub(crate) mod tests {
         /// Union of the coverage the reader attributes to the usable
         /// segments of `name`, restricted to live fragments.
         async fn covered_fragments(dataset: &Dataset, name: &str) -> roaring::RoaringBitmap {
-            let live = dataset.table_state.fragment_bitmap.as_ref();
+            let live = dataset.fragment_bitmap().as_ref();
             let mut covered = roaring::RoaringBitmap::new();
             for index in dataset.load_indices().await.unwrap().iter() {
                 if index.name == name
@@ -3631,7 +3625,7 @@ pub(crate) mod tests {
                 ..entry.clone()
             };
             let indices = read_manifest_indexes(
-                &dataset.table_state.object_store,
+                &dataset.table_state.storage,
                 &dataset.table_state.manifest_location,
                 &dataset.manifest,
             )

@@ -4,7 +4,9 @@
 use super::conversions::extract_namespace_info;
 use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::arrow_compat::{narrow_reader_for_lance, reject_java_narrow_decimals};
+use crate::arrow_compat::{
+    has_narrowable_decimal, narrow_reader_for_lance, reject_java_narrow_decimals,
+};
 use crate::block_on;
 use crate::error::{Error, Result, catch_panic};
 use crate::ffi::JNIEnvExt;
@@ -14,7 +16,7 @@ use crate::utils::{
     extract_base_store_params, extract_storage_options, extract_write_params, to_rust_map,
 };
 use arrow::array::RecordBatchReader;
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::Schema;
 use arrow::ffi::FFI_ArrowSchema;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
@@ -28,10 +30,10 @@ use lance::dataset::refs::Ref;
 use lance::dataset::transaction::Operation;
 use lance::dataset::{Dataset, ReadParams, WriteDestination, WriteMode, WriteParams};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
-use lance::io::{ObjectStore, ObjectStoreParams};
+use lance::io::{Storage, StorageParams};
 use lance::session::Session as LanceSession;
-use lance_io::object_store::ObjectStoreRegistry;
-use lance_io::object_store::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
+use lance_io::storage::StorageRegistry;
+use lance_io::storage::{LanceNamespaceStorageOptionsProvider, StorageOptionsProvider};
 use lance_namespace::LanceNamespace;
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::ManifestLocation;
@@ -62,21 +64,20 @@ impl BlockingDataset {
 
     pub fn drop(uri: &str, storage_options: HashMap<String, String>) -> Result<()> {
         block_on(async move {
-            let registry = Arc::new(ObjectStoreRegistry::default());
-            let object_store_params = ObjectStoreParams {
+            let registry = Arc::new(StorageRegistry::default());
+            let storage_params = StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     lance::io::StorageOptionsAccessor::with_static_options(storage_options),
                 )),
                 ..Default::default()
             };
-            let (object_store, path) =
-                ObjectStore::from_uri_and_params(registry, uri, &object_store_params)
-                    .await
-                    .map_err(|e| Error::io_error(e.to_string()))?;
-            lance::dataset::validate_dataset_root_for_drop(&object_store, &path)
+            let (storage, path) = Storage::from_uri_and_params(registry, uri, &storage_params)
+                .await
+                .map_err(|e| Error::io_error(e.to_string()))?;
+            lance::dataset::validate_dataset_root_for_drop(&storage, &path)
                 .await
                 .map_err(|e| Error::input_error(e.to_string()))?;
-            object_store
+            storage
                 .remove_dir_all(path)
                 .await
                 .map_err(|e| Error::io_error(e.to_string()))
@@ -93,7 +94,7 @@ impl BlockingDataset {
             ))
         });
         let params = ReadParams {
-            store_options: Some(ObjectStoreParams {
+            store_params: Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             }),
@@ -123,7 +124,7 @@ impl BlockingDataset {
         index_cache_size_bytes: i64,
         metadata_cache_size_bytes: i64,
         storage_options: HashMap<String, String>,
-        base_store_params: HashMap<String, ObjectStoreParams>,
+        base_store_params: HashMap<String, StorageParams>,
         serialized_manifest: Option<&[u8]>,
         storage_options_provider: Option<Arc<dyn StorageOptionsProvider>>,
         session: Option<Arc<LanceSession>>,
@@ -148,7 +149,7 @@ impl BlockingDataset {
             (true, None) => None,
         };
 
-        let store_params = ObjectStoreParams {
+        let store_params = StorageParams {
             block_size: block_size.map(|size| size as usize),
             storage_options_accessor: accessor,
             ..Default::default()
@@ -156,7 +157,7 @@ impl BlockingDataset {
         let params = ReadParams {
             index_cache_size_bytes: index_cache_size_bytes as usize,
             metadata_cache_size_bytes: metadata_cache_size_bytes as usize,
-            store_options: Some(store_params),
+            store_params: Some(store_params),
             session,
             ..Default::default()
         };
@@ -213,7 +214,7 @@ impl BlockingDataset {
             uri,
             operation,
             read_version,
-            Some(ObjectStoreParams {
+            Some(StorageParams {
                 storage_options_accessor: accessor,
                 ..Default::default()
             }),
@@ -227,6 +228,7 @@ impl BlockingDataset {
 
 ///////////////////
 #[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     mut env: JNIEnv<'local>,
     _obj: JObject,
@@ -247,6 +249,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    namespace_obj: JObject,                     // LanceNamespace (can be null)
+    table_id_obj: JObject,                      // List<String> (can be null)
+    namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -269,6 +275,10 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiSchema<'local>(
             allow_external_blob_outside_bases,
             blob_pack_file_size_threshold,
             file_write_options,
+            namespace_obj,
+            table_id_obj,
+            namespace_client_managed_versioning != 0,
+            enable_namespace_storage_options != 0,
         )
     )
 }
@@ -293,10 +303,17 @@ fn inner_create_with_ffi_schema<'local>(
     allow_external_blob_outside_bases: JObject, // Optional<Boolean>
     blob_pack_file_size_threshold: JObject,     // Optional<Long>
     file_write_options: JObject,                // FileWriteOptions
+    namespace_obj: JObject,                     // LanceNamespace (can be null)
+    table_id_obj: JObject,                      // List<String> (can be null)
+    namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
+    enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
 ) -> Result<JObject<'local>> {
     let c_schema_ptr = arrow_schema_addr as *mut FFI_ArrowSchema;
     let c_schema = unsafe { FFI_ArrowSchema::from_raw(c_schema_ptr) };
     let schema = Schema::try_from(&c_schema)?;
+
+    // Create the namespace wrapper for commit handling and credential refresh (if provided)
+    let namespace_info = extract_namespace_info(env, &namespace_obj, &table_id_obj)?;
 
     let reader = RecordBatchIterator::new(empty(), Arc::new(schema));
     create_dataset(
@@ -319,8 +336,9 @@ fn inner_create_with_ffi_schema<'local>(
         file_write_options,
         reader,
         false, // Schema only, no Java-produced data to narrow or reject
-        None,  // No namespace for schema-only creation
-        false, // No managed versioning for schema-only creation
+        namespace_info,
+        namespace_client_managed_versioning,
+        enable_namespace_storage_options,
     )
 }
 
@@ -453,6 +471,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     namespace_obj: JObject,                        // LanceNamespace (can be null)
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
+    enable_namespace_storage_options: jboolean, // Whether to install namespace storage options provider
 ) -> JObject<'local> {
     // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
     let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
@@ -478,6 +497,7 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             namespace_obj,
             table_id_obj,
             namespace_client_managed_versioning != 0,
+            enable_namespace_storage_options != 0,
         )
     });
     ok_or_throw!(env, result)
@@ -506,6 +526,7 @@ fn inner_create_with_ffi_stream<'local>(
     namespace_obj: JObject,                     // LanceNamespace (can be null)
     table_id_obj: JObject,                      // List<String> (can be null)
     namespace_client_managed_versioning: bool,  // Whether namespace manages versioning
+    enable_namespace_storage_options: bool, // Whether to install namespace storage options provider
 ) -> Result<JObject<'local>> {
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -535,6 +556,7 @@ fn inner_create_with_ffi_stream<'local>(
         true,
         namespace_info,
         namespace_client_managed_versioning,
+        enable_namespace_storage_options,
     )
 }
 
@@ -543,9 +565,9 @@ type BoxedReader = Box<dyn RecordBatchReader + Send>;
 /// Resolves the stream a Java caller wants to write, before it reaches the Lance writer.
 ///
 /// Arrow Java has no 32/64-bit decimal vector, so a Java stream never carries real
-/// Decimal32/64 data. For an append, Decimal128 columns that line up with a Decimal32/64 column
-/// of the existing dataset are narrowed to it. Every other mode, and an append that creates the
-/// dataset, rejects Decimal32/64 in the stream.
+/// Decimal32/64 data. For an append, Decimal128 values, top-level or nested, that line up with
+/// Decimal32/64 values of the existing dataset are narrowed to them. Every other mode, and an
+/// append that creates the dataset, rejects Decimal32/64 in the stream.
 ///
 /// Returns the stream to write and, when the dataset exists, the handle to write into so it is
 /// not opened twice.
@@ -557,10 +579,7 @@ fn prepare_java_stream(
     let source = reader.schema();
     reject_java_narrow_decimals(&source)?;
     if !matches!(params.mode, WriteMode::Append)
-        || !source
-            .fields()
-            .iter()
-            .any(|field| matches!(field.data_type(), DataType::Decimal128(..)))
+        || !has_narrowable_decimal(&source)
         // The URI writer checks that s3+ddb and a custom commit handler
         // are mutually exclusive; the dataset-handle writer skips that check.
         || (params.commit_handler.is_some() && path.starts_with("s3+ddb"))
@@ -586,9 +605,9 @@ fn prepare_java_stream(
 
 /// Creates a dataset from a record batch reader.
 ///
-/// When `namespace_info` is provided, sets up the storage options provider for
-/// credential refresh. When `namespace_client_managed_versioning` is true, also sets up the
-/// commit handler for namespace-managed versioning.
+/// When `namespace_info` is provided and `enable_namespace_storage_options` is true, sets up the
+/// storage options provider for credential refresh. When `namespace_client_managed_versioning` is
+/// true, sets up the commit handler for namespace-managed versioning.
 #[allow(clippy::too_many_arguments)]
 fn create_dataset<'local>(
     env: &mut JNIEnv<'local>,
@@ -612,6 +631,7 @@ fn create_dataset<'local>(
     is_java_stream: bool, // Whether `reader` carries data produced by Arrow Java
     namespace_info: Option<(Arc<dyn LanceNamespace>, Vec<String>)>,
     namespace_client_managed_versioning: bool,
+    enable_namespace_storage_options: bool,
 ) -> Result<JObject<'local>> {
     let path_str = path.extract(env)?;
 
@@ -650,29 +670,32 @@ fn create_dataset<'local>(
             write_params.commit_handler = Some(commit_handler);
         }
 
-        // Set up storage options provider for credential refresh
-        let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
-            LanceNamespaceStorageOptionsProvider::new(namespace, table_id),
-        );
+        // Set up storage options provider for credential refresh only when requested
+        if enable_namespace_storage_options {
+            let provider: Arc<dyn StorageOptionsProvider> = Arc::new(
+                LanceNamespaceStorageOptionsProvider::new(namespace, table_id),
+            );
 
-        // Get existing storage options to combine with provider
-        let storage_options: HashMap<String, String> =
-            extract_storage_options(env, &storage_options_obj)?;
+            // Get existing storage options to combine with provider
+            let storage_options: HashMap<String, String> =
+                extract_storage_options(env, &storage_options_obj)?;
 
-        let accessor = if storage_options.is_empty() {
-            Arc::new(lance::io::StorageOptionsAccessor::with_provider(provider))
-        } else {
-            Arc::new(
-                lance::io::StorageOptionsAccessor::with_initial_and_provider(
-                    storage_options,
-                    provider,
-                ),
-            )
-        };
-        write_params.store_params = Some(ObjectStoreParams {
-            storage_options_accessor: Some(accessor),
-            ..Default::default()
-        });
+            let accessor = if storage_options.is_empty() {
+                Arc::new(lance::io::StorageOptionsAccessor::with_provider(provider))
+            } else {
+                Arc::new(
+                    lance::io::StorageOptionsAccessor::with_initial_and_provider(
+                        storage_options,
+                        provider,
+                    ),
+                )
+            };
+            let existing_params = write_params.store_params.take().unwrap_or_default();
+            write_params.store_params = Some(StorageParams {
+                storage_options_accessor: Some(accessor),
+                ..existing_params
+            });
+        }
     }
 
     let dataset = if is_java_stream {
@@ -846,7 +869,7 @@ fn inner_open_native<'local>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::datatypes::Field;
+    use arrow::datatypes::{DataType, Field};
     use lance_table::io::commit::RenameCommitHandler;
 
     #[test]

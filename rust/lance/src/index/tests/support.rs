@@ -6,7 +6,7 @@ use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 pub async fn write_vector_segment_metadata(
     dataset: &Dataset,
@@ -22,7 +22,7 @@ pub async fn write_vector_segment_metadata(
         .join(INDEX_FILE_NAME);
     dataset
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .put(&index_path, payload)
         .await
@@ -72,6 +72,33 @@ pub fn segment_from_metadata(metadata: &IndexMetadata) -> IndexSegment {
 }
 
 pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Dataset {
+    write_fragmented_vector_dataset_with_offset(uri, dimension, 0.0).await
+}
+
+pub async fn write_fragmented_vector_dataset_with(
+    uri: &str,
+    dimension: i32,
+    enable_stable_row_ids: bool,
+) -> Dataset {
+    write_fragmented_vector_dataset_fields(uri, dimension, 0.0, enable_stable_row_ids).await
+}
+
+/// Same rows and row ids as [`write_fragmented_vector_dataset`], with a value
+/// offset that changes every vector payload.
+pub async fn write_fragmented_vector_dataset_with_offset(
+    uri: &str,
+    dimension: i32,
+    value_offset: f32,
+) -> Dataset {
+    write_fragmented_vector_dataset_fields(uri, dimension, value_offset, false).await
+}
+
+async fn write_fragmented_vector_dataset_fields(
+    uri: &str,
+    dimension: i32,
+    value_offset: f32,
+    enable_stable_row_ids: bool,
+) -> Dataset {
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new(
@@ -86,7 +113,7 @@ pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Datas
     let batches = (0..5)
         .map(|i| {
             let vector_values: Float32Array = (0..dimension * 80)
-                .map(|value| value as f32 + (i * 1000) as f32)
+                .map(|value| value as f32 + (i * 1000) as f32 + value_offset)
                 .collect();
             let vectors =
                 FixedSizeListArray::try_new_from_values(vector_values, dimension).unwrap();
@@ -107,6 +134,7 @@ pub async fn write_fragmented_vector_dataset(uri: &str, dimension: i32) -> Datas
         Some(WriteParams {
             max_rows_per_group: 10,
             max_rows_per_file: 80,
+            enable_stable_row_ids,
             ..Default::default()
         }),
     )
@@ -737,7 +765,7 @@ pub async fn hide_index_as(dataset: &mut Dataset, index_name: &str, kind: Unread
             unreadable[0].fields = vec![lance_table::format::ROW_ID_FIELD_ID];
         }
     }
-    unreadable[0].fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    unreadable[0].fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     let transaction = Transaction::new(
         dataset.manifest.version,
         Operation::CreateIndex {
@@ -820,7 +848,7 @@ pub async fn dataset_with_an_index_from_a_newer_build(uri: &str, index_name: &st
 /// Indices the manifest itself carries, bypassing the usable-index filter.
 pub async fn raw_manifest_indices(dataset: &Dataset) -> Vec<IndexMetadata> {
     lance_table::io::manifest::read_manifest_indexes(
-        &dataset.table_state.object_store,
+        &dataset.table_state.storage,
         &dataset.table_state.manifest_location,
         &dataset.manifest,
     )
@@ -855,7 +883,7 @@ pub async fn manifest_index_names(dataset: &Dataset) -> Vec<String> {
 
 #[derive(Debug)]
 pub struct RequestIndexStoreWrapper {
-    policy: Arc<Mutex<ProxyObjectStorePolicy>>,
+    policy: Arc<Mutex<ProxyBackendPolicy>>,
     pub revoked: Arc<AtomicBool>,
     pub requests: Arc<Mutex<Vec<String>>>,
 }
@@ -864,7 +892,7 @@ impl RequestIndexStoreWrapper {
     pub fn new(index_path: String) -> Self {
         let revoked = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let mut policy = ProxyObjectStorePolicy::new();
+        let mut policy = ProxyBackendPolicy::new();
         let policy_revoked = revoked.clone();
         let policy_requests = requests.clone();
         policy.set_before_policy(
@@ -873,7 +901,7 @@ impl RequestIndexStoreWrapper {
                 if path.as_ref().contains(&index_path) {
                     policy_requests.lock().unwrap().push(method.to_owned());
                     if policy_revoked.load(Ordering::Relaxed) {
-                        return Err(object_store::Error::Generic {
+                        return Err(lance_io::storage::Error::Generic {
                             store: "RequestIndexStoreWrapper",
                             source: "request credentials have been revoked".into(),
                         }
@@ -891,21 +919,13 @@ impl RequestIndexStoreWrapper {
     }
 }
 
-impl WrappingObjectStore for RequestIndexStoreWrapper {
+impl lance_io::storage::BackendWrapper for RequestIndexStoreWrapper {
     fn wrap(
         &self,
         _storage_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
-        Arc::new(ProxyObjectStore::new(original, self.policy.clone()))
-    }
-
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        None
+        original: Arc<dyn lance_io::storage::StorageBackend>,
+    ) -> Arc<dyn lance_io::storage::StorageBackend> {
+        Arc::new(ProxyBackend::new(original, self.policy.clone()))
     }
 }
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Auto-flush, close, freeze fences, grace retention, and row-headroom limits.
+//! Auto-flush, shutdown, freeze fences, grace retention, and row-headroom limits.
 
 use super::super::*;
 use super::support::*;
@@ -21,7 +21,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field};
 use lance_core::FenceReason;
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 use rstest::rstest;
 
 #[tokio::test]
@@ -297,7 +297,7 @@ async fn test_abort_wakes_flush_waiting_for_index_apply() {
 #[tokio::test]
 async fn test_shard_writer_auto_flush_repeatedly_memory_store() {
     let base_uri = "memory:///bench_test_flush";
-    let (store, base_path) = ObjectStore::from_uri(base_uri).await.unwrap();
+    let (store, base_path) = Storage::from_uri(base_uri).await.unwrap();
     let base_uri = base_uri.to_string();
     let schema = create_test_schema();
 
@@ -705,6 +705,55 @@ async fn test_force_freeze_active_fence_ignores_manifest_generation_advance() {
     );
 }
 
+#[rstest]
+#[case::memtable(true, Duration::ZERO)]
+#[case::grace(true, Duration::from_secs(30))]
+#[case::wal_only(false, Duration::ZERO)]
+#[tokio::test(start_paused = true)]
+async fn test_drop_releases_writer_tasks(
+    #[case] enable_memtable: bool,
+    #[case] frozen_memtable_grace: Duration,
+) {
+    let (store, base_path) = Storage::from_uri("memory://").await.unwrap();
+    let config = ShardWriterConfig {
+        shard_id: Uuid::new_v4(),
+        enable_memtable,
+        frozen_memtable_grace,
+        ..Default::default()
+    };
+    let writer = ShardWriter::open(
+        store,
+        base_path,
+        "memory://",
+        config,
+        create_test_schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    let wal_flusher = Arc::downgrade(&writer.wal_flusher);
+    let memtable_state = match &writer.mode {
+        WriterMode::MemTable { state, .. } => Some(Arc::downgrade(state)),
+        WriterMode::WalOnly { .. } => None,
+    };
+
+    // The runtime that owns the tasks stays alive, but drop runs on a thread
+    // with no current runtime, like synchronous cache eviction.
+    std::thread::spawn(move || drop(writer)).join().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while wal_flusher.strong_count() != 0
+            || memtable_state
+                .as_ref()
+                .is_some_and(|state| state.strong_count() != 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropping the writer must release state retained by its background tasks");
+}
+
 /// `abort` tears down the background flush tasks WITHOUT flushing —
 /// buffered memtable rows are discarded, not frozen into an SSTable
 /// generation the way `close` would. Idempotent on a second call.
@@ -920,13 +969,10 @@ async fn test_close_propagates_frozen_memtable_flush_failure() {
 async fn test_close_shuts_down_after_sstable_failure_during_index_drain() {
     let (_store, _base_path, base_uri, _temp) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let schema = schema_with_pk();
     let config = ShardWriterConfig {
         store_params: Some(params),
@@ -988,13 +1034,10 @@ async fn test_close_shuts_down_after_sstable_failure_during_index_drain() {
 async fn test_terminal_sstable_failure_is_sticky_and_replay_recovers_later_generations() {
     let (_store, _base_path, base_uri, _temp) = create_local_store().await;
     let (params, controls) = observable_store_params();
-    let (store, base_path) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
-        &base_uri,
-        &params,
-    )
-    .await
-    .unwrap();
+    let (store, base_path) =
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), &base_uri, &params)
+            .await
+            .unwrap();
     let schema = create_test_schema();
     let config = ShardWriterConfig {
         store_params: Some(params),

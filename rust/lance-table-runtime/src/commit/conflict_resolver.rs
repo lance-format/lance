@@ -28,6 +28,7 @@ use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
+use lance_table::transaction::action::Action;
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -103,8 +104,10 @@ pub struct TransactionRebase<'a> {
     /// child's id).
     current_schema: Option<lance_core::datatypes::Schema>,
     /// The fragments and schema at the read version, kept for a CreateIndex
-    /// to detect in-place column rewrites even after transaction cleanup,
-    /// and fields a concurrent `Merge` removed or retyped.
+    /// to detect in-place column rewrites even after transaction cleanup and
+    /// fields a concurrent `Merge` removed or retyped, and for a `Merge` to
+    /// detect fields it removes or retypes that a concurrent `CreateIndex`
+    /// depends on.
     read_fragments: Option<ReadFragments>,
     read_schema: Option<lance_core::datatypes::Schema>,
     /// For a `Rewrite` carrying a fragment reuse entry: what it adds relative
@@ -117,6 +120,11 @@ pub struct TransactionRebase<'a> {
     /// settle it at commit time. A same-name CreateIndex that changed what
     /// the index is (its fields or type) still conflicts.
     staged_replay: bool,
+    /// A concurrent non-delete operation modified a fragment this delete also
+    /// modifies. Overlapping rows then still conflict: that operation may have
+    /// moved or changed the rows the delete predicate selected on, even when the
+    /// rows are now covered by the same deletion vector.
+    delete_row_overlap_requires_retry: bool,
 }
 
 /// The fragments a CreateIndex read, and the data files that replacements
@@ -139,6 +147,47 @@ struct ReadFragments {
 /// This happens when we have SRID, FRI, and row-id based indexes
 fn corrupted_by_frag_reuse(index: &IndexMetadata) -> bool {
     !is_system_index(index) && !index.results_are_row_addrs()
+}
+
+/// Whether a deferred-remap rewrite conflicts with user indices in a concurrent
+/// `CreateIndex`: either the table uses stable row IDs and an index stores row
+/// IDs, an index lacks a fragment bitmap, or a rewrite group straddles an
+/// index's fragment bitmap (directly or across earlier recorded compactions).
+fn deferred_rewrite_conflicts_with_indices(
+    new_indices: &[IndexMetadata],
+    groups: &[RewriteGroup],
+    uses_stable_row_ids: bool,
+    untagged_reuse: Option<&UntaggedReuse>,
+) -> bool {
+    if uses_stable_row_ids && new_indices.iter().any(corrupted_by_frag_reuse) {
+        return true;
+    }
+    for index in new_indices {
+        let Some(frag_bitmap) = &index.fragment_bitmap else {
+            return true;
+        };
+        for group in groups {
+            let mut indexed = 0usize;
+            let mut unindexed = 0usize;
+            for frag in &group.old_fragments {
+                let covered = match untagged_reuse {
+                    Some(reuse) => !reuse
+                        .compacted_from(frag.id as u32)
+                        .is_disjoint(frag_bitmap),
+                    None => frag_bitmap.contains(frag.id as u32),
+                };
+                if covered {
+                    indexed += 1;
+                } else {
+                    unindexed += 1;
+                }
+            }
+            if indexed > 0 && unindexed > 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A rewrite's fragment reuse intent as the rebase reads it: the entry at
@@ -228,13 +277,7 @@ fn is_ordered_subsequence(sub: &[FragReuseVersion], sup: &[FragReuseVersion]) ->
 /// Whether two segments describe the same logical index: the same keyed and
 /// covering fields and the same index type.
 fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
-    let type_url = |index: &IndexMetadata| {
-        index
-            .index_details
-            .as_ref()
-            .map(|details| details.type_url.clone())
-    };
-    a.declares_same_fields(b) && type_url(a) == type_url(b)
+    a.declares_same_fields(b) && a.declares_same_type(b)
 }
 
 /// Whether `operation` may make a nullability-affecting schema change: a
@@ -299,6 +342,7 @@ mod check;
 mod finish;
 mod init;
 pub(crate) mod message;
+mod missing_config;
 mod staged_update;
 
 impl<'a> TransactionRebase<'a> {
@@ -456,6 +500,73 @@ pub(crate) fn refuse_field_identity_change(
         ));
     }
     Ok(())
+}
+
+/// The first commit in `committed` that brings back a field id the appended
+/// `fragments` write after an earlier commit since `since` dropped it.
+///
+/// While field ids are reusable, dropping the highest-id column can free its
+/// id, and the next column added takes it. The appended files would then read
+/// back as that column: the dropped column's values under another name, or
+/// data the new column's type cannot decode. A drop alone stays compatible;
+/// the appended values are dropped with the column.
+///
+/// `Project` and `Merge` carry the schema they leave. An action set does not:
+/// its `AddField` ids are only minted when it applies, so one that adds a
+/// field while the id is gone counts as bringing it back once a later schema,
+/// or `latest`, shows the id again.
+fn readded_written_field<'t>(
+    fragments: &[Fragment],
+    since: &Manifest,
+    latest: &Manifest,
+    committed: &[(u64, &'t Transaction)],
+) -> Option<(u64, &'t Transaction)> {
+    let written = fragments
+        .iter()
+        .flat_map(|fragment| &fragment.files)
+        .flat_map(|file| file.fields.iter().copied())
+        .filter(|field_id| *field_id >= 0)
+        .collect::<HashSet<_>>();
+    written
+        .into_iter()
+        .filter_map(|field_id| {
+            let mut present = since.schema.field_by_id(field_id).is_some();
+            // An action set that may have minted the id while it was gone.
+            let mut may_have_readded = None;
+            for &(version, transaction) in committed {
+                match &transaction.operation {
+                    Operation::Project { schema, .. } | Operation::Merge { schema, .. } => {
+                        let now_present = schema.field_by_id(field_id).is_some();
+                        if now_present && !present {
+                            return Some(may_have_readded.unwrap_or((version, transaction)));
+                        }
+                        present = now_present;
+                        may_have_readded = None;
+                    }
+                    Operation::CompositeOperation(composite) => {
+                        for action in composite.iter_actions() {
+                            match action {
+                                Action::DropField(dropped)
+                                    if dropped.field().committed() == Some(field_id) =>
+                                {
+                                    present = false;
+                                }
+                                Action::AddField(_) if !present => {
+                                    may_have_readded.get_or_insert((version, transaction));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !present && latest.schema.field_by_id(field_id).is_some() {
+                return may_have_readded.or_else(|| committed.last().copied());
+            }
+            None
+        })
+        .min_by_key(|(version, _)| *version)
 }
 
 /// Every field of `read` is still the same field under the same id in

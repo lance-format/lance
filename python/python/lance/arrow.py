@@ -18,6 +18,8 @@ from ._arrow.bf16 import (  # noqa: F401
 )
 from .dependencies import _PANDAS_AVAILABLE
 from .dependencies import numpy as np
+from .lance import Statistics as Statistics
+from .lance import StatisticsAccumulator as StatisticsAccumulator
 from .lance import bfloat16_array
 
 __all__ = [
@@ -32,6 +34,8 @@ __all__ = [
     "ImageScalar",
     "ImageURIArray",
     "ImageURIType",
+    "Statistics",
+    "StatisticsAccumulator",
 ]
 
 # pandas is optional, so its bf16 extension array joins the namespace and __all__
@@ -66,13 +70,17 @@ def _to_logical_order(
     storage = tensors.storage
     num_tensors = len(storage)
     list_size = storage.type.list_size
-    indices = (
-        np.arange(num_tensors * list_size)
-        .reshape((num_tensors, *shape))
-        .transpose(0, *(np.array(permutation) + 1))
-        .reshape(-1)
-    )
     values = storage.values.slice(storage.offset * list_size, num_tensors * list_size)
+    physical_shape = (num_tensors, *shape)
+    axes = (0, *(axis + 1 for axis in permutation))
+    if pa.types.is_uint8(values.type) and values.null_count == 0:
+        # Transpose the bytes directly instead of building a full grid of indices.
+        # flatten copies even when moving a singleton axis leaves a contiguous view.
+        pixels = values.to_numpy().reshape(physical_shape)
+        logical_values = pa.array(pixels.transpose(axes).flatten())
+    else:
+        indices = np.arange(len(values)).reshape(physical_shape)
+        logical_values = values.take(pa.array(indices.transpose(axes).reshape(-1)))
     validity = None
     if storage.null_count:
         validity = storage.is_valid().buffers()[1]
@@ -81,7 +89,7 @@ def _to_logical_order(
         num_tensors,
         [validity],
         null_count=storage.null_count,
-        children=[values.take(pa.array(indices))],
+        children=[logical_values],
     )
     return logical_storage, [shape[axis] for axis in permutation]
 
@@ -205,12 +213,18 @@ class ImageArray(pa.ExtensionArray):
         Parameters
         ----------
         images : Union[pa.StringArray, pa.BinaryArray, pa.FixedShapeTensorArray,
-            Iterable]
+            pa.ChunkedArray, Iterable]
 
         Returns
         -------
         Union[ImageURIArray, EncodedImageArray, FixedShapeImageTensorArray]
         """
+        if isinstance(images, pa.ChunkedArray):
+            images = (
+                images.combine_chunks()
+                if images.chunks
+                else pa.nulls(0, type=images.type)
+            )
 
         if isinstance(images, (pa.StringArray, pa.LargeStringArray)):
             return pa.ExtensionArray.from_storage(ImageURIType(images.type), images)
@@ -249,14 +263,20 @@ class ImageURIArray(ImageArray):
     @classmethod
     def from_uris(
         cls,
-        uris: Union[pa.StringArray, pa.LargeStringArray, Iterable[Union[str, Path]]],
+        uris: Union[
+            pa.StringArray,
+            pa.LargeStringArray,
+            pa.ChunkedArray,
+            Iterable[Union[str, Path]],
+        ],
     ):
         """
         Create an ImageURIArray from an array or iterable of URIs (such as a list).
 
         Parameters
         ----------
-        uris : Union[pa.StringArray, pa.LargeStringArray, Iterable[Union[str, Path]]]
+        uris : Union[pa.StringArray, pa.LargeStringArray, pa.ChunkedArray,
+            Iterable[Union[str, Path]]]
 
         Returns
         -------
@@ -270,12 +290,19 @@ class ImageURIArray(ImageArray):
         <lance.arrow.ImageURIArray object at 0x...>
         ['file:///tmp/1.png']
         """
+        if isinstance(uris, pa.ChunkedArray):
+            uris = uris.combine_chunks() if uris.chunks else pa.nulls(0, type=uris.type)
+
         storage: pa.Array
         if isinstance(uris, (pa.StringArray, pa.LargeStringArray)):
             storage = uris
         elif isinstance(uris, Iterable):
+            unwrapped = (
+                uri.as_py() if isinstance(uri, pa.Scalar) else uri for uri in uris
+            )
             storage = pa.array(
-                (None if uri is None else str(uri) for uri in uris), type=pa.string()
+                (None if uri is None else str(uri) for uri in unwrapped),
+                type=pa.string(),
             )
         else:
             raise TypeError("Cannot build a ImageURIArray from {}".format(type(uris)))
@@ -532,10 +559,17 @@ class FixedShapeImageTensorArray(ImageArray):
         """
         Encode FixedShapeImageTensorArray to PNG bytes and return an EncodedImageArray.
 
+        Null images stay null.
+
         Parameters
         ----------
         encoder : Callable[np.ndarray], optional
-            An encoder function that takes a numpy.ndarray and returns an encoded image.
+            A function that takes a numpy.ndarray of images and returns an Arrow array
+            with one encoded image each. It receives only the images that are not null.
+            The default encoder writes PNG with Pillow and raises ``ValueError``
+            for pixel types other than uint8 and uint16, which PNG cannot store
+            losslessly. uint16 images must be 2-D; uint8 images can be 2-D or have
+            2, 3 or 4 channels. Pass an encoder for other pixel types.
         storage_type : pa.DataType, optional
             The storage type to use for the encoded images. Default is pa.binary().
             To support arrays with more than 2GiB of data, use pa.large_binary().
@@ -564,6 +598,15 @@ class FixedShapeImageTensorArray(ImageArray):
 
             from PIL import Image
 
+            # Pillow before 13 saved int8, int16, int32 and uint32 images as
+            # 16-bit PNG and silently rewrote pixels outside [0, 65535].
+            if x.dtype not in (np.uint8, np.uint16):
+                raise ValueError(
+                    f"The default PNG encoder only supports uint8 and uint16 "
+                    f"pixels, got {x.dtype}. Pass an encoder argument to encode "
+                    f"other pixel types."
+                )
+
             encoded_images = []
             for y in x:
                 with io.BytesIO() as buf:
@@ -586,9 +629,20 @@ class FixedShapeImageTensorArray(ImageArray):
                     "encoder argument."
                 )
 
-        return EncodedImageArray.from_storage(
-            EncodedImageType(storage_type), encoder(self.to_numpy())
-        )
+        if self.null_count == 0:
+            encoded = encoder(self.to_numpy())
+        elif self.null_count == len(self):
+            encoded = pa.nulls(len(self), storage_type)
+        else:
+            # A null image has no pixels to encode. Encode the others, then put
+            # each one back at its position.
+            valid = self.is_valid()
+            present = type(self).from_storage(self.type, self.storage.filter(valid))
+            mask = valid.to_numpy(zero_copy_only=False)
+            positions = pa.array(np.cumsum(mask) - 1, mask=~mask)
+            encoded = encoder(present.to_numpy()).take(positions)
+
+        return EncodedImageArray.from_storage(EncodedImageType(storage_type), encoded)
 
 
 class ImageScalar(pa.ExtensionScalar):
@@ -610,12 +664,19 @@ class FixedShapeImageTensorScalar(ImageScalar):
     pass
 
 
+def _is_bfloat16_target(target_type: Union[pa.DataType, str]) -> bool:
+    return isinstance(target_type, BFloat16Type) or target_type in ("bfloat16", "bf16")
+
+
 # TODO: Deprecate this method once the upstream work (apache/arrow#33103)
 # is merged and released.
 def cast(
-    arr: pa.Array, target_type: Union[pa.DataType, str], *args, **kwargs
-) -> pa.Array:
-    """Cast an array to another data type.
+    arr: Union[pa.Array, pa.ChunkedArray],
+    target_type: Union[pa.DataType, str],
+    *args,
+    **kwargs,
+) -> Union[pa.Array, pa.ChunkedArray]:
+    """Cast an array or chunked array to another data type.
 
     Extends :meth:`pyarrow.compute.cast` for lance defined extension types.
     In case where the casting can be handled by pyarrow natively, it falls back
@@ -630,17 +691,40 @@ def cast(
 
     Parameters
     ----------
-    arr : pyarrow.Array
-        Array to cast.
+    arr : pyarrow.Array or pyarrow.ChunkedArray
+        Array or chunked array to cast.
     target_type : pyarrow.DataType or str
         Target data type. Accepts anything :meth:`pyarrow.compute.cast` accepts.
         Additionally, accepts strings ``"bfloat16"``, ``"bf16"`` or
         :py:class:`~lance._arrow.bf16.BFloat16Type`.
 
     """
-    from ml_dtypes import bfloat16
+    is_bf16 = isinstance(arr.type, BFloat16Type)
+    to_bf16 = _is_bfloat16_target(target_type)
+    is_fsl = (
+        pa.types.is_fixed_size_list(arr.type)
+        and isinstance(target_type, pa.DataType)
+        and pa.types.is_fixed_size_list(target_type)
+    )
+    if isinstance(arr, pa.ChunkedArray):
+        if is_bf16 and to_bf16:
+            return arr
+        if is_bf16 or to_bf16 or is_fsl:
+            if not arr.chunks:
+                # A column may have no chunks; cast an empty array to get the type.
+                empty = cast(pa.nulls(0, type=arr.type), target_type, *args, **kwargs)
+                return pa.chunked_array([], type=empty.type)
+            return pa.chunked_array(
+                [cast(chunk, target_type, *args, **kwargs) for chunk in arr.chunks]
+            )
+        return pc.cast(arr, target_type, *args, **kwargs)
 
-    if isinstance(arr.type, BFloat16Type):
+    if is_bf16:
+        if to_bf16:
+            return arr
+
+        from ml_dtypes import bfloat16
+
         # Casting bf16 to other float types
         float_type = (
             pa.type_for_alias(target_type)
@@ -655,6 +739,8 @@ def cast(
         # Read the values directly so null slots do not make the conversion
         # fail; they are masked out again below.
         storage = arr.storage
+        if len(storage) == 0:
+            return pa.array([], type=float_type)
         np_arr = np.frombuffer(
             storage.buffers()[1],
             dtype=bfloat16,
@@ -664,27 +750,28 @@ def cast(
         float_arr = np_arr.astype(float_type.to_pandas_dtype())
         mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
         return pa.array(float_arr, mask=mask)
-    elif isinstance(target_type, BFloat16Type) or target_type in ["bfloat16", "bf16"]:
+    elif to_bf16:
+        from ml_dtypes import bfloat16
+
         if not pa.types.is_floating(arr.type):
             raise ValueError(
                 "Only support casting floating array to bfloat16 array,"
                 + f"got: {arr.type}"
             )
-        np_arr = arr.to_numpy(zero_copy_only=False)
-        bf16_arr = BFloat16Array.from_numpy(np_arr.astype(bfloat16))
-        if arr.null_count == 0:
-            return bf16_arr
+        # astype owns the converted values. Keep the read-only snapshot without
+        # copying the entire result again in BFloat16Array.from_numpy.
+        values = arr.to_numpy(zero_copy_only=False).astype(bfloat16)
+        values.setflags(write=False)
+        validity = arr.is_valid().buffers()[1] if arr.null_count else None
         return pa.Array.from_buffers(
             BFloat16Type(),
             len(arr),
-            [arr.is_valid().buffers()[1], bf16_arr.storage.buffers()[1]],
+            [validity, pa.py_buffer(values)],
             null_count=arr.null_count,
         )
-    elif pa.types.is_fixed_size_list(arr.type) and pa.types.is_fixed_size_list(
-        target_type
-    ):
+    elif is_fsl:
         # Casting fixed size list to fixed size list
-        list_type = typing.cast("pa.DataType", target_type)
+        list_type = typing.cast("pa.FixedSizeListType", target_type)
         if arr.type.list_size != list_type.list_size:
             raise ValueError(
                 "Only support casting fixed size list to fixed size list "
@@ -693,14 +780,12 @@ def cast(
         # ``arr.values`` ignores the array's offset and length, so slice it.
         list_size = list_type.list_size
         values = arr.values.slice(arr.offset * list_size, len(arr) * list_size)
-        values = cast(values, list_type.value_type)
-        if arr.null_count == 0:
-            return pa.FixedSizeListArray.from_arrays(values=values, list_size=list_size)
-        # ``from_arrays(mask=...)`` needs PyArrow 15; build from buffers so the
-        # validity bitmap is kept on every supported PyArrow version.
-        validity = arr.is_valid().buffers()[1]
+        values = cast(values, list_type.value_type, *args, **kwargs)
+        # Build from buffers so zero-width lists, target child field metadata,
+        # and validity bitmaps work across all supported PyArrow versions.
+        validity = arr.is_valid().buffers()[1] if arr.null_count else None
         return pa.Array.from_buffers(
-            pa.list_(values.type, list_size),
+            list_type,
             len(arr),
             [validity],
             null_count=arr.null_count,

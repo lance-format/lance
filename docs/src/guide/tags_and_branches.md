@@ -105,6 +105,34 @@ On Linux, a restricted process may be unable to identify the filesystem of an op
     To remove a version that has been tagged, you must first `LanceDataset.tags.delete()`
     the associated tag. 
 
+### Publish a validated snapshot
+
+`update` retains the old metadata. A later `replace_metadata` by name could
+apply the validation result to a different release. Use `publish` to replace the
+target and all metadata together if the observed tag is still current.
+
+```python
+release = ds.tags.observe("prod")
+try:
+    target = ds.checkout_version(("candidate", 2))
+    if validate(target):
+        release.publish(target, metadata={"qa": "passed", "run": "r17"})
+finally:
+    release.close()
+```
+
+Keep the checkout unchanged throughout validation and publication. An empty
+map clears all metadata. Lance rereads the committed manifest and checks the
+branch generation before writing the tag. After a conflict, observe the tag
+again and reconsider the release. If the response is lost, first read the tag
+to see whether publication succeeded.
+
+This requires a native write-once manifest with a transaction and timestamp.
+The same storage limits as `observe` apply. Use native memory, supported local
+Unix filesystems with Lance coordination, or native GCS or Azure with the
+default HTTP transport. Cloud writes must fit a single PUT. Coordinate cleanup
+and table deletion separately while validating and publishing a version.
+
 ## Branches
 
 Branches manage parallel lines of dataset evolution. You can create a branch from an existing version or tag, read and write to it independently, and checkout different branches. You can `create`, `delete`, `list`, and `checkout` branches.
@@ -119,6 +147,20 @@ The `reference` parameter works the same as for Tags (see above).
     Each branch maintains its own linear version history, so version numbers may overlap across branches. Use `(branch_name, version_number)` tuples as global identifiers for operations like `checkout_version` and `tags.create`.
 
     `"main"` is reserved for the default branch. Use `"main"` or `None` when referring to the default branch in reference tuples or checkout APIs, but choose a different name when creating, deleting, or updating branches.
+
+### Opening a managed branch from Rust
+
+A namespace that manages table versions must keep branch references under
+`_refs/branches/` at the table root to support direct reads from the Rust SDK.
+`DatasetBuilder::from_namespace(...)` uses the catalog to locate the
+manifest. For a non-main branch, the SDK also reads the branch reference to
+distinguish a branch from one later created under the same name.
+
+For example, if `_refs/branches/dev.json` is missing, loading a dataset with
+`with_branch("dev", Some(2))` fails with `RefNotFound` even if the catalog
+returns a readable manifest for version 2. Opening the latest version with
+`with_branch("dev", None)` requires the same reference. Delegated
+`QueryTable` requests are outside the scope of this requirement.
 
 ### Create and checkout branches
 

@@ -15,33 +15,115 @@ use datafusion_execution::memory_pool::{
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
+use lance_io::scheduler::PayloadReadBudget;
 
 /// Accounting shared by the physical segments of one native FTS search.
 #[doc(hidden)]
 pub struct FtsSearchMemory {
     consumer: MemoryReservation,
+    pool: Arc<dyn MemoryPool>,
     // Shared by every physical segment, even when the segments run in
     // separate execution streams. No partition peak is known before loading.
     partition: Arc<tokio::sync::Mutex<()>>,
     backing: Mutex<HashMap<usize, Weak<MemoryReservation>>>,
+    cpu_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl std::fmt::Debug for FtsSearchMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FtsSearchMemory")
+            .field("consumer", &self.consumer)
+            .field("pool", &self.pool)
+            .field("partition", &self.partition)
+            .field("backing", &self.backing)
+            .field("has_cpu_step_hook", &self.cpu_step_hook.is_some())
+            .finish()
+    }
+}
+
+impl PayloadReadBudget for FtsSearchMemory {
+    fn reserve(&self, bytes: u64) -> Result<Box<dyn Send + Sync>> {
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| Error::invalid_input("FTS read allocation exceeds usize::MAX"))?;
+        let reservation = self.reservation();
+        reserve_bytes(Some(&reservation), bytes)?;
+        Ok(Box::new(reservation))
+    }
 }
 
 impl FtsSearchMemory {
+    /// Whether `error` is a memory-pool reservation refusal from [`FtsSearchMemory`].
+    #[doc(hidden)]
+    pub fn is_budget_error(error: &Error) -> bool {
+        matches!(
+            error.find_root(),
+            Error::External { source }
+                if matches!(
+                    source.downcast_ref::<datafusion_common::DataFusionError>(),
+                    Some(datafusion_common::DataFusionError::ResourcesExhausted(_))
+                )
+        )
+    }
+
     /// Use the task's pool for query-owned allocations when it can refuse reservations.
     pub fn for_pool(pool: &Arc<dyn MemoryPool>) -> Option<Arc<Self>> {
+        Self::new_with_hook(pool, None)
+    }
+
+    /// Construct a bounded search memory with a deterministic per-instance hook
+    /// invoked inside CPU residual document work (for in-flight cancellation tests).
+    #[doc(hidden)]
+    pub fn for_pool_with_cpu_hook(
+        pool: &Arc<dyn MemoryPool>,
+        hook: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Arc<Self>> {
+        Self::new_with_hook(pool, Some(hook))
+    }
+
+    fn new_with_hook(
+        pool: &Arc<dyn MemoryPool>,
+        cpu_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Arc<Self>> {
         if matches!(pool.memory_limit(), MemoryLimit::Infinite) {
             return None;
         }
         Some(Arc::new(Self {
             consumer: MemoryConsumer::new("FTS search").register(pool),
+            pool: pool.clone(),
             partition: Arc::default(),
             backing: Mutex::default(),
+            cpu_step_hook,
         }))
+    }
+
+    pub(crate) fn run_cpu_step_hook(&self) {
+        if let Some(hook) = &self.cpu_step_hook {
+            hook();
+        }
     }
 
     /// A reservation owned by one scoring stage or result allocation.
     pub fn reservation(&self) -> MemoryReservation {
         self.consumer.new_empty()
+    }
+
+    pub(crate) fn budget_identity(
+        self: &Arc<Self>,
+    ) -> crate::scalar::lance_format::AdmittedBudgetIdentity {
+        let budget: Arc<dyn PayloadReadBudget> = self.clone();
+        crate::scalar::lance_format::AdmittedBudgetIdentity::from_arc(&budget)
+    }
+
+    pub(super) fn matches_budget(
+        &self,
+        budget: &dyn PayloadReadBudget,
+        pool: &Arc<dyn MemoryPool>,
+    ) -> bool {
+        self.matches_budget_only(budget) && Arc::ptr_eq(&self.pool, pool)
+    }
+
+    pub(super) fn matches_budget_only(&self, budget: &dyn PayloadReadBudget) -> bool {
+        std::ptr::addr_eq(self as &dyn PayloadReadBudget, budget)
     }
 
     /// Pin the decoded backing of a cached value for the lifetime of a query reader.
@@ -87,8 +169,12 @@ impl FtsSearchMemory {
     pub(super) fn pin_postings(
         &self,
         postings: &[PostingAllocations],
+        strict: bool,
     ) -> Result<Vec<Vec<Arc<MemoryReservation>>>> {
         self.pin_allocations(postings, |pending, bytes| {
+            if strict {
+                return reserve_bytes(Some(pending), bytes);
+            }
             // The partition holds the search's only permit. Its match or phrase
             // cursors advance together, so none can release to admit another.
             if bytes != 0 && pending.try_grow(bytes).is_err() {
@@ -454,8 +540,11 @@ mod tests {
             allocation
         };
         let permit = memory.admit_partition().await;
+        let strict = memory.pin_postings(&[allocation(1), allocation(2)], true);
+        assert!(matches!(strict, Err(Error::External { .. })));
+        assert_eq!(pool.reserved(), 0);
         let pins = memory
-            .pin_postings(&[allocation(1), allocation(2)])
+            .pin_postings(&[allocation(1), allocation(2)], false)
             .unwrap();
         assert_eq!(pool.reserved(), 8);
         let error = memory.pin_lengths(allocation(3)).unwrap_err();

@@ -325,8 +325,11 @@ fn convert_timestamp_type<'local>(
         )?
         .l()?;
 
-    let timezone_str = timezone.unwrap_or("-");
-    let j_timezone = env.new_string(timezone_str)?;
+    // Arrow Java represents a timestamp without a timezone with a null timezone.
+    let j_timezone = match timezone {
+        Some(timezone) => env.new_string(timezone)?.into(),
+        None => JObject::null(),
+    };
 
     Ok(env.new_object(
         class,

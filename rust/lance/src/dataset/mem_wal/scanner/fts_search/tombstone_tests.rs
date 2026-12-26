@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::Dataset;
 use crate::dataset::mem_wal::scanner::LsmScanner;
-use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriterConfig};
+use crate::dataset::mem_wal::{DatasetMemWalExt, ShardWriter};
 use crate::index::DatasetIndexExt;
 
 fn string_array(data_type: &DataType, values: &[&str]) -> ArrayRef {
@@ -150,8 +150,13 @@ async fn latest_scanner(
     }
 }
 
-fn fast_writer_config(shard: Uuid) -> ShardWriterConfig {
-    ShardWriterConfig::new(shard).with_max_wal_flush_interval(Duration::from_millis(10))
+async fn open_fast_writer(dataset: &Dataset, shard: Uuid) -> ShardWriter {
+    dataset
+        .mem_wal_writer_builder(shard)
+        .with_max_wal_flush_interval(Duration::from_millis(10))
+        .open()
+        .await
+        .unwrap()
 }
 
 #[rstest]
@@ -177,10 +182,7 @@ async fn utf8_and_large_utf8_pk_tombstones_filtered(
     )
     .await;
 
-    let writer = dataset
-        .mem_wal_writer(shard, fast_writer_config(shard))
-        .await
-        .unwrap();
+    let writer = open_fast_writer(&dataset, shard).await;
     writer
         .put(vec![single_pk_batch(
             &schema,
@@ -245,10 +247,7 @@ async fn pk_tombstone_query_shapes_and_limit_refill(#[values(false, true)] flush
     let (dataset, schema, shard) =
         setup_single_pk_dataset("fts_pk_tombstone_shapes", &data_type, true, true, false).await;
 
-    let writer = dataset
-        .mem_wal_writer(shard, fast_writer_config(shard))
-        .await
-        .unwrap();
+    let writer = open_fast_writer(&dataset, shard).await;
     writer
         .put(vec![single_pk_batch(
             &schema,
@@ -347,10 +346,7 @@ async fn pk_tombstone_query_shapes_and_limit_refill(#[values(false, true)] flush
 
     // Delete then re-insert must return the resurrected live row.
     let (resurrect_writer, resurrect_memtables) = if flushed {
-        let writer = dataset
-            .mem_wal_writer(shard, fast_writer_config(shard))
-            .await
-            .unwrap();
+        let writer = open_fast_writer(&dataset, shard).await;
         writer
             .put(vec![single_pk_batch(&schema, &[("alpha", 10, "reborn")])])
             .await
@@ -452,10 +448,7 @@ async fn composite_pk_string_component_tombstone_filtered(#[values(false, true)]
     let dataset = Arc::new(dataset);
     let shard = Uuid::new_v4();
 
-    let writer = dataset
-        .mem_wal_writer(shard, fast_writer_config(shard))
-        .await
-        .unwrap();
+    let writer = open_fast_writer(&dataset, shard).await;
     let delete_keys = RecordBatch::try_new(
         Arc::new(ArrowSchema::new(vec![
             Field::new("tenant", DataType::Utf8, false),

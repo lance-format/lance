@@ -19,8 +19,8 @@ use crate::scalar::expression::{SargableQueryParser, ScalarQueryParser};
 #[cfg(test)]
 use crate::scalar::in_list_bytes::BorrowedBytes;
 use crate::scalar::registry::{
-    BasicTrainer, QueryDomain, ScalarIndexPlugin, TrainingCriteria, TrainingOrdering,
-    TrainingRequest,
+    BasicTrainer, QueryDomain, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
+    TrainingOrdering, TrainingRequest, single_flight_store_bound_open,
 };
 use crate::scalar::seed::IndexSeedWriter;
 use crate::scalar::{
@@ -28,7 +28,9 @@ use crate::scalar::{
 };
 use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache, WeakLanceCache};
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_encoding::encodings::logical::primitive::new_valid_placeholder;
 use lance_index_core::remapping::RowAddrTranslator;
 use lance_index_core::remapping::{
     BatchRowIdRemapper, remap_row_addrs_tree_map_async, stored_addresses_unchanged,
@@ -44,6 +46,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field};
 use datafusion_common::ScalarValue;
 use datafusion_execution::SendableRecordBatchStream;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_table::format::index_seed::{
     ZONEMAP_SEED_FORMAT_VERSION as SEED_FORMAT_VERSION,
@@ -368,7 +371,7 @@ impl NullRowsState {
 /// 2           | 15  | 16  | 2
 /// 3           | 20  | 23  | 4
 pub struct ZoneMapIndex {
-    soa: soa::ZoneMapSoa,
+    soa: Arc<soa::ZoneMapSoa>,
     data_type: DataType,
     // The maximum rows per zone provided by user
     rows_per_zone: u64,
@@ -461,6 +464,38 @@ impl ZoneMapIndex {
         self.soa.to_record_batch(self.rows_per_zone)
     }
 
+    /// Fragment IDs recorded in this segment, before fragment-reuse remapping.
+    ///
+    /// Unlike [`Index::calculate_included_frags`], this includes retired source
+    /// fragments whose zones are still stored in the file. Maintenance that
+    /// replaces zones by their stored IDs must compare against this coverage.
+    ///
+    /// ```
+    /// # use lance_index::scalar::zonemap::ZoneMapIndex;
+    /// # use roaring::RoaringBitmap;
+    /// # fn example(index: &ZoneMapIndex) -> lance_core::Result<()> {
+    /// let refreshed_sources = RoaringBitmap::from_iter([0, 1]);
+    /// let needs_rebuild = !index.stored_fragment_ids()?.is_disjoint(&refreshed_sources);
+    /// # let _ = needs_rebuild;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn stored_fragment_ids(&self) -> Result<RoaringBitmap> {
+        let mut fragments = RoaringBitmap::new();
+        for &fragment_id in self.soa.fragment_ids() {
+            let fragment = u32::try_from(fragment_id).map_err(|_| {
+                Error::index(format!("zone fragment id {fragment_id} exceeds u32::MAX"))
+            })?;
+            if fragment == RowAddress::TOMBSTONE_FRAG {
+                return Err(Error::index(format!(
+                    "zone fragment id {fragment} is reserved"
+                )));
+            }
+            fragments.insert(fragment);
+        }
+        Ok(fragments)
+    }
+
     /// The file version this segment was loaded from.
     pub fn version(&self) -> ZoneMapIndexVersion {
         self.version
@@ -481,6 +516,37 @@ impl ZoneMapIndex {
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<Option<Arc<RowAddrTreeMap>>> {
         self.null_rows.load(metrics).await
+    }
+
+    /// Persisted exact null positions for this segment.
+    ///
+    /// `None` means the segment has no null bitmap: a legacy file, or an index
+    /// built with `store_null_bitmap = false`. The returned map is the stored
+    /// address-domain bitmap and is not remapped through fragment reuse.
+    pub async fn persisted_null_rows(&self) -> Result<Option<Arc<RowAddrTreeMap>>> {
+        if !self.has_null_bitmap() {
+            return Ok(None);
+        }
+        self.load_null_rows(None).await
+    }
+
+    /// Persisted null positions translated into the current dataset address domain.
+    ///
+    /// Applies the same fragment-alias and fragment-reuse remapping as query
+    /// search. `None` has the same meaning as [`Self::persisted_null_rows`].
+    pub async fn remapped_null_rows(&self) -> Result<Option<RowAddrTreeMap>> {
+        let Some(stored) = self.persisted_null_rows().await? else {
+            return Ok(None);
+        };
+        if let Some(remapper) = &self.fri {
+            Ok(Some(remapper.remap_row_addrs_tree_map(stored.as_ref())))
+        } else if let Some(remapper) = &self.batch_remapper {
+            Ok(Some(
+                remap_row_addrs_tree_map_async(remapper.as_ref(), stored.as_ref()).await?,
+            ))
+        } else {
+            Ok(Some(stored.as_ref().clone()))
+        }
     }
 
     /// Number of zones in this index.
@@ -511,8 +577,10 @@ impl ZoneMapIndex {
     fn mutate_zones(&mut self, f: impl FnOnce(&mut Vec<ZoneMapStatistics>)) {
         let mut zones = self.zones();
         f(&mut zones);
-        self.soa = soa::ZoneMapSoa::from_zones(&self.data_type, &zones, self.version)
-            .expect("rebuild ZoneMapSoa after test mutation");
+        self.soa = Arc::new(
+            soa::ZoneMapSoa::from_zones(&self.data_type, &zones, self.version)
+                .expect("rebuild ZoneMapSoa after test mutation"),
+        );
     }
 
     /// The builder parameters that reproduce this index's configuration.
@@ -613,7 +681,7 @@ impl ZoneMapIndex {
     pub fn value_range_over<'a>(
         segments: impl IntoIterator<Item = &'a Self>,
     ) -> Option<(ScalarValue, ScalarValue)> {
-        soa::ZoneMapSoa::value_range_over(segments.into_iter().map(|segment| &segment.soa))
+        soa::ZoneMapSoa::value_range_over(segments.into_iter().map(|segment| segment.soa.as_ref()))
     }
 
     /// A scalar usable as a global-range bound: non-null and, for floats, non-NaN.
@@ -1140,7 +1208,7 @@ impl ZoneMapIndex {
         let soa = soa::ZoneMapSoa::from_record_batch(&data, version)?;
         let data_type = soa.data_type().clone();
         Ok(Self {
-            soa,
+            soa: Arc::new(soa),
             data_type,
             rows_per_zone,
             use_seeds,
@@ -1152,6 +1220,42 @@ impl ZoneMapIndex {
             index_cache: WeakLanceCache::from(index_cache),
             null_rows,
         })
+    }
+
+    /// Share this index's zones with another request, which reads and remaps
+    /// through its own store, remapper and cache handle.
+    fn rebind_for_request(
+        &self,
+        store: Arc<dyn IndexStore>,
+        fri: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+    ) -> Self {
+        debug_assert!(fri.is_none() || batch_remapper.is_none());
+        let index_cache = WeakLanceCache::from(index_cache);
+        let null_rows = match &self.null_rows {
+            // Keeping the instance id shares a bitmap that is already cached.
+            NullRowsState::Lazy(lazy) => NullRowsState::Lazy(LazyNullBitmap {
+                instance_id: lazy.instance_id,
+                buffer_index: lazy.buffer_index,
+                store: store.clone(),
+                index_cache: index_cache.clone(),
+            }),
+            NullRowsState::Absent | NullRowsState::Loaded(_) => self.null_rows.clone(),
+        };
+        Self {
+            soa: self.soa.clone(),
+            data_type: self.data_type.clone(),
+            rows_per_zone: self.rows_per_zone,
+            use_seeds: self.use_seeds,
+            version: self.version,
+            store_null_bitmap: self.store_null_bitmap,
+            store,
+            fri,
+            batch_remapper,
+            index_cache,
+            null_rows,
+        }
     }
 }
 
@@ -1329,6 +1433,7 @@ impl ScalarIndex for ZoneMapIndex {
         dest_store: &dyn IndexStore,
         _old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("zone map update")?;
         // Train new zones for the incoming data stream
         let schema = new_data.schema();
         let value_type = schema.field(0).data_type().clone();
@@ -1391,6 +1496,10 @@ impl ScalarIndex for ZoneMapIndex {
     fn derive_index_params(&self) -> Result<ScalarIndexParams> {
         let params = serde_json::to_value(self.builder_params())?;
         Ok(ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap).with_params(&params))
+    }
+
+    async fn is_all_null(&self) -> Result<bool> {
+        Ok(self.soa.is_all_null())
     }
 
     /// Single-segment `[min, max]` folded from this index's zones; see
@@ -1563,12 +1672,15 @@ pub async fn merge_zonemap_indices(
     dest_store: &dyn IndexStore,
     fragment_filter: &RoaringBitmap,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     let sources: Vec<_> = source_indices
         .iter()
         .map(|&source| (source, fragment_filter))
         .collect();
     merge_zonemap_indices_with_filters(&sources, dest_store).await
 }
+
+const MAX_MERGE_NULL_PRELOAD_CONCURRENCY: usize = 16;
 
 /// Merge caller-selected segments, keeping only the fragments listed for each source.
 /// If a source is remapped, its filter names the destination fragments.
@@ -1586,18 +1698,57 @@ pub async fn merge_zonemap_indices_with_filters(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
-    let mut preloaded_nulls = Vec::with_capacity(sources.len());
-    for &(source, fragment_filter) in sources {
-        if source.batch_remapper.is_some() || (!fragment_filter.is_empty() && source.fri.is_some())
-        {
-            preloaded_nulls.push(source.load_null_rows(None).await?);
-        } else {
-            preloaded_nulls.push(None);
-        }
-    }
-    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))?
+    collect_zonemap_sources_with_remapping(sources, dest_store)
+        .await?
         .write_segment(dest_store)
         .await
+}
+
+/// Collect retained zones, loading lazy null rows when address validation or
+/// translation needs them, before optionally adding freshly trained zones.
+#[doc(hidden)]
+pub async fn collect_zonemap_sources_with_remapping(
+    sources: &[(&ZoneMapIndex, &RoaringBitmap)],
+    dest_store: &dyn IndexStore,
+) -> Result<ZoneMapIndexBuilder> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
+    let mut preloaded_nulls: Vec<Option<Arc<RowAddrTreeMap>>> = vec![None; sources.len()];
+    let qualifying: Vec<(usize, &ZoneMapIndex)> = sources
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(source, fragment_filter))| {
+            (source.batch_remapper.is_some()
+                || (!fragment_filter.is_empty() && source.fri.is_some()))
+            .then_some((idx, source))
+        })
+        .collect();
+    let concurrency = qualifying
+        .iter()
+        .map(|(_, source)| source.store.io_parallelism())
+        .fold(dest_store.io_parallelism(), usize::min)
+        .clamp(1, MAX_MERGE_NULL_PRELOAD_CONCURRENCY)
+        .min(qualifying.len());
+
+    if qualifying.len() <= 1 || concurrency == 1 {
+        for (idx, source) in qualifying {
+            preloaded_nulls[idx] = source.load_null_rows(None).await?;
+        }
+    } else {
+        // Materialize futures in source order and drive them through `buffered` so
+        // the earliest qualifying source error wins deterministically.
+        let loads: Vec<_> = qualifying
+            .into_iter()
+            .map(|(idx, source)| async move {
+                let null_rows = source.load_null_rows(None).await?;
+                Ok::<_, Error>((idx, null_rows))
+            })
+            .collect();
+        let mut stream = stream::iter(loads).buffered(concurrency);
+        while let Some((idx, null_rows)) = stream.try_next().await? {
+            preloaded_nulls[idx] = null_rows;
+        }
+    }
+    collect_zonemap_sources_inner(sources, Some(&preloaded_nulls))
 }
 
 /// Collect the zones retained by each source's fragment filter.
@@ -1605,6 +1756,7 @@ pub async fn merge_zonemap_indices_with_filters(
 pub fn collect_zonemap_sources(
     sources: &[(&ZoneMapIndex, &RoaringBitmap)],
 ) -> Result<ZoneMapIndexBuilder> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment merge")?;
     collect_zonemap_sources_inner(sources, None)
 }
 
@@ -1820,10 +1972,11 @@ pub struct ZoneMapIndexBuilderParams {
 }
 
 static DEFAULT_ROWS_PER_ZONE: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE")
-        .unwrap_or_else(|_| (ROWS_PER_ZONE_DEFAULT).to_string())
-        .parse()
-        .expect("failed to parse LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE",
+        ROWS_PER_ZONE_DEFAULT,
+        0,
+    )
 });
 
 impl Default for ZoneMapIndexBuilderParams {
@@ -1953,6 +2106,7 @@ impl ZoneMapIndexBuilder {
         scanned: ScannedZones,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("zone map segment write")?;
         if self.version != ZoneMapIndexVersion::CURRENT {
             return Err(Error::not_supported_source(
                 "cannot add data to legacy ZoneMap segments; rebuild them from their data (optimize_indices) instead".into(),
@@ -2006,6 +2160,7 @@ impl ZoneMapIndexBuilder {
     /// the value column followed by `_rowaddr`, matching the dataset scan order enforced
     /// by the scalar index registry.
     pub async fn train(&mut self, batches_source: SendableRecordBatchStream) -> Result<()> {
+        crate::resources::admission::check_unscoped_index_build("zonemap build")?;
         let items_type = self.items_type.clone();
         let trainer = ParallelZoneTrainer::new(
             move || ZoneMapProcessor::new(items_type.clone()),
@@ -2078,12 +2233,10 @@ impl ZoneMapIndexBuilder {
             let bounds = new_empty_array(&self.items_type);
             (bounds.clone(), bounds)
         } else if matches!(self.items_type, DataType::Struct(_)) {
-            // Scalar index files use v2.0, which cannot encode struct validity. Nested
+            // Scalar index files can use v2.0, which cannot encode struct validity. Nested
             // bounds are never consulted, so persist a valid placeholder and restore the
             // typed-null sentinel when loading the index.
-            let placeholder = ScalarValue::new_default(&self.items_type)?;
-            let bounds =
-                ScalarValue::iter_to_array(std::iter::repeat_n(placeholder, self.maps.len()))?;
+            let bounds = new_valid_placeholder(&self.items_type, self.maps.len())?;
             (bounds.clone(), bounds)
         } else if self.version == ZoneMapIndexVersion::V0 {
             // Version 0 readers take a NaN max as the marker that the zone
@@ -2191,6 +2344,7 @@ impl ZoneMapIndexBuilder {
     }
 
     pub async fn write_index(mut self, index_store: &dyn IndexStore) -> Result<Vec<IndexFile>> {
+        crate::resources::admission::check_unscoped_index_build("zone map index write")?;
         let resolved_null_rows = self.resolve_null_rows().await?.map(std::mem::take);
         let record_batch = self.zonemap_stats_as_batch()?;
 
@@ -2502,6 +2656,7 @@ impl BasicTrainer for ZoneMapIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("zonemap trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<ZoneMapIndexTrainingRequest>()
             .map_err(|_| {
@@ -2525,6 +2680,13 @@ impl BasicTrainer for ZoneMapIndexPlugin {
     }
 }
 
+fn downcast_cached(index: &dyn ScalarIndex) -> Result<&ZoneMapIndex> {
+    index
+        .as_any()
+        .downcast_ref::<ZoneMapIndex>()
+        .ok_or_else(|| Error::internal("cached ZoneMap index has an unexpected type"))
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for ZoneMapIndexPlugin {
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
@@ -2537,6 +2699,10 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
 
     fn name(&self) -> &str {
         "ZoneMap"
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {
@@ -2669,6 +2835,39 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         .await? as Arc<dyn ScalarIndex>)
     }
 
+    async fn get_or_insert_in_cache(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        cache: &LanceCache,
+        load: ScalarIndexLoad<'_>,
+    ) -> Result<Arc<dyn ScalarIndex>> {
+        let rebind_store = index_store.clone();
+        single_flight_store_bound_open(index_store, cache, load, |index| async move {
+            let index = downcast_cached(index.as_ref())?;
+            Ok(Some(
+                Arc::new(index.rebind_for_request(rebind_store, frag_reuse_index, None, cache))
+                    as Arc<dyn ScalarIndex>,
+            ))
+        })
+        .await
+    }
+
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        let index = downcast_cached(index)?;
+        Ok(Some(
+            Arc::new(index.rebind_for_request(index_store, None, remapping, cache))
+                as Arc<dyn ScalarIndex>,
+        ))
+    }
+
     fn might_use_seeds(&self, index_details: &prost_types::Any) -> bool {
         index_details
             .to_msg::<pbold::ZoneMapIndexDetails>()
@@ -2708,6 +2907,7 @@ impl ScalarIndexPlugin for ZoneMapIndexPlugin {
         index_details: &prost_types::Any,
         dest_store: &dyn IndexStore,
     ) -> Result<Option<CreatedIndex>> {
+        crate::resources::admission::check_unscoped_index_build("zone map update from seeds")?;
         // Only an index that records its zone size can take seeds.
         if index_details
             .to_msg::<pbold::ZoneMapIndexDetails>()
@@ -3849,6 +4049,7 @@ pub async fn build_zonemap_segment(
     refreshed_fragments: &[u64],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment build")?;
     let scanned = match scan {
         Some(scan) => {
             let data_type = match &base {
@@ -3897,6 +4098,7 @@ pub async fn write_zonemap_segment(
     refreshed_fragments: &[u64],
     dest_store: &dyn IndexStore,
 ) -> Result<CreatedIndex> {
+    crate::resources::admission::check_unscoped_index_build("zone map segment write")?;
     base.into_builder(data_type, refreshed_fragments)?
         .write_with_new_zones(reused, scanned, dest_store)
         .await

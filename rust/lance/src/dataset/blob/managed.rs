@@ -11,12 +11,12 @@ use std::{
 use arrow_array::{ArrayRef, StructArray};
 use arrow_schema::Field as ArrowField;
 use lance_datafusion::utils::from_datafusion_stream;
-use object_store::path::Path;
+use lance_io::storage::Path;
 
 use super::locate::join_base_and_relative_path;
 use crate::dataset::Dataset;
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, ObjectStoreRegistry};
+use lance_io::storage::{Storage, StorageRegistry};
 use lance_io::stream::SendableRecordBatchStream;
 use lance_table_runtime::blob::field_contains_blob;
 
@@ -55,7 +55,7 @@ pub(super) async fn blob_descriptor_stream(
 /// Where a managed blob base sits relative to the dataset being cleaned.
 #[derive(Clone)]
 enum BaseResolution {
-    Resolved(Arc<ObjectStore>, Path),
+    Resolved(Arc<Storage>, Path),
     /// Opened store is not the dataset being cleaned.
     Foreign,
     /// The base did not open.
@@ -77,7 +77,7 @@ pub(in crate::dataset) async fn managed_paths(
 ) -> Result<Vec<(Option<String>, Path, u64)>> {
     let local_root = tokio::sync::OnceCell::new();
     let retained_key =
-        async |store: &ObjectStore, path: &Path| match store.resolve_local_reference(path).await {
+        async |store: &Storage, path: &Path| match store.resolve_local_reference(path).await {
             Ok(key) => key.and_then(|p| p.into_os_string().into_string().ok()),
             Err(error) => {
                 tracing::warn!(%path, %error, "Cannot resolve retained local blob reference");
@@ -85,7 +85,7 @@ pub(in crate::dataset) async fn managed_paths(
             }
         };
     let base = &owner.table_state.base;
-    let owner_store = &owner.table_state.object_store;
+    let owner_store = &owner.table_state.storage;
     // OpenDAL trims whitespace at the end of a key, so append the directory
     // before normalizing to preserve trailing spaces in the table name.
     let directories = [base.clone().join("_blobs"), base.clone().join("data")];
@@ -178,12 +178,12 @@ pub(in crate::dataset) async fn managed_paths(
 // Store prefixes can omit the endpoint. A possible match is sufficient to
 // protect a live path, but only the same opened store proves prior ownership.
 fn matches_store(
-    registry: &ObjectStoreRegistry,
-    owner: &ObjectStore,
-    store: &ObjectStore,
+    registry: &StorageRegistry,
+    owner: &Storage,
+    store: &Storage,
     retained: bool,
 ) -> bool {
-    Arc::ptr_eq(&owner.inner, &store.inner)
+    owner.same_backend(store)
         || (retained && may_be_same_store(registry, owner, store.scheme(), &store.store_prefix))
 }
 
@@ -191,12 +191,12 @@ fn primary_root(dataset: &Dataset, owner: &Dataset, retained: bool) -> BaseResol
     let registry = dataset.session.store_registry();
     if matches_store(
         registry.as_ref(),
-        &owner.table_state.object_store,
-        &dataset.table_state.object_store,
+        &owner.table_state.storage,
+        &dataset.table_state.storage,
         retained,
     ) {
         BaseResolution::Resolved(
-            dataset.table_state.object_store.clone(),
+            dataset.table_state.storage.clone(),
             dataset.table_state.base.clone(),
         )
     } else {
@@ -216,11 +216,11 @@ async fn registered_root(
         return Ok(root.clone());
     }
     let registry = dataset.session.store_registry();
-    let root = match dataset.object_store(Some(base_id)).await {
+    let root = match dataset.storage(Some(base_id)).await {
         Ok(base_store) => {
             if !matches_store(
                 registry.as_ref(),
-                &owner.table_state.object_store,
+                &owner.table_state.storage,
                 &base_store,
                 retained,
             ) {
@@ -252,8 +252,8 @@ async fn registered_root(
 /// `prefix` comes from the opened store and includes an Azure account.
 /// An unknown provider or a prefix that is not `scheme$location` matches.
 pub(in crate::dataset) fn may_be_same_store(
-    registry: &ObjectStoreRegistry,
-    owner: &ObjectStore,
+    registry: &StorageRegistry,
+    owner: &Storage,
     scheme: &str,
     prefix: &str,
 ) -> bool {
@@ -311,7 +311,15 @@ fn prefix_location<'a>(prefix: &'a str, scheme: &str) -> Option<&'a str> {
 /// `None` for primary storage, or `Some(id)` for a registered base. Write the
 /// returned array only to that base, using the same base registry. Reusing
 /// primary-storage objects in a registered base requires a registered base
-/// whose URI matches the dataset URI; otherwise this function returns an error.
+/// whose path is spelled exactly like the dataset URI, or resolves to the same
+/// storage authority, store prefix and path with the same effective store
+/// params (so a trailing slash or scheme case is tolerated). A differently
+/// spelled base also needs its store to share the dataset store's backend, or
+/// both must come from the same built-in local or cloud provider, so such a
+/// `memory://` or custom-provider base usually does not match.
+/// If several match, a base marked `is_dataset_root` wins, then an exact
+/// spelling, then the lowest ID. If none matches, this function returns an
+/// error.
 ///
 /// ```
 /// # use std::sync::Arc;
@@ -382,8 +390,8 @@ mod tests {
     use lance_core::datatypes::BlobKind;
     use lance_core::{Error, utils::tempfile::TempStrDir};
     use lance_file::version::LanceFileVersion;
-    use lance_io::object_store::storage_options::StorageOptionsAccessor;
-    use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
+    use lance_io::storage::storage_options::StorageOptionsAccessor;
+    use lance_io::storage::{Storage, StorageParams, StorageRegistry};
     use lance_table::feature_flags::FLAG_MANAGED_BLOBS;
     use lance_table::format::BasePath;
     use rstest::rstest;
@@ -507,18 +515,18 @@ mod tests {
         }
     }
 
-    async fn opened_store(uri: &str, options: &[(&str, &str)]) -> Arc<ObjectStore> {
+    async fn opened_store(uri: &str, options: &[(&str, &str)]) -> Arc<Storage> {
         let options = options
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        let params = ObjectStoreParams {
+        let params = StorageParams {
             storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
                 options,
             ))),
             ..Default::default()
         };
-        ObjectStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()), uri, &params)
+        Storage::from_uri_and_params(Arc::new(StorageRegistry::default()), uri, &params)
             .await
             .unwrap()
             .0
@@ -526,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_scheme_alias_names_one_store() {
-        let registry = ObjectStoreRegistry::default();
+        let registry = StorageRegistry::default();
         let owner = opened_store("file:///tmp/orders", &[]).await;
         let base = opened_store("file-object-store:///tmp/orders/_blobs", &[]).await;
         assert!(super::may_be_same_store(
@@ -540,7 +548,7 @@ mod tests {
     #[cfg(feature = "aws")]
     #[tokio::test]
     async fn distinct_buckets_are_different_stores() {
-        let registry = ObjectStoreRegistry::default();
+        let registry = StorageRegistry::default();
         let options = [
             ("region", "us-east-1"),
             ("aws_access_key_id", "test"),
@@ -573,7 +581,7 @@ mod tests {
     #[cfg(feature = "azure")]
     #[tokio::test]
     async fn azure_account_comes_from_storage_options() {
-        let registry = ObjectStoreRegistry::default();
+        let registry = StorageRegistry::default();
         let owner = opened_store("az://container/orders", &[("account_name", "account-a")]).await;
         let same_account = opened_store(
             "az://container/orders/_blobs",
@@ -630,7 +638,7 @@ mod tests {
             .data_file_dir(file)
             .unwrap()
             .join(file.path.as_str());
-        let store = dataset.object_store(file.base_id).await.unwrap();
+        let store = dataset.storage(file.base_id).await.unwrap();
         let scheduler = lance_io::scheduler::ScanScheduler::new(
             store.clone(),
             lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
@@ -719,7 +727,7 @@ mod tests {
             .data_file_dir(data_file)
             .unwrap()
             .join(data_file.path.as_str());
-        let store = ds.object_store(data_file.base_id).await.unwrap();
+        let store = ds.storage(data_file.base_id).await.unwrap();
         let scheduler = lance_io::scheduler::ScanScheduler::new(
             store.clone(),
             lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
@@ -1408,7 +1416,7 @@ mod tests {
                 .clone()
                 .join(crate::dataset::DATA_DIR)
                 .join(frag.metadata().files[0].path.as_str());
-            let store = ds.table_state.object_store.clone();
+            let store = ds.table_state.storage.clone();
             let scheduler = lance_io::scheduler::ScanScheduler::new(
                 store.clone(),
                 lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),

@@ -13,8 +13,8 @@ use lance_arrow::json::JsonArray;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::pb::JsonTargetDataType;
 use lance_index::scalar::json::JSON_ROW_ID_DOMAIN_VERSION;
-use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
 use prost::Message;
 
 /// [`json_batch`] plus an `id` column that identifies a row across
@@ -247,12 +247,7 @@ async fn test_legacy_btree_index_reports_key_type_from_metadata() {
     let plugin = index_details.get_plugin().unwrap();
     assert_eq!(plugin.name(), "BTree");
 
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     let store = Arc::new(
         LanceIndexStore::from_dataset_for_existing(&dataset, &index)
             .await
@@ -438,6 +433,71 @@ async fn test_json_extract_rechecks_legacy_utf8_keys() {
     assert!(plan.contains(name), "{plan}");
     assert_eq!(json_filter_ids(&dataset, predicate, true).await, vec![0]);
     assert_eq!(json_filter_ids(&dataset, predicate, false).await, vec![0]);
+}
+
+#[rstest]
+#[case::first_value("{}")]
+#[case::already_typed(r#"{"x":1}"#)]
+#[tokio::test]
+async fn test_json_optimize_reads_overlay_for_type_inference(
+    #[case] initial: &str,
+    #[values(false, true)] append: bool,
+) {
+    let dataset = json_btree_dataset(vec![initial, "{}"], "x").await;
+    let mut dataset = commit_overlay(
+        dataset,
+        "json_value",
+        0,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![Arc::new(
+            JsonArray::try_from_iter([Some(r#"{"x":2}"#)])
+                .unwrap()
+                .into_inner(),
+        )],
+    )
+    .await;
+    if append {
+        // Trigger optimization without providing a type in the appended fragment.
+        let batch = json_batch(vec!["{}"]);
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+    }
+    let bounded = OptimizeOptions::default().max_rows_per_segment(Some(1));
+    if !append {
+        let plan = crate::index::optimize::plan_optimize_indices(&dataset, &bounded)
+            .await
+            .unwrap();
+        // Learning a different query type requires replacing the entire index.
+        assert!(plan.tasks.is_empty());
+        assert_eq!(plan.merges.len(), usize::from(initial != "{}"));
+    }
+    let version = dataset.manifest.version;
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].dataset_version, version);
+    assert_eq!(segments[0].index_version, JSON_ROW_ID_DOMAIN_VERSION as i32);
+    let details =
+        JsonIndexDetails::decode(segments[0].index_details.as_ref().unwrap().value.as_slice())
+            .unwrap();
+    assert_eq!(details.target_data_type, JsonTargetDataType::Int64 as i32);
+    let mut scan = dataset.scan();
+    scan.filter("json_get_int(json, 'x') = 2").unwrap();
+    assert!(
+        scan.explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ScalarIndex")
+    );
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
 }
 
 #[rstest]
@@ -635,7 +695,7 @@ async fn assert_json_scan_coverage(
         .await
         .unwrap();
     assert_eq!(cold.manifest().version, dataset.manifest().version);
-    let io = cold.table_state.object_store.io_tracker();
+    let io = cold.table_state.storage.io_tracker();
     let options = IndexScanStatisticsOptions::default();
     let mut cold_stats: Option<IndexScanStatistics> = None;
     for (warm, detail) in [(false, false), (true, false), (true, true)] {
@@ -740,7 +800,6 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let dataset = json_index_with_recorded_type(
@@ -763,8 +822,7 @@ async fn test_json_unreadable_target_type_falls_back_to_scan(
         .join("page_lookup.lance");
     dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1308,7 +1366,6 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let dataset = json_index_with_recorded_type(
@@ -1363,8 +1420,7 @@ async fn test_json_unrecorded_ngram_target_type_recovers(
         .join(lance_index::scalar::ngram::POSTINGS_FILENAME);
     dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .delete(&postings_path)
         .await
         .unwrap();
@@ -1486,7 +1542,6 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
     #[case] data_storage_version: LanceFileVersion,
 ) {
     use lance_index::pb::JsonTargetDataType;
-    use object_store::ObjectStoreExt;
 
     let test_uri = TempStrDir::default();
     let batch = json_id_batch(vec![r#"{"v": 1}"#, r#"{"v": 2}"#]);
@@ -1530,8 +1585,7 @@ async fn test_json_missing_segment_with_recorded_sibling_declines_name(
         .join("page_lookup.lance");
     dataset
         .table_state
-        .object_store
-        .inner
+        .storage
         .delete(&lookup_path)
         .await
         .unwrap();
@@ -1581,7 +1635,6 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 ) {
     use lance_io::assert_io_eq;
     use lance_io::utils::tracking_store::IoStats;
-    use object_store::ObjectStoreExt;
 
     const ROWS: i64 = 2000;
 
@@ -1625,12 +1678,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     // The baseline: the same index with its type recorded reads nothing at
     // planning time.
     let recorded = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = recorded
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = recorded.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     recorded.scalar_index_info().await.unwrap();
     let recorded_planning = io.incremental_stats();
@@ -1657,12 +1705,10 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         .join("page_lookup.lance");
     let lookup_size = dataset
         .table_state
-        .object_store
-        .inner
-        .head(&lookup_path)
+        .storage
+        .size(&lookup_path)
         .await
-        .unwrap()
-        .size;
+        .unwrap();
     assert!(
         lookup_size > 8 * 1024,
         "the fixture needs a lookup file whose rows are distinguishable from its metadata, \
@@ -1670,14 +1716,27 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
         index.uuid
     );
 
+    if data_storage_version == LanceFileVersion::Stable {
+        use crate::dataset::scanner::{IndexSplitPolicy, SplitOptions};
+
+        // Sizing cannot open the lookup file to recover the missing JSON type.
+        let cold = Dataset::open(test_uri.as_str()).await.unwrap();
+        let store = cold.storage(None).await.unwrap();
+        let mut scan = cold.scan();
+        scan.filter("json_get_int(json, 'v') = 7").unwrap();
+        let policy = IndexSplitPolicy::default().with_unindexed_max_rows(1_000);
+        store.io_stats_incremental();
+        let splits = scan
+            .plan_splits_by_index(&SplitOptions::default(), &policy)
+            .await
+            .unwrap();
+        assert_eq!(splits.len(), 2);
+        assert_eq!(store.io_stats_incremental().read_iops, 0);
+    }
+
     // A fresh session, so planning starts with no cached index metadata.
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let cold = io.incremental_stats();
@@ -1772,12 +1831,7 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
     );
 
     let dataset = Dataset::open(multi_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let multi_cold = io.incremental_stats();
@@ -1819,8 +1873,6 @@ async fn test_json_type_recovery_planning_reads_only_index_metadata(
 async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     #[case] data_storage_version: LanceFileVersion,
 ) {
-    use object_store::ObjectStoreExt;
-
     const ROWS: i64 = 2048;
 
     let test_uri = TempStrDir::default();
@@ -1859,12 +1911,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .unwrap();
 
     let recorded = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = recorded
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = recorded.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     recorded.scalar_index_info().await.unwrap();
     let recorded_planning = io.incremental_stats();
@@ -1889,12 +1936,10 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
         .join("zonemap.lance");
     let zonemap_size = dataset
         .table_state
-        .object_store
-        .inner
-        .head(&zonemap_path)
+        .storage
+        .size(&zonemap_path)
         .await
-        .unwrap()
-        .size;
+        .unwrap();
     assert!(
         zonemap_size > 8 * 1024,
         "the fixture needs a zonemap file larger than one read block, got \
@@ -1902,12 +1947,7 @@ async fn test_json_zonemap_type_recovery_planning_reads_only_metadata(
     );
 
     let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
-    let io = dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_tracker()
-        .clone();
+    let io = dataset.table_state.storage.as_ref().io_tracker().clone();
     io.incremental_stats();
     dataset.scalar_index_info().await.unwrap();
     let cold = io.incremental_stats();
@@ -2570,23 +2610,36 @@ async fn test_json_scan_statistics_requires_routable_path(
 }
 
 #[rstest]
-#[case::json_canonical(true, None)]
-#[case::json_mixed_case(true, Some("/LANCE.INDEX.PB.jsonindexdetails"))]
-#[case::btree_canonical(false, None)]
-#[case::btree_mixed_case(false, Some("/LANCE.TABLE.btreeindexdetails"))]
+#[case::json_btree(Some("btree"), None, true, false)]
+#[case::json_bitmap(Some("bitmap"), None, true, false)]
+#[case::json_mixed_case(Some("btree"), Some("/LANCE.INDEX.PB.jsonindexdetails"), true, false)]
+#[case::json_partial_coverage(Some("bitmap"), None, true, true)]
+#[case::json_zonemap(Some("zonemap"), None, true, false)]
+#[case::json_non_srid(Some("bitmap"), None, false, false)]
+#[case::btree_canonical(None, None, true, false)]
+#[case::btree_mixed_case(None, Some("/LANCE.TABLE.btreeindexdetails"), true, false)]
 #[tokio::test]
-async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
-    #[case] json: bool,
+async fn test_json_and_btree_coverage_after_eager_compaction(
+    #[case] target: Option<&str>,
     #[case] alias: Option<&str>,
+    #[case] stable_row_ids: bool,
+    #[case] append_unindexed: bool,
 ) {
     let uri = TempStrDir::default();
-    let batch = json_id_batch(vec![r#"{"p":0}"#, r#"{"p":1}"#, r#"{"p":2}"#, r#"{"p":3}"#]);
+    let batch = json_id_batch(vec![
+        r#"{"p":2}"#,
+        r#"{"p":2}"#,
+        r#"{"p":2}"#,
+        r#"{"p":3}"#,
+        r#"{"p":2}"#,
+        r#"{}"#,
+    ]);
     let schema = batch.schema();
     let mut dataset = Dataset::write(
-        RecordBatchIterator::new([Ok(batch)], schema),
+        RecordBatchIterator::new([Ok(batch.slice(0, 4))], schema.clone()),
         &uri,
         Some(WriteParams {
-            enable_stable_row_ids: true,
+            enable_stable_row_ids: stable_row_ids,
             max_rows_per_file: 2,
             ..Default::default()
         }),
@@ -2594,12 +2647,12 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
     .await
     .unwrap();
     let name = "rewritten_idx";
-    let (column, filter, params) = if json {
+    let (column, filter, params) = if let Some(target) = target {
         (
             "json",
             "json_get_int(json, 'p') = 2",
             ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
-                "target_index_type": "btree",
+                "target_index_type": target,
                 "target_data_type": "Int64",
                 "path": "p",
             })),
@@ -2613,7 +2666,27 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
         .execute_uncommitted()
         .await
         .unwrap();
-    assert_eq!(segment.index_version, 1);
+    let can_remap = target != Some("zonemap");
+    if let Some(target) = target {
+        let details = segment.index_details.as_ref().unwrap();
+        let backing_type = match target {
+            "btree" => IndexDetailsType::BTree,
+            "bitmap" => IndexDetailsType::Bitmap,
+            "zonemap" => IndexDetailsType::ZoneMap,
+            _ => unreachable!(),
+        };
+        assert_eq!(IndexDetailsType::backing_type(details), Some(backing_type));
+        if can_remap {
+            let version = u32::from(stable_row_ids);
+            let details = JsonIndexDetails::decode(details.value.as_slice()).unwrap();
+            assert_eq!(segment.index_version, version as i32);
+            assert_eq!(details.target_index_version, Some(version));
+        } else {
+            assert!(segment.results_are_row_addrs());
+        }
+    } else {
+        assert_eq!(segment.index_version, 1);
+    }
     if let Some(alias) = alias {
         Arc::make_mut(segment.index_details.as_mut().unwrap()).type_url = alias.into();
     }
@@ -2622,8 +2695,27 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
         .commit_existing_index_segments(name, column, vec![segment])
         .await
         .unwrap();
+    if append_unindexed {
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(batch.slice(4, 2))], schema),
+                None,
+            )
+            .await
+            .unwrap();
+    }
     let mut dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();
-    assert_eq!(json_filter_ids(&dataset, filter, true).await, vec![2]);
+    let original_plan = dataset
+        .scan()
+        .filter(filter)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    assert!(original_plan.contains(name), "{original_plan}");
+    // Deletion changes the offset of a surviving matching row within the
+    // first fragment, in addition to both source fragment IDs changing.
+    dataset.delete("id = 0").await.unwrap();
     let metrics = compact_files(
         &mut dataset,
         CompactionOptions {
@@ -2638,10 +2730,31 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
     assert_eq!(metrics.fragments_added, 1);
 
     let dataset = DatasetBuilder::from_uri(uri.as_str()).load().await.unwrap();
-    assert_eq!(
-        dataset.fragment_bitmap().iter().collect::<Vec<_>>(),
-        vec![2]
-    );
+    let fragments = dataset.fragment_bitmap();
+    assert_eq!(fragments.len(), 1 + u64::from(append_unindexed));
+    assert!(!fragments.contains(0) && !fragments.contains(1));
+
+    let expected_ids = match (target, append_unindexed) {
+        (None, _) => vec![2],
+        (Some(_), false) => vec![1, 2],
+        (Some(_), true) => vec![1, 2, 4],
+    };
+    assert_eq!(json_filter_ids(&dataset, filter, true).await, expected_ids);
+    assert_eq!(json_filter_ids(&dataset, filter, false).await, expected_ids);
+    let plan = dataset
+        .scan()
+        .filter(filter)
+        .unwrap()
+        .explain_plan(false)
+        .await
+        .unwrap();
+    let uses_index = plan.contains("ScalarIndexQuery") && plan.contains(name);
+    let mut expected_coverage = fragments.as_ref().clone();
+    if !can_remap {
+        expected_coverage.clear();
+    } else if append_unindexed {
+        assert!(expected_coverage.remove(2));
+    }
     for detailed in [false, true] {
         let stats = dataset
             .index_scan_statistics(
@@ -2652,18 +2765,19 @@ async fn test_json_and_btree_coverage_after_stable_row_id_rewrite(
             .unwrap();
         let segment = &stats.segments[0];
         let coverage = stats.coverage.unwrap();
-        if json {
-            assert_eq!(segment.uuid, original_uuid);
-            assert_eq!(coverage.covered_fragment_live_rows, Some(0));
-            assert_eq!(coverage.uncovered_fragment_live_rows, Some(4));
-        } else {
-            assert_ne!(segment.uuid, original_uuid);
-            assert_eq!(coverage.covered_fragment_live_rows, Some(4));
-            assert_eq!(coverage.uncovered_fragment_live_rows, Some(0));
-        }
+        assert_eq!(
+            (segment.covered_fragment_ids.as_ref(), uses_index),
+            (Some(&expected_coverage), can_remap),
+            "indexed and flat queries both returned {expected_ids:?}; plan: {plan}"
+        );
+        assert_eq!(segment.uuid != original_uuid, can_remap);
+        let covered_rows = if can_remap { 3 } else { 0 };
+        assert_eq!(coverage.covered_fragment_live_rows, Some(covered_rows));
+        assert_eq!(
+            coverage.uncovered_fragment_live_rows,
+            Some(3 + 2 * u64::from(append_unindexed) - covered_rows)
+        );
     }
-    assert_eq!(json_filter_ids(&dataset, filter, true).await, vec![2]);
-    assert_eq!(json_filter_ids(&dataset, filter, false).await, vec![2]);
 }
 
 #[rstest]
@@ -2802,5 +2916,1086 @@ async fn test_index_scan_statistics_json_resolved_target(
             "99"
         };
         assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[rstest]
+#[case::int64([r#"{"val": 1}"#, r#"{"val": 2}"#], DataType::Int64, "json_get_int")]
+#[case::float64([r#"{"val": 1.5}"#, r#"{"val": 2.5}"#], DataType::Float64, "json_get_float")]
+#[case::boolean([r#"{"val": true}"#, r#"{"val": false}"#], DataType::Boolean, "json_get_bool")]
+#[tokio::test]
+async fn test_load_scalar_segment_params_json_rebuild_preserves_type(
+    #[case] docs: [&str; 2],
+    #[case] target_type: DataType,
+    #[case] accessor: &str,
+) {
+    let test_uri = TempStrDir::default();
+    let batch = json_batch(vec![
+        docs[0],
+        docs[1],
+        r#"{"val": null}"#,
+        r#"{"other": 3}"#,
+        r#"{"val": null}"#,
+        r#"{}"#,
+    ]);
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        &test_uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.fragments().len(), 3);
+
+    let target_params = BTreeParameters {
+        zone_size: Some(2),
+        ..Default::default()
+    };
+    let params: ScalarIndexParams = JsonIndexParameters::new(
+        "val",
+        ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree)
+            .with_params(&target_params),
+    )
+    .into();
+    dataset
+        .create_index(
+            &["json"],
+            IndexType::Scalar,
+            Some("json_idx".to_string()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let mut dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    let recovered = load_scalar_segment_params(&dataset, &segments[0])
+        .await
+        .unwrap();
+    assert_eq!(recovered.index_type, "json");
+    let recovered_json: serde_json::Value =
+        serde_json::from_str(recovered.params.as_deref().unwrap()).unwrap();
+    assert_eq!(recovered_json["path"], "val");
+    assert_eq!(recovered_json["target_index_type"], "btree");
+    assert_eq!(
+        recovered_json["target_data_type"],
+        format!("{target_type:?}")
+    );
+    let recovered_target: BTreeParameters =
+        serde_json::from_str(recovered_json["target_index_parameters"].as_str().unwrap()).unwrap();
+    assert_eq!(recovered_target.zone_size, Some(2));
+
+    // These fragments have no non-null path values from which to recover the learned type.
+    dataset
+        .create_index_builder(&["json"], IndexType::Scalar, &recovered)
+        .name("json_idx".to_string())
+        .replace(true)
+        .fragments(vec![1, 2])
+        .await
+        .unwrap();
+    drop(dataset);
+
+    let dataset = Dataset::open(test_uri.as_str()).await.unwrap();
+    let segments = dataset.load_indices_by_name("json_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref().unwrap(),
+        &roaring::RoaringBitmap::from_iter([1, 2])
+    );
+    assert_eq!(
+        load_scalar_segment_params(&dataset, &segments[0])
+            .await
+            .unwrap(),
+        recovered
+    );
+    let opened = dataset
+        .open_scalar_index("json", &segments[0].uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert_eq!(opened.training_data_type(), Some(target_type));
+
+    let predicate = format!("{accessor}(json, 'val') IS NULL");
+    let result = dataset
+        .scan()
+        .filter(&predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut baseline = dataset.scan();
+    baseline.use_scalar_index(false);
+    let baseline = baseline
+        .filter(&predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(result.num_rows(), 4);
+    assert_eq!(result, baseline);
+}
+
+mod zone_coverage_verification {
+    use super::*;
+    use crate::dataset::UpdateBuilder;
+    use crate::dataset::scanner::{ExprFilter, SplitOptions};
+    use crate::index::frag_reuse_with_stable_row_ids::tests::plant;
+    use crate::index::loading::load_all_indices;
+    use crate::index::optimize::{ZoneMapMaintenance, plan_optimize_indices};
+    use crate::utils::test::as_legacy_row_id_segment;
+    use arrow_array::{ArrayRef, Int64Array};
+    use datafusion::scalar::ScalarValue;
+    use lance_core::Error;
+    use lance_core::utils::deletion::DeletionVector;
+    use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
+    use lance_index::scalar::BuiltinIndexType;
+    use lance_index::scalar::bloomfilter::BLOOMFILTER_FILENAME;
+    use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
+    use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    use lance_table::io::deletion::write_deletion_file;
+    use roaring::RoaringBitmap;
+
+    #[derive(Clone, Copy, Debug)]
+    enum DamageKind {
+        Update,
+        Compact,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum RepairMode {
+        Default,
+        Append,
+        AppendNew,
+        Split,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum HealthyMode {
+        AppendOptimize,
+        DeferredCompaction,
+        LiftedTaggedCompaction,
+        AllDeletedFragment,
+    }
+
+    fn zone_batch_iter(
+        ids: std::ops::Range<i64>,
+    ) -> RecordBatchIterator<
+        std::vec::IntoIter<std::result::Result<RecordBatch, arrow_schema::ArrowError>>,
+    > {
+        let vals: Vec<i64> = ids.collect();
+        let vecs: Vec<f32> = vals.iter().flat_map(|&id| [id as f32, 1.0]).collect();
+        let vectors =
+            <arrow_array::FixedSizeListArray as FixedSizeListArrayExt>::try_new_from_values(
+                Float32Array::from(vecs),
+                2,
+            )
+            .unwrap();
+        let item = Arc::new(ArrowField::new("item", DataType::Float32, true));
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int64, false),
+            ArrowField::new("val", DataType::Int64, false),
+            ArrowField::new("vec", DataType::FixedSizeList(item, 2), false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vals.clone())),
+                Arc::new(Int64Array::from(vals)),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        RecordBatchIterator::new(vec![Ok(batch)].into_iter(), schema)
+    }
+
+    async fn write_zone_table(uri: &str, ids: std::ops::Range<i64>) -> Dataset {
+        let params = WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        };
+        Dataset::write(zone_batch_iter(ids), uri, Some(params))
+            .await
+            .unwrap()
+    }
+
+    async fn create_zone_index(ds: &mut Dataset, kind: IndexType, name: &str) {
+        let params = match kind {
+            IndexType::ZoneMap => ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+                .with_params(&serde_json::json!({"rows_per_zone": 4, "use_seeds": false})),
+            IndexType::BloomFilter => ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter)
+                .with_params(&serde_json::json!({"number_of_items": 16, "probability": 0.0001})),
+            other => panic!("unexpected zone index type {other:?}"),
+        };
+        ds.create_index(&["val"], kind, Some(name.into()), &params, false)
+            .await
+            .unwrap();
+    }
+
+    async fn compact_zone_table(ds: &mut Dataset, defer_index_remap: bool) {
+        ds.delete("id = 0").await.unwrap();
+        let opts = CompactionOptions {
+            target_rows_per_fragment: 8,
+            defer_index_remap,
+            ..Default::default()
+        };
+        compact_files(ds, opts, None).await.unwrap();
+    }
+
+    async fn scan_ids(ds: &Dataset, filter: &str, vector: bool) -> Vec<i64> {
+        let query = Float32Array::from(vec![0.0, 1.0]);
+        let mut scan = ds.scan();
+        scan.project(&["id"]).unwrap().filter(filter).unwrap();
+        if vector {
+            scan.nearest("vec", &query, 10).unwrap().prefilter(true);
+        }
+        let batch = scan.try_into_batch().await.unwrap();
+        let col = batch["id"].as_any().downcast_ref::<Int64Array>().unwrap();
+        let mut ids = col.values().to_vec();
+        ids.sort_unstable();
+        ids
+    }
+
+    async fn assert_plan_uses_index(ds: &Dataset, filter: &str, name: &str, expected: bool) {
+        let mut scan = ds.scan();
+        scan.filter(filter).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        let uses = plan.contains("ScalarIndexQuery") && plan.contains(name);
+        assert_eq!(uses, expected, "{plan}");
+    }
+
+    async fn unindexed_bitmap(ds: &Dataset, name: &str) -> RoaringBitmap {
+        ds.unindexed_fragments(name)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id as u32)
+            .collect()
+    }
+
+    async fn assert_noop_optimize(ds: &mut Dataset, split: bool) {
+        let ver = ds.manifest.version;
+        ds.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        if split {
+            let opts = OptimizeOptions::default().max_rows_per_task(Some(4));
+            ds.optimize_indices(&opts).await.unwrap();
+        }
+        assert_eq!(ds.manifest.version, ver);
+    }
+
+    async fn replace_named_indices(ds: &mut Dataset, name: &str, reps: Vec<IndexMetadata>) {
+        let mut all: Vec<_> = load_all_indices(ds)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| i.name != name)
+            .cloned()
+            .collect();
+        all.extend(reps);
+        persist_fixture(ds, all).await;
+    }
+
+    async fn downgrade_zone_to_v0(ds: &mut Dataset, name: &str) {
+        let mut seg = ds.load_indices_by_name(name).await.unwrap().remove(0);
+        seg.index_version = 0;
+        replace_named_indices(ds, name, vec![seg]).await;
+    }
+
+    async fn open_cold(uri: &str) -> Dataset {
+        DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(Session::default()))
+            .load()
+            .await
+            .unwrap()
+    }
+
+    async fn update_val_rows(ds: Dataset, predicate: &str, val: &str) -> Dataset {
+        let b = UpdateBuilder::new(Arc::new(ds))
+            .update_where(predicate)
+            .unwrap();
+        let job = b.set("val", val).unwrap().build().unwrap();
+        job.execute().await.unwrap().new_dataset.as_ref().clone()
+    }
+
+    struct DamagedZoneFixture {
+        uri: TempStrDir,
+        name: &'static str,
+        covered: RoaringBitmap,
+        uncovered: RoaringBitmap,
+        filters: [(&'static str, Vec<i64>); 2],
+        vector_filter: (&'static str, Vec<i64>),
+        prune_filter: &'static str,
+    }
+
+    /// Build a table with a damaged v0 ZoneMap or BloomFilter claim matching
+    /// what Lance before 11.0.0 wrote on update or eager compaction.
+    async fn damaged_zone_fixture(kind: IndexType, damage: DamageKind) -> DamagedZoneFixture {
+        let uri = TempStrDir::default();
+        let mut ds = write_zone_table(uri.as_str(), 0..16).await;
+        let initial: RoaringBitmap = [0, 1, 2, 3].into_iter().collect();
+        assert_eq!(ds.fragment_bitmap().as_ref(), &initial);
+
+        let name = "val_idx";
+        create_zone_index(&mut ds, kind, name).await;
+        let vp = VectorIndexParams::ivf_flat(1, MetricType::L2);
+        ds.create_index(
+            &["vec"],
+            IndexType::IvfFlat,
+            Some("vec_idx".into()),
+            &vp,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let original = ds.load_indices_by_name(name).await.unwrap().remove(0);
+        match damage {
+            DamageKind::Update => ds = update_val_rows(ds, "id IN (0, 4)", "100").await,
+            DamageKind::Compact => compact_zone_table(&mut ds, false).await,
+        }
+        let live = ds.fragment_bitmap().as_ref().clone();
+        let damaged = IndexMetadata {
+            index_version: 0,
+            fragment_bitmap: Some(live.clone()),
+            ..original
+        };
+        replace_named_indices(&mut ds, name, vec![damaged]).await;
+
+        let (filters, vector_filter, prune_filter, covered, uncovered) = match damage {
+            DamageKind::Update => {
+                let moved = ds.fragments().last().unwrap().id as u32;
+                assert!(!initial.contains(moved));
+                (
+                    [
+                        ("val = 100", vec![0, 4]),
+                        ("val = 100 OR val = 10", vec![0, 4, 10]),
+                    ],
+                    ("val = 100 OR val = 10", vec![0, 4, 10]),
+                    "val = 100",
+                    initial,
+                    RoaringBitmap::from_iter([moved]),
+                )
+            }
+            DamageKind::Compact => {
+                assert!(live.is_disjoint(&initial));
+                (
+                    [("val = 10", vec![10]), ("val = 1 OR val = 15", vec![1, 15])],
+                    ("val = 10", vec![10]),
+                    "val = 10",
+                    RoaringBitmap::new(),
+                    live,
+                )
+            }
+        };
+        DamagedZoneFixture {
+            uri,
+            name,
+            covered,
+            uncovered,
+            filters,
+            vector_filter,
+            prune_filter,
+        }
+    }
+
+    /// Damaged v0 ZoneMap and BloomFilter claims return every matching row across
+    /// filter scans, prefiltered vector search, column range, fragment pruning,
+    /// split planning, and scan statistics.
+    #[rstest]
+    #[tokio::test]
+    async fn test_zone_stale_coverage_reads(
+        #[values(IndexType::ZoneMap, IndexType::BloomFilter)] kind: IndexType,
+        #[values(DamageKind::Update, DamageKind::Compact)] damage: DamageKind,
+    ) {
+        let fx = damaged_zone_fixture(kind, damage).await;
+        let ds = open_cold(fx.uri.as_str()).await;
+
+        for (filter, expected) in &fx.filters {
+            assert_eq!(scan_ids(&ds, filter, false).await, *expected);
+        }
+        assert_eq!(
+            scan_ids(&ds, fx.vector_filter.0, true).await,
+            fx.vector_filter.1
+        );
+        if kind == IndexType::ZoneMap {
+            assert_eq!(
+                ds.statistics().column_value_range("val").await.unwrap(),
+                None
+            );
+        }
+
+        let cands = ds
+            .candidate_fragment_ids(ExprFilter::Sql(fx.prune_filter.into()))
+            .await
+            .unwrap();
+        let mut split_scan = ds.scan();
+        split_scan.filter(fx.prune_filter).unwrap();
+        let split_frags: RoaringBitmap = split_scan
+            .plan_splits(&SplitOptions::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|s| s.fragment_id)
+            .collect();
+        for frags in [&cands, &split_frags] {
+            assert!(fx.uncovered.is_subset(frags));
+            if kind == IndexType::ZoneMap || matches!(damage, DamageKind::Compact) {
+                assert_eq!(*frags, fx.uncovered);
+            }
+        }
+
+        let def_opts = IndexScanStatisticsOptions::default();
+        let def_stats = ds.index_scan_statistics(fx.name, def_opts).await.unwrap();
+        assert!(def_stats.coverage.is_none());
+        assert_eq!(def_stats.segments[0].covered_fragment_ids, None);
+
+        let det_opts = IndexScanStatisticsOptions::default().with_segment_stats(true);
+        let detail = ds.index_scan_statistics(fx.name, det_opts).await.unwrap();
+        assert_eq!(
+            detail.segments[0].covered_fragment_ids.as_ref(),
+            Some(&fx.covered)
+        );
+        assert_eq!(
+            detail.coverage.unwrap().uncovered_fragment_ids,
+            fx.uncovered
+        );
+        assert_eq!(unindexed_bitmap(&ds, fx.name).await, fx.uncovered);
+    }
+
+    /// Healthy ZoneMap (v0 and v1) and BloomFilter indices stay in use across
+    /// append+optimize, deferred compaction, lifted tagged v1 FRI, and
+    /// all-deleted fragments, asserting the real `index_version` at check time.
+    #[rstest]
+    #[case::zm_v0_append(IndexType::ZoneMap, true, HealthyMode::AppendOptimize)]
+    #[case::zm_v0_deferred(IndexType::ZoneMap, true, HealthyMode::DeferredCompaction)]
+    #[case::zm_v0_lifted(IndexType::ZoneMap, true, HealthyMode::LiftedTaggedCompaction)]
+    #[case::zm_v0_deleted(IndexType::ZoneMap, true, HealthyMode::AllDeletedFragment)]
+    #[case::bf_append(IndexType::BloomFilter, false, HealthyMode::AppendOptimize)]
+    #[case::bf_deferred(IndexType::BloomFilter, false, HealthyMode::DeferredCompaction)]
+    #[case::bf_lifted(IndexType::BloomFilter, false, HealthyMode::LiftedTaggedCompaction)]
+    #[case::bf_deleted(IndexType::BloomFilter, false, HealthyMode::AllDeletedFragment)]
+    #[case::zm_v1_append(IndexType::ZoneMap, false, HealthyMode::AppendOptimize)]
+    #[tokio::test]
+    async fn test_healthy_zone_indices_stay_in_use(
+        #[case] kind: IndexType,
+        #[case] downgrade_to_v0: bool,
+        #[case] mode: HealthyMode,
+    ) {
+        let uri = TempStrDir::default();
+        let end = match mode {
+            HealthyMode::AppendOptimize => 8,
+            HealthyMode::AllDeletedFragment => 12,
+            _ => 16,
+        };
+        let mut ds = write_zone_table(uri.as_str(), 0..end).await;
+        let name = "val_idx";
+
+        if matches!(mode, HealthyMode::AllDeletedFragment) {
+            let mut f0 = ds.manifest.fragments[0].clone();
+            let rm = DeletionVector::from_iter(0..4u32);
+            let (ts, ver) = (&ds.table_state, ds.manifest.version);
+            f0.deletion_file = write_deletion_file(&ts.base, f0.id, ver, &rm, &ts.storage, 0)
+                .await
+                .unwrap();
+            assert_eq!(f0.num_rows(), Some(0));
+            let op = Operation::Delete {
+                updated_fragments: vec![f0],
+                deleted_fragment_ids: vec![],
+                predicate: "id < 4".into(),
+            };
+            let tx = Transaction::new(ver, op, None);
+            ds.apply_commit(tx, &Default::default(), &Default::default())
+                .await
+                .unwrap();
+        }
+
+        create_zone_index(&mut ds, kind, name).await;
+        let is_deferred = matches!(
+            mode,
+            HealthyMode::DeferredCompaction | HealthyMode::LiftedTaggedCompaction
+        );
+        if downgrade_to_v0 && is_deferred {
+            downgrade_zone_to_v0(&mut ds, name).await;
+        }
+        let segs = ds.load_indices_by_name(name).await.unwrap();
+        let compacted = segs[0].fragment_bitmap.clone();
+        let ds_opts = OptimizeOptions::default();
+        match mode {
+            HealthyMode::AppendOptimize => {
+                ds.append(zone_batch_iter(8..12), None).await.unwrap();
+                ds.optimize_indices(&ds_opts).await.unwrap();
+            }
+            HealthyMode::DeferredCompaction | HealthyMode::LiftedTaggedCompaction => {
+                compact_zone_table(&mut ds, true).await;
+                if matches!(mode, HealthyMode::LiftedTaggedCompaction) {
+                    let mut all = load_all_indices(&ds).await.unwrap().as_ref().clone();
+                    all.iter_mut()
+                        .filter(|i| i.name == FRAG_REUSE_INDEX_NAME)
+                        .for_each(|i| i.index_version = 1);
+                    // A tagged history keeps the fragments from before the compaction.
+                    all.iter_mut()
+                        .filter(|i| i.name == name)
+                        .for_each(|i| i.fragment_bitmap = compacted.clone());
+                    let manifest = Arc::make_mut(&mut ds.manifest);
+                    manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+                    manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+                    persist_fixture(&mut ds, all).await;
+                }
+            }
+            HealthyMode::AllDeletedFragment => {}
+        }
+        if downgrade_to_v0 && !is_deferred {
+            downgrade_zone_to_v0(&mut ds, name).await;
+        }
+
+        let mut reopened = open_cold(uri.as_str()).await;
+        let expected_ver = i32::from(kind == IndexType::ZoneMap && !downgrade_to_v0);
+        assert_eq!(
+            reopened.load_indices_by_name(name).await.unwrap()[0].index_version,
+            expected_ver
+        );
+
+        let filter = "val = 10";
+        assert_plan_uses_index(&reopened, filter, name, true).await;
+        assert_eq!(scan_ids(&reopened, filter, false).await, vec![10]);
+        assert!(unindexed_bitmap(&reopened, name).await.is_empty());
+
+        if matches!(mode, HealthyMode::AllDeletedFragment) {
+            assert!(scan_ids(&reopened, "val = 1", false).await.is_empty());
+            if kind == IndexType::ZoneMap {
+                let r = reopened
+                    .statistics()
+                    .column_value_range("val")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    r,
+                    Some((ScalarValue::Int64(Some(4)), ScalarValue::Int64(Some(11))))
+                );
+            }
+        } else if !is_deferred {
+            // Under a fragment reuse index neither kind prunes fragments.
+            let cands = reopened
+                .candidate_fragment_ids(ExprFilter::Sql(filter.into()))
+                .await
+                .unwrap();
+            assert!(
+                reopened.fragments().len() >= 2
+                    && (cands.len() as usize) < reopened.fragments().len()
+            );
+            if kind == IndexType::ZoneMap {
+                assert_eq!(cands.len(), 1);
+            }
+        }
+        assert_noop_optimize(&mut reopened, true).await;
+        let ver = reopened.manifest.version;
+        let named = OptimizeOptions::default()
+            .index_names(vec![name.to_string()])
+            .max_rows_per_task(Some(4));
+        reopened.optimize_indices(&named).await.unwrap();
+        assert_eq!(reopened.manifest.version, ver);
+
+        if matches!(mode, HealthyMode::LiftedTaggedCompaction) {
+            // An unreadable segment is reported even when the others cover the table.
+            let mut segs = reopened.load_indices_by_name(name).await.unwrap();
+            segs[0].fragment_bitmap = compacted;
+            let mut unreadable = segs[0].clone();
+            unreadable.uuid = uuid::Uuid::new_v4();
+            segs.push(unreadable);
+            replace_named_indices(&mut reopened, name, segs).await;
+            let err = reopened.optimize_indices(&named).await.unwrap_err();
+            assert!(err.to_string().contains("could not verify"), "{err}");
+        }
+    }
+
+    /// Checking a BloomFilter does not change what `optimize_indices` does with
+    /// another index: one that the fragment reuse index hides is still skipped.
+    #[tokio::test]
+    async fn test_zone_check_leaves_a_hidden_sibling_alone() {
+        let uri = TempStrDir::default();
+        let mut ds = write_zone_table(uri.as_str(), 0..16).await;
+        create_zone_index(&mut ds, IndexType::BloomFilter, "val_idx").await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let btree = Some("id_idx".to_string());
+        ds.create_index(&["id"], IndexType::BTree, btree, &params, false)
+            .await
+            .unwrap();
+        compact_zone_table(&mut ds, true).await;
+        // The table a build from before the two could conflict leaves behind.
+        let mut all = load_all_indices(&ds).await.unwrap().as_ref().clone();
+        let sibling = all.iter_mut().find(|index| index.name == "id_idx").unwrap();
+        *sibling = as_legacy_row_id_segment(sibling.clone());
+        sibling.fragment_bitmap = Some(ds.fragment_bitmap().as_ref().clone());
+        plant(&mut ds, all).await;
+
+        let mut cold = open_cold(uri.as_str()).await;
+        assert!(
+            cold.load_indices_by_name("id_idx")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unindexed_bitmap(&cold, "val_idx").await.is_empty());
+        assert_noop_optimize(&mut cold, true).await;
+    }
+
+    /// Stable-ID BloomFilter verification reads only `bloomfilter.lance` on
+    /// cold open (0 HEADs, 1..=2 GETs), caches across warm calls and dataset
+    /// versions, and does 0 index I/O on a warm no-op split optimize.
+    #[tokio::test]
+    async fn test_bloomfilter_verification_io_and_caching() {
+        let uri = TempStrDir::default();
+        let mut ds = write_zone_table(uri.as_str(), 0..8).await;
+        create_zone_index(&mut ds, IndexType::BloomFilter, "val_idx").await;
+
+        let session = Arc::new(Session::default());
+        let open_with_session = |s: Arc<Session>| {
+            DatasetBuilder::from_uri(uri.as_str())
+                .with_session(s)
+                .load()
+        };
+        let index_reqs = |d: &Dataset| {
+            let stats = d.table_state.storage.io_tracker().incremental_stats();
+            stats
+                .requests
+                .into_iter()
+                .filter(|r| r.path.as_ref().contains("_indices"))
+                .collect::<Vec<_>>()
+        };
+
+        let cold = open_with_session(session.clone()).await.unwrap();
+        index_reqs(&cold);
+        assert_eq!(cold.load_indices().await.unwrap().len(), 1);
+        let reqs = index_reqs(&cold);
+        assert!((1..=2).contains(&reqs.len()), "{reqs:?}");
+        assert!(
+            reqs.iter()
+                .all(|r| r.path.as_ref().ends_with(BLOOMFILTER_FILENAME) && r.method != "head"),
+            "{reqs:?}"
+        );
+
+        index_reqs(&cold);
+        cold.load_indices().await.unwrap();
+        let split_opts = OptimizeOptions::default().max_rows_per_task(Some(4));
+        let plan = plan_optimize_indices(&cold, &split_opts).await.unwrap();
+        assert!(plan.tasks.is_empty() && index_reqs(&cold).is_empty());
+
+        ds.append(zone_batch_iter(8..12), None).await.unwrap();
+        let next = open_with_session(session).await.unwrap();
+        index_reqs(&next);
+        next.load_indices().await.unwrap();
+        assert!(index_reqs(&next).is_empty());
+    }
+
+    /// An unreadable ZoneMap v0 or BloomFilter file falls back to a scan,
+    /// skips optimization without rebuilding, and recovers on the next call
+    /// once the file is readable again.
+    #[rstest]
+    #[tokio::test]
+    async fn test_zone_unreadable_file_fallback_and_recovery(
+        #[values(IndexType::ZoneMap, IndexType::BloomFilter)] kind: IndexType,
+    ) {
+        let uri = TempStrDir::default();
+        let mut ds = write_zone_table(uri.as_str(), 0..8).await;
+        let name = "val_idx";
+        create_zone_index(&mut ds, kind, name).await;
+        if kind == IndexType::ZoneMap {
+            downgrade_zone_to_v0(&mut ds, name).await;
+        }
+        let seg = ds.load_indices_by_name(name).await.unwrap().remove(0);
+        let file = if kind == IndexType::ZoneMap {
+            ZONEMAP_INDEX_FILENAME
+        } else {
+            BLOOMFILTER_FILENAME
+        };
+        let path = ds
+            .indice_files_dir(&seg)
+            .unwrap()
+            .join(seg.uuid.to_string())
+            .join(file);
+        let store = ds.table_state.storage.clone();
+        let backup = store.open(&path).await.unwrap().get_all().await.unwrap();
+        store.delete(&path).await.unwrap();
+
+        let mut cold = open_cold(uri.as_str()).await;
+        assert_plan_uses_index(&cold, "val = 6", name, false).await;
+        assert_eq!(scan_ids(&cold, "val = 6", false).await, vec![6]);
+        let det = IndexScanStatisticsOptions::default().with_segment_stats(true);
+        let stats = cold.index_scan_statistics(name, det).await.unwrap();
+        assert!(stats.coverage.is_none() && stats.segments[0].covered_fragment_ids.is_none());
+
+        let ver = cold.manifest.version;
+        for opts in [OptimizeOptions::default(), OptimizeOptions::retrain()] {
+            let plan = plan_optimize_indices(&cold, &opts).await.unwrap();
+            assert!(plan.tasks.is_empty() && plan.merges.is_empty());
+            cold.optimize_indices(&opts).await.unwrap();
+        }
+        if kind == IndexType::ZoneMap {
+            assert!(!ZoneMapMaintenance::default().run(&mut cold).await.unwrap());
+        }
+        // A caller that names the index gets an error instead of a warning.
+        let named = OptimizeOptions::default().index_names(vec![name.to_string()]);
+        let err = cold.optimize_indices(&named).await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err:?}");
+        assert!(err.to_string().contains("could not verify"), "{err}");
+        assert_eq!(cold.manifest.version, ver);
+
+        store.put(&path, &backup).await.unwrap();
+        assert_plan_uses_index(&cold, "val = 6", name, true).await;
+        assert_eq!(scan_ids(&cold, "val = 6", false).await, vec![6]);
+        assert!(unindexed_bitmap(&cold, name).await.is_empty());
+    }
+
+    /// `optimize_indices` repairs damaged v0 ZoneMap and BloomFilter claims
+    /// across default, append, post-append, and split modes, upgrading ZoneMap to v1.
+    #[rstest]
+    #[case::zm_upd_def(IndexType::ZoneMap, DamageKind::Update, RepairMode::Default)]
+    #[case::zm_cmp_app(IndexType::ZoneMap, DamageKind::Compact, RepairMode::AppendNew)]
+    #[case::zm_upd_split(IndexType::ZoneMap, DamageKind::Update, RepairMode::Split)]
+    #[case::bf_upd_app(IndexType::BloomFilter, DamageKind::Update, RepairMode::Append)]
+    #[case::bf_cmp_app(IndexType::BloomFilter, DamageKind::Compact, RepairMode::AppendNew)]
+    #[case::bf_cmp_split(IndexType::BloomFilter, DamageKind::Compact, RepairMode::Split)]
+    #[tokio::test]
+    async fn test_zone_stale_coverage_repair(
+        #[case] kind: IndexType,
+        #[case] damage: DamageKind,
+        #[case] mode: RepairMode,
+    ) {
+        let fx = damaged_zone_fixture(kind, damage).await;
+        let mut ds = open_cold(fx.uri.as_str()).await;
+        if matches!(mode, RepairMode::AppendNew) {
+            ds.append(zone_batch_iter(16..20), None).await.unwrap();
+        }
+        let expected_live = ds.fragment_bitmap().as_ref().clone();
+        let opts = match mode {
+            RepairMode::Default => OptimizeOptions::default(),
+            RepairMode::Append | RepairMode::AppendNew => OptimizeOptions::append(),
+            RepairMode::Split => OptimizeOptions::default().max_rows_per_task(Some(8)),
+        };
+        ds.optimize_indices(&opts).await.unwrap();
+
+        let mut repaired = open_cold(fx.uri.as_str()).await;
+        let segs = repaired.load_indices_by_name(fx.name).await.unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].fragment_bitmap.as_ref(), Some(&expected_live));
+        assert_eq!(segs[0].index_version, i32::from(kind == IndexType::ZoneMap));
+        assert!(unindexed_bitmap(&repaired, fx.name).await.is_empty());
+        assert_plan_uses_index(&repaired, fx.prune_filter, fx.name, true).await;
+        for (filter, expected) in &fx.filters {
+            assert_eq!(scan_ids(&repaired, filter, false).await, *expected);
+        }
+        if matches!(mode, RepairMode::AppendNew) {
+            assert_eq!(scan_ids(&repaired, "val = 18", false).await, vec![18]);
+        }
+        assert_eq!(
+            scan_ids(&repaired, fx.vector_filter.0, true).await,
+            fx.vector_filter.1
+        );
+        assert_noop_optimize(&mut repaired, false).await;
+    }
+
+    /// A damaged v0 ZoneMap or BloomFilter with newer overlay rows repairs the
+    /// false claim and incorporates the overlay in one default or split
+    /// `optimize_indices` call, instead of rewriting through the refresh path
+    /// and carrying the false claim forward.
+    #[rstest]
+    #[tokio::test]
+    async fn test_zone_stale_coverage_repair_with_overlay(
+        #[values(IndexType::ZoneMap, IndexType::BloomFilter)] kind: IndexType,
+        #[values(false, true)] split: bool,
+    ) {
+        let fx = damaged_zone_fixture(kind, DamageKind::Update).await;
+        let ds = open_cold(fx.uri.as_str()).await;
+        let val_field_id = ds.schema().field("val").unwrap().id;
+        // Overlay row 0 of fragment 2 (id = 8, truly stored in the v0 file)
+        // from val = 8 to val = 200 while fragment 4 stays falsely claimed.
+        let mut ds = commit_overlay(
+            ds,
+            "val_overlay",
+            2,
+            &[val_field_id],
+            OverlayCoverage::dense([0].into_iter().collect()),
+            vec![Arc::new(Int64Array::from(vec![200])) as ArrayRef],
+        )
+        .await;
+
+        let det = IndexScanStatisticsOptions::default().with_segment_stats(true);
+        let before = ds
+            .index_scan_statistics(fx.name, det)
+            .await
+            .unwrap()
+            .coverage
+            .unwrap();
+        assert_eq!(before.uncovered_fragment_ids, fx.uncovered);
+        assert_eq!(before.overlay_stale_row_slots, 1);
+
+        let opts = if split {
+            OptimizeOptions::default().max_rows_per_task(Some(4))
+        } else {
+            OptimizeOptions::default()
+        };
+        let plan = plan_optimize_indices(&ds, &opts).await.unwrap();
+        let val_tasks: Vec<_> = plan
+            .tasks
+            .iter()
+            .filter(|t| t.reference.name == fx.name)
+            .collect();
+        assert_eq!(val_tasks.len(), 1);
+        assert_eq!(
+            val_tasks[0].fragments,
+            fx.uncovered.iter().collect::<Vec<_>>()
+        );
+
+        let snapshot = ds.manifest.version;
+        let expected_live = ds.fragment_bitmap().as_ref().clone();
+        ds.optimize_indices(&opts).await.unwrap();
+
+        let mut repaired = open_cold(fx.uri.as_str()).await;
+        let segs = repaired.load_indices_by_name(fx.name).await.unwrap();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].fragment_bitmap.as_ref(), Some(&expected_live));
+        assert_eq!(segs[0].index_version, i32::from(kind == IndexType::ZoneMap));
+        assert_eq!(segs[0].dataset_version, snapshot);
+        assert!(unindexed_bitmap(&repaired, fx.name).await.is_empty());
+
+        let after = repaired
+            .index_scan_statistics(fx.name, det)
+            .await
+            .unwrap()
+            .coverage
+            .unwrap();
+        assert_eq!(after.overlay_stale_row_slots, 0);
+        assert!(after.uncovered_fragment_ids.is_empty());
+
+        assert_plan_uses_index(&repaired, "val = 100", fx.name, true).await;
+        assert_plan_uses_index(&repaired, "val = 200", fx.name, true).await;
+        assert_eq!(scan_ids(&repaired, "val = 100", false).await, vec![0, 4]);
+        assert_eq!(scan_ids(&repaired, "val = 200", false).await, vec![8]);
+        assert_eq!(
+            scan_ids(&repaired, "val = 8", false).await,
+            Vec::<i64>::new()
+        );
+        assert_eq!(
+            scan_ids(&repaired, "val = 100 OR val = 200", false).await,
+            vec![0, 4, 8]
+        );
+        assert_eq!(
+            scan_ids(&repaired, "val = 100 OR val = 200", true).await,
+            vec![0, 4, 8]
+        );
+        let cands_repaired = repaired
+            .candidate_fragment_ids(ExprFilter::Sql("val = 100".into()))
+            .await
+            .unwrap();
+        assert!(fx.uncovered.is_subset(&cands_repaired));
+        let cands_overlay = repaired
+            .candidate_fragment_ids(ExprFilter::Sql("val = 200".into()))
+            .await
+            .unwrap();
+        assert!(cands_overlay.contains(2));
+        if kind == IndexType::ZoneMap {
+            // The overlay widened the zone of fragment 2 to 9..=200, so it may hold 100 too.
+            assert_eq!(cands_repaired, RoaringBitmap::from_iter([2, 4]));
+            assert_eq!(cands_overlay, RoaringBitmap::from_iter([2]));
+        }
+        assert_noop_optimize(&mut repaired, true).await;
+    }
+
+    /// A stale claim on an earlier (non-last) segment is folded in and repaired
+    /// by append-mode `optimize_indices` and by `ZoneMapMaintenance::run`.
+    #[rstest]
+    #[case::bloom_append(IndexType::BloomFilter)]
+    #[case::zonemap_maintenance(IndexType::ZoneMap)]
+    #[tokio::test]
+    async fn test_zone_non_last_segment_and_maintenance_repair(#[case] kind: IndexType) {
+        let uri = TempStrDir::default();
+        let mut ds = write_zone_table(uri.as_str(), 0..8).await;
+        let name = "val_idx";
+        create_zone_index(&mut ds, kind, name).await;
+        let extras: &[_] = if kind == IndexType::ZoneMap {
+            &[8..12, 12..16]
+        } else {
+            &[8..12]
+        };
+        let app = OptimizeOptions::append();
+        for range in extras {
+            ds.append(zone_batch_iter(range.clone()), None)
+                .await
+                .unwrap();
+            ds.optimize_indices(&app).await.unwrap();
+        }
+        ds = update_val_rows(ds, "id = 0", "100").await;
+        let moved = ds.fragments().last().unwrap().id as u32;
+        let mut segs = ds.load_indices_by_name(name).await.unwrap();
+        assert_eq!(segs.len(), extras.len() + 1);
+        segs[0].index_version = 0;
+        segs[0].fragment_bitmap.as_mut().unwrap().insert(moved);
+        replace_named_indices(&mut ds, name, segs).await;
+
+        let mut cold = open_cold(uri.as_str()).await;
+        assert_eq!(unindexed_bitmap(&cold, name).await.len(), 1);
+        assert_eq!(scan_ids(&cold, "val = 100", false).await, vec![0]);
+
+        if kind == IndexType::ZoneMap {
+            let maint = ZoneMapMaintenance::new(1, 2, 1_048_576).unwrap();
+            assert!(maint.run(&mut cold).await.unwrap());
+            assert!(!maint.run(&mut cold).await.unwrap());
+        } else {
+            cold.optimize_indices(&app).await.unwrap();
+        }
+
+        let mut repaired = open_cold(uri.as_str()).await;
+        assert!(unindexed_bitmap(&repaired, name).await.is_empty());
+        let expected_ver = i32::from(kind == IndexType::ZoneMap);
+        let segs = repaired.load_indices_by_name(name).await.unwrap();
+        assert!(segs.iter().all(|s| s.index_version == expected_ver));
+        assert_plan_uses_index(&repaired, "val = 100", name, true).await;
+        let ids = scan_ids(&repaired, "val = 100 OR val = 10", false).await;
+        assert_eq!(ids, vec![0, 10]);
+        assert_noop_optimize(&mut repaired, false).await;
+    }
+
+    async fn open_with_maintenance(uri: &str, policy: ZoneMapMaintenance) -> Dataset {
+        DatasetBuilder::from_uri(uri)
+            .with_session(Arc::new(
+                Session::default().with_zone_map_maintenance(policy),
+            ))
+            .load()
+            .await
+            .unwrap()
+    }
+
+    /// Repairing a stale claim rebuilds all of it, so maintenance leaves the
+    /// segment alone until the whole claim fits the row budget.
+    #[rstest]
+    #[tokio::test]
+    async fn test_zone_stale_repair_respects_maintenance_budget(
+        #[values(false, true)] automatic: bool,
+    ) {
+        let fx = damaged_zone_fixture(IndexType::ZoneMap, DamageKind::Update).await;
+        // The missing fragment has 2 rows, the whole claim 18.
+        let policy = |max_rows| ZoneMapMaintenance::new(1, 2, max_rows).unwrap();
+        let mut ds = open_with_maintenance(fx.uri.as_str(), policy(17)).await;
+        let stale = ds.load_indices_by_name(fx.name).await.unwrap()[0].uuid;
+        if automatic {
+            ds.append(zone_batch_iter(16..18), None).await.unwrap();
+            ds.checkout_latest().await.unwrap();
+        } else {
+            assert!(!policy(17).run(&mut ds).await.unwrap());
+        }
+
+        // The appended fragment is still indexed, in a segment of its own.
+        let segs = ds.load_indices_by_name(fx.name).await.unwrap();
+        assert_eq!(segs.len(), 1 + usize::from(automatic));
+        assert!(segs.iter().any(|s| s.uuid == stale));
+        assert_eq!(unindexed_bitmap(&ds, fx.name).await, fx.uncovered);
+        assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
+
+        assert!(policy(18).run(&mut ds).await.unwrap());
+        let segs = ds.load_indices_by_name(fx.name).await.unwrap();
+        assert!(segs.iter().all(|s| s.uuid != stale));
+        assert!(unindexed_bitmap(&ds, fx.name).await.is_empty());
+        assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
+    }
+
+    /// A pass that writes a fragment replaces every segment that claims it, and
+    /// counts all that they claim. `rows` is what the smallest such pass scans.
+    #[rstest]
+    #[case::unindexed(&[0], false, true, 22, 1)]
+    #[case::unindexed_and_claimed_twice(&[0, 1], false, false, 22, 1)]
+    #[case::held_by_another_segment(&[0], true, false, 18, 2)]
+    #[tokio::test]
+    async fn test_zone_maintenance_counts_whole_claims(
+        #[case] stale: &[usize],
+        #[case] is_held: bool,
+        #[case] is_after_append: bool,
+        #[case] rows: u64,
+        #[case] segments_left: usize,
+    ) {
+        let uri = TempStrDir::default();
+        let name = "val_idx";
+        // Segments of 16 and 4 rows, and 2 rows moved to a new fragment.
+        let mut ds = write_zone_table(uri.as_str(), 0..16).await;
+        create_zone_index(&mut ds, IndexType::ZoneMap, name).await;
+        let append = OptimizeOptions::append();
+        ds.append(zone_batch_iter(16..20), None).await.unwrap();
+        ds.optimize_indices(&append).await.unwrap();
+        ds = update_val_rows(ds, "id IN (0, 4)", "100").await;
+        let moved = ds.fragments().last().unwrap().id as u32;
+        if is_held {
+            ds.optimize_indices(&append).await.unwrap();
+        }
+        let mut segs = ds.load_indices_by_name(name).await.unwrap();
+        for i in stale {
+            segs[*i].index_version = 0;
+            segs[*i].fragment_bitmap.as_mut().unwrap().insert(moved);
+        }
+        let before = segs.iter().map(|s| s.uuid).collect::<Vec<_>>();
+        replace_named_indices(&mut ds, name, segs).await;
+
+        for (max_rows, is_rebuilt) in [(rows - 1, false), (rows, true)] {
+            // A merge is due. After an append, a refresh is not.
+            let policy = ZoneMapMaintenance::new(8, before.len(), max_rows).unwrap();
+            let mut ds = open_with_maintenance(uri.as_str(), policy).await;
+            if is_after_append {
+                ds.append(zone_batch_iter(20..22), None).await.unwrap();
+            } else {
+                // Any commit drops claims that overlap, so only `run` can meet them.
+                assert_eq!(policy.run(&mut ds).await.unwrap(), is_rebuilt);
+            }
+            let cold = open_cold(uri.as_str()).await;
+            let after = cold.load_indices_by_name(name).await.unwrap();
+            if is_rebuilt {
+                assert_eq!(after.len(), segments_left);
+                assert!(!unindexed_bitmap(&cold, name).await.contains(moved));
+            } else {
+                assert_eq!(after.iter().map(|s| s.uuid).collect::<Vec<_>>(), before);
+            }
+            assert_eq!(scan_ids(&cold, "val = 100", false).await, vec![0, 4]);
+        }
+    }
+
+    /// The segment that claims a pending fragment can also claim one that a
+    /// healthy segment holds. The pass then replaces both, since a commit
+    /// rejects two segments with the same fragment.
+    #[tokio::test]
+    async fn test_zone_repair_replaces_overlapping_segment() {
+        let uri = TempStrDir::default();
+        let name = "val_idx";
+        // Segments of 16, 4 and 22 rows, and 2 rows moved to a new fragment.
+        let mut ds = write_zone_table(uri.as_str(), 0..16).await;
+        create_zone_index(&mut ds, IndexType::ZoneMap, name).await;
+        for range in [16..20, 20..42] {
+            ds.append(zone_batch_iter(range), None).await.unwrap();
+            ds.optimize_indices(&OptimizeOptions::append())
+                .await
+                .unwrap();
+        }
+        ds = update_val_rows(ds, "id IN (0, 4)", "100").await;
+        let mut segs = ds.load_indices_by_name(name).await.unwrap();
+        let mut claim =
+            &segs[0].fragment_bitmap.clone().unwrap() | segs[1].fragment_bitmap.as_ref().unwrap();
+        claim.insert(ds.fragments().last().unwrap().id as u32);
+        segs[0].index_version = 0;
+        segs[0].fragment_bitmap = Some(claim);
+        let large = segs[2].uuid;
+        replace_named_indices(&mut ds, name, segs).await;
+
+        let policy = |max_rows| ZoneMapMaintenance::new(1, 8, max_rows).unwrap();
+        assert!(!policy(21).run(&mut ds).await.unwrap());
+        assert!(policy(22).run(&mut ds).await.unwrap());
+        let segs = ds.load_indices_by_name(name).await.unwrap();
+        assert_eq!(segs.len(), 2);
+        assert!(segs.iter().any(|s| s.uuid == large));
+        assert!(unindexed_bitmap(&ds, name).await.is_empty());
+        assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
     }
 }

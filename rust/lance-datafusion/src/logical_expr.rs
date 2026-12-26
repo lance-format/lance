@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 
 use crate::expr::safe_coerce_scalar;
-use crate::numeric_coercion::rewrite as rewrite_numeric;
+use crate::numeric_coercion::{extract_literal, fold_decimal_casts, rewrite as rewrite_numeric};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::expr::Case;
@@ -125,9 +125,12 @@ pub fn resolve_column_type(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Data
                 break;
             }
             Expr::ScalarFunction(udf) if udf.name() == GetFieldFunc::default().name() => {
-                let name = get_as_string_scalar_opt(&udf.args[1])?;
-                field_path.push(name);
-                current_expr = &udf.args[0];
+                // `get_field(s, 'a', 'b')` names every step in one call.
+                let (base, names) = udf.args.split_first().filter(|(_, n)| !n.is_empty())?;
+                for name in names.iter().rev() {
+                    field_path.push(get_as_string_scalar_opt(name)?);
+                }
+                current_expr = base;
             }
             _ => return None,
         }
@@ -137,7 +140,7 @@ pub fn resolve_column_type(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Data
     schema.column_type(&field_path)
 }
 
-fn is_literal_only_same_type_expr(expr: &Expr) -> bool {
+fn is_literal_expression(expr: &Expr, allow_casts: bool) -> bool {
     match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             (op.is_numerical_operators()
@@ -147,17 +150,33 @@ fn is_literal_only_same_type_expr(expr: &Expr) -> bool {
                         | Operator::BitwiseShiftRight
                         | Operator::StringConcat
                 ))
-                && is_literal_only_same_type_expr(left)
-                && is_literal_only_same_type_expr(right)
+                && is_literal_expression(left, allow_casts)
+                && is_literal_expression(right, allow_casts)
+        }
+        Expr::Cast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_literal_expression(&cast.expr, allow_casts)
+        }
+        Expr::TryCast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_literal_expression(&cast.expr, allow_casts)
         }
         Expr::Literal(..) => true,
         _ => false,
     }
 }
 
-/// Whether `expr` is arithmetic on literals only, such as `100 + 100`.
-fn is_constant_expr(expr: &Expr) -> bool {
-    matches!(expr, Expr::BinaryExpr(_)) && is_literal_only_same_type_expr(expr)
+/// Look through numeric casts for arithmetic, leaving casts of bare literals
+/// to the existing comparison rules. Folding evaluates the casts as written.
+fn is_constant_expr(expr: &Expr, allow_casts: bool) -> bool {
+    match expr {
+        Expr::BinaryExpr(_) => is_literal_expression(expr, allow_casts),
+        Expr::Cast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_constant_expr(&cast.expr, allow_casts)
+        }
+        Expr::TryCast(cast) if allow_casts && cast.field.data_type().is_numeric() => {
+            is_constant_expr(&cast.expr, allow_casts)
+        }
+        _ => false,
+    }
 }
 
 /// Folds a constant expression to a literal, or returns `None` when it does not fold.
@@ -167,6 +186,7 @@ fn simplify_constant(expr: Expr) -> Option<ScalarValue> {
     let simplifier = ExprSimplifier::new(context.build());
     let folded = simplifier
         .coerce(expr, &schema)
+        .and_then(|expr| fold_decimal_casts(expr, &schema, &|part| simplifier.simplify(part)))
         .and_then(|expr| simplifier.simplify(expr))
         .ok()?;
     match folded {
@@ -235,7 +255,9 @@ fn integer_scalar(value: i128, data_type: &DataType) -> Option<ScalarValue> {
 /// column's integer type holds folds to that result, so `u = (1 << 63)` matches
 /// 2^63 on a `UInt64` column although `Int64` wraps it.
 fn fold_constant(expr: &Expr, data_type: Option<&DataType>) -> Option<Expr> {
-    if !is_constant_expr(expr) {
+    // A Float32 column must still widen for an explicit DOUBLE.
+    let allow_casts = data_type.is_some_and(|ty| ty.is_integer() || ty.is_decimal());
+    if !is_constant_expr(expr, allow_casts) {
         return None;
     }
     if let Some(value) =
@@ -252,7 +274,7 @@ fn fold_constant(expr: &Expr, data_type: Option<&DataType>) -> Option<Expr> {
     Some(lit(value))
 }
 
-/// Whether `op` is one of the comparisons `numeric_coercion::rewrite` resolves.
+/// Whether `op` compares values, including NULL-safe equality.
 /// Only these narrow a constant operand to the other side's column type;
 /// arithmetic keeps DataFusion's promotion, so a projection such as
 /// `(25 * 2) + i` is not narrowed.
@@ -265,19 +287,22 @@ fn is_comparison(op: &Operator) -> bool {
             | Operator::LtEq
             | Operator::Gt
             | Operator::GtEq
+            | Operator::IsDistinctFrom
+            | Operator::IsNotDistinctFrom
     )
 }
 
 /// Folds the constant operands of a comparison, `BETWEEN` or `IN` list, which
 /// are then resolved like any other literal. Returns `None` when no operand folds.
 fn fold_constant_operands(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr> {
+    let candidate = |expr: &Expr| is_constant_expr(expr, true);
     let fold = |operand: &Expr, column: &Expr| {
         fold_constant(operand, resolve_column_type(column, schema).as_ref())
             .unwrap_or_else(|| operand.clone())
     };
     let folded = match expr {
         Expr::BinaryExpr(BinaryExpr { left, op, right })
-            if is_comparison(op) && (is_constant_expr(left) || is_constant_expr(right)) =>
+            if is_comparison(op) && (candidate(left) || candidate(right)) =>
         {
             Expr::BinaryExpr(BinaryExpr::new(
                 Box::new(fold(left, right)),
@@ -285,16 +310,14 @@ fn fold_constant_operands(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr>
                 Box::new(fold(right, left)),
             ))
         }
-        Expr::Between(between)
-            if is_constant_expr(&between.low) || is_constant_expr(&between.high) =>
-        {
+        Expr::Between(between) if candidate(&between.low) || candidate(&between.high) => {
             Expr::Between(Between {
                 low: Box::new(fold(&between.low, &between.expr)),
                 high: Box::new(fold(&between.high, &between.expr)),
                 ..between.clone()
             })
         }
-        Expr::InList(in_list) if in_list.list.iter().any(is_constant_expr) => Expr::in_list(
+        Expr::InList(in_list) if in_list.list.iter().any(candidate) => Expr::in_list(
             in_list.expr.as_ref().clone(),
             in_list
                 .list
@@ -448,7 +471,7 @@ fn distinct_from_equality(expr: &Expr, schema: &dyn ColumnTypes) -> Option<(Expr
         Operator::IsNotDistinctFrom => false,
         _ => return None,
     };
-    let is_value = |expr: &Expr| matches!(expr, Expr::Literal(value, _) if !value.is_null());
+    let is_value = |expr: &Expr| extract_literal(expr).is_some_and(|value| !value.is_null());
     if !is_value(left) && !is_value(right) {
         return None;
     }
@@ -575,10 +598,7 @@ fn is_arithmetic(op: &Operator) -> bool {
 /// such as `uint8_col + 300 > 400`, leaves the arithmetic to DataFusion.
 fn is_comparison_expr(expr: &Expr) -> bool {
     match expr {
-        Expr::BinaryExpr(BinaryExpr { op, .. }) => {
-            is_comparison(op)
-                || matches!(op, Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
-        }
+        Expr::BinaryExpr(BinaryExpr { op, .. }) => is_comparison(op),
         Expr::Between(_) | Expr::InList(_) => true,
         _ => false,
     }
@@ -597,10 +617,33 @@ pub fn coerce_expr(expr: &Expr, dtype: &DataType) -> Result<Expr> {
             op: *op,
             right: Box::new(coerce_expr(right, dtype)?),
         })),
+        // As a `Float32`, `1e-50` is zero and `1e39` is infinity, which a column
+        // may hold. DataFusion widens the column to compare it with such a double.
+        Expr::Literal(ScalarValue::Float64(Some(value)), _)
+            if is_float32(dtype) && !fits_float32(*value) =>
+        {
+            Ok(expr.clone())
+        }
         literal_expr @ Expr::Literal(..) => Ok(resolve_value(literal_expr, dtype)?),
         Expr::Cast(_) => Ok(narrow_double_literal(expr, dtype).unwrap_or_else(|| expr.clone())),
         _ => Ok(expr.clone()),
     }
+}
+
+/// Whether a column of type `dtype` holds `Float32` values, plain or in a
+/// dictionary.
+fn is_float32(dtype: &DataType) -> bool {
+    match dtype {
+        DataType::Dictionary(_, value_type) => **value_type == DataType::Float32,
+        _ => *dtype == DataType::Float32,
+    }
+}
+
+/// Whether `value` as a `Float32` is at most rounded. A nonzero value must not
+/// become zero, nor a finite one infinity.
+fn fits_float32(value: f64) -> bool {
+    let narrowed = value as f32;
+    (narrowed == 0.0) == (value == 0.0) && narrowed.is_infinite() == value.is_infinite()
 }
 
 /// Narrows a double literal such as `CAST(0.5 AS double)` to a `Float32` column's
@@ -1023,6 +1066,10 @@ mod tests {
         "x = CAST(0.1 AS DOUBLE)",
         col("x").eq(cast(lit(0.1), DataType::Float64))
     )]
+    #[case::inexact_sum(
+        "x = CAST(1.0 + 0.2 AS DOUBLE)",
+        col("x").eq(cast(lit(1.0) + lit(0.2), DataType::Float64))
+    )]
     #[case::overflow(
         "x > CAST(1e300 AS DOUBLE)",
         col("x").gt(cast(lit(1e300), DataType::Float64))
@@ -1031,6 +1078,9 @@ mod tests {
         "x > CAST(1e-300 AS DOUBLE)",
         col("x").gt(cast(lit(1e-300), DataType::Float64))
     )]
+    #[case::bare_rounded("x = 0.1", col("x").eq(lit(0.1_f32)))]
+    #[case::bare_overflow("x = 1e39", col("x").eq(lit(1e39)))]
+    #[case::bare_underflow("-1e-50 < x", lit(-1e-50).lt(col("x")))]
     #[case::case_when(
         "CASE WHEN x = 0.5 THEN TRUE ELSE FALSE END",
         Expr::Case(Case::new(
@@ -1060,6 +1110,50 @@ mod tests {
         let schema = ArrowSchema::new(vec![Field::new("x", DataType::Float32, true)]);
         let planner = crate::planner::Planner::new(Arc::new(schema));
         assert_eq!(planner.parse_filter(sql).unwrap(), expected, "{sql}");
+    }
+
+    /// A literal that `Float32` turns into zero or infinity does not match the
+    /// zeros and infinities of the column.
+    #[rstest::rstest]
+    #[case::underflow_eq("x = 1e-50", [false, false, false, false, false])]
+    #[case::underflow_not_eq("x != 1e-50", [true, true, true, true, true])]
+    #[case::underflow_gt_eq("x >= 1e-50", [false, false, true, true, true])]
+    #[case::underflow_lt("x < 1e-50", [true, true, false, false, false])]
+    #[case::negative_underflow("x > -1e-50", [true, true, true, true, true])]
+    #[case::overflow_eq("x = 1e39", [false, false, false, false, false])]
+    #[case::overflow_gt("x > 1e39", [false, false, false, false, true])]
+    #[case::overflow_lt("x < 1e39", [true, true, true, true, false])]
+    #[case::between("x BETWEEN 1e-50 AND 1e39", [false, false, true, true, false])]
+    #[case::in_list("x IN (1e-50, 0.1, 1e39)", [false, false, true, false, false])]
+    fn test_double_outside_float32_range(
+        #[case] sql: &str,
+        #[case] expected: [bool; 5],
+        #[values(false, true)] is_dictionary: bool,
+    ) {
+        let values = arrow_array::Float32Array::from(vec![0.0, -0.0, 0.1, f32::MAX, f32::INFINITY]);
+        let x: arrow_array::ArrayRef = if is_dictionary {
+            let keys = arrow_array::Int32Array::from_iter_values(0..5);
+            Arc::new(arrow_array::DictionaryArray::new(keys, Arc::new(values)))
+        } else {
+            Arc::new(values)
+        };
+        let batch = RecordBatch::try_from_iter([("x", x)]).unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_boolean(),
+            &arrow_array::BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -1104,6 +1198,16 @@ mod tests {
             resolve_column_type(&field_path_to_expr("st.`Child.With.Dot`").unwrap(), &schema),
             Some(DataType::Int32)
         );
+
+        let variadic = |names: &[&str]| {
+            let args = std::iter::once(col("st")).chain(names.iter().map(|name| lit(*name)));
+            datafusion_functions::core::get_field().call(args.collect())
+        };
+        assert_eq!(
+            resolve_column_type(&variadic(&["st", "float"]), &schema),
+            Some(DataType::Float64)
+        );
+        assert_eq!(resolve_column_type(&variadic(&[]), &schema), None);
 
         assert_eq!(resolve_column_type(&col("x"), &schema), None);
         assert_eq!(resolve_column_type(&col("str"), &schema), None);
@@ -1433,6 +1537,8 @@ mod tests {
     #[case::decimal_finer_scale_not("d IS NOT DISTINCT FROM 1.255", [false, false, false, false])]
     #[case::in_range("i IS NOT DISTINCT FROM 1", [true, false, false, false])]
     #[case::null("i IS DISTINCT FROM NULL", [true, true, true, false])]
+    #[case::null_cast("i IS NOT DISTINCT FROM TRY_CAST('bad' AS DOUBLE)", [false, false, false, true])]
+    #[case::null_sum("i IS DISTINCT FROM 1 + NULL", [true, true, true, false])]
     fn test_distinct_from_value_outside_column_type(
         #[case] sql: &str,
         #[case] expected: [bool; 4],

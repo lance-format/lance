@@ -198,6 +198,10 @@ pub struct PostingListReader {
 
     pub(super) has_position: bool,
     pub(super) has_impacts: bool,
+    /// True iff the posting file schema carries a format/codec marker or modern
+    /// column introduced in Lance v4.0.0+, guaranteeing stored `_max_score`
+    /// includes the BM25 `K1 + 1` factor (added in v2.0.0).
+    max_score_includes_k1_plus_1: bool,
     pub(super) posting_tail_codec: PostingTailCodec,
     pub(super) block_size: usize,
     pub(super) positions_layout: PositionsLayout,
@@ -213,12 +217,24 @@ pub struct PostingListReader {
     /// which dominates memory when every partition is opened at once (segment
     /// merge). Validation is a pure check, so a racing duplicate is harmless.
     pub(super) modern_doc_id_validations: Option<Arc<[AtomicBool]>>,
+    _validation_reservation: Option<Arc<dyn Send + Sync>>,
     /// Skips per-token readiness checks once the whole immutable table is validated.
     pub(super) modern_postings_validated: Arc<AtomicBool>,
     pub(super) modern_num_docs: Option<usize>,
 
     pub(super) index_cache: WeakLanceCache,
+
+    #[cfg(test)]
+    pub(super) position_read_hooks: Arc<std::sync::Mutex<PositionReadTestHooks>>,
 }
+
+#[cfg(test)]
+pub(super) type PositionReadTestHook =
+    Arc<dyn Fn(u32) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+#[cfg(test)]
+pub(super) type PositionReadTestHooks =
+    (Option<PositionReadTestHook>, Option<PositionReadTestHook>);
 
 /// Per-token metadata (max_score, length) needed by the BM25 query and stats
 /// paths. The legacy and v2 formats store this metadata in different
@@ -316,6 +332,14 @@ impl PostingListReader {
         reader: Arc<dyn IndexReader>,
         index_cache: &LanceCache,
     ) -> Result<Self> {
+        Self::try_new_with_budget(reader, index_cache, None).await
+    }
+
+    pub(super) async fn try_new_with_budget(
+        reader: Arc<dyn IndexReader>,
+        index_cache: &LanceCache,
+        budget: Option<&dyn lance_io::scheduler::PayloadReadBudget>,
+    ) -> Result<Self> {
         let positions_layout = if reader.schema().field(COMPRESSED_POSITION_COL).is_some() {
             PositionsLayout::SharedStream(parse_shared_position_codec(&reader.schema().metadata)?)
         } else if reader.schema().field(POSITION_COL).is_some() {
@@ -327,7 +351,20 @@ impl PostingListReader {
         let block_size = parse_posting_block_size(&reader.schema().metadata)?;
         let has_position = positions_layout != PositionsLayout::None;
         let has_impacts = reader.schema().field(IMPACT_COL).is_some();
+        let schema_metadata = &reader.schema().metadata;
+        let max_score_includes_k1_plus_1 = schema_metadata.contains_key(FTS_FORMAT_VERSION_KEY)
+            || schema_metadata.contains_key(POSTING_TAIL_CODEC_KEY)
+            || schema_metadata.contains_key(POSTING_BLOCK_SIZE_KEY)
+            || schema_metadata.contains_key(POSITIONS_LAYOUT_KEY)
+            || schema_metadata.contains_key(POSITIONS_CODEC_KEY)
+            || has_impacts
+            || matches!(positions_layout, PositionsLayout::SharedStream(_));
         let metadata = if reader.schema().field(POSTING_COL).is_none() {
+            if budget.is_some() {
+                return Err(Error::backpressure(
+                    "cannot size the legacy posting metadata before loading",
+                ));
+            }
             let (offsets, max_scores) = Self::load_metadata(reader.schema())?;
             PostingMetadata::LegacyV1 {
                 offsets,
@@ -340,13 +377,26 @@ impl PostingListReader {
         };
 
         let is_legacy_layout = matches!(&metadata, PostingMetadata::LegacyV1 { .. });
-        let grouping = PostingGrouping::for_reader(
-            is_legacy_layout,
-            positions_layout,
-            reader.num_rows(),
-            index_cache,
-        )
-        .await?;
+        let (grouping, index_cache, validation_reservation) = if let Some(budget) = budget {
+            // Both the initial Vec and the retained Arc slice can be live
+            // while the validation roster is constructed.
+            let bytes = (reader.num_rows() as u64)
+                .checked_mul(2 * std::mem::size_of::<AtomicBool>() as u64)
+                .and_then(|bytes| bytes.checked_add(2 * std::mem::size_of::<usize>() as u64))
+                .ok_or_else(|| Error::backpressure("FTS posting validation roster overflow"))?;
+            let reservation = Arc::from(budget.reserve(bytes)?);
+            let cache = WeakLanceCache::from(&LanceCache::no_cache());
+            (PostingGrouping::None, cache, Some(reservation))
+        } else {
+            let grouping = PostingGrouping::for_reader(
+                is_legacy_layout,
+                positions_layout,
+                reader.num_rows(),
+                index_cache,
+            )
+            .await?;
+            (grouping, WeakLanceCache::from(index_cache), None)
+        };
         let modern_doc_id_validations = (!is_legacy_layout).then(|| {
             (0..reader.num_rows())
                 .map(|_| AtomicBool::new(false))
@@ -363,14 +413,18 @@ impl PostingListReader {
             metadata,
             has_position,
             has_impacts,
+            max_score_includes_k1_plus_1,
             posting_tail_codec,
             block_size,
             positions_layout,
             grouping,
             modern_doc_id_validations,
+            _validation_reservation: validation_reservation,
             modern_postings_validated: Arc::new(AtomicBool::new(false)),
             modern_num_docs: None,
-            index_cache: WeakLanceCache::from(index_cache),
+            index_cache,
+            #[cfg(test)]
+            position_read_hooks: Arc::new(std::sync::Mutex::new((None, None))),
         })
     }
 
@@ -403,17 +457,30 @@ impl PostingListReader {
             },
             has_position: self.has_position,
             has_impacts: self.has_impacts,
+            max_score_includes_k1_plus_1: self.max_score_includes_k1_plus_1,
             posting_tail_codec: self.posting_tail_codec,
             block_size: self.block_size,
             positions_layout: self.positions_layout,
             grouping: self.grouping.clone(),
             modern_doc_id_validations: self.modern_doc_id_validations.clone(),
+            _validation_reservation: self._validation_reservation.clone(),
             modern_postings_validated: self.modern_postings_validated.clone(),
             modern_num_docs: self.modern_num_docs,
             index_cache: index_cache
                 .map(WeakLanceCache::from)
                 .unwrap_or_else(|| self.index_cache.clone()),
+            #[cfg(test)]
+            position_read_hooks: self.position_read_hooks.clone(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_position_read_hooks(
+        &self,
+        before: Option<PositionReadTestHook>,
+        after: Option<PositionReadTestHook>,
+    ) {
+        *self.position_read_hooks.lock().unwrap() = (before, after);
     }
 
     // for legacy format
@@ -457,6 +524,13 @@ impl PostingListReader {
 
     pub(crate) fn block_size(&self) -> usize {
         self.block_size
+    }
+
+    /// Whether stored `_max_score` values are guaranteed to include the BM25
+    /// `K1 + 1` factor. Pre-v2.0.0 segments (such as v0.38.0) omit both the
+    /// factor and modern format/codec metadata markers.
+    pub(super) fn max_score_includes_k1_plus_1(&self) -> bool {
+        self.max_score_includes_k1_plus_1
     }
 
     pub(super) fn is_legacy_layout(&self) -> bool {
@@ -690,6 +764,24 @@ impl PostingListReader {
                 }
                 let metadata = result.map(|(value, _)| value)?;
                 Ok((Some(metadata.max_score), Some(metadata.length)))
+            }
+        }
+    }
+
+    /// Zero-I/O lookup of cached `(max_score, length)` metadata for a token.
+    /// Returns `None` when not resident in memory or for legacy v1 layouts.
+    pub(crate) async fn cached_posting_metadata(&self, token_id: u32) -> Option<(f32, u32)> {
+        match &self.metadata {
+            PostingMetadata::LegacyV1 { .. } => None,
+            PostingMetadata::V2 { metadata } => {
+                if let Some(loaded) = metadata.get() {
+                    let idx = token_id as usize;
+                    return Some((*loaded.max_scores.get(idx)?, *loaded.lengths.get(idx)?));
+                }
+                self.index_cache
+                    .get_resident_with_key(&PostingMetadataKey { token_id })
+                    .await
+                    .map(|value| (value.max_score, value.length))
             }
         }
     }

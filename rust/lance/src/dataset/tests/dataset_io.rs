@@ -13,7 +13,8 @@ use std::vec;
 
 use super::dataset_common::{create_file, require_send};
 use super::dataset_take_deletions::DelayedDeletionReads;
-use super::dataset_versioning::FixedMemoryStoreProvider;
+use super::dataset_versioning::memory_config;
+use lance_io::utils::testing::TestStorageProvider;
 
 use crate::dataset::WriteDestination;
 use crate::dataset::WriteMode::Overwrite;
@@ -34,6 +35,7 @@ use crate::{BlobArrayBuilder, BlobFieldOptions, Dataset, Error, Result, blob_fie
 use lance_table::format::{DataStorageFormat, ManifestBuildConfig};
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::write::merge_insert::MergeInsertBuilder;
 use crate::dataset::write::{CommitBuilder, InsertBuilder, WriteMode, WriteParams};
 use arrow::array::as_struct_array;
 use arrow::compute::concat_batches;
@@ -45,8 +47,9 @@ use arrow_array::{
     ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Int8Array,
     Int8DictionaryArray, Int32Array, Int64Array, RecordBatchIterator, StringArray, UInt8Array,
     UInt8DictionaryArray, UInt32Array,
+    builder::{MapBuilder, StringBuilder, StringDictionaryBuilder},
     cast::as_string_array,
-    types::{Float32Type, Int32Type},
+    types::{Float32Type, Int8Type, Int32Type},
 };
 use arrow_ord::sort::sort_to_indices;
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, TimeUnit};
@@ -68,25 +71,176 @@ use prost::Message;
 
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
-use lance_io::object_store::{
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptionsAccessor,
-    StorageOptionsProvider, WrappingObjectStore,
+use lance_io::storage::{
+    BackendConfig, BackendWrapper, CopyOptions, Error as OSError, GetOptions, GetResult,
+    ListResult, MultipartUpload, ObjectMeta, PaginatedListOptions, PaginatedListResult, Path,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, Result as OSResult,
+    StorageBackend,
 };
+use lance_io::storage::{
+    Storage, StorageOptionsAccessor, StorageOptionsProvider, StorageParams, StorageProvider,
+};
+use lance_io::utils::testing::memory_backend;
 use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_table::io::commit::{ConditionalPutCommitHandler, write_manifest_file_to_path};
 use lance_table::io::manifest::read_manifest;
-use object_store::path::Path;
-use object_store::{
-    CopyOptions, Error as OSError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as OSResult,
-};
 use rand::{SeedableRng, rngs::StdRng};
 use roaring::RoaringBitmap;
 use rstest::rstest;
+
+#[tokio::test]
+async fn store_scoped_file_metadata_is_reused_without_aliasing() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+
+    let uri = "shared-memory://metadata-cache-primary/table";
+    let bases = [
+        BasePath::new(
+            1,
+            "shared-memory://metadata-cache-a/table".into(),
+            None,
+            true,
+        ),
+        BasePath::new(
+            2,
+            "shared-memory://metadata-cache-b/table".into(),
+            None,
+            true,
+        ),
+    ];
+    let session = Arc::new(Session::default());
+    let batch =
+        |values: &[i32]| arrow_array::record_batch!(("id", Int32, values.to_vec())).unwrap();
+    let initial = batch(&[10]);
+    let schema = initial.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(initial)], schema),
+        uri,
+        Some(WriteParams {
+            session: Some(session.clone()),
+            initial_bases: Some(bases.to_vec()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for (base, values) in bases.iter().zip([&[20, 21][..], &[30][..]]) {
+        let dataset_handle = Arc::new(dataset);
+        let mut tx = InsertBuilder::new(dataset_handle.clone())
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                target_bases: Some(vec![base.id]),
+                ..Default::default()
+            })
+            .execute_uncommitted(vec![batch(values)])
+            .await
+            .unwrap();
+        let Operation::Append { fragments } = &mut tx.operation else {
+            panic!("expected an append");
+        };
+        let file = &mut fragments[0].files[0];
+        assert_eq!(file.base_id, Some(base.id));
+        let (store, path) = Storage::from_uri_and_params(
+            session.store_registry(),
+            &base.path,
+            &StorageParams::default(),
+        )
+        .await
+        .unwrap();
+        let directory = path.join("data");
+        store
+            .copy(
+                &directory.clone().join(file.path.as_str()),
+                &directory.join("shared.lance"),
+            )
+            .await
+            .unwrap();
+        file.path = "shared.lance".into();
+        dataset = CommitBuilder::new(dataset_handle)
+            .execute(tx)
+            .await
+            .unwrap();
+    }
+
+    let mut reader = DatasetBuilder::from_uri(uri).with_session(session.clone());
+    for base in &bases {
+        reader = reader.with_base_store_params(&base.path, StorageParams::default());
+    }
+    let dataset = reader.load().await.unwrap();
+    let fragments = dataset.get_fragments();
+    let read = async |index: usize, expected: &[i32]| {
+        let batch = dataset
+            .scan()
+            .with_fragments(vec![fragments[index].metadata().clone()])
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            expected,
+        );
+    };
+    read(1, &[20, 21]).await;
+    read(2, &[30]).await;
+
+    for (index, expected_rows) in [(1, 2), (2, 1)] {
+        let fragment = &fragments[index];
+        let data_file = &fragment.metadata().files[0];
+        let (store, path) = dataset.resolve_data_file_location(data_file).await.unwrap();
+        let config = SchedulerConfig::max_bandwidth(&store);
+        let scheduler = ScanScheduler::new(store, config);
+        let file = scheduler
+            .open_file(&path, &data_file.file_size_bytes)
+            .await
+            .unwrap();
+        let metadata = fragment.get_file_metadata(&file).await.unwrap();
+        let cached = fragment.get_file_metadata(&file).await.unwrap();
+        assert_eq!(metadata.num_rows, expected_rows);
+        assert!(Arc::ptr_eq(&metadata, &cached));
+    }
+
+    // The spill reader uses a different projection path from ordinary scans.
+    // Give its two files the same relative key and different physical layouts.
+    let table = dataset.table_view().to_table();
+    for (base, expected_ids) in bases.iter().zip([100..102, 300..301]) {
+        let ids = lance_table::rowids::RowIdSequence::from(expected_ids.clone());
+        let created =
+            lance_table::format::RowDatasetVersionSequence::from_uniform_row_count(ids.len(), 1);
+        let lineage =
+            crate::dataset::rowids::place_carried_row_lineage(&dataset, 0, &ids, &created)
+                .await
+                .unwrap();
+        let mut fragment = Fragment::new(u64::from(base.id));
+        fragment.physical_rows = Some(ids.len() as usize);
+        lineage.apply(&mut fragment);
+        let [file] = fragment.files.as_mut_slice() else {
+            panic!("expected one spilled lineage file");
+        };
+        let (primary, original) = dataset.resolve_data_file_location(file).await.unwrap();
+        let (store, root) = Storage::from_uri_and_params(
+            session.store_registry(),
+            &base.path,
+            &StorageParams::default(),
+        )
+        .await
+        .unwrap();
+        let data = primary.read_one_all(&original).await.unwrap();
+        file.path = "shared-lineage.lance".into();
+        file.base_id = Some(base.id);
+        store
+            .put(&root.join("data").join(file.path.as_str()), &data)
+            .await
+            .unwrap();
+
+        let actual = lance_table_runtime::rowids::read_spilled_row_ids(&table, &fragment)
+            .await
+            .unwrap();
+        assert!(actual.iter().eq(expected_ids));
+    }
+}
 
 pub(super) fn file_object_store_uri(path: &std::path::Path) -> String {
     let path = path.to_str().unwrap().replace('\\', "/");
@@ -234,66 +388,68 @@ async fn drain_scan(dataset: &Dataset) {
 }
 
 #[tokio::test]
-async fn test_with_object_store_clone_preserves_shared_state_and_overrides_store_binding() {
+async fn test_with_storage_clone_preserves_shared_state_and_overrides_store_binding() {
     let test_dir = TempStdDir::default();
     create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
     let uri = test_dir.to_str().unwrap();
     let dataset = Dataset::open(uri).await.unwrap();
 
     let io_tracker = Arc::new(IOTracker::default());
-    let store_params = ObjectStoreParams {
-        object_store_wrapper: Some(io_tracker),
+    let store_params = StorageParams {
+        backend_wrappers: vec![io_tracker],
         ..Default::default()
     };
-    let (wrapped_store, _) = ObjectStore::from_uri_and_params(
+    let (wrapped_store, _) = Storage::from_uri_and_params(
         dataset.session().store_registry(),
         dataset.uri(),
         &store_params,
     )
     .await
     .unwrap();
-    let wrapped_dataset = dataset.with_object_store(wrapped_store, Some(store_params));
+    let wrapped_dataset = dataset.with_storage(wrapped_store, Some(store_params));
     assert!(Arc::ptr_eq(&dataset.session(), &wrapped_dataset.session()));
-    assert!(!Arc::ptr_eq(
-        &dataset.table_state.object_store.as_ref().inner,
-        &wrapped_dataset.table_state.object_store.as_ref().inner
-    ));
+    assert!(
+        !dataset
+            .table_state
+            .storage
+            .same_backend(&wrapped_dataset.table_state.storage)
+    );
 }
 
 #[tokio::test]
-async fn test_with_object_store_enables_isolated_per_request_io_tracking() {
+async fn test_with_storage_enables_isolated_per_request_io_tracking() {
     let test_dir = TempStdDir::default();
     create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
     let uri = test_dir.to_str().unwrap();
     let dataset = Dataset::open(uri).await.unwrap();
 
     let tracker_a = Arc::new(IOTracker::default());
-    let store_params_a = ObjectStoreParams {
-        object_store_wrapper: Some(tracker_a.clone()),
+    let store_params_a = StorageParams {
+        backend_wrappers: vec![tracker_a.clone()],
         ..Default::default()
     };
-    let (wrapped_store_a, _) = ObjectStore::from_uri_and_params(
+    let (wrapped_store_a, _) = Storage::from_uri_and_params(
         dataset.session().store_registry(),
         dataset.uri(),
         &store_params_a,
     )
     .await
     .unwrap();
-    let wrapped_a = dataset.with_object_store(wrapped_store_a, Some(store_params_a));
+    let wrapped_a = dataset.with_storage(wrapped_store_a, Some(store_params_a));
 
     let tracker_b = Arc::new(IOTracker::default());
-    let store_params_b = ObjectStoreParams {
-        object_store_wrapper: Some(tracker_b.clone()),
+    let store_params_b = StorageParams {
+        backend_wrappers: vec![tracker_b.clone()],
         ..Default::default()
     };
-    let (wrapped_store_b, _) = ObjectStore::from_uri_and_params(
+    let (wrapped_store_b, _) = Storage::from_uri_and_params(
         dataset.session().store_registry(),
         dataset.uri(),
         &store_params_b,
     )
     .await
     .unwrap();
-    let wrapped_b = dataset.with_object_store(wrapped_store_b, Some(store_params_b));
+    let wrapped_b = dataset.with_storage(wrapped_store_b, Some(store_params_b));
 
     let _ = tracker_a.incremental_stats(); // reset
     let _ = tracker_b.incremental_stats(); // reset
@@ -315,15 +471,14 @@ async fn test_with_object_store_enables_isolated_per_request_io_tracking() {
 }
 
 #[tokio::test]
-async fn test_with_object_store_wrappers_wraps_primary_store() {
+async fn test_with_backend_wrappers_wraps_primary_store() {
     let test_dir = TempStdDir::default();
     create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
     let uri = test_dir.to_str().unwrap();
     let dataset = Dataset::open(uri).await.unwrap();
 
     let tracker = Arc::new(IOTracker::default());
-    let wrapped =
-        dataset.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn WrappingObjectStore>]);
+    let wrapped = dataset.with_backend_wrappers(vec![tracker.clone() as Arc<dyn BackendWrapper>]);
 
     let _ = tracker.incremental_stats();
     drain_scan(&wrapped).await;
@@ -331,7 +486,7 @@ async fn test_with_object_store_wrappers_wraps_primary_store() {
 }
 
 #[tokio::test]
-async fn test_with_object_store_wrappers_wraps_base_store_params() {
+async fn test_with_backend_wrappers_wraps_base_store_params() {
     let test_dir = TempStdDir::default();
     create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
     let uri = test_dir.to_str().unwrap();
@@ -343,8 +498,8 @@ async fn test_with_object_store_wrappers_wraps_base_store_params() {
     dataset.add_bases(vec![base.clone()], None).await.unwrap();
 
     let existing_tracker = Arc::new(IOTracker::default());
-    let base_store_params = ObjectStoreParams {
-        object_store_wrapper: Some(existing_tracker.clone()),
+    let base_store_params = StorageParams {
+        backend_wrappers: vec![existing_tracker.clone()],
         ..Default::default()
     };
     let dataset = DatasetBuilder::from_uri(uri)
@@ -354,9 +509,9 @@ async fn test_with_object_store_wrappers_wraps_base_store_params() {
         .unwrap();
 
     let request_tracker = Arc::new(IOTracker::default());
-    let wrapped = dataset
-        .with_object_store_wrappers(vec![request_tracker.clone() as Arc<dyn WrappingObjectStore>]);
-    let base_store = wrapped.object_store(Some(1)).await.unwrap();
+    let wrapped =
+        dataset.with_backend_wrappers(vec![request_tracker.clone() as Arc<dyn BackendWrapper>]);
+    let base_store = wrapped.storage(Some(1)).await.unwrap();
     let base_location = base
         .extract_path(wrapped.session().store_registry())
         .unwrap()
@@ -367,7 +522,10 @@ async fn test_with_object_store_wrappers_wraps_base_store_params() {
     let _ = existing_tracker.incremental_stats();
     let _ = request_tracker.incremental_stats();
 
-    base_store.read_range(&base_location, 0..1).await.unwrap();
+    base_store
+        .read_range_raw(&base_location, 0..1)
+        .await
+        .unwrap();
 
     assert!(existing_tracker.incremental_stats().read_iops > 0);
     assert!(request_tracker.incremental_stats().read_iops > 0);
@@ -421,19 +579,19 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
     );
 
     // The base store resolved from scoped options is usable end to end.
-    let base_store = dataset.object_store(Some(1)).await.unwrap();
+    let base_store = dataset.storage(Some(1)).await.unwrap();
     let probe = base
         .extract_path(dataset.session().store_registry())
         .unwrap()
         .join("data")
         .join("probe.lance");
     base_store.put(&probe, b"hello").await.unwrap();
-    let read = base_store.read_range(&probe, 0..5).await.unwrap();
+    let read = base_store.read_range_raw(&probe, 0..5).await.unwrap();
     assert_eq!(read.as_ref(), b"hello");
 }
 
 #[tokio::test]
-async fn test_with_object_store_wrappers_wraps_refs_store() {
+async fn test_with_backend_wrappers_wraps_refs_store() {
     let test_dir = tempfile::tempdir().unwrap();
     let uri = file_object_store_uri(test_dir.path());
     let batch = gen_batch()
@@ -454,8 +612,7 @@ async fn test_with_object_store_wrappers_wraps_refs_store() {
         .unwrap();
 
     let tracker = Arc::new(IOTracker::default());
-    let wrapped =
-        dataset.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn WrappingObjectStore>]);
+    let wrapped = dataset.with_backend_wrappers(vec![tracker.clone() as Arc<dyn BackendWrapper>]);
 
     let _ = tracker.incremental_stats();
     wrapped.tags().get("v1").await.unwrap();
@@ -463,7 +620,7 @@ async fn test_with_object_store_wrappers_wraps_refs_store() {
 }
 
 #[tokio::test]
-async fn test_create_data_file_uses_base_object_store() {
+async fn test_create_data_file_uses_base_storage() {
     let primary_dir = tempfile::tempdir().unwrap();
     let source_dir = tempfile::tempdir().unwrap();
     let primary_uri = file_object_store_uri(primary_dir.path());
@@ -497,8 +654,8 @@ async fn test_create_data_file_uses_base_object_store() {
     let dataset = DatasetBuilder::from_uri(&primary_uri)
         .with_base_store_params(
             &base.path,
-            ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+            StorageParams {
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             },
         )
@@ -520,21 +677,20 @@ async fn test_create_data_file_uses_base_object_store() {
 
 #[tokio::test]
 async fn test_native_data_file_path_scan_and_cleanup() {
-    check_data_file_path_scan_and_cleanup(ObjectStore::memory(), false).await;
+    check_data_file_path_scan_and_cleanup(memory_config().await, false).await;
 }
 
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn test_opendal_data_file_path_scan_and_cleanup() {
-    check_data_file_path_scan_and_cleanup(ObjectStore::opendal_memory_for_test(), true).await;
+    check_data_file_path_scan_and_cleanup(Storage::opendal_memory_backend_for_test(), true).await;
 }
 
-async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool) {
-    let store = Arc::new(store);
+async fn check_data_file_path_scan_and_cleanup(config: BackendConfig, opendal: bool) {
     let session = Arc::new(Session::default());
     session
         .store_registry()
-        .insert("memory", Arc::new(FixedMemoryStoreProvider(store.clone())));
+        .insert("memory", Arc::new(TestStorageProvider(config)));
     let uri = "memory:///table";
     let input = arrow_array::record_batch!(("id", Int32, [0, 1])).unwrap();
     let dataset = Dataset::write(
@@ -550,6 +706,7 @@ async fn check_data_file_path_scan_and_cleanup(store: ObjectStore, opendal: bool
     .await
     .unwrap();
 
+    let store = dataset.table_state.storage.clone();
     let nested = Path::parse("table/data/shard/part.lance").unwrap();
     let flat = if opendal {
         Path::parse("table/data/shard%252Fpart.lance").unwrap()
@@ -678,7 +835,7 @@ async fn test_create_data_file_rejects_nested_schema_mismatch() {
 
         let object_writer = dataset
             .table_state
-            .object_store
+            .storage
             .create(&dataset.data_dir().join(file_name))
             .await
             .unwrap();
@@ -800,7 +957,7 @@ async fn test_create_data_file_checks_column_types(
     let file_batch = RecordBatch::try_new(file_schema.clone(), vec![values]).unwrap();
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&dataset.data_dir().join("x.lance"))
         .await
         .unwrap();
@@ -912,32 +1069,22 @@ fn registry_attempts(dataset: &Dataset) -> u64 {
 }
 
 #[derive(Debug, Default)]
-struct CountingObjectStoreWrapper {
+struct CountingBackendWrapper {
     wraps: AtomicUsize,
 }
 
-impl WrappingObjectStore for CountingObjectStoreWrapper {
+impl BackendWrapper for CountingBackendWrapper {
     fn wrap(
         &self,
         _store_prefix: &str,
-        original: Arc<dyn object_store::ObjectStore>,
-    ) -> Arc<dyn object_store::ObjectStore> {
+        original: Arc<dyn StorageBackend>,
+    ) -> Arc<dyn StorageBackend> {
         self.wraps.fetch_add(1, Ordering::Relaxed);
         original
     }
-
-    // Passes requests straight through, so a listing may keep going around it. Only `wrap` is
-    // counted, since the count is what the caching assertions are written against.
-    fn wrap_paginated(
-        &self,
-        _store_prefix: &str,
-        original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        Some(original)
-    }
 }
 
-impl CountingObjectStoreWrapper {
+impl CountingBackendWrapper {
     fn wraps(&self) -> usize {
         self.wraps.load(Ordering::Relaxed)
     }
@@ -950,7 +1097,7 @@ fn first_base_id(dataset: &Dataset) -> u32 {
 }
 
 #[tokio::test]
-async fn test_shallow_clone_base_artifacts_use_base_object_store() {
+async fn test_shallow_clone_base_artifacts_use_base_storage() {
     let source_dir = tempfile::tempdir().unwrap();
     let clone_dir = tempfile::tempdir().unwrap();
     let source_uri = file_object_store_uri(source_dir.path());
@@ -980,8 +1127,8 @@ async fn test_shallow_clone_base_artifacts_use_base_object_store() {
     let cloned = DatasetBuilder::from_uri(&clone_uri)
         .with_base_store_params(
             &base.path,
-            ObjectStoreParams {
-                object_store_wrapper: Some(tracker.clone()),
+            StorageParams {
+                backend_wrappers: vec![tracker.clone()],
                 ..Default::default()
             },
         )
@@ -1055,8 +1202,8 @@ async fn test_cold_prefiltered_vector_search_reads_each_deletion_file_once() {
     // and delays deletion-file reads.
     let deletion_reads = Arc::new(DelayedDeletionReads::new(Duration::from_millis(25)));
     let dataset = DatasetBuilder::from_uri(&uri)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(deletion_reads.clone()),
+        .with_store_params(StorageParams {
+            backend_wrappers: vec![deletion_reads.clone()],
             ..Default::default()
         })
         .with_session(Arc::new(Session::default()))
@@ -1081,7 +1228,7 @@ async fn test_cold_prefiltered_vector_search_reads_each_deletion_file_once() {
 }
 
 #[tokio::test]
-async fn test_shallow_clone_reuses_base_object_store() {
+async fn test_shallow_clone_reuses_base_storage() {
     let source_dir = tempfile::tempdir().unwrap();
     let clone_dir = tempfile::tempdir().unwrap();
     let source_uri = file_object_store_uri(source_dir.path());
@@ -1091,23 +1238,22 @@ async fn test_shallow_clone_reuses_base_object_store() {
     let cloned = tag_and_shallow_clone(&mut source, &clone_uri).await;
     let base_id = first_base_id(&cloned);
 
-    let first = cloned.object_store(Some(base_id)).await.unwrap();
-    let second = cloned.object_store(Some(base_id)).await.unwrap();
+    let first = cloned.storage(Some(base_id)).await.unwrap();
+    let second = cloned.storage(Some(base_id)).await.unwrap();
     assert!(
         Arc::ptr_eq(&first, &second),
         "repeated lookups must reuse the cached base object store"
     );
 
-    let third = cloned.clone().object_store(Some(base_id)).await.unwrap();
+    let third = cloned.clone().storage(Some(base_id)).await.unwrap();
     assert!(
         Arc::ptr_eq(&first, &third),
         "dataset clones must share the base object store cache"
     );
 
     let tracker = Arc::new(IOTracker::default());
-    let wrapped =
-        cloned.with_object_store_wrappers(vec![tracker.clone() as Arc<dyn WrappingObjectStore>]);
-    let wrapped_store = wrapped.object_store(Some(base_id)).await.unwrap();
+    let wrapped = cloned.with_backend_wrappers(vec![tracker.clone() as Arc<dyn BackendWrapper>]);
+    let wrapped_store = wrapped.storage(Some(base_id)).await.unwrap();
     assert!(
         !Arc::ptr_eq(&first, &wrapped_store),
         "the wrapped clone must not serve the undecorated store"
@@ -1125,7 +1271,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
         .await
         .unwrap();
     let attempts_before = registry_attempts(&fresh);
-    let stores = futures::future::try_join_all((0..8).map(|_| fresh.object_store(Some(base_id))))
+    let stores = futures::future::try_join_all((0..8).map(|_| fresh.storage(Some(base_id))))
         .await
         .unwrap();
     assert!(
@@ -1141,23 +1287,21 @@ async fn test_shallow_clone_reuses_base_object_store() {
     // A caller can derive wrapper-scoped datasets by applying the same shared
     // wrapper to a cached dataset. Each derived dataset must retain one base
     // store for its own lifetime without sharing it with another scope.
-    let shared_wrapper = Arc::new(CountingObjectStoreWrapper::default());
-    let scope_a =
-        fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn WrappingObjectStore>]);
-    let scope_b =
-        fresh.with_object_store_wrappers([shared_wrapper.clone() as Arc<dyn WrappingObjectStore>]);
+    let shared_wrapper = Arc::new(CountingBackendWrapper::default());
+    let scope_a = fresh.with_backend_wrappers([shared_wrapper.clone() as Arc<dyn BackendWrapper>]);
+    let scope_b = fresh.with_backend_wrappers([shared_wrapper.clone() as Arc<dyn BackendWrapper>]);
     let wraps_before = shared_wrapper.wraps();
     let attempts_before = registry_attempts(&fresh);
 
-    let scope_a_first = scope_a.object_store(Some(base_id)).await.unwrap();
-    let scope_a_second = scope_a.object_store(Some(base_id)).await.unwrap();
+    let scope_a_first = scope_a.storage(Some(base_id)).await.unwrap();
+    let scope_a_second = scope_a.storage(Some(base_id)).await.unwrap();
     assert!(
         Arc::ptr_eq(&scope_a_first, &scope_a_second),
         "one wrapper scope must reuse its resolved base store"
     );
 
-    let scope_b_first = scope_b.object_store(Some(base_id)).await.unwrap();
-    let scope_b_second = scope_b.object_store(Some(base_id)).await.unwrap();
+    let scope_b_first = scope_b.storage(Some(base_id)).await.unwrap();
+    let scope_b_second = scope_b.storage(Some(base_id)).await.unwrap();
     assert!(
         Arc::ptr_eq(&scope_b_first, &scope_b_second),
         "one wrapper scope must reuse its resolved base store"
@@ -1167,7 +1311,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
         "separate wrapper scopes must not share a stateful base store"
     );
     assert!(
-        !Arc::ptr_eq(&scope_a_first.inner, &scope_b_first.inner),
+        !scope_a_first.same_backend(&scope_b_first),
         "separate wrapper scopes must not share provider-local layers"
     );
     assert_eq!(
@@ -1242,7 +1386,7 @@ async fn test_base_files_share_one_scheduler_per_scan() {
 #[case::dataset_defaults(false)]
 #[case::source_bindings(true)]
 #[tokio::test]
-async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: bool) {
+async fn test_base_storage_cache_invalidation(#[case] has_source_bindings: bool) {
     let source_dir = tempfile::tempdir().unwrap();
     let clone_dir = tempfile::tempdir().unwrap();
     let extra_dir = tempfile::tempdir().unwrap();
@@ -1262,17 +1406,17 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
             .unwrap()
     };
     let base_id = first_base_id(&cloned);
-    let store = cloned.object_store(Some(base_id)).await.unwrap();
+    let store = cloned.storage(Some(base_id)).await.unwrap();
 
-    let rebound = cloned.with_object_store(
-        cloned.table_state.object_store.clone(),
-        Some(ObjectStoreParams {
+    let rebound = cloned.with_storage(
+        cloned.table_state.storage.clone(),
+        Some(StorageParams {
             block_size: Some(32 * 1024),
             ..Default::default()
         }),
     );
     let attempts_before = registry_attempts(&rebound);
-    let rebound_store = rebound.object_store(Some(base_id)).await.unwrap();
+    let rebound_store = rebound.storage(Some(base_id)).await.unwrap();
     assert_eq!(
         registry_attempts(&rebound) - attempts_before,
         1,
@@ -1294,7 +1438,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
 
     cloned.delete("id = 0").await.unwrap();
     let attempts_before = registry_attempts(&cloned);
-    let retained = cloned.object_store(Some(base_id)).await.unwrap();
+    let retained = cloned.storage(Some(base_id)).await.unwrap();
     assert!(
         Arc::ptr_eq(&store, &retained),
         "commits that keep base_paths must keep the cache"
@@ -1318,7 +1462,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
         .await
         .unwrap();
     let attempts_before = registry_attempts(&with_extra);
-    with_extra.object_store(Some(base_id)).await.unwrap();
+    with_extra.storage(Some(base_id)).await.unwrap();
     assert_eq!(
         registry_attempts(&with_extra) - attempts_before,
         1,
@@ -1328,7 +1472,7 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
 
 #[cfg(feature = "azure")]
 #[tokio::test]
-async fn test_object_store_uses_runtime_base_store_params() {
+async fn test_storage_uses_runtime_base_store_params() {
     let test_dir = TempStdDir::default();
     create_file(&test_dir, WriteMode::Create, LanceFileVersion::Stable).await;
     let uri = test_dir.to_str().unwrap();
@@ -1351,7 +1495,7 @@ async fn test_object_store_uses_runtime_base_store_params() {
         .await
         .unwrap();
 
-    let base_a_store_params = ObjectStoreParams {
+    let base_a_store_params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([
                 ("account_name".to_string(), "account-a".to_string()),
@@ -1360,7 +1504,7 @@ async fn test_object_store_uses_runtime_base_store_params() {
         ))),
         ..Default::default()
     };
-    let default_store_params = ObjectStoreParams {
+    let default_store_params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([
                 ("account_name".to_string(), "account-b".to_string()),
@@ -1377,9 +1521,9 @@ async fn test_object_store_uses_runtime_base_store_params() {
         .await
         .unwrap();
 
-    let store_a = dataset.object_store(Some(1)).await.unwrap();
-    let store_a_again = dataset.object_store(Some(1)).await.unwrap();
-    let store_b = dataset.object_store(Some(2)).await.unwrap();
+    let store_a = dataset.storage(Some(1)).await.unwrap();
+    let store_a_again = dataset.storage(Some(1)).await.unwrap();
+    let store_b = dataset.storage(Some(2)).await.unwrap();
 
     assert!(Arc::ptr_eq(&store_a, &store_a_again));
     assert!(!Arc::ptr_eq(&store_a, &store_b));
@@ -1603,7 +1747,7 @@ async fn test_load_manifest_iops() {
 
     let _ = _original_ds
         .table_state
-        .object_store
+        .storage
         .as_ref()
         .io_stats_incremental(); //reset
 
@@ -1617,11 +1761,7 @@ async fn test_load_manifest_iops() {
     // in the metadata cache. Opening therefore issues a single IOP:
     // 1. List _versions directory to resolve the latest manifest location.
     // The manifest body is served from the cache instead of being read from storage.
-    let io_stats = _dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .io_stats_incremental();
+    let io_stats = _dataset.table_state.storage.as_ref().io_stats_incremental();
     assert_io_eq!(io_stats, read_iops, 1);
 }
 
@@ -1671,7 +1811,7 @@ async fn test_checkout_removed_version_not_served_from_cache() {
     // Remove the version from storage, as cleanup (or a manual delete) would.
     dataset
         .table_state
-        .object_store
+        .storage
         .delete(&location.path)
         .await
         .unwrap();
@@ -1682,7 +1822,7 @@ async fn test_checkout_removed_version_not_served_from_cache() {
         .resolve_version_location(
             &dataset.table_state.base,
             version,
-            &dataset.table_state.object_store.inner,
+            &dataset.table_state.storage,
         )
         .await
         .unwrap();
@@ -1806,13 +1946,13 @@ async fn test_write_manifest(
 
     // New datasets retain legacy field-ID allocation until explicitly migrated.
     let manifest = read_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset
             .table_state
             .commit_handler
             .resolve_latest_location(
                 &dataset.table_state.base,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
             )
             .await
             .unwrap()
@@ -1840,13 +1980,13 @@ async fn test_write_manifest(
 
     // Check it set the flag
     let mut manifest = read_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset
             .table_state
             .commit_handler
             .resolve_latest_location(
                 &dataset.table_state.base,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
             )
             .await
             .unwrap()
@@ -1869,7 +2009,7 @@ async fn test_write_manifest(
     manifest.reader_feature_flags |= FLAG_UNKNOWN;
     manifest.version += 1;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut manifest,
@@ -1934,7 +2074,7 @@ async fn test_clone_rejects_unknown_writer_requirements() {
     unknown_writer.version += 1;
     unknown_writer.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut unknown_writer,
@@ -1966,7 +2106,7 @@ async fn open_rejects_mixed_file_versions_without_capability() {
     create_file(&uri, WriteMode::Create, LanceFileVersion::V2_0).await;
     let dataset = Dataset::open(uri.to_str().unwrap()).await.unwrap();
     let mut manifest = read_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset.table_state.manifest_location.path,
         dataset.table_state.manifest_location.size,
     )
@@ -1984,7 +2124,7 @@ async fn open_rejects_mixed_file_versions_without_capability() {
             &mut manifest,
             None,
             &dataset.table_state.base,
-            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.storage.as_ref(),
             write_manifest_file_to_path,
             dataset.table_state.manifest_location.naming_scheme,
             None,
@@ -2022,7 +2162,7 @@ async fn mixed_v2_snapshot_supports_scan_filter_and_take() {
     let file_name = "mixed-v2_1.lance";
     let object_writer = dataset
         .table_state
-        .object_store
+        .storage
         .create(&dataset.data_dir().join(file_name))
         .await
         .unwrap();
@@ -2053,7 +2193,7 @@ async fn mixed_v2_snapshot_supports_scan_filter_and_take() {
     manifest.writer_feature_flags |= feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     manifest.version += 1;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut manifest,
@@ -2140,7 +2280,7 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
     for (file_name, version, batch) in columns {
         let object_writer = dataset
             .table_state
-            .object_store
+            .storage
             .create(&dataset.data_dir().join(file_name))
             .await
             .unwrap();
@@ -2161,7 +2301,7 @@ async fn same_fragment_mixed_v2_files_validate_and_scan() {
     manifest.writer_feature_flags |= feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     manifest.version += 1;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut manifest,
@@ -2216,7 +2356,7 @@ async fn test_restore_target_manifest(
     target.writer_feature_flags = target_flags;
     target.reader_feature_flags = target_flags & feature_flags::FLAG_UNKNOWN;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut target,
@@ -2233,7 +2373,7 @@ async fn test_restore_target_manifest(
     let mut supported_manifest = dataset.manifest.as_ref().clone();
     supported_manifest.version = 3;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut supported_manifest,
@@ -2284,7 +2424,7 @@ async fn test_checkout_latest_rejects_unsupported_reader_before_caching() {
     unsupported_manifest.reader_feature_flags |= feature_flags::FLAG_UNKNOWN;
     unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN;
     let location = write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut unsupported_manifest,
@@ -2389,13 +2529,13 @@ async fn test_rle_v2_v23_write_and_append() {
     .unwrap();
 
     let manifest = read_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset
             .table_state
             .commit_handler
             .resolve_latest_location(
                 &dataset.table_state.base,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
             )
             .await
             .unwrap()
@@ -2661,12 +2801,24 @@ async fn test_deep_clone(
         .await
         .unwrap();
 
-    let store_params = ObjectStoreParams {
+    let store_params = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([("local_fsync".to_owned(), local_fsync.to_string())]),
         ))),
         ..Default::default()
     };
+    let preview = branch
+        .explain_deep_clone(cloned_uri, "tag", Some(store_params.clone()))
+        .await
+        .unwrap();
+    assert_eq!(preview.version, original_version);
+    assert_eq!(preview.branch.as_deref(), Some("branch"));
+    assert!(!preview.may_retain_external_blobs);
+    assert!(
+        !clone_dir.exists(),
+        "preview must not create the destination"
+    );
+
     // Perform deep clone
     let cloned_dataset = branch
         .deep_clone(cloned_uri, "tag", Some(store_params.clone()))
@@ -2688,7 +2840,7 @@ async fn test_deep_clone(
     assert!(cloned_dataset.manifest().base_paths.is_empty());
 
     // Validate internal file counts are equal between source and cloned datasets
-    let store = branch.table_state.object_store.as_ref();
+    let store = branch.table_state.storage.as_ref();
     let src_root = dataset.table_state.base.clone();
     let branch_root = branch.table_state.base.clone();
     let dst_root = cloned_dataset.table_state.base.clone();
@@ -2704,6 +2856,19 @@ async fn test_deep_clone(
     let src_del = count_files(store, &branch_root, "_deletions").await;
     let dst_del = count_files(store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
+    let mut copied_bytes = 0;
+    for prefix in ["data", "_indices", "_deletions"] {
+        let root = dst_root.clone().join(prefix);
+        let mut files = store.list(Some(&root));
+        while let Some(meta) = files.next().await.transpose().unwrap() {
+            copied_bytes += meta.size;
+        }
+    }
+    assert_eq!(
+        preview.copy_operations,
+        (dst_data + dst_idx + dst_del) as u64
+    );
+    assert_eq!(preview.source_bytes, copied_bytes);
 
     // Validate index exists in cloned dataset
     let cloned_indices = cloned_dataset.load_indices().await.unwrap();
@@ -2744,7 +2909,7 @@ async fn test_deep_clone(
         )
         .await
         .unwrap();
-    let store = branch.table_state.object_store.as_ref();
+    let store = branch.table_state.storage.as_ref();
     let dst_root = cloned_dataset.table_state.base.clone();
 
     // Validate target dataset rows
@@ -2770,8 +2935,9 @@ async fn test_deep_clone(
     }
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_deep_clone_copies_blob_v2_sidecars() {
+async fn test_deep_clone_copies_blob_v2_sidecars(#[values(false, true)] managed_blobs: bool) {
     let test_dir = TempStdDir::default();
     let source_dir = test_dir.join("blob_source");
     let clone_dir = test_dir.join("blob_clone");
@@ -2783,10 +2949,16 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
             .with_inline_size_threshold(4)
             .with_dedicated_size_threshold(NonZeroUsize::new(12).unwrap()),
     );
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, false),
-        blob_field,
-    ]));
+    let schema = Arc::new(
+        ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            blob_field,
+        ])
+        .with_metadata(HashMap::from([(
+            "lance.blob.managed".to_string(),
+            managed_blobs.to_string(),
+        )])),
+    );
     let mut blobs = BlobArrayBuilder::new(2);
     for value in expected_blobs {
         blobs.push_bytes(value).unwrap();
@@ -2824,24 +2996,44 @@ async fn test_deep_clone_copies_blob_v2_sidecars() {
         .await
         .unwrap();
     let source_index_file_count = count_files(
-        source.table_state.object_store.as_ref(),
+        source.table_state.storage.as_ref(),
         &source.table_state.base,
         "_indices",
     )
     .await;
 
+    let preview = source
+        .explain_deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
+        .await
+        .unwrap();
+    assert!(preview.may_retain_external_blobs);
+    assert!(!clone_dir.exists());
     let cloned = Arc::new(
         source
             .deep_clone(clone_dir.to_str().unwrap(), source.version().version, None)
             .await
             .unwrap(),
     );
+    // Managed Blob v2 tables use _blobs; the opt-out path uses
+    // sidecars under data. Neither should be omitted from the estimate.
+    let mut copied_files = 0;
+    let mut copied_bytes = 0;
+    for prefix in ["data", "_indices", "_blobs"] {
+        let root = cloned.table_state.base.clone().join(prefix);
+        let mut files = cloned.table_state.storage.list(Some(&root));
+        while let Some(meta) = files.next().await.transpose().unwrap() {
+            copied_files += 1;
+            copied_bytes += meta.size;
+        }
+    }
+    assert_eq!(preview.copy_operations, copied_files);
+    assert_eq!(preview.source_bytes, copied_bytes);
     let cloned_indices = cloned.load_indices().await.unwrap();
     assert_eq!(cloned_indices.len(), 1);
     assert_eq!(cloned_indices[0].name, "id_idx");
     assert_eq!(
         count_files(
-            cloned.table_state.object_store.as_ref(),
+            cloned.table_state.storage.as_ref(),
             &cloned.table_state.base,
             "_indices"
         )
@@ -2944,7 +3136,7 @@ async fn test_deep_clone_rejects_path_collisions_before_copying(
     {
         let file = &mut fragment.files[0];
         let original = file.path.clone();
-        let store = source.object_store(file.base_id).await.unwrap();
+        let store = source.storage(file.base_id).await.unwrap();
         let data_dir = bases[i].join("data");
         let data_path = Path::from_absolute_path(&data_dir).unwrap();
         store
@@ -2981,7 +3173,7 @@ async fn test_deep_clone_rejects_path_collisions_before_copying(
     }
     manifest.version += 1;
     write_manifest_file(
-        source.table_state.object_store.as_ref(),
+        source.table_state.storage.as_ref(),
         source.table_state.commit_handler.as_ref(),
         &source.table_state.base,
         &mut manifest,
@@ -3040,9 +3232,10 @@ async fn test_deep_clone_allows_repeated_source_paths() {
     fragments.push(repeated);
 
     let paths = source
-        .collect_paths(&source.table_state.object_store)
+        .plan_deep_clone(&source.table_state.storage)
         .await
-        .unwrap();
+        .unwrap()
+        .paths;
     assert_eq!(paths.len(), 2);
     assert_eq!(paths[0], paths[1]);
 }
@@ -3066,7 +3259,7 @@ async fn test_deep_clone_rejects_unsupported_writer_before_copying() {
     unsupported_manifest.version += 1;
     unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN << 1;
     write_manifest_file(
-        source.table_state.object_store.as_ref(),
+        source.table_state.storage.as_ref(),
         source.table_state.commit_handler.as_ref(),
         &source.table_state.base,
         &mut unsupported_manifest,
@@ -3111,7 +3304,7 @@ async fn test_shallow_clone_rejects_unsupported_writer_before_writing_target() {
     unsupported_manifest.version += 1;
     unsupported_manifest.writer_feature_flags |= feature_flags::FLAG_UNKNOWN << 1;
     write_manifest_file(
-        source.table_state.object_store.as_ref(),
+        source.table_state.storage.as_ref(),
         source.table_state.commit_handler.as_ref(),
         &source.table_state.base,
         &mut unsupported_manifest,
@@ -3211,7 +3404,7 @@ async fn test_deep_clone_cross_store(
     )
     .await
     .unwrap();
-    assert_ne!(dataset.table_state.object_store.store_prefix, "");
+    assert_ne!(dataset.table_state.storage.store_prefix, "");
 
     // Create a scalar index so the index files and the manifest index section are also
     // copied across stores (the index section is read through the source store at commit).
@@ -3235,8 +3428,8 @@ async fn test_deep_clone_cross_store(
 
     // The clone targets a local store, distinct from the in-memory source.
     assert_ne!(
-        cloned_dataset.table_state.object_store.store_prefix,
-        dataset.table_state.object_store.store_prefix
+        cloned_dataset.table_state.storage.store_prefix,
+        dataset.table_state.storage.store_prefix
     );
     assert!(cloned_dataset.manifest().base_paths.is_empty());
 
@@ -3271,17 +3464,20 @@ async fn test_shallow_clone_cross_store(
     #[case] source_has_target: bool,
     #[case] target_has_target: bool,
 ) {
-    use object_store::ObjectStoreExt;
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.clone()
+        }
+    }
 
-    let source_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let target_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
+    let source_store = memory_backend();
+    let target_store = memory_backend();
     let source_uri = "memory:///source";
     let target_uri = "memory:///target";
-    #[allow(deprecated)] // Exercise caller-supplied, independent object stores.
-    let store_params = |store: Arc<dyn object_store::ObjectStore>, uri: &str| ObjectStoreParams {
-        object_store: Some((store, url::Url::parse(uri).unwrap())),
+    let store_params = |store: Arc<dyn StorageBackend>, _uri: &str| StorageParams {
+        backend_wrappers: vec![Arc::new(OverrideBackend(store))],
         ..Default::default()
     };
     let data = || {
@@ -3375,7 +3571,7 @@ async fn test_shallow_clone_cross_store(
     assert!(cloned.read_transaction().await.unwrap().is_some());
     assert_eq!(
         count_files(
-            &cloned.table_state.object_store,
+            &cloned.table_state.storage,
             &cloned.table_state.base,
             "data"
         )
@@ -3403,7 +3599,7 @@ async fn test_shallow_clone_cross_store(
 
     let mut reopened = DatasetBuilder::from_uri(target_uri)
         .with_read_params(ReadParams {
-            store_options: Some(store_params(target_store, target_uri)),
+            store_params: Some(store_params(target_store, target_uri)),
             commit_handler: Some(Arc::new(ConditionalPutCommitHandler)),
             ..Default::default()
         })
@@ -3418,10 +3614,7 @@ async fn test_shallow_clone_cross_store(
         .shallow_clone(
             chained_uri,
             reopened.version().version,
-            Some(store_params(
-                Arc::new(object_store::memory::InMemory::new()),
-                chained_uri,
-            )),
+            Some(store_params(memory_backend(), chained_uri)),
         )
         .await
         .unwrap();
@@ -3485,15 +3678,20 @@ async fn test_reconfigure_keeps_selected_session_blob_policy(
 
 #[tokio::test]
 async fn test_reconfigure_preserves_clone_bindings_and_read_options() {
-    let source_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let target_store: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.clone()
+        }
+    }
+
+    let source_store = memory_backend();
+    let target_store = memory_backend();
     let source_uri = "memory:///reconfigure-source";
     let target_uri = "memory:///reconfigure-target";
-    #[allow(deprecated)] // Exercise caller-supplied, independent object stores.
-    let store_params = |store: Arc<dyn object_store::ObjectStore>, uri: &str| ObjectStoreParams {
-        object_store: Some((store, url::Url::parse(uri).unwrap())),
+    let store_params = |store: Arc<dyn StorageBackend>, _uri: &str| StorageParams {
+        backend_wrappers: vec![Arc::new(OverrideBackend(store))],
         ..Default::default()
     };
     let data = || {
@@ -3586,7 +3784,7 @@ async fn test_base_storage_options_follow_handle_bindings() {
     let dataset = DatasetBuilder::from_uri(test_dir.to_str().unwrap())
         .with_base_store_params(
             base,
-            ObjectStoreParams {
+            StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(options.clone()),
                 )),
@@ -3601,14 +3799,14 @@ async fn test_base_storage_options_follow_handle_bindings() {
     let provider = Arc::new(RotatingStorageOptionsProvider {
         fetches: fetches.clone(),
     });
-    let dynamic = ObjectStoreParams {
+    let dynamic = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_provider(provider))),
         ..Default::default()
     };
     let configured = dataset
         .reconfigure(DatasetRuntimeConfig {
             base_store_params: HashMap::from([
-                (base.to_string(), ObjectStoreParams::default()),
+                (base.to_string(), StorageParams::default()),
                 ("memory:///dynamic".to_string(), dynamic),
             ]),
             ..Default::default()
@@ -3635,38 +3833,41 @@ async fn test_base_storage_options_follow_handle_bindings() {
 /// was built vends the refreshed credential.
 #[derive(Debug)]
 struct CredentialCheckingProvider {
-    backend: Arc<dyn object_store::ObjectStore>,
+    backend: Arc<dyn StorageBackend>,
     expired: Arc<AtomicBool>,
 }
 
 #[lance_derive::async_trait]
-impl ObjectStoreProvider for CredentialCheckingProvider {
-    async fn new_store(
+impl StorageProvider for CredentialCheckingProvider {
+    async fn new_backend(
         &self,
         base_path: url::Url,
-        params: &ObjectStoreParams,
-    ) -> Result<ObjectStore> {
-        ObjectStore::try_new(
+        params: &StorageParams,
+    ) -> Result<BackendConfig> {
+        let mut config = BackendConfig::new(
             Arc::new(CredentialCheckingStore {
                 backend: self.backend.clone(),
                 accessor: params.get_accessor(),
                 expired: self.expired.clone(),
             }),
-            base_path,
-            params.block_size,
-            None,
-            false,
-            true,
-            64,
-            3,
-            params.storage_options(),
-        )
+            base_path.scheme(),
+        );
+        config.store_prefix =
+            Some(self.calculate_storage_prefix(&base_path, params.storage_options())?);
+        if let Some(block_size) = params.block_size {
+            config = config.with_block_size(block_size);
+        }
+        config.list_is_lexically_ordered = true;
+        config.io_parallelism = 64;
+        config.is_local = false;
+        config.is_remote = true;
+        Ok(config)
     }
 }
 
 #[derive(Debug)]
 struct CredentialCheckingStore {
-    backend: Arc<dyn object_store::ObjectStore>,
+    backend: Arc<dyn StorageBackend>,
     accessor: Option<Arc<StorageOptionsAccessor>>,
     expired: Arc<AtomicBool>,
 }
@@ -3706,7 +3907,7 @@ impl std::fmt::Display for CredentialCheckingStore {
 }
 
 #[lance_derive::async_trait]
-impl object_store::ObjectStore for CredentialCheckingStore {
+impl StorageBackend for CredentialCheckingStore {
     async fn put_opts(
         &self,
         location: &Path,
@@ -3747,13 +3948,34 @@ impl object_store::ObjectStore for CredentialCheckingStore {
         self.backend.list(prefix)
     }
 
+    fn list_with_offset(
+        &self,
+        prefix: Option<&Path>,
+        offset: &Path,
+    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+        self.backend.list_with_offset(prefix, offset)
+    }
+
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
         self.backend.list_with_delimiter(prefix).await
+    }
+
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: PaginatedListOptions,
+    ) -> OSResult<PaginatedListResult> {
+        self.backend.list_paginated(prefix, options).await
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, opts: CopyOptions) -> OSResult<()> {
         self.require_fresh_credentials().await?;
         self.backend.copy_opts(from, to, opts).await
+    }
+
+    async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
+        self.require_fresh_credentials().await?;
+        self.backend.rename_opts(from, to, opts).await
     }
 }
 
@@ -3764,18 +3986,23 @@ impl object_store::ObjectStore for CredentialCheckingStore {
 /// opened backend authenticating with the expired credentials.
 #[tokio::test]
 async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
-    let source_backend: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
-    let target_backend: Arc<dyn object_store::ObjectStore> =
-        Arc::new(object_store::memory::InMemory::new());
+    #[derive(Debug)]
+    struct OverrideBackend(Arc<dyn StorageBackend>);
+    impl BackendWrapper for OverrideBackend {
+        fn wrap(&self, _: &str, _: Arc<dyn StorageBackend>) -> Arc<dyn StorageBackend> {
+            self.0.clone()
+        }
+    }
+
+    let source_backend = memory_backend();
+    let target_backend = memory_backend();
     let expired = Arc::new(AtomicBool::new(false));
     let fetches = Arc::new(AtomicUsize::new(0));
 
     let source_uri = "memory:///accessor-refresh-source";
     let target_uri = "credential-test:///accessor-refresh-target";
-    #[allow(deprecated)]
-    let source_params = ObjectStoreParams {
-        object_store: Some((source_backend, url::Url::parse(source_uri).unwrap())),
+    let source_params = StorageParams {
+        backend_wrappers: vec![Arc::new(OverrideBackend(source_backend))],
         ..Default::default()
     };
     let data = || {
@@ -3818,7 +4045,7 @@ async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
         .shallow_clone(
             target_uri,
             source.version().version,
-            Some(ObjectStoreParams {
+            Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     StorageOptionsAccessor::with_static_options(initial_options.clone()),
                 )),
@@ -3852,7 +4079,7 @@ async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
         configured.storage_options_accessor().unwrap().accessor_id(),
         "shallow-clone-rotating-credentials"
     );
-    assert_eq!(configured.table_state.object_store.block_size(), 1024);
+    assert_eq!(configured.table_state.storage.block_size(), 1024);
 
     // A real metadata read through the primary backend must refresh credentials.
     let versions = configured.versions().await.unwrap();
@@ -3871,10 +4098,7 @@ async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
 
     // The primary backend itself was replaced, not only the handle's params.
     assert!(
-        !Arc::ptr_eq(
-            &cloned.table_state.object_store,
-            &configured.table_state.object_store
-        ),
+        !Arc::ptr_eq(&cloned.table_state.storage, &configured.table_state.storage),
         "reconfigure must replace the primary backend when the accessor changes"
     );
 
@@ -3901,10 +4125,10 @@ async fn test_reconfigure_installs_accessor_in_opened_primary_store() {
 }
 
 // Helper: count files under a dataset directory (data/_indices/_deletions)
-async fn count_files(store: &ObjectStore, root: &Path, prefix: &str) -> usize {
+async fn count_files(store: &Storage, root: &Path, prefix: &str) -> usize {
     use futures::StreamExt;
     let dir = root.clone().join(prefix);
-    let mut stream = store.read_dir_all(&dir, None);
+    let mut stream = store.list(Some(&dir));
     let mut count: usize = 0;
     while stream.next().await.transpose().unwrap().is_some() {
         count += 1;
@@ -4148,6 +4372,80 @@ async fn test_shallow_clone_multiple_times(
     // Verify original dataset row count, fragment count, base_path count
     let original = Dataset::open(&test_uri).await.unwrap();
     validate_dataset(&original, 36, 1, 0).await;
+}
+
+/// A clone or branch registers its source as base ID 0, which writes reserve
+/// for primary storage. Targeting it used to commit files that no reader finds.
+#[rstest]
+#[tokio::test]
+async fn test_write_rejects_clone_source_as_target_base(
+    #[values(false, true)] is_branch: bool,
+    #[values("append", "overwrite", "merge")] operation: &str,
+) {
+    let source_dir = TempStrDir::default();
+    let clone_dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let reader = |ids: Vec<i32>| {
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))]).unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema.clone())
+    };
+    let mut source = Dataset::write(reader(vec![1, 2]), source_dir.as_str(), None)
+        .await
+        .unwrap();
+    let version = source.version().version;
+    let target = if is_branch {
+        source.create_branch("dev", version, None).await.unwrap()
+    } else {
+        source
+            .shallow_clone(clone_dir.as_str(), version, None)
+            .await
+            .unwrap()
+    };
+    let source_path = target.manifest.base_paths[&0].path.clone();
+    let target_uri = target.uri().to_string();
+    let count_source_files = || {
+        std::fs::read_dir(std::path::Path::new(source_dir.as_str()).join("data"))
+            .unwrap()
+            .count()
+    };
+    let source_files = count_source_files();
+
+    let result = if operation == "merge" {
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(target), vec!["id".to_string()]).unwrap();
+        builder.target_base_names_or_paths(vec![source_path.clone()]);
+        let job = builder.try_build().unwrap();
+        job.execute_reader(reader(vec![3])).await.map(|_| ())
+    } else {
+        let mode = if operation == "append" {
+            WriteMode::Append
+        } else {
+            WriteMode::Overwrite
+        };
+        let params = WriteParams {
+            mode,
+            ..Default::default()
+        }
+        .with_target_base_names_or_paths(vec![source_path.clone()]);
+        Dataset::write(reader(vec![3]), Arc::new(target), Some(params))
+            .await
+            .map(|_| ())
+    };
+
+    let error = result.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains(&source_path), "{error}");
+    assert_eq!(count_source_files(), source_files);
+    let reopened = Dataset::open(&target_uri).await.unwrap();
+    assert_eq!(
+        reopened.scan().try_into_batch().await.unwrap().num_rows(),
+        2
+    );
 }
 
 /// A chained shallow clone (A -> B -> C) must not restamp an index entry that
@@ -4716,6 +5014,98 @@ async fn write_splits_files_before_dictionary_outgrows_key_type(
     dataset.validate().await.unwrap();
 }
 
+/// The same split for a dictionary under a Map, which the encoder merges per page
+/// like any other dictionary. Map columns need file version 2.2.
+#[rstest]
+#[tokio::test]
+async fn write_splits_files_before_map_dictionary_outgrows_key_type(
+    #[values(false, true)] is_compaction: bool,
+) {
+    let batches = [0, 28, 128]
+        .into_iter()
+        .map(|start| {
+            let mut builder = MapBuilder::new(
+                None,
+                StringBuilder::new(),
+                StringDictionaryBuilder::<Int8Type>::new(),
+            );
+            for i in (start..start + 100).cycle().take(1000) {
+                builder.keys().append_value("k");
+                builder.values().append_value(format!("v{i}"));
+                builder.append(true).unwrap();
+            }
+            RecordBatch::try_from_iter([("m", Arc::new(builder.finish()) as ArrayRef)]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let schema = batches[0].schema();
+    let params = || {
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        })
+    };
+    let reader = |batches: Vec<RecordBatch>| {
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone())
+    };
+
+    let dataset = if is_compaction {
+        let mut dataset = Dataset::write(reader(vec![batches[0].clone()]), "memory://", params())
+            .await
+            .unwrap();
+        for batch in &batches[1..] {
+            dataset
+                .append(reader(vec![batch.clone()]), None)
+                .await
+                .unwrap();
+        }
+        let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+            .await
+            .unwrap();
+        assert_eq!((metrics.fragments_removed, metrics.fragments_added), (3, 2));
+        dataset
+    } else {
+        Dataset::write(reader(batches.clone()), "memory://", params())
+            .await
+            .unwrap()
+    };
+    let rows_per_fragment = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.metadata().physical_rows)
+        .collect::<Vec<_>>();
+    assert_eq!(rows_per_fragment, [Some(2000), Some(1000)]);
+
+    // The files' dictionaries cannot share one Int8 array, so compare the values as strings.
+    let map_values = |batch: &RecordBatch| {
+        arrow_cast::cast(batch["m"].as_map().values(), &DataType::Utf8).unwrap()
+    };
+    let actual = dataset
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let dictionary_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    assert!(
+        actual
+            .iter()
+            .all(|batch| batch["m"].as_map().values().data_type() == &dictionary_type)
+    );
+    let actual = actual.iter().map(map_values).collect::<Vec<_>>();
+    let expected = batches.iter().map(map_values).collect::<Vec<_>>();
+    let concat = |arrays: &[ArrayRef]| {
+        let arrays = arrays
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        arrow_select::concat::concat(&arrays).unwrap()
+    };
+    assert_eq!(concat(&actual).as_ref(), concat(&expected).as_ref());
+    dataset.validate().await.unwrap();
+}
+
 /// Int8 dictionary fragments of 100 values each with no values in common: no two fit
 /// one file, so compaction rewrites them into as many fragments as it read. Later runs
 /// must not rewrite them again until a commit changes the dataset.
@@ -5142,7 +5532,7 @@ async fn commit_without_auto_set_flags_keeps_decimal32_and_decimal64_bits() {
     manifest.writer_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
     manifest.version += 1;
     write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut manifest,
@@ -5156,13 +5546,13 @@ async fn commit_without_auto_set_flags_keeps_decimal32_and_decimal64_bits() {
     .unwrap();
 
     let published = read_manifest(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         &dataset
             .table_state
             .commit_handler
             .resolve_latest_location(
                 &dataset.table_state.base,
-                dataset.table_state.object_store.as_ref(),
+                dataset.table_state.storage.as_ref(),
             )
             .await
             .unwrap()
@@ -5838,7 +6228,7 @@ impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
     async fn resolve_latest_location(
         &self,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
     ) -> Result<lance_table::io::commit::ManifestLocation> {
         Err(Error::io("simulated I/O error".to_string()))
     }
@@ -5848,7 +6238,7 @@ impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
         _manifest: &mut lance_table::format::Manifest,
         _indices: Option<Vec<lance_table::format::IndexMetadata>>,
         _base_path: &Path,
-        _object_store: &ObjectStore,
+        _storage: &Storage,
         _manifest_writer: lance_table::io::commit::ManifestWriter,
         _naming_scheme: lance_table::io::commit::ManifestNamingScheme,
         _transaction: Option<lance_table::format::Transaction>,
@@ -5864,12 +6254,8 @@ impl lance_table::io::commit::CommitHandler for ErroringCommitHandler {
 async fn test_open_dataset_non_not_found_error_is_not_masked() {
     // When resolve_latest_location returns an IO error, it should propagate
     // as an IO error, not be wrapped as DatasetNotFound.
-    let store = Arc::new(object_store::memory::InMemory::new());
-    let location = url::Url::parse("memory://test").unwrap();
-
-    #[allow(deprecated)]
     let result = DatasetBuilder::from_uri("memory://test")
-        .with_object_store(store, location, Arc::new(ErroringCommitHandler))
+        .with_commit_handler(Arc::new(ErroringCommitHandler))
         .load()
         .await;
 
@@ -5922,15 +6308,8 @@ async fn test_get_fragment_by_id() {
 fn install_fragments(dataset: &mut Dataset, fragments: Vec<Fragment>) {
     let mut manifest = dataset.manifest.as_ref().clone();
     manifest.fragments = Arc::new(fragments);
-    dataset.manifest = Arc::new(manifest);
-    dataset.table_state.fragment_bitmap = Arc::new(
-        dataset
-            .manifest
-            .fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect(),
-    );
+    let location = dataset.manifest_location().clone();
+    dataset.set_manifest(Arc::new(manifest), location);
 }
 
 /// Manifests written before fragments were forced into id order (Lance 0.10 and
@@ -6012,7 +6391,7 @@ async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest
     install_fragments(&mut dataset, fragments);
 
     let rank_misses = ids.iter().any(|id| {
-        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        let index = dataset.fragment_bitmap().rank(*id as u32) as usize - 1;
         dataset
             .manifest
             .fragments
@@ -6087,7 +6466,7 @@ async fn test_open_damaged_latest_manifest_reports_path(
     let local_path = lance_io::local::to_local_path(&manifest_path);
     let manifest = std::fs::read(&local_path).unwrap();
     // Past one block the manifest takes another request than the block with the footer.
-    let block_size = dataset.table_state.object_store.block_size();
+    let block_size = dataset.table_state.storage.block_size();
     assert_eq!(manifest.len() > block_size, column_name_len > block_size);
     std::fs::write(&local_path, damage(&manifest)).unwrap();
 
@@ -6143,10 +6522,10 @@ async fn test_validate_dataset_root_for_drop_accepts_committed_dataset(
         std::fs::write(&path, b"unmanaged").unwrap();
     }
 
-    let (object_store, base) = ObjectStore::from_uri(dataset_dir.to_str().unwrap())
+    let (storage, base) = Storage::from_uri(dataset_dir.to_str().unwrap())
         .await
         .unwrap();
-    let result = validate_dataset_root_for_drop(&object_store, &base).await;
+    let result = validate_dataset_root_for_drop(&storage, &base).await;
 
     assert_eq!(
         result.is_ok(),
@@ -6179,10 +6558,8 @@ async fn test_validate_dataset_root_for_drop_accepts_detached_manifest() {
     )
     .unwrap();
 
-    let (object_store, base) = ObjectStore::from_uri(test_dir.to_str().unwrap())
-        .await
-        .unwrap();
-    validate_dataset_root_for_drop(&object_store, &base)
+    let (storage, base) = Storage::from_uri(test_dir.to_str().unwrap()).await.unwrap();
+    validate_dataset_root_for_drop(&storage, &base)
         .await
         .unwrap();
 }
@@ -6197,10 +6574,8 @@ async fn test_validate_dataset_root_for_drop_accepts_namespace_marker(#[case] ma
     let test_dir = TempStdDir::default();
     std::fs::write(test_dir.as_ref().join(marker), b"table t").unwrap();
 
-    let (object_store, base) = ObjectStore::from_uri(test_dir.to_str().unwrap())
-        .await
-        .unwrap();
-    validate_dataset_root_for_drop(&object_store, &base)
+    let (storage, base) = Storage::from_uri(test_dir.to_str().unwrap()).await.unwrap();
+    validate_dataset_root_for_drop(&storage, &base)
         .await
         .unwrap();
 }
@@ -6230,10 +6605,8 @@ async fn test_validate_dataset_root_for_drop_rejects_paths_without_a_readable_ma
         std::fs::write(&path, b"not a manifest").unwrap();
     }
 
-    let (object_store, base) = ObjectStore::from_uri(test_dir.to_str().unwrap())
-        .await
-        .unwrap();
-    let err = validate_dataset_root_for_drop(&object_store, &base)
+    let (storage, base) = Storage::from_uri(test_dir.to_str().unwrap()).await.unwrap();
+    let err = validate_dataset_root_for_drop(&storage, &base)
         .await
         .expect_err("must not authorize a recursive delete without a readable manifest");
 
@@ -6253,10 +6626,8 @@ async fn test_validate_dataset_root_for_drop_rejects_empty_manifest() {
     std::fs::create_dir_all(&versions).unwrap();
     std::fs::write(versions.join("1.manifest"), b"").unwrap();
 
-    let (object_store, base) = ObjectStore::from_uri(test_dir.to_str().unwrap())
-        .await
-        .unwrap();
-    let err = validate_dataset_root_for_drop(&object_store, &base)
+    let (storage, base) = Storage::from_uri(test_dir.to_str().unwrap()).await.unwrap();
+    let err = validate_dataset_root_for_drop(&storage, &base)
         .await
         .expect_err("an empty manifest is not evidence of a dataset");
 
@@ -6270,10 +6641,10 @@ async fn test_validate_dataset_root_for_drop_rejects_warehouse_root() {
     let warehouse = test_dir.as_ref().join("warehouse");
     write_tiny_dataset(warehouse.join("t.lance").to_str().unwrap()).await;
 
-    let (object_store, base) = ObjectStore::from_uri(warehouse.to_str().unwrap())
+    let (storage, base) = Storage::from_uri(warehouse.to_str().unwrap())
         .await
         .unwrap();
-    let err = validate_dataset_root_for_drop(&object_store, &base)
+    let err = validate_dataset_root_for_drop(&storage, &base)
         .await
         .expect_err("a warehouse root must not be droppable");
 
@@ -6288,11 +6659,9 @@ async fn test_validate_dataset_root_for_drop_allows_missing_path() {
     let test_dir = TempStdDir::default();
     let missing = test_dir.as_ref().join("does_not_exist");
 
-    let (object_store, base) = ObjectStore::from_uri(missing.to_str().unwrap())
-        .await
-        .unwrap();
+    let (storage, base) = Storage::from_uri(missing.to_str().unwrap()).await.unwrap();
 
-    validate_dataset_root_for_drop(&object_store, &base)
+    validate_dataset_root_for_drop(&storage, &base)
         .await
         .unwrap();
 }
@@ -6335,7 +6704,7 @@ async fn write_manifest_file_rejects_a_nullable_primary_key() {
     manifest.version += 1;
 
     let err = write_manifest_file(
-        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.storage.as_ref(),
         dataset.table_state.commit_handler.as_ref(),
         &dataset.table_state.base,
         &mut manifest,
@@ -6421,7 +6790,7 @@ async fn forge_legacy_nullable_primary_key(uri: &str, with_mem_wal: bool) -> Dat
             &mut manifest,
             (!indices.is_empty()).then_some(indices),
             &dataset.table_state.base,
-            dataset.table_state.object_store.as_ref(),
+            dataset.table_state.storage.as_ref(),
             lance_table::io::commit::write_manifest_file_to_path,
             dataset.table_state.manifest_location.naming_scheme,
             None,
@@ -7506,11 +7875,11 @@ async fn test_fullzip_simple_and_cached_rep_two_column_add_columns_no_deadlock()
 #[tokio::test]
 async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle() {
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path as ObjectPath;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path as ObjectPath;
 
     let tmpdir = TempStdDir::default();
-    let store = Arc::new(ObjectStore::local());
+    let store = Arc::new(Storage::local());
     let base = ObjectPath::from_filesystem_path(std::path::Path::new(&*tmpdir)).unwrap();
     let path_a = base.clone().join("col_a.lance");
     let path_b = base.join("col_b.lance");

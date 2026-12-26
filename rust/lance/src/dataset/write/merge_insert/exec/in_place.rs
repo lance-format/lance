@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{Array, RecordBatch, UInt8Array, UInt64Array};
+use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{DataFusionError, Result as DFResult};
@@ -24,17 +24,19 @@ use datafusion_physical_expr::{EquivalenceProperties, Partitioning};
 use futures::{StreamExt, stream};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::LanceExecutionOptions;
-use roaring::RoaringTreemap;
 
 use crate::Dataset;
 use crate::dataset::write::WriteParams;
-use crate::dataset::write::merge_insert::assign_action::Action;
 use crate::dataset::write::merge_insert::{
     MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertJob, MergeInsertParams, MergeStats,
-    SourceDedupeBehavior, create_duplicate_row_error, resolve_target_bases,
+    resolve_target_bases,
 };
 
-use super::{MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult};
+use super::ledger::{ControlColumnIndices, MergeLedger};
+use super::{
+    MergeInsertMetrics, MergeInsertOutput, MergeInsertWriteResult, WriteInputLayout,
+    add_source_skipped_duplicates,
+};
 use crate::dataset::write::merge_insert::analysis;
 
 /// Patches the source columns into the existing fragments instead of rewriting
@@ -71,6 +73,7 @@ pub struct InPlaceMergeInsertExec {
     /// would write. Eligibility forbids inserts here, so none are expected.
     write_params: Arc<WriteParams>,
     update_if_deferred: bool,
+    pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
     output: Arc<Mutex<Option<MergeInsertOutput>>>,
@@ -119,6 +122,7 @@ impl InPlaceMergeInsertExec {
             spill_execution_options,
             write_params,
             update_if_deferred: false,
+            pending_data_uploads: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             output: Arc::new(Mutex::new(None)),
@@ -128,6 +132,14 @@ impl InPlaceMergeInsertExec {
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
+        self
+    }
+
+    pub(crate) fn with_pending_data_uploads(
+        mut self,
+        pending: Option<lance_io::object_writer::PendingSinglePutCollector>,
+    ) -> Self {
+        self.pending_data_uploads = pending;
         self
     }
 
@@ -143,27 +155,15 @@ impl InPlaceMergeInsertExec {
     /// read for duplicate detection but not forwarded. Data columns are ordered
     /// by the dataset schema so the written file layout does not depend on the
     /// order the source happened to provide.
-    fn prepare_stream_schema(
-        &self,
-        input_schema: &SchemaRef,
-    ) -> DFResult<(usize, usize, usize, Vec<usize>, SchemaRef)> {
-        let index_of = |name: &str| {
-            input_schema
-                .column_with_name(name)
-                .map(|(i, _)| i)
-                .ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "Expected {name} column in in-place merge insert input"
-                    ))
-                })
-        };
-        let rowaddr_idx = index_of(ROW_ADDR)?;
-        let rowid_idx = index_of(ROW_ID)?;
-        let action_idx = index_of(MERGE_ACTION_COLUMN)?;
+    fn prepare_stream_schema(&self, input_schema: &SchemaRef) -> DFResult<WriteInputLayout> {
+        let controls = ControlColumnIndices::locate(input_schema, "in-place merge insert")?;
 
         let mut by_name = std::collections::HashMap::new();
         for (idx, field) in input_schema.fields().iter().enumerate() {
-            if idx == rowaddr_idx || idx == rowid_idx || idx == action_idx {
+            if idx == controls.row_addr()
+                || Some(idx) == controls.row_id()
+                || idx == controls.action()
+            {
                 continue;
             }
             let name = field.name().as_str();
@@ -180,7 +180,7 @@ impl InPlaceMergeInsertExec {
         let mut data_column_indices = Vec::with_capacity(by_name.len());
         // `_rowaddr` is nullable because that is the schema
         // `update_fragments` expects; this node only ever emits non-null
-        // addresses (see the `Action::UpdateAll` arm in `create_patch_stream`).
+        // addresses (the ledger rejects an update without one).
         let mut output_fields = vec![Arc::new(arrow_schema::Field::new(
             ROW_ADDR,
             arrow_schema::DataType::UInt64,
@@ -207,13 +207,11 @@ impl InPlaceMergeInsertExec {
             ));
         }
 
-        Ok((
-            rowaddr_idx,
-            rowid_idx,
-            action_idx,
+        Ok(WriteInputLayout {
+            controls,
             data_column_indices,
-            Arc::new(Schema::new(output_fields)),
-        ))
+            output_schema: Arc::new(Schema::new(output_fields)),
+        })
     }
 
     /// Drops the rows that must not be written and projects the rest down to
@@ -221,94 +219,22 @@ impl InPlaceMergeInsertExec {
     fn create_patch_stream(
         &self,
         input_stream: SendableRecordBatchStream,
-        metrics: &MergeInsertMetrics,
+        mut ledger: MergeLedger,
     ) -> DFResult<SendableRecordBatchStream> {
-        let (rowaddr_idx, rowid_idx, action_idx, data_column_indices, output_schema) =
-            self.prepare_stream_schema(&input_stream.schema())?;
-
-        let dedupe = self.params.source_dedupe_behavior;
-        let on_columns = self.params.on.clone();
-        let updated_rows = metrics.num_updated_rows.clone();
-        let skipped_duplicates = metrics.num_skipped_duplicates.clone();
-        let mut seen_row_ids = RoaringTreemap::new();
+        let WriteInputLayout {
+            controls,
+            data_column_indices,
+            output_schema,
+        } = self.prepare_stream_schema(&input_stream.schema())?;
 
         let schema = output_schema.clone();
         let stream = input_stream.map(move |batch_result| -> DFResult<RecordBatch> {
             let batch = batch_result?;
-            let row_addrs = downcast_u64(&batch, rowaddr_idx, ROW_ADDR)?;
-            let row_ids = downcast_u64(&batch, rowid_idx, ROW_ID)?;
-            let actions = batch
-                .column(action_idx)
-                .as_any()
-                .downcast_ref::<UInt8Array>()
-                .ok_or_else(|| {
-                    DataFusionError::Internal(format!(
-                        "Expected UInt8Array for {MERGE_ACTION_COLUMN} column"
-                    ))
-                })?;
-
-            let mut keep_rows: Vec<u32> = Vec::with_capacity(batch.num_rows());
-            for row_idx in 0..batch.num_rows() {
-                let action = Action::try_from(actions.value(row_idx)).map_err(|e| {
-                    DataFusionError::Internal(format!(
-                        "Invalid action code {}: {}",
-                        actions.value(row_idx),
-                        e
-                    ))
-                })?;
-                match action {
-                    Action::UpdateAll => {
-                        if row_addrs.is_null(row_idx) {
-                            return Err(DataFusionError::Internal(
-                                "In-place merge insert produced an update without a row address"
-                                    .to_string(),
-                            ));
-                        }
-                        if !seen_row_ids.insert(row_ids.value(row_idx)) {
-                            match dedupe {
-                                SourceDedupeBehavior::Fail => {
-                                    return Err(create_duplicate_row_error(
-                                        &batch,
-                                        row_idx,
-                                        &on_columns,
-                                    ));
-                                }
-                                SourceDedupeBehavior::FirstSeen => {
-                                    skipped_duplicates.add(1);
-                                    continue;
-                                }
-                            }
-                        }
-                        updated_rows.add(1);
-                        keep_rows.push(row_idx as u32);
-                    }
-                    // Rows the update condition rejected: the target keeps its
-                    // current values, so nothing is written for them.
-                    Action::Nothing => {}
-                    Action::Fail => {
-                        return Err(DataFusionError::Execution(format!(
-                            "Merge insert failed: found matching row with key values: {}",
-                            crate::dataset::write::merge_insert::format_key_values_on_columns(
-                                &batch,
-                                row_idx,
-                                &on_columns
-                            )
-                        )));
-                    }
-                    // Eligibility keeps inserts and deletes off this path, so
-                    // reaching here means the routing and this node disagree.
-                    Action::Insert | Action::Delete => {
-                        return Err(DataFusionError::Internal(format!(
-                            "In-place merge insert cannot handle action {action:?}"
-                        )));
-                    }
-                }
-            }
-
+            let selection = ledger.apply(&controls.view(&batch)?)?;
             project_kept_rows(
                 &batch,
-                keep_rows,
-                rowaddr_idx,
+                selection.updates,
+                controls.row_addr(),
                 &data_column_indices,
                 schema.clone(),
             )
@@ -319,14 +245,6 @@ impl InPlaceMergeInsertExec {
             stream,
         )))
     }
-}
-
-fn downcast_u64<'a>(batch: &'a RecordBatch, idx: usize, name: &str) -> DFResult<&'a UInt64Array> {
-    batch
-        .column(idx)
-        .as_any()
-        .downcast_ref::<UInt64Array>()
-        .ok_or_else(|| DataFusionError::Internal(format!("Expected UInt64Array for {name} column")))
 }
 
 fn project_kept_rows(
@@ -424,6 +342,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
             properties: self.properties.clone(),
             metrics: self.metrics.clone(),
             output: self.output.clone(),
+            pending_data_uploads: self.pending_data_uploads.clone(),
         }))
     }
 
@@ -458,7 +377,12 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let metrics = MergeInsertMetrics::new(&self.metrics, partition);
 
         let input_stream = self.input.execute(partition, context)?;
-        let patch_stream = self.create_patch_stream(input_stream, &metrics)?;
+        let ledger = MergeLedger::patch_columns(
+            self.params.on.clone(),
+            self.params.source_dedupe_behavior,
+            metrics.clone(),
+        );
+        let patch_stream = self.create_patch_stream(input_stream, ledger)?;
 
         let dataset = self.dataset.clone();
         let params = self.params.clone();
@@ -467,6 +391,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let spill_session_context = self.spill_session_context.clone();
         let spill_execution_options = self.spill_execution_options.clone();
         let write_params = self.write_params.clone();
+        let pending_data_uploads = self.pending_data_uploads.clone();
 
         let result_stream = stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
@@ -487,6 +412,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 false,
                 blob_inventory.clone(),
                 None,
+                pending_data_uploads,
             )
             .await?;
 
@@ -519,17 +445,8 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 }
             }
 
-            // `FirstSeen` drops duplicate source rows before the join, so fold
-            // that count in — this node only sees what survived.
             let mut stats = MergeStats::from(&metrics);
-            stats.num_skipped_duplicates = stats
-                .num_skipped_duplicates
-                .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
-                .ok_or_else(|| {
-                    DataFusionError::Execution(
-                        "merge insert skipped duplicate count overflowed u64".to_string(),
-                    )
-                })?;
+            add_source_skipped_duplicates(&mut stats, &source_skipped_duplicates)?;
 
             let output = MergeInsertOutput {
                 read_version: dataset.manifest.version,

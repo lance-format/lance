@@ -72,6 +72,18 @@ def test_coerce_numpy_batch_owns_values(contiguous, dtype):
     assert query.equals(pa.array([[2, 3], [1, None]], type=pa.list_(pa.float32())))
 
 
+@pytest.mark.parametrize("target", [pa.float32(), pa.float64()])
+def test_list_batch_matches_individual_queries(target):
+    rows = [[1, 2.5, None], [0.0, float("nan"), 1.0 + 2**-24]]
+    query, dim = _coerce_query_vector(rows, target_element_type=target)
+
+    assert dim == 3
+    assert query.type == pa.list_(target)
+    for vector, row in zip(query, rows):
+        expected, _ = _coerce_query_vector(row, target_element_type=target)
+        assert vector.values.equals(expected)
+
+
 def test_float64_batch_matches_individual_queries_with_strict_numpy_errors():
     matrix = np.array([[1e100, 1e-80], [-1e100, 1.0 + 2**-24]], dtype=np.float64)
     with np.errstate(all="raise"):
@@ -90,6 +102,7 @@ QUERIES = [[1, 0], [0, 1]]
             (pa.list_(pa.int32()), "list"),
             (pa.large_list(pa.float32()), "large_list"),
             (pa.list_(pa.float64(), 2), "fixed_size_list"),
+            (pa.fixed_shape_tensor(pa.float32(), [2]), "tensor"),
         ]
         for layout in ("array", "slice", "chunked")
     ]
@@ -118,6 +131,8 @@ def arrow_queries(request):
 def test_coerce_arrow_query_vectors(arrow_queries):
     result, dim = _coerce_query_vector(arrow_queries)
     reference = pa.array(QUERIES, type=arrow_queries.type)
+    if isinstance(reference, pa.FixedShapeTensorArray):
+        reference = reference.storage
     assert result.type.value_type == pa.float32()
     assert type(result.type) is type(reference.type)
     if isinstance(reference, pa.FixedSizeListArray):
@@ -126,6 +141,12 @@ def test_coerce_arrow_query_vectors(arrow_queries):
     assert len(result) == 2
     assert result.to_pylist() == reference.to_pylist()
     assert dim == 2
+
+
+def test_coerce_query_vector_rejects_matrix_tensors():
+    matrices = pa.array(QUERIES, type=pa.fixed_shape_tensor(pa.float32(), [1, 2]))
+    with pytest.raises(TypeError, match="query vector must be list-like"):
+        _coerce_query_vector(matrices)
 
 
 def test_coerce_fixed_size_list_slice_rejects_inexact_float32():
@@ -163,6 +184,36 @@ def vector_dataset(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "list_type",
+    [pa.list_, pa.large_list, lambda field: pa.list_(field, 2)],
+    ids=["list", "large_list", "fixed_size_list"],
+)
+def test_float16_arrow_batch_on_float32_vectors(vector_dataset, list_type):
+    field = pa.field("coordinate", pa.float16(), metadata={"unit": "pixels"})
+    rows = np.array([[9, 9], *QUERIES, [8, 8]], dtype=np.float16)
+    query = pa.array(list(rows), type=list_type(field)).slice(1, 2)
+    nearest = {"column": "vector", "q": query, "k": 1, "use_index": False}
+    result = vector_dataset.to_table(columns=["id", "_distance"], nearest=nearest)
+    assert result.to_pydict() == {
+        "query_index": [0, 1],
+        "id": [1, 4],
+        "_distance": [0.0, 0.0],
+    }
+
+    nullable = pa.array(
+        [rows[0], [np.float16(np.nan), None], None, rows[-1]], type=list_type(field)
+    ).slice(1, 2)
+    widened, dim = _coerce_query_vector(nullable, target_element_type=pa.float32())
+    assert dim == 2
+    assert widened.type.value_field.equals(
+        field.with_type(pa.float32()), check_metadata=True
+    )
+    assert np.isnan(widened[0].values[0].as_py())
+    assert widened[0].values[1].as_py() is None
+    assert not widened[1].is_valid
+
+
 @pytest.mark.parametrize("values", [QUERIES[0], QUERIES], ids=["single", "batch"])
 def test_nearest_series_with_integer_labels(vector_dataset, values):
     import pandas as pd
@@ -172,6 +223,37 @@ def test_nearest_series_with_integer_labels(vector_dataset, values):
     expected = vector_dataset.to_table(nearest={**options, "q": values})
     actual = vector_dataset.to_table(nearest={**options, "q": query})
     assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("query_type", [pa.float16(), pa.float32(), pa.float64()])
+@pytest.mark.parametrize("kind", ["array", "chunked", "scalar", "series"])
+@pytest.mark.parametrize("column_type", [pa.float16(), pa.float32(), pa.float64()])
+def test_nearest_casts_single_query_to_column(tmp_path, column_type, query_type, kind):
+    vectors = np.array([[0, 0], [1, 3], [4, 0], [2, 2]], np.float64)
+    values = np.array([1.5, 2], query_type.to_pandas_dtype())
+    storage = pa.array(vectors.ravel().astype(column_type.to_pandas_dtype()))
+    dataset = lance.write_dataset(
+        pa.table({"vector": pa.FixedSizeListArray.from_arrays(storage, 2)}), tmp_path
+    )
+    query = pa.array(values)
+    if kind == "chunked":
+        query = pa.chunked_array([query.slice(0, 1), query.slice(1)])
+    elif kind == "scalar":
+        query = pa.FixedSizeListArray.from_arrays(query, 2)[0]
+    elif kind == "series":
+        query = pytest.importorskip("pandas").Series(values)
+
+    result = dataset.to_table(
+        columns=["_distance"],
+        nearest={"column": "vector", "q": query, "k": 4, "use_index": False},
+        with_row_id=True,
+    )
+
+    # All values are exact in every float type, so NumPy gives the exact answer.
+    expected = ((vectors - values) ** 2).sum(axis=1)
+    order = np.argsort(expected)
+    assert result["_rowid"].to_pylist() == order.tolist()
+    assert result["_distance"].to_pylist() == expected[order].tolist()
 
 
 @pytest.mark.parametrize(
@@ -274,6 +356,88 @@ def test_arrow_query_batches_preserve_float64_precision(tmp_path, query_type):
     assert batch["query_index"].to_pylist() == [0, 1]
     assert batch["id"].to_pylist() == [2, 1]
     assert batch.drop_columns(["query_index"]).equals(individual)
+
+
+@pytest.fixture(params=[False, True], ids=["flat", "ivf-flat"])
+def float64_dataset(tmp_path, request):
+    low = 100_000_000.0
+    vectors = [[low, 0.0], [low + 1.0, 0.0]]
+    # Enough vectors to train a one-partition IVF_FLAT index.
+    vectors += [[low + 20.0 * i, 0.0] for i in range(2, 64)]
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(len(vectors))),
+                "vector": pa.array(vectors, type=pa.list_(pa.float64(), 2)),
+            }
+        ),
+        tmp_path / "float64_vectors",
+    )
+    if request.param:
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
+    return dataset
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["list", "integer-list", "numpy", "arrow"],
+)
+def test_nearest_on_float64_vectors(float64_dataset, kind):
+    values = [100_000_001.0, 0.0]
+    if kind == "integer-list":
+        values = [int(value) for value in values]
+    elif kind == "numpy":
+        values = np.array(values, dtype=np.float64)
+    elif kind == "arrow":
+        values = pa.array(values, type=pa.float64())
+    result = float64_dataset.to_table(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": values, "k": 1, "nprobes": 1},
+    )
+    assert result.to_pydict() == {"id": [1], "_distance": [0.0]}
+
+
+@pytest.mark.parametrize("kind", ["list", "numpy", "strided-numpy", "arrow"])
+def test_batch_nearest_on_float64_vectors(float64_dataset, kind):
+    values = [[100_000_000.0, 0.0], [100_000_001.0, 0.0]]
+    if kind == "numpy":
+        values = np.array(values, dtype=np.float64)
+    elif kind == "strided-numpy":
+        backing = np.zeros((2, 4), dtype=np.float64)
+        backing[:, ::2] = values
+        values = backing[:, ::2]
+    elif kind == "arrow":
+        values = pa.array(values, type=pa.list_(pa.float64(), 2))
+    scanner = float64_dataset.scanner(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": values, "k": 1, "nprobes": 1},
+    )
+    if isinstance(values, np.ndarray):
+        # The scanner must own its inputs even when no dtype conversion is needed.
+        values[:] = 0.0
+    assert scanner.to_table().to_pydict() == {
+        "query_index": [0, 1],
+        "id": [0, 1],
+        "_distance": [0.0, 0.0],
+    }
+
+
+def test_multivector_search_on_float64_vectors(tmp_path):
+    vectors = [[[1.0, 0.0], [0.0, 2.0]], [[1.0 + 2**-26, 0.0], [0.0, 2.0]]]
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "id": [0, 1],
+                "vector": pa.array(vectors, type=pa.list_(pa.list_(pa.float64(), 2))),
+            }
+        ),
+        tmp_path / "float64_multivectors",
+    )
+    result = dataset.to_table(
+        columns=["id", "_distance"],
+        nearest={"column": "vector", "q": vectors[1], "k": 1, "use_index": False},
+    )
+    assert result.to_pydict() == {"id": [1], "_distance": [0.0]}
 
 
 def test_batch_binary_search_with_large_list_queries(tmp_path):
@@ -423,7 +587,20 @@ def int8_dataset(tmp_path):
             }
         ),
         tmp_path / "int8_vectors",
+        max_rows_per_file=2,
     )
+
+
+@pytest.mark.parametrize("contiguous", [False, True], ids=["strided", "contiguous"])
+def test_int8_batch_owns_values(contiguous):
+    matrix = np.array([[-128, 0, 127], [3, 0, -2]], dtype=np.int8)[::-1, ::2]
+    if contiguous:
+        matrix = np.ascontiguousarray(matrix)
+    query, dim = _coerce_query_vector(matrix, target_element_type=pa.int8())
+    matrix[:] = 0
+
+    assert dim == 2
+    assert query.equals(pa.array([[3, -2], [-128, 127]], type=pa.list_(pa.int8())))
 
 
 @pytest.mark.parametrize(
@@ -432,8 +609,14 @@ def int8_dataset(tmp_path):
         pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64())),
         pa.array([[3, -2], [-5, 4]], type=pa.list_(pa.int64(), 2)),
         np.array([[3, -2], [-5, 4]], dtype=np.float32),
+        np.array([[3, -2], [-5, 4]], dtype=np.int8),
     ],
-    ids=["arrow_list_int64", "arrow_fixed_size_list_int64", "numpy_float32_matrix"],
+    ids=[
+        "arrow_list_int64",
+        "arrow_fixed_size_list_int64",
+        "numpy_float32_matrix",
+        "numpy_int8_matrix",
+    ],
 )
 def test_batch_nearest_on_int8_vectors(int8_dataset, queries):
     batch = int8_dataset.to_table(

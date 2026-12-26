@@ -17,8 +17,8 @@ use prost::Message;
 
 use crate::compression::{
     BlockCompressor, BlockDecompressor, FixedPerValueDecompressor, MiniBlockDecompressor,
-    VariablePerValueDecompressor, VariableWidthOffsets, create_fixed_width_block_decompressor,
-    infer_fixed_width_block_bits, require_block_payload,
+    SelectedVariableRanges, VariablePerValueDecompressor, VariableWidthOffsets,
+    create_fixed_width_block_decompressor, infer_fixed_width_block_bits, require_block_payload,
 };
 
 use crate::buffer::LanceBuffer;
@@ -959,11 +959,559 @@ impl BinaryMiniBlockDecompressor {
     }
 }
 
+fn validate_binary_miniblock_ranges(
+    ranges: &[std::ops::Range<u64>],
+    num_values: u64,
+) -> Result<()> {
+    for range in ranges {
+        if range.start > range.end || range.end > num_values {
+            return Err(Error::corrupt_file_named(
+                "binary mini-block",
+                format!(
+                    "selection {:?} exceeds {} values in binary mini-block chunk",
+                    range, num_values
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn checked_binary_range_totals<T: ArrowNativeType + Into<u64>>(
+    offsets: &[T],
+    ranges: &[std::ops::Range<u64>],
+    max_offset: u64,
+) -> Result<(u64, u64)> {
+    let mut total_values = 0_u64;
+    let mut total_bytes = 0_u64;
+    for range in ranges {
+        let start = usize::try_from(range.start).map_err(|_| {
+            Error::corrupt_file_named("binary mini-block", "range start overflows usize")
+        })?;
+        let end = usize::try_from(range.end).map_err(|_| {
+            Error::corrupt_file_named("binary mini-block", "range end overflows usize")
+        })?;
+        let len = range.end - range.start;
+        let sub_first: u64 = offsets[start].into();
+        let sub_last: u64 = offsets[end].into();
+        let range_bytes = sub_last.checked_sub(sub_first).ok_or_else(|| {
+            Error::corrupt_file_named("binary mini-block", "non-monotonic binary offset range")
+        })?;
+        if range_bytes > max_offset {
+            return Err(Error::corrupt_file_named(
+                "binary mini-block",
+                format!(
+                    "selected value range {sub_first}..{sub_last} exceeds max offset {max_offset}"
+                ),
+            ));
+        }
+        total_values = total_values.checked_add(len).ok_or_else(|| {
+            Error::corrupt_file_named("binary mini-block", "selected value count overflow")
+        })?;
+        total_bytes = total_bytes
+            .checked_add(range_bytes)
+            .filter(|&bytes| bytes <= max_offset)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "selected binary payload exceeds max offset {max_offset}"
+                ))
+            })?;
+    }
+    usize::try_from(total_bytes)
+        .map_err(|_| Error::invalid_input("selected binary payload exceeds usize"))?;
+    usize::try_from(total_values)
+        .map_err(|_| Error::invalid_input("selected binary value count exceeds usize"))?;
+    Ok((total_values, total_bytes))
+}
+
+fn append_binary_ranges<T: ArrowNativeType + Into<u64>>(
+    data: &[u8],
+    offsets: &[T],
+    ranges: &[std::ops::Range<u64>],
+    max_offset: u64,
+    out_data: &mut Vec<u8>,
+    out_offsets: &mut Vec<T>,
+) -> Result<()> {
+    let base_u64 = out_offsets
+        .last()
+        .copied()
+        .ok_or_else(|| {
+            Error::invalid_input(
+                "Destination offsets must contain an initial base offset".to_string(),
+            )
+        })?
+        .into();
+    if base_u64 != out_data.len() as u64 {
+        return Err(Error::invalid_input(format!(
+            "Destination base offset {base_u64} does not match output data length {}",
+            out_data.len()
+        )));
+    }
+    let (total_values, total_bytes) = checked_binary_range_totals(offsets, ranges, max_offset)?;
+    let final_offset = base_u64
+        .checked_add(total_bytes)
+        .filter(|&end| end <= max_offset)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "variable-width output exceeds max offset {max_offset}"
+            ))
+        })?;
+    usize::try_from(final_offset)
+        .map_err(|_| Error::invalid_input("variable-width output exceeds usize"))?;
+    out_data.try_reserve(total_bytes as usize).map_err(|err| {
+        Error::invalid_input(format!(
+            "Cannot reserve {total_bytes} variable-width payload bytes: {err}"
+        ))
+    })?;
+    out_offsets
+        .try_reserve(total_values as usize)
+        .map_err(|err| {
+            Error::invalid_input(format!(
+                "Cannot reserve {total_values} variable-width offsets: {err}"
+            ))
+        })?;
+    let mut running_base = base_u64;
+    for range in ranges {
+        let start = range.start as usize;
+        let end = range.end as usize;
+        if start == end {
+            continue;
+        }
+        let sub_first: u64 = offsets[start].into();
+        let sub_last: u64 = offsets[end].into();
+        let len = sub_last - sub_first;
+        out_data.extend_from_slice(&data[sub_first as usize..sub_last as usize]);
+        out_offsets.extend(offsets[start + 1..=end].iter().map(|&offset| {
+            let delta = offset.into() - sub_first;
+            T::usize_as((running_base + delta) as usize)
+        }));
+        running_base += len;
+    }
+    Ok(())
+}
+
+fn append_selected_spans_and_offsets<T: ArrowNativeType + Into<u64>>(
+    data: &[u8],
+    spans: &[std::ops::Range<usize>],
+    src_offsets: &[T],
+    total_bytes: u64,
+    max_offset: u64,
+    out_data: &mut Vec<u8>,
+    out_offsets: &mut Vec<T>,
+) -> Result<()> {
+    let base_u64 = out_offsets
+        .last()
+        .copied()
+        .ok_or_else(|| {
+            Error::invalid_input(
+                "Destination offsets must contain an initial base offset".to_string(),
+            )
+        })?
+        .into();
+    if base_u64 != out_data.len() as u64 {
+        return Err(Error::invalid_input(format!(
+            "Destination base offset {base_u64} does not match output data length {}",
+            out_data.len()
+        )));
+    }
+    let mut prev = 0_u64;
+    for (idx, &off) in src_offsets.iter().enumerate() {
+        let off_u64 = off.into();
+        if (idx == 0 && off_u64 != 0) || off_u64 < prev || off_u64 > total_bytes {
+            return Err(Error::corrupt_file_named(
+                "binary mini-block",
+                format!("invalid selected offset {off_u64} at position {idx}"),
+            ));
+        }
+        prev = off_u64;
+    }
+    if prev != total_bytes {
+        return Err(Error::corrupt_file_named(
+            "binary mini-block",
+            format!("final selected offset {prev} does not match span total {total_bytes}"),
+        ));
+    }
+    let final_offset = base_u64
+        .checked_add(total_bytes)
+        .filter(|&end| end <= max_offset)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "variable-width output exceeds max offset {max_offset}"
+            ))
+        })?;
+    usize::try_from(final_offset)
+        .map_err(|_| Error::invalid_input("variable-width output exceeds usize"))?;
+    let total_values = src_offsets.len().saturating_sub(1);
+    out_data.try_reserve(total_bytes as usize).map_err(|err| {
+        Error::invalid_input(format!(
+            "Cannot reserve {total_bytes} variable-width payload bytes: {err}"
+        ))
+    })?;
+    out_offsets.try_reserve(total_values).map_err(|err| {
+        Error::invalid_input(format!(
+            "Cannot reserve {total_values} variable-width offsets: {err}"
+        ))
+    })?;
+    for span in spans {
+        out_data.extend_from_slice(&data[span.start..span.end]);
+    }
+    out_offsets.extend(
+        src_offsets[1..]
+            .iter()
+            .map(|&off| T::usize_as((base_u64 + off.into()) as usize)),
+    );
+    Ok(())
+}
+
+pub(crate) fn append_selected_variable_ranges(
+    selected: &SelectedVariableRanges,
+    out_data: &mut Vec<u8>,
+    out_offsets: &mut VariableWidthOffsets,
+) -> Result<()> {
+    let total_bytes: u64 = selected.spans.iter().try_fold(0_u64, |acc, span| {
+        let span_len = span.end.checked_sub(span.start).ok_or_else(|| {
+            Error::corrupt_file_named("binary mini-block", "reversed selected payload span")
+        })?;
+        if span.end > selected.data.len() {
+            return Err(Error::corrupt_file_named(
+                "binary mini-block",
+                format!(
+                    "selected span {:?} exceeds {}-byte source buffer",
+                    span,
+                    selected.data.len()
+                ),
+            ));
+        }
+        acc.checked_add(span_len as u64)
+            .ok_or_else(|| Error::invalid_input("selected binary payload exceeds u64".to_string()))
+    })?;
+    let offset_bytes = usize::from(selected.bits_per_offset / 8);
+    if !matches!(selected.bits_per_offset, 32 | 64) {
+        return Err(Error::invalid_input(format!(
+            "Unsupported selected variable-width offset width {}",
+            selected.bits_per_offset
+        )));
+    }
+    let expected_offset_bytes = usize::try_from(selected.num_values)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_mul(offset_bytes))
+        .ok_or_else(|| Error::corrupt_file_named("binary mini-block", "offset size overflow"))?;
+    if selected.offsets.len() != expected_offset_bytes {
+        return Err(Error::corrupt_file_named(
+            "binary mini-block",
+            format!(
+                "selected offsets length {} does not match expected {expected_offset_bytes}",
+                selected.offsets.len()
+            ),
+        ));
+    }
+    match (selected.bits_per_offset, out_offsets) {
+        (32, VariableWidthOffsets::U32(dst_offsets)) => {
+            let src_offsets = selected.offsets.borrow_to_typed_slice::<u32>();
+            append_selected_spans_and_offsets(
+                selected.data.as_ref(),
+                &selected.spans,
+                src_offsets.as_ref(),
+                total_bytes,
+                i32::MAX as u64,
+                out_data,
+                dst_offsets,
+            )
+        }
+        (64, VariableWidthOffsets::U64(dst_offsets)) => {
+            let src_offsets = selected.offsets.borrow_to_typed_slice::<u64>();
+            append_selected_spans_and_offsets(
+                selected.data.as_ref(),
+                &selected.spans,
+                src_offsets.as_ref(),
+                total_bytes,
+                i64::MAX as u64,
+                out_data,
+                dst_offsets,
+            )
+        }
+        (bits, _) => Err(Error::invalid_input(format!(
+            "Destination offsets do not match selected variable-width {bits}-bit offsets"
+        ))),
+    }
+}
+
+fn select_binary_ranges<T: ArrowNativeType + Into<u64>>(
+    data: &LanceBuffer,
+    offsets: &[T],
+    ranges: &[std::ops::Range<u64>],
+    bits_per_offset: u8,
+    max_offset: u64,
+) -> Result<(u64, SelectedVariableRanges)> {
+    let (total_values, total_bytes) = checked_binary_range_totals(offsets, ranges, max_offset)?;
+    let offset_count = (total_values as usize)
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid_input("selected binary offset count overflow"))?;
+    let mut out_offsets = Vec::new();
+    out_offsets.try_reserve_exact(offset_count).map_err(|err| {
+        Error::invalid_input(format!(
+            "Cannot reserve {offset_count} selected binary offsets: {err}"
+        ))
+    })?;
+    out_offsets.push(T::default());
+
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+    let mut running_base = 0_u64;
+    for range in ranges {
+        let start = range.start as usize;
+        let end = range.end as usize;
+        if start == end {
+            continue;
+        }
+        let sub_first: u64 = offsets[start].into();
+        let sub_last: u64 = offsets[end].into();
+        let len = sub_last - sub_first;
+        let span_start = sub_first as usize;
+        let span_end = sub_last as usize;
+        if span_start < span_end {
+            if let Some(prev) = spans.last_mut()
+                && prev.end == span_start
+            {
+                prev.end = span_end;
+            } else {
+                spans.push(span_start..span_end);
+            }
+        }
+        out_offsets.extend(offsets[start + 1..=end].iter().map(|&offset| {
+            let delta = offset.into() - sub_first;
+            T::usize_as((running_base + delta) as usize)
+        }));
+        running_base += len;
+    }
+    debug_assert_eq!(running_base, total_bytes);
+
+    let sliced_data = if spans.is_empty() {
+        LanceBuffer::empty()
+    } else {
+        let min_start = spans.iter().map(|s| s.start).min().unwrap();
+        let max_end = spans.iter().map(|s| s.end).max().unwrap();
+        if min_start > 0 {
+            for span in &mut spans {
+                span.start -= min_start;
+                span.end -= min_start;
+            }
+        }
+        data.slice_with_length(min_start, max_end - min_start)
+    };
+
+    Ok((
+        total_bytes,
+        SelectedVariableRanges {
+            data: sliced_data,
+            offsets: LanceBuffer::reinterpret_vec(out_offsets),
+            spans,
+            bits_per_offset,
+            num_values: total_values,
+        },
+    ))
+}
+
 impl MiniBlockDecompressor for BinaryMiniBlockDecompressor {
     fn interleaved_binary_offset_bits(&self) -> Option<u8> {
         match self.layout {
             BinaryMiniBlockLayout::Legacy { bits_per_offset } => Some(bits_per_offset),
             BinaryMiniBlockLayout::Generic { .. } => None,
+        }
+    }
+
+    fn supports_variable_range_plan(&self) -> bool {
+        true
+    }
+
+    fn plan_variable_ranges(
+        &self,
+        chunk_buffers: &[LanceBuffer],
+        num_values: u64,
+        ranges: &[std::ops::Range<u64>],
+    ) -> Option<(u8, u64, Option<SelectedVariableRanges>)> {
+        validate_binary_miniblock_ranges(ranges, num_values).ok()?;
+        match &self.layout {
+            BinaryMiniBlockLayout::Legacy { bits_per_offset } => {
+                if chunk_buffers.len() != 1 {
+                    return None;
+                }
+                let data = &chunk_buffers[0];
+                let total_bytes = match bits_per_offset {
+                    32 => {
+                        let offsets = checked_legacy_offsets::<u32>(data, num_values).ok()?;
+                        checked_binary_range_totals(offsets.as_ref(), ranges, i32::MAX as u64)
+                            .ok()?
+                            .1
+                    }
+                    64 => {
+                        let offsets = checked_legacy_offsets::<u64>(data, num_values).ok()?;
+                        checked_binary_range_totals(offsets.as_ref(), ranges, i64::MAX as u64)
+                            .ok()?
+                            .1
+                    }
+                    _ => return None,
+                };
+                Some((*bits_per_offset, total_bytes, None))
+            }
+            BinaryMiniBlockLayout::Generic {
+                bits_per_offset,
+                offsets,
+                offsets_have_payload,
+            } => {
+                let DataBlock::VariableWidth(block) = decode_generic_binary_miniblock_range(
+                    *bits_per_offset,
+                    offsets.as_ref(),
+                    *offsets_have_payload,
+                    chunk_buffers.to_vec(),
+                    num_values,
+                    0..num_values,
+                )
+                .ok()?
+                else {
+                    return None;
+                };
+                // Keep only the selected rebased offsets and zero-copy payload spans so
+                // the full decoded offset table is dropped immediately with zero payload copy.
+                let (total_bytes, selected) = match bits_per_offset {
+                    32 => {
+                        let offsets = block.offsets.borrow_to_typed_slice::<u32>();
+                        select_binary_ranges(
+                            &block.data,
+                            offsets.as_ref(),
+                            ranges,
+                            32,
+                            i32::MAX as u64,
+                        )
+                        .ok()?
+                    }
+                    64 => {
+                        let offsets = block.offsets.borrow_to_typed_slice::<u64>();
+                        select_binary_ranges(
+                            &block.data,
+                            offsets.as_ref(),
+                            ranges,
+                            64,
+                            i64::MAX as u64,
+                        )
+                        .ok()?
+                    }
+                    _ => return None,
+                };
+                Some((*bits_per_offset, total_bytes, Some(selected)))
+            }
+        }
+    }
+
+    fn decompress_ranges_into(
+        &self,
+        chunk_buffers: Vec<LanceBuffer>,
+        num_values: u64,
+        ranges: &[std::ops::Range<u64>],
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<()> {
+        let bits_per_offset = match &self.layout {
+            BinaryMiniBlockLayout::Legacy { bits_per_offset }
+            | BinaryMiniBlockLayout::Generic {
+                bits_per_offset, ..
+            } => *bits_per_offset,
+        };
+        match (bits_per_offset, &*out_offsets) {
+            (32, VariableWidthOffsets::U32(_)) | (64, VariableWidthOffsets::U64(_)) => {}
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "Destination offsets do not match binary mini-block's {bits_per_offset}-bit offsets"
+                )));
+            }
+        }
+        validate_binary_miniblock_ranges(ranges, num_values)?;
+        match &self.layout {
+            BinaryMiniBlockLayout::Legacy { bits_per_offset } => {
+                if chunk_buffers.len() != 1 {
+                    return Err(Error::corrupt_file_named(
+                        "binary mini-block",
+                        format!(
+                            "legacy chunk has {} buffers, expected 1",
+                            chunk_buffers.len()
+                        ),
+                    ));
+                }
+                let data = chunk_buffers
+                    .into_iter()
+                    .next()
+                    .expect("buffer count was checked");
+                match (bits_per_offset, out_offsets) {
+                    (32, VariableWidthOffsets::U32(dst_offsets)) => {
+                        let offsets = checked_legacy_offsets::<u32>(&data, num_values)?;
+                        append_binary_ranges(
+                            data.as_ref(),
+                            offsets.as_ref(),
+                            ranges,
+                            i32::MAX as u64,
+                            out_data,
+                            dst_offsets,
+                        )
+                    }
+                    (64, VariableWidthOffsets::U64(dst_offsets)) => {
+                        let offsets = checked_legacy_offsets::<u64>(&data, num_values)?;
+                        append_binary_ranges(
+                            data.as_ref(),
+                            offsets.as_ref(),
+                            ranges,
+                            i64::MAX as u64,
+                            out_data,
+                            dst_offsets,
+                        )
+                    }
+                    _ => unreachable!("offset variant was checked"),
+                }
+            }
+            BinaryMiniBlockLayout::Generic {
+                bits_per_offset,
+                offsets,
+                offsets_have_payload,
+            } => {
+                let decoded = decode_generic_binary_miniblock_range(
+                    *bits_per_offset,
+                    offsets.as_ref(),
+                    *offsets_have_payload,
+                    chunk_buffers,
+                    num_values,
+                    0..num_values,
+                )?;
+                let DataBlock::VariableWidth(block) = decoded else {
+                    return Err(Error::corrupt_file_named(
+                        "binary mini-block",
+                        "generic binary mini-block did not decode to variable-width block",
+                    ));
+                };
+                match (block.bits_per_offset, out_offsets) {
+                    (32, VariableWidthOffsets::U32(dst_offsets)) => {
+                        let src_offsets = block.offsets.borrow_to_typed_slice::<u32>();
+                        append_binary_ranges(
+                            block.data.as_ref(),
+                            src_offsets.as_ref(),
+                            ranges,
+                            i32::MAX as u64,
+                            out_data,
+                            dst_offsets,
+                        )
+                    }
+                    (64, VariableWidthOffsets::U64(dst_offsets)) => {
+                        let src_offsets = block.offsets.borrow_to_typed_slice::<u64>();
+                        append_binary_ranges(
+                            block.data.as_ref(),
+                            src_offsets.as_ref(),
+                            ranges,
+                            i64::MAX as u64,
+                            out_data,
+                            dst_offsets,
+                        )
+                    }
+                    _ => unreachable!("offset variant was checked"),
+                }
+            }
         }
     }
 
@@ -2488,29 +3036,6 @@ mod tests {
 
     #[rstest]
     #[test_log::test(tokio::test)]
-    async fn test_utf8_binary(
-        #[values(
-            TestEncoding::StructuralU16,
-            TestEncoding::StructuralU32,
-            TestEncoding::StructuralSparse
-        )]
-        encoding: TestEncoding,
-        #[values(4096, 1024 * 1024)] page_size: u64,
-        #[values(false, true)] use_slicing: bool,
-    ) {
-        let field = Field::new("", DataType::Utf8, false);
-        check_specific_random(
-            field,
-            TestCases::basic()
-                .with_encoding(encoding)
-                .with_page_sizes(vec![page_size])
-                .with_slicing_modes([use_slicing]),
-        )
-        .await;
-    }
-
-    #[rstest]
-    #[test_log::test(tokio::test)]
     async fn test_binary(
         #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)]
         structural_encoding: &str,
@@ -2547,14 +3072,14 @@ mod tests {
         check_basic_random_case(field, TestEncoding::Array, page_size, use_slicing).await;
     }
 
+    /// Binary and Utf8 take the same FSST path (Utf8 only adds validation on
+    /// decode), so only Utf8 is crossed with every structural encoding.
     #[rstest]
     #[test_log::test(tokio::test)]
     async fn test_binary_fsst(
         #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)]
         structural_encoding: &str,
-        #[values(DataType::Binary, DataType::Utf8)] data_type: DataType,
         #[values(
-            TestEncoding::Array,
             TestEncoding::StructuralU16,
             TestEncoding::StructuralU32,
             TestEncoding::StructuralSparse
@@ -2569,9 +3094,27 @@ mod tests {
             structural_encoding.into(),
         );
         field_metadata.insert(COMPRESSION_META_KEY.to_string(), "fsst".into());
-        let field = Field::new("", data_type, true).with_metadata(field_metadata);
+        let field = Field::new("", DataType::Utf8, true).with_metadata(field_metadata);
         let test_cases = TestCases::default()
             .with_encoding(encoding)
+            .with_page_sizes(vec![page_size])
+            .with_slicing_modes([use_slicing]);
+        check_specific_random(field, test_cases).await;
+    }
+
+    /// The 2.0 array encoding ignores the structural encoding metadata, so it
+    /// is not crossed with it. It uses Binary because 2.0 dictionary-encodes
+    /// all-null Utf8 pages, which would skip FSST.
+    #[rstest]
+    #[test_log::test(tokio::test)]
+    async fn test_binary_fsst_array_encoding(
+        #[values(4096, 1024 * 1024)] page_size: u64,
+        #[values(false, true)] use_slicing: bool,
+    ) {
+        let field_metadata = HashMap::from([(COMPRESSION_META_KEY.to_string(), "fsst".into())]);
+        let field = Field::new("", DataType::Binary, true).with_metadata(field_metadata);
+        let test_cases = TestCases::default()
+            .with_encoding(TestEncoding::Array)
             .with_page_sizes(vec![page_size])
             .with_slicing_modes([use_slicing]);
         check_specific_random(field, test_cases).await;
@@ -2601,7 +3144,6 @@ mod tests {
     async fn test_fsst_large_binary(
         #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_FULLZIP)]
         structural_encoding: &str,
-        #[values(DataType::LargeBinary, DataType::LargeUtf8)] data_type: DataType,
         #[values(
             TestEncoding::StructuralU16,
             TestEncoding::StructuralU32,
@@ -2617,7 +3159,8 @@ mod tests {
             structural_encoding.into(),
         );
         field_metadata.insert(COMPRESSION_META_KEY.to_string(), "fsst".into());
-        let field = Field::new("", data_type, true).with_metadata(field_metadata);
+        // LargeUtf8 takes the same path, adding only UTF-8 validation on decode.
+        let field = Field::new("", DataType::LargeBinary, true).with_metadata(field_metadata);
         check_specific_random(
             field,
             TestCases::basic()
@@ -3336,5 +3879,491 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "{err:?}");
         assert!(err.to_string().contains(expected_msg), "{err}");
+    }
+
+    fn encode_legacy_binary_chunk(values: &[&[u8]], bits_per_offset: u8) -> LanceBuffer {
+        let num_values = values.len();
+        let bytes_per_offset = usize::from(bits_per_offset / 8);
+        let data_start = (num_values + 1) * bytes_per_offset;
+        let payload_len: usize = values.iter().map(|v| v.len()).sum();
+        let mut buf = Vec::with_capacity(data_start + payload_len);
+        let mut offset = data_start as u64;
+        for &v in values {
+            if bits_per_offset == 32 {
+                buf.extend_from_slice(&(offset as u32).to_le_bytes());
+            } else {
+                buf.extend_from_slice(&offset.to_le_bytes());
+            }
+            offset += v.len() as u64;
+        }
+        if bits_per_offset == 32 {
+            buf.extend_from_slice(&(offset as u32).to_le_bytes());
+        } else {
+            buf.extend_from_slice(&offset.to_le_bytes());
+        }
+        for &v in values {
+            buf.extend_from_slice(v);
+        }
+        let aligned = buf.len().next_multiple_of(bytes_per_offset);
+        buf.resize(aligned, 0);
+        LanceBuffer::from(buf)
+    }
+
+    #[cfg(feature = "lz4")]
+    fn encode_generic_binary_chunk(
+        values: &[&[u8]],
+        bits_per_offset: u8,
+    ) -> (super::BinaryMiniBlockDecompressor, Vec<LanceBuffer>) {
+        let mut payload = Vec::new();
+        let mut offsets_u32 = Vec::with_capacity(values.len() + 1);
+        let mut offsets_u64 = Vec::with_capacity(values.len() + 1);
+        offsets_u32.push(0_u32);
+        offsets_u64.push(0_u64);
+        for &v in values {
+            payload.extend_from_slice(v);
+            offsets_u32.push(payload.len() as u32);
+            offsets_u64.push(payload.len() as u64);
+        }
+        let offsets_bytes = if bits_per_offset == 32 {
+            offsets_u32
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        } else {
+            offsets_u64
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let mut compressed = Vec::new();
+        let cfg = crate::encodings::physical::block::CompressionConfig::new(
+            crate::encodings::physical::block::CompressionScheme::Lz4,
+            None,
+        );
+        let codec = crate::encodings::physical::block::GeneralBufferCompressor::get_compressor(cfg)
+            .unwrap();
+        codec.compress(&offsets_bytes, &mut compressed).unwrap();
+        let offset_meta =
+            EncodingUtils::wrapped(cfg, EncodingUtils::flat(u64::from(bits_per_offset))).unwrap();
+        let dec = super::BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
+            offsets: Some(Box::new(offset_meta)),
+        })
+        .unwrap();
+        (
+            dec,
+            vec![LanceBuffer::from(compressed), LanceBuffer::from(payload)],
+        )
+    }
+
+    #[rstest::rstest]
+    #[case::legacy_32(false, 32)]
+    #[case::legacy_64(false, 64)]
+    #[cfg_attr(feature = "lz4", case::generic_32(true, 32))]
+    #[cfg_attr(feature = "lz4", case::generic_64(true, 64))]
+    fn test_binary_miniblock_plan_variable_ranges_and_decompress_into(
+        #[case] generic: bool,
+        #[case] bits_per_offset: u8,
+    ) {
+        use crate::compression::MiniBlockDecompressor;
+
+        let values: Vec<&[u8]> = vec![b"alpha", b"", b"be", b"gamma!", b"z"];
+        let (dec, buffers) = if generic {
+            #[cfg(feature = "lz4")]
+            {
+                encode_generic_binary_chunk(&values, bits_per_offset)
+            }
+            #[cfg(not(feature = "lz4"))]
+            {
+                unreachable!("generic cases require lz4")
+            }
+        } else {
+            (
+                super::BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap(),
+                vec![encode_legacy_binary_chunk(&values, bits_per_offset)],
+            )
+        };
+
+        let ranges = [0..2, 3..5, 5..5, 1..1, 2..3];
+        let expected: Vec<&[u8]> = ranges
+            .iter()
+            .flat_map(|r| &values[r.start as usize..r.end as usize])
+            .copied()
+            .collect();
+        let expected_bytes: usize = expected.iter().map(|v| v.len()).sum();
+
+        let (cached_bits, cached_bytes, cached_selected) = dec
+            .plan_variable_ranges(&buffers, values.len() as u64, &ranges)
+            .unwrap();
+        assert_eq!(
+            (cached_bits, cached_bytes),
+            (bits_per_offset, expected_bytes as u64)
+        );
+        assert_eq!(cached_selected.is_some(), generic);
+        if let Some(selected) = cached_selected {
+            assert_eq!(selected.num_values, expected.len() as u64);
+            assert_eq!(selected.bits_per_offset, bits_per_offset);
+            assert_eq!(
+                selected.offsets.len(),
+                (expected.len() + 1) * usize::from(bits_per_offset / 8)
+            );
+            assert_eq!(
+                selected.spans.iter().map(|s| s.len()).sum::<usize>(),
+                expected_bytes
+            );
+            let mut d = b"pre".to_vec();
+            let mut o = if bits_per_offset == 32 {
+                super::VariableWidthOffsets::U32(vec![0, 3])
+            } else {
+                super::VariableWidthOffsets::U64(vec![0, 3])
+            };
+            super::append_selected_variable_ranges(&selected, &mut d, &mut o).unwrap();
+            assert_eq!(d.len(), 3 + expected_bytes);
+            match o {
+                super::VariableWidthOffsets::U32(offs) => {
+                    assert_eq!(offs.len(), 2 + expected.len())
+                }
+                super::VariableWidthOffsets::U64(offs) => {
+                    assert_eq!(offs.len(), 2 + expected.len())
+                }
+            }
+        }
+        // Verify sparse generic planning does not retain unselected offsets.
+        #[cfg(feature = "lz4")]
+        if generic {
+            let many: Vec<&[u8]> = vec![b"x"; 1024];
+            let (sparse_dec, sparse_bufs) = encode_generic_binary_chunk(&many, bits_per_offset);
+            let (_, sparse_bytes, sparse_selected) = sparse_dec
+                .plan_variable_ranges(&sparse_bufs, 1024, &[512..513])
+                .unwrap();
+            assert_eq!(sparse_bytes, 1);
+            let selected = sparse_selected.unwrap();
+            assert_eq!(selected.num_values, 1);
+            assert_eq!(selected.data.len(), 1);
+            assert_eq!(selected.spans, vec![0..1]);
+            assert_eq!(selected.offsets.len(), 2 * usize::from(bits_per_offset / 8));
+        }
+
+        // Append after a non-zero starting prefix to verify offset rebasing.
+        let mut out_data = b"pre".to_vec();
+        let mut out_offsets = if bits_per_offset == 32 {
+            super::VariableWidthOffsets::U32(vec![0, 3])
+        } else {
+            super::VariableWidthOffsets::U64(vec![0, 3])
+        };
+        dec.decompress_ranges_into(
+            buffers.clone(),
+            values.len() as u64,
+            &ranges,
+            &mut out_data,
+            &mut out_offsets,
+        )
+        .unwrap();
+        let mut want_data = b"pre".to_vec();
+        let mut want_offsets = vec![0_u64, 3];
+        for &v in &expected {
+            want_data.extend_from_slice(v);
+            want_offsets.push(want_data.len() as u64);
+        }
+        assert_eq!(out_data, want_data);
+        match out_offsets {
+            super::VariableWidthOffsets::U32(offs) => {
+                assert_eq!(
+                    offs.into_iter().map(u64::from).collect::<Vec<_>>(),
+                    want_offsets
+                );
+            }
+            super::VariableWidthOffsets::U64(offs) => assert_eq!(offs, want_offsets),
+        }
+
+        // Empty ranges and zero-length ranges on empty (num_values == 0) chunk.
+        let (empty_dec, empty_bufs) = if generic {
+            #[cfg(feature = "lz4")]
+            {
+                encode_generic_binary_chunk(&[], bits_per_offset)
+            }
+            #[cfg(not(feature = "lz4"))]
+            {
+                unreachable!("generic cases require lz4")
+            }
+        } else {
+            (
+                super::BinaryMiniBlockDecompressor::new(bits_per_offset).unwrap(),
+                vec![encode_legacy_binary_chunk(&[], bits_per_offset)],
+            )
+        };
+        for empty_ranges in [&[][..], &[0..0][..]] {
+            let (empty_bits, empty_bytes, empty_selected) = empty_dec
+                .plan_variable_ranges(&empty_bufs, 0, empty_ranges)
+                .unwrap();
+            assert_eq!((empty_bits, empty_bytes), (bits_per_offset, 0));
+            if let Some(selected) = empty_selected {
+                assert_eq!(selected.num_values, 0);
+                assert!(selected.spans.is_empty());
+            }
+            let mut d = Vec::new();
+            let mut o = if bits_per_offset == 32 {
+                super::VariableWidthOffsets::U32(vec![0])
+            } else {
+                super::VariableWidthOffsets::U64(vec![0])
+            };
+            empty_dec
+                .decompress_ranges_into(empty_bufs.clone(), 0, empty_ranges, &mut d, &mut o)
+                .unwrap();
+            assert!(d.is_empty());
+        }
+
+        // Reversed and out-of-bounds ranges fail cleanly.
+        #[allow(clippy::reversed_empty_ranges)]
+        for bad in [&[3..2][..], &[0..6][..]] {
+            assert!(
+                dec.plan_variable_ranges(&buffers, values.len() as u64, bad)
+                    .is_none()
+            );
+            let mut d = Vec::new();
+            let mut o = if bits_per_offset == 32 {
+                super::VariableWidthOffsets::U32(vec![0])
+            } else {
+                super::VariableWidthOffsets::U64(vec![0])
+            };
+            assert!(
+                dec.decompress_ranges_into(
+                    buffers.clone(),
+                    values.len() as u64,
+                    bad,
+                    &mut d,
+                    &mut o
+                )
+                .is_err()
+            );
+        }
+
+        // Mismatched VariableWidthOffsets variant fails cleanly with InvalidInput.
+        let mut d = Vec::new();
+        let mut wrong = if bits_per_offset == 32 {
+            super::VariableWidthOffsets::U64(vec![0])
+        } else {
+            super::VariableWidthOffsets::U32(vec![0])
+        };
+        let err = dec
+            .decompress_ranges_into(
+                buffers.clone(),
+                values.len() as u64,
+                &[0..1],
+                &mut d,
+                &mut wrong,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+        // Empty out_offsets (missing base offset) fails cleanly with InvalidInput.
+        let mut empty_off = if bits_per_offset == 32 {
+            super::VariableWidthOffsets::U32(vec![])
+        } else {
+            super::VariableWidthOffsets::U64(vec![])
+        };
+        let err = dec
+            .decompress_ranges_into(
+                buffers,
+                values.len() as u64,
+                &[0..1],
+                &mut d,
+                &mut empty_off,
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn test_binary_miniblock_ranges_reject_corrupt_legacy_and_overflow() {
+        use crate::compression::MiniBlockDecompressor;
+
+        let dec32 = super::BinaryMiniBlockDecompressor::new(32).unwrap();
+        // Truncated offset table (needs 3 offsets = 12 bytes, only 8 bytes).
+        let truncated = vec![LanceBuffer::from(vec![0_u8; 8])];
+        assert!(dec32.plan_variable_ranges(&truncated, 2, &[0..1]).is_none());
+        let mut d = Vec::new();
+        let mut o = super::VariableWidthOffsets::U32(vec![0]);
+        assert!(matches!(
+            dec32.decompress_ranges_into(truncated, 2, &[0..1], &mut d, &mut o),
+            Err(Error::CorruptFile { .. })
+        ));
+
+        // Non-monotonic offsets: [12, 16, 14] + 4 bytes payload.
+        let mut non_mono = Vec::new();
+        for off in [12_u32, 16, 14] {
+            non_mono.extend_from_slice(&off.to_le_bytes());
+        }
+        non_mono.extend_from_slice(b"abcd");
+        let non_mono = vec![LanceBuffer::from(non_mono)];
+        assert!(dec32.plan_variable_ranges(&non_mono, 2, &[0..2]).is_none());
+        let mut d = Vec::new();
+        let mut o = super::VariableWidthOffsets::U32(vec![0]);
+        assert!(matches!(
+            dec32.decompress_ranges_into(non_mono, 2, &[0..2], &mut d, &mut o),
+            Err(Error::CorruptFile { .. })
+        ));
+
+        // Out-of-bounds offset: [8, 20] in a 12-byte chunk.
+        let mut oob = Vec::new();
+        for off in [8_u32, 20] {
+            oob.extend_from_slice(&off.to_le_bytes());
+        }
+        oob.extend_from_slice(b"abcd");
+        let oob = vec![LanceBuffer::from(oob)];
+        assert!(dec32.plan_variable_ranges(&oob, 1, &[0..1]).is_none());
+        let mut d = Vec::new();
+        let mut o = super::VariableWidthOffsets::U32(vec![0]);
+        assert!(matches!(
+            dec32.decompress_ranges_into(oob, 1, &[0..1], &mut d, &mut o),
+            Err(Error::CorruptFile { .. })
+        ));
+
+        // Base-offset mismatch with out_data.len() rejects cleanly without mutating output.
+        let valid = vec![encode_legacy_binary_chunk(&[b"abcd"], 32)];
+        let mut d = b"xx".to_vec();
+        let mut o = super::VariableWidthOffsets::U32(vec![0, 1]);
+        let err = dec32
+            .decompress_ranges_into(valid, 1, &[0..1], &mut d, &mut o)
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert_eq!(d, b"xx");
+    }
+
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn test_binary_miniblock_ranges_reject_corrupt_generic() {
+        use crate::compression::MiniBlockDecompressor;
+
+        let make_generic = |offsets: &[u32], payload: &[u8]| {
+            let offsets_bytes: Vec<u8> = offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut compressed = Vec::new();
+            let cfg = crate::encodings::physical::block::CompressionConfig::new(
+                crate::encodings::physical::block::CompressionScheme::Lz4,
+                None,
+            );
+            crate::encodings::physical::block::GeneralBufferCompressor::get_compressor(cfg)
+                .unwrap()
+                .compress(&offsets_bytes, &mut compressed)
+                .unwrap();
+            let meta = EncodingUtils::wrapped(cfg, EncodingUtils::flat(32)).unwrap();
+            let dec = super::BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
+                offsets: Some(Box::new(meta)),
+            })
+            .unwrap();
+            (
+                dec,
+                vec![
+                    LanceBuffer::from(compressed),
+                    LanceBuffer::from(payload.to_vec()),
+                ],
+            )
+        };
+
+        for (offsets, payload, num_values) in [
+            // Non-monotonic offsets
+            (&[0_u32, 3, 2][..], b"abc".as_slice(), 2_u64),
+            // Out-of-bounds final offset
+            (&[0_u32, 5][..], b"abc".as_slice(), 1_u64),
+            // Truncated offset table (only 2 offsets for num_values=2)
+            (&[0_u32, 1][..], b"abc".as_slice(), 2_u64),
+        ] {
+            let (dec, bufs) = make_generic(offsets, payload);
+            assert!(
+                dec.plan_variable_ranges(&bufs, num_values, &[0..1])
+                    .is_none()
+            );
+            let mut d = Vec::new();
+            let mut o = super::VariableWidthOffsets::U32(vec![0]);
+            let err = dec
+                .decompress_ranges_into(bufs, num_values, &[0..1], &mut d, &mut o)
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::CorruptFile { .. } | Error::InvalidInput { .. }),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "lz4")]
+    #[rstest]
+    #[case::generic_32(32)]
+    #[case::generic_64(64)]
+    fn test_binary_miniblock_disjoint_generic_plan_zero_copy(#[case] bits_per_offset: u8) {
+        use crate::compression::MiniBlockDecompressor;
+
+        let values: Vec<&[u8]> = vec![b"alpha", b"beta", b"gamma", b"delta"];
+        let (dec, buffers) = encode_generic_binary_chunk(&values, bits_per_offset);
+
+        // Disjoint in-order selection: ["alpha", "gamma"], skipping "beta" and "delta".
+        let (bits, exact_bytes, selected) = dec
+            .plan_variable_ranges(&buffers, 4, &[0..1, 2..3])
+            .unwrap();
+        assert_eq!((bits, exact_bytes), (bits_per_offset, 10));
+        let selected = selected.unwrap();
+        assert_eq!(selected.num_values, 2);
+        assert_eq!(selected.bits_per_offset, bits_per_offset);
+        assert_eq!(selected.spans, vec![0..5, 9..14]);
+        // Zero-copy view into the source payload buffer (no intermediate payload copy).
+        assert_eq!(selected.data.as_ptr(), buffers[1].as_ptr());
+        let expected_offsets = vec![0_u64, 5, 10];
+        if bits_per_offset == 32 {
+            let offs = selected.offsets.borrow_to_typed_slice::<u32>();
+            assert_eq!(
+                offs.as_ref()
+                    .iter()
+                    .map(|&v| u64::from(v))
+                    .collect::<Vec<_>>(),
+                expected_offsets
+            );
+        } else {
+            let offs = selected.offsets.borrow_to_typed_slice::<u64>();
+            assert_eq!(offs.as_ref(), expected_offsets.as_slice());
+        }
+        let mut out_data = b"pre".to_vec();
+        let mut out_offsets = if bits_per_offset == 32 {
+            super::VariableWidthOffsets::U32(vec![0, 3])
+        } else {
+            super::VariableWidthOffsets::U64(vec![0, 3])
+        };
+        super::append_selected_variable_ranges(&selected, &mut out_data, &mut out_offsets).unwrap();
+        assert_eq!(out_data, b"prealphagamma");
+        match out_offsets {
+            super::VariableWidthOffsets::U32(offs) => {
+                assert_eq!(offs, vec![0, 3, 8, 13]);
+            }
+            super::VariableWidthOffsets::U64(offs) => {
+                assert_eq!(offs, vec![0, 3, 8, 13]);
+            }
+        }
+
+        // Disjoint out-of-order selection: ["gamma", "alpha"].
+        let (bits, exact_bytes, selected_rev) = dec
+            .plan_variable_ranges(&buffers, 4, &[2..3, 0..1])
+            .unwrap();
+        assert_eq!((bits, exact_bytes), (bits_per_offset, 10));
+        let selected_rev = selected_rev.unwrap();
+        assert_eq!(selected_rev.spans, vec![9..14, 0..5]);
+        assert_eq!(selected_rev.data.as_ptr(), buffers[1].as_ptr());
+        let mut out_data_rev = b"pre".to_vec();
+        let mut out_offsets_rev = if bits_per_offset == 32 {
+            super::VariableWidthOffsets::U32(vec![0, 3])
+        } else {
+            super::VariableWidthOffsets::U64(vec![0, 3])
+        };
+        super::append_selected_variable_ranges(
+            &selected_rev,
+            &mut out_data_rev,
+            &mut out_offsets_rev,
+        )
+        .unwrap();
+        assert_eq!(out_data_rev, b"pregammaalpha");
+        match out_offsets_rev {
+            super::VariableWidthOffsets::U32(offs) => {
+                assert_eq!(offs, vec![0, 3, 8, 13]);
+            }
+            super::VariableWidthOffsets::U64(offs) => {
+                assert_eq!(offs, vec![0, 3, 8, 13]);
+            }
+        }
     }
 }

@@ -240,6 +240,41 @@ Important creation parameters:
 
 The default index name is `<column>_idx`. Vector index creation uses `replace=False` by default, so pass `replace=True` explicitly to replace an existing index with the same name.
 
+### Save IVF centroids for a later build in Python
+
+Before a long index build, use the experimental `IndicesBuilder` API to train the IVF model separately. Save it outside the dataset directory so you can retry the build with the same centroids and distance metric.
+
+This example uses a local `vectors.lance` dataset with at least 128 `float32` vectors in the `vector` column. Training samples 32 rows per partition for four partitions.
+
+```python
+import lance
+from lance.indices import IndicesBuilder
+
+dataset = lance.dataset("vectors.lance")
+model = IndicesBuilder(dataset, "vector").train_ivf(
+    num_partitions=4, distance_type="l2", sample_rate=32
+)
+model.save("ivf.lance")
+```
+
+In a new Python process, reopen the dataset and load the model from the same directory. Lance infers the partition count from the centroids, skips k-means, and still assigns vectors to partitions and writes the index.
+
+```python
+import lance
+from lance.indices import IvfModel
+
+dataset = lance.dataset("vectors.lance")
+model = IvfModel.load("ivf.lance")
+dataset.create_index(
+    "vector",
+    "IVF_FLAT",
+    metric=model.distance_type,
+    ivf_centroids=model.centroids,
+)
+```
+
+`model.save()` writes a Lance file. Pass the loaded centroids to `ivf_centroids` as shown above. The separate `ivf_centroids_file` parameter expects a NumPy `.npy` file of shape `(num_partitions, dimension)`.
+
 ## Tune Search Parameters
 
 Use `search_effort` to choose a calibrated partition-routing target without
@@ -272,8 +307,11 @@ Measure these settings on representative queries before choosing one.
 Effort is continuous in `[0, 1]`; budgets interpolate between the listed anchors.
 Zero starts at the caller minimum, with at least one available partition.
 For L2, cosine and dot, Auto uses the calibrated profiles through `k=100000`
-on unfiltered data. Above `k=10000`, a filter or deletions can increase the
-initial probe budget. When the filter provides a segment-local row count,
+on unfiltered data. Through `k=10000`, a filter that provides a segment-local
+row count raises the initial probe budget as if `k` were divided by the eligible
+fraction: when 1% of the rows are eligible, `k=10` uses the budget of `k=1000`.
+The budget of `k=100000` is the limit. Above `k=10000`, a filter or deletions
+can increase the initial probe budget. When the filter provides a segment-local row count,
 Auto uses the eligible fraction to estimate the work needed for additional
 matches. With deletions alone, L2 also accounts for the query's centroid
 distances. Above `k=100000`, Auto extrapolates the float-metric probe cap

@@ -76,6 +76,184 @@ fn bulk_and_and_classic_publish_identical_query_order_score_bits(
     assert_eq!(classic_score, bulk_score);
 }
 
+#[rstest]
+#[case::small(LEGACY_BLOCK_SIZE)]
+#[case::large(MAX_POSTING_BLOCK_SIZE)]
+fn bulk_and_fused_narrow_window_preserves_bounds_and_score_bits(#[case] block_size: usize) {
+    let num_docs = (block_size * 3) as u32;
+    let docs = CostOnlyDocuments {
+        total_docs: num_docs as usize,
+        visible_cost_upper_bound: num_docs as usize,
+    };
+    let build = |mode| {
+        let postings = [0.75_f32, 0.103, 0.0019]
+            .into_iter()
+            .enumerate()
+            .map(|(term, weight)| {
+                let mut doc_ids = (term as u32..num_docs).collect::<Vec<_>>();
+                doc_ids.truncate(doc_ids.len() - term);
+                let freqs = doc_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, doc)| {
+                        if i < block_size {
+                            1
+                        } else {
+                            1 + (doc + term as u32) % 7
+                        }
+                    })
+                    .collect();
+                let len = doc_ids.len();
+                PostingIterator::with_query_weight(
+                    format!("t{term}"),
+                    term as u32,
+                    term as u32,
+                    weight,
+                    generate_impact_posting_list_with_freqs_and_block_size(
+                        doc_ids,
+                        freqs,
+                        vec![1; len],
+                        block_size,
+                    ),
+                    docs.len(),
+                )
+            });
+        Wand::new(Operator::And, postings, &docs, UnitScorer).with_bulk_and_mode(mode)
+    };
+
+    // Staggered block ends let a high floor skip up to the lead boundary.
+    // At the lower floor the next follower block can still compete.
+    for (target, floor, is_competitive, wide_skips) in [
+        (2, 100.0, false, 1),
+        (2, 1.0, false, 0),
+        (block_size as u32 + 1, 1.0, true, 0),
+    ] {
+        let mut classic = build(BulkAndMode::Off);
+        classic.score_first_and_enabled = false;
+        classic.threshold = floor;
+        classic.and_move_to_next_block(u64::from(target));
+
+        let mut bulk = build(BulkAndMode::On);
+        bulk.threshold = floor;
+        let prepared = bulk.prepare_bulk_narrow_window(target);
+        assert_eq!(prepared.is_some(), is_competitive);
+        assert_eq!(bulk.and_window_stats.windows_wide, wide_skips);
+        if let Some((end, followers)) = prepared {
+            let classic_followers = classic.lead[1..]
+                .iter()
+                .map(|posting| f64::from(posting.block_max_score(&classic.scorer)))
+                .sum::<f64>();
+            assert_eq!(Some(end), classic.up_to);
+            assert_eq!(followers.to_bits(), classic_followers.to_bits());
+        }
+        assert_eq!(bulk.up_to, classic.up_to);
+        assert_eq!(
+            bulk.and_max_score.to_bits(),
+            classic.and_max_score.to_bits()
+        );
+        assert!(
+            bulk.lead
+                .iter()
+                .zip(&classic.lead)
+                .all(|(bulk, classic)| { bulk.block_idx == classic.block_idx })
+        );
+    }
+}
+
+#[rstest]
+#[case::all_below_floor(&[], 2)]
+#[case::alternating_windows(&[1, 3, 5], 3)]
+#[case::adjacent_competitive_windows(&[1, 2, 5], 2)]
+fn bulk_and_fused_narrow_window_skips_low_bounds_and_resumes(
+    #[case] competitive_blocks: &[usize],
+    #[case] limit: usize,
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+) {
+    let num_docs = 5 * block_size + 3;
+    let docs = CostOnlyDocuments {
+        total_docs: num_docs,
+        visible_cost_upper_bound: num_docs,
+    };
+    let floor = 10.0_f32;
+    // Ordinary docs score seven. Each competitive block has one hit,
+    // including the partial tail when there are competitive blocks.
+    let competitive = competitive_blocks
+        .iter()
+        .zip([2_u32, 4, 8])
+        .map(|(&block, freq)| (block * block_size + 2, freq))
+        .collect::<Vec<_>>();
+    let run = |mode| {
+        let postings = [1.0, 2.0, 4.0]
+            .into_iter()
+            .enumerate()
+            .map(|(term, weight)| {
+                let mut freqs = vec![1; num_docs];
+                for &(doc, freq) in &competitive {
+                    freqs[doc] = freq + term as u32;
+                }
+                PostingIterator::with_query_weight(
+                    format!("t{term}"),
+                    term as u32,
+                    term as u32,
+                    weight,
+                    generate_impact_posting_list_with_freqs_and_block_size(
+                        (0..num_docs as u32).collect(),
+                        freqs,
+                        vec![1; num_docs],
+                        block_size,
+                    ),
+                    docs.len(),
+                )
+            });
+        let shared = Arc::new(AtomicU32::new(floor.to_bits()));
+        let mut wand = Wand::new(Operator::And, postings, &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_shared_threshold(shared.clone());
+        let mut hits = wand
+            .search(
+                &FtsSearchParams::default().with_limit(Some(limit)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|mut hit| {
+                hit.freqs.sort_unstable();
+                (hit.document, hit.doc_length, hit.freqs)
+            })
+            .collect::<Vec<_>>();
+        hits.sort_unstable_by_key(|hit| hit.0);
+        if mode == BulkAndMode::On {
+            assert!(wand.bulk_and_searches > 0);
+            assert_eq!(wand.and_window_stats.windows_skipped, 6 - competitive.len());
+            assert!(wand.and_window_stats.windows_sliced >= competitive.len());
+            assert!(wand.and_window_stats.candidates_returned >= competitive.len());
+            if competitive.is_empty() {
+                assert_eq!(wand.and_window_stats.candidates_returned, 0);
+            }
+        }
+        (hits, shared.load(Ordering::Relaxed))
+    };
+
+    let bulk = run(BulkAndMode::On);
+    assert_eq!(bulk, run(BulkAndMode::Off));
+    let (hits, shared_floor) = bulk;
+    let winners = &competitive[competitive.len().saturating_sub(limit)..];
+    if let Some(&(_, kth_freq)) = winners.first() {
+        assert_eq!(hits.len(), winners.len());
+        for ((doc, length, freqs), &(expected_doc, freq)) in hits.iter().zip(winners) {
+            assert_eq!(*doc, expected_doc as u64);
+            assert_eq!(*length, 1);
+            assert_eq!(freqs.as_slice(), &[(0, freq), (1, freq + 1), (2, freq + 2)]);
+        }
+        let kth_freq = kth_freq as f32;
+        let kth_score = kth_freq + 2.0 * (kth_freq + 1.0) + 4.0 * (kth_freq + 2.0);
+        assert_eq!(shared_floor, kth_score.to_bits());
+    } else {
+        assert!(hits.is_empty());
+        assert_eq!(shared_floor, floor.to_bits());
+    }
+}
+
 /// The bulk conjunction path must return exactly the classic loop's
 /// results — same docs, freqs, and doc lengths — for both plain AND and
 /// phrase queries, across multi-block lists with heap/threshold pruning
@@ -1284,4 +1462,246 @@ fn test_group_window_matches_classic(
         assert!(num_probed > 0);
     }
     assert_eq!(is_held_through_light, shape == WindowShape::Splits);
+}
+
+/// Narrow windows skip both the 64-bucket prune table and early lead frequency
+/// decode when no positive bucket can be pruned (low or inclusive floor).
+#[rstest]
+#[case::b128(LEGACY_BLOCK_SIZE)]
+#[case::b256(MAX_POSTING_BLOCK_SIZE)]
+fn narrow_frequency_prune_guard_skips_early_lead_decode_when_unprunable(#[case] block_size: usize) {
+    let stride = block_size as u32;
+    let num_docs = block_size * 4;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 1);
+    }
+    // Block 0 matches doc 0 (score 5+1=6) filling K=1; disjoint freq-6 docs
+    // hold follower block max at 6 in both blocks. Block 1 is disjoint.
+    let mut lead_ids: Vec<u32> = (0..stride).map(|i| i * 2).collect();
+    lead_ids.extend((0..stride).map(|i| stride * 2 + i * 2));
+    let mut lead_freqs = vec![1u32; lead_ids.len()];
+    lead_freqs[0] = 5;
+    let mut fol_ids = vec![0u32];
+    fol_ids.extend((1..stride).map(|i| i * 2 + 1));
+    fol_ids.extend((0..stride).map(|i| stride * 2 + i * 2 + 1));
+    let mut fol_freqs = vec![6u32; fol_ids.len()];
+    fol_freqs[0] = 1;
+
+    let make = |term: u32, ids: &[u32], freqs: &[u32]| {
+        let list = if block_size == MAX_POSTING_BLOCK_SIZE {
+            generate_impact_posting_list_with_freqs_and_block_size(
+                ids.to_vec(),
+                freqs.to_vec(),
+                vec![1; ids.len()],
+                block_size,
+            )
+        } else {
+            let max = freqs.iter().copied().max().unwrap_or(1) as f32;
+            generate_posting_list_with_freqs(ids.to_vec(), freqs.to_vec(), max, None, true)
+        };
+        PostingIterator::with_query_weight(format!("t{term}"), term, term, 1.0, list, num_docs)
+    };
+    let run = |mode, shared_floor: Option<f32>| {
+        let postings = [
+            make(0, &lead_ids, &lead_freqs),
+            make(1, &fol_ids, &fol_freqs),
+        ];
+        let mut wand = Wand::new(Operator::And, postings.into_iter(), &docs, UnitScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(WideOverride::Off);
+        if let Some(floor) = shared_floor {
+            wand = wand.with_shared_threshold(Arc::new(AtomicU32::new(floor.to_bits())));
+        }
+        let hits: Vec<_> = wand
+            .search(
+                &FtsSearchParams::default().with_limit(Some(1)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        (
+            hits,
+            wand.lead[0].frequency_blocks_decoded(),
+            wand.and_window_stats.windows_frequency_pruned,
+        )
+    };
+
+    // Exclusive floor 6.0 (1+6 > 6) and inclusive shared floor 7.0 (1+6 <= 7)
+    // must both skip early lead frequency decode on disjoint block 1.
+    for floor in [None, Some(7.0)] {
+        let (classic, ..) = run(BulkAndMode::Off, floor);
+        let (bulk, decodes, pruned) = run(BulkAndMode::On, floor);
+        assert_eq!(bulk, classic);
+        assert_eq!(decodes, 1);
+        assert_eq!(pruned, 0);
+    }
+}
+
+/// The narrow prune guard must not assume scorer monotonicity in frequency and
+/// must stay exact with zero-frequency postings.
+#[test]
+fn narrow_frequency_prune_guard_handles_non_monotone_and_zero_freq_scorer() {
+    struct NonMonotoneScorer;
+    impl Scorer for NonMonotoneScorer {
+        fn query_weight(&self, _: &str) -> f32 {
+            1.0
+        }
+        fn doc_weight(&self, freq: u32, _: u32) -> f32 {
+            match freq {
+                0 => 0.0,
+                1 => 10.0,
+                2 => 1.0,
+                _ => 9.0,
+            }
+        }
+        fn impact_doc_weight_upper_bound(&self, _: u32, _: u32) -> f32 {
+            10.0
+        }
+    }
+
+    let block_size = MAX_POSTING_BLOCK_SIZE;
+    let num_docs = block_size * 2;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 1);
+    }
+    let ids: Vec<u32> = (0..num_docs as u32).collect();
+    let mut lead_freqs = vec![2u32; num_docs];
+    lead_freqs[0] = 1;
+    lead_freqs[block_size] = 0;
+    lead_freqs[block_size + 1] = 1;
+    lead_freqs[block_size + 2] = 3;
+    let fol_freqs = vec![2u32; num_docs];
+
+    let run = |mode, limit| {
+        let postings = [(0, &lead_freqs), (1, &fol_freqs)]
+            .into_iter()
+            .map(|(t, f)| {
+                PostingIterator::with_query_weight(
+                    format!("t{t}"),
+                    t,
+                    t,
+                    1.0,
+                    generate_impact_posting_list_with_freqs_and_block_size(
+                        ids.clone(),
+                        f.clone(),
+                        vec![1; num_docs],
+                        block_size,
+                    ),
+                    num_docs,
+                )
+            });
+        let mut wand = Wand::new(Operator::And, postings, &docs, NonMonotoneScorer)
+            .with_bulk_and_mode(mode)
+            .with_bulk_and_wide(WideOverride::Off);
+        let hits: Vec<_> = wand
+            .search(
+                &FtsSearchParams::default().with_limit(Some(limit)),
+                &NoOpMetricsCollector,
+            )
+            .unwrap()
+            .into_iter()
+            .map(|h| (h.document, h.score.to_bits()))
+            .collect();
+        (hits, wand.and_window_stats.windows_frequency_pruned)
+    };
+
+    // K=1: lut[1]=10 cannot prune at limit=1, yet lut[2]=1 can; min_pos_bound=1 enables pruning.
+    let (classic1, _) = run(BulkAndMode::Off, 1);
+    let (bulk1, pruned1) = run(BulkAndMode::On, 1);
+    assert_eq!(bulk1, classic1);
+    assert!(pruned1 > 0);
+    assert_eq!(run(BulkAndMode::On, 300).0, run(BulkAndMode::Off, 300).0);
+}
+
+/// Four-clause narrow conjunction with a positive but non-pruning floor must
+/// route through `MERGE_WINDOW_DOCS_N` (both host SIMD and portable kernels)
+/// while skipping early lead frequency decode on disjoint blocks and matching
+/// classic results across `wand_factor` values.
+#[test]
+fn narrow_merge_window_docs_n_four_clauses_low_floor_and_portable() {
+    let block_size = MAX_POSTING_BLOCK_SIZE;
+    let stride = block_size as u32;
+    let num_docs = block_size * 3;
+    let mut docs = DocSet::default();
+    for doc_id in 0..num_docs {
+        docs.append(doc_id as u64, 1);
+    }
+
+    // Block 0 matches doc 0 (score = 2+1+1+1 = 5), filling K=1; high follower
+    // block maxes (6 each => others = 18 > 5) keep block 1 & 2 unprunable.
+    // Block 1 is disjoint (must skip early lead freq decode); block 2 matches
+    // doc `stride*2` (score = 3+2+2+2 = 9, wins top-1 via MERGE_WINDOW_DOCS_N).
+    let mut lead_ids: Vec<u32> = (0..stride).map(|i| i * 2).collect();
+    lead_ids.extend((0..stride).map(|i| stride * 2 + i * 2));
+    let mut lead_freqs = vec![1u32; lead_ids.len()];
+    lead_freqs[0] = 2;
+    lead_freqs[block_size] = 3;
+
+    let mut fol_ids = vec![0u32];
+    fol_ids.extend((1..stride).map(|i| i * 2 + 1));
+    fol_ids.push(stride * 2);
+    fol_ids.extend((1..stride).map(|i| stride * 2 + i * 2 + 1));
+    let mut fol_freqs = vec![6u32; fol_ids.len()];
+    fol_freqs[0] = 1;
+    fol_freqs[block_size] = 2;
+
+    let build = || {
+        let make = |term: u32, ids: &[u32], freqs: &[u32]| {
+            PostingIterator::with_query_weight(
+                format!("t{term}"),
+                term,
+                term,
+                1.0,
+                generate_impact_posting_list_with_freqs_and_block_size(
+                    ids.to_vec(),
+                    freqs.to_vec(),
+                    vec![1; ids.len()],
+                    block_size,
+                ),
+                num_docs,
+            )
+        };
+        vec![
+            make(0, &lead_ids, &lead_freqs),
+            make(1, &fol_ids, &fol_freqs),
+            make(2, &fol_ids, &fol_freqs),
+            make(3, &fol_ids, &fol_freqs),
+        ]
+    };
+
+    for wand_factor in [0.5_f32, 1.0] {
+        let params = FtsSearchParams::default()
+            .with_limit(Some(1))
+            .with_wand_factor(wand_factor);
+        let run = |mode, portable| {
+            let mut wand = Wand::new(Operator::And, build().into_iter(), &docs, UnitScorer)
+                .with_bulk_and_mode(mode)
+                .with_bulk_and_wide(WideOverride::Off);
+            if portable {
+                wand = wand.with_portable_merge_kernels();
+            }
+            let hits: Vec<_> = wand
+                .search(&params, &NoOpMetricsCollector)
+                .unwrap()
+                .into_iter()
+                .map(|h| (h.document, h.score.to_bits()))
+                .collect();
+            (
+                hits,
+                wand.and_window_stats.pairwise_intersections,
+                wand.and_window_stats.windows_frequency_pruned,
+            )
+        };
+        let (classic, ..) = run(BulkAndMode::Off, false);
+        let (native, pairwise, pruned) = run(BulkAndMode::On, false);
+        let (portable, ..) = run(BulkAndMode::On, true);
+        assert_eq!(native, classic);
+        assert_eq!(portable, classic);
+        assert_eq!(pairwise, 1, "only block 0 (floor == 0) uses pairwise");
+        assert_eq!(pruned, 0);
+    }
 }

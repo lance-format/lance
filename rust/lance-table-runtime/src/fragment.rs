@@ -24,7 +24,7 @@ use arrow_array::RecordBatch;
 use futures::future::try_join_all;
 use futures::join;
 use lance_core::datatypes::Schema;
-use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::deletion::{DeletionVector, deletions_before_live_row};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, DeletionFile, Fragment, Manifest};
@@ -44,7 +44,7 @@ pub use read_context::{FragmentReadContext, ScanOptions, scan_fragments};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;
 #[doc(hidden)]
-pub use updater::Updater;
+pub use updater::{Updater, writer_default_data_cache_bytes, writer_options_for_memory_budget};
 pub use write::FragmentCreateBuilder;
 #[doc(hidden)]
 pub use write::generate_random_filename;
@@ -469,6 +469,8 @@ impl FileFragment {
     /// The projection may include the `_rowid` and `_rowaddr` system columns
     /// (for example from [`Schema::project_preserve_system_columns`]). They
     /// are returned in the order they appear in the projection.
+    ///
+    /// Blob v2 columns are returned as descriptors, as in a default scan.
     pub async fn take(&self, indices: &[u32], projection: &Schema) -> Result<RecordBatch> {
         // System columns are produced by the reader rather than read from data files.
         let mut with_row_id = false;
@@ -483,7 +485,12 @@ impl FileFragment {
                         "System column {name} is not supported by fragment take"
                     )));
                 }
-                _ => data_fields.push(field.clone()),
+                _ => {
+                    // Files store Blob v2 columns as descriptors.
+                    let mut field = field.clone();
+                    field.unload_blobs_recursive();
+                    data_fields.push(field);
+                }
             }
         }
         let data_projection = Schema {
@@ -579,37 +586,21 @@ impl From<FileFragment> for Fragment {
     }
 }
 
-///
-/// The live row with logical index `i` sits at physical row `i + k`, where `k`
-/// is the number of deleted rows before it. The `j`-th deletion (0-based) has
-/// `deleted[j] - j` live rows before it, a count that never decreases with
-/// `j`, so it comes before the live row exactly when `deleted[j] - j <= i`.
-/// One binary search over the sorted deletions finds `k`. For example, if
-/// deleted rows are [2, 3, 5], the counts are [2, 2, 3], and row 4 has all
-/// three deletions before it, so it is at physical row 7.
+/// Map logical row indices to physical row offsets, skipping the sorted deleted
+/// rows. See [`deletions_before_live_row`] for the search.
 pub(crate) fn resolve_actual_row_ids(
     row_ids: &[u32],
     sorted_deleted_ids: &[u32],
 ) -> Result<Vec<u32>> {
     let mut physical_offsets = Vec::with_capacity(row_ids.len());
     for &row_id in row_ids {
-        let logical_index = row_id as usize;
-        // Deletion ids are unique and ascending, so `deleted[j] >= j`.
-        let (mut lo, mut hi) = (0, sorted_deleted_ids.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if sorted_deleted_ids[mid] as usize - mid <= logical_index {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let physical_offset = u32::try_from(lo)
+        let deleted_before = deletions_before_live_row(sorted_deleted_ids, row_id);
+        let physical_offset = u32::try_from(deleted_before)
             .ok()
             .and_then(|deleted_rows| row_id.checked_add(deleted_rows))
             .ok_or_else(|| {
                 Error::invalid_input(format!(
-                    "Logical row index {row_id} plus {lo} preceding deletions exceeds maximum physical row offset {}",
+                    "Logical row index {row_id} plus {deleted_before} preceding deletions exceeds maximum physical row offset {}",
                     u32::MAX
                 ))
             })?;

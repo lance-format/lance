@@ -46,6 +46,7 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
+mod blob_layers;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
@@ -66,6 +67,8 @@ pub use field::{
 pub use fullzip_decode::FullZipScheduler;
 pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
+#[doc(hidden)]
+pub use structure::new_valid_placeholder;
 
 const FILL_BYTE: u8 = 0xFE;
 const DEFAULT_DICT_DIVISOR: u64 = 2;
@@ -123,12 +126,28 @@ fn simple_page_load_policy(memory_limit: Option<u64>) -> (u64, u64) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct PageSchedulingContext<'a> {
     /// Enclosing structs in the physical field, excluding the synthetic root.
     struct_depth: usize,
+    /// Enclosing structural fixed-size lists in the physical field.
+    fsl_depth: usize,
+    /// Product of enclosing structural fixed-size-list dimensions, or `None`
+    /// if a dimension is zero or the product overflowed `u64`.
+    row_group_size: Option<u64>,
     /// Shared by all pages of a single column read.
     tile_fill_budget: Option<&'a Arc<AtomicU64>>,
+}
+
+impl Default for PageSchedulingContext<'_> {
+    fn default() -> Self {
+        Self {
+            struct_depth: 0,
+            fsl_depth: 0,
+            row_group_size: Some(1),
+            tile_fill_budget: None,
+        }
+    }
 }
 
 struct PageLoadTask {

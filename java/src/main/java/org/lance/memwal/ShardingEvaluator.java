@@ -14,6 +14,7 @@
 package org.lance.memwal;
 
 import org.lance.JniLoader;
+import org.lance.Utils;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 
@@ -72,17 +73,31 @@ public final class ShardingEvaluator {
     Preconditions.checkNotNull(allocator, "allocator must not be null");
     Preconditions.checkNotNull(root, "root must not be null");
 
+    VectorSchemaRoot input = Utils.inAllocatorTree(root, allocator);
     try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
         ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
-      Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
-      nativeEvaluate(
-          arrowArray.memoryAddress(),
-          arrowSchema.memoryAddress(),
-          spec,
-          sourcePaths,
-          stream.memoryAddress());
+      try {
+        Data.exportVectorSchemaRoot(allocator, input, null, arrowArray, arrowSchema);
+        nativeEvaluate(
+            arrowArray.memoryAddress(),
+            arrowSchema.memoryAddress(),
+            spec,
+            sourcePaths,
+            stream.memoryAddress());
+      } finally {
+        if (arrowArray.snapshot().release != 0) {
+          arrowArray.release();
+        }
+        if (arrowSchema.snapshot().release != 0) {
+          arrowSchema.release();
+        }
+      }
       return Data.importArrayStream(allocator, stream);
+    } finally {
+      if (input != root) {
+        input.close();
+      }
     }
   }
 

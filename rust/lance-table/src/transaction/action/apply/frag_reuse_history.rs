@@ -124,11 +124,15 @@ impl WorkingManifest {
         Ok(())
     }
 
-    /// Whether finishing reads the stored history. These are the two cases
-    /// [`Self::finish_frag_reuse_history`] decodes it in, so validation cannot
-    /// judge such an operation from the fragments a step touched.
+    /// When finishing reads the stored history, the fragments a step
+    /// touched are not enough to validate it.
     pub(super) fn has_frag_reuse_history_work(&self) -> bool {
         !self.frag_reuse.is_empty()
+            || (!self.adjusted_index_coverage.is_empty()
+                && self
+                    .indices
+                    .iter()
+                    .any(|index| index.name == FRAG_REUSE_INDEX_NAME))
             || (!self.rebound_fields.is_empty() && self.carries_tagged_history())
     }
 
@@ -282,21 +286,27 @@ impl WorkingManifest {
             .flat_map(|transition| transition.destinations().iter().map(|frag| frag.id as u32))
             .collect();
         for index in self.indices.iter() {
-            let Some(added) = self.adjusted_index_coverage.get(&index.uuid) else {
+            let Some(swaps) = self.adjusted_index_coverage.get(&index.uuid) else {
                 continue;
             };
             self.check_index_beside_tagged_history("AdjustIndexCoverage", index)?;
             if self.current_manifest.uses_stable_row_ids() && index.can_follow_stable_row_ids() {
                 continue;
             }
-            if let Some(coverage) = index.fragment_bitmap.as_ref() {
-                let added = added & coverage;
-                if ledger.has_unsupported_transitions() || !added.is_disjoint(&destinations) {
-                    return Err(ApplyError::rejected(format!(
-                        "AdjustIndexCoverage cannot add fragment-reuse destinations to index segment {} without rewriting its files. Keep its source coverage or replace the segment with remapped files",
-                        index.uuid
-                    )));
-                }
+            let Some(coverage) = index.fragment_bitmap.as_ref() else {
+                continue;
+            };
+            if ledger.has_unsupported_transitions()
+                || swaps.iter().any(|swap| {
+                    swap.added
+                        .iter()
+                        .any(|id| coverage.contains(id) && destinations.contains(id))
+                })
+            {
+                return Err(ApplyError::rejected(format!(
+                    "AdjustIndexCoverage cannot add fragment-reuse destinations to index segment {} without rewriting its files. Keep its source coverage or replace the segment with remapped files",
+                    index.uuid
+                )));
             }
         }
         Ok(())
@@ -338,9 +348,9 @@ impl WorkingManifest {
             .map_err(ApplyError::Internal)
     }
 
-    /// Withdraw coverage that segments translating into a fragment rewritten
-    /// in place reach through `ledger`. The rewritten fragment itself was
-    /// already pruned as the tombstone applied.
+    /// Withdraw retired coverage that segments translating into a fragment
+    /// rewritten in place reach through `ledger`. Live coverage was already
+    /// pruned when `rebind_fields` ran.
     fn withdraw_along_lineage(
         &mut self,
         entry: &IndexMetadata,
@@ -352,12 +362,12 @@ impl WorkingManifest {
             .live_fragment_ids()
             .filter_map(|id| u32::try_from(id).ok())
             .collect();
-        Transaction::withdraw_in_place_rewrites(
+        Transaction::withdraw_retired_in_place_rewrites(
             Arc::make_mut(&mut self.indices),
             rebound_fields,
             &self.schema,
             &live,
-            Some(&lineage),
+            &lineage,
         );
     }
 

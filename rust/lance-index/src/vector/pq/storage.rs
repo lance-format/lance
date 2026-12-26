@@ -6,6 +6,8 @@
 //! Used as storage backend for Graph based algorithms.
 
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::*;
 use std::{
     cmp::min,
     collections::BinaryHeap,
@@ -29,7 +31,8 @@ use lance_derive::async_trait;
 use lance_file::versions::v1::{
     reader::FileReader as V1FileReader, writer::FileWriter as V1FileWriter,
 };
-use lance_io::{object_store::ObjectStore, utils::read_message};
+use lance_io::storage::Path;
+use lance_io::{storage::Storage, utils::read_message};
 use lance_linalg::distance::{
     Cosine, DistanceType, Dot, L2, dot::DotPrepared, dot_distance_batch_into, l2::L2Prepared,
     l2_distance_batch_into, norm_l2::norm_l2,
@@ -40,7 +43,6 @@ use lance_linalg::simd::dist_table::{
 use lance_select::RowAddrMask;
 use lance_table::utils::LanceIteratorExtension;
 use lance_table::{format::SelfDescribingFileReader, io::manifest::ManifestDescribing};
-use object_store::path::Path;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
@@ -464,7 +466,7 @@ impl ProductQuantizationStorage {
     ///
     /// Parameters
     /// ----------
-    /// object_store: &ObjectStore
+    /// storage: &Storage
     ///   The object store to load the storage from.
     /// path: &Path
     ///  The path to the storage.
@@ -476,11 +478,11 @@ impl ProductQuantizationStorage {
     /// Currently it loads everything in memory.
     /// TODO: support lazy loading later.
     pub async fn load(
-        object_store: &ObjectStore,
+        storage: &Storage,
         path: &Path,
         frag_reuse_index: Option<Arc<FragReuseIndex>>,
     ) -> Result<Self> {
-        let reader = V1FileReader::try_new_self_described(object_store, path, None).await?;
+        let reader = V1FileReader::try_new_self_described(storage, path, None).await?;
         let schema = reader.schema();
 
         let metadata_str = schema
@@ -587,14 +589,145 @@ where
         return original.clone();
     }
 
-    let mut transposed_codes = vec![T::default_value(); original.len()];
-    for (vec_idx, codes) in original.values().chunks_exact(num_columns).enumerate() {
+    let values = original.values().as_ref();
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if std::any::TypeId::of::<T::Native>() == std::any::TypeId::of::<u8>()
+        && num_columns != 0
+        && num_rows.checked_mul(num_columns) == Some(values.len())
+        && std::arch::is_aarch64_feature_detected!("neon")
+    {
+        // SAFETY: `TypeId` equality guarantees `T::Native` is literally `u8`.
+        let src_bytes =
+            unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len()) };
+        let mut dst_bytes = vec![0u8; values.len()];
+        // SAFETY: `is_aarch64_feature_detected!("neon")` confirmed NEON support above,
+        // and `num_rows.checked_mul(num_columns) == Some(values.len())` guarantees exact shape.
+        unsafe {
+            transpose_u8_neon(src_bytes, &mut dst_bytes, num_rows, num_columns);
+        }
+        let mut dst_bytes = std::mem::ManuallyDrop::new(dst_bytes);
+        // SAFETY: `dst_bytes` was allocated as `Vec<u8>` and `T::Native` is literally `u8`.
+        let dst = unsafe {
+            Vec::from_raw_parts(
+                dst_bytes.as_mut_ptr().cast::<T::Native>(),
+                dst_bytes.len(),
+                dst_bytes.capacity(),
+            )
+        };
+        return dst.into();
+    }
+
+    transpose_scalar(values, num_rows, num_columns).into()
+}
+
+fn transpose_scalar<T: Copy + Default>(src: &[T], num_rows: usize, num_columns: usize) -> Vec<T> {
+    let mut dst = vec![T::default(); src.len()];
+    for (vec_idx, codes) in src.chunks_exact(num_columns).enumerate() {
         for (sub_vec_idx, code) in codes.iter().enumerate() {
-            transposed_codes[sub_vec_idx * num_rows + vec_idx] = *code;
+            dst[sub_vec_idx * num_rows + vec_idx] = *code;
+        }
+    }
+    dst
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline(always)]
+unsafe fn transpose_16x16_u8_neon(
+    src: *const u8,
+    dst: *mut u8,
+    num_rows: usize,
+    num_columns: usize,
+    row_start: usize,
+    col_start: usize,
+) {
+    // SAFETY: Caller guarantees the 16x16 tile is in bounds for both `src` and `dst`,
+    // and runs under `#[target_feature(enable = "neon")]`.
+    unsafe {
+        let mut r: [uint8x16_t; 16] =
+            std::array::from_fn(|i| vld1q_u8(src.add((row_start + i) * num_columns + col_start)));
+
+        // Stage 1: 8-bit transpose within 2x2 blocks.
+        for k in 0..8 {
+            let a = r[2 * k];
+            let b = r[2 * k + 1];
+            r[2 * k] = vtrn1q_u8(a, b);
+            r[2 * k + 1] = vtrn2q_u8(a, b);
+        }
+
+        // Stage 2: 16-bit transpose within 4x4 blocks.
+        for k in 0..4 {
+            for m in 0..2 {
+                let i = 4 * k + m;
+                let a = vreinterpretq_u16_u8(r[i]);
+                let b = vreinterpretq_u16_u8(r[i + 2]);
+                r[i] = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+                r[i + 2] = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+            }
+        }
+
+        // Stage 3: 32-bit transpose within 8x8 blocks.
+        for k in 0..2 {
+            for m in 0..4 {
+                let i = 8 * k + m;
+                let a = vreinterpretq_u32_u8(r[i]);
+                let b = vreinterpretq_u32_u8(r[i + 4]);
+                r[i] = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+                r[i + 4] = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
+            }
+        }
+
+        // Stage 4: 64-bit transpose across the two 8x8 halves.
+        for m in 0..8 {
+            let a = vreinterpretq_u64_u8(r[m]);
+            let b = vreinterpretq_u64_u8(r[m + 8]);
+            r[m] = vreinterpretq_u8_u64(vtrn1q_u64(a, b));
+            r[m + 8] = vreinterpretq_u8_u64(vtrn2q_u64(a, b));
+        }
+
+        for (c, &col_vec) in r.iter().enumerate() {
+            vst1q_u8(dst.add((col_start + c) * num_rows + row_start), col_vec);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[target_feature(enable = "neon")]
+unsafe fn transpose_u8_neon(src: &[u8], dst: &mut [u8], num_rows: usize, num_columns: usize) {
+    debug_assert_eq!(src.len(), num_rows * num_columns);
+    debug_assert_eq!(dst.len(), num_rows * num_columns);
+
+    let full_rows = num_rows & !15;
+    let full_cols = num_columns & !15;
+
+    for row_start in (0..full_rows).step_by(16) {
+        for col_start in (0..full_cols).step_by(16) {
+            // SAFETY: `row_start + 16 <= num_rows` and `col_start + 16 <= num_columns`.
+            unsafe {
+                transpose_16x16_u8_neon(
+                    src.as_ptr(),
+                    dst.as_mut_ptr(),
+                    num_rows,
+                    num_columns,
+                    row_start,
+                    col_start,
+                );
+            }
+        }
+        for row in row_start..row_start + 16 {
+            let src_row = &src[row * num_columns + full_cols..row * num_columns + num_columns];
+            for (offset, &val) in src_row.iter().enumerate() {
+                dst[(full_cols + offset) * num_rows + row] = val;
+            }
         }
     }
 
-    transposed_codes.into()
+    for row in full_rows..num_rows {
+        let src_row = &src[row * num_columns..(row + 1) * num_columns];
+        for (col, &val) in src_row.iter().enumerate() {
+            dst[col * num_rows + row] = val;
+        }
+    }
 }
 
 #[async_trait]
@@ -2396,11 +2529,11 @@ mod tests {
     }
 
     async fn write_partitioned_pq_file(storage: &ProductQuantizationStorage) -> FileReader {
-        let object_store = ObjectStore::memory();
+        let store = Storage::memory();
         let path = Path::from("partitioned-pq.lance");
         let schema =
             lance_core::datatypes::Schema::try_from(storage.batch.schema().as_ref()).unwrap();
-        let object_writer = object_store.create(&path).await.unwrap();
+        let object_writer = store.create(&path).await.unwrap();
         let mut writer =
             v2_1::create_writer(object_writer, schema, FileWriterOptions::default()).unwrap();
 
@@ -2435,8 +2568,8 @@ mod tests {
         writer.finish().await.unwrap();
 
         let scheduler = ScanScheduler::new(
-            Arc::new(object_store.clone()),
-            SchedulerConfig::max_bandwidth(&object_store),
+            Arc::new(store.clone()),
+            SchedulerConfig::max_bandwidth(&store),
         );
         let file = scheduler
             .open_file(&path, &CachedFileSize::unknown())
@@ -3602,5 +3735,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_transpose_oracle_and_boundaries() {
+        let rows_list = [0, 1, 15, 16, 17, 31, 32, 33, 100];
+        let cols_list = [0, 1, 7, 8, 15, 16, 17, 24, 32, 33, 64];
+
+        for &num_rows in &rows_list {
+            for &num_cols in &cols_list {
+                let len = num_rows * num_cols;
+                let data_u8: Vec<u8> = (0..len)
+                    .map(|i: usize| {
+                        (i.wrapping_mul(37)
+                            ^ (i >> 8).wrapping_mul(131)
+                            ^ (i >> 16).wrapping_mul(17))
+                        .wrapping_add(13) as u8
+                    })
+                    .collect();
+                let arr_u8 = UInt8Array::from(data_u8.clone());
+                if len == 0 {
+                    assert!(transpose(&arr_u8, num_rows, num_cols).is_empty());
+                    continue;
+                }
+                let expected_u8 = transpose_scalar(&data_u8, num_rows, num_cols);
+                assert_eq!(
+                    transpose(&arr_u8, num_rows, num_cols).values().as_ref(),
+                    expected_u8.as_slice(),
+                    "u8 mismatch for {num_rows}x{num_cols}"
+                );
+
+                let data_u16: Vec<u16> = (0..len).map(|i| (i * 131 + 7) as u16).collect();
+                let expected_u16 = transpose_scalar(&data_u16, num_rows, num_cols);
+                let arr_u16 = arrow_array::UInt16Array::from(data_u16);
+                assert_eq!(
+                    transpose(&arr_u16, num_rows, num_cols).values().as_ref(),
+                    expected_u16.as_slice(),
+                    "u16 mismatch for {num_rows}x{num_cols}"
+                );
+
+                let data_u32: Vec<u32> = (0..len)
+                    .map(|i| (i as u32).wrapping_mul(2654435761))
+                    .collect();
+                let expected_u32 = transpose_scalar(&data_u32, num_rows, num_cols);
+                let arr_u32 = arrow_array::UInt32Array::from(data_u32);
+                assert_eq!(
+                    transpose(&arr_u32, num_rows, num_cols).values().as_ref(),
+                    expected_u32.as_slice(),
+                    "u32 mismatch for {num_rows}x{num_cols}"
+                );
+
+                let data_f32: Vec<f32> = (0..len).map(|i| i as f32 * 0.25 - 10.0).collect();
+                let expected_f32 = transpose_scalar(&data_f32, num_rows, num_cols);
+                let arr_f32 = arrow_array::Float32Array::from(data_f32);
+                assert_eq!(
+                    transpose(&arr_f32, num_rows, num_cols).values().as_ref(),
+                    expected_f32.as_slice(),
+                    "f32 mismatch for {num_rows}x{num_cols}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_transpose_non_exact_len_matches_scalar() {
+        let data: Vec<u8> = (1..=10).collect();
+        let arr = UInt8Array::from(data.clone());
+        let expected = transpose_scalar(&data, 3, 3);
+        let actual = transpose(&arr, 3, 3);
+        assert_eq!(actual.values().as_ref(), expected.as_slice());
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_transpose_zero_columns_non_empty_panics() {
+        let arr = UInt8Array::from(vec![1u8, 2, 3]);
+        let _ = transpose(&arr, 3, 0);
     }
 }

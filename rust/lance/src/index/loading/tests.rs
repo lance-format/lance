@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::dataset::DatasetRuntimeConfig;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::field_dependencies::input_field_ids;
@@ -31,7 +32,9 @@ use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, StorageOptionsAccessor};
+use lance_io::storage::BackendWrapper;
+use lance_io::storage::{Storage, StorageOptionsAccessor, StorageParams};
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::DistanceType;
 use rstest::rstest;
 use tracing::instrument::WithSubscriber;
@@ -190,11 +193,11 @@ async fn test_concurrent_cold_ivf_open_reads_one_index_state(#[case] params: Vec
                 .unwrap();
             datasets.push(dataset);
         }
-        let store = &datasets[0].table_state.object_store;
+        let store = &datasets[0].table_state.storage;
         assert!(
             datasets
                 .iter()
-                .all(|dataset| Arc::ptr_eq(store, &dataset.table_state.object_store))
+                .all(|dataset| Arc::ptr_eq(store, &dataset.table_state.storage))
         );
         // Count index opens after the per-task dataset handles are ready.
         store.io_stats_incremental();
@@ -1005,7 +1008,7 @@ async fn test_resolve_index_column_nested_field() {
 #[case::v3(IndexFileVersion::V3)]
 #[case::legacy(IndexFileVersion::Legacy)]
 #[tokio::test]
-async fn test_vector_cache_uses_current_object_store(#[case] index_version: IndexFileVersion) {
+async fn test_vector_cache_uses_current_storage(#[case] index_version: IndexFileVersion) {
     let test_dir = TempStrDir::default();
     let test_uri = test_dir.as_str();
     let (mut dataset, vectors) = generate_test_dataset::<Float32Type>(test_uri, 0.0..1.0).await;
@@ -1042,7 +1045,7 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
     let session = Arc::new(crate::session::Session::with_index_cache_backend(
         cache_backend.clone(),
         128 * 1024 * 1024,
-        Arc::new(lance_io::object_store::ObjectStoreRegistry::default()),
+        Arc::new(lance_io::storage::StorageRegistry::default()),
     ));
     let dataset = crate::DatasetBuilder::from_uri(test_uri)
         .with_session(session)
@@ -1050,7 +1053,7 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
         .await
         .unwrap();
 
-    let store_params_a = ObjectStoreParams {
+    let store_params_a = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([(
                 "credential_generation".to_owned(),
@@ -1059,16 +1062,16 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
         ))),
         ..Default::default()
     };
-    let (store_a, _) = ObjectStore::from_uri_and_params(
+    let (store_a, _) = Storage::from_uri_and_params(
         dataset.session().store_registry(),
         dataset.uri(),
         &store_params_a,
     )
     .await
     .unwrap();
-    let dataset_a = dataset.with_object_store(store_a.clone(), Some(store_params_a));
+    let dataset_a = dataset.with_storage(store_a.clone(), Some(store_params_a));
 
-    let store_params_b = ObjectStoreParams {
+    let store_params_b = StorageParams {
         storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
             HashMap::from([(
                 "credential_generation".to_owned(),
@@ -1077,7 +1080,7 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
         ))),
         ..Default::default()
     };
-    let (store_b, _) = ObjectStore::from_uri_and_params(
+    let (store_b, _) = Storage::from_uri_and_params(
         dataset.session().store_registry(),
         dataset.uri(),
         &store_params_b,
@@ -1085,7 +1088,7 @@ async fn test_vector_cache_uses_current_object_store(#[case] index_version: Inde
     .await
     .unwrap();
     assert!(!Arc::ptr_eq(&store_a, &store_b));
-    let dataset_b = dataset.with_object_store(store_b.clone(), Some(store_params_b));
+    let dataset_b = dataset.with_storage(store_b.clone(), Some(store_params_b));
 
     let _ = store_a.io_stats_incremental();
     let _ = store_b.io_stats_incremental();
@@ -1792,7 +1795,7 @@ async fn portable_state_schema_change_does_not_promote_unqualified_state() {
         .unwrap()
         .pop()
         .unwrap();
-    let store = dataset.object_store_for_index(&meta).await.unwrap();
+    let store = dataset.storage_for_index(&meta).await.unwrap();
     let path = dataset
         .indice_files_dir(&meta)
         .unwrap()
@@ -1983,9 +1986,9 @@ async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
         .unwrap();
     assert!(Arc::ptr_eq(&h1, &h2));
 
-    let object_store = dataset.object_store_for_index(&meta).await.unwrap();
+    let storage = dataset.storage_for_index(&meta).await.unwrap();
     let index_dir = dataset.indice_files_dir(&meta).unwrap();
-    let aux_key = aux_file_key(&object_store, &index_dir, &meta.uuid);
+    let aux_key = aux_file_key(&storage, &index_dir, &meta.uuid);
     let file_cache = dataset.session.index_cache.with_key_prefix("ivf-file");
     let res_key = ResidentColumnsKey::new(&aux_key);
     assert!(
@@ -1995,7 +1998,7 @@ async fn ivf_rq_live_handle_drops_when_only_resident_entry_is_evicted() {
 
     let index_file = index_dir.join(meta.uuid.to_string()).join(INDEX_FILE_NAME);
     let state_key =
-        IvfIndexStateCacheKey::new(&meta.uuid, &object_store.store_prefix, index_file.as_ref());
+        IvfIndexStateCacheKey::new(&meta.uuid, &storage.store_prefix, index_file.as_ref());
     assert!(
         dataset.index_cache.get_with_key(&state_key).await.is_some(),
         "expected IvfStateEntryBox in dataset.index_cache"
@@ -2056,7 +2059,7 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
     use lance_index::vector::bq::RQBuildParams;
     use lance_index::vector::bq::builder::RabitQuantizer;
     use lance_index::vector::flat::index::FlatIndex;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
     use std::num::NonZero;
 
     let tmp_dir = TempStrDir::default();
@@ -2095,7 +2098,7 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
     assert!(meta_sizes[INDEX_AUXILIARY_FILE_NAME] <= file_sizes[INDEX_AUXILIARY_FILE_NAME]);
 
     // 2. Strict-cold (cache=0) explicit open + index listing + vector index open I/O check.
-    let zero_session = Arc::new(Session::new(0, 0, Arc::new(ObjectStoreRegistry::default())));
+    let zero_session = Arc::new(Session::new(0, 0, Arc::new(StorageRegistry::default())));
     let cold_ds = DatasetBuilder::from_uri(uri)
         .with_version(version)
         .with_session(zero_session)
@@ -2103,9 +2106,9 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
         .await
         .unwrap();
     // Reset stats after open; load_indices() must do 0 storage reads on cache=0.
-    cold_ds.table_state.object_store.io_stats_incremental();
+    cold_ds.table_state.storage.io_stats_incremental();
     let cold_indices = cold_ds.load_indices().await.unwrap();
-    let plan_stats = cold_ds.table_state.object_store.io_stats_incremental();
+    let plan_stats = cold_ds.table_state.storage.io_stats_incremental();
     assert_eq!(
         plan_stats.read_iops, 0,
         "Opt B should serve load_indices with 0 IOPS on cache=0"
@@ -2119,7 +2122,7 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
         .open_vector_index_for_query("vector", &cold_meta.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
-    let open_stats = cold_ds.table_state.object_store.io_stats_incremental();
+    let open_stats = cold_ds.table_state.storage.io_stats_incremental();
     // On this small index (<=16 MiB index.idx, <=512 KiB auxiliary.idx), cold open
     // reads index.idx once and auxiliary.idx once (plus at most resident store if enabled).
     assert!(
@@ -2150,7 +2153,7 @@ async fn test_opt_c_persists_metadata_size_cold_open_io_and_clears_retained_buff
     let prod_session = Arc::new(Session::new(
         64 << 20,
         64 << 20,
-        Arc::new(ObjectStoreRegistry::default()),
+        Arc::new(StorageRegistry::default()),
     ));
     let prod_ds = DatasetBuilder::from_uri(uri)
         .with_version(version)
@@ -2265,7 +2268,7 @@ async fn test_opt_c3_dot_lazy_oncelock_and_cosine_l2_zero_rotation() {
     use lance_index::vector::bq::RQBuildParams;
     use lance_index::vector::bq::builder::RabitQuantizer;
     use lance_index::vector::flat::index::FlatIndex;
-    use lance_io::object_store::ObjectStoreRegistry;
+    use lance_io::storage::StorageRegistry;
 
     for (metric, expect_cache) in [
         (DistanceType::Cosine, false),
@@ -2295,7 +2298,7 @@ async fn test_opt_c3_dot_lazy_oncelock_and_cosine_l2_zero_rotation() {
         let mem_session = Arc::new(Session::new(
             64 << 20,
             64 << 20,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         ));
         let mem_ds = DatasetBuilder::from_uri(uri)
             .with_session(mem_session)
@@ -2369,7 +2372,7 @@ async fn test_opt_c3_dot_lazy_oncelock_and_cosine_l2_zero_rotation() {
         let disk_session = Arc::new(Session::with_cache_backends(
             CacheSpec::Backend(disk_backend),
             CacheSpec::Default,
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         ));
         let disk_ds = DatasetBuilder::from_uri(uri)
             .with_session(disk_session)
@@ -2419,7 +2422,7 @@ async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly
         let mut files = Vec::new();
         for name in [INDEX_FILE_NAME, INDEX_AUXILIARY_FILE_NAME] {
             let p = idx_dir.clone().join(name);
-            if let Ok(stat) = ds.table_state.object_store.stat(&p).await {
+            if let Ok(stat) = ds.table_state.storage.stat(&p).await {
                 files.push(IndexFile {
                     path: name.to_string(),
                     size_bytes: stat.size,
@@ -2496,6 +2499,95 @@ async fn test_opt_b_named_branch_recreation_checks_branch_existence() {
     );
 }
 
+#[rstest]
+#[case::retained_cache_hit(true)]
+#[case::listing_cache_hit(false)]
+#[tokio::test]
+async fn test_named_branch_recreation_rejects_warm_index_metadata_cache(
+    #[case] keep_retained: bool,
+) {
+    let test_dir = TempStrDir::default();
+    let mut main_ds = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_dataset(
+            test_dir.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(16),
+        )
+        .await
+        .unwrap();
+    main_ds
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            Some("id_idx".into()),
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    let version = main_ds.version().version;
+    let branch_ds = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+    let branch_uri = branch_ds.uri().to_string();
+
+    let session = Arc::new(Session::default());
+    let mut opened = DatasetBuilder::from_uri(&branch_uri)
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+
+    // Warm both the snapshot-retained listing and the shared index metadata cache.
+    let warmed = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap();
+    assert!(warmed.iter().any(|idx| idx.name == "id_idx"));
+
+    if !keep_retained {
+        opened.table_state.clear_loaded_index_metadata();
+    }
+
+    // Delete and recreate branch "feature" -> incarnation changes.
+    main_ds.delete_branch("feature").await.unwrap();
+    let _recreated = main_ds
+        .create_branch("feature", version, None)
+        .await
+        .unwrap();
+
+    let err = opened
+        .table_view()
+        .to_table()
+        .load_index_metadata()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "deleted+recreated branch must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("branch feature"),
+        "unexpected error message: {err}"
+    );
+
+    let err = opened
+        .index_scan_statistics_many(
+            &["id_idx".to_string()],
+            IndexScanStatisticsOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, crate::Error::RefNotFound { .. }),
+        "index_scan_statistics_many must fail ensure_branch_exists on warm cache, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_hints() {
     use arrow_array::FixedSizeListArray;
@@ -2560,5 +2652,102 @@ async fn test_opt_c2_merge_existing_index_segments_persists_both_metadata_size_h
     assert_eq!(
         committed[0].file_metadata_size_map(),
         merged.file_metadata_size_map()
+    );
+}
+
+#[tokio::test]
+async fn test_reconfigure_base_store_params_rebinds_live_vector_index() {
+    let base_dir = TempStrDir::default();
+    let target_dir = TempStrDir::default();
+    let mut source = gen_batch()
+        .col("vector", array::rand_vec::<Float32Type>(32.into()))
+        .into_dataset(
+            base_dir.as_str(),
+            FragmentCount::from(2),
+            FragmentRowCount::from(32),
+        )
+        .await
+        .unwrap();
+    source
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &VectorIndexParams::ivf_flat(2, DistanceType::L2),
+            false,
+        )
+        .await
+        .unwrap();
+    let base_uri = source.uri().to_string();
+    let cloned = source
+        .shallow_clone(target_dir.as_str(), source.version().version, None)
+        .await
+        .unwrap();
+
+    let tracker_a = Arc::new(IOTracker::default());
+    let tracker_b = Arc::new(IOTracker::default());
+    let params_with_wrapper = |tracker: &Arc<IOTracker>| StorageParams {
+        backend_wrappers: vec![tracker.clone() as Arc<dyn BackendWrapper>],
+        ..Default::default()
+    };
+
+    let original = cloned
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri.clone(), params_with_wrapper(&tracker_a))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let indices = original.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(indices.len(), 1);
+    let meta = &indices[0];
+    assert!(
+        meta.base_id.is_some(),
+        "shallow-cloned vector index must reference the source base"
+    );
+
+    // Open the vector index through tracker_a, populating opened_vector_indices.
+    let h1 = original
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let _ = tracker_a.incremental_stats();
+    let _ = tracker_b.incremental_stats();
+
+    let reconfigured = original
+        .reconfigure(DatasetRuntimeConfig {
+            base_store_params: HashMap::from([(base_uri, params_with_wrapper(&tracker_b))]),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let h2 = reconfigured
+        .open_vector_index_for_query("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    assert!(
+        !Arc::ptr_eq(&h1, &h2),
+        "reconfigure with updated base_store_params must not reuse live vector index bound to old base store"
+    );
+
+    // Verify reads through the reconfigured handle use tracker_b, not tracker_a.
+    let query = arrow_array::Float32Array::from(vec![0.0f32; 32]);
+    let _ = reconfigured
+        .scan()
+        .nearest("vector", &query, 5)
+        .unwrap()
+        .nprobes(2)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker_a.incremental_stats().read_iops,
+        0,
+        "reconfigured handle must not read vector index through old base store wrapper"
+    );
+    assert!(
+        tracker_b.incremental_stats().read_iops > 0,
+        "reconfigured handle must read vector index through new base store wrapper"
     );
 }

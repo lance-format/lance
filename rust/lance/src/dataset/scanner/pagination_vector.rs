@@ -58,8 +58,9 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::details::rq_ignores_lower_bound;
 use crate::index::vector::utils::{
-    default_distance_type_for, get_vector_type, validate_distance_type_for,
+    default_distance_type_for, get_vector_type, has_zero_norm, validate_distance_type_for,
 };
 use crate::index::visibility::IndexVisibility;
 use crate::io::exec::utils::{IndexMetrics, source_mask_in_domain};
@@ -431,6 +432,11 @@ impl ResolvedVectorFrontier {
         out
     }
 
+    /// A zero vector has no cosine distance to any row, so every page is empty.
+    pub(super) fn is_cosine_zero_query(&self) -> bool {
+        self.metric == MetricType::Cosine && has_zero_norm(self.query.key.as_ref())
+    }
+
     fn n_eligible(&self) -> u32 {
         self.global_partitions.len() as u32
     }
@@ -623,6 +629,8 @@ struct FrontierScanContext<'a> {
     options: LanceExecutionOptions,
     context: Arc<TaskContext>,
     apply_distance_bounds: bool,
+    /// The caller's lower bound, unless [`rq_ignores_lower_bound`].
+    lower_bound: Option<f32>,
 }
 
 impl<'a> FrontierScanContext<'a> {
@@ -633,7 +641,7 @@ impl<'a> FrontierScanContext<'a> {
         if !self.apply_distance_bounds {
             return true;
         }
-        if let Some(lb) = self.resolved.query.lower_bound
+        if let Some(lb) = self.lower_bound
             && dist < lb
         {
             return false;
@@ -1757,7 +1765,11 @@ impl Scanner {
                 .filter_map(|s| s.metadata.fragment_bitmap.as_ref())
                 .fold(RoaringBitmap::new(), |acc, bm| acc | bm);
             let prefilter_src = base_scanner
-                .prefilter_source(&filter_plan.expr_filter_plan, all_indexed_frags)
+                .prefilter_source(
+                    &filter_plan.expr_filter_plan,
+                    all_indexed_frags,
+                    MaskDomain::RowId,
+                )
                 .await?;
             // Every accepted segment is in the row-id domain.
             let shared_filter_mask: Option<Arc<RowAddrMask>> = match source_mask_in_domain(
@@ -1806,6 +1818,13 @@ impl Scanner {
             options: options.clone(),
             context: context.clone(),
             apply_distance_bounds: resolved.band_width.is_none(),
+            lower_bound: resolved.query.lower_bound.filter(|_| {
+                !rq_ignores_lower_bound(
+                    resolved.metric,
+                    resolved.query.lower_bound,
+                    resolved.segments.iter().map(|segment| segment.index_type),
+                )
+            }),
         };
 
         let (batches, out_schema, next_token) = if let Some(w_band) = resolved.band_width {
@@ -2714,8 +2733,10 @@ mod tests {
         assert_eq!(uniq.len(), 1100);
 
         // 2. Steward Constraint 2 hard regression test:
-        //    `page_size = 600` crosses the 512-row band boundary, while `max_page_bytes = 4096`
-        //    MUST NEVER admit a row from Band 1 that pushes total bytes > 4096!
+        //    `page_size = 600` crosses the 512-row band boundary, while `max_page_bytes`
+        //    MUST NEVER admit a row from Band 1 that pushes total bytes over the cap!
+        //    The cap fits 64 rows (~656 B each), and 64 divides `W_band = 512`, so every
+        //    band's last page is full when the next band's first row is tried.
         let (byte_capped, byte_pages, _) = drain_vector_pages(
             &ds,
             &query,
@@ -2724,12 +2745,12 @@ mod tests {
             Some(8),
             VectorPaginationMode::ProgressiveRelaxed,
             None,
-            Some(4096),
+            Some(42_240),
             true,
             None,
         )
         .await;
-        assert!(byte_pages > 100);
+        assert_eq!(byte_pages, 1100_usize.div_ceil(64));
         assert_eq!(byte_capped, banded_small);
 
         // 3. Mode 1 (`StrictDistanceOrder`) with quantized `refine_factor` MUST be rejected.
@@ -3125,6 +3146,66 @@ mod tests {
                 (-1e-4..=2.0001).contains(&d),
                 "Cosine IVF_RQ banded exact distance {d} out of [0, 2] range"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn cosine_pages_leave_out_zero_vectors() {
+        use lance_arrow::FixedSizeListArrayExt;
+
+        init_test_clock();
+        let batch = make_vector_batch(0, 64, 16, 0, None);
+        let schema = batch.schema();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::with_ivf_sq_params(
+            MetricType::Cosine,
+            IvfBuildParams::new(1),
+            Default::default(),
+        );
+        ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        // One stored zero vector, outside the index.
+        let row = make_vector_batch(64, 1, 16, 0, None);
+        let schema = row.schema();
+        let mut columns = row.columns().to_vec();
+        columns[2] = Arc::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 16]), 16).unwrap(),
+        );
+        let row = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        ds.append(RecordBatchIterator::new(vec![Ok(row)], schema), None)
+            .await
+            .unwrap();
+        for (value, num_rows) in [(0.0, 0), (1.0, 64)] {
+            let query = Float32Array::from(vec![value; 16]);
+            // Native index distances, exact distances of index candidates, and a flat scan.
+            for (refine_factor, use_index) in [(None, true), (Some(2), true), (None, false)] {
+                let mut scanner = ds.scan();
+                scanner
+                    .nearest("vec", &query, 5)
+                    .unwrap()
+                    .distance_metric(MetricType::Cosine)
+                    .use_index(use_index)
+                    .paginate(PageRequest::new(NonZeroUsize::new(100).unwrap()));
+                if let Some(factor) = refine_factor {
+                    scanner.refine(factor);
+                }
+                let page = scanner
+                    .try_into_stream_with_metadata(MetadataRequest::new())
+                    .await
+                    .unwrap();
+                let handle = page.metadata_handle();
+                let batches: Vec<RecordBatch> = page.try_collect().await.unwrap();
+                let rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
+                assert_eq!(rows, num_rows, "refine={refine_factor:?} index={use_index}");
+                assert!(handle.metadata().unwrap().next_page_token.is_none());
+            }
         }
     }
 
@@ -3560,7 +3641,7 @@ mod tests {
             .clone()
             .join("data")
             .join(filename.as_str());
-        let obj_writer = ds.table_state.object_store.create(&path).await.unwrap();
+        let obj_writer = ds.table_state.storage.create(&path).await.unwrap();
         let file_version = ds.manifest.data_storage_format.lance_file_format();
         let mut writer = lance_file::versions::create_writer(
             file_version,

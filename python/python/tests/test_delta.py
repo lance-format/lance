@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timedelta, timezone, tzinfo
 
 import lance
+import pandas as pd
 import pyarrow as pa
 import pytest
 from lance import write_dataset
@@ -273,7 +274,9 @@ def test_delta_rejects_reversed_version_range(method, begin_version):
         getattr(delta, method)()
 
 
-@pytest.mark.parametrize("method", ["get_inserted_rows", "get_updated_rows"])
+@pytest.mark.parametrize(
+    "method", ["get_inserted_rows", "get_updated_rows", "change_counts"]
+)
 @pytest.mark.parametrize("begin_version", [0, 1, 3])
 def test_delta_row_changes_require_stable_row_ids(method, begin_version):
     ds = write_dataset(pa.table({"id": [1, 2]}), "memory://", max_rows_per_file=1)
@@ -404,6 +407,37 @@ def test_delta_with_dates():
     assert inserted.column("id").to_pylist() == [3]
 
 
+def test_delta_date_checkpoint(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1, 2]}), tmp_path / "data", enable_stable_row_ids=True
+    )
+    begin = ds.get_version()["timestamp"]
+    ds.insert(pa.table({"id": [3]}))
+    end = ds.get_version()["timestamp"]
+    assert end > begin
+    checked = ds.delta(
+        begin_date=begin, end_date=end, expected_begin_version=1, expected_end_version=2
+    )
+    assert checked.get_inserted_rows().read_all()["id"].to_pylist() == [3]
+    ds.expire_versions(before_version=2)
+    with pytest.raises(
+        ValueError, match="begin date resolved to version 0, expected 1"
+    ):
+        checked.change_counts()
+    with pytest.raises(ValueError, match="end date resolved to version 0, expected 1"):
+        ds.delta(
+            begin_date=begin, end_date=begin, expected_end_version=1
+        ).list_transactions()
+
+
+@pytest.mark.parametrize("boundary", ["begin", "end"])
+def test_delta_expectation_requires_date(boundary):
+    ds = write_dataset(pa.table({"id": [1]}), "memory://")
+    name = f"expected_{boundary}_version"
+    with pytest.raises(ValueError, match=f"{name} requires {boundary}_date"):
+        ds.delta(compared_against=1, **{name: 1})
+
+
 def test_delta_equal_date_bounds_are_empty():
     ds = write_dataset(pa.table({"id": [1]}), "memory://", enable_stable_row_ids=True)
     stamp = ds.get_version()["timestamp"]
@@ -435,6 +469,7 @@ def test_date_delta_after_external_append(tmp_path):
     assert len(delta.list_transactions()) == 1
     observed = delta.get_upserted_rows().read_all()["id"].to_pylist()
     assert observed == [2]
+    assert delta.change_counts() == {"inserted": 1, "updated": 0, "deleted": 0}
 
 
 class _NoOffsetTzInfo(tzinfo):
@@ -518,6 +553,41 @@ def test_delta_naive_version_timestamp_is_local_wall_time(tmp_path):
     assert unmarked.utcoffset() is None
     inserted = ds.delta(begin_date=unmarked).get_inserted_rows().read_all()
     assert inserted.column("id").to_pylist() == [2]
+
+
+@pytest.mark.usefixtures("asia_shanghai_tz")
+def test_delta_dates_accept_the_types_of_asof(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1]}), tmp_path / "delta.lance", enable_stable_row_ids=True
+    )
+    begin = ds.get_version()["timestamp"]
+    _wait_until_after(begin)
+    ds.insert(pa.table({"id": [2]}))
+    end = ds.get_version()["timestamp"]
+    _wait_until_after(end)
+    ds.insert(pa.table({"id": [3]}))
+
+    def as_utc(stamp):
+        return pd.Timestamp(stamp.astimezone(timezone.utc))
+
+    for convert in (pd.Timestamp, as_utc, str):
+        delta = ds.delta(begin_date=convert(begin), end_date=convert(end))
+        assert delta.get_inserted_rows().read_all()["id"].to_pylist() == [2]
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        (pd.NaT, ValueError, "NaT is not a valid version timestamp"),
+        (1, TypeError, "Unrecognized version timestamp 1"),
+    ],
+)
+def test_delta_rejects_other_dates(tmp_path, value, error, message):
+    ds = write_dataset(pa.table({"id": [1]}), tmp_path / "delta.lance")
+    with pytest.raises(error, match=message):
+        ds.delta(begin_date=value)
+    with pytest.raises(error, match=message):
+        ds.delta(begin_date=ds.get_version()["timestamp"], end_date=value)
 
 
 def _wait_until_after(stamp: datetime) -> None:
@@ -624,3 +694,61 @@ def test_delta_groups_commits_that_share_a_microsecond(tmp_path):
         .to_pylist()
     )
     assert kept == ids_of(first)
+
+
+@pytest.mark.parametrize("begin,end", [(0, 5), (1, 5), (2, 5), (5, 5), (0, 0)])
+def test_delta_change_counts(tmp_path, begin, end):
+    ds = write_dataset(
+        pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    ds.insert(pa.table({"id": [4, 5], "val": ["d", "e"]}))
+    ds.update({"val": "'changed'"}, where="id IN (1, 4)")
+    ds.delete("id IN (2, 5)")
+    ds.insert(pa.table({"id": [6], "val": ["f"]}))
+    delta = ds.delta(begin_version=begin, end_version=end)
+    expected = {
+        "inserted": sum(batch.num_rows for batch in delta.get_inserted_rows()),
+        "updated": sum(batch.num_rows for batch in delta.get_updated_rows()),
+        "deleted": sum(batch.num_rows for batch in delta.get_deleted_row_ids()),
+    }
+    assert delta.change_counts() == expected
+    if (begin, end) == (1, 5):
+        assert expected == {"inserted": 2, "updated": 1, "deleted": 1}
+
+
+def test_delta_change_counts_avoids_payload_reads(tmp_path):
+    payload_size = 2 * 1024 * 1024
+    random_bytes = random.Random(42)
+    ds = write_dataset(
+        pa.table({"id": [1], "payload": [random_bytes.randbytes(payload_size)]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+    )
+    ds.insert(pa.table({"id": [2], "payload": [random_bytes.randbytes(payload_size)]}))
+    delta = ds.delta(compared_against=1)
+    ds.io_stats_incremental()
+    assert delta.change_counts() == {"inserted": 1, "updated": 0, "deleted": 0}
+    assert ds.io_stats_incremental().read_bytes < payload_size // 2
+    assert delta.get_inserted_rows().read_all().num_rows == 1
+    assert ds.io_stats_incremental().read_bytes >= payload_size
+
+
+def test_delta_change_counts_after_compaction(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1, 2, 3], "val": ["a", "b", "c"]}),
+        tmp_path,
+        enable_stable_row_ids=True,
+        max_rows_per_file=1,
+    )
+    ds.insert(pa.table({"id": [4], "val": ["d"]}))
+    ds.update({"val": "'updated'"}, where="id = 1")
+    ds.delete("id = 2")
+    ds.optimize.compact_files()
+    assert ds.delta(compared_against=1).change_counts() == {
+        "inserted": 1,
+        "updated": 1,
+        "deleted": 1,
+    }

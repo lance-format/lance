@@ -65,7 +65,10 @@ use crate::vector::bq::prune::{
 use crate::vector::bq::rotation::{
     apply_fast_rotation, apply_fast_rotation_in_place, fast_rotation_signs_len,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_endian = "little")
+))]
 use crate::vector::bq::sign_unpack::{SIGN_BYTES_512, unpack_512_blocks};
 use crate::vector::bq::transform::{
     ADD_FACTORS_COLUMN, ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
@@ -507,6 +510,51 @@ impl RabitQuantizationMetadata {
 
         // The kernels consume the rotated query directly; a zero-padded copy
         // is only needed when the rotated dim is not block-aligned.
+        let mut ex_query = Vec::new();
+        if ex_bits > 0 && !code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
+            ex_query.resize(padded_query_len(code_dim), 0.0);
+            pad_query_into(&rotated_query, &mut ex_query);
+        }
+
+        let sum_q = rotated_query.iter().copied().sum();
+        Ok(RabitRawQueryContext::new(
+            code_dim,
+            ex_bits,
+            rotated_query,
+            dist_table,
+            ex_query,
+            sum_q,
+        ))
+    }
+
+    /// Zero-Arrow fast path for constructing a [`RabitRawQueryContext`] directly
+    /// from a borrowed `&[f32]` query slice when using `RQRotationType::Fast`.
+    ///
+    /// Returns [`Error::invalid_input`] if `self.rotation_type != RQRotationType::Fast`.
+    #[doc(hidden)]
+    pub fn prepare_raw_query_context_from_slice(
+        &self,
+        query: &[f32],
+    ) -> Result<RabitRawQueryContext> {
+        if self.rotation_type != RQRotationType::Fast {
+            return Err(Error::invalid_input(
+                "prepare_raw_query_context_from_slice requires RQRotationType::Fast",
+            ));
+        }
+        validate_rq_num_bits(self.num_bits)?;
+        let code_dim = self.code_dim();
+        let ex_bits = rabit_ex_bits(self.num_bits)?;
+        let signs = self
+            .fast_rotation_signs
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("RabitQ fast rotation metadata not loaded"))?;
+
+        let mut rotated_query = vec![0.0; code_dim];
+        apply_fast_rotation(query, &mut rotated_query, signs);
+
+        let mut dist_table = vec![0.0; code_dim * 4];
+        build_dist_table_direct_into::<Float32Type>(&rotated_query, &mut dist_table);
+
         let mut ex_query = Vec::new();
         if ex_bits > 0 && !code_dim.is_multiple_of(EX_DOT_BLOCK_DIMS) {
             ex_query.resize(padded_query_len(code_dim), 0.0);
@@ -1917,7 +1965,7 @@ impl<'a> RabitDistCalculator<'a> {
                         let start = next_id * self.ex_code_len;
                         let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                         if start < end {
-                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                            do_prefetch(&ctx.ex_codes[start..end]);
                         }
                     }
                     let binary_ip = tile_f32[local_off + lane];
@@ -2784,7 +2832,7 @@ impl<'a> RabitDistCalculator<'a> {
                     let start = next_id * self.ex_code_len;
                     let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                     if start < end {
-                        do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                        do_prefetch(&ctx.ex_codes[start..end]);
                     }
                 }
                 let binary_ip = dists[id];
@@ -2967,7 +3015,7 @@ impl<'a> RabitDistCalculator<'a> {
                         let start = next_id * self.ex_code_len;
                         let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
                         if start < end {
-                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                            do_prefetch(&ctx.ex_codes[start..end]);
                         }
                     }
                     let binary_ip = tile_f32[local_off + lane];
@@ -3513,14 +3561,14 @@ impl DistCalculator for RabitDistCalculator<'_> {
         if let Some(walk) = &self.walk {
             // The walk reads the sign words and the add/scale columns.
             walk.prefetch(id);
-            do_prefetch(self.add_factors[id..id + 1].as_ptr_range());
-            do_prefetch(self.scale_factors[id..id + 1].as_ptr_range());
+            do_prefetch(&self.add_factors[id..id + 1]);
+            do_prefetch(&self.scale_factors[id..id + 1]);
         } else if let Some(ex) = self.ex_codes
             && self.ex_code_len > 0
         {
             // `rerank` rescores with the ex codes.
             let off = id * self.ex_code_len;
-            do_prefetch(ex[off..off + self.ex_code_len].as_ptr_range());
+            do_prefetch(&ex[off..off + self.ex_code_len]);
         }
     }
 
@@ -4329,7 +4377,19 @@ fn unpack_code_bytes(codes: &FixedSizeListArray, row_stride: usize, unpacked: &m
     }
 }
 
-fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacked: &mut [u8]) {
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub(super) fn use_unpack_512_neon(code_len: usize, row_stride: usize) -> bool {
+    code_len == SIGN_BYTES_512
+        && row_stride == SIGN_BYTES_512
+        && std::arch::is_aarch64_feature_detected!("neon")
+}
+
+pub(super) fn unpack_code_blocks(
+    packed: &[u8],
+    code_len: usize,
+    row_stride: usize,
+    unpacked: &mut [u8],
+) {
     if packed.is_empty() {
         return;
     }
@@ -4343,10 +4403,17 @@ fn unpack_code_blocks(packed: &[u8], code_len: usize, row_stride: usize, unpacke
         unsafe { unpack_512_blocks(packed, unpacked) };
         return;
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if use_unpack_512_neon(code_len, row_stride) {
+        // SAFETY: the gate verifies NEON, and the caller split both slices
+        // after the same number of full batches.
+        unsafe { unpack_512_blocks(packed, unpacked) };
+        return;
+    }
     unpack_code_blocks_scalar(packed, code_len, row_stride, unpacked);
 }
 
-fn unpack_code_blocks_scalar(
+pub(super) fn unpack_code_blocks_scalar(
     packed: &[u8],
     code_len: usize,
     row_stride: usize,
@@ -5048,7 +5115,7 @@ mod tests {
     fn test_pack_unpack_codes(#[case] code_len: i32) {
         let mut rng = SmallRng::seed_from_u64(19);
         // Test with multiple batch sizes to cover both packed and transposed sections
-        for num_vectors in [10, 32, 50, 64, 100] {
+        for num_vectors in [0, 10, 31, 32, 33, 50, 64, 100] {
             let codes_data: Vec<u8> = (0..num_vectors * code_len).map(|_| rng.random()).collect();
             let original_codes =
                 FixedSizeListArray::try_new_from_values(UInt8Array::from(codes_data), code_len)

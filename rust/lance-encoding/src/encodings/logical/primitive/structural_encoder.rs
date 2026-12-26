@@ -43,8 +43,8 @@ use crate::encoder::{
 };
 use crate::encodings::logical::primitive::fullzip::{PerValueCompressor, PerValueDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
-    MAX_LARGE_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext,
-    MiniBlockCompressor, MiniBlockLevelSizer, MiniBlockLevelSizes,
+    MAX_LARGE_MINIBLOCK_BYTES, MAX_MINIBLOCK_BYTES, MiniBlockChunk, MiniBlockCompressed,
+    MiniBlockCompressionContext, MiniBlockCompressor, MiniBlockLevelSizer, MiniBlockLevelSizes,
 };
 use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
 use crate::format::metadata::CompressiveEncoding;
@@ -230,7 +230,7 @@ pub struct PrimitiveStructuralEncoder {
     accumulated_repdef_summary: crate::repdef::RepDefSummary,
     page_encodings: Arc<[PrimitivePageEncoding]>,
     column_index: u32,
-    field: Field,
+    field: Arc<Field>,
     encoding_metadata: Arc<HashMap<String, String>>,
 }
 
@@ -589,7 +589,7 @@ pub(super) struct FullZipRequest {
 
 pub(super) struct MiniBlockRequest {
     column_idx: u32,
-    field: Field,
+    field: Arc<Field>,
     compression_strategy: Arc<dyn CompressionStrategy>,
     compressor: Arc<dyn MiniBlockCompressor>,
     data: DataBlock,
@@ -605,7 +605,7 @@ pub(super) struct MiniBlockRequest {
 struct MiniBlockRetryState {
     compression_context: MiniBlockCompressionContext,
     repdef: SerializedRepDefs,
-    field: Field,
+    field: Arc<Field>,
     dictionary_data: Option<DataBlock>,
     probe_permit: Option<DictProbePermit>,
     finalizer: PageFinalizer,
@@ -642,7 +642,7 @@ impl From<DensePageEncoding> for PrimitiveEncodeAttempt {
 pub(super) struct PrimitiveEncodeContext {
     // Column being encoded.
     pub(super) column_idx: u32,
-    pub(super) field: Field,
+    pub(super) field: Arc<Field>,
     pub(super) encoding_metadata: Arc<HashMap<String, String>>,
     pub(super) is_simple_validity: bool,
     pub(super) has_repdef_info: bool,
@@ -676,7 +676,7 @@ impl PrimitiveStructuralEncoder {
             accumulated_repdef_summary: crate::repdef::RepDefSummary::default(),
             column_index,
             page_encodings,
-            field,
+            field: Arc::new(field),
             encoding_metadata,
         })
     }
@@ -711,7 +711,6 @@ impl PrimitiveStructuralEncoder {
         page: PrimitivePageData,
     ) -> BoxFuture<'static, Result<EncodedPage>> {
         async move {
-            let field_name = ctx.field.name.clone();
             let encode_inline = Self::should_encode_inline(&page);
             let run_encode = move || {
                 let mut page = page;
@@ -722,7 +721,11 @@ impl PrimitiveStructuralEncoder {
                     }
                 }
                 Err(Error::invalid_input_source(
-                    format!("No primitive page encoding atom supports field '{field_name}'").into(),
+                    format!(
+                        "No primitive page encoding atom supports field '{}'",
+                        ctx.field.name
+                    )
+                    .into(),
                 ))
             };
             let attempt = if encode_inline {
@@ -788,6 +791,32 @@ impl PrimitiveStructuralEncoder {
         }
         // Otherwise only use miniblock if it is narrow
         Self::is_narrow(data_block)
+    }
+
+    /// Whether a packed struct with only fixed-width children has to use mini-blocks
+    /// because the file version cannot store it in a full-zip page.
+    fn packed_struct_needs_miniblock(
+        data_block: &DataBlock,
+        encoding_metadata: &HashMap<String, String>,
+        compression_strategy: &dyn CompressionStrategy,
+    ) -> bool {
+        let DataBlock::Struct(packed) = data_block else {
+            return false;
+        };
+        if packed.has_variable_width_child()
+            || compression_strategy.allows_fixed_packed_struct_full_zip()
+            || encoding_metadata.contains_key(STRUCTURAL_ENCODING_META_KEY)
+        {
+            return false;
+        }
+        // A chunk must hold at least two rows.
+        let bits_per_row = packed
+            .children
+            .iter()
+            .filter_map(|child| child.as_fixed_width_ref())
+            .map(|child| child.bits_per_value)
+            .sum::<u64>();
+        2 * bits_per_row.div_ceil(8) < MAX_MINIBLOCK_BYTES
     }
 
     fn prefers_fullzip(encoding_metadata: &HashMap<String, String>) -> bool {
@@ -1602,7 +1631,7 @@ impl PrimitiveStructuralEncoder {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare_or_encode_miniblock(
         column_idx: u32,
-        field: Field,
+        field: Arc<Field>,
         compression_strategy: Arc<dyn CompressionStrategy>,
         data: DataBlock,
         repdef: SerializedRepDefs,
@@ -3352,13 +3381,17 @@ impl PrimitiveStructuralEncoder {
         // Keep a speculative dictionary's slot until its raw indices and values
         // have passed through the ordinary page encoder.
         let mut probe_permit = None;
-        let dict_result = Self::try_dictionary_encode(
-            &data_block,
-            &field,
-            dictionary_policy,
-            num_values,
-            &mut probe_permit,
-        )?;
+        let dict_result = if compression_strategy.allows_dictionary() {
+            Self::try_dictionary_encode(
+                &data_block,
+                &field,
+                dictionary_policy,
+                num_values,
+                &mut probe_permit,
+            )?
+        } else {
+            None
+        };
 
         if let Some((indices_data_block, dictionary_data_block)) = dict_result {
             return Self::prepare_or_encode_miniblock(
@@ -3420,7 +3453,13 @@ impl PrimitiveStructuralEncoder {
                 return Ok(DensePageEncoding::Encoded(encoded));
             }
         }
-        if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref()) {
+        if Self::prefers_miniblock(&data_block, encoding_metadata.as_ref())
+            || Self::packed_struct_needs_miniblock(
+                &data_block,
+                encoding_metadata.as_ref(),
+                compression_strategy.as_ref(),
+            )
+        {
             log::debug!(
                 "Encoding column {} with {} items using mini-block layout",
                 column_idx,

@@ -3,7 +3,7 @@
 
 use super::*;
 
-use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
+use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy, TestBackendWrapper};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -18,7 +18,108 @@ async fn publish_branch(table: &crate::Table, name: &str) {
     let dev = table.branch_location().find_branch(Some(name)).unwrap();
     let mut manifest = table.manifest.as_ref().clone();
     manifest.branch = Some(name.into());
-    crate::test_util::publish_manifest(&table.state.object_store, &dev.path, &mut manifest).await;
+    crate::test_util::publish_manifest(&table.state.storage, &dev.path, &mut manifest).await;
+}
+
+#[tokio::test]
+async fn delete_rechecks_tags_after_inspection() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let (id, blockers) = branches.inspect_deletion("dev").await.unwrap();
+    assert!(blockers.branches.is_empty() && blockers.tags.is_empty());
+
+    let peer = table.checkout_branch("dev").await.unwrap();
+    peer.tags().create("release", ("dev", 1)).await.unwrap();
+    let err = branches.delete_if_matches("dev", &id).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }));
+    assert!(err.to_string().contains("release"));
+    assert_eq!(
+        table
+            .checkout_version("release")
+            .await
+            .unwrap()
+            .version_id(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn checked_branch_delete_rechecks_generation_and_children() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let (old, _) = branches.inspect_deletion("dev").await.unwrap();
+    branches.delete_if_matches("dev", &old).await.unwrap();
+    assert!(matches!(
+        branches.delete_if_matches("dev", &old).await,
+        Err(Error::RefConflict { .. })
+    ));
+    publish_branch(&table, "dev").await;
+    let (current, _) = branches.inspect_deletion("dev").await.unwrap();
+    assert_ne!(old, current);
+    let error = branches.delete_if_matches("dev", &old).await.unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }));
+    assert!(error.to_string().contains("dev"), "{error}");
+    assert_eq!(branches.get("dev").await.unwrap().identifier, current);
+
+    branches.create("child", 1, Some("dev")).await.unwrap();
+    let error = branches
+        .delete_if_matches("dev", &current)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefConflict { .. }));
+    assert!(error.to_string().contains("child"), "{error}");
+    branches.delete("child", false).await.unwrap();
+    branches
+        .replace_metadata("dev", HashMap::from([("status".into(), "done".into())]))
+        .await
+        .unwrap();
+    branches.delete_if_matches("dev", &current).await.unwrap();
+}
+
+#[tokio::test]
+async fn checked_branch_delete_requires_a_stored_generation_only_for_the_target() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    let path = branch_contents_path(table.refs.base(), "dev");
+    let mut legacy = serde_json::to_value(branches.get("dev").await.unwrap()).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("identifier")
+        .unwrap();
+    table
+        .refs
+        .storage
+        .put(&path, &serde_json::to_vec(&legacy).unwrap())
+        .await
+        .unwrap();
+
+    let (id, _) = branches.inspect_deletion("dev").await.unwrap();
+    let err = branches.delete_if_matches("dev", &id).await.unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains("dev"), "{err}");
+
+    let child = branches.create("child", 1, Some("dev")).await.unwrap();
+    branches
+        .delete_if_matches("child", &child.identifier)
+        .await
+        .unwrap();
+    branches.delete("dev", false).await.unwrap();
+}
+
+#[tokio::test]
+async fn inspection_checks_tags_even_when_a_child_blocks_deletion() {
+    let table = branch_table().await;
+    let branches = table.branches();
+    branches.create("child", 1, Some("dev")).await.unwrap();
+    let path = tag_path(table.refs.base(), "broken");
+    table.refs.storage.put(&path, &[0xff]).await.unwrap();
+
+    let err = branches.deletion_blockers("dev").await.unwrap_err();
+    assert!(matches!(err, Error::CorruptFile { path: p, .. } if p == path));
+    let err = branches.delete("dev", false).await.unwrap_err();
+    assert!(matches!(err, Error::RefConflict { .. }));
+    assert!(err.to_string().contains("child"));
 }
 
 #[tokio::test]
@@ -51,7 +152,7 @@ async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
     let mut intent = BranchIntent::acquire(refs, deleted, Operation::Delete)
         .await
         .unwrap();
-    refs.object_store
+    refs.storage
         .delete(&branch_contents_path(refs.base(), deleted))
         .await
         .unwrap();
@@ -67,7 +168,7 @@ async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
         .path
         .join("data")
         .join("part.lance");
-    refs.object_store.put(&data, b"retained").await.unwrap();
+    refs.storage.put(&data, b"retained").await.unwrap();
     table.tags().create("release", (late, 1)).await.unwrap();
     let result = table
         .branches()
@@ -75,11 +176,7 @@ async fn a_late_tagged_branch_survives_the_cleanup_snapshot(
         .await;
     intent.finish(result).await.unwrap();
     assert_eq!(
-        refs.object_store
-            .read_one_all(&data)
-            .await
-            .unwrap()
-            .as_ref(),
+        refs.storage.read_one_all(&data).await.unwrap().as_ref(),
         b"retained"
     );
     assert_eq!(
@@ -98,7 +195,12 @@ async fn reject_target_from_previous_branch_generation() {
     let refs = &table.refs;
     let tags = refs.tags();
     let (contents, target) = tags
-        .build_tag_content_by_ref(("dev", 1), None, None, HashMap::new())
+        .build_tag_content_by_ref(
+            Selector::Explicit(("dev", 1).into()),
+            None,
+            None,
+            HashMap::new(),
+        )
         .await
         .unwrap();
     refs.branches().delete("dev", false).await.unwrap();
@@ -135,7 +237,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
         .await
         .unwrap();
     let directory = refs.base().clone().join(REFS_DIR).join("intents");
-    let mut files = refs.object_store.list(Some(directory));
+    let mut files = refs.storage.list(Some(&directory));
     let marker = files.try_next().await.unwrap().unwrap().location;
     assert!(files.try_next().await.unwrap().is_none());
     assert!(futures::poll!(Box::pin(intent.write(std::future::pending()))).is_pending());
@@ -143,7 +245,14 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
 
     refs.tags().create("stable", 1).await.unwrap();
     refs.branches().create("other", 1, None).await.unwrap();
+    let target = table.checkout_branch("dev").await.unwrap();
     for result in [
+        refs.tags()
+            .observe("stable")
+            .await
+            .unwrap()
+            .publish(&target, HashMap::new())
+            .await,
         refs.tags().create("release", ("dev", 1)).await,
         refs.branches().delete("dev", true).await,
         refs.branches()
@@ -157,7 +266,7 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
     }
 
     // Only after quiescing all writers and confirming the outcome.
-    refs.object_store.delete(&marker).await.unwrap();
+    refs.storage.delete(&marker).await.unwrap();
     refs.tags().create("release", ("dev", 1)).await.unwrap();
     refs.tags().create("alias", "release").await.unwrap();
     refs.tags().delete("release").await.unwrap();
@@ -166,10 +275,38 @@ async fn interrupted_delete_blocks_only_its_branch_until_reconciled() {
 }
 
 #[tokio::test]
+async fn publication_rechecks_the_stored_manifest() {
+    let table = crate::test_util::test_commit_table(2, 2).await;
+    let tags = table.tags();
+    tags.create("stable", 1).await.unwrap();
+    let release = tags.observe("stable").await.unwrap();
+    let view = table.view().with_manifest_view(table.manifest.clone());
+    assert!(matches!(
+        tags.observe("stable")
+            .await
+            .unwrap()
+            .publish(&view, HashMap::new())
+            .await,
+        Err(Error::InvalidInput { .. })
+    ));
+
+    // Replace the object without changing its path, branch or version.
+    let mut changed = table.manifest.as_ref().clone();
+    changed.timestamp_nanos += 1;
+    crate::test_util::publish_manifest(&table.state.storage, table.refs.base(), &mut changed).await;
+    let qa = HashMap::from([("qa".into(), "passed".into())]);
+    assert!(matches!(
+        release.publish(&table, qa).await,
+        Err(Error::RefConflict { .. })
+    ));
+    assert!(tags.get("stable").await.unwrap().metadata.is_empty());
+}
+
+#[tokio::test]
 async fn leftover_manifest_is_not_a_tag_target() {
     let table = branch_table().await;
     let refs = &table.refs;
-    refs.object_store
+    refs.storage
         .delete(&branch_contents_path(refs.base(), "dev"))
         .await
         .unwrap();
@@ -187,7 +324,7 @@ fn pause_request(
     let (ready, paused) = tokio::sync::oneshot::channel();
     let (resume, wait) = mpsc::channel();
     let barrier = Mutex::new(Some((ready, wait)));
-    let mut policy = ProxyObjectStorePolicy::new();
+    let mut policy = ProxyBackendPolicy::new();
     policy.set_before_policy(
         "pause_publication",
         Arc::new(move |method, path| {
@@ -200,11 +337,11 @@ fn pause_request(
             Ok(())
         }),
     );
-    let mut store = refs.object_store.as_ref().clone();
-    store.inner = Arc::new(ProxyObjectStore::new(
-        store.inner,
-        Arc::new(Mutex::new(policy)),
-    ));
+    let mut store = refs.storage.as_ref().clone();
+    let policy = Arc::new(Mutex::new(policy));
+    store.apply_wrapper(&TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, policy.clone()))
+    }));
     let peer = Refs::new(
         Arc::new(store),
         refs.commit_handler.clone(),
@@ -219,7 +356,13 @@ async fn stale_branch_handle_cannot_publish_tags_on_replacement() {
     let stale = table.checkout_branch("dev").await.unwrap();
     table.tags().create("stable", 1).await.unwrap();
     let promotion = stale.tags().observe("stable").await.unwrap();
+    let release = table.tags().observe("stable").await.unwrap();
+    let missing = table.tags().observe("stable").await.unwrap();
     table.branches().delete("dev", false).await.unwrap();
+    assert!(matches!(
+        missing.publish(&stale, HashMap::new()).await,
+        Err(Error::RefConflict { .. })
+    ));
     for reference in [Ref::from(1), Ref::from(("dev", 1))] {
         let err = stale.tags().update("stable", reference).await.unwrap_err();
         assert!(matches!(err, Error::RefConflict { .. }), "{err}");
@@ -233,12 +376,33 @@ async fn stale_branch_handle_cannot_publish_tags_on_replacement() {
         stale.tags().create("release", 1).await,
         Err(Error::RefNotFound { .. })
     ));
+    // The replacement has the same path, version and even the same manifest.
+    assert!(matches!(
+        release.publish(&stale, HashMap::new()).await,
+        Err(Error::RefConflict { .. })
+    ));
     let err = promotion.update(1).await.unwrap_err();
     assert!(matches!(err, Error::RefConflict { .. }), "{err}");
     assert!(err.to_string().contains("dev"), "{err}");
     assert!(table.tags().get("stable").await.unwrap().branch.is_none());
     assert!(table.tags().get("release").await.is_err());
     let fresh = table.checkout_branch("dev").await.unwrap();
+    let qa = HashMap::from([("qa".into(), "passed".into())]);
+    table
+        .tags()
+        .observe("stable")
+        .await
+        .unwrap()
+        .publish(&fresh, qa.clone())
+        .await
+        .unwrap();
+    let published = table.tags().get("stable").await.unwrap();
+    assert_eq!(published.branch.as_deref(), Some("dev"));
+    assert_eq!(published.metadata, qa);
+    assert!(matches!(
+        table.branches().delete("dev", false).await,
+        Err(Error::RefConflict { .. })
+    ));
     fresh.tags().create("release", 1).await.unwrap();
     assert_eq!(
         table.tags().get("release").await.unwrap().branch.as_deref(),

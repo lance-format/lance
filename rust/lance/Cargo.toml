@@ -71,7 +71,6 @@ itertools.workspace = true
 moka.workspace = true
 metrics = { workspace = true, optional = true }
 num-traits.workspace = true
-object_store = { workspace = true }
 pin-project.workspace = true
 prost.workspace = true
 prost-types.workspace = true
@@ -288,6 +287,10 @@ harness = false
 
 [[bench]]
 name = "fts_search"
+harness = false
+
+[[bench]]
+name = "minimum_should_match"
 harness = false
 
 [[bench]]

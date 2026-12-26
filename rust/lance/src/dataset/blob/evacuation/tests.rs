@@ -22,9 +22,10 @@ use lance_core::{ROW_ADDR, datatypes::BlobHandling, utils::tempfile::TempStrDir}
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
-use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{Storage, StorageParams, StorageRegistry};
 use lance_table::{feature_flags::MANAGED_BLOBS_META_KEY, format::BasePath};
+use lance_table_runtime::blob::evacuation::pinned_paths;
 use lance_table_runtime::{
     blob::{
         BlobDescriptor, BlobDescriptorArrayBuilder, BlobRange, blob_field, locate::StoredBlob,
@@ -33,6 +34,7 @@ use lance_table_runtime::{
     fragment::FragReadConfig,
 };
 use rstest::rstest;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::{fs, sync::Arc};
 
@@ -223,21 +225,18 @@ async fn replacement_rejects_wrong_footer_count() {
     let file = dataset.manifest.fragments[1].files[0].clone();
     // Warm the session at the replacement path with a matching two-row footer
     // from a different store. The actual replacement has just one row.
-    let (other, _) = ObjectStore::from_uri_and_params(
-        Arc::new(ObjectStoreRegistry::default()),
+    let (other, _) = Storage::from_uri_and_params(
+        Arc::new(StorageRegistry::default()),
         "memory://",
         &Default::default(),
     )
     .await
     .unwrap();
-    assert!(!Arc::ptr_eq(
-        &other.inner,
-        &dataset.table_state.object_store.inner
-    ));
+    assert!(!other.same_backend(&dataset.table_state.storage));
     let first = &dataset.manifest.fragments[0].files[0];
     let bytes = dataset
         .table_state
-        .object_store
+        .storage
         .read_one_all(&dataset.data_dir().join(first.path.as_str()))
         .await
         .unwrap();
@@ -245,7 +244,7 @@ async fn replacement_rejects_wrong_footer_count() {
         .put(&dataset.data_dir().join(file.path.as_str()), &bytes)
         .await
         .unwrap();
-    let warm = dataset.with_object_store(other, None);
+    let warm = dataset.with_storage(other, None);
     let mut alternate = first.clone();
     alternate.path = file.path.clone();
     let reader = warm.get_fragments()[0]
@@ -307,7 +306,7 @@ async fn mixed_values_and_shared_ranges() {
         let path =
             sidecar_path_for_data_file(&ds.data_dir().join(original.path.as_str()), id).unwrap();
         ds.table_state
-            .object_store
+            .storage
             .put(&path, data.as_slice())
             .await
             .unwrap();
@@ -482,8 +481,8 @@ async fn failed_second_rewrite_reclaims_staged_files() {
     }
     let mut ds = DatasetBuilder::from_uri(dir.as_ref())
         .with_read_params(ReadParams {
-            store_options: Some(ObjectStoreParams {
-                object_store_wrapper: Some(failing),
+            store_params: Some(StorageParams {
+                backend_wrappers: vec![failing],
                 ..Default::default()
             }),
             ..Default::default()

@@ -23,7 +23,7 @@ use lance::session::Session;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_table::format::{DeletionFileType, Fragment};
 use lance_table::io::deletion::{deletion_file_path, read_deletion_file, write_deletion_file};
 
@@ -142,7 +142,7 @@ async fn forced_version(
     vector: &DeletionVector,
     inline: bool,
 ) -> Dataset {
-    let (store, base) = ObjectStore::from_uri(uri).await.unwrap();
+    let (store, base) = Storage::from_uri(uri).await.unwrap();
     let mut fragments = source_fragments.to_vec();
     for fragment in &mut fragments {
         let file = write_deletion_file(
@@ -289,7 +289,7 @@ async fn run_case(layout: Layout, deleted: u64, samples: usize) {
         ));
     }
     versions.push(("dense", dense_uri.as_str(), dense));
-    let (store, base_path) = ObjectStore::from_uri(&uri).await.unwrap();
+    let (store, base_path) = Storage::from_uri(&uri).await.unwrap();
     for (arm, _, dataset) in &versions {
         for fragment in dataset.fragments().iter() {
             if *arm != "dense" {

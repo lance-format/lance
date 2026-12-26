@@ -24,6 +24,28 @@ pub(super) const SINGLE_GET_MAX_WASTE_BYTES: u64 = 64 * 1024;
 /// Hard upper bound on a single-GET span so skewed partitions still stream in chunks.
 pub(super) const SINGLE_GET_HARD_MAX_SPAN_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Compute the maximum span a single-GET may cover for the current reader
+/// options and scheduler capabilities.
+pub(super) fn max_span_bytes(
+    supports_whole_page_reads: bool,
+    read_chunk_size: u64,
+    max_iop_size: Option<u64>,
+) -> u64 {
+    let default_max_iop = *lance_io::storage::DEFAULT_MAX_IOP_SIZE;
+    if supports_whole_page_reads {
+        // Whole-page backends raise effective read chunks to at least
+        // max_iop_size, so the backend I/O limit (bounded by the single-GET
+        // hard span cap) is the only limiting factor here.
+        max_iop_size
+            .unwrap_or(default_max_iop)
+            .min(SINGLE_GET_HARD_MAX_SPAN_BYTES)
+    } else {
+        default_max_iop
+            .min(read_chunk_size)
+            .min(SINGLE_GET_HARD_MAX_SPAN_BYTES)
+    }
+}
+
 /// Enabled by default; set `LANCE_FILE_SINGLE_GET_RANGE=0` to disable.
 pub(super) fn single_get_range_enabled() -> bool {
     match std::env::var("LANCE_FILE_SINGLE_GET_RANGE") {
@@ -365,10 +387,10 @@ pub(super) mod tests {
     use lance_encoding::format::metadata::{MiniBlockLayout, PageLayout};
     use lance_encoding::format::pb;
     use lance_io::ReadBatchParams;
-    use lance_io::object_store::ObjectStore;
     use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::storage::Path as ObjPath;
+    use lance_io::storage::Storage;
     use lance_io::utils::CachedFileSize;
-    use object_store::path::Path as ObjPath;
 
     use crate::reader::{FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection};
     use crate::version::ConcreteFileVersion;
@@ -520,6 +542,8 @@ pub(super) mod tests {
             dropped: dropped.clone(),
         });
         let io = SliceEncodingsIo::new(100, tracked, None);
+        assert!(!io.supports_whole_page_reads());
+        assert_eq!(io.max_iop_size(), None);
         let res = io.slice_ranges(&[102..105, 105..105, 108..110]).unwrap();
         assert_eq!(res[0], Bytes::from_static(b"cde"));
         assert_eq!(res[1], Bytes::new());
@@ -546,7 +570,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("fsl_struct_v22.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         let struct_fields = ArrowFields::from(vec![
             ArrowField::new("a", DataType::Int32, false),
@@ -665,7 +689,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("fullzip_utf8_v22.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::UInt64, false),
@@ -827,7 +851,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("proj_remap_v22.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("c0", DataType::UInt64, false),
@@ -1073,7 +1097,7 @@ pub(super) mod tests {
         let dir = TempStdDir::default();
         let file_path = dir.join("near_cap_65536.lance");
         let obj_path = ObjPath::from(file_path.to_str().unwrap());
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
 
         // 8 storage columns mirroring IVF_RQ's auxiliary.idx layout.
         let fields: Vec<ArrowField> = (0..8)
@@ -1300,7 +1324,7 @@ pub(super) mod tests {
 
         let _guard = ENV_LOCK.lock().await;
         let dir = TempStdDir::default();
-        let store = Arc::new(ObjectStore::local());
+        let store = Arc::new(Storage::local());
         let dim = 1024usize;
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("_rowid", DataType::UInt64, false),
@@ -1636,5 +1660,45 @@ pub(super) mod tests {
             let sg_cat = arrow_select::concat::concat_batches(sg[0].schema_ref(), &sg).unwrap();
             assert_eq!(base_cat, sg_cat, "{label}: parity mismatch");
         }
+    }
+
+    #[test]
+    fn test_max_span_bytes_whole_page_and_non_whole_page() {
+        let default_chunk = crate::reader::DEFAULT_READ_CHUNK_SIZE;
+        let max_iop = 64 * 1024 * 1024u64;
+        // On whole-page backends the effective read chunk is raised to at least
+        // max_iop_size, so max_span is bounded by max_iop_size and the hard cap.
+        for (iop, expected) in [
+            (64 * 1024 * 1024u64, SINGLE_GET_HARD_MAX_SPAN_BYTES),
+            (12 * 1024 * 1024u64, 12 * 1024 * 1024u64),
+            (4 * 1024 * 1024u64, 4 * 1024 * 1024u64),
+        ] {
+            assert_eq!(max_span_bytes(true, default_chunk, Some(iop)), expected);
+            assert_eq!(max_span_bytes(true, 4 * 1024 * 1024, Some(iop)), expected);
+            assert_eq!(max_span_bytes(true, 128 * 1024 * 1024, Some(iop)), expected);
+        }
+        assert_eq!(
+            max_span_bytes(false, default_chunk, Some(max_iop)),
+            default_chunk
+        );
+        assert_eq!(
+            max_span_bytes(false, 4 * 1024 * 1024, Some(max_iop)),
+            4 * 1024 * 1024
+        );
+
+        // 12 MiB span fits under the 16 MiB hard cap; 32 MiB does not.
+        let schema = make_flat_schema(1);
+        let twelve_mib = 12 * 1024 * 1024u64;
+        let cols_12 = vec![make_col(0, vec![make_page(100, &[(0, twelve_mib)])])];
+        let idx_12 = SingleGetIndex::try_build(&schema, &cols_12, &[0], 100).unwrap();
+        let max_span = max_span_bytes(true, default_chunk, Some(max_iop));
+        assert_eq!(
+            idx_12.plan_span(0..100, max_span, 64 * 1024),
+            Some(0..twelve_mib)
+        );
+        let thirty_two = 32 * 1024 * 1024u64;
+        let cols_32 = vec![make_col(0, vec![make_page(100, &[(0, thirty_two)])])];
+        let idx_32 = SingleGetIndex::try_build(&schema, &cols_32, &[0], 100).unwrap();
+        assert_eq!(idx_32.plan_span(0..100, max_span, 64 * 1024), None);
     }
 }

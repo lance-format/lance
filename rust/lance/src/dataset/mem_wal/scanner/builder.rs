@@ -7,11 +7,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
-use arrow_array::cast::AsArray;
-use arrow_array::types::Float32Type;
 use arrow_array::{Array, FixedSizeListArray, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::logical_expr::Operator;
 use datafusion::physical_plan::limit::GlobalLimitExec;
@@ -29,10 +26,10 @@ use super::collector::{InMemoryMemTableRef, InMemoryMemTables, LsmDataSourceColl
 use super::data_source::{FreshTierWatermark, ShardSnapshot};
 use super::planner::{LsmScanPlanner, sort_top_k};
 use super::point_lookup::LsmPointLookupPlanner;
-use super::projection::validate_projection_names;
+use super::projection::{SystemColumns, validate_projection_names};
 use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
-use super::{SearchQuery, SearchState, validate_nearest_query};
+use super::{SearchQuery, SearchState, unload_blob_v2_schema, validate_nearest_query};
 use crate::dataset::Dataset;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
@@ -40,7 +37,7 @@ use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
 use crate::dataset::utils::to_logical_stream;
 use crate::session::Session;
-use lance_io::object_store::ObjectStoreParams;
+use lance_io::storage::StorageParams;
 
 /// Vector (KNN) search state, set by [`LsmScanner::nearest`] and friends. Mirrors
 /// the subset of `lance::dataset::scanner::Query` the LSM vector planner honors.
@@ -115,14 +112,14 @@ enum BaseSource {
     PathOnly(String),
 }
 
-/// The fixed-size-list dimension of `column` in `schema`. Errors if the column
+/// The fixed-size-list element type and dimension of `column` in `schema`. Errors if the column
 /// is missing or is not a fixed-size-list vector column.
-fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
+fn vector_shape<'a>(schema: &'a arrow_schema::Schema, column: &str) -> Result<(&'a DataType, i32)> {
     let field = schema
         .field_with_name(column)
         .map_err(|_| Error::invalid_input(format!("vector column '{}' not found", column)))?;
     match field.data_type() {
-        DataType::FixedSizeList(_, dim) => Ok(*dim),
+        DataType::FixedSizeList(item, dim) => Ok((item.data_type(), *dim)),
         other => Err(Error::invalid_input(format!(
             "column '{}' is not a fixed-size-list vector (got {:?})",
             column, other
@@ -130,10 +127,11 @@ fn vector_dim(schema: &arrow_schema::Schema, column: &str) -> Result<i32> {
     }
 }
 
-/// Wrap a flat `Float32` query vector into a single-row `FixedSizeListArray` of
+/// Wrap a flat Float32 or compatible Float16 query vector into a single-row `FixedSizeListArray` of
 /// `dim`, as the vector planner expects. A pre-built single-row FSL passes
 /// through unchanged. The query length must match the column dimension.
-fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
+fn key_to_fsl(key: &dyn Array, dim: i32, element: &DataType) -> Result<FixedSizeListArray> {
+    super::validate_query_non_null(key)?;
     if let Some(fsl) = key.as_any().downcast_ref::<FixedSizeListArray>() {
         // The LSM cross-source merge assumes a single query vector; a multi-row
         // FSL would otherwise flow through and silently produce wrong results.
@@ -152,21 +150,28 @@ fn key_to_fsl(key: &dyn Array, dim: i32) -> Result<FixedSizeListArray> {
         }
         return Ok(fsl.clone());
     }
-    let values = key
-        .as_primitive_opt::<Float32Type>()
-        .ok_or_else(|| Error::invalid_input("query vector must be Float32".to_string()))?;
-    if values.len() != dim as usize {
+    if !(key.data_type() == &DataType::Float32
+        || (element == &DataType::Float16 && key.data_type() == &DataType::Float16))
+    {
+        return Err(Error::invalid_input(if element == &DataType::Float16 {
+            "query vector must be Float16 or Float32"
+        } else {
+            "query vector must be Float32"
+        }));
+    }
+    if key.len() != dim as usize {
         return Err(Error::invalid_input(format!(
             "query vector dimension {} does not match column dimension {}",
-            values.len(),
+            key.len(),
             dim
         )));
     }
-    let mut builder =
-        FixedSizeListBuilder::with_capacity(Float32Builder::with_capacity(dim as usize), dim, 1);
-    builder.values().append_slice(values.values());
-    builder.append(true);
-    Ok(builder.finish())
+    Ok(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", key.data_type().clone(), true)),
+        dim,
+        key.slice(0, key.len()),
+        None,
+    )?)
 }
 
 /// Scanner for LSM tree data spanning base table, SSTables, and active MemTable.
@@ -228,8 +233,7 @@ pub struct LsmScanner {
     search: SearchState<LsmVectorQuery, FullTextSearchQuery>,
 
     // Internal columns
-    with_row_address: bool,
-    with_memtable_gen: bool,
+    system_columns: SystemColumns,
 
     // Primary key columns (required for deduplication)
     pk_columns: Vec<String>,
@@ -240,7 +244,7 @@ pub struct LsmScanner {
     bounded_count_caller: Option<watch::Receiver<()>>,
     /// Store params for opening SSTables, reusing the base dataset's
     /// store. Defaults to the base table's params.
-    store_params: Option<ObjectStoreParams>,
+    store_params: Option<StorageParams>,
     /// Cache of opened SSTable datasets. When set, repeated
     /// queries against the same generation skip the manifest read entirely.
     sstable_cache: Option<Arc<dyn DatasetCache>>,
@@ -267,19 +271,17 @@ impl LsmScanner {
         pk_columns: Vec<String>,
     ) -> Self {
         let lance_schema = base_table.schema();
-        let arrow_schema: arrow_schema::Schema = lance_schema.into();
+        let arrow_schema = unload_blob_v2_schema(&arrow_schema::Schema::from(lance_schema));
+        let identity_schema = Arc::new(unload_blob_v2_schema(
+            &crate::dataset::mem_wal::arrow_schema_with_field_ids(lance_schema),
+        ));
         // Default the session to the base table's so the common path reuses
         // the shared index / metadata caches without extra wiring. An
         // explicit `with_session` still overrides this.
         let session = Some(base_table.session());
-        // The scanner only ever opens SSTables with these — the base
-        // table is already open and handed in — so they must not carry a
-        // path-bound store binding.
         let store_params = base_table.store_params().map(derived_store_params);
         Self {
-            identity_schema: Arc::new(crate::dataset::mem_wal::arrow_schema_with_field_ids(
-                base_table.schema(),
-            )),
+            identity_schema,
             base: BaseSource::Table(base_table),
             schema: Arc::new(arrow_schema),
             shard_snapshots,
@@ -292,8 +294,7 @@ impl LsmScanner {
             offset: None,
             ordering: None,
             search: SearchState::new(),
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             pk_columns,
             session,
             bounded_count_caller: None,
@@ -354,6 +355,7 @@ impl LsmScanner {
         shard_snapshots: Vec<ShardSnapshot>,
         pk_columns: Vec<String>,
     ) -> Self {
+        let schema = Arc::new(unload_blob_v2_schema(&schema));
         Self {
             // Name matching until the caller supplies ids, as it was before
             // ids existed. See [`Self::with_identity_schema`].
@@ -370,8 +372,7 @@ impl LsmScanner {
             offset: None,
             ordering: None,
             search: SearchState::new(),
-            with_row_address: false,
-            with_memtable_gen: false,
+            system_columns: SystemColumns::default(),
             pk_columns,
             session: None,
             bounded_count_caller: None,
@@ -407,7 +408,7 @@ impl LsmScanner {
     ///
     /// Set for you by [`Self::new`], which has the dataset to read them from.
     pub fn with_identity_schema(mut self, identity_schema: SchemaRef) -> Self {
-        self.identity_schema = identity_schema;
+        self.identity_schema = Arc::new(unload_blob_v2_schema(&identity_schema));
         self
     }
 
@@ -468,11 +469,8 @@ impl LsmScanner {
     /// Set the store params used to open SSTables. Defaults to the
     /// base table's; set explicitly on a fresh-tier-only scanner (no base table).
     ///
-    /// Pass the params the *base* was opened with. As in [`Self::new`], they are
-    /// adapted for generation URIs: a path-bound `object_store` binding would
-    /// redirect every generation open at the base table itself, so it is dropped
-    /// while storage options, wrapper, and credentials carry over.
-    pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
+    /// Generation URIs inherit storage options, wrappers, and credentials.
+    pub fn with_store_params(mut self, store_params: StorageParams) -> Self {
         self.store_params = Some(derived_store_params(&store_params));
         self
     }
@@ -507,8 +505,8 @@ impl LsmScanner {
 
     /// Bound candidate fetches from sources shadowed by newer generations.
     /// A finite multiple may underfill the requested limit after stale hits are
-    /// removed. By default FTS limits live hits; vector search uses a multiple
-    /// of 1.0. Values below 1.0 are rejected when the plan is created.
+    /// removed. By default searches refill live hits when stale candidates
+    /// exhaust a source's budget. Values below 1.0 are rejected when planning.
     pub fn with_overfetch_factor(mut self, factor: f64) -> Self {
         self.overfetch_factor = Some(factor);
         self
@@ -524,6 +522,8 @@ impl LsmScanner {
     }
 
     /// Set filter expression using SQL-like syntax.
+    ///
+    /// Column names resolve as described in [`super::parse_filter_expr`].
     ///
     /// The filter is pushed down to each data source when possible.
     pub fn filter(mut self, filter_expr: &str) -> Result<Self> {
@@ -588,11 +588,35 @@ impl LsmScanner {
     /// Find the `k` nearest neighbors of `key` in `column`. Routes `create_plan`
     /// through the LSM vector planner (base ∪ SSTables ∪ in-memory). Mirrors
     /// [`crate::dataset::scanner::Scanner::nearest`]; the LSM path supports a
-    /// single Float32 query vector. When combined with an offset, the LSM path
+    /// single Float32 query vector, or a Float16 query for a Float16 column.
+    /// When combined with an offset, the LSM path
     /// fetches `k + offset` per source before applying the final page. Tune with
     /// [`Self::nprobes`], [`Self::minimum_nprobes`], [`Self::maximum_nprobes`],
     /// [`Self::refine`], and [`Self::distance_metric`].
     pub fn nearest(mut self, column: &str, key: &dyn Array, k: usize) -> Result<Self> {
+        self.set_nearest(column, key, k, None)?;
+        Ok(self)
+    }
+
+    /// Configure a vector search as in [`Self::nearest`] while retaining the
+    /// scanner if the query arguments are invalid. An absent metric uses L2.
+    ///
+    /// ```
+    /// use arrow_array::Float32Array;
+    /// use lance::dataset::mem_wal::LsmScanner;
+    ///
+    /// fn configure_search(scanner: &mut LsmScanner) -> lance::Result<()> {
+    ///     let query = Float32Array::from(vec![0.0, 1.0]);
+    ///     scanner.set_nearest("vector", &query, 10, None)
+    /// }
+    /// ```
+    pub fn set_nearest(
+        &mut self,
+        column: &str,
+        key: &dyn Array,
+        k: usize,
+        metric_type: Option<DistanceType>,
+    ) -> Result<()> {
         validate_nearest_query(key, k)?;
         self.search.set_vector(LsmVectorQuery {
             column: column.to_string(),
@@ -600,9 +624,9 @@ impl LsmScanner {
             k,
             probe_bounds: ProbeBounds::default(),
             refine_factor: None,
-            metric_type: None,
+            metric_type,
         });
-        Ok(self)
+        Ok(())
     }
 
     /// Search exactly `nprobes` IVF partitions on indexed arms by setting both
@@ -657,9 +681,10 @@ impl LsmScanner {
 
     /// Include `_rowaddr` column in output.
     ///
-    /// The row address is used for ordering within a generation.
+    /// Base rows carry their physical address in the scanned version.
+    /// Rows from SSTables and in-memory generations have no base address.
     pub fn with_row_address(mut self) -> Self {
-        self.with_row_address = true;
+        self.system_columns.row_address = true;
         self
     }
 
@@ -669,7 +694,7 @@ impl LsmScanner {
     /// - 0: Base table
     /// - 1, 2, ...: MemTable generations (higher = newer)
     pub fn with_memtable_gen(mut self) -> Self {
-        self.with_memtable_gen = true;
+        self.system_columns.memtable_gen = true;
         self
     }
 
@@ -728,8 +753,8 @@ impl LsmScanner {
     /// planner. Honors the builder filter as a prefilter.
     async fn plan_vector(&self, nearest: &LsmVectorQuery) -> Result<Arc<dyn ExecutionPlan>> {
         let base_schema = self.schema();
-        let dim = vector_dim(base_schema.as_ref(), &nearest.column)?;
-        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim)?;
+        let (element, dim) = vector_shape(base_schema.as_ref(), &nearest.column)?;
+        let query_fsl = key_to_fsl(nearest.key.as_ref(), dim, element)?;
         let distance_type = nearest.metric_type.unwrap_or(DistanceType::L2);
 
         let collector = self.build_collector();
@@ -742,6 +767,7 @@ impl LsmScanner {
         )
         .with_identity_schema(Arc::clone(&self.identity_schema))
         .with_filter(self.filter.clone())
+        .with_system_columns(self.system_columns)
         .with_refine_factor(nearest.refine_factor);
         if let BaseSource::Table(dataset) = &self.base {
             planner = planner.with_dataset(dataset.clone());
@@ -762,7 +788,6 @@ impl LsmScanner {
         // rows after `apply_limit_offset` skips the first `offset` (mirrors the
         // FTS arm, which folds `offset` into its `k`).
         let per_source_k = nearest.k.saturating_add(self.offset.unwrap_or(0));
-        let overfetch_factor = self.overfetch_factor.unwrap_or(1.0);
         let plan = planner
             .plan_search_with_probe_bounds(
                 &query_fsl,
@@ -770,7 +795,7 @@ impl LsmScanner {
                 nearest.probe_bounds,
                 self.projection.as_deref(),
                 false,
-                overfetch_factor,
+                self.overfetch_factor,
             )
             .await?;
         Ok(self.apply_limit_offset(plan))
@@ -807,7 +832,7 @@ impl LsmScanner {
             super::LsmFtsSearchPlanner::new(collector, self.pk_columns.clone(), base_schema)
                 .with_identity_schema(Arc::clone(&self.identity_schema))
                 .with_filter(self.filter.clone())
-                .with_system_columns(self.with_row_address, self.with_memtable_gen);
+                .with_system_columns(self.system_columns);
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }
@@ -854,8 +879,8 @@ impl LsmScanner {
         if !is_prefix_count
             && self.pk_columns.len() == 1
             && self.offset.is_none()
-            && !self.with_memtable_gen
-            && !self.with_row_address
+            && !self.system_columns.memtable_gen
+            && !self.system_columns.row_address
             && !self.projection_has_system_columns()
             && let Some(filter) = &self.filter
             && let Ok(pk_field) = base_schema.field_with_name(&self.pk_columns[0])
@@ -925,8 +950,8 @@ impl LsmScanner {
                 self.limit,
                 self.offset,
                 ordering,
-                self.with_memtable_gen,
-                self.with_row_address,
+                self.system_columns.memtable_gen,
+                self.system_columns.row_address,
             )
             .await
     }
@@ -1075,38 +1100,9 @@ impl LsmScanner {
             .map_err(|e| Error::invalid_input(e.to_string()))?;
         // One key per row, in the index key space (typed value, or encoded
         // `Binary` tuple for a composite PK).
-        let keys: Vec<ScalarValue> = (0..pks.num_rows())
-            .map(|row| {
-                let values: Vec<ScalarValue> = pk_indices
-                    .iter()
-                    .map(|&col| ScalarValue::try_from_array(pks.column(col), row))
-                    .collect::<std::result::Result<_, _>>()
-                    .map_err(|e| Error::invalid_input(e.to_string()))?;
-                super::block_list::on_disk_pk_key(&values)
-            })
-            .collect::<Result<_>>()?;
+        let keys = super::block_list::on_disk_pk_keys(pks, &pk_indices)?;
 
-        // A row is contained if any generation contains its key. Probe each
-        // generation once (batched), narrowing to still-unfound rows.
-        let mut contained = vec![false; keys.len()];
-        let mut live: Vec<usize> = (0..keys.len()).collect();
-        for membership in &memberships {
-            if live.is_empty() {
-                break;
-            }
-            let live_keys: Vec<ScalarValue> = live.iter().map(|&i| keys[i].clone()).collect();
-            let mask = membership.contains_keys(&live_keys).await?;
-            let mut next_live = Vec::with_capacity(live.len());
-            for (pos, &row) in live.iter().enumerate() {
-                if mask[pos] {
-                    contained[row] = true;
-                } else {
-                    next_live.push(row);
-                }
-            }
-            live = next_live;
-        }
-        Ok(contained)
+        super::exec::probe_blocked_keys(&keys, &memberships).await
     }
 
     fn strict_count_session(&self) -> Result<Option<(&Session, &watch::Receiver<()>)>> {
@@ -1196,13 +1192,22 @@ impl std::fmt::Debug for LsmScanner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int32Array, ListArray, StringArray, StructArray, UInt32Array};
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Int64Type;
+    use arrow_array::{
+        Int32Array, Int64Array, ListArray, RecordBatchIterator, StringArray, StructArray,
+        UInt32Array,
+    };
     use arrow_buffer::{OffsetBuffer, ScalarBuffer};
-    use arrow_schema::{Field, Fields};
+    use arrow_schema::{Field, Fields, Schema};
+    use datafusion::common::Column;
+    use lance_datafusion::planner::Planner;
     use lance_index::scalar::inverted::{DOC_INDEX_COL, DocumentGranularity, InvertedIndexParams};
 
     use crate::dataset::mem_wal::index::IndexStore;
     use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
+    use crate::dataset::mem_wal::scanner::{parse_filter_expr, write_pk_sidecar};
+    use crate::dataset::mem_wal::util::sstable_uri;
 
     #[test]
     fn test_lsm_scanner_builder() {
@@ -1558,9 +1563,9 @@ mod tests {
         let scanner = LsmScanner::new(base.clone(), vec![], vec!["id".to_string()])
             .project(&["vector"])
             .unwrap();
-        let _ = base.table_state.object_store.io_stats_incremental(); // reset
+        let _ = base.table_state.storage.io_stats_incremental(); // reset
         let count = scanner.count_rows().await.unwrap();
-        let stats = base.table_state.object_store.io_stats_incremental();
+        let stats = base.table_state.storage.io_stats_incremental();
 
         assert_eq!(count, ROWS as u64, "count must match the base row count");
         assert!(
@@ -1638,6 +1643,287 @@ mod tests {
             .limit(Some(5), None)
             .unwrap();
         assert_eq!(limited.count_rows().await.unwrap(), 5);
+    }
+
+    /// The one place a scanner reads its rows from.
+    #[derive(Clone, Copy)]
+    enum Tier {
+        Base,
+        SsTable,
+        MemTable,
+    }
+
+    /// Rows that hold 1, 2, 3 in `key` and 10, 20, 30 in `value`.
+    fn batch_with_names(key: &str, value: &str) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(key, DataType::Int64, false),
+            Field::new(value, DataType::Int64, true),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// A scanner over [`batch_with_names`], stored in `tier` with `key` as the
+    /// primary key. The directory must outlive the scanner.
+    async fn scanner_with_names(
+        tier: Tier,
+        key: &str,
+        value: &str,
+    ) -> (tempfile::TempDir, LsmScanner) {
+        let batch = batch_with_names(key, value);
+        let schema = batch.schema();
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], schema.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let pk_columns = vec![key.to_string()];
+        let scanner = match tier {
+            Tier::Base => {
+                let base = Dataset::write(reader, uri, None).await.unwrap();
+                LsmScanner::new(Arc::new(base), vec![], pk_columns)
+            }
+            Tier::SsTable => {
+                let path = sstable_uri(uri, "names", &shard, "gen_1");
+                Dataset::write(reader, &path, None).await.unwrap();
+                write_pk_sidecar(&path, &[batch], &[key]).await.unwrap();
+                let snapshot = ShardSnapshot::new(shard)
+                    .with_current_generation(2)
+                    .with_sstable(1, "gen_1".to_string());
+                LsmScanner::without_base_table(schema, uri, vec![snapshot], pk_columns)
+                    .with_mem_wal_dir_id("names")
+            }
+            Tier::MemTable => {
+                let store = BatchStore::with_capacity(8);
+                let mut index = IndexStore::new();
+                index.enable_pk_index(&[(key.to_string(), 0)]);
+                let (position, offset, _) = store.append(batch.clone()).unwrap();
+                index
+                    .insert_with_batch_position(&batch, offset, Some(position))
+                    .unwrap();
+                let active = InMemoryMemTableRef {
+                    batch_store: Arc::new(store),
+                    index_store: Arc::new(index),
+                    schema: schema.clone(),
+                    generation: 1,
+                };
+                LsmScanner::without_base_table(schema, uri, vec![], pk_columns)
+                    .with_active_memtable(shard, active)
+            }
+        };
+        (dir, scanner)
+    }
+
+    async fn sorted_keys(scanner: &LsmScanner, key: &str) -> Vec<i64> {
+        let batch = scanner.try_into_batch().await.unwrap();
+        let mut keys = batch[key].as_primitive::<Int64Type>().values().to_vec();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// `=` and `IN` on the key take the point lookup, which builds its own
+    /// filter on the key column for each table it reads. A memtable's key index
+    /// answers without one, unless the literal has another type than the key.
+    #[rstest::rstest]
+    #[case::equals(r#""UserId" = 2"#, &[2])]
+    #[case::in_list(r#""UserId" IN (1, 3, 9)"#, &[1, 3])]
+    #[case::other_literal_type(r#""UserId" = 2.0"#, &[2])]
+    #[case::unquoted_equals("UserId = 2", &[2])]
+    #[case::unquoted_in_list("USERID IN (1, 3, 9)", &[1, 3])]
+    #[tokio::test]
+    async fn filter_on_mixed_case_key_returns_rows(
+        #[values(Tier::Base, Tier::SsTable, Tier::MemTable)] tier: Tier,
+        #[case] filter: &str,
+        #[case] expected: &[i64],
+    ) {
+        let (_dir, scanner) = scanner_with_names(tier, "UserId", "value").await;
+        let scanner = scanner.filter(filter).unwrap();
+        assert_eq!(sorted_keys(&scanner, "UserId").await, expected);
+    }
+
+    #[rstest::rstest]
+    #[case::equals(r#""UserId" = 2"#, 1)]
+    #[case::in_list(r#""UserId" IN (1, 3, 9)"#, 2)]
+    #[tokio::test]
+    async fn count_rows_with_mixed_case_key_filter(
+        #[values(Tier::Base, Tier::SsTable)] tier: Tier,
+        #[case] filter: &str,
+        #[case] expected: u64,
+    ) {
+        let (_dir, scanner) = scanner_with_names(tier, "UserId", "value").await;
+        let scanner = scanner.filter(filter).unwrap();
+        assert_eq!(scanner.count_rows().await.unwrap(), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::exact("MyVal", "MyVal = 20")]
+    #[case::other_case("MyVal", "MYVAL = 20")]
+    #[case::sql_keyword("User", "User = 20")]
+    #[case::sql_keyword_other_case("User", "USER = 20")]
+    #[tokio::test]
+    async fn unquoted_filter_on_mixed_case_column(
+        #[values(Tier::Base, Tier::SsTable, Tier::MemTable)] tier: Tier,
+        #[case] column: &str,
+        #[case] filter: &str,
+    ) {
+        let (_dir, scanner) = scanner_with_names(tier, "id", column).await;
+        let scanner = scanner.filter(filter).unwrap();
+        assert_eq!(sorted_keys(&scanner, "id").await, [2]);
+        assert_eq!(scanner.count_rows().await.unwrap(), 1);
+    }
+
+    /// These filters already worked while unquoted mixed-case names failed.
+    #[rstest::rstest]
+    #[case::other_case_key("id", "value", "ID = 2")]
+    #[case::other_case_column("id", "value", "VALUE = 20")]
+    #[case::quoted_column("id", "MyVal", r#""MyVal" = 20"#)]
+    #[case::backtick_column("id", "MyVal", "`MyVal` = 20")]
+    #[case::quoted_key_range("UserId", "value", r#""UserId" >= 2 AND "UserId" <= 2"#)]
+    #[tokio::test]
+    async fn filter_accepts_other_case_and_quoted_names(
+        #[values(Tier::Base, Tier::SsTable, Tier::MemTable)] tier: Tier,
+        #[case] key: &str,
+        #[case] value: &str,
+        #[case] filter: &str,
+    ) {
+        let (_dir, scanner) = scanner_with_names(tier, key, value).await;
+        let scanner = scanner.filter(filter).unwrap();
+        assert_eq!(sorted_keys(&scanner, key).await, [2]);
+    }
+
+    /// Of `userid` and `UserId`, an unquoted `UserId` reads the exact match.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn unquoted_filter_prefers_exact_name(
+        #[values(Tier::Base, Tier::SsTable, Tier::MemTable)] tier: Tier,
+    ) {
+        let (_dir, scanner) = scanner_with_names(tier, "userid", "UserId").await;
+        let scanner = scanner.filter("UserId = 20").unwrap();
+        assert_eq!(sorted_keys(&scanner, "userid").await, [2]);
+    }
+
+    /// A dataset scan gives the filter of `unquoted_filter_prefers_exact_name`
+    /// the same answer.
+    #[tokio::test]
+    async fn dataset_scan_prefers_exact_name() {
+        let batch = batch_with_names("userid", "UserId");
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+        let mut scan = dataset.scan();
+        scan.filter("UserId = 20").unwrap();
+        let rows = scan.try_into_batch().await.unwrap();
+        assert_eq!(rows["userid"].as_primitive::<Int64Type>().values(), &[2]);
+    }
+
+    fn names_differing_by_case() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("UserId", DataType::Int64, true),
+            Field::new("userid", DataType::Int64, true),
+            Field::new("User", DataType::Int64, true),
+            Field::new("user", DataType::Int64, true),
+        ]))
+    }
+
+    #[rstest::rstest]
+    #[case::exact_mixed("UserId = 1", "UserId")]
+    #[case::exact_lower("userid = 1", "userid")]
+    #[case::first_ignoring_case("USERID = 1", "UserId")]
+    #[case::sql_keyword("User = 1", "User")]
+    #[case::sql_keyword_lower("user = 1", "user")]
+    fn unquoted_filter_names_resolve_as_in_a_dataset_scan(
+        #[case] filter: &str,
+        #[case] column: &str,
+    ) {
+        let schema = names_differing_by_case();
+        let column = Column::from_name(column);
+        let expected = HashSet::from([&column]);
+        let dataset_filter = Planner::new(schema.clone()).parse_filter(filter).unwrap();
+        assert_eq!(dataset_filter.column_refs(), expected);
+        let filter = parse_filter_expr(&schema, filter).unwrap();
+        assert_eq!(filter.column_refs(), expected);
+    }
+
+    #[test]
+    fn quoted_filter_names_match_exactly() {
+        let schema = names_differing_by_case();
+        for name in ["UserId", "userid"] {
+            let column = Column::from_name(name);
+            for filter in [format!("\"{name}\" = 1"), format!("`{name}` = 1")] {
+                let filter = parse_filter_expr(&schema, &filter).unwrap();
+                assert_eq!(filter.column_refs(), HashSet::from([&column]));
+            }
+        }
+        assert!(parse_filter_expr(&schema, r#""USERID" = 1"#).is_err());
+    }
+
+    #[test]
+    fn unquoted_current_date_stays_a_function() {
+        let schema = Schema::new(vec![Field::new("Current_Date", DataType::Date32, true)]);
+        let filter = parse_filter_expr(&schema, "Current_Date IS NULL").unwrap();
+        assert!(filter.column_refs().is_empty());
+    }
+
+    /// `X` and `T` match names the subquery defines, ignoring case.
+    #[rstest::rstest]
+    #[case::column("id IN (SELECT x FROM (VALUES (1), (2)) AS t(x))")]
+    #[case::qualified_column("id IN (SELECT t.x FROM (VALUES (1), (2)) AS t(x))")]
+    fn subquery_names_do_not_resolve_to_filter_columns(#[case] filter: &str) {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("X", DataType::Int64, true),
+            Field::new("T", DataType::Int64, true),
+        ]);
+        let Expr::InSubquery(filter) = parse_filter_expr(&schema, filter).unwrap() else {
+            panic!("expected an IN subquery");
+        };
+        assert!(filter.subquery.outer_ref_columns.is_empty());
+    }
+
+    /// `Score` and `Tags` share their names, ignoring case, with children of
+    /// both structs, so a path step resolved as a column would not be found.
+    fn struct_filter_schema() -> SchemaRef {
+        let item = Arc::new(Field::new("item", DataType::Int64, true));
+        let children = Fields::from(vec![
+            Field::new("score", DataType::Int64, true),
+            Field::new("tags", DataType::List(item), true),
+        ]);
+        Arc::new(Schema::new(vec![
+            Field::new("info", DataType::Struct(children.clone()), true),
+            Field::new("Meta", DataType::Struct(children), true),
+            Field::new("Score", DataType::Int64, true),
+            Field::new("Tags", DataType::Int64, true),
+        ]))
+    }
+
+    #[rstest::rstest]
+    #[case::path("info.score = 5", r#""info"."score" = 5"#)]
+    #[case::other_case_path("INFO.SCORE = 5", r#""info"."score" = 5"#)]
+    #[case::path_then_index("info.tags[1] = 5", r#""info"."tags"[1] = 5"#)]
+    #[case::other_case_path_then_index("INFO.TAGS[1] = 5", r#""info"."tags"[1] = 5"#)]
+    #[case::subscript("info['score'] = 5", r#""info"['score'] = 5"#)]
+    fn unquoted_struct_paths_ignore_case(#[case] filter: &str, #[case] quoted: &str) {
+        let schema = struct_filter_schema();
+        assert_eq!(
+            parse_filter_expr(&schema, filter).unwrap(),
+            parse_filter_expr(&schema, quoted).unwrap()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::path("Meta.score = 5", r#""Meta"."score" = 5"#)]
+    #[case::path_then_index("Meta.tags[1] = 5", r#""Meta"."tags"[1] = 5"#)]
+    #[case::subscript("Meta['score'] = 5", r#""Meta"['score'] = 5"#)]
+    fn unquoted_mixed_case_struct_paths_resolve(#[case] filter: &str, #[case] quoted: &str) {
+        let schema = struct_filter_schema();
+        assert_eq!(
+            parse_filter_expr(&schema, filter).unwrap(),
+            parse_filter_expr(&schema, quoted).unwrap()
+        );
     }
 
     #[tokio::test]

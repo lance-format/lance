@@ -18,19 +18,25 @@
 //! Python scanner configuration and search filter bindings.
 
 use std::collections::HashMap;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 
 use arrow::compute::take;
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::*;
 use arrow_array::cast::AsArray;
-use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
+use arrow_array::{
+    RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array, make_array,
+};
 use arrow_data::ArrayData;
 use arrow_schema::ArrowError;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
+use lance::dataset::builder::DatasetBuilder;
 use lance::dataset::scanner::{
-    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, QueryFilter,
-    RowAddrTreeMap, SplitOptions,
+    AggregateSplitPlan, ColumnOrdering, ExecutionSummaryCounts, FragmentSlice, IndexSplitPolicy,
+    LateMaterialization, MetadataExecutionError, MetadataRequest, PageRequest, PaginationError,
+    PartialScanOptions, QueryFilter, QueryMetadata, RowAddrTreeMap, SplitOptions, TrackTotalHits,
+    scan_partial_state_with_options,
 };
 use lance_arrow::RecordBatchExt;
 use lance_index::scalar::FullTextSearchQuery;
@@ -43,9 +49,9 @@ use lance_index::scalar::inverted::query::{
 use lance_index::vector::{
     ApproxMode, DEFAULT_QUERY_PARALLELISM, ProbeParams, Query as VectorQuery, RqGraphScoring,
 };
-use lance_io::stream::reader_to_stream;
+use lance_io::stream::{RecordBatchStream, reader_to_stream};
 use lance_linalg::distance::MetricType;
-use pyo3::exceptions::{PyKeyError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass;
 use pyo3::types::{PyBytes, PyDict};
@@ -55,13 +61,46 @@ use tokio::sync::oneshot;
 
 use ::lance::dataset::scanner::Scanner as LanceScanner;
 
+use crate::dataset::Dataset;
 use crate::error::PythonErrorExt;
 use crate::reader::LanceReader;
 use crate::rt;
 use crate::schema::logical_arrow_schema;
+use crate::session::Session;
 use crate::utils::PyLance;
 
 import_exception!(pyarrow, ArrowInvalid);
+
+type PyBatchReader = PyArrowType<Box<dyn RecordBatchReader + Send>>;
+
+fn read_with_metadata(
+    py: Python<'_>,
+    scanner: Arc<LanceScanner>,
+    request: MetadataRequest,
+) -> PyResult<(PyBatchReader, QueryMetadata)> {
+    let (schema, batches, metadata) = rt().spawn(Some(py), async move {
+        let mut result = scanner
+            .try_into_stream_with_metadata(request)
+            .await
+            .or_else(|error| match error {
+                MetadataExecutionError::Execution(error) => Err(error).infer_error(),
+                MetadataExecutionError::UnsupportedMetadata(_)
+                | MetadataExecutionError::Pagination(PaginationError::Unsupported { .. }) => {
+                    Err(PyNotImplementedError::new_err(error.to_string()))
+                }
+                _ => Err(PyValueError::new_err(error.to_string())),
+            })?;
+        let schema = result.schema();
+        let batches: Vec<RecordBatch> = result.by_ref().try_collect().await.infer_error()?;
+        let metadata = result
+            .metadata()
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?
+            .clone();
+        Ok::<_, PyErr>((schema, batches, metadata))
+    })??;
+    let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+    Ok((PyArrowType(Box::new(reader)), metadata))
+}
 
 pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice> {
     slices
@@ -72,6 +111,28 @@ pub(crate) fn fragment_slices(slices: Vec<(u32, u64, u64)>) -> Vec<FragmentSlice
             row_count,
         })
         .collect()
+}
+
+fn index_split_policy(
+    indexed_max_fragments: Option<u64>,
+    unindexed_max_fragments: Option<u64>,
+    unindexed_max_rows: Option<u64>,
+    unindexed_max_bytes: Option<u64>,
+) -> IndexSplitPolicy {
+    let mut policy = IndexSplitPolicy::default();
+    if let Some(limit) = indexed_max_fragments {
+        policy = policy.with_indexed_max_fragments(limit);
+    }
+    if let Some(limit) = unindexed_max_fragments {
+        policy = policy.with_unindexed_max_fragments(limit);
+    }
+    if let Some(limit) = unindexed_max_rows {
+        policy = policy.with_unindexed_max_rows(limit);
+    }
+    if let Some(limit) = unindexed_max_bytes {
+        policy = policy.with_unindexed_max_bytes(limit);
+    }
+    policy
 }
 
 fn split_tuples(splits: &[Vec<FragmentSlice>]) -> Vec<Vec<(u32, u64, u64)>> {
@@ -304,40 +365,69 @@ impl Scanner {
     }
 
     /// Plan splits as `(fragment_id, row_offset, row_count)` slices.
-    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    #[pyo3(signature = (
+        max_rows=None, max_bytes=None, *,
+        indexed_max_fragments=None, unindexed_max_fragments=None,
+        unindexed_max_rows=None, unindexed_max_bytes=None,
+    ))]
     fn plan_splits(
         self_: PyRef<'_, Self>,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        indexed_max_fragments: Option<u64>,
+        unindexed_max_fragments: Option<u64>,
+        unindexed_max_rows: Option<u64>,
+        unindexed_max_bytes: Option<u64>,
     ) -> PyResult<Vec<Vec<(u32, u64, u64)>>> {
         let scanner = self_.scanner.clone();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
+        let policy = index_split_policy(
+            indexed_max_fragments,
+            unindexed_max_fragments,
+            unindexed_max_rows,
+            unindexed_max_bytes,
+        );
         let splits = rt()
             .spawn(Some(self_.py()), async move {
-                scanner.plan_splits(&options).await
+                scanner.plan_splits_by_index(&options, &policy).await
             })?
             .infer_error()?;
         Ok(split_tuples(&splits))
     }
 
-    #[pyo3(signature = (max_rows=None, max_bytes=None))]
+    #[pyo3(signature = (
+        max_rows=None, max_bytes=None, *,
+        indexed_max_fragments=None, unindexed_max_fragments=None,
+        unindexed_max_rows=None, unindexed_max_bytes=None,
+    ))]
     fn plan_aggregate_splits(
-        &self,
-        py: Python<'_>,
+        self_: PyRef<'_, Self>,
         max_rows: Option<u64>,
         max_bytes: Option<u64>,
+        indexed_max_fragments: Option<u64>,
+        unindexed_max_fragments: Option<u64>,
+        unindexed_max_rows: Option<u64>,
+        unindexed_max_bytes: Option<u64>,
     ) -> PyResult<PyAggregateSplitPlan> {
-        let scanner = self.scanner.clone();
+        let scanner = self_.scanner.clone();
         let options = SplitOptions {
             max_rows,
             max_bytes,
         };
+        let policy = index_split_policy(
+            indexed_max_fragments,
+            unindexed_max_fragments,
+            unindexed_max_rows,
+            unindexed_max_bytes,
+        );
         let plan = rt()
-            .spawn(Some(py), async move {
-                scanner.plan_aggregate_splits(&options).await
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .plan_aggregate_splits_by_index(&options, &policy)
+                    .await
             })?
             .infer_error()?;
         Ok(PyAggregateSplitPlan {
@@ -359,6 +449,75 @@ impl Scanner {
                     .map(LanceReader::from_stream)
             })?
             .infer_error()?;
+        Ok(PyArrowType(Box::new(reader)))
+    }
+
+    #[pyo3(signature = (page_size, page_token=None))]
+    fn _read_page(
+        &self,
+        py: Python<'_>,
+        page_size: usize,
+        page_token: Option<String>,
+    ) -> PyResult<(PyBatchReader, Option<String>)> {
+        let page_size = NonZeroUsize::new(page_size)
+            .ok_or_else(|| PyValueError::new_err("page_size must be positive"))?;
+        let mut request = PageRequest::new(page_size);
+        if let Some(token) = page_token {
+            request = request.with_page_token(token);
+        }
+        let mut scanner = self.scanner.as_ref().clone();
+        scanner.paginate(request);
+
+        let (reader, metadata) = read_with_metadata(py, Arc::new(scanner), MetadataRequest::new())?;
+        Ok((reader, metadata.next_page_token))
+    }
+
+    #[pyo3(signature = (up_to=None))]
+    fn _read_with_total_hits(
+        &self,
+        py: Python<'_>,
+        up_to: Option<NonZeroU64>,
+    ) -> PyResult<(PyBatchReader, u64, &'static str)> {
+        let mode = up_to.map_or(TrackTotalHits::Exact, TrackTotalHits::UpTo);
+        let (reader, metadata) = read_with_metadata(
+            py,
+            self.scanner.clone(),
+            MetadataRequest::new().track_total_hits(mode),
+        )?;
+        let hits = metadata.total_hits.ok_or_else(|| {
+            PyRuntimeError::new_err("requested total_hits missing after end of stream")
+        })?;
+        Ok((reader, hits.value, hits.relation.as_str()))
+    }
+
+    /// Schema of `to_logical_blobs`. This plans the scan but does not start it.
+    fn logical_blob_schema<'py>(self_: PyRef<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        let scanner = self_.scanner.clone();
+        let schema = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .try_into_logical_blob_stream()
+                    .await
+                    .map(|stream| stream.schema())
+            })?
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        schema.to_pyarrow(self_.py())
+    }
+
+    /// Read this scan with its blobs as values that another dataset can be written from.
+    fn to_logical_blobs(
+        self_: PyRef<'_, Self>,
+    ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let scanner = self_.scanner.clone();
+        let reader = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .try_into_logical_blob_stream()
+                    .await
+                    .map(LanceReader::from_stream)
+            })?
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+
         Ok(PyArrowType(Box::new(reader)))
     }
 
@@ -451,6 +610,82 @@ pub fn serialize_row_addrs(py: Python<'_>, addrs: Vec<u64>) -> PyResult<Py<PyByt
     let mut buf = Vec::with_capacity(treemap.serialized_size());
     treemap.serialize_into(&mut buf).infer_error()?;
     Ok(PyBytes::new(py, &buf).unbind())
+}
+
+#[pyfunction(name = "_scan_partial_state")]
+#[pyo3(signature = (uri, state, columns, filter=None, *, storage_options=None, base_store_params=None, session=None, batch_size=None, batch_readahead=None, fragment_readahead=None, io_buffer_size=None, late_materialization=None, scan_stats_callback=None))]
+#[allow(clippy::too_many_arguments)]
+pub fn scan_partial_state(
+    py: Python<'_>,
+    uri: &str,
+    state: &[u8],
+    columns: Vec<String>,
+    filter: Option<&str>,
+    storage_options: Option<HashMap<String, String>>,
+    base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+    session: Option<Session>,
+    batch_size: Option<usize>,
+    batch_readahead: Option<usize>,
+    fragment_readahead: Option<usize>,
+    io_buffer_size: Option<u64>,
+    late_materialization: Option<Bound<'_, PyAny>>,
+    scan_stats_callback: Option<Bound<'_, PyAny>>,
+) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+    let mut builder = DatasetBuilder::from_uri(uri);
+    if let Some(storage_options) = storage_options {
+        builder = builder.with_storage_options(storage_options);
+    }
+    for (base_path, store_params) in
+        crate::storage_options::base_store_params_from_options(base_store_params)
+            .into_iter()
+            .flatten()
+    {
+        builder = builder.with_base_store_params(base_path, store_params);
+    }
+    if let Some(session) = session {
+        builder = builder.with_session(session.inner);
+    }
+    let late_materialization = late_materialization
+        .map(|value| {
+            if let Ok(late) = value.extract::<bool>() {
+                Ok(if late {
+                    LateMaterialization::All
+                } else {
+                    LateMaterialization::None
+                })
+            } else if let Ok(names) = value.extract::<Vec<String>>() {
+                Ok(LateMaterialization::Columns(names))
+            } else {
+                Err(PyValueError::new_err(
+                    "late_materialization must be a bool or a list of strings",
+                ))
+            }
+        })
+        .transpose()?;
+    let options = PartialScanOptions {
+        batch_size,
+        batch_readahead,
+        fragment_readahead,
+        io_buffer_size,
+        late_materialization,
+        scan_stats_callback: scan_stats_callback
+            .map(Dataset::make_scan_stats_callback)
+            .transpose()?,
+    };
+    let result = rt().block_on(
+        Some(py),
+        scan_partial_state_with_options(builder, state, &columns, filter, &options),
+    )?;
+    // The core decodes the state's embedded manifest with the IO conversion for protobuf errors.
+    if let Err(error) = &result
+        && let lance::Error::IO { source, .. } = error.find_root()
+        && source.is::<prost::DecodeError>()
+    {
+        return Err(PyValueError::new_err(error.to_string()));
+    }
+    Ok(PyArrowType(Box::new(LanceReader::from_stream(
+        result.infer_error()?,
+    ))))
 }
 
 #[pyclass(name = "PyFullTextQuery", from_py_object)]

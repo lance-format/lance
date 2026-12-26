@@ -4,11 +4,15 @@
 mod condition;
 mod delete;
 mod in_place;
+mod ledger;
 mod write;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow_schema::SchemaRef;
+use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use lance_core::Result;
@@ -31,6 +35,7 @@ use crate::dataset::WhenMatched;
 use crate::dataset::blob::BlobPayloadInventory;
 use crate::dataset::transaction::{Operation, Transaction, TransactionBuilder, UpdateMode};
 use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
+use ledger::ControlColumnIndices;
 
 #[derive(Debug)]
 pub(in crate::dataset) enum MergeInsertWriteResult {
@@ -238,6 +243,7 @@ pub(super) fn when_matched_label(when_matched: &WhenMatched, update_if_deferred:
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MergeInsertMetrics {
     pub num_inserted_rows: Count,
     pub num_updated_rows: Count,
@@ -245,6 +251,32 @@ pub(super) struct MergeInsertMetrics {
     pub bytes_written: Count,
     pub num_files_written: Count,
     pub num_skipped_duplicates: Count,
+}
+
+/// Where a write node finds its control and data columns, and the schema of
+/// the batches it writes.
+pub(super) struct WriteInputLayout {
+    controls: ControlColumnIndices,
+    /// Input positions of the data columns, in output order.
+    data_column_indices: Vec<usize>,
+    output_schema: SchemaRef,
+}
+
+/// Folds in the duplicates the source stream dropped before the join in
+/// `FirstSeen` mode; a write node only sees the rows that survived.
+fn add_source_skipped_duplicates(
+    stats: &mut MergeStats,
+    source_skipped_duplicates: &AtomicU64,
+) -> DFResult<()> {
+    stats.num_skipped_duplicates = stats
+        .num_skipped_duplicates
+        .checked_add(source_skipped_duplicates.load(Ordering::Relaxed))
+        .ok_or_else(|| {
+            DataFusionError::Execution(
+                "merge insert skipped duplicate count overflowed u64".to_string(),
+            )
+        })?;
+    Ok(())
 }
 
 impl From<&MergeInsertMetrics> for MergeStats {

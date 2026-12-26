@@ -157,6 +157,9 @@ to Blob v2 before encoding. Older files keep their original encoding.
 | `0.1`, `2.0`, `2.1` | Supported for write/read | Not supported |
 | `2.2+` | Accepted as input; written as Blob v2 | Supported for write/read (recommended) |
 
+Version `2.1` cannot store blobs inside a list. Such a write fails, and so does
+compacting a list of blobs into `2.1`. Use `2.2` or later for lists of blobs.
+
 ### Mixing legacy Blob and Blob v2 files
 
 Append with `data_storage_version="2.2"` to start writing Blob v2 into an
@@ -228,6 +231,14 @@ keeps the source table base through its data-file metadata; compaction preserves
 that base when it moves descriptors into new files. A deep clone copies local
 objects at the same relative paths without rewriting their descriptors.
 
+With Managed storage enabled, a `merge_insert` that rewrites whole matched rows
+keeps the values of the Blob columns its source omits as references: Managed
+objects, adopted sidecars and External references are written into the new files
+without reading their payloads, and only Inline values are copied from the old
+data file. When the merge routes new files to registered bases (`target_bases` and
+its variants), it copies the values instead, because a reference that names no base
+would resolve against the wrong one.
+
 Before activating Managed Blobs on an existing table, upgrade all clients that
 run table maintenance to a version that supports Managed Blobs, or stop their
 maintenance tasks. After activation, all maintenance must use a supporting
@@ -240,6 +251,60 @@ these handles without checking the feature flags of the other manifests they
 inspect. Such cleanup can delete adopted sidecars that newer snapshots still
 reference, because it treats the original data file as their owner. The table
 flag therefore does not protect against these old maintenance paths.
+
+### Reclaiming sparse packs and forced purge
+
+Deleting rows from a Managed Blob table leaves dead payload ranges inside packed
+`_blobs/*.blob` objects until pack evacuation rewrites surviving payloads into
+new objects. Use `evacuate_blob_packs` (Python and Rust) or `evacuateBlobPacks`
+(Java) to repack sparse objects at the current branch head without moving rows.
+
+Routine mode uses Rust defaults (`min_dead_bytes_ratio=0.3`,
+`min_reclaim_to_rewrite_ratio=0.5`, unlimited `max_bytes_to_rewrite`,
+`force=False`) and skips objects pinned by tags, branch heads or fork points,
+detached snapshots, and version hints. Setting `max_bytes_to_rewrite=0` is valid
+and still evacuates 100%-dead objects with no live bytes.
+
+```python
+# Routine evacuation with default thresholds.
+metrics = ds.optimize.evacuate_blob_packs()
+
+# Forced compliance purge at the current branch head.
+metrics = ds.optimize.evacuate_blob_packs(columns=["blob"], force=True)
+```
+
+```java
+import org.lance.compaction.PackEvacuationMetrics;
+import org.lance.compaction.PackEvacuationOptions;
+
+PackEvacuationMetrics metrics = dataset.evacuateBlobPacks();
+PackEvacuationMetrics forced = dataset.evacuateBlobPacks(
+    PackEvacuationOptions.builder()
+        .withColumns(List.of("blob"))
+        .withForce(true)
+        .build());
+```
+
+```rust
+use lance::dataset::optimize::PackEvacuationOptions;
+
+let metrics = dataset.evacuate_blob_packs(PackEvacuationOptions {
+    columns: vec!["blob".into()],
+    force: true,
+    ..Default::default()
+}).await?;
+```
+
+`force=True` moves targeted Managed or Packed payloads and clears deleted slots
+at the **current branch head only**, ignoring cost thresholds, rewrite budgets,
+and snapshot pins. This may temporarily increase storage. Physical deletion of
+the old payload objects still requires removing tags, branches, or other
+references that pin them, expiring old snapshots, and running cleanup.
+
+On Lance file format 2.2, an evacuation that would separate a nested Blob column
+from its siblings is rejected before staging to preserve compatibility with older
+readers (format 2.3 supports nested sibling splits). A concurrent commit rejects
+evacuation so a retry can reassess liveness.
 
 ### Explicit sharing within a table
 
@@ -333,6 +398,15 @@ write, commit, compaction
 and read example. These APIs preserve the existing Packed/Dedicated sidecar
 preparation APIs for callers preparing a specific data file.
 
+In Rust, a payload produced incrementally or too large to hold in memory can
+be streamed with `write_blob_from_async_read`. It reads a `tokio::io::AsyncRead`
+to its end, stages at most 64 KiB of it at a time, and records one descriptor,
+so it mixes freely with `write_blob` and `write_blobs` in the same object. An
+empty reader records a zero-length value rather than a null. Because the length
+is not declared, a source that ends early looks like a shorter value; compare
+the returned byte count with the expected size. A failed or cancelled stream
+makes the writer unusable, so no partial value is ever published.
+
 ## Blob v2: Write Patterns
 
 Use `blob_field` and `blob_array` to build blob v2 columns.
@@ -419,9 +493,9 @@ constructing their shared session:
 ```rust
 use std::sync::Arc;
 use lance::session::{Session, UnregisteredExternalBlobPolicy};
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 
-let registry = ObjectStoreRegistry::default()
+let registry = StorageRegistry::default()
     .without_providers(["file", "file-object-store", "file+uring"])?;
 let session = Session::new(0, 0, Arc::new(registry))
     .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny);
@@ -441,7 +515,7 @@ credentials and deployment restrictions.
 
 Externally owned objects can change independently of table versions. Rust store
 wrappers prepare their external read view through
-`WrappingObjectStore::wrap_external_blob`, reusing the same physical store,
+`BackendWrapper::wrap_external_blob`, reusing the same physical store,
 credentials, endpoint, and connection pool. This hook retains the regular
 wrapper by default. A service's immutable page-cache wrapper should return the
 provided original view to bypass that cache, while retaining authorization and
@@ -517,6 +591,24 @@ ds = lance.write_dataset(
     allow_external_blob_outside_bases=True,
 )
 ```
+
+### Copy blobs from another dataset
+
+A dataset or a scanner can be the source of `write_dataset`, `write_fragments`,
+`merge_insert` and `merge`:
+
+```python
+import lance
+
+source = lance.dataset("./blobs_v22.lance")
+lance.write_dataset(source.scanner(filter="id < 3"), "./blobs_copy.lance")
+```
+
+The payloads that the source stores are copied. The write fails if a row to copy has an
+external blob: storage options such as the endpoint or the account also decide which object a
+URI finds, so a copied link could find another object. Write such links again with
+`Blob.from_uri`. A scanner with `blob_handling="all_binary"` reads external blobs too, and
+writes Blob v2 columns as plain binary columns.
 
 ## Blob v2: Read Patterns
 

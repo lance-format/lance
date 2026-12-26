@@ -6,7 +6,7 @@ use std::{num::NonZero, sync::Arc};
 use arrow_array::record_batch;
 use lance_core::{Error, Result, cache::LanceCache, datatypes::Schema, utils::address::RowAddress};
 use lance_file::{version::ConcreteFileVersion, versions};
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_table::{
     feature_flags::apply_feature_flags,
     format::{
@@ -21,7 +21,7 @@ use lance_table_runtime::{
 
 async fn table_with_spilled_ids(tmp: &tempfile::TempDir) -> Result<Table> {
     let uri = tmp.path().to_str().unwrap();
-    let (store, root) = ObjectStore::from_uri(uri).await?;
+    let (store, root) = Storage::from_uri(uri).await?;
     let original = tmp.path().join("original");
     let version = ConcreteFileVersion::V2_1;
     let write = async |folder: &str, nested: bool, start: u64| -> Result<_> {

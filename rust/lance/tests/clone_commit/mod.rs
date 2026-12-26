@@ -4,19 +4,28 @@
 use std::sync::Arc;
 
 use arrow_array::record_batch;
-use lance::dataset::transaction::{Operation, Transaction};
+use lance::dataset::transaction::{Operation, Transaction, UpdateMap};
 use lance::dataset::{
     CommitBuilder, DatasetRuntimeConfig, InsertBuilder, WriteDestination, WriteMode, WriteParams,
 };
 use lance::session::Session;
 use lance::{Dataset, Error, Result};
+use lance_core::datatypes::Schema;
 use lance_core::utils::tempfile::TempStrDir;
-use lance_io::object_store::ObjectStore;
+use lance_io::storage::Storage;
 use lance_io::utils::tracking_store::IoStats;
+use lance_table::feature_flags::{
+    FLAG_BASE_PATHS, FLAG_DELETION_FILES, FLAG_DISABLE_TRANSACTION_FILE, FLAG_INDEX_MINOR_VERSIONS,
+    FLAG_STABLE_ROW_IDS, FLAG_TABLE_CONFIG, FLAG_ZONE_WRITE_SEEDS, INDEX_MINOR_VERSIONS_KEY,
+    ZONE_WRITE_SEEDS_VERSION_KEY,
+};
 use lance_table::format::{IndexMetadata, Manifest, Transaction as TableTransaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
+    write_manifest_file_to_path,
 };
+use lance_table::io::manifest::read_manifest_proto;
+use lance_table::transaction::action::{Action, CompositeOperation, ConfigUpdate, UserStep};
 
 // Pause a losing clone either before its destination probe or before
 // publication, leaving the real manifest resolution and commit intact.
@@ -46,23 +55,21 @@ impl CommitHandler for GatedCloneCommitHandler {
 
     async fn resolve_latest_location(
         &self,
-        base_path: &object_store::path::Path,
-        object_store: &ObjectStore,
+        base_path: &lance_io::storage::Path,
+        storage: &Storage,
     ) -> Result<ManifestLocation> {
         if !self.before_commit {
             self.pause().await;
         }
-        self.inner
-            .resolve_latest_location(base_path, object_store)
-            .await
+        self.inner.resolve_latest_location(base_path, storage).await
     }
 
     async fn commit(
         &self,
         manifest: &mut Manifest,
         indices: Option<Vec<IndexMetadata>>,
-        base_path: &object_store::path::Path,
-        object_store: &ObjectStore,
+        base_path: &lance_io::storage::Path,
+        storage: &Storage,
         manifest_writer: ManifestWriter,
         naming_scheme: ManifestNamingScheme,
         transaction: Option<TableTransaction>,
@@ -75,7 +82,7 @@ impl CommitHandler for GatedCloneCommitHandler {
                 manifest,
                 indices,
                 base_path,
-                object_store,
+                storage,
                 manifest_writer,
                 naming_scheme,
                 transaction,
@@ -283,5 +290,166 @@ async fn shallow_clone_counts_shared_tracker_once() -> Result<()> {
     assert!(single.read_bytes > 0);
     assert_eq!(reads(&snapshot), reads(&single));
     assert_eq!(reads(&delta), reads(&snapshot));
+    Ok(())
+}
+
+async fn published_flags(dataset: &Dataset) -> Result<(u64, u64)> {
+    let store = dataset.storage(None).await?;
+    let location = dataset.manifest_location();
+    let manifest = read_manifest_proto(&store, &location.path, location.size).await?;
+    assert_eq!(manifest.version, dataset.version_id());
+    Ok((manifest.reader_feature_flags, manifest.writer_feature_flags))
+}
+
+#[rstest::rstest]
+#[case::plain(false, 0)]
+#[case::stable_row_ids(true, FLAG_STABLE_ROW_IDS)]
+#[tokio::test]
+async fn published_flags_on_clone_and_restore(
+    #[case] enable_stable_row_ids: bool,
+    #[case] row_id_flag: u64,
+) -> Result<()> {
+    let source = TempStrDir::default();
+    let target = TempStrDir::default();
+    let mut ds = InsertBuilder::new(source.as_str())
+        .with_params(&WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids,
+            disable_transaction_file: true,
+            ..Default::default()
+        })
+        .execute(vec![record_batch!(("id", Int32, [1, 2, 3, 4]))?])
+        .await?;
+    assert_eq!(ds.get_fragments().len(), 2);
+    assert_eq!(
+        published_flags(&ds).await?,
+        (row_id_flag, row_id_flag | FLAG_DISABLE_TRANSACTION_FILE)
+    );
+
+    ds.delete("id = 1").await?;
+    let deleted = row_id_flag | FLAG_DELETION_FILES;
+    assert_eq!(published_flags(&ds).await?, (deleted, deleted));
+    let deleted_version = ds.version_id();
+    ds.update_config([
+        (ZONE_WRITE_SEEDS_VERSION_KEY, "1"),
+        (INDEX_MINOR_VERSIONS_KEY, "true"),
+    ])
+    .await?;
+    let reader = row_id_flag | FLAG_ZONE_WRITE_SEEDS;
+    let writer = reader | FLAG_INDEX_MINOR_VERSIONS;
+    assert_eq!(
+        published_flags(&ds).await?,
+        (
+            reader | FLAG_DELETION_FILES,
+            writer | FLAG_TABLE_CONFIG | FLAG_DELETION_FILES
+        )
+    );
+
+    // No fragment remains to signal stable row IDs to the clone.
+    ds.delete("true").await?;
+    assert!(ds.get_fragments().is_empty());
+    assert_eq!(
+        published_flags(&ds).await?,
+        (reader, writer | FLAG_TABLE_CONFIG)
+    );
+    let clone = ds
+        .shallow_clone(target.as_str(), ds.version_id(), None)
+        .await?;
+    assert_eq!(
+        published_flags(&clone).await?,
+        (
+            reader | FLAG_BASE_PATHS,
+            writer | FLAG_TABLE_CONFIG | FLAG_BASE_PATHS
+        )
+    );
+
+    // Restore brings back the deletion file and drops the config, but the
+    // capabilities activated after the target version remain in force.
+    let mut restored = ds.checkout_version(deleted_version).await?;
+    restored.restore().await?;
+    assert_eq!(
+        published_flags(&restored).await?,
+        (reader | FLAG_DELETION_FILES, writer | FLAG_DELETION_FILES)
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::zone_seeds(
+    ZONE_WRITE_SEEDS_VERSION_KEY,
+    "1",
+    FLAG_ZONE_WRITE_SEEDS,
+    FLAG_TABLE_CONFIG | FLAG_ZONE_WRITE_SEEDS
+)]
+#[case::index_minor_versions(
+    INDEX_MINOR_VERSIONS_KEY,
+    "true",
+    0,
+    FLAG_TABLE_CONFIG | FLAG_INDEX_MINOR_VERSIONS
+)]
+#[tokio::test]
+async fn published_flags_distinguish_written_and_inherited_config(
+    #[case] key: &str,
+    #[case] value: &str,
+    #[case] reader: u64,
+    #[case] writer: u64,
+) -> Result<()> {
+    let dir = TempStrDir::default();
+    let (store, root) = Storage::from_uri(dir.as_str()).await?;
+    let batch = record_batch!(("id", Int32, [1, 2, 3, 4]))?;
+    // An earlier writer could store both keys without opting in to either feature.
+    let mut manifest = Manifest::new(
+        Schema::try_from(batch.schema_ref().as_ref())?,
+        Arc::new(vec![]),
+        Default::default(),
+        Default::default(),
+    );
+    manifest.config = [
+        (ZONE_WRITE_SEEDS_VERSION_KEY.into(), "1".into()),
+        (INDEX_MINOR_VERSIONS_KEY.into(), "true".into()),
+    ]
+    .into();
+    manifest.writer_feature_flags = FLAG_TABLE_CONFIG;
+    let path = ManifestNamingScheme::V2.manifest_path(&root, manifest.version);
+    write_manifest_file_to_path(&store, &mut manifest, None, &path, None).await?;
+
+    let mut ds = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            mode: WriteMode::Append,
+            max_rows_per_file: 2,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await?;
+    assert_eq!(ds.get_fragments().len(), 2);
+    assert_eq!(published_flags(&ds).await?, (0, FLAG_TABLE_CONFIG));
+
+    let target = TempStrDir::default();
+    let clone = ds
+        .shallow_clone(target.as_str(), ds.version_id(), None)
+        .await?;
+    assert_eq!(clone.manifest().config, manifest.config);
+    assert_eq!(
+        published_flags(&clone).await?,
+        (FLAG_BASE_PATHS, FLAG_BASE_PATHS | FLAG_TABLE_CONFIG)
+    );
+
+    // Rewriting just one key opts in to that feature even though neither value changes.
+    let update = ConfigUpdate::default().with_config(UpdateMap {
+        update_entries: vec![(key, value).into()],
+        replace: false,
+    });
+    let step = UserStep::new("opt in", vec![Action::ConfigUpdate(update)]);
+    let transaction = Transaction::new(
+        ds.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![step])),
+        None,
+    );
+    let activated = CommitBuilder::new(Arc::new(ds))
+        .with_experimental_composite_operations(true)
+        .execute(transaction)
+        .await?;
+    assert_eq!(activated.manifest().config, manifest.config);
+    assert_eq!(published_flags(&activated).await?, (reader, writer));
     Ok(())
 }

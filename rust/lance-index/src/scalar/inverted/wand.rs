@@ -36,6 +36,9 @@ mod intersection;
 mod maxscore;
 mod phrase;
 mod posting;
+mod posting_reuse;
+pub(super) mod reqopt;
+mod wide_window;
 
 pub(super) use bounds::{
     CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
@@ -134,27 +137,100 @@ impl BulkAndMode {
     }
 }
 
-fn bulk_and_mode_from_env() -> BulkAndMode {
-    match std::env::var("LANCE_FTS_BULK_AND") {
-        Ok(value) => BulkAndMode::parse(&value).unwrap_or_else(|| {
+fn parse_tri_state_env<T: Copy + Debug>(
+    var_name: &str,
+    default: T,
+    parse: fn(&str) -> Option<T>,
+) -> T {
+    match std::env::var(var_name) {
+        Ok(value) => parse(&value).unwrap_or_else(|| {
             log::warn!(
-                "Invalid LANCE_FTS_BULK_AND value {value:?}; expected auto, on/1, or off/0; \
-                 falling back to auto"
+                "Invalid {var_name} value {value:?}; expected auto, on/1, or off/0; \
+                 falling back to {default:?}"
             );
-            BulkAndMode::Auto
+            default
         }),
-        Err(std::env::VarError::NotPresent) => BulkAndMode::Auto,
+        Err(std::env::VarError::NotPresent) => default,
         Err(std::env::VarError::NotUnicode(value)) => {
             log::warn!(
-                "Invalid non-Unicode LANCE_FTS_BULK_AND value {value:?}; expected auto, on/1, \
-                 or off/0; falling back to auto"
+                "Invalid non-Unicode {var_name} value {value:?}; expected auto, on/1, \
+                 or off/0; falling back to {default:?}"
             );
-            BulkAndMode::Auto
+            default
         }
     }
 }
 
-static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(bulk_and_mode_from_env);
+static BULK_AND_MODE: LazyLock<BulkAndMode> = LazyLock::new(|| {
+    parse_tri_state_env("LANCE_FTS_BULK_AND", BulkAndMode::Auto, BulkAndMode::parse)
+});
+
+// Wide-window routing for bulk AND / phrase conjunctions.
+//
+// `LANCE_FTS_WIDE_WINDOW` is the single process-wide migration switch and
+// accepts `auto` (default), `on`/`1`, or `off`/`0`:
+// - `auto`: opens wide windows whenever the densest physical follower has at
+//   least 4x the lead's postings and a lead block spans multiple follower
+//   blocks (`wide_auto_gate`).
+// - `off`/`0`: single-parameter legacy narrow-window fallback; disables wide
+//   windows for all queries so callers can roll back without code changes.
+// - `on`/`1`: opens wide windows for every wide-eligible query while preserving
+//   every safety boundary (`2..=16` logical clauses with `>= 2` distinct
+//   physical postings, no `search_after` pagination, no memory reservation, no
+//   grouped terms, and compressed postings only). Ineligible queries stay on
+//   the legacy narrow path.
+//
+// Migration and cleanup plan (1-2 releases):
+// 1. Ship `LANCE_FTS_WIDE_WINDOW` with default `auto` while wide-window
+//    performance on near-density queries closes the gap to legacy narrow.
+// 2. Once wide windows meet parity across balanced and skewed workloads, flip
+//    the default to `on` and retain `LANCE_FTS_WIDE_WINDOW=off` for 1-2
+//    releases as the rollback fallback without deleting legacy narrow code.
+// 3. After a clean release cycle with no rollback demand, remove legacy narrow
+//    routing for wide-eligible queries (retaining narrow only for ineligible
+//    queries: `>16` clauses, `search_after`, memory reservation, and groups)
+//    and deprecate `LANCE_FTS_WIDE_WINDOW`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum WideWindowMode {
+    Off,
+    #[default]
+    Auto,
+    On,
+}
+
+impl WideWindowMode {
+    fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("auto") {
+            Some(Self::Auto)
+        } else if value.eq_ignore_ascii_case("on") || value == "1" {
+            Some(Self::On)
+        } else if value.eq_ignore_ascii_case("off") || value == "0" {
+            Some(Self::Off)
+        } else {
+            None
+        }
+    }
+}
+
+static WIDE_WINDOW_MODE: LazyLock<WideWindowMode> = LazyLock::new(|| {
+    parse_tri_state_env(
+        "LANCE_FTS_WIDE_WINDOW",
+        WideWindowMode::Auto,
+        WideWindowMode::parse,
+    )
+});
+
+/// Test-only override of the bulk conjunction's wide window: `Off` never
+/// opens it, `Always` opens it for every window, `Auto` follows the gate.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WideOverride {
+    Off,
+    #[default]
+    Auto,
+    Always,
+}
 
 struct HeadPosting {
     // Iterators that are already positioned on or after the next candidate doc.
@@ -269,8 +345,15 @@ struct AndWindowStats {
     split_tests_skipped_before_a_split: Option<usize>,
     // Bulk windows a group's union ended early at one block's worth.
     group_union_cuts: usize,
-    // Bulk windows under a floor merged without the frequency prune.
+    // Bulk windows under a floor that are ineligible for frequency pruning
+    // (e.g., grouped lead or unsplit single-clause window).
     windows_floor_unpruned: usize,
+    wide_windows: usize,
+    // Gated windows whose narrow end already reaches the lead block end.
+    wide_fit_windows: usize,
+    // Follower blocks skipped because no candidate in them can compete.
+    wide_blocks_skipped: usize,
+    wide_lead_freq_decodes: usize,
 }
 
 impl Eq for TailPosting {}
@@ -366,6 +449,9 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Test-only override for comparing bulk and classic conjunctions without
     // mutating the process-wide environment.
     bulk_and_mode_override: Option<BulkAndMode>,
+    // Resolved once at `Wand::new` from `WIDE_WINDOW_MODE` so hot window loops
+    // never touch the process environment.
+    wide_window_mode: WideWindowMode,
     // Test-only override for comparing MaxScore and classic disjunction WAND
     // without mutating the process-wide environment.
     use_maxscore_override: Option<bool>,
@@ -406,7 +492,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
 /// bit-max) so it stays correct for negative scores -- BM25 idf can go negative.
-fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+pub(in crate::scalar::inverted) fn atomic_store_max_f32(slot: &AtomicU32, val: f32) {
+    if !val.is_finite() {
+        return;
+    }
     let mut cur = slot.load(Ordering::Relaxed);
     while val > f32::from_bits(cur) {
         match slot.compare_exchange_weak(cur, val.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
@@ -521,6 +610,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             and_window_stats: AndWindowStats::default(),
             bulk_and_mode_override: None,
+            wide_window_mode: *WIDE_WINDOW_MODE,
             use_maxscore_override: None,
             #[cfg(test)]
             portable_merge_kernels: false,
@@ -597,6 +687,25 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     #[cfg(test)]
     fn with_bulk_and_mode(mut self, mode: BulkAndMode) -> Self {
         self.bulk_and_mode_override = Some(mode);
+        self
+    }
+
+    /// Test hook: force the bulk conjunction's wide window on or off.
+    #[cfg(test)]
+    fn with_bulk_and_wide(mut self, wide: WideOverride) -> Self {
+        self.wide_window_mode = match wide {
+            WideOverride::Off => WideWindowMode::Off,
+            WideOverride::Auto => WideWindowMode::Auto,
+            WideOverride::Always => WideWindowMode::On,
+        };
+        self
+    }
+
+    /// Test hook: configure the production `WideWindowMode` without mutating
+    /// process-wide environment variables.
+    #[cfg(test)]
+    fn with_wide_window_mode(mut self, mode: WideWindowMode) -> Self {
+        self.wide_window_mode = mode;
         self
     }
 

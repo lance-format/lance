@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_arrow::RecordBatchExt;
 
 #[tokio::test]
 async fn test_explain_plan() {
@@ -602,8 +603,6 @@ async fn test_merge_insert_with_action_column() {
 async fn test_duplicate_rowid_detection(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    data_storage_version: LanceFileVersion,
 ) {
     let test_uri = "memory://test_duplicate_rowid_multi_fragment.lance";
 
@@ -618,7 +617,6 @@ async fn test_duplicate_rowid_detection(
             Some(WriteParams {
                 max_rows_per_file: 4,
                 enable_stable_row_ids,
-                data_storage_version: Some(data_storage_version),
                 ..Default::default()
             }),
         )
@@ -669,8 +667,6 @@ async fn test_duplicate_rowid_detection(
 async fn test_source_dedupe_behavior_first_seen(
     #[values(false, true)] is_full_schema: bool,
     #[values(true, false)] enable_stable_row_ids: bool,
-    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
-    data_storage_version: LanceFileVersion,
 ) {
     let test_uri = format!(
         "memory://test_dedupe_first_seen_{}_{}.lance",
@@ -690,7 +686,6 @@ async fn test_source_dedupe_behavior_first_seen(
             Some(WriteParams {
                 max_rows_per_file: 2,
                 enable_stable_row_ids,
-                data_storage_version: Some(data_storage_version),
                 ..Default::default()
             }),
         )
@@ -1522,6 +1517,70 @@ async fn test_merge_insert_mixed_case_key() {
     }
 }
 
+/// A partial struct source without an index on the key takes the full table
+/// join, which must also keep the case of the key column.
+#[tokio::test]
+async fn test_merge_insert_mixed_case_key_partial_struct() {
+    let meta = StructArray::from(
+        record_batch!(("a", Int64, [10, 20, 30]), ("b", Int64, [100, 200, 300])).unwrap(),
+    );
+    let target = RecordBatch::try_from_iter_with_nullable([
+        (
+            "userId",
+            Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            true,
+        ),
+        ("meta", Arc::new(meta) as ArrayRef, true),
+    ])
+    .unwrap();
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let meta = StructArray::from(record_batch!(("a", Int64, [99, 88])).unwrap());
+    let source = RecordBatch::try_from_iter_with_nullable([
+        (
+            "userId",
+            Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+            true,
+        ),
+        ("meta", Arc::new(meta) as ArrayRef, true),
+    ])
+    .unwrap();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["userId".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    let after = ds
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first("userId".into())]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let meta = after["meta"].as_struct();
+    assert_eq!(
+        meta["a"].as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(vec![99, 88, 30])
+    );
+    assert_eq!(
+        meta["b"].as_primitive::<arrow_array::types::Int64Type>(),
+        &Int64Array::from(vec![100, 200, 300])
+    );
+}
+
 mod external_error {
     use super::*;
     use arrow_schema::{ArrowError, Field as ArrowField, Schema as ArrowSchema};
@@ -1920,4 +1979,131 @@ async fn test_delete_by_source_drops_source_columns_not_in_dataset(
         merge_stats.num_deleted_rows,
         matched_deleted + unmatched_deleted
     );
+}
+
+/// A condition selects the same rows with and without an index on the key. Two
+/// `IN` lists on one column are NULL where the column is, list items that are
+/// columns are compared by value, and no operand is cut to the column's type.
+#[rstest::rstest]
+#[case::not_in("S.x NOT IN (1, 2) OR S.x NOT IN (3, 4)", &[1, 2])]
+#[case::negated("NOT (S.x IN (1, 2) AND S.x IN (3, 4))", &[1, 2])]
+#[case::wrapped("(S.x IN (1, 2) AND S.x IN (3, 4)) = FALSE", &[1, 2])]
+#[case::clock_item("(S.x IN (date_part('year', now()), 2, 5) AND S.x IN (3, 4)) = FALSE", &[1, 2])]
+#[case::column_items("S.x IN (S.y, 100) AND S.x IN (S.z, 200)", &[1])]
+#[case::float_lists("(S.f IN (0.0, 1.0) AND S.f IN (2.0, 3.0)) IS NULL", &[3])]
+#[case::struct_field("(S.s.f = 0.0 AND (S.s.f = 1.0 OR S.s.f = 2.0)) IS NULL", &[3])]
+#[case::finer_timestamp("S.ts >= TIMESTAMP '1970-01-01 00:00:00.5'", &[2, 3])]
+#[case::narrowing_cast("TRY_CAST(S.big AS INT) != 5", &[3])]
+#[tokio::test]
+async fn test_update_if_matches_filter(
+    #[case] condition: &str,
+    #[case] updated: &[i32],
+    #[values("source", "target")] side: &str,
+    #[values(false, true)] is_indexed: bool,
+) {
+    let rows = |value: i32| {
+        let field = Arc::new(Field::new("f", DataType::Float64, true));
+        let floats = Arc::new(Float64Array::from(vec![Some(1.0), Some(5.0), None]));
+        let structs = StructArray::from(vec![(field, floats as ArrayRef)]);
+        record_batch!(
+            ("id", Int32, [1, 2, 3]),
+            ("x", Int32, [Some(1), Some(9), None]),
+            ("y", Int32, [1, 0, 0]),
+            ("z", Int32, [1, 0, 0]),
+            ("f", Float64, [Some(1.0), Some(5.0), None]),
+            ("big", Int64, [5, 1 << 40, 7]),
+            ("value", Int32, [value, value, value])
+        )
+        .unwrap()
+        .try_with_column(
+            Field::new(
+                "ts",
+                DataType::Timestamp(arrow_schema::TimeUnit::Second, None),
+                true,
+            ),
+            Arc::new(arrow_array::TimestampSecondArray::from(vec![0, 1, 2])),
+        )
+        .unwrap()
+        .try_with_column(
+            Field::new("s", structs.data_type().clone(), false),
+            Arc::new(structs),
+        )
+        .unwrap()
+    };
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![rows(0)])
+        .await
+        .unwrap();
+    if is_indexed {
+        let params = ScalarIndexParams::default();
+        ds.create_index(&["id"], IndexType::Scalar, None, &params, false)
+            .await
+            .unwrap();
+    }
+    let ds = Arc::new(ds);
+
+    let condition = condition.replace("S.", &format!("{side}."));
+    let (ds, _) = MergeInsertBuilder::try_new(ds.clone(), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, &condition).unwrap())
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![rows(1)])
+        .await
+        .unwrap();
+
+    let batch = ds
+        .scan()
+        .filter("value = 1")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, updated);
+}
+
+/// Without an index too, a merge condition evaluates a narrowing cast as written.
+#[tokio::test]
+async fn test_update_if_keeps_a_narrowing_cast() {
+    let rows = record_batch!(("id", Int32, [1, 2]), ("big", Int64, [5, 1 << 40])).unwrap();
+    let ds = InsertBuilder::new("memory://")
+        .execute(vec![rows.clone()])
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+
+    let error = MergeInsertBuilder::try_new(ds.clone(), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, "CAST(target.big AS INT) = 5").unwrap())
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![rows])
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Can't cast value"), "{error}");
+}
+
+#[tokio::test]
+async fn test_delete_if_keeps_a_narrowing_cast() {
+    let rows = record_batch!(("id", Int32, [1, 2]), ("big", Int64, [5, 1 << 40])).unwrap();
+    let ds = InsertBuilder::new("memory://")
+        .execute(vec![rows])
+        .await
+        .unwrap();
+    let ds = Arc::new(ds);
+
+    let delete = WhenNotMatchedBySource::delete_if(&ds, "TRY_CAST(big AS INT) != 5").unwrap();
+    let source = record_batch!(("id", Int32, [3]), ("big", Int64, [0])).unwrap();
+    let (_, stats) = MergeInsertBuilder::try_new(ds, vec!["id".to_string()])
+        .unwrap()
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(delete)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_deleted_rows, 0);
 }

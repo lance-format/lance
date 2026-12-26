@@ -230,7 +230,7 @@ async fn test_shallow_clone_loads_external_frag_reuse_details() {
             .load()
             .await
             .unwrap();
-        let store = fresh.object_store(clone_meta.base_id).await.unwrap();
+        let store = fresh.storage(clone_meta.base_id).await.unwrap();
         store.io_stats_incremental();
         for load in 0..2 {
             let details = load_frag_reuse_index_details(&fresh, &clone_meta)
@@ -1888,6 +1888,71 @@ async fn test_reuse_details_cache_holds_what_a_read_decodes() {
             .is_sorted_by_key(|version| version.dataset_version)
     );
 }
+
+/// A v0 cleanup that keeps more than the inline limit writes the kept
+/// versions byte for byte, row mappings included, to a new external file.
+#[tokio::test]
+async fn test_v0_cleanup_keeps_external_details_byte_for_byte() {
+    use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+    use crate::index::frag_reuse::build_frag_reuse_index_metadata;
+    use crate::index::frag_reuse_reader::tests::persist_fixture;
+    use crate::utils::test::{inline_padding_capacity, padding_reuse_versions};
+    let dir = TempStrDir::default();
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_dataset(
+            dir.as_str(),
+            FragmentCount::from(1),
+            FragmentRowCount::from(10),
+        )
+        .await
+        .unwrap();
+    create_scalar_index(&mut dataset, "i", false).await;
+    let versions = padding_reuse_versions(inline_padding_capacity() as u64 + 2);
+    let details = lance_index::frag_reuse::FragReuseIndexDetails {
+        versions: versions.clone(),
+    };
+    let history =
+        build_frag_reuse_index_metadata(&dataset, None, details.clone(), details.new_frag_bitmap())
+            .await
+            .unwrap();
+    assert!(stores_reuse_details_externally(&history));
+
+    // Built no later than every version and covering all but the first's
+    // fragments, the index needs every version except the first.
+    let mut indices = load_all_indices(&dataset).await.unwrap().as_ref().clone();
+    let user_index = indices
+        .iter_mut()
+        .find(|index| index.name == "scalar")
+        .unwrap();
+    user_index.dataset_version = 1;
+    user_index.fragment_bitmap = Some(
+        lance_index::frag_reuse::FragReuseIndexDetails {
+            versions: versions[1..].to_vec(),
+        }
+        .new_frag_bitmap(),
+    );
+    indices.push(history);
+    let manifest = Arc::make_mut(&mut dataset.manifest);
+    manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+    persist_fixture(&mut dataset, indices).await;
+
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+
+    let entry = dataset
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.index_version, 0);
+    assert!(stores_reuse_details_externally(&entry));
+    let kept = load_frag_reuse_index_details(&dataset, &entry)
+        .await
+        .unwrap();
+    assert_eq!(kept.versions, versions[1..]);
+    assert_eq!(entry.fragment_bitmap, Some(kept.new_frag_bitmap()));
+}
 /// An uncontended commit publishes right after its reservation, so its reuse
 /// details are written once and no provisional copy is left behind. With a
 /// cache, the history check reads nothing back; without one it reads the files
@@ -1951,9 +2016,9 @@ async fn test_deferred_compaction_writes_reuse_details_once(
         .await
         .unwrap();
     let dirs_before = reuse_details_dirs(dir.as_str());
-    dataset.table_state.object_store.io_stats_incremental();
+    dataset.table_state.storage.io_stats_incremental();
     commit_one(&mut dataset, result, &options).await.unwrap();
-    let stats = dataset.table_state.object_store.io_stats_incremental();
+    let stats = dataset.table_state.storage.io_stats_incremental();
 
     assert_eq!(reuse_details_requests(&stats, "put"), 1);
     // With a cache, only the stored history is read, once.
@@ -3264,8 +3329,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     // How the rebase sees the compaction does not matter: an index rebasing
     // past it finds the moves recorded in the latest manifest's reuse index.
     let expected = match (index_type, index_commits_first) {
-        (IndexType::Inverted, true) => RaceOutcome::ConflictThenRejected,
-        (IndexType::Inverted, false) => RaceOutcome::Rejected,
+        (IndexType::Inverted, _) => RaceOutcome::ConflictThenRejected,
         _ => RaceOutcome::Committed,
     };
     let dir = TempStrDir::default();
@@ -3330,7 +3394,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         create_index(&mut other).await.unwrap();
         let index_location = other.manifest_location();
         let index_key =
-            ManifestTransactionKey::new(&other.table_state.object_store, index_location).unwrap();
+            ManifestTransactionKey::new(&other.table_state.storage, index_location).unwrap();
         let committed_index = dataset
             .table_state
             .metadata_cache
@@ -3393,8 +3457,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         compact_files(&mut dataset, options, None).await.unwrap();
         let rewrite_location = dataset.manifest_location();
         let rewrite_key =
-            ManifestTransactionKey::new(&dataset.table_state.object_store, rewrite_location)
-                .unwrap();
+            ManifestTransactionKey::new(&dataset.table_state.storage, rewrite_location).unwrap();
         let cached_rewrite = other
             .table_state
             .metadata_cache
@@ -3481,7 +3544,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             }
             assert_index_is_used(&latest, "i > 3", "i_idx").await;
         }
-        RaceOutcome::Rejected | RaceOutcome::ConflictThenRejected => {
+        RaceOutcome::ConflictThenRejected => {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
             assert!(error.to_string().contains("i_idx"), "{error}");

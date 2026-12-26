@@ -34,16 +34,14 @@ use super::batch_quantized::{
     vector_open_concurrency,
 };
 use super::{
-    AnnIndexMetrics, LateSearchBudget, SegmentPreFilter, batch_probe, check_segment_contract,
-    explicit_target_partitions, knn_empty_result_schema, normalize_batch_query_for_index,
-    segment_ownership_mask,
+    AnnIndexMetrics, LateSearchBudget, ResultRestriction, SegmentFilter, UnseenRowSource,
+    batch_probe, check_segment_contract, explicit_target_partitions, knn_empty_result_schema,
+    normalize_batch_query_for_index, translate_top_k_to_row_ids,
 };
 use crate::dataset::Dataset;
 use crate::index::vector::ivf::VectorQueryContract;
 use crate::index::vector::ivf::search_memory::{PartitionSearchMemory, SegmentSearchMemory};
 use crate::index::vector::vector_segments_are_address_domain;
-use crate::index::vector::vector_segments_row_addr_to_row_id;
-use crate::io::exec::knn::translate_hits_to_row_ids;
 use crate::{Error, Result};
 
 /// Build a batch (multi-query) indexed vector search plan.
@@ -212,8 +210,11 @@ impl ANNIvfBatchExec {
                 .metrics
                 .new_count("quantized_probe_cache_misses", partition),
         };
+        // Share one progress exception across all segments and query chunks.
+        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
         Ok(stream::once(QuantizedBatchSearch::prepare(
             self.clone(),
+            memory,
             pre_filter,
             options,
             metrics,
@@ -391,7 +392,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
         }
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
-        let indices = self.indices.clone();
+        let indices = Arc::new(self.indices.clone());
         let query = self.query.clone();
         let query_count = self.query_count;
         let metrics = Arc::new(
@@ -428,9 +429,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
             address_domain,
         )?;
 
-        // Same per-segment ownership gate as `ANNIvfSubIndexExec`: only restrict
-        // when every segment has a fragment_bitmap.
-        let has_segment_bitmaps = indices.iter().all(|idx| idx.fragment_bitmap.is_some());
+        let restriction = ResultRestriction::for_indices(&indices);
 
         let result_schema = schema.clone();
         let fut = async move {
@@ -459,19 +458,9 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 // Early search: every delta probes each query's initial budget in one
                 // shared scan, mirroring the single-query initial search.
                 for (index_meta, index) in window.iter().zip(opened_indices) {
-                    // A segment's index file may still hold rows for fragments pruned from
-                    // its fragment_bitmap (e.g. after an in-place `update_columns`) that a
-                    // newer delta now owns. As in the single-query path, search with the
-                    // segment's ownership prefilter and drop any unowned row, so the stale
-                    // copy is never returned next to the fresh one.
-                    let ownership_mask = segment_ownership_mask(&ds, index_meta).await?;
-                    let segment_pre_filter: Arc<dyn PreFilter> = match &ownership_mask {
-                        Some(mask) => {
-                            Arc::new(SegmentPreFilter::new(pre_filter.clone(), mask.clone()))
-                        }
-                        None => pre_filter.clone(),
-                    };
-                    let seg_mask = has_segment_bitmaps.then_some(ownership_mask).flatten();
+                    let filter =
+                        SegmentFilter::load(&ds, index_meta, pre_filter.clone(), restriction)
+                            .await?;
                     check_segment_contract(
                         &mut first_contract,
                         index_meta.uuid,
@@ -502,7 +491,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         query_count,
                         dim,
                         pre_filter.as_ref(),
-                        segment_pre_filter.as_ref(),
+                        filter.prefilter.as_ref(),
                     )
                     .await?;
                     let (early_partitions, early_dists): (Vec<_>, Vec<_>) =
@@ -514,8 +503,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                         index,
                         query: normalized,
                         plans,
-                        pre_filter: segment_pre_filter,
-                        seg_mask,
+                        filter,
                     };
                     let per_query = batch_probe::search_batch(
                         &delta,
@@ -530,8 +518,8 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     }
                     // As in the single-query path, a delta whose own prefilter selects
                     // nothing is counted once and kept out of late search.
-                    delta.pre_filter.wait_for_ready().await?;
-                    if delta.pre_filter.selects_nothing() {
+                    delta.filter.prefilter.wait_for_ready().await?;
+                    if delta.filter.prefilter.selects_nothing() {
                         metrics.segments_skipped.add(1);
                         continue;
                     }
@@ -553,7 +541,11 @@ impl ExecutionPlan for ANNIvfBatchExec {
                 pre_filter.clone(),
                 &mut candidates,
                 &metrics,
-                Some((ds.as_ref(), column.as_str(), address_domain)),
+                Some(&UnseenRowSource::new(
+                    ds.clone(),
+                    indices.clone(),
+                    address_domain,
+                )),
             )
             .await?;
             // Per-query top-k merge across deltas, tagged with query_index.
@@ -576,12 +568,7 @@ impl ExecutionPlan for ANNIvfBatchExec {
                     Arc::new(row_id_builder.finish()),
                 ],
             )?;
-            // Every query's hits are merged across deltas into this one batch,
-            // so the hits are translated once here rather than per segment.
-            let batch = match vector_segments_row_addr_to_row_id(&ds, &indices).await? {
-                Some(lookup) => translate_hits_to_row_ids(batch, lookup.as_ref())?,
-                None => batch,
-            };
+            let batch = translate_top_k_to_row_ids(&ds, &indices, address_domain, batch).await?;
             metrics.baseline_metrics.record_output(batch.num_rows());
             DataFusionResult::Ok(batch)
         };

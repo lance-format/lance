@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JString, JValue};
 use jni::sys::jlong;
-use lance::dataset::refs::{Ref, TagContents, TagSnapshot};
-use lance::io::ObjectStoreParams;
+use lance::dataset::refs::{BranchIdentifier, Ref, TagContents, TagSnapshot};
+use lance::io::StorageParams;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -418,6 +418,40 @@ fn update_observation(env: &mut JNIEnv, snapshot: JObject, target: JObject) -> R
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_TagSnapshot_nativePublish(
+    mut env: JNIEnv,
+    snapshot: JObject,
+    target: JObject,
+    metadata: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        publish_observation(&mut env, snapshot, target, metadata)
+    )
+}
+
+fn publish_observation(
+    env: &mut JNIEnv,
+    snapshot: JObject,
+    target: JObject,
+    metadata: JObject,
+) -> Result<()> {
+    let target = clone_dataset(env, &target)?;
+    let metadata = extract_metadata_map(env, &metadata)?;
+    let snapshot: TagSnapshot = unsafe { env.take_rust_field(snapshot, NATIVE_TAG_SNAPSHOT) }?;
+    Ok(block_on(snapshot.publish(&target.inner, metadata))?)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_TagSnapshot_nativeDelete(mut env: JNIEnv, snapshot: JObject) {
+    let result: Result<()> =
+        unsafe { env.take_rust_field::<_, _, TagSnapshot>(snapshot, NATIVE_TAG_SNAPSHOT) }
+            .map_err(Error::from)
+            .and_then(|snapshot| Ok(block_on(snapshot.delete())?));
+    ok_or_throw_without_return!(env, result)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_lance_TagSnapshot_nativeClose(mut env: JNIEnv, snapshot: JObject) {
     let result: Result<()> =
         unsafe { env.take_rust_field::<_, _, TagSnapshot>(snapshot, NATIVE_TAG_SNAPSHOT) }
@@ -697,14 +731,14 @@ pub(super) fn transform_jref_to_ref(jref: JObject, env: &mut JNIEnv) -> Result<R
 fn transform_jstorage_options(
     jstorage_options: JObject,
     env: &mut JNIEnv,
-) -> Result<Option<ObjectStoreParams>> {
+) -> Result<Option<StorageParams>> {
     let storage_options = env.get_optional(&jstorage_options, |env, map_obj| {
         let jmap = JMap::from_env(env, &map_obj)?;
         to_rust_map(env, &jmap)
     })?;
     Ok(storage_options
         .map(|options| {
-            Some(ObjectStoreParams {
+            Some(StorageParams {
                 storage_options_accessor: Some(Arc::new(
                     lance::io::StorageOptionsAccessor::with_static_options(options),
                 )),
@@ -712,6 +746,50 @@ fn transform_jstorage_options(
             })
         })
         .unwrap_or(None))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeDeleteBranchIfMatches(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    branch: JString,
+    identifier: JObject,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_delete_branch_if_matches(&mut env, java_dataset, branch, identifier)
+    )
+}
+
+fn inner_delete_branch_if_matches(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    branch: JString,
+    identifier: JObject,
+) -> Result<()> {
+    let branch: String = branch.extract(env)?;
+    let list = env.get_list(&identifier)?;
+    let mut iter = list.iter(env)?;
+    let mut version_mapping = Vec::with_capacity(list.size(env)? as usize);
+    while let Some(hop) = iter.next(env)? {
+        let hop = env.auto_local(hop);
+        let version = env.call_method(&hop, "getVersion", "()J", &[])?.j()?;
+        let uuid = env
+            .call_method(&hop, "getUuid", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let uuid = env.auto_local(JString::from(uuid));
+        version_mapping.push((version as u64, env.get_string(&uuid)?.into()));
+    }
+    let expected = BranchIdentifier { version_mapping };
+    let dataset =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(
+        dataset
+            .inner
+            .branches()
+            .delete_if_matches(&branch, &expected),
+    )?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

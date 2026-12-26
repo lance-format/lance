@@ -131,7 +131,7 @@ pub fn load_row_id_sequences<'a>(
                     .await
             }
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
 }
 
 pub async fn get_row_id_index(dataset: &Dataset) -> Result<Option<Arc<RowIdIndex>>> {
@@ -621,7 +621,7 @@ pub(crate) async fn translate_addr_treemap_to_row_ids(
 ) -> Result<RowAddrTreeMap> {
     let max_batch_fragments = dataset
         .table_state
-        .object_store
+        .storage
         .io_parallelism()
         .clamp(1, MAX_TRANSLATE_BATCH_FRAGMENTS);
     translate_addr_treemap_with_loader(addrs, max_batch_fragments, |fragment_id| {
@@ -747,6 +747,13 @@ impl DomainMask {
         Self {
             mask,
             domain: MaskDomain::RowId,
+        }
+    }
+
+    pub(crate) fn row_addrs(mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            mask,
+            domain: MaskDomain::RowAddress,
         }
     }
 
@@ -986,7 +993,7 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
             let deletion_vector = fragment.get_deletion_vector().await?;
             Result::Ok((fragment_id, sequence, deletion_vector))
         })
-        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .buffer_unordered(dataset.table_state.storage.io_parallelism())
         .try_collect()
         .await?;
     let fragments: std::collections::HashMap<_, _> = loaded
@@ -1031,7 +1038,7 @@ mod test {
     use lance_core::{ROW_ADDR, ROW_ID, utils::address::RowAddress};
     use lance_datagen::Dimension;
     use lance_index::{IndexType, scalar::ScalarIndexParams};
-    use lance_io::object_store::ObjectStoreParams;
+    use lance_io::storage::StorageParams;
     use std::collections::HashMap;
     use std::collections::HashSet;
 
@@ -1331,7 +1338,7 @@ mod test {
 
         // A cold index build should leave the sequence cache empty.
         let mut dataset = Dataset::open(dir.as_str()).await?;
-        let store = dataset.object_store(None).await?;
+        let store = dataset.storage(None).await?;
         let before = get_row_id_index(&dataset).await?.unwrap();
         let fragments = &dataset.manifest().fragments;
         assert_eq!(fragments.len(), 3);
@@ -1408,8 +1415,8 @@ mod test {
         let failing = Arc::new(FailingProxyStore::new());
         let dataset = DatasetBuilder::from_uri(&uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1417,7 +1424,7 @@ mod test {
             .load()
             .await
             .unwrap();
-        let store = dataset.object_store(None).await.unwrap();
+        let store = dataset.storage(None).await.unwrap();
         let visibility = IndexVisibility::from_physical_rows(
             Arc::new(dataset),
             HashMap::from([(fragment_id, [1, 2, 3].into_iter().collect())]),
@@ -1469,8 +1476,8 @@ mod test {
         );
         let dataset = DatasetBuilder::from_uri(&routed_uri)
             .with_read_params(ReadParams {
-                store_options: Some(ObjectStoreParams {
-                    object_store_wrapper: Some(failing_store.clone()),
+                store_params: Some(StorageParams {
+                    backend_wrappers: vec![failing_store.clone()],
                     ..Default::default()
                 }),
                 ..Default::default()

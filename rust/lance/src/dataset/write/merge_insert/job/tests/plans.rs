@@ -321,7 +321,7 @@ async fn test_source_stats_uses_optimized_target_projection(
         .try_build()
         .unwrap();
     let plan = job
-        .create_plan_with_source(
+        .plan_with_source(
             one_shot_provider(Box::pin(stream)).unwrap(),
             SourceProviderMode::OneShot,
             None,
@@ -960,10 +960,8 @@ async fn test_fast_path_conditional_update() {
 
 /// Verifies that a default find-or-create merge insert
 /// (`WhenMatched::DoNothing` + `WhenNotMatched::InsertAll`) is routed
-/// through the v2 `FullSchemaMergeInsertExec` path. Prior to this
-/// change, `can_use_create_plan` rejected `DoNothing` outright and the
-/// operation fell back to the legacy v1 `Merger`; the assertion below
-/// would fail on `main`. See lance-format/lance#6441.
+/// through the v2 `FullSchemaMergeInsertExec` path rather than the legacy
+/// `Merger`. See lance-format/lance#6441.
 #[tokio::test]
 async fn test_fast_path_find_or_create() {
     let data = lance_datagen::gen_batch()
@@ -1053,7 +1051,7 @@ async fn test_merge_insert_reordered_columns() {
         .try_build()
         .unwrap();
     assert!(
-        job.can_use_create_plan(&new_data.schema()).await.unwrap(),
+        job.plan_route(&new_data.schema()).await.unwrap().is_some(),
         "Reordered schema should be able to use fast path"
     );
 
@@ -1534,15 +1532,13 @@ async fn test_when_matched_delete_no_matches(
     assert_eq!(remaining_keys, vec![1, 2, 3, 4, 5, 6]);
 }
 
-/// Test that MergeInsertPlanner::is_delete_only correctly identifies delete-only operations.
-///
-/// Delete-only is true only when:
-/// - when_matched = Delete
-/// - insert_not_matched = false (WhenNotMatched::DoNothing)
-/// - delete_not_matched_by_source = Keep
+/// Test that the planner builds the delete-only exec exactly for the merges whose
+/// route resolves to `MergeInsertWriteStrategy::DeleteOnly`:
+/// - when_matched = Delete, no inserts, delete_not_matched_by_source = Keep
+/// - when_matched = DoNothing, no inserts, delete_not_matched_by_source = Delete
 ///
 /// This test iterates through all valid combinations of WhenMatched, WhenNotMatched,
-/// and WhenNotMatchedBySource to verify the is_delete_only logic.
+/// and WhenNotMatchedBySource; `route::tests` covers the decision itself.
 #[tokio::test]
 async fn test_is_delete_only() {
     use itertools::iproduct;
@@ -2438,6 +2434,85 @@ async fn test_concurrent_merge_analysis_scopes() {
     assert_eq!(dataset.count_rows(None).await.unwrap(), 4);
 }
 
+/// Row counts are live: a merge that fails partway reports the rows it applied.
+#[rstest::rstest]
+#[case::rewrite_rows(
+    WhenMatched::UpdateAll,
+    false,
+    "FullSchemaMergeInsertExec",
+    "num_updated_rows"
+)]
+#[case::patch_columns(
+    WhenMatched::UpdateAll,
+    true,
+    "InPlaceMergeInsertExec",
+    "num_updated_rows"
+)]
+#[case::delete_only(
+    WhenMatched::Delete,
+    false,
+    "DeleteOnlyMergeInsertExec",
+    "num_deleted_rows"
+)]
+#[tokio::test]
+async fn test_failed_analysis_reports_partial_row_counts(
+    #[case] when_matched: WhenMatched,
+    #[case] rewrite_columns: bool,
+    #[case] node: &str,
+    #[case] metric_name: &str,
+) {
+    let target = record_batch!(
+        ("key", UInt32, [1, 2]),
+        ("value", UInt32, [10, 20]),
+        ("other", UInt32, [5, 6])
+    )
+    .unwrap();
+    let dataset = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![target])
+            .await
+            .unwrap(),
+    );
+    // The second match of key 1 fails the merge after the first was applied.
+    let mut source = record_batch!(
+        ("key", UInt32, [1, 1]),
+        ("value", UInt32, [100, 200]),
+        ("other", UInt32, [7, 8])
+    )
+    .unwrap();
+    let mut builder = MergeInsertBuilder::try_new(dataset, vec!["key".to_owned()]).unwrap();
+    builder
+        .when_matched(when_matched)
+        .when_not_matched(WhenNotMatched::DoNothing);
+    if rewrite_columns {
+        source = source.project(&[0, 1]).unwrap();
+        builder.write_mode(MergeInsertWriteMode::RewriteColumns);
+    }
+    let job = builder.try_build().unwrap();
+
+    let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
+
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Failed);
+    let error = report.execution.error.as_ref().unwrap();
+    assert!(error.contains("Ambiguous merge insert"), "{error}");
+    let operator = report
+        .execution
+        .operators
+        .iter()
+        .find(|operator| operator.name == node)
+        .unwrap_or_else(|| panic!("no {node} in {:?}", report.execution.operators));
+    let counts = operator
+        .metrics
+        .iter()
+        .filter(|metric| metric.name == metric_name)
+        .map(|metric| &metric.value)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        counts,
+        vec![&lance_datafusion::exec::ExecutionMetricValue::Count(1)]
+    );
+}
+
 #[tokio::test]
 async fn test_structured_analysis_failure_after_writing() {
     #[derive(Debug, Default)]
@@ -2596,4 +2671,69 @@ async fn test_execute_cleans_up_managed_blob_payloads_on_mid_write_failure() {
     );
     assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
     assert_eq!(list_dataset_files(&directory), files_before);
+}
+
+/// A merge neither engine can express must fail before writing anything, rather
+/// than commit with part of the requested work left out.
+#[rstest::rstest]
+#[case::delete_with_insert(
+    WhenMatched::Delete,
+    WhenNotMatched::InsertAll,
+    WhenNotMatchedBySource::Keep,
+    "Combining when_matched(Delete) with inserts"
+)]
+#[case::delete_by_source(
+    WhenMatched::UpdateAll,
+    WhenNotMatched::DoNothing,
+    WhenNotMatchedBySource::Delete,
+    "Deleting rows from the target table when there is no match"
+)]
+#[tokio::test]
+async fn test_unsupported_partial_struct_merge_is_rejected(
+    #[case] when_matched: WhenMatched,
+    #[case] when_not_matched: WhenNotMatched,
+    #[case] when_not_matched_by_source: WhenNotMatchedBySource,
+    #[case] message: &str,
+) {
+    // The source supplies only some of the struct's children, which the plan
+    // engine does not accept.
+    let batch = |children: &[&str], keys: Vec<i64>| {
+        let values: ArrayRef = Arc::new(Int64Array::from(vec![0; keys.len()]));
+        let struct_array: ArrayRef = Arc::new(arrow_array::StructArray::from(
+            children
+                .iter()
+                .map(|name| {
+                    let field = Arc::new(Field::new(*name, DataType::Int64, true));
+                    (field, values.clone())
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let keys: ArrayRef = Arc::new(Int64Array::from(keys));
+        RecordBatch::try_from_iter_with_nullable([("key", keys, true), ("s", struct_array, true)])
+            .unwrap()
+    };
+    let target = batch(&["x", "y"], vec![1, 2]);
+    let dataset = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+
+    let error = MergeInsertBuilder::try_new(dataset.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(when_matched)
+        .when_not_matched(when_not_matched)
+        .when_not_matched_by_source(when_not_matched_by_source)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![batch(&["x"], vec![1])])
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(
+        dataset.latest_version_id().await.unwrap(),
+        dataset.version().version
+    );
 }

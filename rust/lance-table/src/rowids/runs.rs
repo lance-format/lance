@@ -133,6 +133,10 @@ impl HoleRuns {
         self.starts.len()
     }
 
+    pub(super) fn span(&self) -> u32 {
+        self.span
+    }
+
     /// Offsets present over the whole span.
     pub fn present_len(&self) -> u32 {
         self.present_before[self.starts.len()]
@@ -168,6 +172,18 @@ impl HoleRuns {
     /// Runs entirely before the present value at `position`.
     fn runs_before_position(&self, position: u32) -> usize {
         self.present_before[..self.starts.len()].partition_point(|&present| present <= position)
+    }
+
+    /// Missing offset ranges strictly between the present values at inclusive
+    /// ranks `first_rank` and `last_rank`.
+    pub(super) fn gaps_between(
+        &self,
+        first_rank: u32,
+        last_rank: u32,
+    ) -> impl DoubleEndedIterator<Item = Range<u32>> + '_ {
+        let lo = self.runs_before_position(first_rank);
+        let hi = self.runs_before_position(last_rank);
+        (lo..hi).map(move |k| self.starts[k]..self.end(k))
     }
 
     /// Offset of the present value at `position`.

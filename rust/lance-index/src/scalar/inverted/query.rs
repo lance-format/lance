@@ -1439,6 +1439,10 @@ impl Tokens {
         self.tokens.is_empty()
     }
 
+    pub(crate) fn has_repeated_terms(&self) -> bool {
+        self.tokens_map.len() < self.tokens.len()
+    }
+
     pub fn token_type(&self) -> &DocType {
         &self.token_type
     }

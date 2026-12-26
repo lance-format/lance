@@ -12,6 +12,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from lance.commit import CommitConflictError
+from lance.dataset import ColumnOrdering
 from lance.mem_wal import (
     CompactedSsTable,
     LsmPointLookupPlanner,
@@ -251,6 +253,54 @@ def test_lsm_scanner_to_reader_json_column(tmp_path):
     assert reader.read_all().sort_by("id") == expected
 
 
+def test_lsm_planner_plans_json_column(tmp_path):
+    """Point lookup and vector search plans return a JSON column as Arrow
+    JSON, the same as Dataset.to_table, not as Lance's stored JSONB bytes."""
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("doc", pa.json_(pa.utf8())),
+            pa.field("vector", pa.list_(pa.float32(), 2)),
+        ]
+    )
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int64()),
+            "doc": pa.array(['{"a": 1}', '{"b": 2}'], pa.json_(pa.utf8())),
+            "vector": pa.array([[0.0, 0.0], [1.0, 1.0]], pa.list_(pa.float32(), 2)),
+        },
+        schema=schema,
+    )
+    base_ds = lance.write_dataset(data, str(tmp_path / "base"), schema=schema)
+    base_ds.initialize_mem_wal()
+    snap = ShardSnapshot(str(uuid.uuid4())).with_current_generation(1)
+
+    expected = base_ds.to_table(columns=["id", "doc"]).sort_by("id")
+    assert expected.schema.field("doc").type == pa.json_(pa.utf8())
+
+    def lookup():
+        return LsmPointLookupPlanner(base_ds, [snap]).plan_lookup(
+            pa.array([1], type=pa.int64())
+        )
+
+    def search():
+        return LsmVectorSearchPlanner(base_ds, [snap], "vector").plan_search(
+            pa.array([1.0, 1.0], pa.float32()), k=2
+        )
+
+    for make_plan, ids in [(lookup, [1]), (search, [1, 2])]:
+        want = expected.filter(pc.is_in(expected["id"], pa.array(ids, pa.int64())))
+        schema = make_plan().schema
+        assert schema.field("doc").type == pa.json_(pa.utf8())
+        for table in [
+            make_plan().to_table(),
+            pa.Table.from_batches(make_plan().to_batches(), schema=schema),
+            make_plan().to_reader().read_all(),
+        ]:
+            assert table.schema.field("doc").type == pa.json_(pa.utf8())
+            assert table.select(["id", "doc"]).sort_by("id") == want
+
+
 def test_lsm_scanner_with_memtables(tmp_path):
     """
     Full-scan via LsmScanner.from_snapshots deduplicates rows across LSM
@@ -294,6 +344,88 @@ def test_lsm_scanner_with_memtables(tmp_path):
     assert len(offset_table) == 2, "Offset-only LSM scan should not require a limit"
 
 
+def test_lsm_scanner_order_by(tmp_path):
+    def rows(ids, names):
+        return pa.table({"id": ids, "name": names}, schema=_LOOKUP_SCHEMA)
+
+    ds = lance.write_dataset(
+        rows([3, 1, 5, 2, 4, 6], ["x", "z", "m", "y", "m", None]),
+        tmp_path / "base",
+        max_rows_per_file=2,
+    )
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(rows([1, 3, 7], ["n", "w", "m"]))
+        writer.delete(pa.table({"id": [2]}))
+        writer.flush()
+        writer.put(rows([1, 8], ["a", None]))
+        writer.delete(pa.table({"id": [3]}))
+
+        order = [ColumnOrdering("name", ascending=False, nulls_first=False), "id"]
+        # Published order: 3(w), 1(n), 4/5/7(m), 6(NULL).
+        published = LsmScanner.latest(lance.dataset(ds.uri))
+        page = published.order_by(order).limit(2, 1).to_table()
+        assert page["id"].to_pylist() == [1, 4]
+        # Writer order: 4/5/7(m), 1(a), 6/8(NULL).
+        scanner = writer.lsm_scanner()
+        assert scanner.order_by(iter(order)) is scanner
+        assert scanner.limit(2, 1).to_reader().read_all()["id"].to_pylist() == [5, 7]
+        scanner.filter("id IN (8, 7, 6, 5, 4, 3, 2, 1, 1)").limit(3)
+        assert scanner.to_table()["id"].to_pylist() == [4, 5, 7]
+        assert scanner.limit(2, 1).to_table()["id"].to_pylist() == [5, 7]
+        ascending = scanner.order_by(["name", "id"]).limit().to_table()
+        assert ascending["id"].to_pylist() == [1, 4, 5, 7, 6, 8]
+        first = [ColumnOrdering("name", nulls_first=True), "id"]
+        assert scanner.order_by(first).limit(2).to_table()["id"].to_pylist() == [6, 8]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_shard_writer_takes_a_dictionary_with_unreachable_entries(tmp_path, nested):
+    def rows(ids, entries):
+        tags = pa.DictionaryArray.from_arrays(
+            pa.array([i % 10 for i in ids], pa.int8()),
+            pa.array([f"tag-{i}" for i in range(entries)]),
+        )
+        if nested:
+            tags = pa.ListArray.from_arrays(range(len(ids) + 1), tags)
+        blobs = lance.blob_array([b"blob"] * len(ids))
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+                pa.field("tag", tags.type),
+                lance.blob_field("blob"),
+            ]
+        )
+        return pa.Table.from_arrays(
+            [pa.array(ids, pa.int64()), tags, blobs], schema=schema
+        )
+
+    ds = lance.write_dataset(rows([0], 10), tmp_path, data_storage_version="2.2")
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        # An int8 key addresses 128 entries.
+        writer.put(rows([11, 12], 130))
+        read = writer.lsm_scanner().filter("id >= 12").project(["tag"]).to_table()
+    expected = [["tag-2"]] if nested else ["tag-2"]
+    assert read["tag"].to_pylist() == expected
+
+
+def test_lsm_scanner_order_by_validation(tmp_path):
+    ds = _mem_wal_dataset(tmp_path)
+    scanner = LsmScanner.from_snapshots(ds, []).project(["id"])
+    with pytest.raises(TypeError, match="list of column names or ColumnOrdering"):
+        scanner.order_by("name")
+    with pytest.raises(TypeError, match="must contain column names or ColumnOrdering"):
+        scanner.order_by([1])
+    scanner.order_by(["name"])
+    assert scanner.count_rows() == 3
+    with pytest.raises(OSError, match="not in the scan projection"):
+        scanner.to_table()
+    assert scanner.order_by(None).to_table().num_rows == 3
+    with pytest.raises(ValueError, match="order_by column 'missing' not found"):
+        scanner.order_by(["missing"])
+
+
 def test_lsm_scanner_full_text_search_with_memtables(tmp_path):
     schema = pa.schema(
         [
@@ -334,6 +466,9 @@ def test_lsm_scanner_full_text_search_with_memtables(tmp_path):
         with pytest.raises(TypeError, match="FullTextQuery.*str"):
             scanner.full_text_search("user")  # type: ignore[arg-type]
         assert scanner.full_text_search(query) is scanner
+        with pytest.raises(OSError, match="order_by with vector or full-text search"):
+            scanner.order_by(["id"]).to_table()
+        scanner.order_by([])
         hits = scanner.with_row_address().with_memtable_gen().project(["id"]).to_table()
         columns = ["id", "_rowaddr", "_memtable_gen"]
         active = hits.select(columns).sort_by("id")
@@ -581,23 +716,66 @@ def test_lsm_fts_filter_on_stored_score_and_missing_label(tmp_path):
     assert hits["_score"][0].as_py() > 0
 
 
-def test_lsm_scanner_json_column(tmp_path):
-    """Every LsmScanner read method returns a JSON column as Arrow JSON, the
-    same as Dataset.to_table, not as Lance's stored JSONB bytes."""
+def test_shard_writer_view_columns(tmp_path):
     schema = pa.schema(
         [
             pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
-            pa.field("doc", pa.json_(pa.utf8())),
+            pa.field("name", pa.string_view()),
+            pa.field("data", pa.binary_view()),
         ]
     )
-    docs = pa.array(['{"a": 1}', '{"b": 2}'], pa.json_(pa.utf8()))
-    data = pa.table({"id": pa.array([1, 2], pa.int64()), "doc": docs}, schema=schema)
+    rows = pa.table(
+        {
+            "id": [1, 2, 3, 4],
+            "name": ["base", "short", "a longer string stored out of line", None],
+            "data": [b"base", b"", b"\xff\x00abcdefghijklmn", None],
+        },
+        schema=schema,
+    )
+    ds = lance.write_dataset(rows.slice(0, 1), tmp_path / "base")
+    ds.initialize_mem_wal()
+    expected = rows.cast(ds.schema)
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(rows.slice(1))
+        assert writer.lsm_scanner().to_table().sort_by("id") == expected
+        writer.flush()
+        assert LsmScanner.latest(ds).to_table().sort_by("id") == expected
+
+
+def test_lsm_scanner_json_column(tmp_path):
+    """Every LsmScanner read method returns a JSON column as Arrow JSON, the
+    same as Dataset.to_table, not as Lance's stored JSONB bytes. A writer
+    takes Arrow JSON back, at the top level and inside a struct or a list."""
+    json_type = pa.json_(pa.utf8())
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("doc", json_type),
+            pa.field("payload", pa.struct([pa.field("doc", json_type)])),
+            pa.field("items", pa.list_(json_type)),
+        ]
+    )
+
+    def rows(ids, docs, schema):
+        docs = pa.array(docs, json_type)
+        payload = pa.StructArray.from_arrays(
+            [docs], fields=[schema.field("payload").type.field(0)]
+        )
+        items = pa.ListArray.from_arrays(list(range(len(ids) + 1)), docs)
+        columns = [pa.array(ids, pa.int64()), docs, payload, items]
+        return pa.Table.from_arrays(columns, schema=schema)
+
+    data = rows([1, 2], ['{"a": 1}', '{"b": 2}'], schema)
     base_ds = lance.write_dataset(data, str(tmp_path / "base"), schema=schema)
     base_ds.initialize_mem_wal()
     snap = ShardSnapshot(str(uuid.uuid4())).with_current_generation(1)
 
     expected = base_ds.to_table().sort_by("id")
-    assert expected.schema.field("doc").type == pa.json_(pa.utf8())
+    assert expected.schema.field("doc").type == json_type
+    assert expected.schema.field("payload").type.field(0).type == json_type
+    assert expected.schema.field("items").type.value_type == json_type
 
     def scanner():
         return LsmScanner.from_snapshots(base_ds, [snap])
@@ -605,6 +783,17 @@ def test_lsm_scanner_json_column(tmp_path):
     assert scanner().to_table().sort_by("id") == expected
     assert pa.Table.from_batches(scanner().to_batches()).sort_by("id") == expected
     assert scanner().count_rows() == 2
+
+    with base_ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(base_ds.to_table())
+        extra = rows([3, 4], ['{"c":3}', None], base_ds.schema)
+        writer.put(extra)
+        combined = pa.concat_tables([expected, extra])
+        assert writer.lsm_scanner().to_table().sort_by("id") == combined
+        writer.flush()
+        assert LsmScanner.latest(base_ds).to_table().sort_by("id") == combined
 
 
 def test_shard_writer_flush_publishes_pending_writes(tmp_path):
@@ -723,6 +912,33 @@ def test_shard_writer_lsm_scanner_reads_frozen_memtables(tmp_path):
             assert sorted(table["id"].to_pylist()) == list(range(row_id + 1))
 
 
+@pytest.mark.parametrize("source", ["dataset", "scanner", "reader"])
+def test_shard_writer_takes_lance_sources(tmp_path, source):
+    # Reading a Lance stream inside `put` or `delete` used to crash the process.
+    ds = lance.write_dataset(
+        _lookup_table([1, 2, 3], "base"), tmp_path / "base", schema=_LOOKUP_SCHEMA
+    )
+    ds.initialize_mem_wal()
+
+    def lance_source(name, ids):
+        src = lance.write_dataset(
+            _lookup_table(ids, name), tmp_path / name, schema=_LOOKUP_SCHEMA
+        )
+        return {
+            "dataset": lambda: src,
+            "scanner": src.scanner,
+            "reader": lambda: src.scanner(batch_size=1).to_reader(),
+        }[source]()
+
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(lance_source("new", [3, 4]))
+        writer.delete(lance_source("old", [2]))
+        table = writer.lsm_scanner().to_table()
+
+    rows = {row["id"]: row["name"] for row in table.to_pylist()}
+    assert rows == {1: "base_1", 3: "new_3", 4: "new_4"}
+
+
 def test_shard_writer_delete_binding_masks_base_row(tmp_path):
     ds_path = str(tmp_path / "base")
     shard_id = str(uuid.uuid4())
@@ -785,7 +1001,9 @@ def test_shard_writer_reader_byte_limit(tmp_path, operation, max_bytes):
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-@pytest.mark.parametrize("slice_kind", ["array", "buffer", "dictionary", "nested"])
+@pytest.mark.parametrize(
+    "slice_kind", ["array", "buffer", "dictionary", "nested", "list", "large_list"]
+)
 def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_kind):
     max_bytes = 64 * 1024
     dictionary_type = pa.dictionary(pa.int8(), pa.string())
@@ -794,9 +1012,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
         "buffer": pa.string(),
         "dictionary": dictionary_type,
         "nested": pa.struct([("value", dictionary_type)]),
+        "list": pa.list_(pa.string()),
+        "large_list": pa.large_list(pa.string()),
     }[slice_kind]
     schema = pa.schema([_LOOKUP_SCHEMA.field("id"), pa.field("name", name_type)])
     base_name = {"value": "base"} if slice_kind == "nested" else "base"
+    if slice_kind in ("list", "large_list"):
+        base_name = ["base"]
     base = pa.table({"id": [0], "name": [base_name]}, schema=schema)
     ds = lance.write_dataset(base, tmp_path / "base")
     ds.initialize_mem_wal()
@@ -821,8 +1043,13 @@ def test_shard_writer_reader_retained_parent_limit(tmp_path, operation, slice_ki
                     ],
                 )
                 del parent
+            elif slice_kind in ("list", "large_list"):
+                names = pa.array(
+                    [["x" * parent_bytes], ["small"], ["unused"]], type=name_type
+                ).slice(1, 1)
             else:
-                names = pa.array(["small", "x" * parent_bytes]).slice(0, 1)
+                # A nonzero offset must not copy or charge the discarded prefix.
+                names = pa.array(["x" * parent_bytes, "small"]).slice(1, 1)
                 if slice_kind in ("dictionary", "nested"):
                     names = pa.DictionaryArray.from_arrays(
                         pa.array([0], pa.int8()), names
@@ -929,7 +1156,8 @@ def test_shard_writer_reader_foreign_owners(tmp_path, operation, layout, reader_
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
-def test_shard_writer_reader_row_limit(tmp_path, operation):
+@pytest.mark.parametrize("limit", ["max_memtable_rows", "max_memtable_batches"])
+def test_shard_writer_reader_memtable_limit(tmp_path, operation, limit):
     ds = lance.write_dataset(_lookup_table([0], "base"), tmp_path / "base")
     ds.initialize_mem_wal()
     generated = 0
@@ -941,8 +1169,8 @@ def test_shard_writer_reader_row_limit(tmp_path, operation):
             yield _lookup_table([i], "input").to_batches()[0]
 
     reader = pa.RecordBatchReader.from_batches(_LOOKUP_SCHEMA, batches())
-    with ds.mem_wal_writer(str(uuid.uuid4()), max_memtable_rows=2) as writer:
-        with pytest.raises(OSError, match="exceeds max_memtable_rows=2"):
+    with ds.mem_wal_writer(str(uuid.uuid4()), **{limit: 2}) as writer:
+        with pytest.raises(OSError, match=f"exceeds {limit}=2"):
             getattr(writer, operation)(reader)
         assert generated == 3
         assert writer.stats()["put_count"] == 0
@@ -1027,6 +1255,81 @@ def _vector_search_table(ids):
     )
 
 
+def test_lsm_scanner_nearest_reads_unpublished_vectors(tmp_path):
+    def rows(ids, eligible):
+        return _vector_search_table(ids).append_column("eligible", pa.array(eligible))
+
+    ds = lance.write_dataset(
+        rows([10, 20, 30], [False, True, True]), tmp_path / "vec", max_rows_per_file=1
+    )
+    ds.initialize_mem_wal()
+    query = pa.array([0.0, 0.1, 0.2, 0.3], type=pa.float32())
+
+    def search(scanner):
+        return scanner.project(["id"]).filter("eligible").nearest("vector", query, k=2)
+
+    with ds.mem_wal_writer(
+        str(uuid.uuid4()), durable_write=True, max_wal_buffer_size=1
+    ) as writer:
+        writer.put(rows([1, 2], [True, True]))
+        writer.flush()
+        # Both old SSTable hits must be shadowed, even though the update fails
+        # the filter and the tombstone has no vector to score.
+        writer.put(rows([0, 1], [True, False]))
+        writer.delete(pa.table({"id": pa.array([2], type=pa.int32())}))
+
+        published = search(LsmScanner.latest(lance.dataset(ds.uri)))
+        assert published.to_table()["id"].to_pylist() == [1, 2]
+        scanner = search(writer.lsm_scanner())
+        hits = scanner.to_table()
+        # Exact squared L2 distances for the eligible live IDs 0, 20 and 30
+        # are 0, 16 and 36 respectively.
+        assert hits.column_names == ["id", "_distance"]
+        assert hits["id"].to_pylist() == [0, 20]
+        assert hits["_distance"].to_pylist() == pytest.approx([0.0, 16.0])
+
+        metadata = scanner.with_row_address().with_memtable_gen().to_table()
+        assert metadata["_rowaddr"].to_pylist() == [None, 1 << 32]
+        assert metadata["_memtable_gen"].to_pylist() == [2, 0]
+        page = scanner.nearest("vector", query, k=1).limit(1, offset=1).to_table()
+        assert page.equals(metadata.slice(1, 1))
+
+        writer.flush()
+        assert search(writer.lsm_scanner()).to_table().equals(hits)
+        assert search(LsmScanner.latest(lance.dataset(ds.uri))).to_table().equals(hits)
+        assert published.to_table()["id"].to_pylist() == [1, 2]
+
+
+def test_lsm_scanner_nearest_invalid_query(tmp_path):
+    ds = lance.write_dataset(_vector_search_table([10, 20, 30]), tmp_path / "vec")
+    scanner = LsmScanner.from_snapshots(ds, []).project(["id"])
+    query = pa.array([1.0] * _VDIM, type=pa.float32())
+    assert scanner.nearest("vector", query, k=1, metric="dot") is scanner
+    with pytest.raises(ValueError, match="k must be positive"):
+        scanner.nearest("vector", query, k=0)
+    with pytest.raises(ValueError, match="non-zero length"):
+        scanner.nearest("vector", query.slice(0, 0))
+    with pytest.raises(ValueError, match="non-null"):
+        scanner.nearest("vector", pa.array([None] * _VDIM, type=pa.float32()))
+    with pytest.raises(ValueError, match="manhattan"):
+        scanner.nearest("vector", query, metric="manhattan")
+    exact = ds.to_table(
+        columns=["id", "_distance"],
+        nearest={
+            "column": "vector",
+            "q": query,
+            "k": 1,
+            "metric": "dot",
+            "use_index": False,
+        },
+    )
+    assert scanner.to_table().equals(exact)
+
+    with pytest.raises(OSError, match="dimension 3 does not match column dimension 4"):
+        scanner.nearest("vector", query.slice(0, 3)).to_table()
+    assert scanner.nearest("vector", query, k=1).to_table()["id"].to_pylist() == [10]
+
+
 @pytest.mark.parametrize("pk_columns", [None, ["id"]])
 @pytest.mark.parametrize("distance_type", [None, "l2"])
 def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
@@ -1083,6 +1386,20 @@ def test_lsm_vector_search_filter_binding(tmp_path, pk_columns, distance_type):
         planner.plan_search(
             query, k=20, nprobes=2, columns=["id"], overfetch_factor=math.inf
         )
+
+
+@pytest.mark.parametrize("filter", ["MyVal = 20", "MYVAL = 20", '"MyVal" = 20'])
+def test_lsm_vector_search_filter_mixed_case_column(tmp_path, filter):
+    rows = _vector_search_table([1, 2, 3]).append_column(
+        "MyVal", pa.array([10, 20, 30])
+    )
+    ds = lance.write_dataset(rows, tmp_path / "vec")
+    ds.initialize_mem_wal()
+
+    planner = LsmVectorSearchPlanner(ds, [], "vector", filter=filter)
+    query = pa.array([0.1, 0.2, 0.3, 0.4], type=pa.float32())
+    hits = planner.plan_search(query, k=3, columns=["id"]).to_table()
+    assert hits["id"].to_pylist() == [2]
 
 
 def test_lsm_vector_search_planner_inner_product_alias(tmp_path):
@@ -1280,6 +1597,17 @@ def _mem_wal_dataset(tmp_path, name: str = "ds"):
     )
 
 
+def test_initialize_mem_wal_conflict_after_overwrite(tmp_path):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)
+    stale = lance.dataset(tmp_path)
+    ds.insert(data, mode="overwrite")
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        stale.initialize_mem_wal()
+    assert exc_info.value.retryable is False
+
+
 def test_initialize_mem_wal_manual(tmp_path):
     ds = _mem_wal_dataset(tmp_path)
     ds.initialize_mem_wal()
@@ -1386,6 +1714,7 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     ds = _mem_wal_dataset(tmp_path)
     ds.initialize_mem_wal(
         durable_write=False,
+        max_memtable_rows=1,
         max_memtable_size=8 * 1024 * 1024,
         max_wal_flush_interval_ms=250,
     )
@@ -1397,6 +1726,21 @@ def test_initialize_mem_wal_writer_config_defaults(tmp_path):
     assert defaults["max_wal_flush_interval_ms"] == "250"
     # Every ShardWriterConfig tunable is recorded once any default is set.
     assert "enable_memtable" in defaults
+
+    reopened = lance.dataset(tmp_path / "ds")
+    shard_id = str(uuid.uuid4())
+    batch = _lookup_table([4, 5], "new").to_batches()[0]
+    with reopened.mem_wal_writer(shard_id, durable_write=True) as writer:
+        with pytest.raises(OSError, match="exceeds max_memtable_rows=1"):
+            writer.put(batch)
+        with pytest.raises(
+            OSError, match="max_memtable_batches must be greater than zero"
+        ):
+            reopened.mem_wal_writer(shard_id, max_memtable_batches=0)
+        writer.put(_lookup_table([6], "incumbent").to_batches()[0])
+        writer.flush()
+    with reopened.mem_wal_writer(shard_id, max_memtable_rows=100_000) as writer:
+        writer.put(batch)
 
 
 def test_initialize_mem_wal_no_writer_config_defaults_when_unset(tmp_path):

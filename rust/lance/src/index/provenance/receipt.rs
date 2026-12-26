@@ -9,12 +9,12 @@ use std::sync::Arc;
 use futures::{StreamExt, TryStreamExt};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::IndexMetadata;
-use object_store::ObjectStoreExt;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Snapshot, indexed_data_differs, same_physical_segment, staged_v0};
+use super::{Snapshot, StagedCoverageMode, indexed_data_differs, same_physical_segment, staged_v0};
+use crate::index::frag_reuse_with_stable_row_ids::has_frag_reuse_with_stable_row_ids;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::segment::segment_has_inverted_details;
 use crate::{Dataset, Error, Result};
@@ -115,16 +115,14 @@ impl StagedCoverageRecord {
 
 /// Bind the evidence to the snapshot the worker actually read. Explicit V1
 /// checkouts may lack an ETag even when the underlying object has one.
-fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
+async fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
     let manifest = &dataset.manifest;
-    let fragments = ids
-        .iter()
-        .map(|id| {
-            let i = manifest
-                .fragments
-                .binary_search_by_key(&u64::from(*id), |fragment| fragment.id)
-                .ok()?;
-            let mut fragment = manifest.fragments.get(i)?.clone();
+    let id_u64s: Vec<u64> = ids.iter().map(|&id| u64::from(id)).collect();
+    let loaded = dataset.table_view().load_fragments(&id_u64s).await?;
+    let fragments = loaded
+        .into_iter()
+        .map(|fragment| {
+            let mut fragment = fragment?.into_owned();
             // Sizing a file mutates this cache on one handle. It is not
             // part of the snapshot identity shared with another process.
             for file in fragment.files.iter_mut().chain(
@@ -184,8 +182,8 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
 pub(super) const FILE_IDENTITY_CONCURRENCY: usize = 8;
 
 async fn staged_index_file_identities(
-    store: &lance_io::object_store::ObjectStore,
-    directory: &object_store::path::Path,
+    store: &lance_io::storage::Storage,
+    directory: &lance_io::storage::Path,
     index_files: &[lance_table::format::IndexFile],
 ) -> Result<Vec<StagedIndexFile>> {
     let concurrency = FILE_IDENTITY_CONCURRENCY.min(store.io_parallelism()).max(1);
@@ -193,23 +191,19 @@ async fn staged_index_file_identities(
         .iter()
         .filter(|file| file.path != STAGED_COVERAGE_FILE)
         .map(|file| {
-            let path = object_store::path::Path::parse(format!("{directory}/{}", file.path))?;
+            let path = lance_io::storage::Path::parse(format!("{directory}/{}", file.path))?;
             Ok((file.path.clone(), path))
         })
         .collect::<Result<Vec<_>>>()?;
-    let inner = store.inner.clone();
     let mut files: Vec<StagedIndexFile> = futures::stream::iter(requests)
-        .map(|(name, path)| {
-            let inner = inner.clone();
-            async move {
-                let meta = inner.head(&path).await?;
-                Ok::<_, Error>(StagedIndexFile {
-                    path: name,
-                    size: meta.size,
-                    etag: meta.e_tag,
-                    version: meta.version,
-                })
-            }
+        .map(|(name, path)| async move {
+            let meta = store.stat(&path).await?;
+            Ok::<_, Error>(StagedIndexFile {
+                path: name,
+                size: meta.size,
+                etag: meta.e_tag,
+                version: meta.version,
+            })
         })
         .buffered(concurrency)
         .try_collect()
@@ -247,15 +241,25 @@ fn index_details_hash(details: Option<&prost_types::Any>) -> Option<String> {
     Some(hash)
 }
 
-/// Bind a merge's output to the snapshot against which its inputs were
-/// validated. Its metadata can carry the oldest input's version for row
-/// address provenance, which does not describe when its indexed values held.
+/// A merge can retain an older version for address translation. Even at the
+/// current version, stable-row-ID fragment reuse may require proof of physical
+/// coverage: copied zones can have different boundaries from a fresh build.
 pub(crate) async fn record_written_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
     if segment.dataset_version >= dataset.manifest.version {
-        return Ok(());
+        if !dataset.manifest.uses_stable_row_ids() || !staged_v0::uses_build_receipt(segment) {
+            return Ok(());
+        }
+        let indices = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await?;
+        if !has_frag_reuse_with_stable_row_ids(&dataset.manifest, &indices) {
+            return Ok(());
+        }
     }
     record_built_coverage(dataset, segment).await
 }
@@ -272,7 +276,7 @@ pub(in crate::index) async fn record_built_coverage(
     let Some(bitmap) = &segment.fragment_bitmap else {
         return Ok(());
     };
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
@@ -297,7 +301,7 @@ pub(in crate::index) async fn record_built_segment_coverage(
     dataset: &Dataset,
     segment: &crate::index::IndexSegment,
 ) -> Result<()> {
-    let store = dataset.table_state.object_store.clone();
+    let store = dataset.table_state.storage.clone();
     let directory = dataset.indices_dir().join(segment.uuid().to_string());
     record_built_coverage_parts(
         dataset,
@@ -318,8 +322,8 @@ pub(in crate::index) async fn record_built_segment_coverage(
 #[allow(clippy::too_many_arguments)]
 async fn record_built_coverage_parts(
     dataset: &Dataset,
-    store: &lance_io::object_store::ObjectStore,
-    directory: &object_store::path::Path,
+    store: &lance_io::storage::Storage,
+    directory: &lance_io::storage::Path,
     uuid: Uuid,
     fields: &[i32],
     covering_fields: &[i32],
@@ -354,7 +358,7 @@ async fn record_built_coverage_parts(
     let snapshot_digest = if local_only {
         None
     } else {
-        staged_snapshot_digest(dataset, &fragments)?
+        staged_snapshot_digest(dataset, &fragments).await?
     };
     let record = StagedCoverageRecord {
         uuid,
@@ -405,14 +409,14 @@ pub(super) async fn read_staged_coverage_record(
     {
         return Ok(Some((local.record, Some(local.snapshot))));
     }
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let location = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string())
         .join(STAGED_COVERAGE_FILE);
-    let result = match store.inner.get(&location).await {
+    let result = match store.read_object(&location).await {
         Ok(result) => result,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(lance_io::storage::Error::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     let record = serde_json::from_slice(&result.bytes().await?).map_err(|error| {
@@ -423,7 +427,7 @@ pub(super) async fn read_staged_coverage_record(
 
 pub(super) enum CoverageComparison {
     Rebased,
-    Endpoints { overlay_watermark: Option<u64> },
+    Endpoints(StagedCoverageMode),
 }
 
 pub(super) async fn check_staged_coverage_record(
@@ -440,7 +444,7 @@ pub(super) async fn check_staged_coverage_record(
     else {
         return Ok(RoaringBitmap::new());
     };
-    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
+    let CoverageComparison::Endpoints(mode) = comparison else {
         // The recorded snapshot really supplied these files. Rebase already
         // dealt with changes after it and cannot enlarge that proven bitmap.
         return Ok(record
@@ -449,12 +453,19 @@ pub(super) async fn check_staged_coverage_record(
             .filter(|id| ambiguous.contains(*id))
             .collect());
     };
+    // A restamped segment cannot use its declared version as a build watermark.
+    let overlay_watermark = if record.snapshot_version == segment.dataset_version {
+        mode.overlay_watermark(segment)
+    } else {
+        None
+    };
     let built = Snapshot::new(built);
     let current = Snapshot::new(dataset.clone());
+    let fields = indexed.iter().copied().collect::<Vec<_>>();
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {
         if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
+            && !indexed_data_differs(&built, &current, id, &fields, overlay_watermark).await?
         {
             verified.insert(id);
         }
@@ -474,7 +485,7 @@ pub(super) async fn validate_staged_coverage_record(
     if !record.matches_segment(segment) || record.snapshot_version > dataset.manifest.version {
         return Ok(None);
     }
-    let store = dataset.object_store_for_index(segment).await?;
+    let store = dataset.storage_for_index(segment).await?;
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
@@ -498,7 +509,7 @@ pub(super) async fn validate_staged_coverage_record(
                 (Some(actual), Some(expected)) => actual == expected,
                 _ => {
                     record.snapshot_digest.is_some()
-                        && staged_snapshot_digest(&built, &record.fragments)?
+                        && staged_snapshot_digest(&built, &record.fragments).await?
                             == record.snapshot_digest
                 }
             };

@@ -23,6 +23,7 @@ use lance_core::datatypes::OnMissing;
 use lance_index::IndexCriteria;
 use lance_index::scalar::minhash_lsh::{MinHashLshIndexParams, MinHashQuery};
 use lance_index::vector::DIST_COL;
+use lance_select::MaskDomain;
 use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
@@ -156,7 +157,11 @@ impl Scanner {
         } else {
             let overlay_block = stale_rows.block_mask().await?;
             let prefilter_source = self
-                .prefilter_source(filter_plan, self.get_indexed_frags(&segments))
+                .prefilter_source(
+                    filter_plan,
+                    self.get_indexed_frags(&segments),
+                    MaskDomain::RowId,
+                )
                 .await?;
             let segments = self.prune_minhash_segments(segments).await;
             Some(Arc::new(MinHashSearchExec::new(
@@ -237,7 +242,7 @@ impl Scanner {
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect();
-        if target == *self.dataset.table_state.fragment_bitmap
+        if target == **self.dataset.fragment_bitmap()
             || validate_segment_params_compatible(&[], &segments).is_err()
         {
             // Keep the full set so the execution node still reports mismatched parameters.

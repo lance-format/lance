@@ -25,15 +25,18 @@ pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
 mod pagination_vector;
+mod partial_state;
 mod plan;
 mod sort_view;
 mod source;
 mod split;
 #[cfg(test)]
 pub mod test_dataset;
+mod total_order;
 mod vector;
 
 pub(crate) use filter_schema::TableFilterSchema;
+pub(crate) use sort_view::bound_sort_input;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use aggregate_split::AggregateSplitPlan;
@@ -51,12 +54,16 @@ pub use pagination::{
     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
     encode_page_token,
 };
+pub use partial_state::{
+    LateMaterialization, PartialScanOptions, scan_partial_state, scan_partial_state_with_options,
+};
 pub use source::TakeOperation;
-pub use split::SplitOptions;
+pub use split::{IndexSplitPolicy, SplitOptions};
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::pin::Pin;
+use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
 
@@ -75,11 +82,11 @@ use lance_datafusion::projection::{
     ProjectionPlan, inline_derived_columns, parse_schema_with_derived_columns,
 };
 use lance_file::reader::FileReaderOptions;
-use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::query::{FtsQuery, FtsQueryNode, fill_fts_query_column};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
 use lance_index::vector::{ProbeParams, Query};
 use lance_io::stream::RecordBatchStream;
 // Re-exported so callers of `Scanner::with_row_id_prefilter` can name the mask
@@ -166,6 +173,40 @@ impl ColumnOrdering {
             ascending: false,
             nulls_first: false,
             column_name,
+        }
+    }
+}
+
+/// Coverage required from scalar indices for an expression filter.
+///
+/// See [`Scanner::scalar_index_policy`] for the supported scans.
+///
+/// ```
+/// # use lance::dataset::scanner::ScalarIndexPolicy;
+/// assert_eq!("require_full".parse::<ScalarIndexPolicy>()?, ScalarIndexPolicy::RequireFull);
+/// # Ok::<(), lance::Error>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScalarIndexPolicy {
+    /// Allow fallback to evaluating the filter on data, subject to [`Scanner::fast_search`].
+    #[default]
+    Auto,
+    /// Require an exact index result for every selected fragment before execution.
+    RequireFull,
+}
+
+impl FromStr for ScalarIndexPolicy {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if value.eq_ignore_ascii_case("require_full") {
+            Ok(Self::RequireFull)
+        } else {
+            Err(Error::invalid_input(format!(
+                "unknown scalar_index_policy '{value}', expected auto or require_full"
+            )))
         }
     }
 }
@@ -539,6 +580,14 @@ struct ScalarIndexSelection {
     segment_uuids: Option<Arc<HashSet<Uuid>>>,
 }
 
+type FilterFlatKnnInput = dyn Fn(Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> + Send + Sync;
+
+#[derive(Clone)]
+struct FlatKnnPrefilter {
+    columns: Vec<String>,
+    filter: Arc<FilterFlatKnnInput>,
+}
+
 #[derive(Clone)]
 pub struct Scanner {
     dataset: Arc<Dataset>,
@@ -576,9 +625,14 @@ pub struct Scanner {
 
     /// Optional full text search query
     full_text_query: Option<FullTextSearchQuery>,
+    /// Optional match count for the immediate SHOULD clauses of a root Boolean query.
+    minimum_should_match: Option<usize>,
 
     /// Logical FTS binding, cached independently of the segments searched by a plan.
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
+    /// Columns where FTS bypasses any on-disk inverted index and scans flat
+    /// with the supplied tokenizer settings, keyed by resolved final field ID.
+    flat_fts_params: Option<Arc<HashMap<i32, InvertedIndexParams>>>,
 
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.
@@ -631,6 +685,8 @@ pub struct Scanner {
     sort_input_batch_bytes: Option<usize>,
 
     nearest: Option<Query>,
+    /// A filter over the rows of a wholly flat vector search, before scoring.
+    flat_knn_prefilter: Option<FlatKnnPrefilter>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,
     probe_params: ProbeParams,
@@ -649,6 +705,7 @@ pub struct Scanner {
     /// scalar indices do not work well (though we should also improve our planning
     /// to handle this better in the future as well)
     use_scalar_index: bool,
+    scalar_index_policy: ScalarIndexPolicy,
 
     /// Scalar indices that must not participate in expression-filter planning.
     ignored_scalar_index_names: HashSet<String>,
@@ -777,7 +834,7 @@ impl Dataset {
                         "fragment_ids contains duplicate fragment IDs: {fragment_ids:?}"
                     )));
                 }
-                let unknown = &fragment_set - self.table_state.fragment_bitmap.as_ref();
+                let unknown = &fragment_set - self.fragment_bitmap().as_ref();
                 if !unknown.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "fragment_ids contains unknown fragment IDs: {:?}",
@@ -867,7 +924,7 @@ impl Dataset {
                             "Scalar index '{index_name}' segment {segment_uuid} is missing fragment coverage"
                         ))
                     })?;
-                let current_coverage = coverage & self.table_state.fragment_bitmap.as_ref();
+                let current_coverage = coverage & self.fragment_bitmap().as_ref();
                 if current_coverage.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} does not cover any current dataset fragments"
@@ -1478,7 +1535,12 @@ mod tests {
             let mut scanner = dataset.scan();
             scanner.with_row_id();
             let read = scanner
-                .filtered_read_source(&mut filter_plan, false, None)
+                .filtered_read_source(
+                    &mut filter_plan,
+                    scanner.source_projection().unwrap(),
+                    false,
+                    None,
+                )
                 .await
                 .unwrap();
             let scan_plan = datafusion::physical_plan::displayable(read.plan.as_ref())

@@ -51,8 +51,8 @@ class IndicesBuilder:
         dataset: LanceDataset
             the dataset containing the data
         column: str
-            The vector column to index, must be a fixed size list of floats
-            (or unsigned integers for hamming distance) or 1-dimensional
+            The vector column to index, must be a fixed size list of floats or
+            int8 (or unsigned integers for hamming distance) or 1-dimensional
             fixed-shape tensor column.
         """
         self.dataset = dataset
@@ -120,6 +120,9 @@ class IndicesBuilder:
         num_partitions = self._determine_num_partitions(num_partitions, num_rows)
         self._verify_ivf_sample_rate(sample_rate, num_partitions, num_rows)
         distance_type = self._normalize_distance_type(distance_type)
+        self._verify_int8_distance_type(
+            "IVF", distance_type, ("l2", "euclidean", "dot")
+        )
         num_partitions = self._verify_ivf_params(num_partitions)
 
         if accelerator is None:
@@ -141,12 +144,7 @@ class IndicesBuilder:
                 raise NotImplementedError(
                     "fragment_ids is not supported with accelerator IVF training"
                 )
-            if self.column[0] not in self.dataset.schema.names:
-                # The accelerated trainer reads the column as a top-level one.
-                raise NotImplementedError(
-                    f"Accelerator IVF training does not support the nested column "
-                    f"{self.column[0]}; use accelerator=None"
-                )
+            self._verify_accelerator_value_type()
             # Use accelerator to train ivf centroids
             from lance.vector import train_ivf_centroids_on_accelerator
 
@@ -218,6 +216,7 @@ class IndicesBuilder:
         num_subvectors = self._normalize_pq_params(num_subvectors, self.dimension)
         self._verify_pq_sample_rate(num_rows, sample_rate, num_bits)
         distance_type = ivf_model.distance_type
+        self._verify_pq_distance_type(distance_type)
         pq_codebook = indices.train_pq_model(
             self.dataset._ds,
             self.column[0],
@@ -264,6 +263,7 @@ class IndicesBuilder:
             - "ivf_centroids": centroids
             - "pq_codebook": PQ codebook
         """
+        self._verify_pq_distance_type(self._normalize_distance_type(distance_type))
         if is_cuvs_accelerator(accelerator):
             if fragment_ids is not None:
                 raise NotImplementedError(
@@ -347,6 +347,8 @@ class IndicesBuilder:
             The path of the partition assignment dataset (will be equal to
             output_uri unless the value is None)
         """
+        self._verify_accelerator_value_type()
+
         from lance.dependencies import torch
         from lance.torch import _to_device
         from lance.torch.kmeans import KMeans
@@ -404,6 +406,7 @@ class IndicesBuilder:
         dimension = self.dimension
         num_subvectors = pq.num_subvectors
         distance_type = ivf.distance_type
+        self._verify_pq_distance_type(distance_type)
         if fragments is None:
             fragments = [f._fragment for f in self.dataset.get_fragments()]
         elif len(fragments) == 0:
@@ -498,6 +501,7 @@ class IndicesBuilder:
         pq_dimension = self.dimension
         num_subvectors = pq.num_subvectors
         distance_type = ivf.distance_type
+        self._verify_pq_distance_type(distance_type)
 
         if isinstance(filenames, list):
             from lance.lance import indices
@@ -635,14 +639,42 @@ class IndicesBuilder:
             _, value_type = vector_type
             if not (
                 pa.types.is_floating(value_type)
+                or pa.types.is_int8(value_type)
                 or pa.types.is_unsigned_integer(value_type)
             ):
                 raise TypeError(
-                    f"Vector column {c} must have floating or unsigned integer "
-                    f"value type, got {value_type}"
+                    f"Vector column {c} must have floating, int8 or unsigned "
+                    f"integer value type, got {value_type}"
                 )
+            if pa.types.is_int8(value_type) and pa.types.is_list(field.type):
+                # Multivectors need cosine, which has no int8 index.
+                raise TypeError(f"Multivector column {c} cannot have int8 values")
 
         return column
+
+    def _is_int8_column(self) -> bool:
+        _, value_type = self._describe_vector_type(self._field(self.column[0]).type)
+        return pa.types.is_int8(value_type)
+
+    def _verify_pq_distance_type(self, distance_type: str):
+        self._verify_int8_distance_type("IVF_PQ", distance_type, ("l2", "euclidean"))
+
+    def _verify_int8_distance_type(self, step: str, distance_type: str, supported):
+        # The same rules as create_index.
+        if self._is_int8_column() and distance_type.lower() not in supported:
+            raise ValueError(
+                f"{step} does not support the {distance_type} metric for the int8 "
+                f"vector column {self.column[0]}"
+            )
+
+    def _verify_accelerator_value_type(self):
+        if self._is_int8_column():
+            # Training would round the centroids to integers, and the partition
+            # assignment needs float vectors.
+            raise NotImplementedError(
+                f"PyTorch accelerators do not support the int8 vector column "
+                f"{self.column[0]}; use accelerator=None"
+            )
 
     def _field(self, column: str) -> pa.Field:
         # Resolve the column the way create_index does, so nested vector

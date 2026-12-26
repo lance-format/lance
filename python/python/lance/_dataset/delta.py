@@ -6,12 +6,23 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, TypedDict
+
+from ..util import sanitize_ts
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
+    from ..util import ts_types
     from .transaction import Transaction
+
+
+class DeltaChangeCounts(TypedDict):
+    """Exact row counts for a dataset version range."""
+
+    inserted: int
+    updated: int
+    deleted: int
 
 
 class DatasetDelta:
@@ -30,6 +41,19 @@ class DatasetDelta:
         List transactions in the range from begin_version + 1 to end_version.
         """
         return self._delta.list_transactions()
+
+    def change_counts(self) -> DeltaChangeCounts:
+        """Count row changes without reading user columns.
+
+        Returns counts matching the inserted, updated, and deleted row streams.
+        Counts describe the resolved end state, rather than the number of write
+        operations. Rows inserted and later updated in the range count once as
+        inserted. The range is resolved once, including open-ended date windows.
+        Requires stable row IDs at both nonzero endpoints.
+
+        For example, ``ds.delta(compared_against=1).change_counts()``.
+        """
+        return self._delta.change_counts()
 
     def get_inserted_rows(
         self, columns: list[str] | None = None
@@ -114,13 +138,21 @@ class _DatasetDeltaBuilder:
         self._builder = self._builder.with_end_version(version)
         return self
 
-    def with_begin_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
+    def with_expected_begin_version(self, version: int) -> "_DatasetDeltaBuilder":
+        self._builder = self._builder.with_expected_begin_version(version)
+        return self
+
+    def with_expected_end_version(self, version: int) -> "_DatasetDeltaBuilder":
+        self._builder = self._builder.with_expected_end_version(version)
+        return self
+
+    def with_begin_date(self, timestamp: ts_types) -> "_DatasetDeltaBuilder":
         # `_as_utc` yields a microsecond datetime. The extension then covers
         # that whole microsecond before the full-precision Rust comparison.
         self._builder = self._builder.with_begin_date(_as_utc(timestamp))
         return self
 
-    def with_end_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
+    def with_end_date(self, timestamp: ts_types) -> "_DatasetDeltaBuilder":
         self._builder = self._builder.with_end_date(_as_utc(timestamp))
         return self
 
@@ -128,10 +160,13 @@ class _DatasetDeltaBuilder:
         return DatasetDelta(self._builder.build())
 
 
-def _as_utc(timestamp: datetime) -> datetime:
+def _as_utc(timestamp: ts_types) -> datetime:
     # versions() reports a naive local wall time. A tzinfo whose utcoffset()
     # is None is still naive, matching asof: interpret it as local wall time.
     # Aware values convert as instants. Rust still receives DateTime<Utc>.
+    # `sanitize_ts` gives a plain datetime: a pandas Timestamp is a datetime too,
+    # but `astimezone` fails on one without a time zone.
+    timestamp = sanitize_ts(timestamp)
     if timestamp.utcoffset() is None:
         timestamp = timestamp.replace(tzinfo=None)
     return timestamp.astimezone(timezone.utc)

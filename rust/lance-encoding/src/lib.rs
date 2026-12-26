@@ -53,6 +53,65 @@ pub enum SubmittedIoRequest {
 /// In general, it is assumed that this trait will be implemented by some kind of "file reader"
 /// or "file scheduler".  The encodings here are all limited to accessing a single file.
 pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
+    /// Whether each submission reserves its raw buffers before I/O. A wrapper
+    /// must preserve the reservation if it copies those buffers.
+    #[doc(hidden)]
+    fn has_payload_read_budget(&self) -> bool {
+        false
+    }
+
+    /// Whether this I/O service supports whole-page reads without the default
+    /// chunk split and tail parallel-read split.
+    fn supports_whole_page_reads(&self) -> bool {
+        false
+    }
+
+    /// Maximum single range read size configured for the underlying storage,
+    /// when known.
+    fn max_iop_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// An optional reservation that the caller already acquired for the
+    /// decoded output and decoder workspace of this read.
+    ///
+    /// Readers must retain the owner in started decode tasks and their output.
+    /// Providing an owner does not establish the allocation bound. The caller
+    /// must size and admit all relevant operations before starting the read.
+    #[doc(hidden)]
+    fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
+        None
+    }
+
+    /// Reserve a caller-sized decode budget from the same pool as this file's reads.
+    #[doc(hidden)]
+    fn with_decode_budget(&self, _bytes: u64) -> lance_core::Result<Option<Arc<dyn EncodingsIo>>> {
+        Ok(None)
+    }
+
+    /// Reserve workspace from this file's hard pool without changing the I/O scope.
+    #[doc(hidden)]
+    fn reserve_payload_workspace(
+        &self,
+        bytes: u64,
+    ) -> lance_core::Result<Option<Arc<dyn Send + Sync>>> {
+        Ok(self
+            .with_decode_budget(bytes)?
+            .and_then(|io| io.decode_reservation()))
+    }
+
+    /// Keep the read-wide lease and acquire scratch and retained leases for
+    /// reads with per-batch accounting, before draining or assembling a batch.
+    #[doc(hidden)]
+    fn reserve_decode_batch(
+        &self,
+        _inputs: usize,
+    ) -> lance_core::Result<decoder::BatchDecodeReservation> {
+        Ok(decoder::BatchDecodeReservation::read_only(
+            self.decode_reservation(),
+        ))
+    }
+
     /// The optional recorder attached by [`Self::with_io_stats`]. A decoder can
     /// charge intermediate buffers without retaining the I/O scheduler.
     fn scoped_io_stats(&self) -> Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>> {
@@ -235,5 +294,18 @@ impl EncodingsIo for BufferScheduler {
             .map(|range| self.satisfy_request(range))
             .collect::<Vec<_>>()))
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffer_scheduler_keeps_whole_page_defaults() {
+        let io = BufferScheduler::new(bytes::Bytes::from_static(b"abcd"));
+        assert!(!io.has_payload_read_budget());
+        assert!(!io.supports_whole_page_reads());
+        assert_eq!(io.max_iop_size(), None);
     }
 }

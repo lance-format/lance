@@ -426,8 +426,8 @@ pub struct WorkingManifest {
     /// Segments an [`AddIndexSegment`](super::AddIndexSegment) supplied, whose
     /// details are the set's rather than committed state.
     added_index_segments: Arc<HashSet<Uuid>>,
-    /// New coverage asserted on an existing segment without rewriting its files.
-    adjusted_index_coverage: Arc<HashMap<Uuid, RoaringBitmap>>,
+    /// Keep each adjustment's own sources until all fragment actions have run.
+    adjusted_index_coverage: Arc<HashMap<Uuid, Vec<CoverageSwap>>>,
 
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
@@ -513,6 +513,12 @@ struct TombstonedField {
     data_change: bool,
     /// Whether an [`AddDataFile`](super::AddDataFile) has bound it again.
     rebound: bool,
+}
+
+#[derive(Clone)]
+struct CoverageSwap {
+    added: RoaringBitmap,
+    released: RoaringBitmap,
 }
 
 /// A fragment a [`RemoveFragment`](super::RemoveFragment) removed.
@@ -802,6 +808,7 @@ impl WorkingManifest {
         self.check_row_id_counter()?;
         self.fragment_high_water_after_reservation()?;
         validate_index_segment_sets(&self.indices, &self.touched_index_names)?;
+        self.check_index_coverage_swaps()?;
         Transaction::normalize_fragments(&mut dirty_fragments).map_err(ApplyError::rejection)?;
         Transaction::check_row_lineage_carriers(&dirty_fragments)
             .map_err(|(_, error)| ApplyError::rejection(error))?;
@@ -824,6 +831,7 @@ impl WorkingManifest {
         self.check_reencodes_are_rebound()?;
         self.check_value_changes_are_restamped()?;
         let publishes_frag_reuse = self.finish_frag_reuse_history()?;
+        self.check_index_coverage_swaps()?;
 
         let mut next_row_id = current_manifest
             .uses_stable_row_ids()
@@ -837,6 +845,7 @@ impl WorkingManifest {
         }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
+        let mut changed_fragment_ids = self.fragments.changed_fragment_ids();
         let mut fragments = self.build_fragments()?;
 
         let Self {
@@ -874,7 +883,11 @@ impl WorkingManifest {
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
-        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
+        let cleaned_fragment_ids =
+            Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
+        if let Some(changed) = &mut changed_fragment_ids {
+            changed.extend(cleaned_fragment_ids);
+        }
         Transaction::check_row_lineage_carriers(&fragments).map_err(|(fragment_id, error)| {
             // The check also fails on a committed fragment that lost its carrier
             // before this set ran, which no replay can fix.
@@ -967,8 +980,7 @@ impl WorkingManifest {
             &indices,
             HashMap::new(),
             false,
-            // The actions do not yet say which fragments they leave untouched.
-            None,
+            changed_fragment_ids.as_deref(),
             &build_config,
         )
         .map_err(ApplyError::rejection)?;
@@ -1207,12 +1219,66 @@ impl WorkingManifest {
         Ok(&mut Arc::make_mut(&mut self.indices)[position])
     }
 
-    pub(super) fn record_added_index_coverage(&mut self, uuid: Uuid, added: RoaringBitmap) {
-        if !added.is_empty() {
-            *Arc::make_mut(&mut self.adjusted_index_coverage)
-                .entry(uuid)
-                .or_default() |= added;
+    pub(super) fn record_index_coverage_swap(
+        &mut self,
+        uuid: Uuid,
+        added: RoaringBitmap,
+        released: RoaringBitmap,
+    ) {
+        Arc::make_mut(&mut self.adjusted_index_coverage)
+            .entry(uuid)
+            .or_default()
+            .push(CoverageSwap { added, released });
+    }
+
+    /// A removal can come after the adjustment. Without an explicit mapping,
+    /// any source of a non-data-changing rewrite can feed any destination.
+    fn check_index_coverage_swaps(&self) -> ApplyResult<()> {
+        if self.adjusted_index_coverage.is_empty() {
+            return Ok(());
         }
+        let mut sources = self
+            .removed_fragments
+            .iter()
+            .filter(|(_, removal)| !removal.data_change)
+            .peekable();
+        for (uuid, swaps) in self.adjusted_index_coverage.iter() {
+            for swap in swaps {
+                if let Some(fragment) = swap.added.iter().find(|&id| !self.is_rearranged(id.into()))
+                {
+                    return Err(ApplyError::rejected(format!(
+                        "AdjustIndexCoverage for segment {uuid} adds fragment {fragment}, which \
+                         this operation did not add as a rewrite destination with data_change = false"
+                    )));
+                }
+                if sources.peek().is_none() {
+                    return Err(ApplyError::rejected(format!(
+                        "AdjustIndexCoverage for segment {uuid} adds fragments {:?} without a \
+                         rewrite removing any source fragments with data_change = false",
+                        swap.added
+                    )));
+                }
+                for (&source, removal) in sources.clone() {
+                    if removal.modified {
+                        return Err(ApplyError::rejected(format!(
+                            "AdjustIndexCoverage for segment {uuid} adds fragments {:?} from \
+                             rewrite source fragment {source}, which was modified before removal",
+                            swap.added
+                        )));
+                    }
+                    if self.base_fragment(source).is_none()
+                        || !u32::try_from(source).is_ok_and(|id| swap.released.contains(id))
+                    {
+                        return Err(ApplyError::rejected(format!(
+                            "AdjustIndexCoverage for segment {uuid} adds fragments {:?} but does \
+                             not release existing coverage of rewrite source fragment {source}",
+                            swap.added
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A shared handle, because callers hold the lineage across a mutable
@@ -2185,7 +2251,7 @@ fn check_required_fields_are_stored(
     schema: &Schema,
     fragments: &[Fragment],
 ) -> ApplyResult<()> {
-    if !required_field_ids(schema).is_subset(&required_field_ids(&current_manifest.schema)) {
+    if schema_introduces_required_field(&current_manifest.schema, schema) {
         return schema_fragments_valid(Some(current_manifest), schema, fragments)
             .map_err(ApplyError::rejection);
     }
@@ -2202,18 +2268,38 @@ fn check_required_fields_are_stored(
     schema_fragments_valid(Some(current_manifest), schema, &written).map_err(ApplyError::rejection)
 }
 
-/// The ids of the fields that can never be null: non-nullable, under
-/// non-nullable ancestors only.
-fn required_field_ids(schema: &Schema) -> HashSet<i32> {
-    fn collect(fields: &[Field], ids: &mut HashSet<i32>) {
-        for field in fields.iter().filter(|field| !field.nullable) {
-            ids.insert(field.id);
-            collect(&field.children, ids);
+/// Whether `next` adds or tightens a non-nullable field that an untouched
+/// fragment of `prior` could violate.
+///
+/// An existing container (nullable or not) may already have data in existing
+/// fragments, so any newly added or tightened non-nullable descendant inside it
+/// requires checking every fragment. A brand-new nullable container has a fresh
+/// field id absent from every untouched fragment, so it masks its own subtree.
+fn schema_introduces_required_field(prior: &Schema, next: &Schema) -> bool {
+    fn collect_nullability(fields: &[Field], map: &mut HashMap<i32, bool>) {
+        for field in fields {
+            map.insert(field.id, field.nullable);
+            collect_nullability(&field.children, map);
         }
     }
-    let mut ids = HashSet::new();
-    collect(&schema.fields, &mut ids);
-    ids
+    fn check(fields: &[Field], prior_nullable: &HashMap<i32, bool>) -> bool {
+        for field in fields {
+            let introduces = match prior_nullable.get(&field.id) {
+                Some(&was_nullable) => {
+                    (!field.nullable && was_nullable) || check(&field.children, prior_nullable)
+                }
+                None => !field.nullable,
+            };
+            if introduces {
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut prior_nullable = HashMap::new();
+    collect_nullability(&prior.fields, &mut prior_nullable);
+    check(&next.fields, &prior_nullable)
 }
 
 /// Drop the fragments whose data no longer matches what an index recorded.
@@ -2382,7 +2468,7 @@ fn validate_index_segment_sets(
                     first.covering_fields
                 )));
             }
-            if type_url(segment) != type_url(first) {
+            if !segment.declares_same_type(first) {
                 return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} of type {:?} beside segment {} of type {:?}; \
                      the segments of one index must be the same type",
@@ -3577,6 +3663,109 @@ mod tests {
         assert!(error.to_string().contains("non-nullable field"), "{error}");
     }
 
+    #[rstest]
+    #[case::add_required_child(
+        vec![Action::AddField(
+            AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new(
+                    "c",
+                    DataType::Int32,
+                    false,
+                ))
+                .unwrap(),
+            )
+            .with_parent(FieldRef::Committed(1)),
+        )],
+        Some("c")
+    )]
+    #[case::tighten_unstored_child(
+        vec![Action::AlterField(
+            AlterField::new(FieldRef::Committed(3)).with_nullable(false),
+        )],
+        Some("b")
+    )]
+    #[case::add_new_nullable_struct_with_required_child(
+        vec![
+            Action::AddField(AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new(
+                    "t",
+                    DataType::Struct(Fields::empty()),
+                    true,
+                ))
+                .unwrap(),
+            )),
+            Action::AddField(
+                AddField::new(
+                    1,
+                    lance_core::datatypes::Field::try_from(ArrowField::new(
+                        "c",
+                        DataType::Int32,
+                        false,
+                    ))
+                    .unwrap(),
+                )
+                .with_parent(FieldRef::Local(0)),
+            ),
+        ],
+        None
+    )]
+    fn test_composite_rejects_unstored_required_child_under_nullable_container(
+        #[case] actions: Vec<Action>,
+        #[case] expected_missing: Option<&str>,
+    ) {
+        let version = ConcreteFileVersion::V2_2;
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new(
+                "s",
+                DataType::Struct(Fields::from(vec![
+                    ArrowField::new("a", DataType::Int32, true),
+                    ArrowField::new("b", DataType::Int32, true),
+                ])),
+                true,
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(schema.fields[0].id, 0);
+        assert_eq!(schema.fields[1].id, 1);
+        assert_eq!(schema.fields[1].children[0].id, 2);
+        assert_eq!(schema.fields[1].children[1].id, 3);
+
+        // Fragment 0 stores `id` (0) and `s.a` (2), omitting `s.b` (3).
+        let stored_schema = schema.project_by_ids(&[0, 2], false);
+        let (fields, column_indices) =
+            lance_file::versions::data_file_columns(version, &stored_schema);
+        let mut fragment = Fragment::new(0);
+        fragment.physical_rows = Some(4);
+        fragment.files.push(DataFile::new(
+            "data/0.lance",
+            fields,
+            column_indices,
+            version,
+            None,
+            None,
+        ));
+        let manifest = Manifest::new(
+            schema,
+            Arc::new(vec![fragment]),
+            crate::format::DataStorageFormat::new(version),
+            HashMap::new(),
+        );
+
+        let result = apply(&manifest, actions);
+        if let Some(missing) = expected_missing {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("non-nullable field"), "{message}");
+            assert!(message.contains(&format!("\"{missing}\"")), "{message}");
+        } else {
+            result.unwrap();
+        }
+    }
+
     /// Only the fragments an operation writes are checked, so a fragment
     /// committed before the check existed does not block an unrelated commit.
     #[test]
@@ -4769,7 +4958,7 @@ mod tests {
 
     #[test]
     fn test_index_coverage_across_multi_step_additions_rewrites_and_removals() {
-        use crate::transaction::action::test_support::frag_reuse::table;
+        use crate::transaction::action::test_support::frag_reuse::{compaction, table};
 
         let base = table(2, true);
         let config = default_build_config();
@@ -4781,7 +4970,7 @@ mod tests {
         };
 
         let steps = vec![
-            UserStep::new("append_frag_2", whole_fragment(0)),
+            UserStep::new("compact_frag_1_into_2", compaction(&[1], 0, true, None)),
             UserStep::new(
                 "cover_frag_2",
                 vec![Action::AdjustIndexCoverage(
@@ -4789,7 +4978,7 @@ mod tests {
                         uuid: seg_uuid,
                         name: "idx".into(),
                         add_fragments: vec![Ref::Local(0)],
-                        remove_fragments: Vec::new(),
+                        remove_fragments: vec![1],
                         fields: vec![FieldRef::Committed(0)],
                         covering_fields: Vec::new(),
                     })
@@ -4803,12 +4992,6 @@ mod tests {
                     reencode_field_zero(true),
                     refresh(&[0]),
                 ],
-            ),
-            UserStep::new(
-                "remove_frag_1",
-                vec![Action::RemoveFragment(RemoveFragment::new(Ref::Committed(
-                    1,
-                )))],
             ),
         ];
 
@@ -5821,6 +6004,32 @@ mod tests {
     }
 
     #[test]
+    fn test_index_segments_from_other_releases_are_one_type() {
+        let segment = |type_url: &str, fragment: u32| {
+            let mut index = sample_index_metadata("idx");
+            index.index_details = Some(Arc::new(prost_types::Any {
+                type_url: type_url.to_string(),
+                value: Vec::new(),
+            }));
+            index.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment]));
+            index
+        };
+        let validate = |second: &str| {
+            validate_index_segment_sets(
+                &[
+                    segment("/lance.table.BTreeIndexDetails", 0),
+                    segment(second, 1),
+                ],
+                &BTreeSet::from(["idx".to_string()]),
+            )
+        };
+
+        // 0.36 wrote its scalar details under this package.
+        assert!(validate("/lance.index.pb.BTreeIndexDetails").is_ok());
+        assert!(validate("/lance.table.BitmapIndexDetails").is_err());
+    }
+
+    #[test]
     fn test_inline_deletion_does_not_allow_unreserved_provisional_row_ids() {
         let config = default_build_config();
         let base = Arc::new(frag_reuse::table(2, true));
@@ -6086,5 +6295,103 @@ mod tests {
             panic!("duplicate supplied row id with inline deletion must fail");
         };
         assert!(err.to_string().contains("carries row id 11"), "{err}");
+    }
+
+    fn add_btree_segment(uuid: Uuid, name: &str, fragments: Vec<u64>) -> Action {
+        Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                uuid,
+                name: name.into(),
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: Vec::new(),
+                index_details: frag_reuse::btree_details(),
+                index_version: 1,
+                covered_fragments: Some(fragments.into_iter().map(Ref::Committed).collect()),
+                files: Vec::new(),
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_tagged_rebind_keeps_segment_added_after_tombstone() {
+        let new_uuid = Uuid::new_v4();
+        let mut actions = replace_field_data(0, 0, true);
+        actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
+
+        let (_, next_indices) = apply_with_indices(
+            &backed_manifest(),
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
+        )
+        .unwrap();
+
+        let added = next_indices
+            .iter()
+            .find(|idx| idx.uuid == new_uuid)
+            .unwrap();
+        assert_eq!(added.fragment_bitmap, Some(RoaringBitmap::from_iter([0])));
+    }
+
+    #[rstest]
+    #[case::before(true)]
+    #[case::after(false)]
+    fn test_tagged_rebind_withdraws_retired_provenance(#[case] before_tombstone: bool) {
+        let mut manifest = backed_manifest();
+        manifest.max_fragment_id = Some(7);
+        let retired_uuid = Uuid::new_v4();
+        let add = add_btree_segment(retired_uuid, "idx", vec![7]);
+        let mut actions = replace_field_data(0, 0, true);
+        if before_tombstone {
+            actions.insert(0, add);
+        } else {
+            actions.push(add);
+        }
+
+        let (_, next_indices) = apply_with_indices(
+            &manifest,
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])])],
+        )
+        .unwrap();
+
+        let retired = next_indices
+            .iter()
+            .find(|idx| idx.uuid == retired_uuid)
+            .unwrap();
+        assert_eq!(retired.fragment_bitmap, Some(RoaringBitmap::new()));
+    }
+
+    #[test]
+    fn test_tagged_rebind_retires_emptied_existing_segment_when_new_sibling_serves() {
+        let mut existing = sample_index_metadata("idx");
+        let old_uuid = existing.uuid;
+        existing.index_details = frag_reuse::btree_details();
+        existing.index_version = 1;
+        existing.fragment_bitmap = Some(RoaringBitmap::from_iter([7]));
+        let new_uuid = Uuid::new_v4();
+        let mut actions = replace_field_data(0, 0, true);
+        actions.push(add_btree_segment(new_uuid, "idx", vec![0]));
+
+        let (_, next_indices) = apply_with_indices(
+            &backed_manifest(),
+            actions,
+            vec![history(1, Vec::new(), vec![recorded(&[7], &[0])]), existing],
+        )
+        .unwrap();
+
+        assert!(next_indices.iter().all(|idx| idx.uuid != old_uuid));
+        let added = next_indices
+            .iter()
+            .find(|idx| idx.uuid == new_uuid)
+            .unwrap();
+        assert_eq!(added.fragment_bitmap, Some(RoaringBitmap::from_iter([0])));
     }
 }

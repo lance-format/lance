@@ -14,19 +14,19 @@ use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
     AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode, WriteParams,
-    progress::WriteFragmentProgress,
+    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
+    WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;
-use lance_io::object_store::{
-    LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
+use lance_io::storage::{
+    LanceNamespaceStorageOptionsProvider, StorageOptionsAccessor, StorageParams,
 };
 use lance_table::format::{BasePath, Fragment};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::{PyIOError, PyOverflowError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedStr;
 use pyo3::types::{PyDict, PyMapping};
@@ -34,6 +34,7 @@ use pyo3::types::{PyDict, PyMapping};
 use crate::Scanner;
 use crate::dataset::commit::PyCommitLock;
 use crate::error::PythonErrorExt;
+use crate::executor::attach_callback;
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
 use crate::session::Session;
@@ -66,13 +67,13 @@ pub fn transforms_from_python(
 
         let udf_obj = transforms.into_py_any(py)?;
         let mapper = move |batch: &RecordBatch| -> lance::Result<RecordBatch> {
-            Python::attach(|py| {
+            attach_callback(|py| {
                 let py_batch: PyArrowType<RecordBatch> = PyArrowType(batch.clone());
                 let result = udf_obj
                     .call_method1(py, "_call", (py_batch,))
-                    .map_err(|err| {
-                        lance::Error::invalid_input(format_python_error(err, py).unwrap())
-                    })?;
+                    // Carry the user's exception through Lance so the Python
+                    // bindings can re-raise it with its type and traceback.
+                    .map_err(|err| lance::Error::external(Box::new(err)))?;
                 let result_batch: PyArrowType<RecordBatch> = result
                     .extract(py)
                     .map_err(|err: PyErr| lance::Error::invalid_input(err.to_string()))?;
@@ -114,14 +115,29 @@ impl PyWriteDest {
 }
 
 #[pyfunction(name = "_write_dataset")]
-pub fn write_dataset(
-    reader: &Bound<'_, PyAny>,
+#[pyo3(signature = (reader, dest, options, *, additional_readers = None))]
+pub fn write_dataset<'py>(
+    reader: &Bound<'py, PyAny>,
     dest: PyWriteDest,
-    options: &Bound<'_, PyDict>,
+    options: &Bound<'py, PyDict>,
+    additional_readers: Option<Vec<Bound<'py, PyAny>>>,
 ) -> PyResult<Dataset> {
     let params = get_write_params(options, &dest.table_root_uri()?)?;
     let py = options.py();
-    let ds = if reader.is_instance_of::<Scanner>() {
+    let result = if let Some(additional_readers) = additional_readers {
+        let first = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
+        let remaining = additional_readers
+            .iter()
+            .map(ArrowArrayStreamReader::from_pyarrow_bound)
+            .collect::<PyResult<Vec<_>>>()?;
+        let params = params.unwrap_or_default();
+        rt().block_on(
+            Some(py),
+            InsertBuilder::new(dest.as_dest())
+                .with_params(&params)
+                .execute_overwrite_partitions(first, remaining),
+        )?
+    } else if reader.is_instance_of::<Scanner>() {
         let scanner: Scanner = reader.extract()?;
         let batches = rt()
             .block_on(Some(py), scanner.to_reader())?
@@ -131,15 +147,14 @@ pub fn write_dataset(
             Some(py),
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
-        .map_err(|err| PyIOError::new_err(err.to_string()))?
     } else {
         let batches = ArrowArrayStreamReader::from_pyarrow_bound(reader)?;
         rt().block_on(
             Some(py),
             LanceDataset::write(batches, dest.as_dest(), params),
         )?
-        .map_err(|err| PyIOError::new_err(err.to_string()))?
     };
+    let ds = result.io_or_commit_conflict_error()?;
     Ok(Dataset {
         uri: ds.uri().to_string(),
         ds: Arc::new(ds),
@@ -251,20 +266,20 @@ pub fn get_write_params(
                 (namespace_client_opt.as_ref(), table_id_opt.as_ref())
             {
                 let ns_client = extract_namespace_arc(options.py(), ns_client)?;
-                let provider: Arc<dyn lance_io::object_store::StorageOptionsProvider> = Arc::new(
+                let provider: Arc<dyn lance_io::storage::StorageOptionsProvider> = Arc::new(
                     LanceNamespaceStorageOptionsProvider::new(ns_client, table_id.clone()),
                 );
                 let accessor = Arc::new(StorageOptionsAccessor::with_initial_and_provider(
                     so, provider,
                 ));
-                p.store_params = Some(ObjectStoreParams {
+                p.store_params = Some(StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 });
             } else {
                 // No namespace, just use storage options directly
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(so));
-                p.store_params = Some(ObjectStoreParams {
+                p.store_params = Some(StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 });
@@ -368,7 +383,7 @@ pub fn get_write_params(
         {
             for (base_path, opts) in base_store_params {
                 let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
+                let store_params = StorageParams {
                     storage_options_accessor: Some(accessor),
                     ..Default::default()
                 };
@@ -452,7 +467,7 @@ impl WriteFragmentProgress for PyWriteProgress {
     async fn begin(&self, fragment: &Fragment) -> lance::Result<()> {
         let json_str = serde_json::to_string(fragment)?;
 
-        Python::attach(|py| -> PyResult<()> {
+        attach_callback(|py| -> PyResult<()> {
             self.py_obj
                 .call_method(py, "_do_begin", (json_str,), None)?;
             Ok(())
@@ -469,7 +484,7 @@ impl WriteFragmentProgress for PyWriteProgress {
     async fn complete(&self, fragment: &Fragment) -> lance::Result<()> {
         let json_str = serde_json::to_string(fragment)?;
 
-        Python::attach(|py| -> PyResult<()> {
+        attach_callback(|py| -> PyResult<()> {
             self.py_obj
                 .call_method(py, "_do_complete", (json_str,), None)?;
             Ok(())
@@ -482,20 +497,6 @@ impl WriteFragmentProgress for PyWriteProgress {
         })?;
         Ok(())
     }
-}
-
-/// Formats a Python error just as it would in Python interpreter.
-fn format_python_error(e: PyErr, py: Python) -> PyResult<String> {
-    let sys_mod = py.import("sys")?;
-    // the traceback is the third element of the tuple returned by sys.exc_info()
-    let traceback = sys_mod.call_method0("exc_info")?.get_item(2)?;
-
-    let tracback_mod = py.import("traceback")?;
-    let fmt_func = tracback_mod.getattr("format_exception")?;
-    let e_type = e.get_type(py).to_owned();
-    let formatted = fmt_func.call1((e_type, &e, traceback))?;
-    let lines: Vec<String> = formatted.extract()?;
-    Ok(lines.join(""))
 }
 
 struct PyBatchUDFCheckpointWrapper {
@@ -512,7 +513,7 @@ impl PyBatchUDFCheckpointWrapper {
 
 impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
     fn get_batch(&self, info: &BatchInfo) -> lance::Result<Option<RecordBatch>> {
-        Python::attach(|py| {
+        attach_callback(|py| {
             let info = self.batch_info_to_py(info, py)?;
             let batch = self.inner.call_method1(py, "get_batch", (info,))?;
             let batch: Option<PyArrowType<RecordBatch>> = batch.extract(py)?;
@@ -527,7 +528,7 @@ impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
     }
 
     fn get_fragment(&self, fragment_id: u32) -> lance::Result<Option<Fragment>> {
-        let fragment_data = Python::attach(|py| {
+        let fragment_data = attach_callback(|py| {
             let fragment = self
                 .inner
                 .call_method1(py, "get_fragment", (fragment_id,))?;
@@ -553,7 +554,7 @@ impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
     }
 
     fn insert_batch(&self, info: BatchInfo, batch: RecordBatch) -> lance::Result<()> {
-        Python::attach(|py| {
+        attach_callback(|py| {
             let info = self.batch_info_to_py(&info, py)?;
             let batch = PyArrowType(batch);
             self.inner.call_method1(py, "insert_batch", (info, batch))?;
@@ -571,7 +572,7 @@ impl UDFCheckpointStore for PyBatchUDFCheckpointWrapper {
         let data = serde_json::to_string(&fragment).map_err(|err| {
             lance_core::Error::io(format!("Failed to serialize fragment data: {}", err))
         })?;
-        Python::attach(|py| {
+        attach_callback(|py| {
             self.inner
                 .call_method1(py, "insert_fragment", (fragment.id, data))?;
             Ok(())

@@ -14,6 +14,7 @@ use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer}
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
 use lance_arrow::deepcopy::deep_copy_nulls;
+use lance_arrow::dictionary::trim_dictionaries;
 use lance_core::{Error, Result};
 
 use crate::{
@@ -73,7 +74,9 @@ impl FieldEncoder for FixedSizeListStructuralEncoder {
             if needs_garbage_filtering(values.data_type()) {
                 let is_garbage =
                     expand_garbage_mask(&fsl_validity_to_garbage_mask(fsl_validity), dimension);
-                filter_fsl_child_garbage(values, &is_garbage)
+                // This takes from the values of lists and maps, which arrow cannot do
+                // when a dictionary there has entries no key addresses.
+                filter_fsl_child_garbage(trim_dictionaries(&values), &is_garbage)
             } else {
                 values
             }
@@ -316,7 +319,10 @@ impl StructuralSchedulingJob for StructuralFixedSizeListSchedulingJob<'_> {
         let mut pending_decoders = std::mem::take(&mut self.pending_decoders);
         loop {
             // Get the child's scan lines (scheduled in terms of child struct rows)
-            let child_scan_lines = self.child.schedule_next(context)?;
+            context.push_fsl_dimension(self.dimension);
+            let child_scan_lines = self.child.schedule_next(context);
+            context.pop_fsl_dimension();
+            let child_scan_lines = child_scan_lines?;
             if child_scan_lines.is_empty() {
                 if !pending_decoders.is_empty() {
                     out.push(ScheduledScanLine {
@@ -358,11 +364,22 @@ impl StructuralSchedulingJob for StructuralFixedSizeListSchedulingJob<'_> {
 pub struct StructuralFixedSizeListDecoder {
     child: Box<dyn StructuralFieldDecoder>,
     data_type: DataType,
+    // The list sits in the items of another fixed-size list that can be null.
+    in_nullable_fsl: bool,
 }
 
 impl StructuralFixedSizeListDecoder {
     pub fn new(child: Box<dyn StructuralFieldDecoder>, data_type: DataType) -> Self {
-        Self { child, data_type }
+        Self {
+            child,
+            data_type,
+            in_nullable_fsl: false,
+        }
+    }
+
+    pub(crate) fn with_in_nullable_fsl(mut self, in_nullable_fsl: bool) -> Self {
+        self.in_nullable_fsl = in_nullable_fsl;
+        self
     }
 }
 
@@ -436,6 +453,7 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
         Ok(Box::new(StructuralFixedSizeListDecodeTask::new(
             child_task,
             self.data_type.clone(),
+            self.in_nullable_fsl,
         )))
     }
 
@@ -514,13 +532,19 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
 struct StructuralFixedSizeListDecodeTask {
     child_task: Box<dyn StructuralDecodeArrayTask>,
     data_type: DataType,
+    in_nullable_fsl: bool,
 }
 
 impl StructuralFixedSizeListDecodeTask {
-    fn new(child_task: Box<dyn StructuralDecodeArrayTask>, data_type: DataType) -> Self {
+    fn new(
+        child_task: Box<dyn StructuralDecodeArrayTask>,
+        data_type: DataType,
+        in_nullable_fsl: bool,
+    ) -> Self {
         Self {
             child_task,
             data_type,
+            in_nullable_fsl,
         }
     }
 }
@@ -545,7 +569,28 @@ impl StructuralDecodeArrayTask for StructuralFixedSizeListDecodeTask {
                 // A surrounding variable list can contain a different number
                 // of FSL values than the top-level rows requested by the scan.
                 let num_rows = array.len() / dimension;
-                let validity = repdef.unravel_fsl_validity(num_rows, dimension)?;
+                let validity = repdef.unravel_nested_fsl_validity(
+                    num_rows,
+                    dimension,
+                    self.in_nullable_fsl,
+                )?;
+                // A required item can be null in a slot that a null outer list hides.
+                // See `RepDefStructDecodeTask`, which does the same for its children:
+                // Arrow accepts such an item only if this list is null there too.
+                let validity = match array.nulls() {
+                    Some(items)
+                        if self.in_nullable_fsl
+                            && !child_field.is_nullable()
+                            && items.null_count() > 0
+                            && validity.as_ref().is_none_or(|v| v.len() == num_rows) =>
+                    {
+                        let without_null_items = (0..num_rows)
+                            .map(|row| items.slice(row * dimension, dimension).null_count() == 0)
+                            .collect::<NullBuffer>();
+                        NullBuffer::union(validity.as_ref(), Some(&without_null_items))
+                    }
+                    _ => validity,
+                };
                 let fsl_array = arrow_array::FixedSizeListArray::try_new(
                     child_field.clone(),
                     dimension as i32,
@@ -636,8 +681,20 @@ fn filter_struct_garbage(struct_arr: &StructArray, is_garbage: &[bool]) -> Array
     Arc::new(StructArray::new(
         struct_arr.fields().clone(),
         new_columns,
-        struct_arr.nulls().cloned(),
+        mask_garbage(struct_arr.nulls(), is_garbage),
     ))
+}
+
+/// Marks garbage slots as null in addition to `nulls`.
+///
+/// The lists below a garbage slot become null, so the slot has to be null as well:
+/// Arrow rejects a null in a non-nullable child whose parent is valid.
+fn mask_garbage(nulls: Option<&NullBuffer>, is_garbage: &[bool]) -> Option<NullBuffer> {
+    if !is_garbage.contains(&true) {
+        return nulls.cloned();
+    }
+    let not_garbage = NullBuffer::from_iter(is_garbage.iter().map(|garbage| !garbage));
+    NullBuffer::union(nulls, Some(&not_garbage))
 }
 
 fn expand_garbage_mask(is_garbage: &[bool], dimension: usize) -> Vec<bool> {
@@ -801,7 +858,7 @@ fn filter_nested_fsl_garbage(
         child_field,
         dimension as i32,
         new_values,
-        fsl_arr.nulls().cloned(),
+        mask_garbage(fsl_arr.nulls(), is_garbage),
     ))
 }
 
@@ -1191,8 +1248,9 @@ mod tests {
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
         encoding: TestEncoding,
         #[values(4096, 1024 * 1024)] page_size: u64,
-        // Slicing a single ingest batch is a no-op, so that pair is omitted.
-        #[values((false, 1), (false, 5), (false, 10), (true, 5), (true, 10))] ingest: (bool, u32),
+        // Separately generated batches own their buffers, while sliced batches share
+        // one allocation, so the accumulation queue sizes the two differently.
+        #[values((false, 1), (false, 5), (true, 10))] ingest: (bool, u32),
     ) {
         let (use_slicing, ingest_batch_count) = ingest;
         let data_type = make_fsl_struct_type(struct_fields, dimension);

@@ -27,15 +27,15 @@ import java.net.URLClassLoader;
  * classloader cannot see them.
  *
  * <p>Usage: {@code java -cp target/test-classes org.lance.ClassloaderBugBootstrap <full-classpath>
- * <temp-dir>}
+ * <temp-dir> <helper-class>}
  *
  * <p>Exit code 0 + "SUCCESS" on stdout = pass; non-zero = failure.
  */
 public class ClassloaderBugBootstrap {
 
   public static void main(String[] args) {
-    if (args.length < 2) {
-      System.err.println("Usage: ClassloaderBugBootstrap <classpath> <tempDir>");
+    if (args.length < 3) {
+      System.err.println("Usage: ClassloaderBugBootstrap <classpath> <tempDir> <helperClass>");
       System.exit(2);
     }
 
@@ -58,7 +58,7 @@ public class ClassloaderBugBootstrap {
       Thread.currentThread().setContextClassLoader(isolatedCl);
 
       // Load and invoke the helper class through the isolated classloader
-      Class<?> helperClass = Class.forName("org.lance.ClassloaderBugHelper", true, isolatedCl);
+      Class<?> helperClass = Class.forName(args[2], true, isolatedCl);
       Method runMethod = helperClass.getMethod("run", String.class);
       runMethod.invoke(null, tempDir);
 

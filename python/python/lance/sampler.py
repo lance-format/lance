@@ -9,6 +9,7 @@ import gc
 import math
 import operator
 import random
+import re
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
@@ -30,9 +31,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import lance
+from lance._dataset.scanner import _is_blob_field
 from lance.dependencies import numpy as np
 from lance.dependencies import torch
 from lance.log import LOGGER
+from lance.udf import _quoted
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -124,6 +127,10 @@ _COMPACT_SHARD_ORDER_MIN = 1 << 20
 _SHARD_UINT_BITS = array("I").itemsize * 8
 
 
+# The path of a nested field with every name quoted, such as "`item`.`vector`".
+_QUOTED_PATH = re.compile(r"`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)+")
+
+
 def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
     shards: Union[list[int], array[int]]
     if num_shards < _COMPACT_SHARD_ORDER_MIN:
@@ -142,16 +149,44 @@ def _filtered_efficient_sample(
     batch_size: int,
     target_takes: int,
     filter: str,
-    with_row_id: bool,
+    with_row_id: Optional[bool],
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
     if isinstance(columns, dict):
-        raise NotImplementedError(
-            f"Partial filtered sampling requires column names, got {columns!r}"
+        # A nested column is read as an expression that only names its path.
+        source = next(iter(columns.values())) if len(columns) == 1 else None
+        if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
+            raise NotImplementedError(
+                f"Partial filtered sampling requires column names, got {columns!r}"
+            )
+        # Names that differ only by case are different fields.
+        drop_null = (
+            filter.startswith(source)
+            and filter[len(source) :].lower() == " is not null"
+        )
+    else:
+        drop_null = len(columns) == 1 and filter.lower() in (
+            f"{columns[0]} is not null".lower(),
+            f"{_quoted(columns[0])} is not null".lower(),
         )
 
+    # Explicit shard offsets and limits replace scanner defaults. Keep the
+    # shards inside the saved window before dropping nulls in each shard.
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    offset = operator.index(defaults.get("offset") or 0)
+    if offset < 0:
+        raise ValueError("Offset must be non-negative")
+    limit = defaults.get("limit")
     total_records = len(dataset)
+    # len(dataset) counts live rows, not physical rows in a deletion scan.
+    if defaults.get("include_deleted_rows") and hasattr(dataset, "_ds"):
+        total_records += dataset._ds.count_deleted_rows()
+    total_records = max(0, total_records - offset)
+    if limit is not None:
+        if limit < 0:
+            raise ValueError("Limit must be non-negative")
+        total_records = min(total_records, operator.index(limit))
     shard_size = math.ceil(n / target_takes)
     num_shards = math.ceil(total_records / shard_size)
 
@@ -165,15 +200,12 @@ def _filtered_efficient_sample(
         end = min(start + shard_size, total_records)
         table = dataset.to_table(
             columns=columns,
-            offset=start,
+            offset=offset + start,
             limit=(end - start),
             batch_size=shard_size,
-            **({"with_row_id": True} if with_row_id else {}),
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
-        if len(columns) == 1 and filter.lower() in (
-            f"{columns[0]} is not null".lower(),
-            f"`{columns[0]}` is not null".lower(),
-        ):
+        if drop_null:
             table = pc.drop_null(table)
         elif filter is not None:
             raise NotImplementedError(f"Can't yet run filter <{filter}> in-memory")
@@ -202,6 +234,257 @@ def _filtered_efficient_sample(
         )
 
 
+def _sample_scan(
+    batches: Iterable[pa.RecordBatch], n: int, batch_size: int
+) -> Generator[pa.RecordBatch, None, None]:
+    # Assign each row a random priority and keep the n smallest. Trim in
+    # chunks so a large sample isn't copied again for every input batch.
+    if n == 0:
+        return
+    candidates = []
+    priorities = []
+    count = 0
+    cutoff = 1.0
+    for batch in batches:
+        if not len(batch):
+            continue
+        if batch.num_columns == 0:
+            # Rows are indistinguishable and Arrow take loses their count.
+            size = min(len(batch), n)
+            for start in range(0, size, batch_size):
+                yield batch.slice(start, min(batch_size, size - start))
+            n -= size
+            if not n:
+                return
+            continue
+        keys = np.random.random(len(batch))
+        if cutoff < 1.0:
+            positions = np.flatnonzero(keys <= cutoff)
+            if not len(positions):
+                continue
+            batch = batch.take(positions)
+            keys = keys[positions]
+        candidates.append(batch)
+        priorities.append(keys)
+        count += len(batch)
+        if count >= 2 * n:
+            keys = np.concatenate(priorities)
+            keep = np.argpartition(keys, n - 1)[:n]
+            candidates = pa.Table.from_batches(candidates).take(keep).to_batches()
+            priorities = [keys[keep]]
+            cutoff = priorities[0].max()
+            count = n
+
+    if count:
+        result = pa.Table.from_batches(candidates)
+        if count > n:
+            keep = np.argpartition(np.concatenate(priorities), n - 1)[:n]
+            result = result.take(keep)
+        yield from result.to_batches(max_chunksize=batch_size)
+
+
+def _ordered_binary_sample_columns(
+    dataset: lance.LanceDataset,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    shuffle: bool,
+) -> Optional[list[str]]:
+    # The row-ID scan can have different batch boundaries from a payload scan.
+    # Keep the existing shuffled path and its seeded permutation unchanged.
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if (
+        shuffle
+        or type(dataset) is not lance.LanceDataset
+        or {"scanner", "take_row_ids"}.intersection(vars(dataset))
+        or set(defaults) - {"filter", "columns"}
+        or not isinstance(defaults.get("filter"), str)
+    ):
+        return None
+
+    schema = dataset._ds.schema
+    names = columns if columns is not None else defaults.get("columns")
+    if names is None:
+        names = schema.names
+    physical_names = set(schema.names)
+    if (
+        not isinstance(names, list)
+        or not names
+        or any(
+            not isinstance(name, str)
+            or name not in physical_names
+            or "." in name
+            or "`" in name
+            for name in names
+        )
+        or len(set(names)) != len(names)
+    ):
+        return None
+
+    has_binary = False
+    for name in names:
+        field = schema.field(name)
+        ty = field.type
+        binary = (
+            pa.types.is_binary(ty)
+            or pa.types.is_large_binary(ty)
+            or pa.types.is_fixed_size_binary(ty)
+        )
+        # Leave special representations and nested or computed projections
+        # on the ordinary scan. Narrow numeric-only samples are cheaper there.
+        if (
+            _is_blob_field(field)
+            or b"ARROW:extension:name" in (field.metadata or {})
+            or not (
+                binary
+                or pa.types.is_primitive(ty)
+                or pa.types.is_decimal(ty)
+                or pa.types.is_string(ty)
+                or pa.types.is_large_string(ty)
+            )
+        ):
+            return None
+        has_binary |= binary
+    return names if has_binary else None
+
+
+def _sample_saved_scan(
+    dataset: lance.LanceDataset,
+    n: int,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    shuffle: bool,
+) -> pa.Table:
+    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
+    n = operator.index(n)
+    if n < 0:
+        raise ValueError("Sample larger than population or is negative")
+    if isinstance(columns, tuple):
+        # take accepts a tuple of names, the scanner only a list.
+        columns = list(columns)
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if (
+        columns is not None
+        and defaults.get("columns") is not None
+        and type(dataset) is lance.LanceDataset
+        and "scanner" not in vars(dataset)
+    ):
+        # Explicit columns replace the saved ones, but the scanner builder keeps a
+        # saved list beside an explicit dict and cannot apply a saved dict, and
+        # the scan fails either way. Scan a copy without the saved columns. A
+        # subclass or a dataset whose scanner was replaced is not copied,
+        # because LanceDataset.__copy__ drops the override.
+        dataset = copy.copy(dataset)
+        dataset._default_scan_options = {
+            key: value for key, value in defaults.items() if key != "columns"
+        }
+    late_columns = (
+        _ordered_binary_sample_columns(dataset, columns, shuffle) if n else None
+    )
+    if late_columns is not None:
+        # The ID scan and the following take must use the same pinned snapshot,
+        # even if the caller updates its dataset object in the meantime.
+        dataset = copy.copy(dataset)
+    scanner = dataset.scanner(columns=columns)
+    if n == 0:
+        return scanner.projected_schema.empty_table()
+
+    if late_columns is not None:
+        schema = dataset._ds.schema
+        physical_schema = pa.schema(
+            [schema.field(name) for name in late_columns], metadata=schema.metadata
+        )
+        if scanner.projected_schema.equals(physical_schema, check_metadata=True):
+            # No projected values are needed to choose the sample. Strip only
+            # the saved projection on this private copy; keep the scalar filter.
+            defaults = dataset._default_scan_options or {}
+            dataset._default_scan_options = {"filter": defaults["filter"]}
+            scanner = dataset.scanner(columns=[], with_row_id=True)
+        else:
+            late_columns = None
+
+    def numbered():
+        # Number the rows so the sample can be put back in scan order.
+        start = 0
+        for batch in scanner.to_batches():
+            positions = pa.array(np.arange(start, start + len(batch), dtype=np.int64))
+            start += len(batch)
+            yield pa.RecordBatch.from_arrays(
+                [*batch.columns, positions],
+                schema=batch.schema.append(pa.field("", pa.int64())),
+            )
+
+    batches = list(_sample_scan(numbered(), n, n))
+    if sum(len(batch) for batch in batches) < n:
+        raise ValueError("Sample larger than population or is negative")
+    table = pa.Table.from_batches(batches)
+    last = table.num_columns - 1
+    # Shuffle with NumPy's state, which also picked the rows.
+    order = np.random.permutation(n) if shuffle else pc.sort_indices(table.column(last))
+    selected = table.take(order).remove_column(last)
+    if late_columns is not None:
+        return dataset.take_row_ids(
+            selected["_rowid"], columns=late_columns, missing_row_policy="error"
+        )
+    return selected
+
+
+def _take_columns(
+    dataset: lance.LanceDataset,
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    with_row_id: Optional[bool],
+) -> Optional[Union[List[str], Dict[str, str]]]:
+    """Resolve saved columns, ``with_row_id`` and ``with_row_address`` for take."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    if columns is None:
+        columns = defaults.get("columns")
+    add_row_id = (
+        bool(defaults.get("with_row_id")) if with_row_id is None else bool(with_row_id)
+    )
+    add_row_addr = bool(defaults.get("with_row_address"))
+    if not add_row_id and not add_row_addr:
+        return columns
+
+    if columns is None:
+        raw_names = dataset._ds.schema.names
+        extras = [
+            name
+            for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+            if enabled and name not in raw_names
+        ]
+        if not extras:
+            return None
+        return [*(_quoted(name) for name in raw_names), *extras]
+    extras = [
+        name
+        for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+        if enabled and name not in columns
+    ]
+    if not extras:
+        return columns
+    if isinstance(columns, dict):
+        return {**columns, **{name: name for name in extras}}
+    return [*columns, *extras]
+
+
+def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
+    """Whether the default scan options select a subset of the dataset's rows."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    return any(
+        defaults.get(key) is not None
+        for key in (
+            "filter",
+            "fragments",
+            "fragment_slices",
+            "limit",
+            "offset",
+            "row_addr_allowlist",
+            "row_addr_blocklist",
+            "nearest",
+            "minhash_search",
+            "full_text_query",
+            "full_text_search",
+        )
+    )
+
+
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -210,7 +493,7 @@ def maybe_sample(
     max_takes: int = 2048,
     filt: Optional[str] = None,
     *,
-    with_row_id: bool = False,
+    with_row_id: Optional[bool] = None,
 ) -> Generator[pa.RecordBatch, None, None]:
     """Sample n records from the dataset.
 
@@ -237,7 +520,9 @@ def maybe_sample(
     with_row_id : bool, optional
         Include the dataset row ID. For example,
         ``maybe_sample(dataset, 10, "value", with_row_id=True)`` yields
-        batches with ``value`` and ``_rowid`` columns.
+        batches with ``value`` and ``_rowid`` columns. By default, None uses the
+        dataset's saved ``with_row_id``. False leaves the row ID out, unless the
+        dataset saves ``include_deleted_rows``, which needs it.
 
     Returns
     -------
@@ -249,7 +534,11 @@ def maybe_sample(
     Unfiltered sampling uses NumPy's global random state. The bounded-memory
     selection algorithm and corrected stratum window bounds change exact sampled
     rows and random-state advancement for a given seed compared with earlier
-    implementations.
+    implementations. Without an explicit filter, a saved search, filter,
+    fragment selection or window makes partial sampling use the scan rather than
+    dataset-wide positions. This scans the matching rows once and buffers
+    a number of rows proportional to ``n``. Partial filtered sampling
+    drops nulls within each shard of the saved window.
     """
     if n < 0:
         raise ValueError(f"n must be non-negative, got {n}")
@@ -258,18 +547,43 @@ def maybe_sample(
 
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)
+    elif type(dataset) is lance.LanceDataset:
+        # Count and read the same version. Copying a subclass would drop its
+        # overrides because LanceDataset.__copy__ returns a LanceDataset.
+        dataset = copy.copy(dataset)
 
     if isinstance(columns, str):
         columns = [columns]
 
-    if n >= len(dataset):
-        # Dont have enough data in the dataset. Just do a full scan
-        yield from dataset.to_batches(
+    live_rows = len(dataset)
+    full_scan = n >= live_rows
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    include_deleted = defaults.get("include_deleted_rows", False)
+    if with_row_id is not None:
+        with_row_id = bool(with_row_id)
+    if not with_row_id and (include_deleted or not defaults.get("with_row_id")):
+        # A scan of deleted rows needs its saved row ID. With nothing saved, leave
+        # the option out: a dataset subclass may not accept it.
+        with_row_id = None
+    scoped_sample = filt is None and (
+        include_deleted or _has_saved_row_selection(dataset)
+    )
+    if full_scan or scoped_sample:
+        batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
             filter=filt,
-            **({"with_row_id": True} if with_row_id else {}),
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
+        # A scan including deleted rows can exceed the live row count even
+        # when the requested sample covers every live row.
+        if full_scan and (
+            not include_deleted or n >= live_rows + dataset._ds.count_deleted_rows()
+        ):
+            yield from batches
+        else:
+            # Dataset.take uses positions in the whole dataset, not the saved scan.
+            yield from _sample_scan(batches, n, batch_size)
         return
     if filt is not None:
         yield from _filtered_efficient_sample(
@@ -277,11 +591,7 @@ def maybe_sample(
         )
         return
 
-    if with_row_id and "_rowid" not in columns:
-        if isinstance(columns, dict):
-            columns = {**columns, "_rowid": "_rowid"}
-        else:
-            columns = [*columns, "_rowid"]
+    columns = _take_columns(dataset, columns, with_row_id)
     if n > max_takes:
         yield from _efficient_sample(dataset, n, columns, batch_size, max_takes)
     else:
@@ -449,17 +759,33 @@ class FragmentSampler(Sampler):
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         filter: Optional[str] = None,
         batch_readahead: int = 16,
-        with_row_id: bool = False,
+        with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
-        fragments = self.iter_fragments(dataset, *args, **kwargs)
+        fragments = list(self.iter_fragments(dataset, *args, **kwargs))
+        defaults = getattr(dataset, "_default_scan_options", None) or {}
+        # Compare in order: a reordered (shuffled) list would apply the window
+        # to the new order.
+        if any(defaults.get(key) is not None for key in _WHOLE_SCAN_OPTIONS) and [
+            fragment.fragment_id for fragment in fragments
+        ] != [fragment.fragment_id for fragment in _sampler_fragments(dataset)]:
+            yield from _scan_rows_in_fragments(
+                dataset,
+                self._owned_fragment_ids(dataset, fragments),
+                batch_size=batch_size,
+                columns=columns,
+                filter=filter,
+                batch_readahead=batch_readahead,
+                with_row_id=with_row_id,
+            )
+            return
         scanner = dataset.scanner(
             batch_size=batch_size,
             columns=columns,
             filter=filter,
             with_row_id=with_row_id,
             batch_readahead=batch_readahead,
-            fragments=list(fragments),
+            fragments=fragments,
         )
         yield from scanner.to_batches()
 
@@ -470,6 +796,60 @@ class FragmentSampler(Sampler):
         """Iterate over data fragments."""
         pass
 
+    def _owned_fragment_ids(
+        self, dataset: lance.LanceDataset, fragments: list[lance.LanceFragment]
+    ) -> set[int]:
+        """IDs of the fragments whose rows of a whole-dataset scan this sampler
+        yields."""
+        return {fragment.fragment_id for fragment in fragments}
+
+
+# Default scan options that pick rows from the whole scan. A scan of some of the
+# fragments would apply them to those fragments alone: each shard would get its
+# own window or its own top results.
+_WHOLE_SCAN_OPTIONS = (
+    "limit",
+    "offset",
+    "nearest",
+    "minhash_search",
+    "full_text_query",
+    "full_text_search",
+)
+
+
+def _scan_rows_in_fragments(
+    dataset: lance.LanceDataset,
+    fragment_ids: set[int],
+    *,
+    batch_size: int,
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    filter: Optional[str],
+    batch_readahead: int,
+    with_row_id: Optional[bool],
+) -> Generator[pa.RecordBatch, None, None]:
+    """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
+    # Every rank runs this scan, so all of them must pick the same rows: an
+    # unordered scan can apply the window to a different order each time.
+    scanner = dataset.scanner(
+        batch_size=batch_size,
+        columns=columns,
+        filter=filter,
+        with_row_id=with_row_id,
+        batch_readahead=batch_readahead,
+        scan_in_order=True,
+    )
+    # The tags name the fragment that stored each row, also for deleted rows
+    # and whatever the projection calls its columns.
+    for tagged in scanner.scan_batches():
+        if tagged.fragment.fragment_id in fragment_ids and tagged.record_batch.num_rows:
+            yield tagged.record_batch
+
+
+def _sampler_fragments(dataset: lance.LanceDataset) -> list[lance.LanceFragment]:
+    # get_fragments() lists the whole manifest, even for a scoped dataset.
+    fragments = (getattr(dataset, "_default_scan_options", None) or {}).get("fragments")
+    return dataset.get_fragments() if fragments is None else list(fragments)
+
 
 class FullScanSampler(FragmentSampler):
     """Default Sampler, which scan the entire dataset sequentially."""
@@ -477,8 +857,7 @@ class FullScanSampler(FragmentSampler):
     def iter_fragments(
         self, dataset: lance.LanceDataset, **kwargs
     ) -> Generator[lance.LanceFragment, None, None]:
-        for fragment in dataset.get_fragments():
-            yield fragment
+        yield from _sampler_fragments(dataset)
 
 
 class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
@@ -488,6 +867,15 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     It yields batches from ``ds.fragments[rank::world_size]``.
 
     This sampler is more efficient than `ShardedBatchSampler` when the dataset is large.
+
+    If the dataset's ``default_scan_options`` hold a ``limit``, an ``offset`` or a
+    search, those apply to the whole scan: each rank reads the scan and keeps
+    the rows stored in its fragments, in scan order. That scan runs in order
+    even if ``scan_in_order`` is saved as ``False``, so that all ranks pick
+    the same rows. ``limit`` and the ``k`` of a search then cap the rows of
+    all ranks together, so some ranks can receive fewer rows or none. A
+    fragment listed more than once in the saved scope belongs to the rank of
+    its first position.
 
     Parameters
     ----------
@@ -524,14 +912,34 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
         world_size = torch.distributed.get_world_size()
         return ShardedFragmentSampler(rank, world_size, randomize=randomize, seed=seed)
 
+    def _ordered_fragments(
+        self, dataset: lance.LanceDataset
+    ) -> list[lance.LanceFragment]:
+        fragments = _sampler_fragments(dataset)
+        if self._randomize:
+            random.Random(self._seed + self._epoch).shuffle(fragments)
+        return fragments
+
     def iter_fragments(
         self, dataset: lance.LanceDataset, **kwargs
     ) -> Generator[lance.LanceFragment, None, None]:
-        fragments = dataset.get_fragments()
-        if self._randomize:
-            random.Random(self._seed + self._epoch).shuffle(fragments)
+        fragments = self._ordered_fragments(dataset)
         for idx in range(self._rank, len(fragments), self._world_size):
             yield fragments[idx]
+
+    def _owned_fragment_ids(
+        self, dataset: lance.LanceDataset, fragments: list[lance.LanceFragment]
+    ) -> set[int]:
+        # A fragment listed more than once belongs to the rank of its first
+        # position only, so no two ranks yield the same rows.
+        first: dict[int, int] = {}
+        for idx, fragment in enumerate(self._ordered_fragments(dataset)):
+            first.setdefault(fragment.fragment_id, idx)
+        return {
+            fragment_id
+            for fragment_id, idx in first.items()
+            if idx % self._world_size == self._rank
+        }
 
 
 class ShardedBatchSampler(Sampler, _SharedEpoch):
@@ -544,6 +952,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     With a filter, each rank streams every Nth matching row by default.
     Setting ``randomize=True`` shuffles batches within each rank using a
     bounded shuffle buffer. Each row stays on the same rank across epochs.
+
+    If the dataset's ``default_scan_options`` select a subset of the rows and no
+    filter is passed, the batches cover that subset. Each rank then stores the
+    row IDs of the subset in memory.
 
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
@@ -634,7 +1046,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
-        with_row_id: bool,
+        with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
         accumulated_batches = []
         rows_accumulated = 0
@@ -697,7 +1109,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
-        with_row_id: bool,
+        with_row_id: Optional[bool],
     ) -> Generator[pa.RecordBatch, None, None]:
         shard_scan = self._shard_scan(
             dataset, batch_size, columns, batch_readahead, filter, with_row_id
@@ -744,6 +1156,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             with_row_id=True,
             scan_in_order=True,
             batch_readahead=batch_readahead,
+            include_deleted_rows=False,
         )["_rowid"].to_numpy()
         if self._randomize:
             # NumPy requires a non-negative seed, including for negative epochs.
@@ -754,14 +1167,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             ids = pa.array(shard[start : start + batch_size])
             yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
 
-    def _sample_all(
-        self,
-        dataset: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        batch_readahead: int,
-    ) -> Generator[pa.RecordBatch, None, None]:
-        total = dataset.count_rows()
+    def _batch_starts(self, total: int, batch_size: int) -> Union[range, List[int]]:
+        """Offsets of the batches this rank reads out of ``total`` rows."""
         stop = total
         if not self._even_batches:
             num_batches = -(-total // batch_size)
@@ -775,6 +1182,42 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if self._randomize:
             starts = list(starts)
             random.Random(self._seed + self._epoch).shuffle(starts)
+        return starts
+
+    def _sample_saved_selection(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # Offsets passed to take and take_scan address the whole dataset, not the
+        # saved scan, so resolve the selected rows once and take them by ID.
+        snapshot = copy.copy(dataset)
+        row_ids = snapshot.to_table(
+            columns=[],
+            with_row_id=True,
+            scan_in_order=True,
+            batch_readahead=batch_readahead,
+            include_deleted_rows=False,
+        )["_rowid"].combine_chunks()
+        for start in self._batch_starts(len(row_ids), batch_size):
+            ids = row_ids.slice(start, batch_size)
+            yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+
+    def _sample_all(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # A computed projection calls take once per batch, unlike native take_scan.
+        # Keep every take on the version used to plan the ranges.
+        if isinstance(columns, dict):
+            dataset = copy.copy(dataset)
+        total = dataset.count_rows()
+        starts = self._batch_starts(total, batch_size)
 
         if isinstance(columns, dict):
             # take_scan reads plain columns only; take evaluates the expressions.
@@ -809,21 +1252,17 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             )
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
-                dataset, batch_size, columns, batch_readahead, filter, bool(with_row_id)
+                dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
-        if with_row_id:
-            if columns is None:
-                columns = dataset.schema.names
-            if "_rowid" not in columns:
-                if isinstance(columns, dict):
-                    columns = {**columns, "_rowid": "_rowid"}
-                else:
-                    columns = [*columns, "_rowid"]
-
+        columns = _take_columns(dataset, columns, with_row_id)
         if filter is not None:
             return self._sample_by_row_id(
                 dataset, batch_size, columns, batch_readahead, filter
+            )
+        if _has_saved_row_selection(dataset):
+            return self._sample_saved_selection(
+                dataset, batch_size, columns, batch_readahead
             )
         return self._sample_all(dataset, batch_size, columns, batch_readahead)
 

@@ -432,6 +432,8 @@ impl<'a> TopKCollector<'a> {
                 document: to_candidate(entry.document.row_id),
                 freqs: frequency_slots.take(entry.frequency_slot)?,
                 doc_length: entry.doc_length,
+                #[cfg(test)]
+                score: entry.document.score.0,
             })
         });
         if results.is_none() {

@@ -14,7 +14,7 @@ use lance_core::cache::{
     BackendConfig, CacheActivity, CacheBackendDiagnostics, CacheBackendKind,
     CacheByTypeDiagnostics, CacheDiagnostics, CacheSnapshotMode, build_from_config, build_from_uri,
 };
-use lance_io::object_store::ObjectStoreRegistry;
+use lance_io::storage::StorageRegistry;
 use prost::Message;
 
 use crate::block_on;
@@ -89,7 +89,7 @@ fn create_session(
     let session = LanceSession::with_cache_backends(
         index_cache,
         metadata_cache,
-        Arc::new(ObjectStoreRegistry::default()),
+        Arc::new(StorageRegistry::default()),
     );
 
     // Wrap in Arc and Box, then convert to raw pointer
@@ -500,6 +500,24 @@ pub fn session_from_handle(handle: jlong) -> Option<Arc<LanceSession>> {
     Some(session_arc.clone())
 }
 
+/// Shares the native session behind a Java `Session`, or returns `None` for a null or closed one.
+/// `Session.pin` holds the session's lock, so a concurrent `close` cannot free the handle. Callers
+/// outside `org.lance` cannot call the package-private `pin` themselves.
+pub fn session_from_java(env: &mut JNIEnv, session: &JObject) -> Result<Option<Arc<LanceSession>>> {
+    if session.is_null() {
+        return Ok(None);
+    }
+    let pinned = env
+        .call_method(session, "pin", "()Lorg/lance/Session;", &[])?
+        .l()?;
+    if pinned.is_null() {
+        return Ok(None);
+    }
+    let shared = get_session_handle(env, &pinned).map(session_from_handle);
+    env.call_method(&pinned, "close", "()V", &[])?;
+    shared
+}
+
 /// Creates a raw handle from an Arc<LanceSession>.
 /// This is used when returning a session handle from a dataset.
 ///
@@ -560,7 +578,7 @@ mod tests {
         let session = LanceSession::with_cache_backends(
             CacheSpec::Size(0),
             CacheSpec::Size(2048),
-            Arc::new(ObjectStoreRegistry::default()),
+            Arc::new(StorageRegistry::default()),
         );
 
         let diagnostics = session_diagnostics_to_proto(&session.cache_diagnostics()).unwrap();

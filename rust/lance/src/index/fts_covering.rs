@@ -29,7 +29,7 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Projection;
 use lance_core::{
-    ROW_ADDR,
+    ROW_ADDR, ROW_ID,
     cache::{CacheKey, CacheTier, LanceCache},
 };
 use lance_datafusion::exec::RecordBatchExec;
@@ -39,7 +39,7 @@ use lance_index::scalar::{
     lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
 };
 use lance_table::format::IndexMetadata;
-use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
+use lance_table_runtime::{TakeOptions, TakeSelection};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -54,6 +54,33 @@ use crate::{
 
 mod field_identity;
 pub(super) use field_identity::{reconcile_staged_fields, source_snapshot};
+
+/// Take covering columns in their stored physical representation so JSON
+/// columns stay JSONB bytes instead of decoding to Arrow JSON text.
+pub(super) async fn take_stored_columns(
+    dataset: &Dataset,
+    selection: TakeSelection<'_>,
+    field_ids: &[i32],
+    identity: Option<&str>,
+) -> Result<RecordBatch> {
+    let mut projection = Projection::empty(dataset.manifest.clone());
+    projection.field_ids.extend(field_ids.iter().copied());
+    match identity {
+        Some(ROW_ID) => projection.with_row_id = true,
+        Some(ROW_ADDR) => projection.with_row_addr = true,
+        Some(other) => {
+            return Err(Error::internal(format!(
+                "unexpected FTS identity column {other}"
+            )));
+        }
+        None => {}
+    }
+    let batch = dataset
+        .table_view()
+        .take_physical_with_io_stats(selection, &projection, false, TakeOptions::default(), None)
+        .await?;
+    Ok(batch.unwrap_or_else(|| RecordBatch::new_empty(Arc::new(projection.to_arrow_schema()))))
+}
 
 fn supports_covering_field(field: &lance_core::datatypes::Field) -> bool {
     use arrow_schema::DataType;
@@ -245,6 +272,7 @@ pub fn needs_rescan(dataset: &Dataset, segment: &IndexMetadata) -> bool {
 pub fn rebuild_segment<'a>(
     dataset: &'a Dataset,
     reference: &'a IndexMetadata,
+    sources: &'a [&'a IndexMetadata],
     fragments: RoaringBitmap,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> futures::future::BoxFuture<'a, Result<IndexMetadata>> {
@@ -252,7 +280,9 @@ pub fn rebuild_segment<'a>(
     // shares the same async callers and can run on a JVM thread.
     Box::pin(async move {
         let (path, _) = super::append::index_field_path(dataset, reference).await?;
-        let params = super::scalar::load_scalar_segment_params(dataset, reference).await?;
+        let params =
+            super::scalar::inverted::covering_rebuild_params(dataset, &path, reference, sources)
+                .await?;
         let uuid = Uuid::new_v4();
         let ids = fragments.iter().collect::<Vec<_>>();
         let built = super::scalar::build_scalar_index(
@@ -563,7 +593,7 @@ impl Payload {
         batch: &RecordBatch,
         pool: &Arc<dyn MemoryPool>,
     ) -> Result<bool> {
-        use lance_io::object_store::DEFAULT_CLOUD_IO_PARALLELISM;
+        use lance_io::storage::DEFAULT_CLOUD_IO_PARALLELISM;
         if batch.num_rows() < DEFAULT_CLOUD_IO_PARALLELISM {
             return Ok(false);
         }
@@ -580,7 +610,7 @@ impl Payload {
             let Some((segment, file)) = self.files.get(uuid, part) else {
                 continue;
             };
-            let store = self.dataset.object_store_for_index(segment).await?;
+            let store = self.dataset.storage_for_index(segment).await?;
             if !store.is_cloud() || batch.num_rows() < store.io_parallelism() {
                 return Ok(false);
             }
@@ -642,11 +672,7 @@ impl Payload {
             let Some(physical) = self.physical_name(docs.schema(), segment, pool).await else {
                 return Ok(None);
             };
-            let remote = self
-                .dataset
-                .object_store_for_index(segment)
-                .await?
-                .is_cloud();
+            let remote = self.dataset.storage_for_index(segment).await?.is_cloud();
             let mut resident = None;
             if cache.max_entry_bytes().is_some_and(|n| n > 0)
                 && let Some(buffers) = docs.column_buffers(physical)?
@@ -764,7 +790,7 @@ impl Payload {
         // A bounded query uses only an already-proven binding. Walking manifests
         // can load a whole transaction outside the query pool.
         let cache_only = !matches!(pool.memory_limit(), MemoryLimit::Infinite);
-        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only)
+        field_identity::field_binding(&self.dataset, source, &[self.id], cache_only, None)
             .await
             .map(|binding| binding.covers(segment))
             .unwrap_or_else(|error| {
@@ -845,20 +871,17 @@ impl Payload {
                 {
                     return Ok(None);
                 }
-                let projection = self.dataset.schema().project_by_ids(&[self.id], true);
                 let addresses = unique
                     .iter()
                     .map(|(address, _)| *address)
                     .collect::<Vec<_>>();
-                let table = self.dataset.table_view().to_table();
-                let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
-                let taken = table
-                    .take_with_options(
-                        TakeSelection::RowAddresses(&addresses),
-                        &projection,
-                        TakeOptions::default(),
-                    )
-                    .await?;
+                let taken = take_stored_columns(
+                    &self.dataset,
+                    TakeSelection::RowAddresses(&addresses),
+                    &[self.id],
+                    None,
+                )
+                .await?;
                 if taken.num_rows() != addresses.len() {
                     return Err(Error::internal(
                         "FTS covering materialization lost a live row",
