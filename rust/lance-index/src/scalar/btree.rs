@@ -3652,8 +3652,12 @@ async fn merge_range_partitioned_lookups(
             let modified_batch = add_offset_to_page_idx(&original_batch, num_pages_written)?;
             lookup_file.write_record_batch(modified_batch).await?;
         }
-        pages_per_file.push((part_id, lookup_reader.num_rows() as u32));
-        num_pages_written += lookup_reader.num_rows() as u32;
+        let num_pages = lookup_reader.num_rows() as u32;
+        // A remap can drop every row of a part, and readers panic on a part without pages.
+        if num_pages > 0 {
+            pages_per_file.push((part_id, num_pages));
+        }
+        num_pages_written += num_pages;
         progress
             .stage_progress("merge_lookups", idx as u64 + 1)
             .await?;
@@ -4328,7 +4332,7 @@ mod tests {
     use lance_io::storage::Path;
     use lance_io::storage::Storage;
     use lance_select::{RowAddrTreeMap, RowSetOps};
-    use roaring::RoaringTreemap;
+    use roaring::{RoaringBitmap, RoaringTreemap};
     use tracing::subscriber::NoSubscriber;
     use tracing_mock::{expect, subscriber};
     use uuid::Uuid;
@@ -7171,6 +7175,78 @@ mod tests {
             _ => {
                 panic!("Btree search result should always be Exact.");
             }
+        }
+    }
+
+    /// Remapping away all rows of one part must leave an index that still opens.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_remap_ranged_index_drops_whole_part(#[values(0, 1)] removed_fragment: u32) {
+        let new_store = || {
+            let dir = TempObjDir::default();
+            let cache = Arc::new(LanceCache::no_cache());
+            let store = LanceIndexStore::new(Arc::new(Storage::local()), dir.clone(), cache);
+            (Arc::new(store), dir)
+        };
+        let (store, _dir) = new_store();
+        let (page_files, lookup_files): (Vec<_>, Vec<_>) = (0..2u64)
+            .map(|part| {
+                (
+                    part_page_data_file_path(part << 32),
+                    part_lookup_file_path(part << 32),
+                )
+            })
+            .unzip();
+        for part in 0..2u32 {
+            let first_addr = u64::from(RowAddress::first_row(part));
+            let data = gen_batch()
+                .col(
+                    "value",
+                    array::step_custom::<Int32Type>(part as i32 * 100, 1),
+                )
+                .col("_rowaddr", array::step_custom::<UInt64Type>(first_addr, 1))
+                .into_df_stream(RowCount::from(100), BatchCount::from(1));
+            train_btree_index(data, store.as_ref(), 10, None, Some(part))
+                .await
+                .unwrap();
+        }
+        super::merge_metadata_files(
+            store.as_ref(),
+            &page_files,
+            &lookup_files,
+            None,
+            noop_progress(),
+        )
+        .await
+        .unwrap();
+        let index = BTreeIndex::load(store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+
+        let mapping = RowAddrRemap::with_removed_fragments(
+            Arc::new(RowAddrRemap::empty()),
+            RoaringBitmap::from_iter([removed_fragment]),
+        );
+        let (remapped_store, _remapped_dir) = new_store();
+        index
+            .remap(&mapping, remapped_store.as_ref())
+            .await
+            .unwrap();
+        let remapped = BTreeIndex::load(remapped_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        for part in 0..2u32 {
+            let query = SargableQuery::Equals(ScalarValue::Int32(Some(part as i32 * 100 + 42)));
+            let result = remapped
+                .search(&query, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let expected = if part == removed_fragment {
+                RowAddrTreeMap::new()
+            } else {
+                RowAddrTreeMap::from_iter([u64::from(RowAddress::new_from_parts(part, 42))])
+            };
+            assert_eq!(result, SearchResult::exact(expected));
         }
     }
 
