@@ -15,7 +15,6 @@ use prost_types::Any;
 
 use super::scalar::IndexDetails;
 use super::segment::{index_details_have_reader, index_is_usable, unsupported_index_version};
-use super::vector::{VectorIndexParams, vector_build_stores_row_addrs};
 use crate::Dataset;
 
 pub mod history;
@@ -188,11 +187,10 @@ pub fn ensure_index_allowed_with_frag_reuse(
 pub fn ensure_vector_build_allowed_with_frag_reuse(
     dataset: &Dataset,
     existing_indices: &[IndexMetadata],
-    params: &VectorIndexParams,
+    stores_row_addrs: bool,
     column: &str,
 ) -> Result<()> {
-    if vector_build_stores_row_addrs(dataset, params)
-        || !has_frag_reuse_with_stable_row_ids(&dataset.manifest, existing_indices)
+    if stores_row_addrs || !has_frag_reuse_with_stable_row_ids(&dataset.manifest, existing_indices)
     {
         return Ok(());
     }
@@ -959,6 +957,7 @@ pub mod tests {
         #[case] index_type: IndexType,
         #[case] params: VectorIndexParams,
         #[case] is_opted_in: bool,
+        #[values(false, true)] segment_build: bool,
     ) {
         let mut dataset = stable_row_id_dataset("memory://").await;
         if is_opted_in {
@@ -969,7 +968,14 @@ pub mod tests {
             .await
             .unwrap();
 
-        let result = create_index(&mut dataset, "vec", index_type, &params).await;
+        let result = if segment_build {
+            crate::index::IndexSegmentBuilder::new(&dataset, &["vec"], index_type, &params)
+                .execute()
+                .await
+                .map(|_| ())
+        } else {
+            create_index(&mut dataset, "vec", index_type, &params).await
+        };
         assert_rejected(result, "Cannot create a vector index on column `vec`");
     }
 

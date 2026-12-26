@@ -349,7 +349,7 @@ pub(crate) fn vector_build_stores_row_addrs(dataset: &Dataset, params: &VectorIn
 /// vector segments is as fast as the row-id domain, a vector build on a dataset
 /// with stable row ids keeps storing row ids unless this key is set to
 /// `"true"`. Segments already in the row-address domain keep it whatever the
-/// key says: reading, extending and remapping them does not consult it.
+/// key says: training, extending, rebuilding and remapping them does not consult it.
 pub(crate) const VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY: &str =
     "lance.vector_index.row_addr_domain";
 
@@ -1799,6 +1799,7 @@ pub(crate) async fn build_vector_index(
         progress,
         None,
         false,
+        vector_build_stores_row_addrs(dataset, params),
     )
     .await
 }
@@ -1818,6 +1819,7 @@ pub(crate) async fn build_vector_model_segment(
     params: &VectorIndexParams,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
     fragment_ids: Option<&[u32]>,
+    address_domain: bool,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<BuiltVectorSegment> {
     build_vector_index_impl(
@@ -1830,20 +1832,23 @@ pub(crate) async fn build_vector_model_segment(
         progress,
         fragment_ids,
         true,
+        address_domain,
     )
     .await
 }
 
-/// Build a standalone vector index segment over a subset of fragments.
+/// Build a standalone vector segment in the domain chosen by its caller.
+/// `None` for `fragment_ids` selects the whole table.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn build_filtered_vector_index(
+pub(crate) async fn build_vector_index_in_domain(
     dataset: &Dataset,
     column: &str,
     name: &str,
     uuid: Uuid,
     params: &VectorIndexParams,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
-    fragment_ids: &[u32],
+    fragment_ids: Option<&[u32]>,
+    address_domain: bool,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<BuiltVectorSegment> {
     build_vector_index_impl(
@@ -1854,8 +1859,9 @@ pub(crate) async fn build_filtered_vector_index(
         params,
         frag_reuse_index,
         progress,
-        Some(fragment_ids),
+        fragment_ids,
         false,
+        address_domain,
     )
     .await
 }
@@ -1871,6 +1877,7 @@ async fn build_vector_index_impl(
     progress: Arc<dyn IndexBuildProgress>,
     fragment_ids: Option<&[u32]>,
     train_only: bool,
+    address_domain: bool,
 ) -> Result<BuiltVectorSegment> {
     let (element_type, index_type, ivf_params, shuffler) = prepare_vector_segment_build(
         dataset,
@@ -1900,6 +1907,7 @@ async fn build_vector_index_impl(
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
                         merge_write_pipeline_depth,
+                        address_domain,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -1935,6 +1943,7 @@ async fn build_vector_index_impl(
                         fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                         progress: progress.clone(),
                         merge_write_pipeline_depth,
+                        address_domain,
                         ..BuildOptions::new(
                             dataset.clone(),
                             column.to_owned(),
@@ -2018,6 +2027,7 @@ async fn build_vector_index_impl(
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
                             merge_write_pipeline_depth,
+                            address_domain,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2062,6 +2072,7 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
+                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2105,6 +2116,7 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
+                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2148,6 +2160,7 @@ async fn build_vector_index_impl(
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
                             merge_write_pipeline_depth,
+                            address_domain,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2183,6 +2196,7 @@ async fn build_vector_index_impl(
                             fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                             progress: progress.clone(),
                             merge_write_pipeline_depth,
+                            address_domain,
                             ..BuildOptions::new(
                                 dataset.clone(),
                                 column.to_owned(),
@@ -2232,6 +2246,7 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
+                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2279,6 +2294,7 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
+                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
@@ -2324,6 +2340,7 @@ async fn build_vector_index_impl(
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
                     progress: progress.clone(),
                     merge_write_pipeline_depth,
+                    address_domain,
                     ..BuildOptions::new(
                         dataset.clone(),
                         column.to_owned(),
