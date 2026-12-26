@@ -1098,6 +1098,61 @@ async fn test_indexed_merge_insert_delete_source_duplicates(
     );
 }
 
+/// A matched delete reads only the join keys, so an index on the key must not
+/// make it reject a source whose other columns do not match the dataset, or
+/// whose key has another integer type.
+#[rstest::rstest]
+#[case::unknown_column(record_batch!(("id", Int64, [2, 9]), ("extra", Utf8, ["x", "y"])).unwrap())]
+#[case::other_column_type(record_batch!(("id", Int64, [2, 9]), ("value", Utf8, ["x", "y"])).unwrap())]
+#[case::other_key_type(record_batch!(("id", Int32, [2, 9])).unwrap())]
+#[tokio::test]
+async fn test_indexed_merge_insert_delete_reads_only_keys(
+    #[case] source: RecordBatch,
+    #[values(false, true)] indexed: bool,
+) {
+    let initial = record_batch!(("id", Int64, [1, 2, 3]), ("value", Int32, [10, 20, 30])).unwrap();
+    let schema = initial.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(initial)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        ds.create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    let source_schema = source.schema();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::Delete)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            source_schema,
+        )))
+        .await
+        .unwrap();
+
+    assert_eq!(stats.num_deleted_rows, 1);
+    let batch = ds.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        batch["value"].as_primitive::<Int32Type>().values(),
+        &[10, 30]
+    );
+}
+
 /// The v2 plans apply the same `source_dedupe_behavior` to deletes when the
 /// source has duplicate keys matching one target row — covering both
 /// `FullSchemaMergeInsertExec` (`Delete + InsertAll`) and

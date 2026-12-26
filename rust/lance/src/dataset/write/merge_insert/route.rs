@@ -210,12 +210,18 @@ pub(super) fn resolve_route(
         || source_carries_blob(source, target.schema))
         && is_subset
         && updates_matched(params);
+    // The indexed path requires every source column to match the dataset, even
+    // for a merge that reads only the join keys. The plan reads just the keys
+    // and coerces them, so a source the indexed path refuses stays there.
+    let is_refused_by_index = shape == SourceShape::KeysUsable
+        && classify_legacy_source(source, target.schema, target.write_version).is_err();
     // Only when EVERY join column is indexed: the probe cannot resolve a
     // partially indexed composite key and would under-match (e.g. a delete
     // silently no-ops), so those take the full path.
     let probes_index = may_probe_index(params)
         && !is_partial_delete_with_insert
         && !write_mode_needs_plan
+        && !is_refused_by_index
         && params
             .on
             .iter()
@@ -1001,6 +1007,8 @@ mod tests {
     #[case::composite_partially_indexed(with_keys(upsert(), &["key", "key2"]), full_source(), &["key"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]
     #[case::composite_fully_indexed(with_keys(upsert(), &["key", "key2"]), full_source(), &["key2", "key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteRows))]
     #[case::indexed_matched_delete(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), source(&["key"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DeleteOnly))]
+    // The indexed path rejects a column the dataset lacks, which this merge never reads.
+    #[case::indexed_matched_delete_unknown_column(params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep), Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new("unknown", DataType::Utf8, true)]), &["key"], plan(JoinType::Inner, MergeInsertWriteStrategy::DeleteOnly))]
     #[case::indexed_partial_update(update(), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
     #[case::indexed_partial_upsert(upsert(), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
     // An explicit RewriteRows gives up the probe: the indexed path cannot be told
