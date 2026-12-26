@@ -1198,18 +1198,20 @@ impl InvertedIndex {
         }
     }
 
-    /// Strict dictionary open budget active when opening a non-admitted FTS
-    /// segment inside a Linux cgroup: aligns with `resolve_finalize_budget_bytes_for_limit`
-    /// (`limit / 4` under constrained `< 2 GiB` cgroups, `limit / 2` under larger cgroups).
-    pub(crate) fn open_dictionary_budget_bytes(cgroup_limit: Option<u64>) -> Option<usize> {
+    /// Strict dictionary open budget enforced only on uncached
+    /// (`index_cache.capacity_bytes() == Some(0)`, e.g. maintenance remap)
+    /// non-admitted FTS opens inside a Linux cgroup, leaving normal cached
+    /// foreground queries governed by their existing `LanceCache` / payload
+    /// budget admission.
+    pub(crate) fn open_dictionary_budget_bytes(
+        cgroup_limit: Option<u64>,
+        index_cache: &LanceCache,
+    ) -> Option<usize> {
+        if index_cache.capacity_bytes() != Some(0) {
+            return None;
+        }
         let limit = cgroup_limit?;
-        let budget = if let Some(constrained) =
-            lance_core::memory::constrained_cgroup_limit_bytes(Some(limit))
-        {
-            (constrained / 4).max(1)
-        } else {
-            (limit / 2).max(1)
-        };
+        let budget = (limit / 2).max(1);
         Some(usize::try_from(budget).unwrap_or(usize::MAX))
     }
 
@@ -1289,12 +1291,13 @@ impl InvertedIndex {
         Self: Sized,
     {
         let cgroup_limit = lance_core::memory::cgroup_memory_limit_bytes();
-        let dict_budget = Self::open_dictionary_budget_bytes(cgroup_limit).map(|budget| {
-            (
-                budget,
-                lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit).is_some(),
-            )
-        });
+        let dict_budget =
+            Self::open_dictionary_budget_bytes(cgroup_limit, index_cache).map(|budget| {
+                (
+                    budget,
+                    lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit).is_some(),
+                )
+            });
         Self::load_in_domain_with_dict_budget(
             store,
             frag_reuse_index,
@@ -1508,7 +1511,7 @@ impl InvertedIndex {
         let dict_budget = if admitted {
             None
         } else {
-            Self::open_dictionary_budget_bytes(cgroup_limit).map(|budget| {
+            Self::open_dictionary_budget_bytes(cgroup_limit, index_cache).map(|budget| {
                 (
                     DictionaryOpenBudget::new(budget),
                     lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit).is_some(),

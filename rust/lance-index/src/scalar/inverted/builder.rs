@@ -1858,8 +1858,11 @@ impl InvertedIndexBuilder {
                 let mut token_phase_bytes = existing_token_set
                     .as_ref()
                     .map(|t| {
-                        t.deep_size_of()
-                            .saturating_add(t.estimated_remapped_batch_bytes(token_set_format))
+                        // `existing_token_set`'s resident `deep_size_of()` is
+                        // already subtracted from `raw_budget_bytes` via
+                        // `resident_tokens_bytes`; charge only the newly built
+                        // remapped batch here to avoid double-counting.
+                        t.estimated_remapped_batch_bytes(token_set_format)
                     })
                     .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4))
                     .saturating_add(token_writer_retained_bytes);
@@ -2957,6 +2960,7 @@ impl InvertedIndexBuilder {
                         .expect("completed stream remap must return posting file");
                     let removed_token_ids = stats.removed_token_ids;
 
+                    let token_loaded_locally = existing_token_set.is_none();
                     let tokens_arc = match existing_token_set {
                         Some(tokens) => tokens,
                         None => {
@@ -2967,7 +2971,15 @@ impl InvertedIndexBuilder {
                             Arc::new(TokenSet::load(token_reader, token_set_format).await?)
                         }
                     };
-                    let tokens_arc_bytes = tokens_arc.deep_size_of();
+                    // `existing_token_set` is already subtracted from
+                    // `raw_budget_bytes` via `resident_tokens_bytes`; only
+                    // charge `tokens_arc.deep_size_of()` when loaded locally
+                    // for this partition.
+                    let additional_tokens_bytes = if token_loaded_locally {
+                        tokens_arc.deep_size_of()
+                    } else {
+                        0
+                    };
                     let rank_scratch_bytes = TokenSet::remapped_rank_scratch_bytes(
                         removed_token_ids.len(),
                         tokens_arc.len(),
@@ -2978,7 +2990,7 @@ impl InvertedIndexBuilder {
                             .saturating_mul(std::mem::size_of::<u32>()),
                     );
                     if strict_memory_limit {
-                        let actual_token_phase = tokens_arc_bytes
+                        let actual_token_phase = additional_tokens_bytes
                             .saturating_add(rank_scratch_bytes)
                             .saturating_add(
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
@@ -2993,7 +3005,7 @@ impl InvertedIndexBuilder {
                         if token_stage_peak > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
                                 "FTS remap partition {part_id} token rewrite requires \
-                                 {token_stage_peak} bytes (tokens={tokens_arc_bytes}, \
+                                 {token_stage_peak} bytes (additional_tokens={additional_tokens_bytes}, \
                                  remapped_batch={}, upload={token_upload_bound}), exceeding \
                                  strict memory budget of {exclusive_available_budget_bytes} bytes",
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
@@ -3017,7 +3029,7 @@ impl InvertedIndexBuilder {
                             .saturating_add(removed_docs_bytes)
                             .saturating_add(removed_ids_live_bytes)
                             .saturating_add(rank_scratch_bytes)
-                            .saturating_add(tokens_arc_bytes)
+                            .saturating_add(additional_tokens_bytes)
                             .saturating_add(scratch_overhead_bytes);
                         if build_fixed > active_token_budget {
                             if !exclusive_mode {
@@ -3025,7 +3037,7 @@ impl InvertedIndexBuilder {
                             }
                             return Err(Error::backpressure(format!(
                                 "FTS remap partition {part_id} token rebuild fixed working set \
-                                 requires {build_fixed} bytes (tokens={tokens_arc_bytes}, \
+                                 requires {build_fixed} bytes (additional_tokens={additional_tokens_bytes}, \
                                  rank_scratch={rank_scratch_bytes}), exceeding strict memory \
                                  budget of {exclusive_available_budget_bytes} bytes"
                             )));
