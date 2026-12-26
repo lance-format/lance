@@ -2132,39 +2132,38 @@ impl InvertedPartition {
         let (_, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
         let mut posting_upload_bound = 0usize;
         if strict_memory_limit {
-            let (token_upload_bound, doc_upload_bound) =
-                if !crate::scalar::lance_format::index_file_write_uses_local_writer(dest_store) {
-                    let mut posting_size = self.inverted_list.reader.file_size_bytes();
-                    let mut token_size = None;
-                    if posting_size.is_none() {
-                        let files = self.store.list_files_with_sizes().await?;
-                        let sizes: HashMap<String, u64> =
-                            files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
-                        posting_size = sizes.get(&posting_file_path(self.id)).copied();
-                        token_size = sizes.get(&token_file_path(self.id)).copied();
-                    }
-                    posting_upload_bound =
-                        crate::scalar::lance_format::index_file_write_upload_bound_bytes(
-                            dest_store,
-                            posting_size,
-                        );
-                    let token_upload =
-                        crate::scalar::lance_format::index_file_write_upload_bound_bytes(
-                            dest_store,
-                            token_size.or(Some(tokens_resident_bytes as u64)),
-                        );
-                    let doc_upload =
-                        crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
-                            dest_store,
-                            &docs,
-                            doc_row_bytes,
-                            &[],
-                            None,
-                        );
-                    (token_upload, doc_upload)
-                } else {
-                    (0, 0)
-                };
+            let mut posting_size = self.inverted_list.reader.file_size_bytes();
+            let mut token_size = None;
+            let need_remote_upload_sizes =
+                !crate::scalar::lance_format::index_file_write_uses_local_writer(dest_store);
+            if posting_size.is_none() && (need_remote_upload_sizes || !can_stream) {
+                let files = self.store.list_files_with_sizes().await?;
+                let sizes: HashMap<String, u64> =
+                    files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                posting_size = sizes.get(&posting_file_path(self.id)).copied();
+                token_size = sizes.get(&token_file_path(self.id)).copied();
+            }
+            let (token_upload_bound, doc_upload_bound) = if need_remote_upload_sizes {
+                posting_upload_bound =
+                    crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                        dest_store,
+                        posting_size,
+                    );
+                let token_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    token_size.or(Some(tokens_resident_bytes as u64)),
+                );
+                let doc_upload = crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
+                    dest_store,
+                    &docs,
+                    doc_row_bytes,
+                    &[],
+                    None,
+                );
+                (token_upload, doc_upload)
+            } else {
+                (0, 0)
+            };
             let remapped_token_batch_bytes = self
                 .tokens
                 .estimated_remapped_batch_bytes(self.token_set_format);
@@ -2187,22 +2186,36 @@ impl InvertedPartition {
                 )));
             }
             if !can_stream {
-                // `LegacyPerDoc` selects one token per chunk regardless of
-                // `read_chunk_target_bytes`, but still loads per-token metadata
-                // and builds `chunk_ranges` before iterating tokens; per-token
-                // decoded workspace is checked below before calling `into_builder`.
+                // `LegacyPerDoc` / V1 reads and decodes an entire token's posting
+                // + position payload in one `read_range` before per-token sizes
+                // can be inspected. Bound the worst-case single-token workspace
+                // using the source posting file size up front before loading
+                // metadata or calling `build_chunk_postings`.
+                let Some(posting_file_bytes) = posting_size else {
+                    return Err(Error::backpressure(format!(
+                        "FTS filtered rewrite for legacy partition {} posting file size \
+                         unavailable under strict budget {raw_budget} bytes",
+                        self.id
+                    )));
+                };
+                let legacy_posting_workspace = usize::try_from(posting_file_bytes)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(if with_position { 4 } else { 2 });
                 let non_stream_posting_peak = docs_resident_bytes
                     .saturating_add(removed_docs_bytes)
                     .saturating_add(tokens_resident_bytes)
                     .saturating_add(removed_tokens_bytes)
                     .saturating_add(writer_retained_bytes)
                     .saturating_add(posting_upload_bound)
-                    .saturating_add(legacy_metadata_bytes);
+                    .saturating_add(legacy_metadata_bytes)
+                    .saturating_add(legacy_posting_workspace);
                 if non_stream_posting_peak > raw_budget {
                     return Err(Error::backpressure(format!(
                         "FTS filtered rewrite for partition {} posting write requires \
                          {non_stream_posting_peak} bytes (posting_upload={posting_upload_bound}, \
-                         legacy_metadata={legacy_metadata_bytes}), exceeding strict budget {raw_budget} bytes",
+                         legacy_metadata={legacy_metadata_bytes}, \
+                         legacy_posting_workspace={legacy_posting_workspace}), \
+                         exceeding strict budget {raw_budget} bytes",
                         self.id
                     )));
                 }

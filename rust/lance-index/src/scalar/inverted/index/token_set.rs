@@ -579,9 +579,26 @@ impl TokenSet {
     /// Build an empty token batch for an all-deleted partition without reading
     /// or constructing any dictionary structures.
     pub(crate) fn empty_batch(format: TokenSetFormat) -> Result<RecordBatch> {
+        /// Canonical serialized bytes for an empty `fst` v3 `Map`
+        /// (`version = 3`, `type = 0`, 3-byte empty `StateAnyTrans` root at
+        /// offset 18, `len = 0`, `root_addr = 18`, masked Castagnoli CRC32C).
+        /// Avoids `fst::Map::default()`, which allocates a 20,000-cell
+        /// (~960 KiB) builder registry just to emit an empty transducer.
+        const EMPTY_FST_V3_BYTES: [u8; 39] = [
+            3, 0, 0, 0, 0, 0, 0, 0, // version = 3
+            0, 0, 0, 0, 0, 0, 0, 0, // type = 0
+            0, 0, 0, // empty StateAnyTrans root node at offset 18
+            0, 0, 0, 0, 0, 0, 0, 0, // len = 0
+            18, 0, 0, 0, 0, 0, 0, 0, // root_addr = 18
+            0x54, 0x6b, 0x2d, 0x0f, // masked CRC32C
+        ];
         match format {
             TokenSetFormat::Arrow => arrow_token_batch(StringBuilder::new(), UInt32Builder::new()),
-            TokenSetFormat::Fst => fst_token_batch(fst::Map::default(), 0, 0),
+            TokenSetFormat::Fst => {
+                let map = fst::Map::new(EMPTY_FST_V3_BYTES.to_vec())
+                    .unwrap_or_else(|_| fst::Map::default());
+                fst_token_batch(map, 0, 0)
+            }
         }
     }
 
@@ -1472,6 +1489,19 @@ mod tests {
         assert_eq!(TokenSet::get_many(&lookups), expected);
         assert!(expected.iter().any(Option::is_some));
         assert!(expected.iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn test_empty_fst_batch_matches_default() {
+        let batch = TokenSet::empty_batch(TokenSetFormat::Fst).unwrap();
+        let bytes = batch
+            .column_by_name(TOKEN_FST_BYTES_COL)
+            .unwrap()
+            .as_binary::<i64>()
+            .value(0);
+        let map = fst::Map::new(bytes.to_vec()).unwrap();
+        map.as_fst().verify().unwrap();
+        assert_eq!(bytes, fst::Map::default().as_fst().as_bytes());
     }
 
     #[test]

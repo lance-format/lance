@@ -1633,24 +1633,46 @@ impl InvertedIndexBuilder {
                 let mut known_doc_file_bytes = known_doc_file_bytes;
                 let mut stored_bytes = if !can_stream {
                     match known_stored_bytes {
-                        Some(bytes) => bytes,
-                        None => src_store
-                            .list_files_with_sizes()
-                            .await
-                            .map(|files| {
-                                let by_path: HashMap<String, u64> =
-                                    files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
-                                PARTITION_FILE_SUFFIXES
-                                    .iter()
-                                    .map(|suffix| {
-                                        by_path
-                                            .get(&partition_file_path(part_id, suffix))
-                                            .copied()
-                                            .unwrap_or(0)
-                                    })
-                                    .sum()
-                            })
-                            .unwrap_or(0),
+                        Some(bytes) if bytes > 0 => bytes,
+                        _ => {
+                            let listed = match src_store.list_files_with_sizes().await {
+                                Ok(files) => {
+                                    let by_path: HashMap<String, u64> =
+                                        files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                                    let sum: u64 = PARTITION_FILE_SUFFIXES
+                                        .iter()
+                                        .map(|suffix| {
+                                            by_path
+                                                .get(&partition_file_path(part_id, suffix))
+                                                .copied()
+                                                .unwrap_or(0)
+                                        })
+                                        .sum();
+                                    Some(sum)
+                                }
+                                Err(err) if strict_memory_limit => return Err(err),
+                                Err(_) => None,
+                            };
+                            let footer_sum = posting_reader_raw
+                                .file_size_bytes()
+                                .unwrap_or(0)
+                                .saturating_add(doc_reader.file_size_bytes().unwrap_or(0))
+                                .saturating_add(
+                                    known_tokens_file_bytes.map(|b| b as u64).unwrap_or(0),
+                                );
+                            match listed {
+                                Some(bytes) if bytes > 0 => bytes.max(footer_sum),
+                                _ if footer_sum > 0 => footer_sum,
+                                _ if strict_memory_limit => {
+                                    return Err(Error::backpressure(format!(
+                                        "FTS remap legacy partition {part_id} file sizes \
+                                         unavailable under strict memory budget of \
+                                         {available_budget_bytes} bytes"
+                                    )));
+                                }
+                                _ => 0,
+                            }
+                        }
                     }
                 } else {
                     known_stored_bytes.unwrap_or(0)
@@ -1718,11 +1740,6 @@ impl InvertedIndexBuilder {
                     .saturating_add(token_writer_retained_bytes);
                 let doc_write_phase_bytes =
                     doc_load_chunk_bytes.saturating_add(doc_writer_retained_bytes);
-                let post_stream_phase_bytes = if serialize_token_and_doc_writes {
-                    token_phase_bytes.max(doc_write_phase_bytes)
-                } else {
-                    token_phase_bytes.saturating_add(doc_write_phase_bytes)
-                };
                 let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
                 let scratch_overhead_bytes = (available_budget_bytes / 16).clamp(64 << 10, 2 << 20);
 
@@ -1732,6 +1749,50 @@ impl InvertedIndexBuilder {
                     ))
                     .unwrap_or(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES)
                     .min(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES);
+                let (
+                    initial_posting_upload_bound,
+                    initial_token_upload_bound,
+                    initial_doc_upload_bound,
+                ) = if strict_memory_limit && !index_file_write_uses_local_writer(write_store) {
+                    let p_sz = known_posting_file_bytes
+                        .map(|b| b as u64)
+                        .or_else(|| posting_reader_raw.file_size_bytes());
+                    let t_sz = known_tokens_file_bytes.map(|b| b as u64);
+                    let d_sz = known_doc_file_bytes
+                        .map(|b| b as u64)
+                        .or_else(|| doc_reader.file_size_bytes());
+                    let p_up = index_file_write_upload_bound_bytes(write_store, p_sz);
+                    let t_up = index_file_write_upload_bound_bytes(
+                        write_store,
+                        t_sz.or_else(|| {
+                            existing_token_set
+                                .as_ref()
+                                .map(|_| tokens_file_bytes as u64)
+                        }),
+                    );
+                    let d_up = if let Some(sz) = d_sz {
+                        index_file_write_upload_bound_bytes(write_store, Some(sz))
+                    } else if covered.is_empty() {
+                        index_file_write_upload_bound_bytes(
+                            write_store,
+                            Some((doc_rows as u64).saturating_mul(doc_row_bytes as u64)),
+                        )
+                    } else {
+                        index_file_write_upload_bound_bytes(write_store, None)
+                    };
+                    (p_up, t_up, d_up)
+                } else {
+                    (0, 0, 0)
+                };
+                let initial_token_phase_bytes =
+                    token_phase_bytes.saturating_add(initial_token_upload_bound);
+                let initial_doc_write_phase_bytes =
+                    doc_write_phase_bytes.saturating_add(initial_doc_upload_bound);
+                let initial_post_stream_phase_bytes = if serialize_token_and_doc_writes {
+                    initial_token_phase_bytes.max(initial_doc_write_phase_bytes)
+                } else {
+                    initial_token_phase_bytes.saturating_add(initial_doc_write_phase_bytes)
+                };
                 let StreamRemapKnobPlan {
                     mut target_chunk_bytes,
                     mut posting_batch_bytes,
@@ -1752,8 +1813,9 @@ impl InvertedIndexBuilder {
                     doc_resident_bytes,
                     removed_docs_bytes,
                     removed_tokens_bytes,
-                    writer_retained_bytes,
-                    post_stream_phase_bytes,
+                    writer_retained_bytes: writer_retained_bytes
+                        .saturating_add(initial_posting_upload_bound),
+                    post_stream_phase_bytes: initial_post_stream_phase_bytes,
                     covering_bytes,
                     scratch_overhead_bytes,
                     base_chunk_bytes,
@@ -2708,19 +2770,16 @@ impl InvertedIndexBuilder {
                 // Fallback: legacy V1 or LegacyPerDoc positions.
                 drop(docs);
                 drop(posting_reader_raw);
-                let mut builder = spawn(async move {
-                    let part = InvertedPartition::load(
-                        src_store,
-                        part_id,
-                        None,
-                        &LanceCache::no_cache(),
-                        token_set_format,
-                    )
-                    .await?;
-                    let format_version = part.remap_format(segment_format, segment_block_size)?;
-                    part.into_builder_for_format(format_version).await
-                })
-                .await??;
+                let part = InvertedPartition::load(
+                    src_store,
+                    part_id,
+                    None,
+                    &LanceCache::no_cache(),
+                    token_set_format,
+                )
+                .await?;
+                let format_version = part.remap_format(segment_format, segment_block_size)?;
+                let mut builder = part.into_builder_for_format(format_version).await?;
                 let (removed, _) = builder.docs.remap_streaming_with_changed(mapping).await?;
                 let (mut builder, removed) = spawn_cpu(move || {
                     builder.remove_docs_from_posting_lists(&removed);
@@ -2768,7 +2827,6 @@ impl InvertedIndexBuilder {
                 ))
                 .buffer_unordered(max_concurrency);
 
-            let mut first_err: Option<Error> = None;
             while let Some(res) = stream.next().await {
                 match res {
                     Ok((idx, _, PartitionRemapResult::Done(part_files))) => {
@@ -2779,14 +2837,11 @@ impl InvertedIndexBuilder {
                     }
                     Err(err) => {
                         cancel_siblings.store(true, std::sync::atomic::Ordering::Release);
-                        if first_err.is_none() {
-                            first_err = Some(err);
-                        }
+                        budget_semaphore.close();
+                        drop(stream);
+                        return Err(err);
                     }
                 }
-            }
-            if let Some(err) = first_err {
-                return Err(err);
             }
         }
 
