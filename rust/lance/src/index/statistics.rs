@@ -199,20 +199,14 @@ impl IndexDescriptionImpl {
         // persisted in the manifest. We describe such indices on a best-effort
         // basis rather than erroring, so callers can still see they exist.
         let mut details = example_metadata.index_details.clone().map(IndexDetails);
-        if let Some(details) = details.as_ref() {
-            let type_url = &details.0.type_url;
-            if !segments.iter().all(|shard| {
-                shard
-                    .index_details
-                    .as_ref()
-                    .map(|d| d.type_url == *type_url)
-                    .unwrap_or(false)
-            }) {
-                return Err(Error::index(
-                    "Index type URL should be present and identical across all segments"
-                        .to_string(),
-                ));
-            }
+        if details.is_some()
+            && !segments
+                .iter()
+                .all(|shard| shard.declares_same_type(example_metadata))
+        {
+            return Err(Error::index(
+                "Index type should be present and identical across all segments".to_string(),
+            ));
         }
         if details
             .as_ref()
@@ -990,7 +984,8 @@ async fn gather_fragment_statistics(
 mod tests {
     use super::*;
     use arrow_array::{
-        FixedSizeListArray, Float16Array, Int32Array, RecordBatch, RecordBatchIterator, UInt8Array,
+        FixedSizeListArray, Float16Array, Int32Array, Int64Array, RecordBatch, RecordBatchIterator,
+        UInt8Array,
     };
     use arrow_schema::{DataType, Field, Schema};
     use half::f16;
@@ -1005,7 +1000,7 @@ mod tests {
 
     use crate::index::vector::VectorIndexParams;
     use crate::index::vector::ivf::LANCE_INCLUDE_VECTOR_CENTROIDS_ENV;
-    use crate::utils::test::rerun_in_child_process;
+    use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
     use rstest::rstest;
 
     /// Independent original-output oracle matching the pre-optimization
@@ -1413,5 +1408,42 @@ mod tests {
             parsed["indices"][0].get("centroids").is_some(),
             expected_included
         );
+    }
+
+    /// 0.36 wrote its scalar details under another protobuf package, so an
+    /// index it built and a later release extended has two type URLs.
+    #[tokio::test]
+    async fn test_describe_index_with_v036_and_current_segments() {
+        let test_dir = copy_test_data_to_tmp("0.36.0/btree_in_index_pkg.lance").unwrap();
+        let mut dataset = Dataset::open(&test_dir.path_str()).await.unwrap();
+        let schema = Arc::new(Schema::from(dataset.schema()));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int64Array::from_iter_values(1000..1010))],
+        )
+        .unwrap();
+        dataset
+            .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&lance_index::optimize::OptimizeOptions::append())
+            .await
+            .unwrap();
+
+        let type_urls = dataset
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .map(|index| index.index_details.as_ref().unwrap().type_url.clone())
+            .collect::<HashSet<_>>();
+        assert_eq!(type_urls.len(), 2, "{type_urls:?}");
+
+        let described = dataset.describe_indices(None).await.unwrap();
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].index_type(), "BTree");
+        assert_eq!(described[0].segments().len(), 2);
+        assert_eq!(described[0].rows_indexed(), 1010);
     }
 }

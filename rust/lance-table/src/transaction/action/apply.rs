@@ -2468,7 +2468,7 @@ fn validate_index_segment_sets(
                     first.covering_fields
                 )));
             }
-            if type_url(segment) != type_url(first) {
+            if !segment.declares_same_type(first) {
                 return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} of type {:?} beside segment {} of type {:?}; \
                      the segments of one index must be the same type",
@@ -6001,6 +6001,32 @@ mod tests {
             ApplyError::Rejected { error, .. }
                 if error.to_string().contains("mixes row-ID and row-address")
         ));
+    }
+
+    #[test]
+    fn test_index_segments_from_other_releases_are_one_type() {
+        let segment = |type_url: &str, fragment: u32| {
+            let mut index = sample_index_metadata("idx");
+            index.index_details = Some(Arc::new(prost_types::Any {
+                type_url: type_url.to_string(),
+                value: Vec::new(),
+            }));
+            index.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment]));
+            index
+        };
+        let validate = |second: &str| {
+            validate_index_segment_sets(
+                &[
+                    segment("/lance.table.BTreeIndexDetails", 0),
+                    segment(second, 1),
+                ],
+                &BTreeSet::from(["idx".to_string()]),
+            )
+        };
+
+        // 0.36 wrote its scalar details under this package.
+        assert!(validate("/lance.index.pb.BTreeIndexDetails").is_ok());
+        assert!(validate("/lance.table.BitmapIndexDetails").is_err());
     }
 
     #[test]
