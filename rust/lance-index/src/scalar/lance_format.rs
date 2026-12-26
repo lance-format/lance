@@ -112,13 +112,17 @@ type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)
 
 /// Summary of physical file format version and encoding-independent output
 /// upper bound observed when opening an index file through [`LanceIndexStore`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct OpenedFileMetadataSummary {
     version: ConcreteFileVersion,
     /// Conservative upper bound on re-encoded output bytes derived from page
     /// metadata (`None` if any page uses unbounded compression such as Zstd/LZ4,
     /// variable-width dictionary, or variable-width RLE).
     rewrite_output_bound_bytes: Option<u64>,
+    /// Weak handle to the opened file's decoded metadata so in-flight callers
+    /// (such as strict covering-column remaps) can inspect per-page bounds
+    /// without retaining metadata past the reader's lifetime.
+    metadata: Weak<CachedFileMetadata>,
 }
 
 fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64> {
@@ -136,18 +140,92 @@ fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64
     }
 }
 
+fn legacy_array_encoding_uncompressed_bound(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+    stored: u64,
+) -> Option<u64> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Flat(flat) if flat.compression.is_none() => Some(stored),
+        ArrayEncoding::Binary(bin) => {
+            let indices_plain = bin
+                .indices
+                .as_deref()
+                .and_then(|e| e.array_encoding.as_ref())
+                .is_some_and(|e| matches!(e, ArrayEncoding::Flat(f) if f.compression.is_none()));
+            let bytes_plain = bin
+                .bytes
+                .as_deref()
+                .and_then(|e| e.array_encoding.as_ref())
+                .is_some_and(|e| matches!(e, ArrayEncoding::Flat(f) if f.compression.is_none()));
+            (indices_plain && bytes_plain).then_some(stored)
+        }
+        ArrayEncoding::Fsst(fsst) => {
+            let inner = legacy_array_encoding_uncompressed_bound(fsst.binary.as_deref()?, stored)?;
+            Some(inner.saturating_mul(8))
+        }
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => {
+                legacy_array_encoding_uncompressed_bound(nn.values.as_deref()?, stored)
+            }
+            Nullability::SomeNulls(sn) => {
+                legacy_array_encoding_uncompressed_bound(sn.values.as_deref()?, stored)
+            }
+            Nullability::AllNulls(_) => Some(0),
+        },
+        _ => None,
+    }
+}
+
+fn legacy_flat_binary_encoding(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+) -> Option<(u64, usize, u64)> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Binary(bin) => {
+            let Some(ArrayEncoding::Flat(idx_flat)) = bin
+                .indices
+                .as_deref()
+                .and_then(|e| e.array_encoding.as_ref())
+            else {
+                return None;
+            };
+            let Some(ArrayEncoding::Flat(bytes_flat)) =
+                bin.bytes.as_deref().and_then(|e| e.array_encoding.as_ref())
+            else {
+                return None;
+            };
+            if idx_flat.compression.is_some()
+                || bytes_flat.compression.is_some()
+                || !matches!(idx_flat.bits_per_value, 32 | 64)
+                || bytes_flat.bits_per_value != 8
+            {
+                return None;
+            }
+            let buf = idx_flat.buffer.as_ref()?;
+            if buf.buffer_type != BufferType::Page as i32 {
+                return None;
+            }
+            Some((
+                idx_flat.bits_per_value,
+                buf.buffer_index as usize,
+                bin.null_adjustment,
+            ))
+        }
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => legacy_flat_binary_encoding(nn.values.as_deref()?),
+            Nullability::SomeNulls(sn) => legacy_flat_binary_encoding(sn.values.as_deref()?),
+            Nullability::AllNulls(_) => None,
+        },
+        _ => None,
+    }
+}
+
 fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
     let stored: u64 = page
         .buffer_offsets_and_sizes
         .iter()
         .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
     match &page.encoding {
-        PageEncoding::Legacy(_) => {
-            // V2.0 legacy pages have no `ConstantLayout`; same-version V2.0
-            // rewrites preserve page encoding characteristics, while cross-version
-            // rewrites are handled separately by `src_version != dest_version`.
-            Some(stored)
-        }
+        PageEncoding::Legacy(enc) => legacy_array_encoding_uncompressed_bound(enc, stored),
         PageEncoding::Structural(layout) => match layout.layout.as_ref()? {
             Layout::ConstantLayout(constant) => {
                 let items = page
@@ -247,7 +325,7 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
     }
 }
 
-fn summarize_file_metadata(metadata: &CachedFileMetadata) -> OpenedFileMetadataSummary {
+fn summarize_file_metadata(metadata: &Arc<CachedFileMetadata>) -> OpenedFileMetadataSummary {
     let mut extra_expansion = 0u64;
     let mut bounded = true;
     for col in &metadata.column_infos {
@@ -274,6 +352,7 @@ fn summarize_file_metadata(metadata: &CachedFileMetadata) -> OpenedFileMetadataS
         version: metadata.version(),
         rewrite_output_bound_bytes: bounded
             .then(|| metadata.file_size().saturating_add(extra_expansion)),
+        metadata: Arc::downgrade(metadata),
     }
 }
 
@@ -462,6 +541,267 @@ pub(crate) fn opened_index_file_uncompressed_bound_bytes(
         .map(|s| s.rewrite_output_bound_bytes)
 }
 
+/// Verify that reading `range` of variable-width covering `columns` from
+/// `doc_path` in `src_store` will not exceed `max_bytes` of decoded payload
+/// memory before calling `IndexReader::read_range`.
+///
+/// Fails closed with `Error::Backpressure` whenever the decoded size exceeds
+/// `max_bytes` or cannot be bounded from page metadata / offsets.
+pub(crate) async fn check_index_file_variable_read_budget(
+    src_store: &dyn IndexStore,
+    doc_path: &str,
+    reader: &dyn IndexReader,
+    columns: &[&str],
+    range: Range<usize>,
+    max_bytes: usize,
+    needs_filter_copy: bool,
+) -> Result<()> {
+    if columns.is_empty() || range.is_empty() {
+        return Ok(());
+    }
+    let effective_max = if needs_filter_copy {
+        max_bytes / 2
+    } else {
+        max_bytes
+    };
+    let lance_store = src_store.as_any().downcast_ref::<LanceIndexStore>();
+    let cached_meta = lance_store.and_then(|s| {
+        s.opened_file_metadata
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(doc_path)
+            .and_then(|summary| summary.metadata.upgrade())
+    });
+    let mut raw_file_reader: Option<Arc<dyn Reader>> = None;
+    let mut mini_block_io: Option<Arc<dyn lance_encoding::EncodingsIo>> = None;
+    let mut total_bytes = 0usize;
+
+    for &col_name in columns {
+        // Fast path: V2.1+ Binary/LargeBinary single-row probe via IndexReader.
+        if range.len() == 1
+            && let Ok(Some(prepared)) = reader
+                .try_prepare_binary_value(col_name, range.start as u64)
+                .await
+        {
+            let row_bytes = usize::try_from(prepared.len())
+                .unwrap_or(usize::MAX)
+                .saturating_add(64);
+            total_bytes = total_bytes.saturating_add(row_bytes);
+            if total_bytes > effective_max {
+                return Err(Error::backpressure(format!(
+                    "FTS covering column {col_name:?} row {} requires {total_bytes} bytes \
+                     (filter_copy={needs_filter_copy}), exceeding strict memory budget {max_bytes} bytes",
+                    range.start
+                )));
+            }
+            continue;
+        }
+
+        let (Some(store), Some(metadata)) = (lance_store, cached_meta.as_ref()) else {
+            return Err(Error::backpressure(format!(
+                "FTS covering column {col_name:?} decoded size unavailable under strict memory budget {max_bytes} bytes"
+            )));
+        };
+
+        let metadata_free = lance_core::datatypes::Schema {
+            fields: metadata.file_schema.fields.clone(),
+            metadata: HashMap::new(),
+        };
+        let projection = versions::reader_projection_from_column_names(
+            metadata.version(),
+            &metadata_free,
+            &[col_name],
+        )?;
+        let [col_idx] = projection.column_indices.as_slice() else {
+            return Err(Error::backpressure(format!(
+                "FTS covering column {col_name:?} physical projection unsupported under strict memory budget {max_bytes} bytes"
+            )));
+        };
+        let col_info = metadata
+            .column_infos
+            .get(*col_idx as usize)
+            .ok_or_else(|| {
+                Error::backpressure(format!(
+                    "FTS covering column {col_name:?} metadata missing under strict memory budget {max_bytes} bytes"
+                ))
+            })?;
+
+        let mut page_first_row = 0usize;
+        let mut col_bytes = 0usize;
+        for page in col_info.page_infos.iter() {
+            let page_rows = usize::try_from(page.num_rows).unwrap_or(usize::MAX);
+            let page_end = page_first_row.saturating_add(page_rows);
+            let overlap_start = range.start.max(page_first_row);
+            let overlap_end = range.end.min(page_end);
+            if overlap_start < overlap_end {
+                let rel_start = overlap_start - page_first_row;
+                let rel_end = overlap_end - page_first_row;
+                let remaining = effective_max.saturating_sub(total_bytes.saturating_add(col_bytes));
+                // Fast path 1 (0 I/O): bounded whole-page uncompressed size fits.
+                if let Some(page_bound) = page_uncompressed_upper_bound(page)
+                    && usize::try_from(page_bound).unwrap_or(usize::MAX) <= remaining
+                {
+                    col_bytes = col_bytes.saturating_add(page_bound as usize);
+                } else if rel_end == rel_start + 1
+                    && !matches!(page.encoding, PageEncoding::Legacy(_))
+                {
+                    // Fast path 2: V2.1/V2.2 MiniBlock variable-width (Utf8/LargeUtf8/Binary/LargeBinary).
+                    let io = if let Some(io) = mini_block_io.as_ref() {
+                        io.clone()
+                    } else {
+                        let path = store.index_file_path(doc_path)?;
+                        let file_sched = store
+                            .scheduler
+                            .open_file_with_priority(
+                                &path,
+                                store.io_priority,
+                                &CachedFileSize::new(metadata.file_size()),
+                            )
+                            .await?;
+                        let io: Arc<dyn lance_encoding::EncodingsIo> =
+                            Arc::new(LanceEncodingsIo::new(file_sched));
+                        mini_block_io = Some(io.clone());
+                        io
+                    };
+                    let Some(prepared) =
+                        lance_encoding::encodings::logical::primitive::MiniBlockScheduler::try_prepare_binary_value(
+                            page,
+                            rel_start as u64,
+                            &io,
+                        )
+                        .await?
+                    else {
+                        return Err(Error::backpressure(format!(
+                            "FTS covering column {col_name:?} row {overlap_start} size exceeds \
+                             or cannot be bounded within strict memory budget {max_bytes} bytes"
+                        )));
+                    };
+                    let row_bytes = usize::try_from(prepared.len())
+                        .unwrap_or(usize::MAX)
+                        .saturating_add(64);
+                    col_bytes = col_bytes.saturating_add(row_bytes);
+                } else if let PageEncoding::Legacy(enc) = &page.encoding
+                    && let Some((bits_per_offset, idx_buf_idx, null_adjustment)) =
+                        legacy_flat_binary_encoding(enc)
+                {
+                    // Fast path 3: V2.0 flat Binary/LargeBinary/Utf8/LargeUtf8
+                    // exact range length from only 1-2 offsets (4-16 bytes).
+                    let Some(&(buf_off, buf_len)) = page.buffer_offsets_and_sizes.get(idx_buf_idx)
+                    else {
+                        return Err(Error::backpressure(format!(
+                            "FTS covering column {col_name:?} offset buffer missing under strict memory budget {max_bytes} bytes"
+                        )));
+                    };
+                    let width = bits_per_offset / 8;
+                    let required_buf = (rel_end as u64).saturating_mul(width);
+                    if required_buf > buf_len {
+                        return Err(Error::corrupt_file(
+                            store.index_file_path(doc_path)?,
+                            "V2.0 binary offsets buffer truncated",
+                        ));
+                    }
+                    let file_reader = if let Some(r) = raw_file_reader.as_ref() {
+                        r.clone()
+                    } else {
+                        let path = store.index_file_path(doc_path)?;
+                        let r: Arc<dyn Reader> = store.storage.open(&path).await?.into();
+                        raw_file_reader = Some(r.clone());
+                        r
+                    };
+                    let normalize = |raw: u64| -> u64 {
+                        if null_adjustment > 0 && raw >= null_adjustment {
+                            raw - null_adjustment
+                        } else {
+                            raw
+                        }
+                    };
+                    let read_offset = |bytes: &[u8]| -> Result<u64> {
+                        if bits_per_offset == 32 {
+                            let arr: [u8; 4] = bytes.try_into().map_err(|_| {
+                                Error::backpressure("truncated V2.0 binary 32-bit offset")
+                            })?;
+                            Ok(u32::from_le_bytes(arr) as u64)
+                        } else {
+                            let arr: [u8; 8] = bytes.try_into().map_err(|_| {
+                                Error::backpressure("truncated V2.0 binary 64-bit offset")
+                            })?;
+                            Ok(u64::from_le_bytes(arr))
+                        }
+                    };
+                    let (start_off, end_off) = if rel_start == 0 {
+                        let pos = usize::try_from(
+                            buf_off.saturating_add(((rel_end - 1) as u64).saturating_mul(width)),
+                        )
+                        .map_err(|_| Error::backpressure("offset range overflow"))?;
+                        let w = width as usize;
+                        let end_bytes = file_reader.get_range(pos..pos + w).await?;
+                        (0u64, normalize(read_offset(&end_bytes)?))
+                    } else if rel_end == rel_start + 1 {
+                        let pos = usize::try_from(
+                            buf_off.saturating_add(((rel_start - 1) as u64).saturating_mul(width)),
+                        )
+                        .map_err(|_| Error::backpressure("offset range overflow"))?;
+                        let w = width as usize;
+                        let pair = file_reader.get_range(pos..pos + 2 * w).await?;
+                        if pair.len() < 2 * w {
+                            return Err(Error::backpressure("truncated V2.0 binary offset pair"));
+                        }
+                        (
+                            normalize(read_offset(&pair[..w])?),
+                            normalize(read_offset(&pair[w..2 * w])?),
+                        )
+                    } else {
+                        let s_pos = usize::try_from(
+                            buf_off.saturating_add(((rel_start - 1) as u64).saturating_mul(width)),
+                        )
+                        .map_err(|_| Error::backpressure("offset range overflow"))?;
+                        let e_pos = usize::try_from(
+                            buf_off.saturating_add(((rel_end - 1) as u64).saturating_mul(width)),
+                        )
+                        .map_err(|_| Error::backpressure("offset range overflow"))?;
+                        let w = width as usize;
+                        let s_bytes = file_reader.get_range(s_pos..s_pos + w).await?;
+                        let e_bytes = file_reader.get_range(e_pos..e_pos + w).await?;
+                        (
+                            normalize(read_offset(&s_bytes)?),
+                            normalize(read_offset(&e_bytes)?),
+                        )
+                    };
+                    let payload_bytes =
+                        usize::try_from(end_off.saturating_sub(start_off)).unwrap_or(usize::MAX);
+                    let offsets_bytes = (rel_end - rel_start)
+                        .saturating_add(1)
+                        .saturating_mul(width as usize);
+                    col_bytes = col_bytes
+                        .saturating_add(payload_bytes)
+                        .saturating_add(offsets_bytes)
+                        .saturating_add(64);
+                } else {
+                    return Err(Error::backpressure(format!(
+                        "FTS covering column {col_name:?} rows {overlap_start}..{overlap_end} \
+                         exceed or cannot be bounded within strict memory budget {max_bytes} bytes"
+                    )));
+                }
+                if total_bytes.saturating_add(col_bytes) > effective_max {
+                    return Err(Error::backpressure(format!(
+                        "FTS covering column {col_name:?} rows {}..{} require {} bytes \
+                         (filter_copy={needs_filter_copy}), exceeding strict memory budget {max_bytes} bytes",
+                        range.start,
+                        range.end,
+                        total_bytes.saturating_add(col_bytes)
+                    )));
+                }
+            }
+            page_first_row = page_end;
+            if page_first_row >= range.end {
+                break;
+            }
+        }
+        total_bytes = total_bytes.saturating_add(col_bytes);
+    }
+    Ok(())
+}
+
 /// Returns `true` when rewriting `src_name` from `src_store` into `dest_store`
 /// crosses Lance physical file format versions (for example `V2_2`
 /// constant-encoded columns rewritten into `V2_0`), where compressed source
@@ -521,7 +861,7 @@ pub(crate) fn index_file_rewrite_upload_bound_bytes(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(src_name)
-                .copied()
+                .cloned()
         })
     {
         return match summary.rewrite_output_bound_bytes {
@@ -2408,7 +2748,7 @@ impl LanceIndexStore {
 
         // Fast path: metadata already cached -> zero I/O, no extra scheduler.
         if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
-            self.record_opened_file_metadata(name, summarize_file_metadata(metadata.as_ref()));
+            self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
                 .scheduler
@@ -2471,7 +2811,7 @@ impl LanceIndexStore {
             OpenedFileReader::V1 { .. } => Ok(None),
             OpenedFileReader::Current(reader) => {
                 let metadata = reader.metadata().clone();
-                self.record_opened_file_metadata(name, summarize_file_metadata(metadata.as_ref()));
+                self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
                 self.metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
@@ -2539,7 +2879,7 @@ impl LanceIndexStore {
         if self.payload_read_budget.is_none()
             && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
         {
-            self.record_opened_file_metadata(name, summarize_file_metadata(metadata.as_ref()));
+            self.record_opened_file_metadata(name, summarize_file_metadata(&metadata));
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler
             } else {
@@ -2583,6 +2923,7 @@ impl LanceIndexStore {
                     OpenedFileMetadataSummary {
                         version: ConcreteFileVersion::V1,
                         rewrite_output_bound_bytes: None,
+                        metadata: Weak::new(),
                     },
                 );
                 // Legacy files are not cached; they are opened through the v1
@@ -2596,10 +2937,7 @@ impl LanceIndexStore {
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
-                self.record_opened_file_metadata(
-                    name,
-                    summarize_file_metadata(reader.metadata().as_ref()),
-                );
+                self.record_opened_file_metadata(name, summarize_file_metadata(reader.metadata()));
                 if self.payload_read_budget.is_some() {
                     return Ok(OpenedIndexFile::Current(Arc::new(
                         CurrentIndexReader::from_reader(reader, &self.storage),
@@ -2804,7 +3142,7 @@ impl IndexStore for LanceIndexStore {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(name)
-                    .copied();
+                    .cloned();
                 {
                     let mut dest_meta = dest_store
                         .opened_file_metadata

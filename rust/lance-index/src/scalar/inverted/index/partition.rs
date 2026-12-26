@@ -1907,7 +1907,18 @@ impl InvertedPartition {
         format_version: InvertedListFormatVersion,
     ) -> Result<InnerBuilder> {
         Ok(self
-            .into_builder_chunked(format_version, None, None)
+            .into_builder_chunked(format_version, None, None, None)
+            .await?
+            .0)
+    }
+
+    pub(in crate::scalar::inverted) async fn into_builder_for_format_with_budget(
+        self,
+        format_version: InvertedListFormatVersion,
+        strict_budget_bytes: Option<usize>,
+    ) -> Result<InnerBuilder> {
+        Ok(self
+            .into_builder_chunked(format_version, None, None, strict_budget_bytes)
             .await?
             .0)
     }
@@ -1917,6 +1928,7 @@ impl InvertedPartition {
         format_version: InvertedListFormatVersion,
         chunk_tokens_override: Option<usize>,
         max_list_children_override: Option<u64>,
+        strict_budget_bytes: Option<usize>,
     ) -> Result<(InnerBuilder, usize)> {
         // Legacy per-document positions require singleton reads to protect Arrow's
         // List<i32> offsets. Cap overlap so remote latency is hidden without
@@ -1952,6 +1964,25 @@ impl InvertedPartition {
         let identity_column = builder.docs.identity_column;
         builder = builder.with_identity_column(identity_column);
 
+        let mut live_bytes = builder
+            .tokens
+            .deep_size_of()
+            .saturating_add(builder.docs.deep_size_of())
+            .saturating_add(self.inverted_list.deep_size_of())
+            .saturating_add(
+                self.inverted_list
+                    .len()
+                    .saturating_mul(std::mem::size_of::<PostingListBuilder>()),
+            );
+        if let Some(budget) = strict_budget_bytes
+            && live_bytes > budget
+        {
+            return Err(Error::backpressure(format!(
+                "FTS legacy partition {} decode baseline ({live_bytes} bytes) exceeds strict budget {budget} bytes",
+                self.id
+            )));
+        }
+
         builder
             .posting_lists
             .reserve_exact(self.inverted_list.len());
@@ -1976,9 +2007,24 @@ impl InvertedPartition {
                 max_list_children_override,
                 legacy_position_concurrency,
                 |posting_list| {
-                    builder
-                        .posting_lists
-                        .push(posting_list.into_builder(&builder.docs));
+                    let estimated_decoded = posting_list.estimated_builder_bytes();
+                    if let Some(budget) = strict_budget_bytes {
+                        let next = live_bytes
+                            .saturating_add(posting_list.deep_size_of())
+                            .saturating_add(estimated_decoded);
+                        if next > budget {
+                            return Err(Error::backpressure(format!(
+                                "FTS legacy partition {} posting decode requires {next} bytes, \
+                                 exceeding strict budget {budget} bytes",
+                                self.id
+                            )));
+                        }
+                    }
+                    let pb = posting_list.into_builder(&builder.docs);
+                    if strict_budget_bytes.is_some() {
+                        live_bytes = live_bytes.saturating_add(estimated_decoded);
+                    }
+                    builder.posting_lists.push(pb);
                     Ok(())
                 },
             )
@@ -2725,8 +2771,13 @@ impl InvertedPartition {
         max_list_children: u64,
     ) -> Result<(InnerBuilder, usize)> {
         let format_version = self.inverted_list.reader.format_version()?;
-        self.into_builder_chunked(format_version, Some(chunk_tokens), Some(max_list_children))
-            .await
+        self.into_builder_chunked(
+            format_version,
+            Some(chunk_tokens),
+            Some(max_list_children),
+            None,
+        )
+        .await
     }
 }
 

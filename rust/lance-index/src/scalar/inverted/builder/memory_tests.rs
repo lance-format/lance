@@ -564,8 +564,8 @@ impl crate::scalar::lance_format::FtsDocumentColumns for IdentityPayload {
 /// copied directly through a non-local streaming store without decoding its
 /// posting lists.
 #[rstest::rstest]
-#[case::plain(false, false, 3, 1)]
-#[case::covering(true, false, 2, 1)]
+#[case::plain(false, false, 3, 12)]
+#[case::covering(true, false, 2, 12)]
 #[case::filtered_covering(true, true, 0, 6)]
 #[tokio::test]
 async fn test_merge_existing_segments_copies_oversized_unchanged_partition_streaming_store(
@@ -597,21 +597,19 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
         src0_raw
     });
     let rows0 = if filter_source {
-        // Bounded vocabulary (~802 tokens) with ~20 postings/doc across 12,000
-        // docs so `estimated_decoded_bytes >= 6 MiB` while the rebuilt FST
-        // workspace fits cleanly inside the 6 MiB strict budget (and strictly
-        // rejects at 1 MiB).
-        let mut rows = Vec::with_capacity(12_000);
-        for i in 0..12_000u32 {
+        // Bounded vocabulary (~802 distinct tokens) with 48 distinct tokens per
+        // document across 25,000 docs (~1.2M unique postings -> invert.lance >= 4.5 MiB,
+        // `estimated_decoded_bytes >= 6 MiB`) while the rebuilt FST workspace
+        // fits cleanly inside the 6 MiB strict budget (and rejects at 1 MiB).
+        let mut rows = Vec::with_capacity(25_000);
+        for i in 0..25_000u32 {
             let addr = u64::from(RowAddress::new_from_parts(0, i));
-            let base = format!(
-                "oversizedanchor alpha{} beta{} gamma{} delta{}",
-                i % 200,
-                (i * 7) % 200,
-                (i * 13) % 200,
-                (i * 19) % 200,
-            );
-            let mut text = format!("{base} {base} {base} {base}");
+            let mut text = String::from("oversizedanchor");
+            let base = (i * 17) % 800;
+            for k in 0..48u32 {
+                use std::fmt::Write;
+                let _ = write!(text, " t{}", (base + k * 13) % 800);
+            }
             if i == 37 {
                 text.push_str(" deletedonlydoc37");
             }
@@ -619,22 +617,24 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
         }
         rows
     } else {
-        let mut rows = Vec::with_capacity(9_000);
-        for i in 0..9_000u32 {
+        // Unchanged copy fixture sized for strict 12 MiB budget: 45,000 docs *
+        // 36 distinct shared tokens + 45,000 unique tokens -> invert.lance
+        // ~6-8 MiB (`estimated_decoded_bytes >= 12 MiB`) while streaming copy
+        // (`read_peak + LocalWriter + resident tokens`) fits inside 12 MiB.
+        let mut rows = Vec::with_capacity(45_000);
+        for i in 0..45_000u32 {
             let addr = u64::from(RowAddress::new_from_parts(0, i));
-            let text = format!(
-                "oversizedanchor alpha{} beta{} gamma{} delta{} epsilon{}",
-                i % 900,
-                (i * 7) % 900,
-                (i * 13) % 900,
-                (i * 19) % 900,
-                i
-            );
+            let mut text = format!("oversizedanchor u{i}");
+            let base = (i * 19) % 2000;
+            for k in 0..36u32 {
+                use std::fmt::Write;
+                let _ = write!(text, " s{}", (base + k * 29) % 2000);
+            }
             rows.push((addr, text));
         }
         rows
     };
-    let mut b0 = InvertedIndexBuilder::new(params.clone().memory_limit_mb(32));
+    let mut b0 = InvertedIndexBuilder::new(params.clone().memory_limit_mb(64));
     b0.update(
         batch_stream(make_text_batch(&rows0)),
         src0_raw.as_ref(),
@@ -684,11 +684,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     } else {
         dest_raw
     });
-    let dest_store: Arc<dyn IndexStore> = if covering {
-        dest_raw.clone()
-    } else {
-        Arc::new(SlowStore::new(dest_raw.clone()))
-    };
+    let dest_store: Arc<dyn IndexStore> = dest_raw.clone();
     let est = estimate_partition_decoded_bytes(&idx0.partitions[0]);
     assert!(
         est >= budget_mb << 20,
@@ -1486,25 +1482,18 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
             dir.obj_path(),
             Arc::new(LanceCache::no_cache()),
         ));
-        let mut rows = Vec::with_capacity(18_000);
-        for off in 0..18_000u32 {
+        let mut rows = Vec::with_capacity(45_000);
+        for off in 0..45_000u32 {
             let row_addr = u64::from(RowAddress::new_from_parts(seg, off));
-            let text = format!(
-                "copynotsup seg{seg} t{} t{} t{} t{} t{} t{} t{} t{} t{} t{}",
-                (off * 7) % 4000,
-                (off * 13) % 4000,
-                (off * 19) % 4000,
-                (off * 23) % 4000,
-                (off * 29) % 4000,
-                (off * 31) % 4000,
-                (off * 37) % 4000,
-                (off * 41) % 4000,
-                (off * 43) % 4000,
-                (off * 47) % 4000,
-            );
+            let mut text = format!("copynotsup seg{seg} u{off}");
+            let base = (off * 19) % 2000;
+            for k in 0..36u32 {
+                use std::fmt::Write;
+                let _ = write!(text, " t{}", (base + k * 29) % 2000);
+            }
             rows.push((row_addr, text));
         }
-        let mut builder = InvertedIndexBuilder::new(build_params.clone());
+        let mut builder = InvertedIndexBuilder::new(build_params.clone().memory_limit_mb(64));
         builder
             .update(batch_stream(make_text_batch(&rows)), store.as_ref(), None)
             .await?;
@@ -1515,8 +1504,8 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
             "each oversized source segment must have a single part_0"
         );
         assert!(
-            estimate_partition_decoded_bytes(&check.partitions[0]) >= (1 << 20),
-            "each source partition must exceed the 1 MiB merge threshold to hit the copy fast path"
+            estimate_partition_decoded_bytes(&check.partitions[0]) >= (12 << 20),
+            "each source partition must exceed the 12 MiB merge threshold to hit the copy fast path"
         );
         dirs.push(dir);
         raw_stores.push(store);
@@ -1526,7 +1515,7 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
         .with_position(true)
         .stem(false)
         .num_workers(1)
-        .memory_limit_mb(1)
+        .memory_limit_mb(12)
         .format_version(InvertedListFormatVersion::V2);
 
     // 1. Minimal same-name-only copy store: source 0 copies `part_0 -> part_0`,
@@ -1568,19 +1557,19 @@ async fn test_merge_existing_segments_falls_back_on_renamed_copy_not_supported_a
         run_fts_query(&merged, &["copynotsup"], Operator::Or, false)
             .await
             .len(),
-        36_000
+        90_000
     );
     assert_eq!(
         run_fts_query(&merged, &["seg0"], Operator::Or, false)
             .await
             .len(),
-        18_000
+        45_000
     );
     assert_eq!(
         run_fts_query(&merged, &["seg1"], Operator::Or, false)
             .await
             .len(),
-        18_000
+        45_000
     );
 
     // 2. Real I/O failure on renamed copy must still propagate rather than fall back.
@@ -1807,7 +1796,7 @@ impl DeepSizeOf for Stage1RangeTrackingStore {
 #[async_trait]
 impl IndexStore for Stage1RangeTrackingStore {
     fn as_any(&self) -> &dyn Any {
-        self
+        self.inner.as_any()
     }
 
     fn clone_arc(&self) -> Arc<dyn IndexStore> {

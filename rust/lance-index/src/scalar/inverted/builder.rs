@@ -712,6 +712,7 @@ impl InvertedIndexBuilder {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn update_from_source_stream(
         &mut self,
         new_data: SendableRecordBatchStream,
@@ -869,6 +870,14 @@ impl InvertedIndexBuilder {
 
                 if estimated_incoming >= memory_limit_bytes && !partition.is_legacy() {
                     let mut reserved_output_id: Option<u64> = None;
+                    let base_stream_budget_bytes = if self.params.memory_limit_mb == Some(0) {
+                        1 << 20
+                    } else {
+                        finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes)
+                    };
+                    let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
+                        || self.params.memory_limit_mb.is_some()
+                        || lance_core::memory::cgroup_memory_limit_bytes().is_some();
                     let format_matches = partition.format_version().ok()
                         == Some(self.format_version)
                         && partition.inverted_list.block_size() == self.params.block_size
@@ -879,7 +888,7 @@ impl InvertedIndexBuilder {
                             .can_copy_unchanged(old_data_filter.as_ref())
                             .await?
                     {
-                        if policy.write_options.sequential_writes
+                        if (policy.write_options.sequential_writes || stream_strict_limit)
                             && let Some(accumulated) = merged.take()
                         {
                             let flushed_id = self
@@ -892,11 +901,146 @@ impl InvertedIndexBuilder {
                                 .await?;
                             packed_partitions.insert(flushed_id);
                         }
+                        let old_id = partition.id();
+                        let source_store = partition.store_arc();
+                        let refresh_covering = document_columns(dest_store.as_ref()).is_some();
+                        if stream_strict_limit {
+                            let budget_usize =
+                                usize::try_from(base_stream_budget_bytes).unwrap_or(usize::MAX);
+                            let copy_live_resident =
+                                other_live_resident_bytes.saturating_add(this_resident_bytes);
+                            if copy_live_resident >= budget_usize {
+                                return Err(Error::backpressure(format!(
+                                    "FTS unchanged partition {old_id} copy resident state \
+                                     ({copy_live_resident} bytes) exceeds strict memory budget \
+                                     of {budget_usize} bytes"
+                                )));
+                            }
+                            let need_copy_sizes = !index_file_copy_uses_native_local_copy(
+                                source_store.as_ref(),
+                                dest_store.as_ref(),
+                            );
+                            let file_sizes: HashMap<String, u64> =
+                                if need_copy_sizes || refresh_covering {
+                                    source_store
+                                        .list_files_with_sizes()
+                                        .await?
+                                        .into_iter()
+                                        .map(|f| (f.path, f.size_bytes))
+                                        .collect()
+                                } else {
+                                    HashMap::new()
+                                };
+                            for suffix in PARTITION_FILE_SUFFIXES {
+                                let src_path = partition_file_path(old_id, suffix);
+                                if suffix == DOCS_FILE
+                                    && let Some((doc_cols, cov_budget)) =
+                                        document_columns(dest_store.as_ref())
+                                {
+                                    let reader = source_store.open_index_file(&src_path).await?;
+                                    let mut projection =
+                                        vec![partition.docs.identity_column(), NUM_TOKEN_COL];
+                                    projection.extend(
+                                        super::stored_document_coordinates(reader.schema())
+                                            .iter()
+                                            .map(|field| field.name.as_str()),
+                                    );
+                                    let scoring =
+                                        Schema::from(&reader.schema().project(&projection)?);
+                                    let base_schema = Schema::new(scoring.fields);
+                                    let full_schema = doc_cols.schema(&base_schema);
+                                    let batch_rows =
+                                        memory::covering_batch_rows(&full_schema, cov_budget)
+                                            .min(reader.num_rows());
+                                    let (_, doc_row_bytes) =
+                                        partition.docs.estimated_docset_load_bytes();
+                                    let fixed_extra_row_bytes: Option<usize> = full_schema
+                                        .fields
+                                        .iter()
+                                        .skip(base_schema.fields.len())
+                                        .try_fold(0usize, |acc, field| {
+                                            acc.checked_add(fixed_data_type_width(
+                                                field.data_type(),
+                                            )?)
+                                        });
+                                    let refresh_batch_bytes = match fixed_extra_row_bytes {
+                                        Some(extra) => batch_rows.saturating_mul(
+                                            doc_row_bytes.saturating_mul(2).saturating_add(extra),
+                                        ),
+                                        None => {
+                                            batch_rows.saturating_mul(doc_row_bytes).saturating_add(
+                                                usize::try_from(
+                                                    cov_budget
+                                                        .unwrap_or(POSTING_BATCH_BYTES as u64),
+                                                )
+                                                .unwrap_or(usize::MAX),
+                                            )
+                                        }
+                                    };
+                                    let surviving_docs = reader.num_rows() as u64;
+                                    let base_doc_bytes =
+                                        file_sizes.get(&src_path).copied().unwrap_or(0).max(
+                                            surviving_docs.saturating_mul(doc_row_bytes as u64),
+                                        );
+                                    let doc_upload = match fixed_extra_row_bytes {
+                                        Some(extra) => index_file_write_upload_bound_bytes(
+                                            dest_store.as_ref(),
+                                            Some(base_doc_bytes.saturating_add(
+                                                surviving_docs.saturating_mul(extra as u64),
+                                            )),
+                                        ),
+                                        None => {
+                                            index_file_write_unknown_covering_upload_bound_bytes(
+                                                dest_store.as_ref(),
+                                                base_doc_bytes,
+                                            )
+                                        }
+                                    };
+                                    let doc_writer_retained = policy
+                                        .write_buffer_bytes
+                                        .and_then(|b| usize::try_from(b).ok())
+                                        .unwrap_or_else(|| {
+                                            full_schema.fields.len().saturating_mul(8 << 20)
+                                        });
+                                    let refresh_peak = copy_live_resident
+                                        .saturating_add(refresh_batch_bytes)
+                                        .saturating_add(doc_writer_retained)
+                                        .saturating_add(doc_upload);
+                                    if refresh_peak > budget_usize {
+                                        return Err(Error::backpressure(format!(
+                                            "FTS unchanged partition {old_id} covering refresh \
+                                             requires {refresh_peak} bytes \
+                                             (resident={copy_live_resident}, batch={refresh_batch_bytes}, \
+                                             writer={doc_writer_retained}, upload={doc_upload}), \
+                                             exceeding strict memory budget of {budget_usize} bytes"
+                                        )));
+                                    }
+                                    continue;
+                                }
+                                let file_size = file_sizes.get(&src_path).copied().or_else(|| {
+                                    (suffix == INVERT_LIST_FILE)
+                                        .then(|| partition.inverted_list.reader.file_size_bytes())
+                                        .flatten()
+                                });
+                                let copy_bound = index_file_copy_memory_bound_bytes(
+                                    source_store.as_ref(),
+                                    dest_store.as_ref(),
+                                    file_size,
+                                );
+                                let copy_peak = copy_live_resident.saturating_add(copy_bound);
+                                if copy_peak > budget_usize {
+                                    return Err(Error::backpressure(format!(
+                                        "FTS unchanged partition {old_id} streaming copy of \
+                                         {src_path} requires {copy_peak} bytes \
+                                         (resident={copy_live_resident}, copy_bound={copy_bound}), \
+                                         exceeding strict memory budget of {budget_usize} bytes"
+                                    )));
+                                }
+                            }
+                        }
                         let new_id = self
                             .partition_id_allocator()
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let old_id = partition.id();
-                        let source_store = partition.store_arc();
                         let mut copied_files = Vec::with_capacity(PARTITION_FILE_SUFFIXES.len());
                         let mut copy_not_supported = false;
                         for suffix in PARTITION_FILE_SUFFIXES {
@@ -987,14 +1131,6 @@ impl InvertedIndexBuilder {
                             self.partition_id_allocator()
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         });
-                        let base_stream_budget_bytes = if self.params.memory_limit_mb == Some(0) {
-                            1 << 20
-                        } else {
-                            finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes)
-                        };
-                        let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
-                            || self.params.memory_limit_mb.is_some()
-                            || lance_core::memory::cgroup_memory_limit_bytes().is_some();
                         if stream_strict_limit
                             && other_live_resident_bytes as u64 >= base_stream_budget_bytes
                         {
@@ -2291,6 +2427,7 @@ impl InvertedIndexBuilder {
                                     doc_file,
                                 ]));
                             } else {
+                                let mut parallel_strict_covering_read_budget = None;
                                 if strict_memory_limit {
                                     let need_copy_sizes = !index_file_copy_uses_native_local_copy(
                                         src_store.as_ref(),
@@ -2393,17 +2530,34 @@ impl InvertedIndexBuilder {
                                                 PartitionRemapResult::NeedsExclusiveRetry,
                                             );
                                         }
+                                        let doc_phase_budget = if exclusive_mode {
+                                            exclusive_available_budget_bytes
+                                        } else {
+                                            reserve_bytes
+                                        };
+                                        let strict_covering_read_budget =
+                                            strict_memory_limit.then(|| {
+                                                doc_phase_budget.saturating_sub(
+                                                    docs.deep_size_of()
+                                                        .saturating_add(doc_writer_retained_bytes)
+                                                        .saturating_add(doc_upload_bound),
+                                                )
+                                            });
                                         // Run doc write first, drop `docs`, then
                                         // copy posting/token files sequentially so
                                         // doc and copy buffers never overlap.
                                         let carried =
                                             (!covered.is_empty()).then(|| RemappedColumns {
                                                 reader: doc_reader.clone(),
+                                                src_store: src_store.as_ref(),
+                                                doc_path: &doc_src,
                                                 fields: covered,
                                                 removed: &[],
                                                 batch_bytes: covering_read_bytes,
+                                                strict_read_budget_bytes:
+                                                    strict_covering_read_budget,
                                             });
-                                        let doc_file = InnerBuilder::write_docs_inner(
+                                        let doc_file = match InnerBuilder::write_docs_inner(
                                             part_id,
                                             docs.identity_column(),
                                             write_store,
@@ -2412,7 +2566,20 @@ impl InvertedIndexBuilder {
                                             carried,
                                             None,
                                         )
-                                        .await?;
+                                        .await
+                                        {
+                                            Ok(file) => file,
+                                            Err(Error::Backpressure { .. })
+                                                if !exclusive_mode
+                                                    && reserve_bytes
+                                                        < exclusive_available_budget_bytes =>
+                                            {
+                                                return Result::Ok(
+                                                    PartitionRemapResult::NeedsExclusiveRetry,
+                                                );
+                                            }
+                                            Err(err) => return Err(err),
+                                        };
                                         drop(docs);
                                         let posting_file = src_store
                                             .copy_index_file_to(
@@ -2430,14 +2597,26 @@ impl InvertedIndexBuilder {
                                             doc_file,
                                         ]));
                                     }
+                                    parallel_strict_covering_read_budget = Some(
+                                        allowed_parallel_bytes.saturating_sub(
+                                            docs.deep_size_of()
+                                                .saturating_add(doc_writer_retained_bytes)
+                                                .saturating_add(doc_upload_bound)
+                                                .saturating_add(copy_bounds[0])
+                                                .saturating_add(copy_bounds[1]),
+                                        ),
+                                    );
                                 }
                                 let carried = (!covered.is_empty()).then(|| RemappedColumns {
                                     reader: doc_reader.clone(),
+                                    src_store: src_store.as_ref(),
+                                    doc_path: &doc_src,
                                     fields: covered,
                                     removed: &[],
                                     batch_bytes: covering_read_bytes,
+                                    strict_read_budget_bytes: parallel_strict_covering_read_budget,
                                 });
-                                let (posting_file, token_file, doc_file) = tokio::try_join!(
+                                let (posting_file, token_file, doc_file) = match tokio::try_join!(
                                     src_store.copy_index_file_to(
                                         &posting_src,
                                         &posting_src,
@@ -2454,7 +2633,18 @@ impl InvertedIndexBuilder {
                                         carried,
                                         None,
                                     ),
-                                )?;
+                                ) {
+                                    Ok(files) => files,
+                                    Err(Error::Backpressure { .. })
+                                        if !exclusive_mode
+                                            && reserve_bytes < exclusive_available_budget_bytes =>
+                                    {
+                                        return Result::Ok(
+                                            PartitionRemapResult::NeedsExclusiveRetry,
+                                        );
+                                    }
+                                    Err(err) => return Err(err),
+                                };
                                 return Result::Ok(PartitionRemapResult::Done(vec![
                                     posting_file,
                                     token_file,
@@ -2496,9 +2686,12 @@ impl InvertedIndexBuilder {
                     let empty_token_batch = TokenSet::empty_batch(token_set_format)?;
                     let carried = (!covered.is_empty()).then(|| RemappedColumns {
                         reader: doc_reader.clone(),
+                        src_store: src_store.as_ref(),
+                        doc_path: &doc_src,
                         fields: covered,
                         removed: &removed,
                         batch_bytes: covering_read_bytes,
+                        strict_read_budget_bytes: strict_memory_limit.then_some(0),
                     });
                     let write_empty_posting = async {
                         let mut w = write_store
@@ -3228,17 +3421,19 @@ impl InvertedIndexBuilder {
                         Err(err) => return Err(err),
                     };
                     let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
+                    let mut token_write_overlap_bytes = 0usize;
                     if strict_memory_limit {
                         let actual_batch_bytes = token_batch.get_array_memory_size();
                         let actual_token_upload_bound = index_file_write_upload_bound_bytes(
                             write_store,
                             Some((actual_batch_bytes as u64).saturating_add(4096)),
                         );
+                        token_write_overlap_bytes = actual_batch_bytes
+                            .saturating_add(token_writer_retained_bytes)
+                            .saturating_add(actual_token_upload_bound);
                         let actual_write_peak = doc_resident_bytes
                             .saturating_add(removed_docs_bytes)
-                            .saturating_add(actual_batch_bytes)
-                            .saturating_add(token_writer_retained_bytes)
-                            .saturating_add(actual_token_upload_bound)
+                            .saturating_add(token_write_overlap_bytes)
                             .saturating_add(scratch_overhead_bytes);
                         if actual_write_peak > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
@@ -3274,15 +3469,37 @@ impl InvertedIndexBuilder {
                         token_writer.write_record_batch(token_batch).await?;
                         token_writer.finish().await
                     };
+                    let stream_doc_phase_budget = if exclusive_mode {
+                        exclusive_available_budget_bytes
+                    } else {
+                        reserve_bytes
+                    };
+                    let strict_stream_covering_read_budget = strict_memory_limit.then(|| {
+                        let concurrent_tokens = if serialize_token_and_doc_writes {
+                            0
+                        } else {
+                            token_write_overlap_bytes
+                        };
+                        stream_doc_phase_budget.saturating_sub(
+                            doc_resident_bytes
+                                .saturating_add(removed_docs_bytes)
+                                .saturating_add(doc_writer_retained_bytes)
+                                .saturating_add(doc_upload_bound)
+                                .saturating_add(concurrent_tokens),
+                        )
+                    });
                     let carried = (!covered.is_empty()).then(|| RemappedColumns {
                         reader: doc_reader.clone(),
+                        src_store: src_store.as_ref(),
+                        doc_path: &doc_src,
                         fields: covered,
                         removed: removed_arc.as_slice(),
                         batch_bytes: covering_read_bytes,
+                        strict_read_budget_bytes: strict_stream_covering_read_budget,
                     });
                     let (token_file, doc_file) = if serialize_token_and_doc_writes {
                         let token_file = write_tokens.await?;
-                        let doc_file = InnerBuilder::write_docs_inner(
+                        let doc_file = match InnerBuilder::write_docs_inner(
                             part_id,
                             docs_arc.identity_column(),
                             write_store,
@@ -3291,10 +3508,20 @@ impl InvertedIndexBuilder {
                             carried,
                             None,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(file) => file,
+                            Err(Error::Backpressure { .. })
+                                if !exclusive_mode
+                                    && reserve_bytes < exclusive_available_budget_bytes =>
+                            {
+                                return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                            }
+                            Err(err) => return Err(err),
+                        };
                         (token_file, doc_file)
                     } else {
-                        tokio::try_join!(
+                        match tokio::try_join!(
                             write_tokens,
                             InnerBuilder::write_docs_inner(
                                 part_id,
@@ -3305,7 +3532,16 @@ impl InvertedIndexBuilder {
                                 carried,
                                 None,
                             ),
-                        )?
+                        ) {
+                            Ok(pair) => pair,
+                            Err(Error::Backpressure { .. })
+                                if !exclusive_mode
+                                    && reserve_bytes < exclusive_available_budget_bytes =>
+                            {
+                                return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                            }
+                            Err(err) => return Err(err),
+                        }
                     };
                     return Result::Ok(PartitionRemapResult::Done(vec![
                         posting_file,
@@ -3317,16 +3553,15 @@ impl InvertedIndexBuilder {
                 // Fallback: legacy V1 or LegacyPerDoc positions.
                 drop(docs);
                 drop(posting_reader_raw);
-                let fallback_dict_budget = strict_memory_limit.then(|| {
-                    let active_budget = if exclusive_mode {
-                        exclusive_available_budget_bytes
-                    } else {
-                        reserve_bytes
-                    };
-                    DictionaryOpenBudget::new(active_budget)
-                });
+                let fallback_active_budget = if exclusive_mode {
+                    exclusive_available_budget_bytes
+                } else {
+                    reserve_bytes
+                };
+                let fallback_dict_budget =
+                    strict_memory_limit.then(|| DictionaryOpenBudget::new(fallback_active_budget));
                 let part = match InvertedPartition::load_with_dictionary_budget(
-                    src_store,
+                    src_store.clone(),
                     part_id,
                     None,
                     &LanceCache::no_cache(),
@@ -3344,7 +3579,21 @@ impl InvertedIndexBuilder {
                     Err(err) => return Err(err),
                 };
                 let format_version = part.remap_format(segment_format, segment_block_size)?;
-                let mut builder = part.into_builder_for_format(format_version).await?;
+                let mut builder = match part
+                    .into_builder_for_format_with_budget(
+                        format_version,
+                        strict_memory_limit.then_some(fallback_active_budget),
+                    )
+                    .await
+                {
+                    Ok(builder) => builder,
+                    Err(Error::Backpressure { .. })
+                        if !exclusive_mode && reserve_bytes < exclusive_available_budget_bytes =>
+                    {
+                        return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                    }
+                    Err(err) => return Err(err),
+                };
                 let (removed, _) = builder.docs.remap_streaming_with_changed(mapping).await?;
                 let (mut builder, removed) = spawn_cpu(move || {
                     builder.remove_docs_from_posting_lists(&removed);
@@ -3358,9 +3607,19 @@ impl InvertedIndexBuilder {
                 );
                 let carried = (!covered.is_empty()).then(|| RemappedColumns {
                     reader: doc_reader,
+                    src_store: src_store.as_ref(),
+                    doc_path: &doc_src,
                     fields: covered,
                     removed: &removed,
                     batch_bytes: covering_read_bytes,
+                    strict_read_budget_bytes: strict_memory_limit.then(|| {
+                        fallback_active_budget.saturating_sub(
+                            builder
+                                .docs
+                                .deep_size_of()
+                                .saturating_add(doc_writer_retained_bytes),
+                        )
+                    }),
                 });
                 let mut write_options = policy.write_options;
                 if serialize_token_and_doc_writes || strict_memory_limit {
@@ -4708,9 +4967,12 @@ fn remap_concurrency(
 
 pub(super) struct RemappedColumns<'a> {
     reader: Arc<dyn crate::scalar::IndexReader>,
+    src_store: &'a dyn IndexStore,
+    doc_path: &'a str,
     removed: &'a [u32],
     fields: &'a [i32],
     batch_bytes: Option<u64>,
+    strict_read_budget_bytes: Option<usize>,
 }
 
 /// The same removed ordinals that compact the postings compact their values.
@@ -4724,9 +4986,12 @@ async fn write_remapped_docs(
 ) -> Result<IndexFile> {
     let RemappedColumns {
         reader,
+        src_store,
+        doc_path,
         removed,
         fields,
         batch_bytes,
+        strict_read_budget_bytes,
     } = carried;
     if reader.num_rows() != docs.len() + removed.len() {
         return Err(Error::index(
@@ -4739,9 +5004,14 @@ async fn write_remapped_docs(
     let mut out_fields = base_schema.fields.to_vec();
     let mut present = Vec::new();
     let mut names = Vec::new();
+    let mut variable_names = Vec::new();
     for id in fields {
         if let Some(&field) = declared.get(id) {
-            out_fields.push(Arc::new(arrow_schema::Field::from(field)));
+            let arrow_field = arrow_schema::Field::from(field);
+            if fixed_data_type_width(arrow_field.data_type()).is_none() {
+                variable_names.push(field.name.as_str());
+            }
+            out_fields.push(Arc::new(arrow_field));
             present.push(id.to_string());
             names.push(field.name.as_str());
         }
@@ -4772,6 +5042,25 @@ async fn write_remapped_docs(
             .columns()
             .to_vec();
         if !names.is_empty() {
+            if let Some(strict_budget) = strict_read_budget_bytes
+                && !variable_names.is_empty()
+            {
+                let base_batch_bytes = columns
+                    .iter()
+                    .map(|c| c.get_array_memory_size())
+                    .sum::<usize>();
+                let remaining = strict_budget.saturating_sub(base_batch_bytes);
+                crate::scalar::lance_format::check_index_file_variable_read_budget(
+                    src_store,
+                    doc_path,
+                    reader.as_ref(),
+                    &variable_names,
+                    start..end,
+                    remaining,
+                    count < keep.len(),
+                )
+                .await?;
+            }
             let values = reader.read_range(start..end, Some(&names)).await?;
             for name in &names {
                 let value = values
