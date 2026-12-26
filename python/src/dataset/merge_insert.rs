@@ -11,8 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use lance::dataset::{
     MergeInsertAnalysis, MergeInsertBuilder as LanceMergeInsertBuilder, MergeInsertWriteMode,
-    MergeInsertWriteStrategy, MergeStats, UncommittedMergeInsert, WhenMatched, WhenNotMatched,
-    WhenNotMatchedBySource,
+    MergeStats, UncommittedMergeInsert, WhenMatched, WhenNotMatched, WhenNotMatchedBySource,
 };
 use lance_datafusion::exec::{ExecutionMetricValue, ExecutionOutcome};
 use lance_datafusion::utils::reader_to_stream;
@@ -502,14 +501,7 @@ impl MergeInsertBuilder {
         let wire = report.to_proto();
         let dict = Self::build_execution_report(report.execution, py)?;
         dict.set_item("operation_id", report.operation_id.to_string())?;
-        dict.set_item(
-            "write_mode",
-            match report.write_mode {
-                MergeInsertWriteStrategy::DeleteOnly => "delete_only",
-                MergeInsertWriteStrategy::RewriteRows => "rewrite_rows",
-                MergeInsertWriteStrategy::RewriteColumns => "rewrite_columns",
-            },
-        )?;
+        dict.set_item("write_mode", &wire.write_mode)?;
         dict.set_item("fragments_touched", report.fragments_touched)?;
         if let Some(stats) = report.stats {
             let values = Self::build_stats(&stats, py)?;

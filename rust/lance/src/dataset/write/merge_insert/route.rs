@@ -18,14 +18,14 @@
 use arrow_schema::{DataType, Schema};
 use datafusion::logical_expr::JoinType;
 use lance_core::datatypes::{NullabilityComparison, SchemaCompareOptions};
-use lance_core::{Error, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table_runtime::blob::prepared_to_logical_blob_schema;
 use lance_table_runtime::write::blob_write_comparison_schemas;
 
 use super::{
-    MergeInsertParams, MergeInsertWriteMode, MergeInsertWriteStrategy, WhenMatched,
-    WhenNotMatchedBySource, check_source_schema,
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertParams, MergeInsertWriteMode,
+    MergeInsertWriteStrategy, WhenMatched, WhenNotMatchedBySource, check_source_schema,
 };
 use crate::dataset::versions;
 
@@ -156,17 +156,19 @@ pub(super) fn may_probe_index(params: &MergeInsertParams) -> bool {
 
 /// Resolve the engine, join and write strategy of a merge.
 ///
-/// Errors for an insert from a partial-schema source that leaves a non-nullable
-/// column unset, for a source schema that cannot be compared, and, on the plan
-/// engine, for a `RewriteColumns` write mode that cannot express the merge. A
-/// legacy route does not check the write mode: callers must also run
-/// [`validate_source`]. Its other limits are in [`LegacyRoute::rejection`].
+/// Checks the source shape and explicit write mode. Legacy column rewrites
+/// also require [`validate_source`] before execution.
 pub(super) fn resolve_route(
     params: &MergeInsertParams,
     source: &Schema,
     target: &TargetFacts,
 ) -> Result<MergeRoute> {
-    let shape = classify_source(params, source, target)?;
+    let shape = if params.write_mode == MergeInsertWriteMode::DataOverlay {
+        check_write_mode(params, source, target.schema)?;
+        classify_overlay_source(source, target.schema)?
+    } else {
+        classify_source(params, source, target)?
+    };
 
     // Inserted rows get NULL for every column the source omits, which a
     // non-nullable column cannot hold. Reject early with a descriptive error
@@ -240,7 +242,9 @@ pub(super) fn resolve_route(
     let is_full = shape == SourceShape::Full;
     let deletes_matched_only =
         matches!(params.when_matched, WhenMatched::Delete) && !params.insert_not_matched;
-    let write = if deletes_matched_only {
+    let write = if params.write_mode == MergeInsertWriteMode::DataOverlay {
+        MergeInsertWriteStrategy::DataOverlay
+    } else if deletes_matched_only {
         MergeInsertWriteStrategy::DeleteOnly
     } else if is_full {
         MergeInsertWriteStrategy::RewriteRows
@@ -276,6 +280,53 @@ pub(super) fn resolve_route(
             rejection,
         }),
     })
+}
+
+/// Overlays may omit top-level columns, but each supplied column must match
+/// the entire logical field tree. The writer projects children by name.
+fn classify_overlay_source(
+    source: &Schema,
+    target: &lance_core::datatypes::Schema,
+) -> Result<SourceShape> {
+    let source = lance_core::datatypes::Schema::try_from(source)?;
+    let options = SchemaCompareOptions {
+        ignore_field_order: true,
+        compare_nullability: NullabilityComparison::Ignore,
+        allow_subschema: false,
+        ..Default::default()
+    };
+    for field in &source.fields {
+        if subtree_has_blob(field) {
+            return Err(Error::invalid_input(format!(
+                "DataOverlay does not support Blob values in source column '{}'",
+                field.name
+            )));
+        }
+        let expected = top_level(target, &field.name).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "DataOverlay source column '{}' is not a top-level target column",
+                field.name
+            ))
+        })?;
+        if !field.compare_with_options(expected, &options) {
+            return Err(Error::invalid_input(format!(
+                "DataOverlay requires complete, compatible columns: {}",
+                field
+                    .explain_difference(expected, &options)
+                    .unwrap_or_else(|| field.name.clone())
+            )));
+        }
+    }
+    if source.fields.len() == target.fields.len() {
+        return Ok(SourceShape::Full);
+    }
+    let missing = target
+        .fields
+        .iter()
+        .filter(|field| top_level(&source, &field.name).is_none())
+        .map(|field| field.name.clone())
+        .collect();
+    Ok(SourceShape::Subset { missing })
 }
 
 /// Classify the source for the plan engine. Columns are matched by name.
@@ -398,6 +449,10 @@ fn plan_write(
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
 ) -> Result<MergeInsertWriteStrategy> {
+    if params.write_mode == MergeInsertWriteMode::DataOverlay {
+        // Already validated by `resolve_route`.
+        return Ok(MergeInsertWriteStrategy::DataOverlay);
+    }
     check_write_mode(params, source, target_schema)?;
     let deletes_only = params.deletes_only_unmatched_targets()
         || matches!(params.when_matched, WhenMatched::Delete)
@@ -417,24 +472,29 @@ fn plan_write(
 
 /// Validate the source before either engine writes anything. When rows are
 /// written from it, every column must match a target column and any list it
-/// supplies must be complete. An explicit `RewriteColumns` must be
-/// expressible. The legacy engine patches
-/// partial-schema sources whatever the mode says, so this is what rejects an
-/// unexpressible `RewriteColumns` there.
+/// supplies must be complete. Legacy column rewrites are checked here.
+/// Overlay eligibility is checked once in [`resolve_route`] for both engines.
 pub(super) fn validate_source(
     params: &MergeInsertParams,
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
     write_version: ConcreteFileVersion,
 ) -> Result<()> {
+    if params.write_mode == MergeInsertWriteMode::DataOverlay {
+        // Both execution and diagnostics use the stricter check in resolve_route.
+        return Ok(());
+    }
     if params.insert_not_matched || updates_matched(params) {
         classify_legacy_source(source, target_schema, write_version)?;
     }
-    check_write_mode(params, source, target_schema)
+    if params.write_mode == MergeInsertWriteMode::RewriteColumns {
+        check_write_mode(params, source, target_schema)?;
+    }
+    Ok(())
 }
 
-/// Rejects an explicit [`MergeInsertWriteMode::RewriteColumns`] that cannot
-/// express the merge.
+/// Rejects an explicit [`MergeInsertWriteMode::RewriteColumns`] or
+/// [`MergeInsertWriteMode::DataOverlay`] that cannot express the merge.
 ///
 /// Asking for it on an operation it cannot express is an error rather than a
 /// silent fallback: the fallback would write orders of magnitude more bytes
@@ -444,35 +504,50 @@ fn check_write_mode(
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
 ) -> Result<()> {
-    if params.write_mode != MergeInsertWriteMode::RewriteColumns {
+    let blockers = match params.write_mode {
+        MergeInsertWriteMode::Auto | MergeInsertWriteMode::RewriteRows => return Ok(()),
+        MergeInsertWriteMode::RewriteColumns => {
+            rewrite_columns_blockers(params, source, target_schema)
+        }
+        MergeInsertWriteMode::DataOverlay => {
+            // Projection would discard a data column sharing a control column's name.
+            for field in source.fields() {
+                let name = field.name().as_str();
+                if matches!(
+                    name,
+                    ROW_ADDR | ROW_ID | MERGE_ACTION_COLUMN | MERGE_SOURCE_SENTINEL
+                ) {
+                    return Err(Error::invalid_input(format!(
+                        "DataOverlay source column '{name}' is reserved"
+                    )));
+                }
+            }
+            if params.on.iter().any(|key| source.index_of(key).is_err()) {
+                return Err(Error::invalid_input(
+                    "MergeInsertWriteMode::DataOverlay source must carry every join key",
+                ));
+            }
+            in_place_blockers(params, source, target_schema)
+        }
+    };
+    if blockers.is_empty() {
         return Ok(());
     }
-    let blockers = rewrite_columns_blockers(params, source, target_schema);
-    if blockers.is_empty() {
-        Ok(())
-    } else {
-        Err(Error::invalid_input(format!(
-            "MergeInsertWriteMode::RewriteColumns cannot express this merge insert: {}. \
-             Use MergeInsertWriteMode::Auto or RewriteRows instead.",
-            blockers.join("; ")
-        )))
-    }
+    Err(Error::invalid_input(format!(
+        "MergeInsertWriteMode::{:?} cannot express this merge insert: {}. \
+         Use MergeInsertWriteMode::Auto or RewriteRows instead.",
+        params.write_mode,
+        blockers.join("; ")
+    )))
 }
 
-/// Why patching columns cannot express this merge, if it cannot.
-///
-/// Patching only ever replaces column data within a fragment, so it cannot
-/// express anything that moves or removes rows: inserting unmatched source
-/// rows, deleting matched rows, and deleting target rows unmatched by the
-/// source all need whole rows. Nor is it worth using when there is nothing to
-/// save, which is why a source covering every dataset column or carrying
-/// nothing but the join key is left to row rewrites.
+/// Replacing a column file only saves work when some columns can be skipped.
 fn rewrite_columns_blockers(
     params: &MergeInsertParams,
     source: &Schema,
     target_schema: &lance_core::datatypes::Schema,
 ) -> Vec<&'static str> {
-    let mut blockers = Vec::new();
+    let mut blockers = in_place_blockers(params, source, target_schema);
     // A struct the source names only some fields of leaves the others stored
     // where they are, so it skips data just as an omitted column does. A join
     // key is matched, not written.
@@ -490,6 +565,16 @@ fn rewrite_columns_blockers(
     if !omits_column && omission != Omission::StructField {
         blockers.push("the source covers every dataset column, so there is nothing to skip");
     }
+    blockers
+}
+
+/// Neither in-place mode can add or remove rows or update blob descriptors.
+fn in_place_blockers(
+    params: &MergeInsertParams,
+    source: &Schema,
+    target_schema: &lance_core::datatypes::Schema,
+) -> Vec<&'static str> {
+    let mut blockers = Vec::new();
     // A source of nothing but the join key has no new column values to
     // write, so there is no column patch to perform.
     if !source
@@ -1010,6 +1095,9 @@ mod tests {
     #[case::indexed_partial_delete_with_insert(params(WhenMatched::Delete, true, WhenNotMatchedBySource::Keep), source(&["key", "a"]), &["key"], plan(JoinType::Left, MergeInsertWriteStrategy::RewriteRows))]
     #[case::partial_struct_update(update(), partial_struct(), &[], legacy(LegacyJoin::FullTable, MergeInsertWriteStrategy::RewriteColumns))]
     #[case::partial_struct_indexed(update(), partial_struct(), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::RewriteColumns))]
+    #[case::overlay_full(with_write_mode(update(), MergeInsertWriteMode::DataOverlay), full_source(), &[], plan(JoinType::Inner, MergeInsertWriteStrategy::DataOverlay))]
+    #[case::overlay_indexed_full(with_write_mode(update(), MergeInsertWriteMode::DataOverlay), full_source(), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DataOverlay))]
+    #[case::overlay_indexed_conditional(with_write_mode(params(WhenMatched::UpdateIf("source.a > 0".into()), false, WhenNotMatchedBySource::Keep), MergeInsertWriteMode::DataOverlay), source(&["key", "a"]), &["key"], legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DataOverlay))]
     fn test_join_and_write(
         #[case] params: MergeInsertParams,
         #[case] source: Schema,
@@ -1071,6 +1159,10 @@ mod tests {
         MergeInsertWriteMode::RewriteColumns,
         MergeInsertWriteStrategy::RewriteColumns
     )]
+    #[case::data_overlay(
+        MergeInsertWriteMode::DataOverlay,
+        MergeInsertWriteStrategy::DataOverlay
+    )]
     fn test_write_mode(
         #[case] mode: MergeInsertWriteMode,
         #[case] write: MergeInsertWriteStrategy,
@@ -1078,6 +1170,22 @@ mod tests {
         let params = with_write_mode(update(), mode);
         let route = resolve(&params, &source(&["key", "a"]), &target_schema(), &[]).unwrap();
         assert_eq!(route.engine, plan(JoinType::Inner, write));
+    }
+
+    #[rstest]
+    #[case::partial_struct(partial_struct(), "missing=[s.y]")]
+    #[case::duplicate(source(&["key", "a", "a"]), "Duplicate field name")]
+    #[case::control(Schema::new(vec![Field::new("key", DataType::UInt32, false), Field::new(MERGE_ACTION_COLUMN, DataType::UInt8, true)]), "reserved")]
+    #[case::missing_key(source(&["a"]), "every join key")]
+    fn test_overlay_invalid_source(#[case] source: Schema, #[case] message: &str) {
+        let params = with_write_mode(update(), MergeInsertWriteMode::DataOverlay);
+        let err = resolve(&params, &source, &target_schema(), &["key"]).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. } | Error::Schema { .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(!err.to_string().contains("RewriteRows instead"), "{err}");
     }
 
     #[rstest]
@@ -1091,8 +1199,14 @@ mod tests {
         #[case] source: Schema,
         #[case] blocker: &str,
     ) {
-        let params = with_write_mode(params, MergeInsertWriteMode::RewriteColumns);
         let target = target_schema();
+        if source != full_source() {
+            let overlay = with_write_mode(params.clone(), MergeInsertWriteMode::DataOverlay);
+            let err = resolve(&overlay, &source, &target, &["key"]).unwrap_err();
+            assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+            assert!(err.to_string().contains(blocker), "{err}");
+        }
+        let params = with_write_mode(params, MergeInsertWriteMode::RewriteColumns);
         for error in [
             resolve(&params, &source, &target, &[]).unwrap_err(),
             validate_source(&params, &source, &target, ConcreteFileVersion::V2_1).unwrap_err(),

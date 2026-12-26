@@ -17,7 +17,8 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{Count, ExecutionPlanMetricsSet, MetricBuilder};
 use lance_core::Result;
 use lance_select::RowAddrTreeMap;
-use lance_table::format::Fragment;
+use lance_table::format::{DataFile, Fragment};
+use lance_table::transaction::DataOverlayGroup;
 use lance_table_runtime::write::{
     AppliedDeletions, DeletionArtifacts, FragmentColumnRewrite, materialize_column_rewrites,
     rewritten_column_files, rewritten_column_offsets,
@@ -51,6 +52,46 @@ pub(in crate::dataset) enum MergeInsertWriteResult {
         inserted_fragments: Vec<Fragment>,
         fields_modified: Vec<u32>,
     },
+    DataOverlay {
+        groups: Vec<DataOverlayGroup>,
+    },
+}
+
+impl MergeInsertWriteResult {
+    /// Total bytes written and count of new data files staged by this write result.
+    pub(super) fn written_file_stats(&self) -> (u64, u64) {
+        fn count<'a>(files: impl Iterator<Item = &'a DataFile>) -> (u64, u64) {
+            files.fold((0, 0), |(bytes, count), file| {
+                (
+                    bytes + file.file_size_bytes.get().map_or(0, u64::from),
+                    count + 1,
+                )
+            })
+        }
+        match self {
+            Self::RewriteRows {
+                updated_fragments,
+                inserted_fragments,
+                ..
+            } => count(
+                updated_fragments
+                    .iter()
+                    .chain(inserted_fragments)
+                    .flat_map(|f| &f.files),
+            ),
+            Self::RewriteColumns {
+                rewritten_fragments,
+                inserted_fragments,
+                ..
+            } => count(
+                rewritten_fragments
+                    .iter()
+                    .flat_map(|f| &f.added_files)
+                    .chain(inserted_fragments.iter().flat_map(|f| &f.files)),
+            ),
+            Self::DataOverlay { groups } => count(super::overlay::overlay_files(groups)),
+        }
+    }
 }
 
 /// Physical outputs emitted by merge-insert execution before lowering into a
@@ -92,7 +133,8 @@ impl MergeInsertOutput {
     pub(super) fn affected_rows(&self) -> Option<&RowAddrTreeMap> {
         match &self.write_result {
             MergeInsertWriteResult::RewriteRows { affected_rows, .. } => affected_rows.as_ref(),
-            MergeInsertWriteResult::RewriteColumns { .. } => None,
+            MergeInsertWriteResult::RewriteColumns { .. }
+            | MergeInsertWriteResult::DataOverlay { .. } => None,
         }
     }
 
@@ -105,6 +147,7 @@ impl MergeInsertOutput {
                 rewritten_fragments,
                 ..
             } => rewritten_fragments.len(),
+            MergeInsertWriteResult::DataOverlay { groups } => groups.len(),
         }
     }
 
@@ -131,6 +174,11 @@ impl MergeInsertOutput {
             } => (
                 inserted_fragments.clone(),
                 rewritten_column_files(rewritten_fragments),
+                Vec::new(),
+            ),
+            MergeInsertWriteResult::DataOverlay { groups } => (
+                Vec::new(),
+                super::overlay::overlay_files(groups).cloned().collect(),
                 Vec::new(),
             ),
         };
@@ -207,6 +255,7 @@ impl MergeInsertOutput {
                     updated_fragment_offsets: Some(matched_offsets),
                 }
             }
+            MergeInsertWriteResult::DataOverlay { groups } => Operation::DataOverlay { groups },
         };
         Ok(TransactionBuilder::new(self.read_version, operation)
             .transaction_properties(transaction_properties)

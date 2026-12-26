@@ -112,6 +112,7 @@ pub(in crate::dataset) mod exec;
 mod job;
 mod logical_plan;
 mod merger;
+mod overlay;
 mod route;
 mod row_ids;
 mod update_fragments;
@@ -302,11 +303,6 @@ impl InsertedKeyTracker {
 }
 
 /// How a merge insert writes the merged rows to disk.
-///
-/// A partial-schema update (the source omits some dataset columns) can be
-/// written two ways, and which one writes fewer bytes depends on the fraction of
-/// each fragment's rows the source matches, which is only known once the join
-/// has run. So the mode is chosen by the caller rather than guessed here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MergeInsertWriteMode {
     /// Let the engine choose.
@@ -346,6 +342,18 @@ pub enum MergeInsertWriteMode {
     /// source that omits at least one dataset column or struct field, carries
     /// at least one column besides the join key, and carries no blob column.
     RewriteColumns,
+    /// **Experimental.** Write matched rows to sparse overlay files, excluding
+    /// all join keys. Supports full or partial sources with complete top-level
+    /// non-blob columns and at least one non-key column. Inserts, deletes,
+    /// MemWAL progress and target base routing are unsupported.
+    ///
+    /// Requires V2 storage and, in release builds, the
+    /// `LANCE_ENABLE_UNSTABLE_DATA_OVERLAY_FILES` environment variable.
+    /// Matches and predicates use the read snapshot. The commit applies updates
+    /// by physical row address without rechecking concurrent changes to keys
+    /// or predicate columns. Tables with tagged fragment reuse history reject
+    /// overlay commits.
+    DataOverlay,
 }
 
 /// Describes how rows should be handled when there is no matching row in the source table
@@ -505,9 +513,7 @@ pub(in crate::dataset) struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
-    // How the merged rows are written to disk. Default is `Auto`, which today
-    // always rewrites whole rows.
-    write_mode: MergeInsertWriteMode,
+    pub(in crate::dataset) write_mode: MergeInsertWriteMode,
     // Controls how to handle duplicate source rows that match the same target row.
     source_dedupe_behavior: SourceDedupeBehavior,
     // Number of inner commit retries for manifest version conflicts. Default is 20.
@@ -1224,6 +1230,9 @@ pub enum MergeInsertWriteStrategy {
     RewriteRows,
     /// Attach replacement column files to existing fragments.
     RewriteColumns,
+    /// **Experimental:** Attach sparse data overlay files to existing fragments
+    /// for matched rows.
+    DataOverlay,
     /// Write deletion files without writing replacement data rows.
     DeleteOnly,
 }

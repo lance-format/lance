@@ -1554,6 +1554,26 @@ async fn test_staged_merge_insert_indexed_update_if_struct_fencing() {
 }
 
 #[tokio::test]
+async fn test_staged_merge_insert_rejects_data_overlay() {
+    let dataset = InsertBuilder::new("memory://")
+        .execute(vec![kv_batch(false, &[(1, Some("a"), Some(10))])])
+        .await
+        .unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let err = tx
+        .merge_insert(["id"])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::DataOverlay)
+        .execute_batches(vec![partial_kv_batch(&[(1, Some("b"))])])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains("DataOverlay"), "{err}");
+}
+
+#[tokio::test]
 async fn test_staged_merge_insert_noop_does_not_bump_version() {
     let dir = TempStrDir::default();
     let dataset = InsertBuilder::new(dir.as_str())

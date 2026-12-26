@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::basic::overlay_builder;
 use super::*;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::rowids::{
     INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
 };
+use crate::utils::test::covering::create_btree_index;
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_LAST_UPDATED_AT_VERSION};
+use lance_table::feature_flags::FLAG_UNSTABLE_DATA_OVERLAY_FILES;
 use lance_table::format::RowDatasetVersionMeta;
 use rstest::rstest;
 
@@ -150,6 +153,138 @@ async fn test_errors_on_bad_schema() {
         "Expected SchemaMismatch error, got: {:?}",
         res
     );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_overlay_composite_key(#[values(false, true)] indexed: bool) {
+    let initial = record_batch!(
+        ("id", Int32, [1, 1, 2, 2, 3, 3]),
+        ("part", Int32, [0, 1, 0, 1, 0, 1]),
+        ("value", Int32, [10, 11, 20, 21, 30, 31]),
+        ("other", Int32, [0, 1, 2, 3, 4, 5])
+    )
+    .unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        })
+        .execute(vec![initial.clone()])
+        .await
+        .unwrap();
+    if indexed {
+        for key in ["id", "part"] {
+            create_btree_index(&mut ds, key, None).await;
+        }
+    }
+    let ds = Arc::new(ds);
+    // Reordered columns, a covered NULL, and one unmatched composite key.
+    let source = record_batch!(
+        ("value", Int32, [None, Some(100), Some(999)]),
+        ("part", Int32, [1, 0, 2]),
+        ("id", Int32, [3, 1, 1])
+    )
+    .unwrap();
+    let (updated, stats) = overlay_builder(ds.clone(), &["id", "part"])
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_deleted_rows, 0);
+    assert_eq!(stats.num_files_written, 2);
+    assert_eq!(updated.fragments().len(), 3);
+    let value_id = ds.schema().field("value").unwrap().id;
+    let mut bytes = 0;
+    for (before, after) in ds.fragments().iter().zip(updated.fragments().iter()) {
+        assert_eq!(before.files, after.files);
+        if before.id == 1 {
+            assert!(after.overlays.is_empty());
+        } else {
+            assert_eq!(after.overlays.len(), 1);
+            let file = &after.overlays[0].data_file;
+            assert_eq!(file.fields.as_ref(), &[value_id]);
+            bytes += u64::from(file.file_size_bytes.get().unwrap());
+        }
+    }
+    assert_eq!(stats.bytes_written, bytes);
+    let rows = updated
+        .scan()
+        .scan_in_order(true)
+        .try_into_batch()
+        .await
+        .unwrap();
+    for name in ["id", "part", "other"] {
+        assert_eq!(&rows[name], &initial[name]);
+    }
+    let expected = [Some(100), Some(11), Some(20), Some(21), Some(30), None];
+    assert_eq!(
+        rows["value"].as_primitive::<Int32Type>(),
+        &Int32Array::from_iter(expected)
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_overlay_complete_struct(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] in_list: bool,
+) {
+    let ints =
+        |values: &[i32]| Arc::new(Int32Array::from_iter_values(values.iter().copied())) as ArrayRef;
+    let wrap = |items: StructArray, nullable| -> ArrayRef {
+        if !in_list {
+            return Arc::new(items);
+        }
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", items.data_type().clone(), nullable)),
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, items.len())),
+            Arc::new(items),
+            None,
+        ))
+    };
+    let meta = |x, y| {
+        wrap(
+            StructArray::from(RecordBatch::try_from_iter([("x", x), ("y", y)]).unwrap()),
+            false,
+        )
+    };
+    let initial = RecordBatch::try_from_iter([
+        ("id", ints(&[0, 1])),
+        ("meta", meta(ints(&[10, 11]), ints(&[20, 21]))),
+        ("other", ints(&[30, 31])),
+    ])
+    .unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![initial.clone()])
+        .await
+        .unwrap();
+    if indexed {
+        create_btree_index(&mut ds, "id", None).await;
+    }
+    let reordered = StructArray::from(
+        RecordBatch::try_from_iter_with_nullable([
+            ("y", ints(&[88]), true),
+            ("x", ints(&[99]), true),
+        ])
+        .unwrap(),
+    );
+    let source =
+        RecordBatch::try_from_iter([("id", ints(&[1])), ("meta", wrap(reordered, true))]).unwrap();
+    let job = overlay_builder(Arc::new(ds), &["id"]).try_build().unwrap();
+    let report = job
+        .analyze_plan_report_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    assert_eq!(report.index_used, Some(indexed));
+    assert_eq!(report.write_mode, MergeInsertWriteStrategy::DataOverlay);
+    let (updated, _) = job.execute_batches(vec![source]).await.unwrap();
+    let rows = updated.scan().try_into_batch().await.unwrap();
+    assert_eq!(&rows["meta"], &meta(ints(&[10, 99]), ints(&[20, 88])));
+    assert_eq!(&rows["other"], &initial["other"]);
 }
 
 #[rstest]
@@ -943,39 +1078,61 @@ async fn test_merge_insert_subcols_in_place_update_if() {
 /// The in-place path must apply the same dedupe policy as the
 /// row-rewrite one: fail by default, skip when told to keep the first.
 #[rstest]
+#[case::columns(MergeInsertWriteMode::RewriteColumns, false)]
+#[case::overlay(MergeInsertWriteMode::DataOverlay, false)]
+#[case::indexed_overlay(MergeInsertWriteMode::DataOverlay, true)]
 #[tokio::test]
 async fn test_merge_insert_subcols_in_place_duplicate_keys(
+    #[case] mode: MergeInsertWriteMode,
+    #[case] indexed: bool,
     #[values(false, true)] first_seen: bool,
 ) {
-    let Fixtures { ds, new_data } = Box::pin(setup(false)).await;
-
-    // Repeat the first source row so two source rows carry the same key.
-    let dup = arrow_select::concat::concat_batches(
-        &new_data.schema(),
-        &[new_data.slice(0, 1), new_data.slice(0, 1)],
+    let initial = record_batch!(
+        ("key", Int32, [1]),
+        ("value", Int32, [0]),
+        ("other", Int32, [7])
     )
     .unwrap();
-    let reader = Box::new(RecordBatchIterator::new([Ok(dup.clone())], dup.schema()));
-
-    let mut builder = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()]).unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    if indexed {
+        create_btree_index(&mut ds, "key", None).await;
+    }
+    let dup = record_batch!(("key", Int32, [1, 1]), ("value", Int32, [42, 11])).unwrap();
+    let reader = RecordBatchIterator::new([Ok(dup.clone())], dup.schema());
+    let mut builder = MergeInsertBuilder::try_new(Arc::new(ds), vec!["key".to_string()]).unwrap();
     builder
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
-        .write_mode(MergeInsertWriteMode::RewriteColumns);
+        .write_mode(mode);
     if first_seen {
         builder.source_dedupe_behavior(SourceDedupeBehavior::FirstSeen);
     }
-    let result = builder.try_build().unwrap().execute_reader(reader).await;
+    let job = builder.try_build().unwrap();
+    if indexed {
+        let report = job.analyze_plan_report_batches(vec![dup]).await.unwrap();
+        assert_eq!(report.index_used, Some(true));
+    }
+    let result = job.execute_reader(reader).await;
 
     if first_seen {
-        let (_, stats) = result.expect("FirstSeen must skip the duplicate");
+        let (updated, stats) = result.expect("FirstSeen must skip the duplicate");
         assert_eq!(stats.num_updated_rows, 1);
         assert_eq!(stats.num_skipped_duplicates, 1);
+        let rows = updated.scan().try_into_batch().await.unwrap();
+        assert_eq!(
+            rows["value"].as_primitive::<Int32Type>(),
+            &Int32Array::from(vec![42])
+        );
     } else {
         let err = result.expect_err("duplicate keys must fail by default");
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("Ambiguous merge inserts"),
-            "unexpected error: {err}"
+            message.contains("Ambiguous merge inserts") && message.contains("key = 1"),
+            "{message}"
         );
     }
 }
@@ -989,9 +1146,12 @@ async fn test_merge_insert_subcols_in_place_duplicate_keys(
 #[tokio::test]
 async fn test_merge_insert_subcols_in_place_stable_row_id_versions(
     #[values(false, true)] full_fragment: bool,
+    #[values(
+        MergeInsertWriteMode::RewriteColumns,
+        MergeInsertWriteMode::DataOverlay
+    )]
+    mode: MergeInsertWriteMode,
 ) {
-    use lance_core::ROW_LAST_UPDATED_AT_VERSION;
-
     let schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::UInt32, false),
         Field::new("tag", DataType::Utf8, true),
@@ -1027,24 +1187,23 @@ async fn test_merge_insert_subcols_in_place_stable_row_id_versions(
     } else {
         vec![1, 2]
     };
-    let source_schema = Arc::new(Schema::new(vec![
-        Field::new("key", DataType::UInt32, false),
-        Field::new("tag", DataType::Utf8, true),
-    ]));
-    let source = RecordBatch::try_new(
-        source_schema.clone(),
-        vec![
-            Arc::new(UInt32Array::from(keys.clone())),
-            Arc::new(StringArray::from(vec!["patched"; keys.len()])),
-        ],
-    )
-    .unwrap();
-
+    // Use a full-schema source for overlays, a partial patch for column rewrites.
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(UInt32Array::from(keys.clone())),
+        Arc::new(StringArray::from(vec!["patched"; keys.len()])),
+    ];
+    let source_schema = if mode == MergeInsertWriteMode::DataOverlay {
+        columns.push(Arc::new(StringArray::from(vec!["o"; keys.len()])));
+        schema
+    } else {
+        Arc::new(schema.project(&[0, 1]).unwrap())
+    };
+    let source = RecordBatch::try_new(source_schema.clone(), columns).unwrap();
     let (updated_ds, stats) = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
-        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .write_mode(mode)
         .try_build()
         .unwrap()
         .execute_reader(Box::new(RecordBatchIterator::new(
@@ -1054,6 +1213,10 @@ async fn test_merge_insert_subcols_in_place_stable_row_id_versions(
         .await
         .unwrap();
     assert_eq!(stats.num_updated_rows, keys.len() as u64);
+    assert_eq!(
+        get_row_ids_for_keys(&updated_ds, &keys).await,
+        get_row_ids_for_keys(&ds, &keys).await
+    );
     let new_version = updated_ds.version().version;
     assert_eq!(new_version, 2);
     assert_eq!(
@@ -2295,9 +2458,16 @@ async fn test_merge_insert_subcols_in_place_heterogeneous_layouts() {
 /// patch stream empty. The in-place path must still commit cleanly —
 /// no new fragments (which its `debug_assert` requires), no fragment
 /// churn, and no value changed.
+#[rstest]
+#[case::columns(MergeInsertWriteMode::RewriteColumns, false)]
+#[case::overlay(MergeInsertWriteMode::DataOverlay, false)]
+#[case::indexed_overlay(MergeInsertWriteMode::DataOverlay, true)]
 #[tokio::test]
-async fn test_merge_insert_subcols_in_place_all_rows_rejected() {
-    let Fixtures { ds, new_data } = Box::pin(setup(false)).await;
+async fn test_merge_insert_subcols_in_place_all_rows_rejected(
+    #[case] mode: MergeInsertWriteMode,
+    #[case] indexed: bool,
+) {
+    let Fixtures { ds, new_data } = Box::pin(setup(indexed)).await;
 
     let before = ds
         .scan()
@@ -2317,7 +2487,7 @@ async fn test_merge_insert_subcols_in_place_all_rows_rejected() {
         .unwrap()
         .when_matched(WhenMatched::update_if(&ds, "target.value > 999999").unwrap())
         .when_not_matched(WhenNotMatched::DoNothing)
-        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .write_mode(mode)
         .try_build()
         .unwrap();
     let reader = Box::new(RecordBatchIterator::new(
@@ -2329,6 +2499,13 @@ async fn test_merge_insert_subcols_in_place_all_rows_rejected() {
         .await
         .expect("an all-rejected in-place merge must not fail");
 
+    assert_eq!(stats.num_attempts, 1);
+    assert_eq!(stats.bytes_written, 0);
+    assert_eq!(stats.num_files_written, 0);
+    assert_eq!(
+        updated_ds.manifest.reader_feature_flags & FLAG_UNSTABLE_DATA_OVERLAY_FILES,
+        0
+    );
     assert_eq!(stats.num_updated_rows, 0);
     assert_eq!(stats.num_deleted_rows, 0);
     assert_eq!(stats.num_inserted_rows, 0);
