@@ -1172,6 +1172,17 @@ public class DatasetTest {
       assertFalse(fieldNames.contains("id"));
       assertTrue(fieldNames.contains("id_long"));
       assertEquals(new ArrowType.Int(64, true), dataset.getSchema().findField("id_long").getType());
+
+      ArrowType i64 = new ArrowType.Int(64, true);
+      for (List<ColumnAlteration> alts :
+          List.of(
+              List.of(
+                  new ColumnAlteration.Builder("id_long").castTo(i64).build(),
+                  new ColumnAlteration.Builder(null).rename("x").build()),
+              List.of(new ColumnAlteration.Builder("missing").castTo(i64).build()))) {
+        assertThrows(RuntimeException.class, () -> dataset.alterColumns(alts));
+        assertEquals(0, allocator.getAllocatedMemory());
+      }
     }
   }
 
@@ -1216,6 +1227,17 @@ public class DatasetTest {
           }
           assertEquals(5, rows);
         }
+
+        DictionaryEncoding enc = new DictionaryEncoding(1L, false, new ArrowType.Int(16, true));
+        Field cat = new Field("cat", new FieldType(true, ArrowType.Utf8.INSTANCE, enc), null);
+        Schema dictOut =
+            new Schema(List.of(Field.nullable("plain", new ArrowType.Int(32, true)), cat));
+        IllegalArgumentException err =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> dataset.addColumns(in -> null, dictOut, Optional.empty(), Optional.of(-1L)));
+        assertTrue(err.getMessage().contains("Batch size"), err.getMessage());
+        assertEquals(0, allocator.getAllocatedMemory());
       }
     }
   }

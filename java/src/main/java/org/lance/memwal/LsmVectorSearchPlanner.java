@@ -151,18 +151,27 @@ public class LsmVectorSearchPlanner implements AutoCloseable {
           nativeVectorPlannerHandle != 0, "LsmVectorSearchPlanner is closed");
       try (ArrowArray array = ArrowArray.allocateNew(allocator);
           ArrowSchema schema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportVector(allocator, query, null, array, schema);
-        ExecutionPlan plan =
-            nativePlanSearch(
-                array.memoryAddress(),
-                schema.memoryAddress(),
-                k,
-                nprobes,
-                Optional.ofNullable(columns),
-                refineBaseTable,
-                overfetchFactor);
-        plan.allocator = allocator;
-        return plan;
+        try {
+          Data.exportVector(allocator, query, null, array, schema);
+          ExecutionPlan plan =
+              nativePlanSearch(
+                  array.memoryAddress(),
+                  schema.memoryAddress(),
+                  k,
+                  nprobes,
+                  Optional.ofNullable(columns),
+                  refineBaseTable,
+                  overfetchFactor);
+          plan.allocator = allocator;
+          return plan;
+        } finally {
+          if (array.snapshot().release != 0) {
+            array.release();
+          }
+          if (schema.snapshot().release != 0) {
+            schema.release();
+          }
+        }
       }
     }
   }

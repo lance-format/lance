@@ -29,6 +29,7 @@ import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -437,6 +438,32 @@ public class FileReaderWriterTest {
       }
     }
     allocator.close();
+  }
+
+  @Test
+  void testWriteReleasesFfiOnFailure(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("write_ffi_failure.lance").toString();
+    ArrowType.Int i16 = new ArrowType.Int(16, true);
+    Field cat =
+        new Field("cat", new FieldType(true, i16, new DictionaryEncoding(7L, false, i16)), null);
+    Schema dictSchema = new Schema(Arrays.asList(Field.nullable("plain", i16), cat));
+    Schema otherSchema = new Schema(Collections.singletonList(Field.nullable("z", i16)));
+    try (RootAllocator allocator = new RootAllocator();
+        RootAllocator other = new RootAllocator();
+        LanceFileWriter writer = LanceFileWriter.open(path, allocator, null);
+        VectorSchemaRoot valid = createBatch(allocator);
+        VectorSchemaRoot dict = VectorSchemaRoot.create(dictSchema, allocator);
+        VectorSchemaRoot foreign = createBatch(other);
+        VectorSchemaRoot mismatch = VectorSchemaRoot.create(otherSchema, allocator)) {
+      writer.write(valid);
+      mismatch.allocateNew();
+      mismatch.setRowCount(1);
+      long base = allocator.getAllocatedMemory();
+      assertThrows(NullPointerException.class, () -> writer.write(dict));
+      assertThrows(IllegalArgumentException.class, () -> writer.write(foreign));
+      assertThrows(IllegalArgumentException.class, () -> writer.write(mismatch));
+      assertEquals(base, allocator.getAllocatedMemory());
+    }
   }
 
   @Test
