@@ -1566,6 +1566,9 @@ public class Dataset implements Closeable {
   /**
    * Delete rows of data by predicate.
    *
+   * <p>A predicate scan that finds no matches does not create a new version. Use {@code
+   * delete("false")} to commit a version without removing rows.
+   *
    * @param predicate the predicate to delete
    */
   public void delete(String predicate) {

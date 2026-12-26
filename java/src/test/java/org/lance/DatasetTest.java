@@ -1877,6 +1877,13 @@ public class DatasetTest {
         assertEquals(0, dataset2.countRows("id > 2"));
         assertEquals(3, dataset2.countRows("id <= 2"));
 
+        long version = dataset2.version();
+        dataset2.delete("id > 2");
+        assertEquals(version, dataset2.version());
+        assertEquals(version, dataset2.latestVersion());
+        dataset2.delete("false");
+        assertEquals(version + 1, dataset2.version());
+
         // Delete another row
         dataset2.delete("id = 1");
 
