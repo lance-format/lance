@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Dict, Literal, Union
 
 import pyarrow as pa
 
-from ..types import _rebase_reader
+from ..types import _rebase_nested_structs, _rebase_reader
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -92,6 +92,8 @@ class SqlQueryBuilder:
                 "SELECT * FROM dataset WHERE name = $name"
             ).parameters({"name": "O'Reilly"}).build()
         """
+        if isinstance(parameters, pa.RecordBatch):
+            parameters = _rebase_nested_structs(parameters)
         self._builder = self._builder.parameters(parameters)
         return self
 

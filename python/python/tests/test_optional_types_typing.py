@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-"""Type-checking regressions for ``asof``; part of the ty target.
+"""Type-checking regressions for timestamp parameters; part of the ty target.
 
 Rejected cases use ``ty: ignore``, so an overly permissive annotation fails
 too. Like ``test_fragment_typing.py``, this module does not import ``pytest``.
@@ -32,3 +32,9 @@ if TYPE_CHECKING:
         lance.dataset("memory://", asof=object())  # ty: ignore[invalid-argument-type]
         sanitize_ts(1)  # ty: ignore[invalid-argument-type]
         sanitize_ts(object())  # ty: ignore[invalid-argument-type]
+
+    def _check_delta_types(dataset: lance.LanceDataset) -> None:
+        dataset.delta(begin_date=pd.Timestamp("2026-01-01"), end_date="2026-01-02")
+        dataset.delta(begin_date=datetime(2026, 1, 1), end_date=None)
+        dataset.delta(begin_date=1)  # ty: ignore[invalid-argument-type]
+        dataset.delta(end_date=object())  # ty: ignore[invalid-argument-type]

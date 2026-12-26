@@ -88,6 +88,7 @@ def ground_truth(
     Returns
     -------
     A 2-D tensor of row IDs for the nearest non-null vectors per query.
+    L2 distances for float16 and bfloat16 inputs are ranked in float32.
     The choice and order of row IDs at equal distances are unspecified.
     If no vectors are available, the result has shape [N, 0].
     """
@@ -103,6 +104,15 @@ def ground_truth(
     if metric_type not in ("l2", "cosine"):
         raise ValueError(f"Unknown metric type: {metric_type}")
 
+    # Ranking half-precision distances can merge distinct neighbors into ties,
+    # or overflow finite squared distances to infinity.
+    float32_l2_query = (
+        query.float()
+        if metric_type == "l2"
+        and query.ndim == 2
+        and query.dtype in (torch.float16, torch.bfloat16)
+        else None
+    )
     all_ids = None
     all_dists = None
 
@@ -129,7 +139,15 @@ def ground_truth(
             batch = _to_tensor(batch)
             vectors = _to_device(batch[column], device)
             row_ids = batch["_rowid"].to(device).broadcast_to((query.shape[0], -1))
-            if metric_type == "l2":
+            if (
+                float32_l2_query is not None
+                and vectors.ndim == 2
+                and vectors.dtype == query.dtype
+            ):
+                # Only the ordering matters. cdist computes in float32 even inside
+                # autocast, unlike an explicit matrix multiply.
+                dists = torch.cdist(float32_l2_query, vectors.float())
+            elif metric_type == "l2":
                 dists = pairwise_l2(query, vectors)
             else:
                 dists = pairwise_cosine(query, vectors)
