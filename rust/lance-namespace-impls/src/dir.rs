@@ -141,7 +141,8 @@ pub(crate) fn build_column_alterations(
 pub(crate) struct TableStatus {
     /// Whether the table directory exists (has any files)
     pub(crate) exists: bool,
-    /// Whether the table has a `.lance-deregistered` marker file
+    /// Effective deregistered state: true when a `.lance-deregistered` marker
+    /// file exists and, in manifest modes, no own-path manifest row overrides it.
     pub(crate) is_deregistered: bool,
     /// Whether the table has a `.lance-reserved` marker file (declared but not written)
     pub(crate) has_reserved_file: bool,
@@ -224,6 +225,10 @@ impl TableDiscoveryMode {
 /// discovered through directory listing. Child namespaces always use the manifest. Set
 /// `dir_listing_to_manifest_migration_enabled=true` to make the manifest authoritative for
 /// root-level tables while directory listing supplies tables that have not been migrated yet.
+///
+/// A deregistered root table stays hidden and keeps its data. Creating or declaring
+/// the same name returns `TableAlreadyExists`. Register it at its own location to
+/// restore it.
 ///
 /// ## Credential Vending
 ///
