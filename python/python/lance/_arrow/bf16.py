@@ -3,6 +3,7 @@
 
 """Bfloat16 support."""
 
+import operator
 import sys
 from typing import Any, Optional, Union
 
@@ -132,7 +133,7 @@ class BFloat16Type(pa.ExtensionType):
 
 
 if _PANDAS_AVAILABLE:
-    from pandas import NA, isna
+    from pandas import NA, DataFrame, Index, Series, isna
     from pandas.api.extensions import (
         ExtensionArray,
         ExtensionDtype,
@@ -169,6 +170,8 @@ if _PANDAS_AVAILABLE:
 
     class PandasBFloat16Array(ExtensionArray):
         dtype = PandasBFloat16Type()
+        # Above other extension arrays, so that they leave comparisons to this one.
+        __pandas_priority__ = 1500
 
         def __init__(self, data):
             self.data = data
@@ -207,6 +210,98 @@ if _PANDAS_AVAILABLE:
 
         def __len__(self):
             return len(self.data)
+
+        def __eq__(self, other):
+            return self._compare(other, operator.eq)
+
+        def __ne__(self, other):
+            return self._compare(other, operator.ne)
+
+        def __lt__(self, other):
+            return self._compare(other, operator.lt)
+
+        def __le__(self, other):
+            return self._compare(other, operator.le)
+
+        def __gt__(self, other):
+            return self._compare(other, operator.gt)
+
+        def __ge__(self, other):
+            return self._compare(other, operator.ge)
+
+        def _compare(self, other, op):
+            """Compare like a float32 column with the same values, null as NaN."""
+            if isinstance(other, (Series, Index, DataFrame)):
+                return NotImplemented
+            values = Series(self._to_float32(), copy=False)
+            result = op(values, self._comparable(other)).values
+            # pandas 3 returns a read-only view, but callers may change a mask.
+            return result.copy() if isinstance(result, np.ndarray) else result
+
+        @staticmethod
+        def _comparable(other):
+            """Replace bfloat16 values, which pandas cannot compare with float32."""
+            if isinstance(other, np.ndarray) and other.ndim == 0:
+                other = other[()]
+            if isinstance(other, (pa.Array, pa.ChunkedArray)):
+                if isinstance(other.type, BFloat16Type):
+                    other = PandasBFloat16Array(other)
+            if isinstance(other, PandasBFloat16Array):
+                return other._to_float32()
+            if type(other) in (int, float):
+                # NumPy also rounds a Python number to the type of the array.
+                other = BFloat16(other)
+            if isinstance(other, BFloat16):
+                return np.float32(other.as_float())
+            if isinstance(other, (np.ndarray, np.generic)):
+                if other.dtype.name == "bfloat16":  # from ml_dtypes
+                    return other.astype(np.float32)
+                if other.dtype != object:
+                    return other
+            elif not isinstance(other, (list, tuple)):
+                return other
+            items = np.asarray(other, dtype=object)
+            if not any(isinstance(item, BFloat16) for item in items.flat):
+                return other
+            result = np.empty(items.shape, dtype=object)
+            result.flat = [
+                item.as_float()
+                if isinstance(item, BFloat16)
+                else np.nan
+                if item is None or item is NA
+                else item
+                for item in items.flat
+            ]
+            return result
+
+        def equals(self, other):
+            return (
+                isinstance(other, PandasBFloat16Array)
+                and np.array_equal(self.isna(), other.isna())
+                and np.array_equal(
+                    self._to_float32(), other._to_float32(), equal_nan=True
+                )
+            )
+
+        def _to_float32(self):
+            """The exact values, with NaN for nulls. Does not need ml_dtypes."""
+            data = self.data
+            if isinstance(data, pa.ChunkedArray):
+                data = data.combine_chunks()
+            storage = data.storage
+            if len(storage) == 0:
+                return np.empty(0, dtype=np.float32)
+            bits = np.frombuffer(
+                storage.buffers()[1],
+                dtype=np.uint16,
+                count=len(storage),
+                offset=storage.offset * 2,
+            )
+            # A bfloat16 value is the upper half of the float32 value.
+            values = (bits.astype(np.uint32) << 16).view(np.float32)
+            if data.null_count:
+                values[self.isna()] = np.nan
+            return values
 
         @property
         def nbytes(self):
