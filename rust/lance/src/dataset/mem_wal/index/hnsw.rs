@@ -2163,7 +2163,7 @@ mod tests {
             "vector",
             DistanceType::Cosine,
         )];
-        let mut memtable = MemTable::new(schema, 1, vec![0]).unwrap();
+        let mut memtable = MemTable::new(schema, 1, vec![FieldId::from(0)]).unwrap();
         memtable.set_indexes(IndexStore::from_specs(&specs, &lance_schema, 256, 8).unwrap());
         let durable = memtable.insert(batch).await.unwrap() + 1;
 

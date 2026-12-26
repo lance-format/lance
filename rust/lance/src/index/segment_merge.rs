@@ -26,6 +26,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use lance_core::FieldId;
 use lance_table::format::{IndexFile, IndexMetadata};
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,26 @@ pub const INDEX_MERGE_CONTRACT_VERSION: u32 = 1;
 /// prune-and-proceed behavior.
 pub(super) use lance_table::transaction::EXACT_SOURCE_CAS_PROPERTY;
 
+// Merge plans and results use integer field IDs across language boundaries.
+mod field_id_vec {
+    use lance_core::FieldId;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        ids: &[FieldId],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(ids.iter().map(|id| id.get()))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<FieldId>, D::Error> {
+        Vec::<i32>::deserialize(deserializer)
+            .map(|ids| ids.into_iter().map(FieldId::from).collect())
+    }
+}
+
 /// Identity of the index model every segment in one merge must share.
 ///
 /// Derived from [`IndexMetadata`] alone so planning stays one manifest read.
@@ -61,9 +82,11 @@ pub struct IndexMergeFingerprint {
     /// On-disk format version within that family.
     pub index_version: i32,
     /// Full field declaration, keyed columns first.
-    pub fields: Vec<i32>,
+    #[serde(with = "field_id_vec")]
+    pub fields: Vec<FieldId>,
     /// Suffix of [`Self::fields`] the index carries but is not keyed on.
-    pub covering_fields: Vec<i32>,
+    #[serde(with = "field_id_vec")]
+    pub covering_fields: Vec<FieldId>,
 }
 
 impl IndexMergeFingerprint {
@@ -96,7 +119,7 @@ impl IndexMergeFingerprint {
     }
 
     /// The single column the index is keyed on.
-    pub fn keyed_field(&self) -> Option<i32> {
+    pub fn keyed_field(&self) -> Option<FieldId> {
         let keyed = self.fields.len().saturating_sub(self.covering_fields.len());
         match self.fields.get(..keyed) {
             Some([only]) => Some(*only),
@@ -612,7 +635,7 @@ mod tests {
             fingerprint: IndexMergeFingerprint {
                 index_type_url: "example.VectorIndexDetails".to_owned(),
                 index_version: 3,
-                fields: vec![1],
+                fields: vec![FieldId::from(1)],
                 covering_fields: vec![],
             },
             sources: vec![],
@@ -802,9 +825,17 @@ mod tests {
         let fingerprint = IndexMergeFingerprint {
             index_type_url: "example.Details".to_owned(),
             index_version: 1,
-            fields,
-            covering_fields,
+            fields: fields.iter().copied().map(FieldId::from).collect(),
+            covering_fields: covering_fields.iter().copied().map(FieldId::from).collect(),
         };
-        assert_eq!(fingerprint.keyed_field(), expected);
+        assert_eq!(fingerprint.keyed_field(), expected.map(FieldId::from));
+
+        let json = serde_json::to_value(&fingerprint).unwrap();
+        assert_eq!(json["fields"], serde_json::json!(fields));
+        assert_eq!(json["covering_fields"], serde_json::json!(covering_fields));
+        assert_eq!(
+            serde_json::from_value::<IndexMergeFingerprint>(json).unwrap(),
+            fingerprint
+        );
     }
 }

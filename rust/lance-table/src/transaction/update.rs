@@ -357,7 +357,7 @@ mod tests {
             fragment_count: 5,
             max_fragment_id: Some(4),
             next_row_id: 50,
-            field_high_water: 1,
+            field_high_water: FieldId::from(1),
             uses_stable_row_ids,
             uses_tagged_frag_reuse: false,
             clustering: &[],
@@ -371,7 +371,7 @@ mod tests {
         removed_fragment_ids: Vec<u64>,
         updated_fragments: Vec<Fragment>,
         new_fragments: Vec<Fragment>,
-        fields_modified: Vec<u32>,
+        fields_modified: Vec<FieldId>,
         update_mode: Option<crate::transaction::UpdateMode>,
         updated_fragment_offsets: Option<UpdatedFragmentOffsets>,
     ) -> Transaction {
@@ -384,7 +384,7 @@ mod tests {
                 fields_modified,
                 mem_wal_dir_id: None,
                 compacted_sstables: Vec::new(),
-                fields_for_preserving_frag_bitmap: vec![1],
+                fields_for_preserving_frag_bitmap: vec![FieldId::from(1)],
                 update_mode,
                 inserted_rows_filter: None,
                 updated_fragment_offsets,
@@ -416,8 +416,12 @@ mod tests {
 
         let mut staged = Fragment::new(2).with_physical_rows(3);
         staged.files = vec![
-            DataFile::new_legacy_from_fields("live.lance", vec![0, 1], None),
-            DataFile::new_legacy_from_fields("dropped.lance", vec![99], None),
+            DataFile::new_legacy_from_fields(
+                "live.lance",
+                vec![FieldId::from(0), FieldId::from(1)],
+                None,
+            ),
+            DataFile::new_legacy_from_fields("dropped.lance", vec![FieldId::from(99)], None),
         ];
         staged.row_id_meta = committed.row_id_meta.clone();
         staged.metadata = HashMap::from([("owner".into(), "stale".into())]);
@@ -430,7 +434,7 @@ mod tests {
             vec![],
             vec![staged],
             vec![],
-            vec![1],
+            vec![FieldId::from(1)],
             Some(RewriteColumns),
             Some(offsets),
         );
@@ -487,10 +491,10 @@ mod tests {
         ));
 
         let mut id_idx = sample_index_metadata("id_btree");
-        id_idx.fields = vec![0];
+        id_idx.fields = vec![FieldId::from(0)];
         id_idx.fragment_bitmap = Some(RoaringBitmap::from_iter([1]));
         let mut id_idx_seg2 = sample_index_metadata("id_btree");
-        id_idx_seg2.fields = vec![0];
+        id_idx_seg2.fields = vec![FieldId::from(0)];
         id_idx_seg2.fragment_bitmap = Some(RoaringBitmap::from_iter([2]));
 
         let txn = update_txn(
@@ -561,7 +565,7 @@ mod tests {
 
         // 1. Pre-reserved non-zero ID covered by an index bitmap but absent from parent fails.
         let mut idx = sample_index_metadata("id_idx");
-        idx.fields = vec![0];
+        idx.fields = vec![FieldId::from(0)];
         idx.fragment_bitmap = Some(RoaringBitmap::from_iter([9]));
         let claim_txn = update_txn(
             parent.version,
@@ -638,7 +642,7 @@ mod tests {
             vec![1],
             vec![replaced0],
             vec![],
-            vec![0],
+            vec![FieldId::from(0)],
             Some(RewriteColumns),
             None,
         );

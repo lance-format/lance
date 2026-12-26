@@ -22,7 +22,7 @@ fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
     manifest.next_row_id = 500;
     manifest.clustering = vec![crate::format::ClusteringDefinition {
         id: 7,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     }];
@@ -37,7 +37,8 @@ fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
         ));
     }
 
-    let projected_file = DataFile::new_legacy_from_fields("projected.lance", vec![FieldId::from(0)], Some(3));
+    let projected_file =
+        DataFile::new_legacy_from_fields("projected.lance", vec![FieldId::from(0)], Some(3));
     let current_row_id_meta = Some(RowIdMeta::Inline(
         write_row_ids(&RowIdSequence::from(100u64..142)).into(),
     ));
@@ -105,7 +106,11 @@ fn test_delete_build_manifest_applies_deletion_to_current_fragment() {
         (&current_row_id_meta, &current_metadata)
     );
     assert_eq!(
-        (next.max_field_id().get(), next.max_fragment_id, next.next_row_id),
+        (
+            next.max_field_id().get(),
+            next.max_fragment_id,
+            next.next_row_id
+        ),
         (0, Some(4), 500)
     );
     assert_eq!(created_at_versions(&next, 2), vec![1; 42]);
@@ -168,7 +173,7 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
         let mut f = Fragment::new(id).with_physical_rows(4);
         f.add_file(
             format!("f{id}.lance"),
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             NonZero::new(1024),
@@ -176,7 +181,7 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
         if tombstone {
             f.add_file(
                 format!("dead{id}.lance"),
-                vec![-2],
+                vec![FieldId::TOMBSTONE],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 NonZero::new(64),
@@ -201,10 +206,10 @@ async fn test_delete_build_manifest_reuse_encoded_fragments_flags_and_multi_segm
     assert_eq!(cached_fragment_ids(&base), vec![0, 1, 2, 3]);
 
     let mut seg_a = sample_index_metadata("id_multi");
-    seg_a.fields = vec![0];
+    seg_a.fields = vec![FieldId::from(0)];
     seg_a.fragment_bitmap = Some(RoaringBitmap::from_iter([3]));
     let mut seg_b = sample_index_metadata("id_multi");
-    seg_b.fields = vec![0];
+    seg_b.fields = vec![FieldId::from(0)];
     seg_b.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, 2]));
 
     let mut updated1 = Fragment::new(1);

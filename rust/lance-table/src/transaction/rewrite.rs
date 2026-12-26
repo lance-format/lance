@@ -307,7 +307,7 @@ mod tests {
     use crate::transaction::{RewrittenIndex, TaggedRewriteAssembly};
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_arrow::BLOB_META_KEY;
-    use lance_core::datatypes::Schema;
+    use lance_core::datatypes::{FieldId, Schema};
     use lance_file::version::ConcreteFileVersion;
     use rstest::rstest;
     use std::collections::HashMap;
@@ -334,7 +334,7 @@ mod tests {
             fragment_count: 10,
             max_fragment_id: Some(19),
             next_row_id: 100,
-            field_high_water: schema.max_field_id().unwrap_or(-1),
+            field_high_water: schema.max_field_id().unwrap_or(FieldId::UNASSIGNED),
             uses_stable_row_ids,
             uses_tagged_frag_reuse: false,
             clustering,
@@ -353,7 +353,7 @@ mod tests {
         let mut frag = Fragment::new(id).with_physical_rows(len);
         frag.add_file(
             format!("f_{id}.lance"),
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             None,
@@ -376,7 +376,7 @@ mod tests {
 
     fn btree(name: &str, ver: i32, bitmap: &[u32]) -> IndexMetadata {
         let mut idx = sample_index_metadata(name);
-        idx.fields = vec![0];
+        idx.fields = vec![FieldId::from(0)];
         idx.dataset_version = 2;
         idx.index_version = ver;
         idx.fragment_bitmap = Some(RoaringBitmap::from_iter(bitmap.iter().copied()));
@@ -616,7 +616,7 @@ mod tests {
         let fmt = DataStorageFormat::new(ConcreteFileVersion::V2_0);
         let clustering = vec![ClusteringDefinition {
             id: 3,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];
@@ -631,7 +631,7 @@ mod tests {
 
         let row_id_idx = btree("row_id_idx", 0, &[0, 1, 2]);
         let mut overlay_stale = btree("overlay_stale", 0, &[0, 1, 2]);
-        overlay_stale.fields = vec![1];
+        overlay_stale.fields = vec![FieldId::from(1)];
         let mut plugin = btree("plugin", 0, &[0, 1, 2]);
         plugin.index_details = Some(Arc::new(prost_types::Any {
             type_url: "type.googleapis.com/example.Custom".into(),
@@ -776,7 +776,7 @@ mod tests {
         let fmt = DataStorageFormat::new(ConcreteFileVersion::V2_0);
         let clustering = vec![ClusteringDefinition {
             id: 2,
-            columns: vec![0],
+            columns: vec![FieldId::from(0)],
             provider: "org.example.cluster".into(),
             version: 1,
         }];
@@ -836,7 +836,7 @@ mod tests {
         assert!(ok_empty.fragments.added.is_empty());
 
         let mut parent = header(&schema, &fmt, &clustering, true);
-        parent.field_high_water = 10;
+        parent.field_high_water = FieldId::from(10);
         parent.range_segments_enabled = true;
         let mut gapped = RowIdSequence::from(0u64..10);
         gapped.extend(RowIdSequence::from(1_000_000u64..1_000_010));
@@ -844,7 +844,7 @@ mod tests {
         let mut frag = Fragment::new(25).with_physical_rows(20);
         frag.files = vec![DataFile::new(
             "blob22.lance",
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_2,
             None,
@@ -895,7 +895,7 @@ mod tests {
         bad_carrier.row_id_meta = Some(RowIdMeta::Column);
         bad_carrier.files = vec![DataFile::new(
             "no_carrier.lance",
-            vec![0],
+            vec![FieldId::from(0)],
             vec![0],
             ConcreteFileVersion::V2_0,
             None,

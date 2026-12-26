@@ -2528,9 +2528,9 @@ async fn test_project_packed_struct_with_unknown_id_after_historical_unpacked_st
     let mut schema = metadata.file_schema.project(&["p.b"]).unwrap();
     // Keep the physical column of `p` but give the projected parent an id the
     // file does not have.
-    let unknown_id = schema.max_field_id().unwrap() + 100;
-    let column = mapping[&(schema.fields[0].id as u32)];
-    mapping.insert(unknown_id as u32, column);
+    let unknown_id = FieldId::from(schema.max_field_id().unwrap().get() + 100);
+    let column = mapping[&schema.fields[0].id];
+    mapping.insert(unknown_id, column);
     schema.fields[0].id = unknown_id;
     let projection =
         versions::reader_projection_from_field_ids(version, &schema, &mapping).unwrap();
@@ -2661,7 +2661,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
     .unwrap();
     let projection = if case == "new_ids_reversed" {
         let mut schema = reader.schema().as_ref().clone();
-        schema.try_reassign_field_ids(Some(100)).unwrap();
+        schema
+            .try_reassign_field_ids(Some(FieldId::from(100)))
+            .unwrap();
         versions::reader_projection_from_column_names(version, &schema, &["s.b", "s.a"]).unwrap()
     } else if case == "reassigned_only_b" || case == "reassigned_reversed" {
         let columns: &[&str] = if case == "reassigned_only_b" {
@@ -2699,9 +2701,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
         let variant = match variant.strip_prefix("_new_parent_id") {
             Some(variant) => {
                 let parent = &mut schema.fields[0];
-                parent.id = 100;
+                parent.id = FieldId::from(100);
                 for child in &mut parent.children {
-                    child.parent_id = 100;
+                    child.parent_id = parent.id;
                 }
                 variant
             }
@@ -2716,7 +2718,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
         versions::reader_projection_from_column_names(version, &schema, columns).unwrap()
     } else if case == "shifted_ids_only_a" {
         let mut schema = reader.schema().as_ref().clone();
-        schema.try_reassign_field_ids(Some(0)).unwrap();
+        schema
+            .try_reassign_field_ids(Some(FieldId::from(0)))
+            .unwrap();
         versions::reader_projection_from_column_names(version, &schema, &["s.a"]).unwrap()
     } else {
         let mut projection =
@@ -2724,9 +2728,9 @@ async fn test_project_packed_struct_after_swapping_child_names(
                 .unwrap();
         let parent = &mut Arc::make_mut(&mut projection.schema).fields[0];
         if case == "swapped_new_parent_id" {
-            parent.id = 100;
+            parent.id = FieldId::from(100);
             for child in &mut parent.children {
-                child.parent_id = 100;
+                child.parent_id = parent.id;
             }
         }
         let fields = &mut parent.children;

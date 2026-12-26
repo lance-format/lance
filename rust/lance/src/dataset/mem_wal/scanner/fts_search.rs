@@ -6714,7 +6714,7 @@ mod tests {
         let base = Arc::new(write_indexed(uri, batch([1, 2]), &[(column, &cs)]).await);
         let batch_store = Arc::new(BatchStore::with_capacity(16));
         let mut indexes = IndexStore::new();
-        indexes.enable_pk_index(&[("id".into(), 0)]);
+        indexes.enable_pk_index(&[("id".into(), FieldId::from(0))]);
         if maintained {
             let old = InvertedIndexParams::default().lower_case(true);
             indexes
