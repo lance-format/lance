@@ -1884,16 +1884,386 @@ def test_saved_nearest_shards(tmp_path):
             "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
         }
     )
-    lance.write_dataset(data, tmp_path)
+    lance.write_dataset(data, tmp_path, max_rows_per_file=5)
     query = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 5}
     view = lance.dataset(tmp_path, default_scan_options={"nearest": query})
-    ranks = []
-    for rank in range(2):
-        sampler = ShardedBatchSampler(rank, 2)
-        ranks.append(
-            [b["id"].to_pylist() for b in sampler(view, columns=["id"], batch_size=2)]
+    expected = view.to_table(columns=["id"])
+    assert expected.column_names == ["id", "_distance"]
+
+    rank_batches = [
+        list(ShardedBatchSampler(rank, 2)(view, columns=["id"], batch_size=2))
+        for rank in range(2)
+    ]
+    assert [[b["id"].to_pylist() for b in batches] for batches in rank_batches] == [
+        [[19, 18], [15]],
+        [[17, 16]],
+    ]
+    # Interleaving rank batches reproduces the exact search table including _distance.
+    interleaved = [rank_batches[0][0], rank_batches[1][0], rank_batches[0][1]]
+    assert pa.Table.from_batches(interleaved).equals(expected)
+
+    # Full default projection matches view.to_table() across ranks.
+    full_expected = view.to_table()
+    full_batches = [
+        b for rank in range(2) for b in ShardedBatchSampler(rank, 2)(view, batch_size=2)
+    ]
+    assert (
+        pa.Table.from_batches(full_batches)
+        .sort_by("_distance")
+        .equals(full_expected.sort_by("_distance"))
+    )
+
+    # Randomized and even_batches=False sharding preserve search columns and counts.
+    rand_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2, randomize=True, seed=7)(
+            view, columns=["id"], batch_size=2
         )
-    assert ranks == [[[19, 18], [15]], [[17, 16]]]
+    ]
+    assert (
+        pa.Table.from_batches(rand_batches)
+        .sort_by("_distance")
+        .equals(expected.sort_by("_distance"))
+    )
+    even_ranks = [
+        list(
+            ShardedBatchSampler(rank, 2, even_batches=False)(
+                view, columns=["id"], batch_size=2
+            )
+        )
+        for rank in range(2)
+    ]
+    assert [len(batches) for batches in even_ranks] == [1, 1]
+    assert pa.Table.from_batches(even_ranks[0] + even_ranks[1]).equals(
+        expected.slice(0, 4)
+    )
+
+    # Multi-query nearest preserves query_index alongside _distance.
+    multi_query = {
+        "column": "vec",
+        "q": np.array([[0, 1], [38, 39]], dtype="float32"),
+        "k": 3,
+    }
+    multi_view = lance.dataset(tmp_path, default_scan_options={"nearest": multi_query})
+    multi_expected = multi_view.to_table(columns=["id"])
+    assert multi_expected.column_names == ["query_index", "id", "_distance"]
+    multi_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(multi_view, columns=["id"], batch_size=2)
+    ]
+    assert (
+        pa.Table.from_batches(multi_batches)
+        .sort_by([("query_index", "ascending"), ("_distance", "ascending")])
+        .equals(
+            multi_expected.sort_by(
+                [("query_index", "ascending"), ("_distance", "ascending")]
+            )
+        )
+    )
+
+    # Empty search results yield no batches on any rank.
+    empty_view = lance.dataset(
+        tmp_path, default_scan_options={"nearest": query, "filter": "id < 0"}
+    )
+    assert [
+        list(ShardedBatchSampler(rank, 2)(empty_view, columns=["id"], batch_size=2))
+        for rank in range(2)
+    ] == [[], []]
+
+
+def test_saved_nearest_explicit_and_saved_distance_projection(tmp_path):
+    data = pa.table(
+        {
+            "id": range(20),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=5)
+    query = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 5}
+    view = lance.dataset(tmp_path, default_scan_options={"nearest": query})
+
+    # Explicit _distance projection on a saved nearest view.
+    explicit_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            view, columns=["id", "_distance"], batch_size=2
+        )
+    ]
+    assert (
+        pa.Table.from_batches(explicit_batches)
+        .sort_by("_distance")
+        .equals(view.to_table(columns=["id", "_distance"]).sort_by("_distance"))
+    )
+
+    saved_cols_view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "nearest": query,
+            "columns": ["id", "_distance"],
+            "with_row_id": True,
+            "with_row_address": True,
+        },
+    )
+    saved_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(saved_cols_view, batch_size=2)
+    ]
+    assert (
+        pa.Table.from_batches(saved_batches)
+        .sort_by("_distance")
+        .equals(saved_cols_view.to_table().sort_by("_distance"))
+    )
+
+    # Explicit with_row_id=False overrides saved with_row_id while keeping _rowaddr.
+    no_rid_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            saved_cols_view, batch_size=2, with_row_id=False
+        )
+    ]
+    assert (
+        pa.Table.from_batches(no_rid_batches)
+        .sort_by("_distance")
+        .equals(saved_cols_view.to_table(with_row_id=False).sort_by("_distance"))
+    )
+
+    # Explicit computed/empty columns replace saved columns without mutating view.
+    expr_cols = {"x": "id * 2", "d": "_distance"}
+    expr_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            saved_cols_view, columns=expr_cols, batch_size=2
+        )
+    ]
+    expr_expected = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "nearest": query,
+            "with_row_id": True,
+            "with_row_address": True,
+        },
+    ).to_table(columns=expr_cols)
+    assert (
+        pa.Table.from_batches(expr_batches)
+        .sort_by("_distance")
+        .equals(expr_expected.sort_by("_distance"))
+    )
+    empty_cols_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(saved_cols_view, columns=[], batch_size=2)
+    ]
+    assert (
+        pa.Table.from_batches(empty_cols_batches)
+        .sort_by("_distance")
+        .equals(saved_cols_view.to_table(columns=[]).sort_by("_distance"))
+    )
+    assert saved_cols_view._default_scan_options["columns"] == ["id", "_distance"]
+
+
+@pytest.mark.parametrize("search_key", ["full_text_query", "full_text_search"])
+def test_saved_full_text_search_shards(tmp_path, search_key):
+    data = pa.table(
+        {
+            "id": range(20),
+            "text": [
+                f"{'cat ' * (1 + i // 3)}{'dog ' * (7 - i // 3)}"
+                if i % 3 == 0
+                else "dog"
+                for i in range(20)
+            ],
+        }
+    )
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=5)
+    ds.create_scalar_index("text", "INVERTED")
+
+    query = {"query": "cat", "columns": ["text"]}
+    view = lance.dataset(tmp_path, default_scan_options={search_key: query})
+    expected = view.to_table(columns=["id"])
+    assert expected.column_names == ["id", "_score"]
+
+    rank_batches = [
+        list(ShardedBatchSampler(rank, 2)(view, columns=["id"], batch_size=2))
+        for rank in range(2)
+    ]
+    # Rank 0 takes batches 0, 2 (4 rows); rank 1 takes batches 1, 3 (3 rows).
+    assert [sum(b.num_rows for b in batches) for batches in rank_batches] == [4, 3]
+    actual = pa.Table.from_batches(
+        [b for batches in rank_batches for b in batches]
+    ).sort_by("id")
+    assert actual.equals(expected.sort_by("id"))
+
+    # Explicit and saved _score projections both succeed and match view.to_table.
+    explicit_actual = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            view, columns=["id", "_score"], batch_size=2
+        )
+    ).sort_by("id")
+    assert explicit_actual.equals(view.to_table(columns=["id", "_score"]).sort_by("id"))
+
+    saved_score_view = lance.dataset(
+        tmp_path,
+        default_scan_options={search_key: query, "columns": ["id", "_score"]},
+    )
+    saved_actual = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(saved_score_view, batch_size=2)
+    ).sort_by("id")
+    assert saved_actual.equals(saved_score_view.to_table().sort_by("id"))
+
+    # Empty full-text search results yield no batches on any rank.
+    empty_view = lance.dataset(
+        tmp_path,
+        default_scan_options={search_key: {"query": "zebra", "columns": ["text"]}},
+    )
+    assert [
+        list(ShardedBatchSampler(rank, 2)(empty_view, columns=["id"], batch_size=2))
+        for rank in range(2)
+    ] == [[], []]
+
+
+def test_saved_nearest_edge_cases(tmp_path):
+    data = pa.table(
+        {
+            "id": range(8),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(16, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    query = {"column": "vec", "q": np.array([14, 15], dtype="float32"), "k": 5}
+
+    # Zero-column projection with scoring autoprojection disabled clamps tail slice.
+    empty_view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "nearest": query,
+            "disable_scoring_autoprojection": True,
+        },
+    )
+    empty_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(empty_view, columns=[], batch_size=2)
+    ]
+    assert sum(b.num_rows for b in empty_batches) == 5
+
+    # Tuple columns normalize to a list without raising TypeError.
+    view = lance.dataset(tmp_path, default_scan_options={"nearest": query})
+    tuple_actual = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(view, columns=("id",), batch_size=2)
+    ).sort_by("id")
+    assert tuple_actual.equals(view.to_table(columns=["id"]).sort_by("id"))
+
+    # Saved include_deleted_rows=True is overridden to False as before.
+    del_view = lance.dataset(
+        tmp_path,
+        default_scan_options={"nearest": query, "include_deleted_rows": True},
+    )
+    del_actual = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(del_view, columns=["id"], batch_size=2)
+    ).sort_by("id")
+    assert del_actual.equals(view.to_table(columns=["id"]).sort_by("id"))
+
+    # Plain subclass with saved list columns and explicit dict override works
+    # without mutating the caller's _default_scan_options.
+    class PlainDataset(lance.LanceDataset):
+        pass
+
+    plain_saved = {"nearest": query, "columns": ["id"]}
+    plain_sub = PlainDataset(tmp_path, default_scan_options=dict(plain_saved))
+    dict_actual = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            plain_sub, columns={"x": "id * 2"}, batch_size=2
+        )
+    ).sort_by("x")
+    assert dict_actual.equals(view.to_table(columns={"x": "id * 2"}).sort_by("x"))
+    assert plain_sub._default_scan_options == plain_saved
+
+    # Narrow to_table subclass signature matches the existing sampler contract.
+    class NarrowToTableDataset(lance.LanceDataset):
+        def to_table(self, columns, offset, limit, batch_size):
+            return super().to_table(
+                columns, offset=offset, limit=limit, batch_size=batch_size
+            )
+
+    narrow_sub = NarrowToTableDataset(tmp_path, default_scan_options={"nearest": query})
+    narrow_actual = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(narrow_sub, columns=["id"], batch_size=2)
+    ).sort_by("id")
+    assert narrow_actual.equals(view.to_table(columns=["id"]).sort_by("id"))
+
+    # Integer with_row_id / with_row_address flags normalize to bool without
+    # mutating caller _default_scan_options.
+    for flag in (0, 1):
+        explicit_flag = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(
+                view, columns=["id"], batch_size=2, with_row_id=flag
+            )
+        ).sort_by("id")
+        assert explicit_flag.equals(
+            view.to_table(columns=["id"], with_row_id=bool(flag)).sort_by("id")
+        )
+
+        saved_opts = {
+            "nearest": query,
+            "with_row_id": flag,
+            "with_row_address": flag,
+        }
+        saved_flag_view = lance.dataset(tmp_path, default_scan_options=dict(saved_opts))
+        saved_flag_actual = pa.Table.from_batches(
+            b
+            for rank in range(2)
+            for b in ShardedBatchSampler(rank, 2)(
+                saved_flag_view, columns=["id"], batch_size=2
+            )
+        ).sort_by("id")
+        ref_opts = {
+            "nearest": query,
+            "with_row_id": bool(flag),
+            "with_row_address": bool(flag),
+        }
+        ref_view = lance.dataset(tmp_path, default_scan_options=ref_opts)
+        assert saved_flag_actual.equals(ref_view.to_table(columns=["id"]).sort_by("id"))
+        assert saved_flag_view._default_scan_options == saved_opts
+
+    # Duplicate explicit and saved column names collapse to one column.
+    dup_explicit = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(view, columns=["id", "id"], batch_size=2)
+    ).sort_by("id")
+    assert dup_explicit.column_names == ["id", "_distance"]
+    assert dup_explicit.num_rows == 5
+
+    dup_saved_opts = {"nearest": query, "columns": ["id", "id"]}
+    dup_saved_view = lance.dataset(tmp_path, default_scan_options=dict(dup_saved_opts))
+    dup_saved = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(dup_saved_view, batch_size=2)
+    ).sort_by("id")
+    assert dup_saved.column_names == ["id", "_distance"]
+    assert dup_saved.num_rows == 5
+    assert dup_saved_view._default_scan_options == dup_saved_opts
 
 
 @pytest.mark.parametrize("randomize", [False, True])

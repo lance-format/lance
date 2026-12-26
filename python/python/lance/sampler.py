@@ -456,6 +456,20 @@ def _take_columns(
     return [*columns, *extras]
 
 
+_SAVED_SEARCH_OPTIONS = (
+    "nearest",
+    "minhash_search",
+    "full_text_query",
+    "full_text_search",
+)
+
+
+def _has_saved_search(dataset: lance.LanceDataset) -> bool:
+    """Whether the default scan options include a search query."""
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    return any(defaults.get(key) is not None for key in _SAVED_SEARCH_OPTIONS)
+
+
 def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     """Whether the default scan options select a subset of the dataset's rows."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}
@@ -469,10 +483,7 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
             "offset",
             "row_addr_allowlist",
             "row_addr_blocklist",
-            "nearest",
-            "minhash_search",
-            "full_text_query",
-            "full_text_search",
+            *_SAVED_SEARCH_OPTIONS,
         )
     )
 
@@ -802,10 +813,7 @@ class FragmentSampler(Sampler):
 _WHOLE_SCAN_OPTIONS = (
     "limit",
     "offset",
-    "nearest",
-    "minhash_search",
-    "full_text_query",
-    "full_text_search",
+    *_SAVED_SEARCH_OPTIONS,
 )
 
 
@@ -946,8 +954,11 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     bounded shuffle buffer. Each row stays on the same rank across epochs.
 
     If the dataset's ``default_scan_options`` select a subset of the rows and no
-    filter is passed, the batches cover that subset. Each rank then stores the
-    row IDs of the subset in memory.
+    filter is passed, the batches cover that subset. For saved search queries,
+    each rank materializes the search results in memory so search-computed
+    columns such as ``_distance``, ``_score``, and ``query_index`` are
+    preserved; for other saved selections, each rank stores the row IDs of the
+    subset in memory.
 
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
@@ -1176,6 +1187,55 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             random.Random(self._seed + self._epoch).shuffle(starts)
         return starts
 
+    def _sample_saved_search(
+        self,
+        dataset: lance.LanceDataset,
+        batch_size: int,
+        columns: Optional[Union[List[str], Dict[str, str]]],
+        batch_readahead: int,
+        with_row_id: Optional[bool],
+    ) -> Generator[pa.RecordBatch, None, None]:
+        # Re-materializing search rows via take_row_ids drops search-computed
+        # columns (_distance, _score, query_index) and fails when they are
+        # projected, so execute the saved search scan once and slice it.
+        if isinstance(columns, (list, tuple)):
+            columns = list(dict.fromkeys(columns))
+        if with_row_id is not None:
+            with_row_id = bool(with_row_id)
+        snapshot = copy.copy(dataset)
+        defaults = getattr(snapshot, "_default_scan_options", None) or {}
+        if snapshot is not dataset and defaults:
+            updated_defaults = dict(defaults)
+            changed = False
+            if columns is not None and updated_defaults.get("columns") is not None:
+                del updated_defaults["columns"]
+                changed = True
+            elif columns is None and isinstance(
+                updated_defaults.get("columns"), (list, tuple)
+            ):
+                saved_cols = list(dict.fromkeys(updated_defaults["columns"]))
+                if saved_cols != updated_defaults["columns"]:
+                    updated_defaults["columns"] = saved_cols
+                    changed = True
+            for flag in ("with_row_id", "with_row_address"):
+                val = updated_defaults.get(flag)
+                if val is not None and not isinstance(val, bool):
+                    updated_defaults[flag] = bool(val)
+                    changed = True
+            if changed:
+                snapshot._default_scan_options = updated_defaults
+        table = snapshot.to_table(
+            columns=columns,
+            batch_size=batch_size,
+            scan_in_order=True,
+            batch_readahead=batch_readahead,
+            include_deleted_rows=False,
+            **({} if with_row_id is None else {"with_row_id": with_row_id}),
+        )
+        for start in self._batch_starts(table.num_rows, batch_size):
+            length = min(batch_size, table.num_rows - start)
+            yield from table.slice(start, length).combine_chunks().to_batches()
+
     def _sample_saved_selection(
         self,
         dataset: lance.LanceDataset,
@@ -1245,6 +1305,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
                 dataset, batch_size, columns, batch_readahead, filter, with_row_id
+            )
+        if filter is None and _has_saved_search(dataset):
+            return self._sample_saved_search(
+                dataset, batch_size, columns, batch_readahead, with_row_id
             )
 
         columns = _take_columns(dataset, columns, with_row_id)
