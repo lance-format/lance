@@ -9,7 +9,7 @@
 //! This encoding can be transparent or opaque.  In order to be transparent we must use transparent
 //! compression on all children.  Then we can zip together the compressed children.
 
-use std::{convert::TryInto, sync::Arc};
+use std::{borrow::Cow, convert::TryInto, sync::Arc};
 
 use arrow_array::types::UInt64Type;
 use arrow_buffer::{BooleanBuffer, bit_util};
@@ -25,8 +25,8 @@ use crate::{
         VariablePerValueDecompressor,
     },
     data::{
-        AllNullDataBlock, BlockInfo, DataBlock, DataBlockBuilder, FixedWidthDataBlock,
-        StructDataBlock, VariableWidthBlock,
+        AllNullDataBlock, BlockInfo, DataBlock, FixedWidthDataBlock, StructDataBlock,
+        VariableWidthBlock,
     },
     encodings::logical::primitive::{
         fullzip::{PerValueCompressor, PerValueDataBlock},
@@ -336,55 +336,89 @@ impl MiniBlockDecompressor for PackedStructFixedWidthMiniBlockDecompressor {
 }
 
 #[derive(Debug)]
-struct FixedPackedFieldData {
-    block: FixedWidthDataBlock,
-}
-
-impl FixedPackedFieldData {
-    fn append_row_bytes(&self, row_idx: usize, output: &mut Vec<u8>) -> Result<()> {
-        let bits_per_value = self.block.bits_per_value;
-        if !bits_per_value.is_multiple_of(8) {
-            return Err(Error::invalid_input(
-                "Packed struct encoding requires byte-aligned fixed-width children",
-            ));
-        }
-        let bytes_per_value = (bits_per_value / 8) as usize;
-        let start = row_idx
-            .checked_mul(bytes_per_value)
-            .ok_or_else(|| Error::invalid_input("Packed struct row size overflow"))?;
-        let end = start.checked_add(bytes_per_value).ok_or_else(|| {
-            Error::invalid_input(format!(
-                "Packed struct fixed child range overflow: row_idx={row_idx}, \
-                 bytes_per_value={bytes_per_value}"
-            ))
-        })?;
-        let data = self.block.data.as_ref();
-        if end > data.len() {
-            return Err(Error::invalid_input(
-                "Packed struct fixed child out of bounds",
-            ));
-        }
-        output.extend_from_slice(&data[start..end]);
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
 enum VariablePackedFieldData {
     ZeroWidth,
-    Fixed(FixedPackedFieldData),
+    Fixed(FixedWidthDataBlock),
     Variable {
         block: VariableWidthBlock,
         bits_per_length: u64,
     },
 }
 
-impl VariablePackedFieldData {
-    fn append_row_bytes(&self, row_idx: usize, output: &mut Vec<u8>) -> Result<()> {
-        match self {
-            Self::ZeroWidth => Ok(()),
-            Self::Fixed(fixed_data) => fixed_data.append_row_bytes(row_idx, output),
-            Self::Variable {
+enum PreparedVariableField<'a> {
+    Fixed {
+        data: &'a [u8],
+        width: usize,
+    },
+    Var32 {
+        data: &'a [u8],
+        offsets: Cow<'a, [u32]>,
+    },
+    Var64 {
+        data: &'a [u8],
+        offsets: Cow<'a, [u64]>,
+    },
+}
+
+trait RowOffsetOut: arrow_buffer::ArrowNativeType + Copy {
+    fn from_usize_unchecked(offset: usize) -> Self;
+}
+
+impl RowOffsetOut for u32 {
+    #[inline(always)]
+    fn from_usize_unchecked(offset: usize) -> Self {
+        offset as Self
+    }
+}
+
+impl RowOffsetOut for u64 {
+    #[inline(always)]
+    fn from_usize_unchecked(offset: usize) -> Self {
+        offset as Self
+    }
+}
+
+fn prepare_variable_packed_fields<'a>(
+    num_values: usize,
+    field_data: &'a [VariablePackedFieldData],
+) -> Result<(Vec<PreparedVariableField<'a>>, usize)> {
+    let expected_offsets = num_values
+        .checked_add(1)
+        .ok_or_else(|| Error::invalid_input("Packed struct row count overflow"))?;
+    let mut prepared = Vec::with_capacity(field_data.len());
+    let mut total_bytes = 0usize;
+
+    for field in field_data {
+        match field {
+            VariablePackedFieldData::ZeroWidth => {}
+            VariablePackedFieldData::Fixed(block) => {
+                if !block.bits_per_value.is_multiple_of(8) {
+                    return Err(Error::invalid_input(
+                        "Packed struct encoding requires byte-aligned fixed-width children",
+                    ));
+                }
+                let width = usize::try_from(block.bits_per_value / 8)
+                    .map_err(|_| Error::invalid_input("Packed struct row size overflow"))?;
+                let field_bytes = num_values
+                    .checked_mul(width)
+                    .ok_or_else(|| Error::invalid_input("Packed struct row size overflow"))?;
+                let data = block.data.as_ref();
+                if field_bytes > data.len() {
+                    return Err(Error::invalid_input(
+                        "Packed struct fixed child out of bounds",
+                    ));
+                }
+                total_bytes = total_bytes
+                    .checked_add(field_bytes)
+                    .ok_or_else(|| Error::invalid_input("Packed struct row data size overflow"))?;
+                if width > 0 {
+                    prepared.push(PreparedVariableField::Fixed {
+                        data: &data[..field_bytes],
+                        width,
+                    });
+                }
+            }
+            VariablePackedFieldData::Variable {
                 block,
                 bits_per_length,
             } => {
@@ -393,58 +427,190 @@ impl VariablePackedFieldData {
                         "Packed struct variable children must have byte-aligned length prefixes",
                     ));
                 }
-                let prefix_bytes = (*bits_per_length / 8) as usize;
+                let prefix_bytes = usize::try_from(*bits_per_length / 8).map_err(|_| {
+                    Error::invalid_input(
+                        "Packed struct variable children must use 32 or 64-bit length prefixes",
+                    )
+                })?;
                 if !(prefix_bytes == 4 || prefix_bytes == 8) {
                     return Err(Error::invalid_input(
                         "Packed struct variable children must use 32 or 64-bit length prefixes",
                     ));
                 }
+                let data = block.data.as_ref();
                 match block.bits_per_offset {
                     32 => {
-                        let offsets = block.offsets.borrow_to_typed_slice::<u32>();
-                        let start = offsets[row_idx] as usize;
-                        let end = offsets[row_idx + 1] as usize;
-                        if end > block.data.len() {
-                            return Err(Error::invalid_input(
-                                "Packed struct variable child offsets out of bounds",
-                            ));
-                        }
-                        let len = (end - start) as u32;
                         if prefix_bytes != std::mem::size_of::<u32>() {
                             return Err(Error::invalid_input(
                                 "Packed struct variable child length prefix mismatch",
                             ));
                         }
-                        output.extend_from_slice(&len.to_le_bytes());
-                        output.extend_from_slice(&block.data[start..end]);
-                        Ok(())
-                    }
-                    64 => {
-                        let offsets = block.offsets.borrow_to_typed_slice::<u64>();
-                        let start = offsets[row_idx] as usize;
-                        let end = offsets[row_idx + 1] as usize;
-                        if end > block.data.len() {
+                        let min_offset_bytes = expected_offsets
+                            .checked_mul(std::mem::size_of::<u32>())
+                            .ok_or_else(|| {
+                                Error::invalid_input(
+                                    "Packed struct variable child offsets out of bounds",
+                                )
+                            })?;
+                        if block.offsets.len() < min_offset_bytes
+                            || !block
+                                .offsets
+                                .len()
+                                .is_multiple_of(std::mem::size_of::<u32>())
+                        {
                             return Err(Error::invalid_input(
                                 "Packed struct variable child offsets out of bounds",
                             ));
                         }
-                        let len = (end - start) as u64;
+                        let offsets = block.offsets.borrow_to_typed_view::<u32>();
+                        let mut field_bytes = num_values
+                            .checked_mul(std::mem::size_of::<u32>())
+                            .ok_or_else(|| {
+                                Error::invalid_input("Packed struct row data size overflow")
+                            })?;
+                        for pair in offsets[..expected_offsets].windows(2) {
+                            let start = pair[0] as usize;
+                            let end = pair[1] as usize;
+                            if end > data.len() || end < start {
+                                return Err(Error::invalid_input(
+                                    "Packed struct variable child offsets out of bounds",
+                                ));
+                            }
+                            field_bytes =
+                                field_bytes.checked_add(end - start).ok_or_else(|| {
+                                    Error::invalid_input("Packed struct row data size overflow")
+                                })?;
+                        }
+                        total_bytes = total_bytes.checked_add(field_bytes).ok_or_else(|| {
+                            Error::invalid_input("Packed struct row data size overflow")
+                        })?;
+                        prepared.push(PreparedVariableField::Var32 { data, offsets });
+                    }
+                    64 => {
                         if prefix_bytes != std::mem::size_of::<u64>() {
                             return Err(Error::invalid_input(
                                 "Packed struct variable child length prefix mismatch",
                             ));
                         }
-                        output.extend_from_slice(&len.to_le_bytes());
-                        output.extend_from_slice(&block.data[start..end]);
-                        Ok(())
+                        let min_offset_bytes = expected_offsets
+                            .checked_mul(std::mem::size_of::<u64>())
+                            .ok_or_else(|| {
+                                Error::invalid_input(
+                                    "Packed struct variable child offsets out of bounds",
+                                )
+                            })?;
+                        if block.offsets.len() < min_offset_bytes
+                            || !block
+                                .offsets
+                                .len()
+                                .is_multiple_of(std::mem::size_of::<u64>())
+                        {
+                            return Err(Error::invalid_input(
+                                "Packed struct variable child offsets out of bounds",
+                            ));
+                        }
+                        let offsets = block.offsets.borrow_to_typed_view::<u64>();
+                        let mut field_bytes = num_values
+                            .checked_mul(std::mem::size_of::<u64>())
+                            .ok_or_else(|| {
+                                Error::invalid_input("Packed struct row data size overflow")
+                            })?;
+                        for pair in offsets[..expected_offsets].windows(2) {
+                            let start = usize::try_from(pair[0]).map_err(|_| {
+                                Error::invalid_input(
+                                    "Packed struct variable child offsets out of bounds",
+                                )
+                            })?;
+                            let end = usize::try_from(pair[1]).map_err(|_| {
+                                Error::invalid_input(
+                                    "Packed struct variable child offsets out of bounds",
+                                )
+                            })?;
+                            if end > data.len() || end < start {
+                                return Err(Error::invalid_input(
+                                    "Packed struct variable child offsets out of bounds",
+                                ));
+                            }
+                            field_bytes =
+                                field_bytes.checked_add(end - start).ok_or_else(|| {
+                                    Error::invalid_input("Packed struct row data size overflow")
+                                })?;
+                        }
+                        total_bytes = total_bytes.checked_add(field_bytes).ok_or_else(|| {
+                            Error::invalid_input("Packed struct row data size overflow")
+                        })?;
+                        prepared.push(PreparedVariableField::Var64 { data, offsets });
                     }
-                    _ => Err(Error::invalid_input(
-                        "Packed struct variable child must use 32 or 64-bit offsets",
-                    )),
+                    _ => {
+                        return Err(Error::invalid_input(
+                            "Packed struct variable child must use 32 or 64-bit offsets",
+                        ));
+                    }
                 }
             }
         }
     }
+
+    Ok((prepared, total_bytes))
+}
+
+fn zip_prepared_variable_rows<O: RowOffsetOut>(
+    num_values: usize,
+    total_bytes: usize,
+    fields: &[PreparedVariableField<'_>],
+) -> (Vec<u8>, Vec<O>) {
+    let mut row_data: Vec<u8> = Vec::with_capacity(total_bytes);
+    let mut row_offsets: Vec<O> = Vec::with_capacity(num_values + 1);
+    row_offsets.push(O::from_usize_unchecked(0));
+
+    // SAFETY:
+    // - `row_data` is freshly allocated with capacity `total_bytes`, disjoint from all inputs.
+    // - `prepare_variable_packed_fields` verified for every `row in 0..num_values` that each
+    //   `Fixed` slice covers `(row + 1) * width` bytes, each `Var32`/`Var64` offset pair has
+    //   `start <= end <= data.len()` with `offsets.len() > num_values`, and the exact sum of
+    //   written bytes across all rows equals `total_bytes`.
+    unsafe {
+        let base = row_data.as_mut_ptr();
+        let mut dst = base;
+        for row in 0..num_values {
+            for field in fields {
+                match field {
+                    PreparedVariableField::Fixed { data, width } => {
+                        let w = *width;
+                        copy_fixed_width(data.as_ptr().add(row * w), dst, w);
+                        dst = dst.add(w);
+                    }
+                    PreparedVariableField::Var32 { data, offsets } => {
+                        let start = *offsets.get_unchecked(row) as usize;
+                        let end = *offsets.get_unchecked(row + 1) as usize;
+                        let len = end - start;
+                        (dst as *mut u32).write_unaligned((len as u32).to_le());
+                        dst = dst.add(std::mem::size_of::<u32>());
+                        if len > 0 {
+                            std::ptr::copy_nonoverlapping(data.as_ptr().add(start), dst, len);
+                            dst = dst.add(len);
+                        }
+                    }
+                    PreparedVariableField::Var64 { data, offsets } => {
+                        let start = *offsets.get_unchecked(row) as usize;
+                        let end = *offsets.get_unchecked(row + 1) as usize;
+                        let len = end - start;
+                        (dst as *mut u64).write_unaligned((len as u64).to_le());
+                        dst = dst.add(std::mem::size_of::<u64>());
+                        if len > 0 {
+                            std::ptr::copy_nonoverlapping(data.as_ptr().add(start), dst, len);
+                            dst = dst.add(len);
+                        }
+                    }
+                }
+            }
+            row_offsets.push(O::from_usize_unchecked(dst.offset_from(base) as usize));
+        }
+        debug_assert_eq!(dst.offset_from(base) as usize, total_bytes);
+        row_data.set_len(total_bytes);
+    }
+
+    (row_data, row_offsets)
 }
 
 fn check_struct_validity(data: DataBlock, field_length: usize) -> Result<StructDataBlock> {
@@ -1615,9 +1781,7 @@ impl PackedStructVariablePerValueEncoder {
                 if bits == 0 {
                     field_data.push(VariablePackedFieldData::ZeroWidth);
                 } else {
-                    field_data.push(VariablePackedFieldData::Fixed(FixedPackedFieldData {
-                        block,
-                    }));
+                    field_data.push(VariablePackedFieldData::Fixed(block));
                 }
             }
             PerValueDataBlock::Variable(block) => {
@@ -1639,40 +1803,51 @@ impl PackedStructVariablePerValueEncoder {
         field_data: &[VariablePackedFieldData],
         field_metadata: Vec<crate::format::metadata::variable_packed_struct::FieldEncoding>,
     ) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
-        let mut row_data: Vec<u8> = Vec::new();
-        let mut row_offsets: Vec<u64> = Vec::with_capacity(num_values as usize + 1);
-        row_offsets.push(0);
-        let mut total_bytes: usize = 0;
-        let mut max_row_len: usize = 0;
-        for row in 0..num_values as usize {
-            let start = row_data.len();
-            for field in field_data {
-                field.append_row_bytes(row, &mut row_data)?;
-            }
-            let end = row_data.len();
-            let row_len = end - start;
-            max_row_len = max_row_len.max(row_len);
-            total_bytes = total_bytes
-                .checked_add(row_len)
-                .ok_or_else(|| Error::invalid_input("Packed struct row data size overflow"))?;
-            row_offsets.push(end as u64);
+        if num_values == 0 {
+            let data_block = VariableWidthBlock {
+                data: LanceBuffer::empty(),
+                bits_per_offset: 32,
+                offsets: LanceBuffer::reinterpret_vec(vec![0_u32]),
+                num_values: 0,
+                block_info: BlockInfo::new(),
+            };
+            return Ok((
+                PerValueDataBlock::Variable(data_block),
+                EncodingUtils::packed_struct_variable(field_metadata),
+            ));
         }
-        debug_assert_eq!(total_bytes, row_data.len());
 
-        let use_u32_offsets = total_bytes <= u32::MAX as usize && max_row_len <= u32::MAX as usize;
-        let bits_per_offset = if use_u32_offsets { 32 } else { 64 };
-        let offsets_buffer = if use_u32_offsets {
-            let offsets_u32 = row_offsets
-                .iter()
-                .map(|&offset| offset as u32)
-                .collect::<Vec<_>>();
-            LanceBuffer::reinterpret_vec(offsets_u32)
+        let num_values_usize = usize::try_from(num_values)
+            .map_err(|_| Error::invalid_input("Packed struct row count overflow"))?;
+        let (prepared_fields, total_bytes) =
+            prepare_variable_packed_fields(num_values_usize, field_data)?;
+
+        let (data, bits_per_offset, offsets_buffer) = if total_bytes == 0 {
+            (
+                LanceBuffer::empty(),
+                32,
+                LanceBuffer::reinterpret_vec(vec![0_u32; num_values_usize + 1]),
+            )
+        } else if total_bytes <= u32::MAX as usize {
+            let (row_data, row_offsets) =
+                zip_prepared_variable_rows::<u32>(num_values_usize, total_bytes, &prepared_fields);
+            (
+                LanceBuffer::from(row_data),
+                32,
+                LanceBuffer::reinterpret_vec(row_offsets),
+            )
         } else {
-            LanceBuffer::reinterpret_vec(row_offsets)
+            let (row_data, row_offsets) =
+                zip_prepared_variable_rows::<u64>(num_values_usize, total_bytes, &prepared_fields);
+            (
+                LanceBuffer::from(row_data),
+                64,
+                LanceBuffer::reinterpret_vec(row_offsets),
+            )
         };
 
         let data_block = VariableWidthBlock {
-            data: LanceBuffer::from(row_data),
+            data,
             bits_per_offset,
             offsets: offsets_buffer,
             num_values,
@@ -1759,20 +1934,33 @@ impl PerValueCompressor for PackedStructFixedPerValueEncoder {
 
         let num_values = struct_block.children[0].num_values();
         // Fixed length - supporting only flat encoding
-        let compressor = Box::new(ValueEncoder::default()) as Box<dyn PerValueCompressor>;
-        let mut field_data = Vec::with_capacity(self.field_len);
+        let compressor = ValueEncoder::default();
+        let mut sources = Vec::with_capacity(self.field_len);
         let mut field_bits_per_value = Vec::with_capacity(self.field_len);
         let mut bits_per_row: u64 = 0;
 
         for child_block in struct_block.children.into_iter() {
-            let (compressed, ..) = compressor.compress(child_block)?;
+            let (compressed, ..) = PerValueCompressor::compress(&compressor, child_block)?;
             match compressed {
                 PerValueDataBlock::Fixed(block) => {
+                    if !block.bits_per_value.is_multiple_of(8) {
+                        return Err(Error::invalid_input(
+                            "Packed struct encoding requires byte-aligned fixed-width children",
+                        ));
+                    }
+                    let width = usize::try_from(block.bits_per_value / 8)
+                        .map_err(|_| Error::invalid_input("Packed struct row size overflow"))?;
                     bits_per_row = bits_per_row
                         .checked_add(block.bits_per_value)
                         .ok_or_else(|| Error::invalid_input("Packed struct row width overflow"))?;
                     field_bits_per_value.push(block.bits_per_value);
-                    field_data.push(FixedPackedFieldData { block });
+                    if width > 0 {
+                        sources.push(FixedRowChildSource::Contiguous {
+                            data: block.data,
+                            base: 0,
+                            width,
+                        });
+                    }
                 }
                 _ => {
                     return Err(Error::invalid_input(
@@ -1782,24 +1970,7 @@ impl PerValueCompressor for PackedStructFixedPerValueEncoder {
             }
         }
 
-        // Children are validated byte-aligned in `append_row_bytes`, so the row width
-        // is an exact number of bytes.
-        let bytes_per_row = (bits_per_row / 8) as usize;
-        let mut row_data: Vec<u8> =
-            Vec::with_capacity(bytes_per_row.saturating_mul(num_values as usize));
-        for row in 0..num_values as usize {
-            for field in &field_data {
-                field.append_row_bytes(row, &mut row_data)?;
-            }
-            debug_assert_eq!(row_data.len(), bytes_per_row * (row + 1));
-        }
-
-        let data_block = FixedWidthDataBlock {
-            data: LanceBuffer::from(row_data),
-            bits_per_value: bits_per_row,
-            num_values,
-            block_info: BlockInfo::new(),
-        };
+        let data_block = pack_fixed_rows(sources, num_values, bits_per_row, None)?;
 
         Ok((
             PerValueDataBlock::Fixed(data_block),
@@ -1836,67 +2007,52 @@ impl PackedStructVariablePerValueDecompressor {
     }
 }
 
-#[derive(Debug)]
-struct FixedFieldAccumulator {
-    builder: DataBlockBuilder,
-    bits_per_value: u64,
-    empty_value: DataBlock,
+#[inline(always)]
+fn copy_fixed_into_vec(dst: &mut Vec<u8>, src: &[u8]) {
+    let len = dst.len();
+    let width = src.len();
+    if width <= dst.capacity() - len {
+        // SAFETY: `width <= dst.capacity() - len` and `src` is a separate slice from `dst`.
+        unsafe {
+            copy_fixed_width(src.as_ptr(), dst.as_mut_ptr().add(len), width);
+            dst.set_len(len + width);
+        }
+    } else {
+        dst.extend_from_slice(src);
+    }
 }
 
-impl FixedFieldAccumulator {
-    fn append_empty(&mut self) -> Result<()> {
-        self.builder.append(&self.empty_value, 0..1)
+#[inline]
+fn extend_variable_bytes(buf: &mut Vec<u8>, src: &[u8], max_cap: usize) {
+    if src.is_empty() {
+        return;
     }
-
-    fn new(bits_per_value: u64, num_values: u64) -> Result<Self> {
-        if !bits_per_value.is_multiple_of(8) {
-            return Err(Error::invalid_input(
-                "Packed struct fixed child must be byte-aligned",
-            ));
-        }
-
-        let bytes_per_value = bits_per_value.checked_div(8).ok_or_else(|| {
-            Error::invalid_input("Invalid bits per value for packed struct field")
-        })?;
-
-        let estimate = bytes_per_value
-            .checked_mul(num_values)
-            .ok_or_else(|| Error::invalid_input("Packed struct fixed child allocation overflow"))?;
-
-        let empty_value = DataBlock::FixedWidth(FixedWidthDataBlock {
-            data: LanceBuffer::from(vec![0_u8; bytes_per_value as usize]),
-            bits_per_value,
-            num_values: 1,
-            block_info: BlockInfo::new(),
-        });
-
-        Ok(Self {
-            builder: DataBlockBuilder::with_capacity_estimate(estimate),
-            bits_per_value,
-            empty_value,
-        })
+    let remaining = buf.capacity() - buf.len();
+    if src.len() > remaining {
+        let needed = buf.len().saturating_add(src.len());
+        let grown = buf.capacity().saturating_mul(2).max(needed);
+        let target = grown.min(max_cap.max(needed));
+        buf.reserve_exact(target - buf.len());
     }
-
-    fn finish(self) -> Result<FixedWidthDataBlock> {
-        let DataBlock::FixedWidth(block) = self.builder.finish() else {
-            return Err(Error::invalid_input(
-                "Expected fixed-width datablock from builder",
-            ));
-        };
-        Ok(block)
-    }
+    buf.extend_from_slice(src);
 }
 
 enum FieldAccumulator {
     ZeroWidth,
-    Fixed(FixedFieldAccumulator),
+    Fixed {
+        bits_per_value: u64,
+        bytes_per_value: usize,
+        values: Vec<u8>,
+    },
     Variable32 {
-        builder: DataBlockBuilder,
-        empty_value: DataBlock,
+        data: Vec<u8>,
+        offsets: Vec<i32>,
+        max_cap: usize,
     },
     Variable64 {
-        builder: DataBlockBuilder,
-        empty_value: DataBlock,
+        data: Vec<u8>,
+        offsets: Vec<i64>,
+        max_cap: usize,
     },
 }
 
@@ -1904,19 +2060,421 @@ impl FieldAccumulator {
     // In full-zip variable packed decoding, rep/def may produce a visible row
     // with an empty payload (e.g. null/invalid item). We still need to append
     // one placeholder per child so child row counts remain aligned.
-    fn append_empty(&mut self) -> Result<()> {
+    #[inline]
+    fn append_empty(&mut self) {
         match self {
-            Self::ZeroWidth => Ok(()),
-            Self::Fixed(fixed_field_accumulator) => fixed_field_accumulator.append_empty(),
-            Self::Variable32 {
-                builder,
-                empty_value,
-            } => builder.append(empty_value, 0..1),
-            Self::Variable64 {
-                builder,
-                empty_value,
-            } => builder.append(empty_value, 0..1),
+            Self::ZeroWidth => {}
+            Self::Fixed {
+                bytes_per_value,
+                values,
+                ..
+            } => {
+                values.resize(values.len() + *bytes_per_value, 0);
+            }
+            Self::Variable32 { offsets, .. } => {
+                let last = *offsets.last().unwrap_or(&0);
+                offsets.push(last);
+            }
+            Self::Variable64 { offsets, .. } => {
+                let last = *offsets.last().unwrap_or(&0);
+                offsets.push(last);
+            }
         }
+    }
+}
+
+impl PackedStructVariablePerValueDecompressor {
+    fn decompress_with_offsets<O: OffsetScalar>(
+        &self,
+        packed_bytes: &[u8],
+        row_offsets: &[O],
+        num_values: u64,
+    ) -> Result<DataBlock> {
+        let num_values_usize = usize::try_from(num_values)
+            .map_err(|_| Error::invalid_input("Packed struct row count overflows usize"))?;
+        let expected_offsets = num_values_usize
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid_input("Packed struct row offsets length mismatch"))?;
+
+        enum ValidatedFieldLayout {
+            ZeroWidth,
+            Fixed {
+                bits_per_value: u64,
+                bytes_per_value: usize,
+                alloc_bytes: usize,
+            },
+            Variable32,
+            Variable64,
+        }
+
+        // Validate field layouts and fixed-width allocation bounds before scanning rows or
+        // allocating output buffers.
+        let mut fixed_row_bytes = 0usize;
+        let mut var_prefix_bytes = 0usize;
+        let mut num_var_fields = 0usize;
+        let mut layouts = Vec::with_capacity(self.fields.len());
+        for field in &self.fields {
+            match &field.kind {
+                VariablePackedStructFieldKind::Fixed { bits_per_value, .. } => {
+                    if *bits_per_value == 0 {
+                        layouts.push(ValidatedFieldLayout::ZeroWidth);
+                    } else {
+                        if !bits_per_value.is_multiple_of(8) {
+                            return Err(Error::invalid_input(
+                                "Packed struct fixed child must be byte-aligned",
+                            ));
+                        }
+                        let bytes_per_value =
+                            usize::try_from(*bits_per_value / 8).map_err(|_| {
+                                Error::invalid_input(
+                                    "Packed struct fixed child allocation overflow",
+                                )
+                            })?;
+                        let alloc_bytes = num_values_usize
+                            .checked_mul(bytes_per_value)
+                            .ok_or_else(|| {
+                                Error::invalid_input(
+                                    "Packed struct fixed child allocation overflow",
+                                )
+                            })?;
+                        fixed_row_bytes = fixed_row_bytes.saturating_add(bytes_per_value);
+                        layouts.push(ValidatedFieldLayout::Fixed {
+                            bits_per_value: *bits_per_value,
+                            bytes_per_value,
+                            alloc_bytes,
+                        });
+                    }
+                }
+                VariablePackedStructFieldKind::Variable {
+                    bits_per_length, ..
+                } => match bits_per_length {
+                    32 => {
+                        var_prefix_bytes = var_prefix_bytes.saturating_add(4);
+                        num_var_fields += 1;
+                        layouts.push(ValidatedFieldLayout::Variable32);
+                    }
+                    64 => {
+                        var_prefix_bytes = var_prefix_bytes.saturating_add(8);
+                        num_var_fields += 1;
+                        layouts.push(ValidatedFieldLayout::Variable64);
+                    }
+                    _ => {
+                        return Err(Error::invalid_input(
+                            "Packed struct variable child must use 32 or 64-bit length prefixes",
+                        ));
+                    }
+                },
+            }
+        }
+
+        // Validate outer row intervals and compute exact aggregate variable payload bytes before
+        // allocating per-child buffers.
+        let mut total_row_bytes = 0usize;
+        let mut non_empty_rows = 0usize;
+        for pair in row_offsets[..expected_offsets].windows(2) {
+            let row_start = pair[0]
+                .into_usize()
+                .ok_or_else(|| Error::invalid_input("Packed struct row bounds exceed buffer"))?;
+            let row_end = pair[1]
+                .into_usize()
+                .ok_or_else(|| Error::invalid_input("Packed struct row bounds exceed buffer"))?;
+            if row_end > packed_bytes.len() || row_start > row_end {
+                return Err(Error::invalid_input(
+                    "Packed struct row bounds exceed buffer",
+                ));
+            }
+            if row_start < row_end {
+                total_row_bytes = total_row_bytes.saturating_add(row_end - row_start);
+                non_empty_rows += 1;
+            }
+        }
+
+        let min_row_overhead = fixed_row_bytes.saturating_add(var_prefix_bytes);
+        let estimated_var_total =
+            total_row_bytes.saturating_sub(non_empty_rows.saturating_mul(min_row_overhead));
+        let var_initial_cap = if num_var_fields <= 1 {
+            estimated_var_total
+        } else {
+            estimated_var_total.div_ceil(num_var_fields)
+        };
+
+        let mut accumulators = Vec::with_capacity(layouts.len());
+        for layout in layouts {
+            match layout {
+                ValidatedFieldLayout::ZeroWidth => {
+                    accumulators.push(FieldAccumulator::ZeroWidth);
+                }
+                ValidatedFieldLayout::Fixed {
+                    bits_per_value,
+                    bytes_per_value,
+                    alloc_bytes,
+                } => {
+                    accumulators.push(FieldAccumulator::Fixed {
+                        bits_per_value,
+                        bytes_per_value,
+                        values: Vec::with_capacity(alloc_bytes),
+                    });
+                }
+                ValidatedFieldLayout::Variable32 => {
+                    let mut offsets = Vec::with_capacity(expected_offsets);
+                    offsets.push(0_i32);
+                    accumulators.push(FieldAccumulator::Variable32 {
+                        data: Vec::with_capacity(var_initial_cap),
+                        offsets,
+                        max_cap: estimated_var_total,
+                    });
+                }
+                ValidatedFieldLayout::Variable64 => {
+                    let mut offsets = Vec::with_capacity(expected_offsets);
+                    offsets.push(0_i64);
+                    accumulators.push(FieldAccumulator::Variable64 {
+                        data: Vec::with_capacity(var_initial_cap),
+                        offsets,
+                        max_cap: estimated_var_total,
+                    });
+                }
+            }
+        }
+
+        for pair in row_offsets[..expected_offsets].windows(2) {
+            let row_start = pair[0].into_usize().unwrap_or(usize::MAX);
+            let row_end = pair[1].into_usize().unwrap_or(usize::MAX);
+            if row_start == row_end {
+                for accumulator in &mut accumulators {
+                    accumulator.append_empty();
+                }
+                continue;
+            }
+            let mut cursor = row_start;
+            for accumulator in &mut accumulators {
+                match accumulator {
+                    FieldAccumulator::ZeroWidth => {}
+                    FieldAccumulator::Fixed {
+                        bytes_per_value,
+                        values,
+                        ..
+                    } => {
+                        let end = cursor.checked_add(*bytes_per_value).ok_or_else(|| {
+                            Error::invalid_input("Packed struct fixed child exceeds row bounds")
+                        })?;
+                        if end > row_end {
+                            return Err(Error::invalid_input(
+                                "Packed struct fixed child exceeds row bounds",
+                            ));
+                        }
+                        copy_fixed_into_vec(values, &packed_bytes[cursor..end]);
+                        cursor = end;
+                    }
+                    FieldAccumulator::Variable32 {
+                        data,
+                        offsets,
+                        max_cap,
+                    } => {
+                        let end =
+                            cursor
+                                .checked_add(std::mem::size_of::<u32>())
+                                .ok_or_else(|| {
+                                    Error::invalid_input(
+                                        "Packed struct variable child length prefix out of bounds",
+                                    )
+                                })?;
+                        if end > row_end {
+                            return Err(Error::invalid_input(
+                                "Packed struct variable child length prefix out of bounds",
+                            ));
+                        }
+                        let len = u32::from_le_bytes([
+                            packed_bytes[cursor],
+                            packed_bytes[cursor + 1],
+                            packed_bytes[cursor + 2],
+                            packed_bytes[cursor + 3],
+                        ]) as usize;
+                        cursor = end;
+                        let value_end = cursor.checked_add(len).ok_or_else(|| {
+                            Error::invalid_input("Packed struct variable child exceeds row bounds")
+                        })?;
+                        if value_end > row_end {
+                            return Err(Error::invalid_input(
+                                "Packed struct variable child exceeds row bounds",
+                            ));
+                        }
+                        let new_len = data.len().checked_add(len).ok_or_else(|| {
+                            Error::not_supported_source(
+                                "appending variable-width data would overflow usize".into(),
+                            )
+                        })?;
+                        let new_offset = i32::try_from(new_len).map_err(|_| {
+                            Error::not_supported_source(
+                                format!(
+                                    "appending variable-width data would require {new_len} bytes, \
+                                     which exceeds the capacity of 32-bit offsets"
+                                )
+                                .into(),
+                            )
+                        })?;
+                        extend_variable_bytes(data, &packed_bytes[cursor..value_end], *max_cap);
+                        offsets.push(new_offset);
+                        cursor = value_end;
+                    }
+                    FieldAccumulator::Variable64 {
+                        data,
+                        offsets,
+                        max_cap,
+                    } => {
+                        let end =
+                            cursor
+                                .checked_add(std::mem::size_of::<u64>())
+                                .ok_or_else(|| {
+                                    Error::invalid_input(
+                                        "Packed struct variable child length prefix out of bounds",
+                                    )
+                                })?;
+                        if end > row_end {
+                            return Err(Error::invalid_input(
+                                "Packed struct variable child length prefix out of bounds",
+                            ));
+                        }
+                        let len_u64 = u64::from_le_bytes([
+                            packed_bytes[cursor],
+                            packed_bytes[cursor + 1],
+                            packed_bytes[cursor + 2],
+                            packed_bytes[cursor + 3],
+                            packed_bytes[cursor + 4],
+                            packed_bytes[cursor + 5],
+                            packed_bytes[cursor + 6],
+                            packed_bytes[cursor + 7],
+                        ]);
+                        let len = usize::try_from(len_u64).map_err(|_| {
+                            Error::invalid_input("Packed struct variable child exceeds row bounds")
+                        })?;
+                        cursor = end;
+                        let value_end = cursor.checked_add(len).ok_or_else(|| {
+                            Error::invalid_input("Packed struct variable child exceeds row bounds")
+                        })?;
+                        if value_end > row_end {
+                            return Err(Error::invalid_input(
+                                "Packed struct variable child exceeds row bounds",
+                            ));
+                        }
+                        let new_len = data.len().checked_add(len).ok_or_else(|| {
+                            Error::not_supported_source(
+                                "appending variable-width data would overflow usize".into(),
+                            )
+                        })?;
+                        let new_offset = i64::try_from(new_len).map_err(|_| {
+                            Error::not_supported_source(
+                                format!(
+                                    "appending variable-width data would require {new_len} bytes, \
+                                     which exceeds the capacity of 64-bit offsets"
+                                )
+                                .into(),
+                            )
+                        })?;
+                        extend_variable_bytes(data, &packed_bytes[cursor..value_end], *max_cap);
+                        offsets.push(new_offset);
+                        cursor = value_end;
+                    }
+                }
+            }
+            if cursor != row_end {
+                return Err(Error::invalid_input(
+                    "Packed struct row parsing did not consume full row",
+                ));
+            }
+        }
+
+        let mut children = Vec::with_capacity(self.fields.len());
+        for (field, accumulator) in self.fields.iter().zip(accumulators) {
+            match (field, accumulator) {
+                (
+                    VariablePackedStructFieldDecoder {
+                        kind:
+                            VariablePackedStructFieldKind::Fixed {
+                                bits_per_value: 0,
+                                decompressor,
+                            },
+                    },
+                    FieldAccumulator::ZeroWidth,
+                ) => {
+                    let empty_input = FixedWidthDataBlock {
+                        data: LanceBuffer::empty(),
+                        bits_per_value: 0,
+                        num_values,
+                        block_info: BlockInfo::new(),
+                    };
+                    children.push(decompressor.decompress(empty_input, num_values)?);
+                }
+                (
+                    VariablePackedStructFieldDecoder {
+                        kind: VariablePackedStructFieldKind::Fixed { decompressor, .. },
+                    },
+                    FieldAccumulator::Fixed {
+                        bits_per_value,
+                        values,
+                        ..
+                    },
+                ) => {
+                    let block = FixedWidthDataBlock {
+                        data: LanceBuffer::from(values),
+                        bits_per_value,
+                        num_values,
+                        block_info: BlockInfo::new(),
+                    };
+                    children.push(decompressor.decompress(block, num_values)?);
+                }
+                (
+                    VariablePackedStructFieldDecoder {
+                        kind:
+                            VariablePackedStructFieldKind::Variable {
+                                bits_per_length,
+                                decompressor,
+                            },
+                    },
+                    FieldAccumulator::Variable32 { data, offsets, .. },
+                ) => {
+                    debug_assert_eq!(*bits_per_length, 32);
+                    let block = VariableWidthBlock {
+                        data: LanceBuffer::from(data),
+                        bits_per_offset: 32,
+                        offsets: LanceBuffer::reinterpret_vec(offsets),
+                        num_values,
+                        block_info: BlockInfo::new(),
+                    };
+                    children.push(decompressor.decompress(block)?);
+                }
+                (
+                    VariablePackedStructFieldDecoder {
+                        kind:
+                            VariablePackedStructFieldKind::Variable {
+                                bits_per_length,
+                                decompressor,
+                            },
+                    },
+                    FieldAccumulator::Variable64 { data, offsets, .. },
+                ) => {
+                    debug_assert_eq!(*bits_per_length, 64);
+                    let block = VariableWidthBlock {
+                        data: LanceBuffer::from(data),
+                        bits_per_offset: 64,
+                        offsets: LanceBuffer::reinterpret_vec(offsets),
+                        num_values,
+                        block_info: BlockInfo::new(),
+                    };
+                    children.push(decompressor.decompress(block)?);
+                }
+                _ => {
+                    return Err(Error::invalid_input(
+                        "Packed struct accumulator mismatch during finalize",
+                    ));
+                }
+            }
+        }
+
+        Ok(DataBlock::Struct(StructDataBlock {
+            children,
+            block_info: BlockInfo::new(),
+            validity: None,
+        }))
     }
 }
 
@@ -2020,297 +2578,51 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
 
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let num_values = data.num_values;
-        let offsets_u64 = match data.bits_per_offset {
-            32 => data
-                .offsets
-                .borrow_to_typed_slice::<u32>()
-                .iter()
-                .map(|v| *v as u64)
-                .collect::<Vec<_>>(),
-            64 => data
-                .offsets
-                .borrow_to_typed_slice::<u64>()
-                .as_ref()
-                .to_vec(),
-            _ => {
-                return Err(Error::invalid_input(
-                    "Packed struct row offsets must be 32 or 64 bits",
-                ));
-            }
-        };
+        let num_values_usize = usize::try_from(num_values)
+            .map_err(|_| Error::invalid_input("Packed struct row count overflows usize"))?;
+        let expected_offsets = num_values_usize
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid_input("Packed struct row offsets length mismatch"))?;
 
-        if offsets_u64.len() != num_values as usize + 1 {
-            return Err(Error::invalid_input(
-                "Packed struct row offsets length mismatch",
-            ));
-        }
-
-        // Empty/null list batches contain no visible struct values. The generic
-        // empty block materializes the requested Arrow type without initializing
-        // child builders or inventing placeholder rows.
-        if num_values == 0 {
-            return Ok(DataBlock::AllNull(AllNullDataBlock { num_values: 0 }));
-        }
-
-        let mut accumulators = Vec::with_capacity(self.fields.len());
-        for field in &self.fields {
-            match &field.kind {
-                VariablePackedStructFieldKind::Fixed { bits_per_value, .. } => {
-                    if *bits_per_value == 0 {
-                        accumulators.push(FieldAccumulator::ZeroWidth);
-                    } else {
-                        let accumulator = FixedFieldAccumulator::new(*bits_per_value, num_values)?;
-                        accumulators.push(FieldAccumulator::Fixed(accumulator));
-                    }
-                }
-                VariablePackedStructFieldKind::Variable {
-                    bits_per_length, ..
-                } => match bits_per_length {
-                    32 => accumulators.push(FieldAccumulator::Variable32 {
-                        builder: DataBlockBuilder::with_capacity_estimate(data.data.len() as u64),
-                        empty_value: DataBlock::VariableWidth(VariableWidthBlock {
-                            data: LanceBuffer::empty(),
-                            bits_per_offset: 32,
-                            offsets: LanceBuffer::reinterpret_vec(vec![0_u32, 0_u32]),
-                            num_values: 1,
-                            block_info: BlockInfo::new(),
-                        }),
-                    }),
-                    64 => accumulators.push(FieldAccumulator::Variable64 {
-                        builder: DataBlockBuilder::with_capacity_estimate(data.data.len() as u64),
-                        empty_value: DataBlock::VariableWidth(VariableWidthBlock {
-                            data: LanceBuffer::empty(),
-                            bits_per_offset: 64,
-                            offsets: LanceBuffer::reinterpret_vec(vec![0_u64, 0_u64]),
-                            num_values: 1,
-                            block_info: BlockInfo::new(),
-                        }),
-                    }),
-                    _ => {
-                        return Err(Error::invalid_input(
-                            "Packed struct variable child must use 32 or 64-bit length prefixes",
-                        ));
-                    }
-                },
-            }
-        }
-
-        for row_idx in 0..num_values as usize {
-            let row_start = offsets_u64[row_idx] as usize;
-            let row_end = offsets_u64[row_idx + 1] as usize;
-            if row_end > data.data.len() || row_start > row_end {
-                return Err(Error::invalid_input(
-                    "Packed struct row bounds exceed buffer",
-                ));
-            }
-            if row_start == row_end {
-                for accumulator in accumulators.iter_mut() {
-                    accumulator.append_empty()?;
-                }
-                continue;
-            }
-            let mut cursor = row_start;
-            for (field, accumulator) in self.fields.iter().zip(accumulators.iter_mut()) {
-                match (&field.kind, accumulator) {
-                    (
-                        VariablePackedStructFieldKind::Fixed {
-                            bits_per_value: 0, ..
-                        },
-                        FieldAccumulator::ZeroWidth,
-                    ) => {}
-                    (
-                        VariablePackedStructFieldKind::Fixed { bits_per_value, .. },
-                        FieldAccumulator::Fixed(fixed_accumulator),
-                    ) => {
-                        debug_assert_eq!(*bits_per_value, fixed_accumulator.bits_per_value);
-                        let bytes_per_value = (*bits_per_value / 8) as usize;
-                        let end = cursor + bytes_per_value;
-                        if end > row_end {
-                            return Err(Error::invalid_input(
-                                "Packed struct fixed child exceeds row bounds",
-                            ));
-                        }
-                        let value_block = DataBlock::FixedWidth(FixedWidthDataBlock {
-                            data: LanceBuffer::from(data.data[cursor..end].to_vec()),
-                            bits_per_value: *bits_per_value,
-                            num_values: 1,
-                            block_info: BlockInfo::new(),
-                        });
-                        fixed_accumulator.builder.append(&value_block, 0..1)?;
-                        cursor = end;
-                    }
-                    (
-                        VariablePackedStructFieldKind::Variable {
-                            bits_per_length, ..
-                        },
-                        FieldAccumulator::Variable32 { builder, .. },
-                    ) => {
-                        if *bits_per_length != 32 {
-                            return Err(Error::invalid_input(
-                                "Packed struct length prefix size mismatch",
-                            ));
-                        }
-                        let end = cursor + std::mem::size_of::<u32>();
-                        if end > row_end {
-                            return Err(Error::invalid_input(
-                                "Packed struct variable child length prefix out of bounds",
-                            ));
-                        }
-                        let len = u32::from_le_bytes(
-                            data.data[cursor..end]
-                                .try_into()
-                                .expect("slice has exact length"),
-                        ) as usize;
-                        cursor = end;
-                        let value_end = cursor + len;
-                        if value_end > row_end {
-                            return Err(Error::invalid_input(
-                                "Packed struct variable child exceeds row bounds",
-                            ));
-                        }
-                        let value_block = DataBlock::VariableWidth(VariableWidthBlock {
-                            data: LanceBuffer::from(data.data[cursor..value_end].to_vec()),
-                            bits_per_offset: 32,
-                            offsets: LanceBuffer::reinterpret_vec(vec![0_u32, len as u32]),
-                            num_values: 1,
-                            block_info: BlockInfo::new(),
-                        });
-                        builder.append(&value_block, 0..1)?;
-                        cursor = value_end;
-                    }
-                    (
-                        VariablePackedStructFieldKind::Variable {
-                            bits_per_length, ..
-                        },
-                        FieldAccumulator::Variable64 { builder, .. },
-                    ) => {
-                        if *bits_per_length != 64 {
-                            return Err(Error::invalid_input(
-                                "Packed struct length prefix size mismatch",
-                            ));
-                        }
-                        let end = cursor + std::mem::size_of::<u64>();
-                        if end > row_end {
-                            return Err(Error::invalid_input(
-                                "Packed struct variable child length prefix out of bounds",
-                            ));
-                        }
-                        let len = u64::from_le_bytes(
-                            data.data[cursor..end]
-                                .try_into()
-                                .expect("slice has exact length"),
-                        ) as usize;
-                        cursor = end;
-                        let value_end = cursor + len;
-                        if value_end > row_end {
-                            return Err(Error::invalid_input(
-                                "Packed struct variable child exceeds row bounds",
-                            ));
-                        }
-                        let value_block = DataBlock::VariableWidth(VariableWidthBlock {
-                            data: LanceBuffer::from(data.data[cursor..value_end].to_vec()),
-                            bits_per_offset: 64,
-                            offsets: LanceBuffer::reinterpret_vec(vec![0_u64, len as u64]),
-                            num_values: 1,
-                            block_info: BlockInfo::new(),
-                        });
-                        builder.append(&value_block, 0..1)?;
-                        cursor = value_end;
-                    }
-                    _ => {
-                        return Err(Error::invalid_input(
-                            "Packed struct accumulator kind mismatch",
-                        ));
-                    }
-                }
-            }
-            if cursor != row_end {
-                return Err(Error::invalid_input(
-                    "Packed struct row parsing did not consume full row",
-                ));
-            }
-        }
-
-        let mut children = Vec::with_capacity(self.fields.len());
-        for (field, accumulator) in self.fields.iter().zip(accumulators) {
-            match (field, accumulator) {
-                (
-                    VariablePackedStructFieldDecoder {
-                        kind:
-                            VariablePackedStructFieldKind::Fixed {
-                                bits_per_value: 0,
-                                decompressor,
-                            },
-                    },
-                    FieldAccumulator::ZeroWidth,
-                ) => {
-                    let empty_input = FixedWidthDataBlock {
-                        data: LanceBuffer::empty(),
-                        bits_per_value: 0,
-                        num_values,
-                        block_info: BlockInfo::new(),
-                    };
-                    children.push(decompressor.decompress(empty_input, num_values)?);
-                }
-                (
-                    VariablePackedStructFieldDecoder {
-                        kind: VariablePackedStructFieldKind::Fixed { decompressor, .. },
-                    },
-                    FieldAccumulator::Fixed(fixed_accumulator),
-                ) => {
-                    let finished_accumulator = fixed_accumulator.finish()?;
-                    let decoded = decompressor.decompress(finished_accumulator, num_values)?;
-                    children.push(decoded);
-                }
-                (
-                    VariablePackedStructFieldDecoder {
-                        kind:
-                            VariablePackedStructFieldKind::Variable {
-                                bits_per_length,
-                                decompressor,
-                            },
-                    },
-                    FieldAccumulator::Variable32 { builder, .. },
-                ) => {
-                    let DataBlock::VariableWidth(mut block) = builder.finish() else {
-                        panic!("Expected variable-width datablock from builder");
-                    };
-                    debug_assert_eq!(block.bits_per_offset, 32);
-                    block.bits_per_offset = (*bits_per_length) as u8;
-                    let decoded = decompressor.decompress(block)?;
-                    children.push(decoded);
-                }
-                (
-                    VariablePackedStructFieldDecoder {
-                        kind:
-                            VariablePackedStructFieldKind::Variable {
-                                bits_per_length,
-                                decompressor,
-                            },
-                    },
-                    FieldAccumulator::Variable64 { builder, .. },
-                ) => {
-                    let DataBlock::VariableWidth(mut block) = builder.finish() else {
-                        panic!("Expected variable-width datablock from builder");
-                    };
-                    debug_assert_eq!(block.bits_per_offset, 64);
-                    block.bits_per_offset = (*bits_per_length) as u8;
-                    let decoded = decompressor.decompress(block)?;
-                    children.push(decoded);
-                }
-                _ => {
+        match data.bits_per_offset {
+            32 => {
+                let expected_bytes = expected_offsets
+                    .checked_mul(std::mem::size_of::<u32>())
+                    .ok_or_else(|| {
+                        Error::invalid_input("Packed struct row offsets length mismatch")
+                    })?;
+                if data.offsets.len() != expected_bytes {
                     return Err(Error::invalid_input(
-                        "Packed struct accumulator mismatch during finalize",
+                        "Packed struct row offsets length mismatch",
                     ));
                 }
+                if num_values == 0 {
+                    return Ok(DataBlock::AllNull(AllNullDataBlock { num_values: 0 }));
+                }
+                let offsets = data.offsets.borrow_to_typed_view::<u32>();
+                self.decompress_with_offsets(data.data.as_ref(), offsets.as_ref(), num_values)
             }
+            64 => {
+                let expected_bytes = expected_offsets
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .ok_or_else(|| {
+                        Error::invalid_input("Packed struct row offsets length mismatch")
+                    })?;
+                if data.offsets.len() != expected_bytes {
+                    return Err(Error::invalid_input(
+                        "Packed struct row offsets length mismatch",
+                    ));
+                }
+                if num_values == 0 {
+                    return Ok(DataBlock::AllNull(AllNullDataBlock { num_values: 0 }));
+                }
+                let offsets = data.offsets.borrow_to_typed_view::<u64>();
+                self.decompress_with_offsets(data.data.as_ref(), offsets.as_ref(), num_values)
+            }
+            _ => Err(Error::invalid_input(
+                "Packed struct row offsets must be 32 or 64 bits",
+            )),
         }
-
-        Ok(DataBlock::Struct(StructDataBlock {
-            children,
-            block_info: BlockInfo::new(),
-            validity: None,
-        }))
     }
 
     fn estimated_size_bytes(&self) -> usize {
@@ -4869,5 +5181,826 @@ mod tests {
         // Declared row width is 12 bytes (96 bits), but child widths sum to 8 bytes.
         let err = pack_fixed_rows(sources, 2, 96, None).unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    }
+
+    fn make_unaligned_lance_buffer(bytes: &[u8]) -> LanceBuffer {
+        let mut padded = Vec::with_capacity(bytes.len() + 1);
+        padded.push(0xAA);
+        padded.extend_from_slice(bytes);
+        let sliced = LanceBuffer::from(padded).slice_with_length(1, bytes.len());
+        assert_ne!(sliced.as_ptr() as usize % 4, 0);
+        sliced
+    }
+
+    #[rstest::rstest]
+    #[case::empty(0)]
+    #[case::single_row(1)]
+    #[case::odd_small(17)]
+    #[case::multi_page(513)]
+    fn variable_packed_struct_zip_and_decompress_match_reference_oracle(
+        #[case] num_rows: usize,
+    ) -> Result<()> {
+        let u8_vals: Vec<u8> = (0..num_rows).map(|i| (i * 7 + 3) as u8).collect();
+        let i32_vals: Vec<i32> = (0..num_rows).map(|i| (i as i32) * 101 - 50).collect();
+        let i64_vals: Vec<i64> = (0..num_rows).map(|i| (i as i64) * 1_000_003 - 99).collect();
+        let fsb16_raw: Vec<u8> = (0..num_rows * 16)
+            .map(|i| ((i * 29 + 11) & 0xff) as u8)
+            .collect();
+
+        let utf8_vals: Vec<String> = (0..num_rows)
+            .map(|i| match i % 4 {
+                0 => String::new(),
+                1 => format!("row-{i}"),
+                2 => format!("café-日本語-{i}"),
+                _ => "x".repeat((i % 37) + 1),
+            })
+            .collect();
+        // Skewed second variable child so one variable buffer grows past equal-share capacity.
+        let bin_vals: Vec<Vec<u8>> = (0..num_rows)
+            .map(|i| vec![(i & 0xff) as u8; (i % 13) * 16 + 32])
+            .collect();
+        let large_utf8_vals: Vec<String> = (0..num_rows)
+            .map(|i| {
+                if i % 5 == 0 {
+                    String::new()
+                } else {
+                    format!("large-payload-{i:04}")
+                }
+            })
+            .collect();
+
+        let mut utf8_bytes = Vec::new();
+        let mut utf8_offsets = vec![0_u32];
+        for s in &utf8_vals {
+            utf8_bytes.extend_from_slice(s.as_bytes());
+            utf8_offsets.push(utf8_bytes.len() as u32);
+        }
+
+        let mut bin_bytes = Vec::new();
+        let mut bin_offsets = vec![0_u32];
+        for b in &bin_vals {
+            bin_bytes.extend_from_slice(b);
+            bin_offsets.push(bin_bytes.len() as u32);
+        }
+
+        let mut large_bytes = Vec::new();
+        let mut large_offsets = vec![0_u64];
+        for s in &large_utf8_vals {
+            large_bytes.extend_from_slice(s.as_bytes());
+            large_offsets.push(large_bytes.len() as u64);
+        }
+
+        // Independent reference encoding for byte-exact oracle comparison.
+        let mut oracle_row_data = Vec::new();
+        let mut oracle_row_offsets = vec![0_u32];
+        for row in 0..num_rows {
+            oracle_row_data.push(u8_vals[row]);
+            oracle_row_data.extend_from_slice(&i32_vals[row].to_le_bytes());
+            oracle_row_data.extend_from_slice(&i64_vals[row].to_le_bytes());
+            oracle_row_data.extend_from_slice(&fsb16_raw[row * 16..(row + 1) * 16]);
+            let s = utf8_vals[row].as_bytes();
+            oracle_row_data.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            oracle_row_data.extend_from_slice(s);
+            let b = &bin_vals[row];
+            oracle_row_data.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            oracle_row_data.extend_from_slice(b);
+            let ls = large_utf8_vals[row].as_bytes();
+            oracle_row_data.extend_from_slice(&(ls.len() as u64).to_le_bytes());
+            oracle_row_data.extend_from_slice(ls);
+            oracle_row_offsets.push(oracle_row_data.len() as u32);
+        }
+
+        let u8_block = FixedWidthDataBlock {
+            data: LanceBuffer::from(u8_vals.clone()),
+            bits_per_value: 8,
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let i32_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(i32_vals.clone()),
+            bits_per_value: 32,
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let i64_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(i64_vals.clone()),
+            bits_per_value: 64,
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let fsb16_block = FixedWidthDataBlock {
+            data: LanceBuffer::from(fsb16_raw.clone()),
+            bits_per_value: 128,
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let utf8_block = VariableWidthBlock {
+            data: LanceBuffer::from(utf8_bytes.clone()),
+            bits_per_offset: 32,
+            offsets: LanceBuffer::reinterpret_vec(utf8_offsets.clone()),
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let bin_block = VariableWidthBlock {
+            data: LanceBuffer::from(bin_bytes.clone()),
+            bits_per_offset: 32,
+            offsets: LanceBuffer::reinterpret_vec(bin_offsets.clone()),
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let large_block = VariableWidthBlock {
+            data: LanceBuffer::from(large_bytes.clone()),
+            bits_per_offset: 64,
+            offsets: LanceBuffer::reinterpret_vec(large_offsets.clone()),
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+
+        let field_data = vec![
+            VariablePackedFieldData::ZeroWidth,
+            VariablePackedFieldData::Fixed(u8_block),
+            VariablePackedFieldData::Fixed(i32_block),
+            VariablePackedFieldData::Fixed(i64_block),
+            VariablePackedFieldData::Fixed(fsb16_block),
+            VariablePackedFieldData::Variable {
+                block: utf8_block,
+                bits_per_length: 32,
+            },
+            VariablePackedFieldData::Variable {
+                block: bin_block,
+                bits_per_length: 32,
+            },
+            VariablePackedFieldData::Variable {
+                block: large_block,
+                bits_per_length: 64,
+            },
+        ];
+        let field_metadata = vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![9_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(8), 8),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(32), 32),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64), 64),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(128), 128),
+            EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(32)),
+                32,
+            ),
+            EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(32)),
+                32,
+            ),
+            EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(64)),
+                64,
+            ),
+        ];
+
+        let (compressed, _) = PackedStructVariablePerValueEncoder::zip_variable_outer_rows(
+            num_rows as u64,
+            &field_data,
+            field_metadata,
+        )?;
+        let PerValueDataBlock::Variable(zipped) = compressed else {
+            panic!("expected variable packed output");
+        };
+
+        assert_eq!(zipped.num_values, num_rows as u64);
+        assert_eq!(zipped.bits_per_offset, 32);
+        assert_eq!(zipped.data.as_ref(), oracle_row_data.as_slice());
+        assert_eq!(
+            zipped.offsets.borrow_to_typed_slice::<u32>().as_ref(),
+            oracle_row_offsets.as_slice()
+        );
+
+        let decompressor = PackedStructVariablePerValueDecompressor::new(vec![
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 0,
+                    decompressor: Arc::new(
+                        crate::encodings::physical::constant::TypedConstantPerValueDecompressor::try_new(
+                            Some(&DataType::UInt8),
+                            LanceBuffer::from(vec![9_u8]),
+                        )?,
+                    ),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 8,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat { bits_per_value: 8 },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 32,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat { bits_per_value: 32 },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 64,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat { bits_per_value: 64 },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 128,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat {
+                            bits_per_value: 128,
+                        },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 32,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 32,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 64,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            },
+        ]);
+
+        let bound = decompressor
+            .decompressed_size(
+                zipped.data.as_ref(),
+                zipped.offsets.as_ref(),
+                zipped.bits_per_offset,
+            )
+            .expect("decompressed_size should succeed");
+        let decoded = decompressor.decompress(zipped)?;
+
+        if num_rows == 0 {
+            assert!(matches!(
+                decoded,
+                DataBlock::AllNull(AllNullDataBlock { num_values: 0 })
+            ));
+            return Ok(());
+        }
+
+        let DataBlock::Struct(decoded_struct) = decoded else {
+            panic!("expected struct datablock");
+        };
+        assert_eq!(decoded_struct.children.len(), 8);
+        assert!(bound >= decoded_struct.data_size());
+
+        let c0 = decoded_struct.children[0].as_fixed_width_ref().unwrap();
+        assert_eq!(c0.data.as_ref(), vec![9_u8; num_rows].as_slice());
+
+        let c1 = decoded_struct.children[1].as_fixed_width_ref().unwrap();
+        assert_eq!(c1.data.as_ref(), u8_vals.as_slice());
+
+        let c2 = decoded_struct.children[2].as_fixed_width_ref().unwrap();
+        assert_eq!(
+            c2.data.borrow_to_typed_slice::<i32>().as_ref(),
+            i32_vals.as_slice()
+        );
+
+        let c3 = decoded_struct.children[3].as_fixed_width_ref().unwrap();
+        assert_eq!(
+            c3.data.borrow_to_typed_slice::<i64>().as_ref(),
+            i64_vals.as_slice()
+        );
+
+        let c4 = decoded_struct.children[4].as_fixed_width_ref().unwrap();
+        assert_eq!(c4.data.as_ref(), fsb16_raw.as_slice());
+
+        let c5 = decoded_struct.children[5].as_variable_width_ref().unwrap();
+        assert_eq!(c5.bits_per_offset, 32);
+        assert_eq!(c5.data.as_ref(), utf8_bytes.as_slice());
+        assert_eq!(
+            c5.offsets.borrow_to_typed_slice::<u32>().as_ref(),
+            utf8_offsets.as_slice()
+        );
+
+        let c6 = decoded_struct.children[6].as_variable_width_ref().unwrap();
+        assert_eq!(c6.bits_per_offset, 32);
+        assert_eq!(c6.data.as_ref(), bin_bytes.as_slice());
+        assert_eq!(
+            c6.offsets.borrow_to_typed_slice::<u32>().as_ref(),
+            bin_offsets.as_slice()
+        );
+
+        let c7 = decoded_struct.children[7].as_variable_width_ref().unwrap();
+        assert_eq!(c7.bits_per_offset, 64);
+        assert_eq!(c7.data.as_ref(), large_bytes.as_slice());
+        assert_eq!(
+            c7.offsets.borrow_to_typed_slice::<u64>().as_ref(),
+            large_offsets.as_slice()
+        );
+
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::u32_offsets(32)]
+    #[case::u64_offsets(64)]
+    fn variable_packed_struct_handles_unaligned_offsets_and_empty_rows(
+        #[case] outer_bits: u8,
+    ) -> Result<()> {
+        // Encode with unaligned 32-bit and 64-bit child offsets buffers.
+        let id_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(vec![10_u32, 20, 30]),
+            bits_per_value: 32,
+            num_values: 3,
+            block_info: BlockInfo::new(),
+        };
+        let u32_offs_raw: Vec<u8> = [0_u32, 2, 2, 5]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let u64_offs_raw: Vec<u8> = [0_u64, 1, 4, 4]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let field_data = vec![
+            VariablePackedFieldData::Fixed(id_block),
+            VariablePackedFieldData::Variable {
+                block: VariableWidthBlock {
+                    data: LanceBuffer::from(b"hiabc".to_vec()),
+                    bits_per_offset: 32,
+                    offsets: make_unaligned_lance_buffer(&u32_offs_raw),
+                    num_values: 3,
+                    block_info: BlockInfo::new(),
+                },
+                bits_per_length: 32,
+            },
+            VariablePackedFieldData::Variable {
+                block: VariableWidthBlock {
+                    data: LanceBuffer::from(b"z123".to_vec()),
+                    bits_per_offset: 64,
+                    offsets: make_unaligned_lance_buffer(&u64_offs_raw),
+                    num_values: 3,
+                    block_info: BlockInfo::new(),
+                },
+                bits_per_length: 64,
+            },
+        ];
+        let meta = vec![
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(32), 32),
+            EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(32)),
+                32,
+            ),
+            EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(64)),
+                64,
+            ),
+        ];
+
+        let (compressed, _) =
+            PackedStructVariablePerValueEncoder::zip_variable_outer_rows(3, &field_data, meta)?;
+        let PerValueDataBlock::Variable(zipped) = compressed else {
+            panic!("expected variable output");
+        };
+
+        // Insert a leading prefix, an empty visible row between row 0 and row 1, and a trailing empty row,
+        // backed by an unaligned outer offsets buffer.
+        let zipped_offs = zipped.offsets.borrow_to_typed_slice::<u32>();
+        let r0 = &zipped.data[zipped_offs[0] as usize..zipped_offs[1] as usize];
+        let r1 = &zipped.data[zipped_offs[1] as usize..zipped_offs[2] as usize];
+        let r2 = &zipped.data[zipped_offs[2] as usize..zipped_offs[3] as usize];
+
+        let mut packed = vec![0xFF_u8; 3]; // leading unused bytes
+        let o0 = packed.len();
+        packed.extend_from_slice(r0);
+        let o1 = packed.len();
+        // empty row between r0 and r1
+        let o2 = o1;
+        packed.extend_from_slice(r1);
+        let o3 = packed.len();
+        packed.extend_from_slice(r2);
+        let o4 = packed.len();
+        // trailing empty row
+        let o5 = o4;
+
+        let raw_outer_offsets: Vec<u8> = if outer_bits == 32 {
+            [o0, o1, o2, o3, o4, o5]
+                .iter()
+                .flat_map(|&v| (v as u32).to_le_bytes())
+                .collect()
+        } else {
+            [o0, o1, o2, o3, o4, o5]
+                .iter()
+                .flat_map(|&v| (v as u64).to_le_bytes())
+                .collect()
+        };
+
+        let decompressor = PackedStructVariablePerValueDecompressor::new(vec![
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 32,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat { bits_per_value: 32 },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 32,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 64,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            },
+        ]);
+
+        let decoded = decompressor.decompress(VariableWidthBlock {
+            data: LanceBuffer::from(packed),
+            bits_per_offset: outer_bits,
+            offsets: make_unaligned_lance_buffer(&raw_outer_offsets),
+            num_values: 5,
+            block_info: BlockInfo::new(),
+        })?;
+        let DataBlock::Struct(decoded_struct) = decoded else {
+            panic!("expected struct");
+        };
+
+        assert_eq!(
+            decoded_struct.children[0]
+                .as_fixed_width_ref()
+                .unwrap()
+                .data
+                .borrow_to_typed_slice::<u32>()
+                .as_ref(),
+            &[10_u32, 0, 20, 30, 0]
+        );
+        let c1 = decoded_struct.children[1].as_variable_width_ref().unwrap();
+        assert_eq!(c1.data.as_ref(), b"hiabc");
+        assert_eq!(
+            c1.offsets.borrow_to_typed_slice::<i32>().as_ref(),
+            &[0_i32, 2, 2, 2, 5, 5]
+        );
+        let c2 = decoded_struct.children[2].as_variable_width_ref().unwrap();
+        assert_eq!(c2.data.as_ref(), b"z123");
+        assert_eq!(
+            c2.offsets.borrow_to_typed_slice::<i64>().as_ref(),
+            &[0_i64, 1, 1, 4, 4, 4]
+        );
+
+        // All-ZeroWidth encode produces empty data buffer and all-zero offsets.
+        let (zero_compressed, _) = PackedStructVariablePerValueEncoder::zip_variable_outer_rows(
+            3,
+            &[VariablePackedFieldData::ZeroWidth],
+            vec![EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![1_u8].into())),
+                0,
+            )],
+        )?;
+        let PerValueDataBlock::Variable(zero_zipped) = zero_compressed else {
+            panic!("expected variable output");
+        };
+        assert!(zero_zipped.data.is_empty());
+        assert_eq!(
+            zero_zipped.offsets.borrow_to_typed_slice::<u32>().as_ref(),
+            &[0_u32, 0, 0, 0]
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn variable_packed_struct_rejects_malformed_inputs_without_panicking() {
+        let var32_meta = vec![EncodingUtils::packed_struct_field_variable(
+            EncodingUtils::variable(EncodingUtils::flat(32)),
+            32,
+        )];
+
+        // 1. Encode rejects child offsets buffer whose byte length is not divisible by offset width
+        //    (previously panicked inside borrow_to_typed_slice).
+        let err = PackedStructVariablePerValueEncoder::zip_variable_outer_rows(
+            1,
+            &[VariablePackedFieldData::Variable {
+                block: VariableWidthBlock {
+                    data: LanceBuffer::from(b"abc".to_vec()),
+                    bits_per_offset: 32,
+                    offsets: LanceBuffer::from(vec![0_u8; 5]),
+                    num_values: 1,
+                    block_info: BlockInfo::new(),
+                },
+                bits_per_length: 32,
+            }],
+            var32_meta.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        // 2. Encode rejects decreasing variable child offsets without subtraction underflow panic.
+        let err = PackedStructVariablePerValueEncoder::zip_variable_outer_rows(
+            2,
+            &[VariablePackedFieldData::Variable {
+                block: VariableWidthBlock {
+                    data: LanceBuffer::from(b"hello".to_vec()),
+                    bits_per_offset: 32,
+                    offsets: LanceBuffer::reinterpret_vec(vec![0_u32, 5, 2]),
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                },
+                bits_per_length: 32,
+            }],
+            var32_meta.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        // 3. Encode rejects length prefix width mismatch.
+        let err = PackedStructVariablePerValueEncoder::zip_variable_outer_rows(
+            1,
+            &[VariablePackedFieldData::Variable {
+                block: VariableWidthBlock {
+                    data: LanceBuffer::from(b"ab".to_vec()),
+                    bits_per_offset: 32,
+                    offsets: LanceBuffer::reinterpret_vec(vec![0_u32, 2]),
+                    num_values: 1,
+                    block_info: BlockInfo::new(),
+                },
+                bits_per_length: 64,
+            }],
+            var32_meta,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        let dec64 =
+            PackedStructVariablePerValueDecompressor::new(vec![VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 64,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            }]);
+
+        // 4. Decode rejects outer offsets buffer whose byte length is not divisible by 4/8
+        //    (previously panicked inside borrow_to_typed_slice).
+        let err = dec64
+            .decompress(VariableWidthBlock {
+                data: LanceBuffer::empty(),
+                bits_per_offset: 32,
+                offsets: LanceBuffer::from(vec![0_u8; 5]),
+                num_values: 1,
+                block_info: BlockInfo::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        // 5. Decode rejects corrupt u64::MAX variable length prefix without cursor addition overflow.
+        let mut corrupt_row = vec![0_u8; 1]; // non-zero starting offset so cursor > 0
+        corrupt_row.extend_from_slice(&u64::MAX.to_le_bytes());
+        let err = dec64
+            .decompress(VariableWidthBlock {
+                data: LanceBuffer::from(corrupt_row),
+                bits_per_offset: 32,
+                offsets: LanceBuffer::reinterpret_vec(vec![1_u32, 9_u32]),
+                num_values: 1,
+                block_info: BlockInfo::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("exceeds row bounds"), "{err}");
+
+        // 6. Decode rejects trailing unconsumed bytes in a row.
+        let mut trailing_row = Vec::new();
+        trailing_row.extend_from_slice(&2_u64.to_le_bytes());
+        trailing_row.extend_from_slice(b"ok!");
+        let err = dec64
+            .decompress(VariableWidthBlock {
+                data: LanceBuffer::from(trailing_row),
+                bits_per_offset: 32,
+                offsets: LanceBuffer::reinterpret_vec(vec![0_u32, 11_u32]),
+                num_values: 1,
+                block_info: BlockInfo::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(
+            err.to_string().contains("did not consume full row"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn variable_packed_struct_decompress_avoids_over_allocating_variable_child_buffers()
+    -> Result<()> {
+        let num_rows = 256usize;
+        let payload = vec![b'a'; 32];
+
+        // 1. Single variable child with two 8-byte fixed siblings: variable child buffer capacity
+        //    must match exact payload bytes (excluding fixed fields and length prefixes).
+        let mut single_var_data = Vec::new();
+        let mut single_var_offsets = vec![0_u32];
+        for row in 0..num_rows {
+            single_var_data.extend_from_slice(&(row as u64).to_le_bytes());
+            single_var_data.extend_from_slice(&((row * 2) as u64).to_le_bytes());
+            single_var_data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            single_var_data.extend_from_slice(&payload);
+            single_var_offsets.push(single_var_data.len() as u32);
+        }
+        let packed_len_single = single_var_data.len();
+        let single_dec = PackedStructVariablePerValueDecompressor::new(vec![
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 64,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat { bits_per_value: 64 },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Fixed {
+                    bits_per_value: 64,
+                    decompressor: Arc::new(ValueDecompressor::from_flat(
+                        &crate::format::metadata::Flat { bits_per_value: 64 },
+                    )),
+                },
+            },
+            VariablePackedStructFieldDecoder {
+                kind: VariablePackedStructFieldKind::Variable {
+                    bits_per_length: 32,
+                    decompressor: Arc::new(VariableDecoder {}),
+                },
+            },
+        ]);
+        let decoded = single_dec.decompress(VariableWidthBlock {
+            data: LanceBuffer::from(single_var_data),
+            bits_per_offset: 32,
+            offsets: LanceBuffer::reinterpret_vec(single_var_offsets),
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        })?;
+        let DataBlock::Struct(decoded_struct) = decoded else {
+            panic!("expected struct");
+        };
+        let var_child = decoded_struct.children[2].as_variable_width_ref().unwrap();
+        let expected_payload_len = num_rows * payload.len();
+        let retained_cap = var_child.data.clone().into_buffer().capacity();
+        assert_eq!(var_child.data.len(), expected_payload_len);
+        assert!(
+            retained_cap < packed_len_single,
+            "single variable child retained {retained_cap} bytes (packed input was {packed_len_single}, exact payload {expected_payload_len})"
+        );
+        assert_eq!(retained_cap, expected_payload_len);
+
+        // 2. Four equal-sized variable children: total retained child data capacity must stay near
+        //    1x total payload rather than 4x packed input size.
+        let mut multi_var_data = Vec::new();
+        let mut multi_var_offsets = vec![0_u32];
+        for _ in 0..num_rows {
+            for _ in 0..4 {
+                multi_var_data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                multi_var_data.extend_from_slice(&payload);
+            }
+            multi_var_offsets.push(multi_var_data.len() as u32);
+        }
+        let packed_len_multi = multi_var_data.len();
+        let multi_dec = PackedStructVariablePerValueDecompressor::new(
+            (0..4)
+                .map(|_| VariablePackedStructFieldDecoder {
+                    kind: VariablePackedStructFieldKind::Variable {
+                        bits_per_length: 32,
+                        decompressor: Arc::new(VariableDecoder {}),
+                    },
+                })
+                .collect(),
+        );
+        let decoded = multi_dec.decompress(VariableWidthBlock {
+            data: LanceBuffer::from(multi_var_data),
+            bits_per_offset: 32,
+            offsets: LanceBuffer::reinterpret_vec(multi_var_offsets),
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        })?;
+        let DataBlock::Struct(decoded_struct) = decoded else {
+            panic!("expected struct");
+        };
+        let total_retained_cap: usize = decoded_struct
+            .children
+            .iter()
+            .map(|c| {
+                c.as_variable_width_ref()
+                    .unwrap()
+                    .data
+                    .clone()
+                    .into_buffer()
+                    .capacity()
+            })
+            .sum();
+        assert!(
+            total_retained_cap <= packed_len_multi,
+            "4 variable children retained {total_retained_cap} bytes, exceeding packed input {packed_len_multi}"
+        );
+
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::empty(0)]
+    #[case::single(1)]
+    #[case::seventeen(17)]
+    fn fixed_packed_struct_per_value_single_and_multi_field_parity(
+        #[case] num_rows: usize,
+    ) -> Result<()> {
+        let col0: Vec<i32> = (0..num_rows).map(|i| (i as i32) * 11 - 3).collect();
+        let col1: Vec<i64> = (0..num_rows).map(|i| (i as i64) * 97 + 5).collect();
+        let col2: Vec<u8> = (0..num_rows).map(|i| (i * 5 + 1) as u8).collect();
+
+        let col0_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(col0.clone()),
+            bits_per_value: 32,
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        let col1_block = FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(col1.clone()),
+            bits_per_value: 64,
+            num_values: num_rows as u64,
+            block_info: BlockInfo::new(),
+        };
+
+        // Single-field zero-copy path through pack_fixed_rows.
+        let single_field = Field::try_from(&ArrowField::new(
+            "s1",
+            DataType::Struct(vec![ArrowField::new("a", DataType::Int32, false)].into()),
+            false,
+        ))?;
+        let single_enc = PackedStructFixedPerValueEncoder::new(single_field.children);
+        let (compressed, _) = single_enc.compress(DataBlock::Struct(StructDataBlock {
+            children: vec![DataBlock::FixedWidth(col0_block.clone())],
+            block_info: BlockInfo::new(),
+            validity: None,
+        }))?;
+        let PerValueDataBlock::Fixed(single_fixed) = compressed else {
+            panic!("expected fixed output");
+        };
+        let expected_single: Vec<u8> = col0.iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(single_fixed.bits_per_value, 32);
+        assert_eq!(single_fixed.num_values, num_rows as u64);
+        assert_eq!(single_fixed.data.as_ref(), expected_single.as_slice());
+
+        // Three-field path through pack_fixed_rows.
+        let multi_field = Field::try_from(&ArrowField::new(
+            "s3",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("a", DataType::Int32, false),
+                    ArrowField::new("b", DataType::Int64, false),
+                    ArrowField::new("c", DataType::UInt8, false),
+                ]
+                .into(),
+            ),
+            false,
+        ))?;
+        let multi_enc = PackedStructFixedPerValueEncoder::new(multi_field.children);
+        let (compressed, _) = multi_enc.compress(DataBlock::Struct(StructDataBlock {
+            children: vec![
+                DataBlock::FixedWidth(col0_block),
+                DataBlock::FixedWidth(col1_block),
+                DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::from(col2.clone()),
+                    bits_per_value: 8,
+                    num_values: num_rows as u64,
+                    block_info: BlockInfo::new(),
+                }),
+            ],
+            block_info: BlockInfo::new(),
+            validity: None,
+        }))?;
+        let PerValueDataBlock::Fixed(multi_fixed) = compressed else {
+            panic!("expected fixed output");
+        };
+        let mut expected_multi = Vec::with_capacity(num_rows * 13);
+        for row in 0..num_rows {
+            expected_multi.extend_from_slice(&col0[row].to_le_bytes());
+            expected_multi.extend_from_slice(&col1[row].to_le_bytes());
+            expected_multi.push(col2[row]);
+        }
+        assert_eq!(multi_fixed.bits_per_value, 104);
+        assert_eq!(multi_fixed.num_values, num_rows as u64);
+        assert_eq!(multi_fixed.data.as_ref(), expected_multi.as_slice());
+
+        Ok(())
     }
 }
