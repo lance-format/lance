@@ -325,6 +325,23 @@ mod tests {
     }
 
     #[test]
+    fn test_combined_maxscore_boost_keeps_later_top_hit() {
+        let scorer = test_scorer();
+        let mut cursors = [term(1.0, &[(0, 1.0), (1, 2.0)])];
+        let scoring = CombinedFieldsScoring {
+            operator: Operator::Or,
+            boost: 3.0,
+        };
+
+        // Row 0 fills the heap with a score of 3, above the unboosted term
+        // ceiling of about 2.2. Pruning there would skip the better row 1.
+        let (top, _) = combined_maxscore(&mut cursors, |_| 5.0, 1, scoring, &scorer).unwrap();
+        let Reverse(hit) = top.peek().unwrap();
+        assert_eq!(hit.row_id.0, 1);
+        assert_eq!(hit.score.0, scoring.boost * scorer.doc_weight(2.0, 5.0));
+    }
+
+    #[test]
     fn test_combined_maxscore_and_zero_boost_keeps_lowest_matching_row_ids() {
         let scorer = test_scorer();
         let build = || {
