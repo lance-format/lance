@@ -222,6 +222,23 @@ def test_bf16_pandas_array_indexers(indexer, expected):
     assert actual.tolist() == bfloat16_array(expected).to_pylist()
 
 
+@pytest.mark.parametrize("dtype", [np.uint64, "UInt64"])
+def test_bf16_pandas_unsigned_indices(dtype):
+    array = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    make_indices = pd.array if dtype == "UInt64" else np.array
+    valid = make_indices([1, 0], dtype=dtype)
+    assert array[valid].tolist() == bfloat16_array([2.0, 1.0]).to_pylist()
+
+    # Casting this index to np.intp first turns it into the -1 fill sentinel.
+    invalid = make_indices([np.iinfo(np.uint64).max], dtype=dtype)
+    with pytest.raises(IndexError):
+        array[invalid]
+    with pytest.raises(IndexError):
+        array.take(invalid)
+    with pytest.raises(IndexError):
+        array.take(invalid, allow_fill=True)
+
+
 def test_bf16_pandas_to_numpy_from_table(provide_pandas):
     from ml_dtypes import bfloat16
 

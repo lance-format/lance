@@ -140,7 +140,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer, is_iterator
+    from pandas.api.types import is_integer, is_iterator, is_unsigned_integer_dtype
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -198,6 +198,7 @@ if _PANDAS_AVAILABLE:
             if isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
 
+            self._check_unsigned_indices(item)
             item = check_array_indexer(self, item)
             if not isinstance(item, np.ndarray):
                 raise NotImplementedError()
@@ -212,7 +213,15 @@ if _PANDAS_AVAILABLE:
         def nbytes(self):
             return self.data.nbytes
 
+        def _check_unsigned_indices(self, indices):
+            # Both check_array_indexer and take cast to signed np.intp. Check
+            # first so a large unsigned index cannot become a negative position.
+            if is_unsigned_integer_dtype(getattr(indices, "dtype", None)):
+                if (indices >= len(self)).any():
+                    raise IndexError("indices are out-of-bounds")
+
         def take(self, indices, *, allow_fill=False, fill_value=None):
+            self._check_unsigned_indices(indices)
             indices = np.asarray(indices, dtype=np.intp)
             n = len(self)
             if allow_fill:
