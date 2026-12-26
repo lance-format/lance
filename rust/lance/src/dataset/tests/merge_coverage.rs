@@ -204,8 +204,11 @@ async fn btree_merge_and_commit(
 }
 
 /// A restore removes an overlay the segments indexed: coverage is dropped.
+#[rstest]
 #[tokio::test]
-async fn test_btree_merge_drops_coverage_a_restore_took_an_overlay_from() {
+async fn test_btree_merge_drops_coverage_a_restore_took_an_overlay_from(
+    #[values(false, true)] clean_build: bool,
+) {
     let mut dataset = create_base_dataset_with(false).await;
     dataset
         .create_index(
@@ -245,6 +248,9 @@ async fn test_btree_merge_drops_coverage_a_restore_took_an_overlay_from() {
 
     let mut dataset = dataset.checkout_version(before_overlay).await.unwrap();
     dataset.restore().await.unwrap();
+    if clean_build {
+        clean_up(&dataset, vec![staged[0].dataset_version]).await;
+    }
     let dataset = Box::pin(btree_merge_and_commit(dataset, staged)).await;
 
     assert_eq!(
@@ -712,8 +718,11 @@ async fn test_rtree_merge_keeps_coverage_when_a_materialized_overlay_is_on_anoth
 }
 
 /// The same rule for BTree: an overlay folded in by compaction drops coverage.
+#[rstest]
 #[tokio::test]
-async fn test_btree_merge_drops_a_fragment_a_compaction_materialized_an_overlay_into() {
+async fn test_btree_merge_drops_a_fragment_a_compaction_materialized_an_overlay_into(
+    #[values(false, true)] clean_build: bool,
+) {
     let (dataset, staged) = btree_staged().await;
     let source = dataset.get_fragments()[0].id() as u64;
     let mut dataset = commit_overlay(
@@ -726,6 +735,9 @@ async fn test_btree_merge_drops_a_fragment_a_compaction_materialized_an_overlay_
     )
     .await;
     btree_compact(&mut dataset).await;
+    if clean_build {
+        clean_up(&dataset, vec![staged[0].dataset_version]).await;
+    }
     assert!(
         dataset
             .get_fragments()
@@ -1362,6 +1374,23 @@ async fn val_table(uri: &str, fragments: i32) -> Dataset {
     dataset
 }
 
+async fn rewrite_column(dataset: Dataset, id: i32, column: &str) -> Dataset {
+    let patch = arrow_array::record_batch!(("id", Int32, [id]), (column, Int32, [999])).unwrap();
+    let schema = patch.schema();
+    let mut merge = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()]).unwrap();
+    merge
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns);
+    let (updated, _) = merge
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new([Ok(patch)], schema))
+        .await
+        .unwrap();
+    Arc::unwrap_or_clone(updated)
+}
+
 /// One uncommitted `val_idx` segment per fragment in `fragments`.
 async fn stage_val(dataset: &Dataset, fragments: Vec<u32>) -> Vec<IndexMetadata> {
     crate::utils::test::stage_index_segments(
@@ -1472,21 +1501,7 @@ async fn test_merge_validates_the_source_serving_each_output(
     let before_update = dataset.manifest.version;
 
     if update {
-        let patch =
-            arrow_array::record_batch!(("id", Int32, [ROWS]), ("val", Int32, [999])).unwrap();
-        let schema = patch.schema();
-        let mut merge = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()]).unwrap();
-        merge
-            .when_matched(WhenMatched::UpdateAll)
-            .when_not_matched(WhenNotMatched::DoNothing)
-            .write_mode(MergeInsertWriteMode::RewriteColumns);
-        let (updated, _) = merge
-            .try_build()
-            .unwrap()
-            .execute_reader(RecordBatchIterator::new([Ok(patch)], schema))
-            .await
-            .unwrap();
-        dataset = Arc::unwrap_or_clone(updated);
+        dataset = rewrite_column(dataset, ROWS, "val").await;
     } else {
         // Date the direct segment later without changing its indexed data.
         dataset.update_config([("touched", "true")]).await.unwrap();
@@ -1552,11 +1567,31 @@ async fn test_merge_keeps_the_direct_source_through_a_later_shared_destination()
 }
 
 /// Refreshing a live fragment beside a compaction preserves coverage of both groups.
+#[rstest]
+#[case::retained(false, false)]
+#[case::cleaned(true, false)]
+#[case::mixed_segment(true, true)]
 #[tokio::test]
-async fn test_btree_merge_refreshes_an_overlaid_fragment_beside_a_compaction() {
+async fn test_btree_merge_refreshes_an_overlaid_fragment_beside_a_compaction(
+    #[case] clean_build: bool,
+    #[case] single_segment: bool,
+) {
     let dir = TempStrDir::default();
-    let dataset = val_table(dir.as_str(), 3).await;
-    let staged = stage_val(&dataset, vec![0, 1, 2]).await;
+    let mut dataset = val_table(dir.as_str(), 3).await;
+    let built = dataset.version_id();
+    let staged = if single_segment {
+        vec![
+            dataset
+                .create_index_builder(&["val"], IndexType::BTree, &ScalarIndexParams::default())
+                .name("val_idx".into())
+                .fragments(vec![0, 1, 2])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        ]
+    } else {
+        stage_val(&dataset, vec![0, 1, 2]).await
+    };
     let val = dataset.schema().field("val").unwrap().id;
     let mut dataset = commit_overlay(
         dataset,
@@ -1574,6 +1609,10 @@ async fn test_btree_merge_refreshes_an_overlaid_fragment_beside_a_compaction() {
         ..Default::default()
     };
     compact_files(&mut dataset, options, None).await.unwrap();
+    if clean_build {
+        clean_up(&dataset, vec![built]).await;
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
     let compacted = fragment_ids(&dataset)
         .into_iter()
         .find(|id| *id != 2)
@@ -1681,13 +1720,29 @@ async fn clean_up(dataset: &Dataset, versions: Vec<u64>) {
     dataset.cleanup_with_policy(policy).await.unwrap();
 }
 
+async fn remove_build_record(dataset: &Dataset, segment: &IndexMetadata) {
+    let directory = dataset.indices_dir().join(segment.uuid.to_string());
+    dataset
+        .table_state
+        .storage
+        .delete(&directory.join(crate::index::provenance::STAGED_COVERAGE_FILE))
+        .await
+        .unwrap();
+}
+
+#[rstest]
 #[tokio::test]
-async fn test_merge_after_cleanup_only_trusts_registered_input_coverage() {
+async fn test_merge_after_cleanup_requires_proof_for_unregistered_input(
+    #[values(false, true)] keep_record: bool,
+) {
     let dir = TempStrDir::default();
     let mut dataset = val_table(dir.as_str(), 2).await;
     let build_version = dataset.manifest.version;
     let mut staged = stage_val(&dataset, vec![0, 1]).await;
     let uncommitted = staged.pop().unwrap();
+    if !keep_record {
+        remove_build_record(&dataset, &uncommitted).await;
+    }
     dataset
         .commit_existing_index_segments("val_idx", "val", staged)
         .await
@@ -1700,7 +1755,11 @@ async fn test_merge_after_cleanup_only_trusts_registered_input_coverage() {
         .merge_existing_index_segments(sources)
         .await
         .unwrap();
-    assert_eq!(merged.fragment_bitmap, Some([0].into_iter().collect()));
+    let mut expected = RoaringBitmap::from_iter([0]);
+    if keep_record {
+        expected.insert(1);
+    }
+    assert_eq!(merged.fragment_bitmap, Some(expected));
     dataset
         .commit_existing_index_segments("val_idx", "val", vec![merged])
         .await
@@ -1709,15 +1768,279 @@ async fn test_merge_after_cleanup_only_trusts_registered_input_coverage() {
     assert_val_lookups_match_scan(&dataset, [0, ROWS * 10], "").await;
 }
 
-/// Segments staged at two versions, one of which is cleaned up before the
-/// merge: only the group staged at the lost version is left out, and the merge
-/// and its commit go through.
+#[derive(Debug, PartialEq)]
+enum Change {
+    Config,
+    Delete,
+    Restore,
+    Rewrite,
+    RewriteOther,
+}
+
+/// The build manifest has gone away. The index must still find every live row,
+/// including rows in a fragment whose old postings cannot be trusted.
+#[rstest]
 #[tokio::test]
-async fn test_btree_merge_leaves_out_only_a_group_whose_build_version_is_gone() {
+async fn test_staged_coverage_after_build_cleanup(
+    #[values(
+        Change::Config,
+        Change::Delete,
+        Change::Restore,
+        Change::Rewrite,
+        Change::RewriteOther
+    )]
+    change: Change,
+    #[values(false, true)] merge: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table(dir.as_str(), 3).await;
+    let original = dataset.version_id();
+    if change == Change::Restore {
+        dataset.delete("id = 1").await.unwrap();
+    }
+    let built = dataset.version_id();
+    let mut segments = Vec::new();
+    for fragments in [vec![0, 1], vec![2]] {
+        segments.push(
+            dataset
+                .create_index_builder(&["val"], IndexType::BTree, &ScalarIndexParams::default())
+                .name("val_idx".into())
+                .fragments(fragments)
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    match change {
+        Change::Restore => {
+            dataset = dataset.checkout_version(original).await.unwrap();
+            dataset.restore().await.unwrap();
+        }
+        Change::Delete => {
+            dataset.delete("id = 1").await.unwrap();
+        }
+        Change::Rewrite => dataset = rewrite_column(dataset, 1, "val").await,
+        Change::RewriteOther => dataset = rewrite_column(dataset, 1, "spare").await,
+        Change::Config => {
+            dataset.update_config([("next", "batch")]).await.unwrap();
+        }
+    }
+    clean_up(&dataset, vec![built]).await;
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+    assert!(matches!(
+        dataset.checkout_version(built).await,
+        Err(crate::Error::DatasetNotFound { .. }
+            | crate::Error::NotFound { .. }
+            | crate::Error::VersionNotFound { .. })
+    ));
+    if merge {
+        if change == Change::Config {
+            segments[0].files = None;
+            segments[1].files = Some(Vec::new());
+        }
+        segments = vec![
+            dataset
+                .merge_existing_index_segments(segments)
+                .await
+                .unwrap(),
+        ];
+    }
+    dataset
+        .commit_existing_index_segments("val_idx", "val", segments)
+        .await
+        .unwrap();
+    let indices = dataset.load_indices_by_name("val_idx").await.unwrap();
+    let covered = indices.iter().fold(RoaringBitmap::new(), |mut all, index| {
+        all |= index.fragment_bitmap.as_ref().unwrap();
+        all
+    });
+    let expected = match change {
+        Change::Restore | Change::Rewrite => vec![1, 2],
+        Change::Config | Change::Delete | Change::RewriteOther => vec![0, 1, 2],
+    };
+    assert_eq!(covered, RoaringBitmap::from_iter(expected));
+    assert_uses_val_idx(&dataset, "val = 70").await;
+    assert_val_lookups_match_scan(&dataset, [0, 10, 70, 120, 999], "").await;
+}
+
+/// Neither a sibling fragment nor a later append contributed postings to this build.
+#[rstest]
+#[tokio::test]
+async fn test_merge_after_build_cleanup_rejects_inflated_coverage(
+    #[values(false, true)] clean_before_merge: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table(dir.as_str(), 3).await;
+    let built = dataset.version_id();
+    let mut staged = stage_val(&dataset, vec![0, 1]).await;
+    dataset.update_config([("next", "batch")]).await.unwrap();
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [18]),
+        ("val", Int32, [180]),
+        ("spare", Int32, [42])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    dataset
+        .append(RecordBatchIterator::new([Ok(batch)], schema), None)
+        .await
+        .unwrap();
+    if clean_before_merge {
+        clean_up(&dataset, vec![built]).await;
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
+    staged[0].fragment_bitmap.as_mut().unwrap().extend([2, 3]);
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    if !clean_before_merge {
+        clean_up(&dataset, vec![built]).await;
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
+    let coverage = merged.fragment_bitmap.clone();
+    dataset
+        .commit_existing_index_segments("val_idx", "val", vec![merged])
+        .await
+        .unwrap();
+    assert_val_lookups_match_scan(&dataset, [0, 70, 120, 180], "").await;
+    assert_eq!(coverage, Some(RoaringBitmap::from_iter([0, 1])));
+}
+
+/// The file for fragment 0 cannot supply fragment 2, even when the
+/// coordinator did not send a file list or a remap bypasses normalization.
+#[rstest]
+#[case::same_snapshot(false, false)]
+#[case::deferred_compaction(true, false)]
+#[case::older_watermark(true, true)]
+#[tokio::test]
+async fn test_merge_rejects_an_unindexed_sibling(#[case] compact: bool, #[case] backdate: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table(dir.as_str(), 3).await;
+    let original = dataset.version_id();
+    if backdate {
+        dataset.update_config([("next", "batch")]).await.unwrap();
+    }
+    let mut staged = stage_val(&dataset, vec![0, 1]).await;
+    if backdate {
+        staged[0].dataset_version = original;
+    }
+    staged[0].fragment_bitmap.as_mut().unwrap().insert(2);
+    let expected = if compact {
+        RoaringBitmap::from_iter([compact_deferred(&mut dataset, &[0, 1]).await])
+    } else {
+        staged[0].files = Some(Vec::new());
+        RoaringBitmap::from_iter([0, 1])
+    };
+    let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
+    let coverage = merged.fragment_bitmap.clone();
+    dataset
+        .commit_existing_index_segments("val_idx", "val", vec![merged])
+        .await
+        .unwrap();
+    assert_val_lookups_match_scan(&dataset, [0, 60, 120], "").await;
+    assert_eq!(coverage, Some(expected));
+}
+
+/// A merge includes overlays through its own snapshot. The caller must
+/// not advance its watermark past a subsequent update.
+#[rstest]
+#[case::at_overlay(false)]
+#[case::merge_again(true)]
+#[tokio::test]
+async fn test_merge_after_build_cleanup_rejects_advanced_watermark(#[case] merge_again: bool) {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table(dir.as_str(), 2).await;
+    commit_val_idx(&mut dataset, IndexType::BTree).await;
+    let registered = dataset.load_indices_by_name("val_idx").await.unwrap();
+    let mut merged = dataset
+        .merge_existing_index_segments(registered)
+        .await
+        .unwrap();
+    assert_eq!(merged.dataset_version, dataset.version_id());
+    let field = dataset.schema().field("val").unwrap().id;
+    let mut dataset = commit_overlay(
+        dataset,
+        "overlay",
+        1,
+        &[field],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+        vec![i32_array([Some(999)])],
+    )
+    .await;
+    let overlay = dataset.version_id();
+    let claimed = if merge_again {
+        dataset.update_config([("next", "merge")]).await.unwrap();
+        dataset.version_id()
+    } else {
+        overlay
+    };
+    merged.dataset_version = claimed;
+    dataset.drop_index("val_idx").await.unwrap();
+    clean_up(&dataset, vec![claimed]).await;
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
+    if merge_again {
+        merged = dataset
+            .merge_existing_index_segments(vec![merged])
+            .await
+            .unwrap();
+    }
+    dataset
+        .commit_existing_index_segments("val_idx", "val", vec![merged])
+        .await
+        .unwrap();
+    assert_val_lookups_match_scan(&dataset, [0, 60, 999], "").await;
+    let indices = dataset.load_indices_by_name("val_idx").await.unwrap();
+    assert!(
+        indices
+            .iter()
+            .all(|idx| !idx.fragment_bitmap.as_ref().unwrap().contains(1))
+    );
+}
+
+/// An unrelated earlier compaction can predate publication of the source.
+#[tokio::test]
+async fn test_registered_merge_after_build_cleanup_skips_unrelated_rewrite() {
+    let dir = TempStrDir::default();
+    let mut dataset = val_table(dir.as_str(), 4).await;
+    let built = dataset.version_id();
+    let staged = dataset
+        .create_index_builder(&["val"], IndexType::BTree, &ScalarIndexParams::default())
+        .name("val_idx".into())
+        .fragments(vec![2, 3])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    dataset.update_config([("next", "batch")]).await.unwrap();
+    let unrelated = compact_deferred(&mut dataset, &[0, 1]).await;
+    dataset
+        .commit_existing_index_segments("val_idx", "val", vec![staged])
+        .await
+        .unwrap();
+    let destination = compact_deferred(&mut dataset, &[2, 3]).await;
+    assert!(destination > unrelated);
+    clean_up(&dataset, vec![built]).await;
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    let registered = dataset.load_indices_by_name("val_idx").await.unwrap();
+    let merged = dataset
+        .merge_existing_index_segments(registered)
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([destination]))
+    );
+}
+
+/// A retained pre-rewrite manifest can still confirm the inputs of the first
+/// group. Without the build record only the second group can be verified.
+#[rstest]
+#[tokio::test]
+async fn test_btree_merge_after_build_cleanup(#[values(false, true)] keep_record: bool) {
     let dir = TempStrDir::default();
     let mut dataset = val_table(dir.as_str(), 4).await;
     let lost = dataset.manifest.version;
     let mut staged = stage_val(&dataset, vec![0, 1]).await;
+    if !keep_record {
+        remove_build_record(&dataset, &staged[0]).await;
+    }
     dataset.update_config([("next", "batch")]).await.unwrap();
     staged.extend(stage_val(&dataset, vec![2, 3]).await);
     let options = CompactionOptions {
@@ -1735,10 +2058,11 @@ async fn test_btree_merge_leaves_out_only_a_group_whose_build_version_is_gone() 
         .unwrap();
 
     assert_val_lookups_match_scan(&dataset, (0..24).map(|id| id * 10), "").await;
-    assert_eq!(
-        val_idx_coverage(&dataset).await,
-        RoaringBitmap::from_iter([fragment_of(&dataset, 12).await])
-    );
+    let mut expected = RoaringBitmap::from_iter([fragment_of(&dataset, 12).await]);
+    if keep_record {
+        expected.insert(fragment_of(&dataset, 0).await);
+    }
+    assert_eq!(val_idx_coverage(&dataset).await, expected);
 }
 
 /// Rewriting a column the index does not cover, even one stored in the same
@@ -1899,22 +2223,53 @@ async fn test_btree_merge_leaves_out_a_rewritten_packed_parent() {
     }
 }
 
-/// RTree segments whose build version was cleaned up merge into an index that
-/// covers nothing rather than failing the merge.
+/// Every source of a shared destination needs proof, even after cleanup.
 #[cfg(feature = "geo")]
+#[rstest]
+#[case::missing_record(false, false)]
+#[case::staged(true, false)]
+#[case::registered(true, true)]
 #[tokio::test]
-async fn test_rtree_merge_covers_nothing_once_its_build_version_is_gone() {
+async fn test_rtree_merge_after_build_cleanup(#[case] keep_record: bool, #[case] registered: bool) {
     let dir = TempStrDir::default();
-    let (mut dataset, params) =
-        geo::dataset_with_committed_rtree_index(dir.as_str(), RTREE_ROWS_PER_FRAGMENT, 2).await;
-    let built = dataset.manifest.version;
-    let sources = fragment_ids(&dataset);
-    let staged = geo::stage_rtree_segments(&mut dataset, &params, sources).await;
+    let (mut dataset, staged, _) = rtree_staged(&dir, 2).await;
+    let built = if registered {
+        dataset.load_indices_by_name("committed_idx").await.unwrap()[0].dataset_version
+    } else {
+        dataset.version_id()
+    };
+    if !keep_record {
+        remove_build_record(&dataset, &staged[0]).await;
+    }
     rtree_compact(&mut dataset, 2).await;
     clean_up(&dataset, vec![built]).await;
+    let mut dataset = Dataset::open(dir.as_str()).await.unwrap();
 
+    if !keep_record {
+        assert_merge_covers_nothing(&dataset, staged, "with an unverified source").await;
+        return;
+    }
+    let staged = if registered {
+        dataset.load_indices_by_name("committed_idx").await.unwrap()
+    } else {
+        staged
+    };
     let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
-    assert!(merged.fragment_bitmap.as_ref().unwrap().is_empty());
+    assert_eq!(
+        merged.fragment_bitmap.as_ref(),
+        Some(dataset.fragment_bitmap().as_ref())
+    );
+    dataset
+        .commit_existing_index_segments("committed_idx", "geometry", vec![merged])
+        .await
+        .unwrap();
+    // Two lines meet at the boundary between the original fragments.
+    super::dataset_geo::assert_rtree_scan_rows(
+        &dataset,
+        "ST_Intersects(geometry, ST_GeomFromText('POINT (10 10)'))",
+        vec![9, 10],
+    )
+    .await;
 }
 
 /// Commits `val_idx` over every fragment of a [`val_table`].
@@ -1961,13 +2316,19 @@ async fn assert_uses_val_idx(dataset: &Dataset, filter: &str) {
 #[tokio::test]
 async fn test_merge_follows_coverage_through_chained_compactions(
     #[values(IndexType::BTree, IndexType::ZoneMap)] index_type: IndexType,
+    #[values(false, true)] clean_build: bool,
 ) {
     let dir = TempStrDir::default();
     let mut dataset = val_table(dir.as_str(), 4).await;
+    let built = dataset.version_id();
     commit_val_idx(&mut dataset, index_type).await;
     let first = compact_deferred(&mut dataset, &[0, 1]).await;
     // Groups are runs of fragment ids, so the output's neighbour is fragment 3.
     let second = compact_deferred(&mut dataset, &[3, first]).await;
+    if clean_build {
+        clean_up(&dataset, vec![built]).await;
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
     let history = dataset.frag_reuse_index().await.unwrap().unwrap();
     assert_eq!(history.details.versions.len(), 2);
     assert!(

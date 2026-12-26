@@ -12,9 +12,10 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::{
-    Freshness, History, Snapshot, StagedCoverageRecord, fragments_with_freshness,
-    fresh_fragments_in_history, has_overlay_newer_than, local_built_coverage, matches_merge_source,
-    read_staged_coverage_record, same_physical_segment, validate_staged_coverage_record,
+    Freshness, History, Snapshot, StagedCoverageMode, StagedCoverageRecord,
+    fragments_with_freshness, fresh_fragments_in_history, has_overlay_newer_than,
+    local_built_coverage, matches_merge_source, read_staged_coverage_record, same_physical_segment,
+    validate_staged_coverage_record,
 };
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::frag_reuse_remapping::{
@@ -34,9 +35,15 @@ pub(super) async fn fresh_fragments_with_build_receipts(
     segments: &[IndexMetadata],
     local_built_indices: &[IndexMetadata],
 ) -> Result<RoaringBitmap> {
-    let (sources, unverified) =
-        sources_with_build_receipts(dataset, reuse, segments, local_built_indices).await?;
     let mut history = History::new(dataset).await?;
+    let (sources, unverified) = sources_with_build_receipts(
+        &history,
+        StagedCoverageMode::Commit,
+        reuse,
+        segments,
+        local_built_indices,
+    )
+    .await?;
     fragments_with_freshness(
         &mut history,
         reuse,
@@ -50,11 +57,13 @@ pub(super) async fn fresh_fragments_with_build_receipts(
 /// Only proven contributions can supply postings. Publication also needs
 /// the rejected fragments to invalidate destinations with incomplete inputs.
 pub(super) async fn sources_with_build_receipts(
-    dataset: &Dataset,
+    history: &History<'_, Dataset>,
+    mode: StagedCoverageMode,
     reuse: &CompactFragReuseIndex,
     segments: &[IndexMetadata],
     local_built_indices: &[IndexMetadata],
 ) -> Result<(Vec<IndexMetadata>, RoaringBitmap)> {
+    let dataset = history.table;
     let registered = dataset
         .table_view()
         .to_table()
@@ -105,38 +114,42 @@ pub(super) async fn sources_with_build_receipts(
                     .await?;
                     continue;
                 }
-                if !is_known_coverage && segment.dataset_version >= dataset.version_id() {
-                    if segment_has_inverted_details(&segment) {
+                if !is_known_coverage && record.snapshot_version == segment.dataset_version {
+                    if segment.dataset_version >= dataset.version_id()
+                        && segment_has_inverted_details(&segment)
+                    {
                         validate_staged_coverage_record(
                             dataset,
                             &segment,
                             &record,
                             snapshot.clone(),
                             Some(dataset),
+                            None,
                         )
                         .await?;
                     }
-                    let recorded: RoaringBitmap = record.fragments.iter().copied().collect();
-                    if segment
-                        .fragment_bitmap
-                        .as_ref()
-                        .is_some_and(|coverage| !coverage.is_subset(&recorded))
+                    // Existence at the build version does not prove membership.
+                    // A saved listing can also name a complete rewrite of the
+                    // recorded sources. Verify its lineage in the claim walk.
+                    let mut recorded: RoaringBitmap = record.fragments.iter().copied().collect();
+                    if let Some(bitmap) = segment.fragment_bitmap.as_mut()
+                        && !bitmap.is_subset(&recorded)
                     {
-                        add_restamped_build_sources(
-                            dataset,
-                            segment,
-                            record,
-                            snapshot,
-                            &mut sources,
-                            &mut unverified,
-                        )
-                        .await?;
-                        continue;
+                        known |= &recorded;
+                        reuse.remap_fragment_bitmap_for_index(&mut recorded, &segment.name)?;
+                        known |= recorded;
+                        unverified |= &*bitmap - &known;
+                        *bitmap &= &known;
                     }
                 }
                 let newer_receipt = record.snapshot_version > segment.dataset_version;
-                if newer_receipt || check_srid_merge_receipt {
-                    let build = validate_build(dataset, &segment, Some((record, snapshot))).await?;
+                let missing_build = history
+                    .retained
+                    .binary_search(&record.snapshot_version)
+                    .is_err();
+                if newer_receipt || check_srid_merge_receipt || missing_build {
+                    let build =
+                        validate_build(dataset, &segment, Some((record, snapshot)), mode).await?;
                     if build.is_none() && newer_receipt && !is_known_coverage {
                         if let Some(coverage) = segment.fragment_bitmap.take() {
                             unverified |= &coverage - &known;
@@ -164,6 +177,8 @@ pub(super) async fn sources_with_build_receipts(
 pub(super) struct ValidatedBuild {
     snapshot: Arc<Snapshot<Dataset>>,
     pub(super) physical: RoaringBitmap,
+    recorded_version: u64,
+    allow_legacy_coverage: bool,
 }
 
 pub(super) fn is_zoned_details(details: Option<&prost_types::Any>) -> bool {
@@ -256,6 +271,7 @@ pub(super) async fn validate_build(
     dataset: &Dataset,
     segment: &IndexMetadata,
     receipt: Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>,
+    mode: StagedCoverageMode,
 ) -> Result<Option<ValidatedBuild>> {
     let Some((record, snapshot)) = receipt else {
         return Ok(None);
@@ -263,7 +279,13 @@ pub(super) async fn validate_build(
     if record.snapshot_version < segment.dataset_version {
         return Ok(None);
     }
-    validate_build_from_record(dataset, segment, record, snapshot).await
+    let watermark = match mode {
+        StagedCoverageMode::Merge if record.snapshot_version == segment.dataset_version => {
+            mode.overlay_watermark(segment)
+        }
+        _ => None,
+    };
+    validate_build_from_record(dataset, segment, record, snapshot, watermark).await
 }
 
 async fn validate_build_from_record(
@@ -271,14 +293,27 @@ async fn validate_build_from_record(
     segment: &IndexMetadata,
     record: StagedCoverageRecord,
     snapshot: Option<Arc<Dataset>>,
+    overlay_watermark: Option<u64>,
 ) -> Result<Option<ValidatedBuild>> {
-    let Some(built) =
-        validate_staged_coverage_record(dataset, segment, &record, snapshot, None).await?
+    let Some((built, physical)) = validate_staged_coverage_record(
+        dataset,
+        segment,
+        &record,
+        snapshot,
+        None,
+        overlay_watermark,
+    )
+    .await?
     else {
         return Ok(None);
     };
-    let physical = physical_coverage(dataset, segment, record, &built).await?;
+    let physical = physical_coverage(dataset, segment, physical, &built).await?;
     Ok(Some(ValidatedBuild {
+        recorded_version: record.snapshot_version,
+        allow_legacy_coverage: built.version_id() == record.snapshot_version
+            && record
+                .original_watermark()
+                .is_none_or(|version| version == segment.dataset_version),
         snapshot: Arc::new(Snapshot::new(built)),
         physical,
     }))
@@ -287,10 +322,9 @@ async fn validate_build_from_record(
 pub(super) async fn physical_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
-    record: StagedCoverageRecord,
+    mut physical: RoaringBitmap,
     built: &Dataset,
 ) -> Result<RoaringBitmap> {
-    let mut physical: RoaringBitmap = record.fragments.into_iter().collect();
     if let Some(zones) = stored_zone_fragments(dataset, segment).await? {
         let empty_live: RoaringBitmap = built
             .fragments()
@@ -351,7 +385,8 @@ pub(super) async fn add_restamped_build_sources(
     let Some(coverage) = segment.fragment_bitmap.as_ref().cloned() else {
         return Ok(());
     };
-    let Some(build) = validate_build_from_record(dataset, &segment, record, snapshot).await? else {
+    let Some(build) = validate_build_from_record(dataset, &segment, record, snapshot, None).await?
+    else {
         *unverified |= &coverage;
         segment.fragment_bitmap = Some(RoaringBitmap::new());
         sources.push(segment);
@@ -380,10 +415,20 @@ pub(super) fn add_build_sources(
         return;
     };
     let physical = coverage & &build.physical;
-    let anchored = build.fresh_at_build(&segment, &physical);
+    // Direct builds have no older postings. Recovery already compared the
+    // recorded inputs, allowing only overlays the merge can refresh.
+    let anchored = if build.recorded_version == segment.dataset_version {
+        physical.clone()
+    } else {
+        build.fresh_at_build(&segment, &physical)
+    };
     *unverified |= &physical - &anchored;
     let legacy = coverage - &physical;
-    if !legacy.is_empty() {
+    if !build.allow_legacy_coverage {
+        // A substitute snapshot or a caller-supplied earlier version cannot
+        // prove membership for fragments absent from the build record.
+        *unverified |= legacy;
+    } else if !legacy.is_empty() {
         let mut legacy_source = segment.clone();
         legacy_source.fragment_bitmap = Some(legacy);
         sources.push(legacy_source);
@@ -436,6 +481,7 @@ pub(in crate::index) async fn restore_staged_v0_sources(
             dataset,
             segment,
             read_staged_coverage_record(dataset, segment).await?,
+            StagedCoverageMode::Commit,
         )
         .await?
         else {
@@ -596,6 +642,7 @@ async fn prepare_merge_source(
             dataset,
             source,
             read_staged_coverage_record(dataset, source).await?,
+            StagedCoverageMode::Merge,
         )
         .await?
     {

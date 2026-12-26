@@ -375,9 +375,12 @@ async fn staged_segment_covering_part_of_a_partition_shrinks_coverage() {
 
 /// Staged segments over fragments no rewrite touched are identity segments:
 /// they merge and commit exactly as on an untagged table.
+#[rstest::rstest]
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn staged_segments_untouched_by_the_rewrite_merge_as_identity() {
+async fn staged_segments_untouched_by_the_rewrite_merge_as_identity(
+    #[values(false, true)] clean_build: bool,
+) {
     let dir = TempStrDir::default();
     let mut dataset = disk_fixture(dir.as_str()).await;
     reserve_fragments(&mut dataset, 20).await;
@@ -408,6 +411,16 @@ async fn staged_segments_untouched_by_the_rewrite_merge_as_identity() {
     assert_eq!(appended.len(), 2, "{appended:?}");
     let s1 = staged_segment(&mut dataset, "i", IndexType::BTree, vec![appended[0]]).await;
     let s2 = staged_segment(&mut dataset, "i", IndexType::BTree, vec![appended[1]]).await;
+    if clean_build {
+        let built = dataset.version_id();
+        dataset.update_config([("next", "batch")]).await.unwrap();
+        let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+            .versions(vec![built])
+            .unwrap()
+            .build();
+        dataset.cleanup_with_policy(policy).await.unwrap();
+        dataset = Dataset::open(dir.as_str()).await.unwrap();
+    }
 
     let merged = dataset
         .merge_existing_index_segments(vec![s1, s2])

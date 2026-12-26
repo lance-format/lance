@@ -2763,7 +2763,7 @@ async fn load_index_fragmaps(
     for index in indices.iter().filter(|index| !is_system_index(index)) {
         segments.push(CompactionIndexSegment {
             index,
-            coverage: index_fragment_coverage(dataset, index).await?,
+            coverage: index_fragment_coverage(dataset, index, hooks).await?,
         });
     }
 
@@ -2797,15 +2797,38 @@ async fn load_index_fragmaps(
     Ok(index_fragmaps)
 }
 
-/// The fragments an index segment covers, reconstructing the coverage of a
-/// legacy segment that predates the bitmap from the dataset it was written
-/// against.
-async fn index_fragment_coverage(dataset: &Table, index: &IndexMetadata) -> Result<RoaringBitmap> {
+/// Use a stored bitmap, the segment's original snapshot or, after cleanup,
+/// the index reader to locate the boundary in the current fragment space.
+async fn index_fragment_coverage(
+    dataset: &Table,
+    index: &IndexMetadata,
+    hooks: &CompactionHooks<'_>,
+) -> Result<RoaringBitmap> {
     if let Some(fragment_bitmap) = index.fragment_bitmap.as_ref() {
         return Ok(fragment_bitmap.clone());
     }
 
-    let dataset_at_index = dataset.checkout_version(index.dataset_version).await?;
+    let dataset_at_index = match dataset.checkout_version(index.dataset_version).await {
+        Ok(snapshot) => snapshot,
+        Err(
+            error @ (Error::DatasetNotFound { .. }
+            | Error::NotFound { .. }
+            | Error::VersionNotFound { .. }),
+        ) => {
+            // An empty bitmap here would let a rewrite straddle the index
+            // boundary. Use the same reader as bitmap migration, which
+            // returns coverage in the current fragment space.
+            let Some(reader) = hooks
+                .commit_index
+                .as_deref()
+                .filter(|hook| hook.usability_predicate()(index))
+            else {
+                return Err(error);
+            };
+            return reader.recover_coverage(dataset, index).await;
+        }
+        Err(error) => return Err(error),
+    };
     let mut coverage = RoaringBitmap::new();
     if let Some(max) = dataset_at_index.manifest.max_fragment_id {
         coverage.insert_range(0..=max);
@@ -2834,7 +2857,7 @@ async fn unremappable_index_coverage(
         if hooks.index.is_none() || no_remapper_factory || !is_usable(index) {
             coverage.push((
                 index.name.clone(),
-                index_fragment_coverage(dataset, index).await?,
+                index_fragment_coverage(dataset, index, hooks).await?,
             ));
         }
     }
@@ -2974,7 +2997,7 @@ pub(super) async fn validate_fragment_groups_preserve_index_boundaries<'a>(
         physical_index_boundaries.push((
             index.name.clone(),
             index.uuid,
-            index_fragment_coverage(dataset, index).await?,
+            index_fragment_coverage(dataset, index, hooks).await?,
         ));
     }
 
