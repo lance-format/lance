@@ -484,12 +484,15 @@ impl DocSet {
         self.inv.shrink_to_fit();
     }
 
-    pub(crate) fn batch_schema(&self, identity_column: &str) -> Arc<arrow_schema::Schema> {
+    pub(crate) fn batch_schema_for(
+        identity_column: &str,
+        coord_rank: usize,
+    ) -> Arc<arrow_schema::Schema> {
         let mut fields = vec![
             arrow_schema::Field::new(identity_column, DataType::UInt64, false),
             arrow_schema::Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
         ];
-        for rank in 0..self.doc_indices.len() {
+        for rank in 0..coord_rank {
             fields.push(arrow_schema::Field::new(
                 doc_index_storage_column(rank),
                 DataType::UInt32,
@@ -497,6 +500,14 @@ impl DocSet {
             ));
         }
         Arc::new(arrow_schema::Schema::new(fields))
+    }
+
+    pub(crate) fn coord_rank(&self) -> usize {
+        self.doc_indices.len()
+    }
+
+    pub(crate) fn batch_schema(&self, identity_column: &str) -> Arc<arrow_schema::Schema> {
+        Self::batch_schema_for(identity_column, self.doc_indices.len())
     }
 
     pub(crate) fn to_batch_range(

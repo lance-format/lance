@@ -4473,3 +4473,113 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_remap_rejects_destination_attached_variable_width_covering_under_strict_budget()
+-> Result<()> {
+    #[derive(Debug)]
+    struct TrackingVariableWidthCovering {
+        append_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl FtsDocumentColumns for TrackingVariableWidthCovering {
+        fn schema(&self, documents: &Schema) -> Arc<Schema> {
+            let mut fields = documents
+                .fields()
+                .iter()
+                .map(|f| f.as_ref().clone())
+                .collect::<Vec<_>>();
+            fields.push(Field::new("blob", DataType::Binary, false));
+            Arc::new(Schema::new(fields))
+        }
+
+        async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch> {
+            self.append_calls.fetch_add(1, Ordering::SeqCst);
+            let mut builder = arrow_array::builder::BinaryBuilder::new();
+            let big = vec![0xABu8; 32 << 20];
+            for _ in 0..documents.num_rows() {
+                builder.append_value(&big);
+            }
+            let mut cols = documents.columns().to_vec();
+            cols.push(Arc::new(builder.finish()));
+            Ok(RecordBatch::try_new(schema, cols)?)
+        }
+    }
+
+    let src_dir = TempDir::default();
+    let src_store = Arc::new(LanceIndexStore::new(
+        Arc::new(Storage::local()),
+        src_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows = vec![
+        (
+            u64::from(RowAddress::new_from_parts(0, 0)),
+            "alpha beta".to_owned(),
+        ),
+        (
+            u64::from(RowAddress::new_from_parts(0, 1)),
+            "beta gamma".to_owned(),
+        ),
+    ];
+    let params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .num_workers(1)
+        .format_version(InvertedListFormatVersion::V2);
+    let mut builder = InvertedIndexBuilder::new(params.clone());
+    builder
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    let append_calls = Arc::new(AtomicUsize::new(0));
+    let dest_dir = TempDir::default();
+    let dest_store = Arc::new(
+        LanceIndexStore::new(
+            Arc::new(Storage::local()),
+            dest_dir.obj_path(),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(Arc::new(TrackingVariableWidthCovering {
+            append_calls: append_calls.clone(),
+        })),
+    );
+    let mut mapping = HashMap::new();
+    mapping.insert(
+        u64::from(RowAddress::new_from_parts(0, 0)),
+        Some(u64::from(RowAddress::new_from_parts(1, 0))),
+    );
+    mapping.insert(
+        u64::from(RowAddress::new_from_parts(0, 1)),
+        Some(u64::from(RowAddress::new_from_parts(1, 1))),
+    );
+    let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    let mut remap_builder = InvertedIndexBuilder::from_existing_index(
+        params.memory_limit_mb(12),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = remap_builder
+        .remap(&remap_map, src_store, dest_store.as_ref())
+        .await
+        .expect_err(
+            "strict remap with destination-attached variable-width covering must fail closed",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert_eq!(
+        append_calls.load(Ordering::SeqCst),
+        0,
+        "must reject before calling FtsDocumentColumns::append"
+    );
+
+    Ok(())
+}

@@ -140,6 +140,19 @@ fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64
     }
 }
 
+fn unwrap_legacy_no_nulls_flat(
+    encoding: &lance_encoding::format::pb::ArrayEncoding,
+) -> Option<&Flat> {
+    match encoding.array_encoding.as_ref()? {
+        ArrayEncoding::Flat(flat) if flat.compression.is_none() => Some(flat),
+        ArrayEncoding::Nullable(nullable) => match nullable.nullability.as_ref()? {
+            Nullability::NoNulls(nn) => unwrap_legacy_no_nulls_flat(nn.values.as_deref()?),
+            Nullability::SomeNulls(_) | Nullability::AllNulls(_) => None,
+        },
+        _ => None,
+    }
+}
+
 fn legacy_array_encoding_uncompressed_bound(
     encoding: &lance_encoding::format::pb::ArrayEncoding,
     stored: u64,
@@ -148,17 +161,16 @@ fn legacy_array_encoding_uncompressed_bound(
     match encoding.array_encoding.as_ref()? {
         ArrayEncoding::Flat(flat) if flat.compression.is_none() => Some(stored),
         ArrayEncoding::Binary(bin) => {
-            let indices_plain = bin
-                .indices
-                .as_deref()
-                .and_then(|e| e.array_encoding.as_ref())
-                .is_some_and(|e| matches!(e, ArrayEncoding::Flat(f) if f.compression.is_none()));
-            let bytes_plain = bin
-                .bytes
-                .as_deref()
-                .and_then(|e| e.array_encoding.as_ref())
-                .is_some_and(|e| matches!(e, ArrayEncoding::Flat(f) if f.compression.is_none()));
-            (indices_plain && bytes_plain).then_some(stored)
+            let indices = bin.indices.as_deref()?;
+            let bytes = bin.bytes.as_deref()?;
+            if unwrap_legacy_no_nulls_flat(indices).is_some()
+                && unwrap_legacy_no_nulls_flat(bytes).is_some()
+            {
+                return Some(stored);
+            }
+            let idx_bound = legacy_array_encoding_uncompressed_bound(indices, stored, page_rows)?;
+            let bytes_bound = legacy_array_encoding_uncompressed_bound(bytes, stored, page_rows)?;
+            Some(idx_bound.saturating_add(bytes_bound))
         }
         ArrayEncoding::List(list) => {
             legacy_array_encoding_uncompressed_bound(list.offsets.as_deref()?, stored, page_rows)
@@ -206,23 +218,9 @@ fn legacy_flat_binary_encoding(
 ) -> Option<(u64, usize, u64)> {
     match encoding.array_encoding.as_ref()? {
         ArrayEncoding::Binary(bin) => {
-            let Some(ArrayEncoding::Flat(idx_flat)) = bin
-                .indices
-                .as_deref()
-                .and_then(|e| e.array_encoding.as_ref())
-            else {
-                return None;
-            };
-            let Some(ArrayEncoding::Flat(bytes_flat)) =
-                bin.bytes.as_deref().and_then(|e| e.array_encoding.as_ref())
-            else {
-                return None;
-            };
-            if idx_flat.compression.is_some()
-                || bytes_flat.compression.is_some()
-                || !matches!(idx_flat.bits_per_value, 32 | 64)
-                || bytes_flat.bits_per_value != 8
-            {
+            let idx_flat = unwrap_legacy_no_nulls_flat(bin.indices.as_deref()?)?;
+            let bytes_flat = unwrap_legacy_no_nulls_flat(bin.bytes.as_deref()?)?;
+            if !matches!(idx_flat.bits_per_value, 32 | 64) || bytes_flat.bits_per_value != 8 {
                 return None;
             }
             let buf = idx_flat.buffer.as_ref()?;
@@ -6354,5 +6352,57 @@ mod tests {
             "short file_metadata_size_bytes hint must not regress open+read_global_buffer IOPs"
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_legacy_binary_nullable_no_nulls_flat_bound_and_probe() {
+        use lance_encoding::format::pb;
+
+        let idx_flat = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Flat(pb::Flat {
+                bits_per_value: 64,
+                buffer: Some(pb::Buffer {
+                    buffer_index: 0,
+                    buffer_type: pb::buffer::BufferType::Page as i32,
+                }),
+                compression: None,
+            })),
+        };
+        let wrapped_indices = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Nullable(Box::new(
+                pb::Nullable {
+                    nullability: Some(pb::nullable::Nullability::NoNulls(Box::new(
+                        pb::nullable::NoNull {
+                            values: Some(Box::new(idx_flat)),
+                        },
+                    ))),
+                },
+            ))),
+        };
+        let bytes_flat = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Flat(pb::Flat {
+                bits_per_value: 8,
+                buffer: Some(pb::Buffer {
+                    buffer_index: 1,
+                    buffer_type: pb::buffer::BufferType::Page as i32,
+                }),
+                compression: None,
+            })),
+        };
+        let binary = pb::ArrayEncoding {
+            array_encoding: Some(pb::array_encoding::ArrayEncoding::Binary(Box::new(
+                pb::Binary {
+                    indices: Some(Box::new(wrapped_indices)),
+                    bytes: Some(Box::new(bytes_flat)),
+                    null_adjustment: 1024,
+                },
+            ))),
+        };
+
+        assert_eq!(
+            legacy_array_encoding_uncompressed_bound(&binary, 4096, 16),
+            Some(4096)
+        );
+        assert_eq!(legacy_flat_binary_encoding(&binary), Some((64, 0, 1024)));
     }
 }
