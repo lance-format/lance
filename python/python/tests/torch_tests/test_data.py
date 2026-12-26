@@ -1742,6 +1742,19 @@ def test_nested_partial_sample(tmp_path):
     assert torch.equal(torch.cat([batch["meta.b"] for batch in batches]), -first)
 
 
+def test_nested_partial_sample_without_nulls(tmp_path):
+    rows = [None if i % 4 == 1 else {"a": None if i % 4 == 2 else i} for i in range(80)]
+    ds = lance.write_dataset(pa.table({"meta": rows}), tmp_path / "data.lance")
+    options = {"batch_size": 4, "columns": ["meta.a"], "samples": 30}
+    dataset = LanceDataset(ds, filter="`meta`.`a` IS NOT NULL", **options)
+    values = torch.cat(list(dataset)).tolist()
+    assert len(set(values)) == 30
+    assert all(value % 4 in (0, 3) for value in values)
+
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(LanceDataset(ds, filter="`meta`.`a` > 3", **options))
+
+
 @pytest.mark.parametrize("granularity", ["fragment", "batch"])
 def test_metadata_columns(tmp_path, granularity):
     ds = lance.write_dataset(

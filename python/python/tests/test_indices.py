@@ -846,8 +846,6 @@ def test_indices_builder_nested_vector_column(tmpdir):
 
     builder = IndicesBuilder(ds, "item.vectors")
     assert builder.dimension == DIMENSION
-    with pytest.raises(NotImplementedError, match="accelerator=None"):
-        builder.train_ivf(4, accelerator="cuda", sample_rate=TRAINING_SAMPLE_RATE)
     ivf = builder.train_ivf(
         4, sample_rate=TRAINING_SAMPLE_RATE, max_iters=TRAINING_MAX_ITERS
     )

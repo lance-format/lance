@@ -144,12 +144,6 @@ class IndicesBuilder:
                 raise NotImplementedError(
                     "fragment_ids is not supported with accelerator IVF training"
                 )
-            if self.column[0] not in self.dataset.schema.names:
-                # The accelerated trainer reads the column as a top-level one.
-                raise NotImplementedError(
-                    f"Accelerator IVF training does not support the nested column "
-                    f"{self.column[0]}; use accelerator=None"
-                )
             self._verify_accelerator_value_type()
             # Use accelerator to train ivf centroids
             from lance.vector import train_ivf_centroids_on_accelerator
