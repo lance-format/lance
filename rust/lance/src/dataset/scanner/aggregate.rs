@@ -152,10 +152,16 @@ fn resolve_builder_columns(expr: Expr, schema: &ArrowSchema) -> Result<Expr> {
             Expr::Column(column)
                 if column.relation.as_ref().map(|r| r.table()) == Some(UNRESOLVED) =>
             {
-                let column = if schema.field_with_name(&column.name).is_ok() {
+                let has = |name: &str| schema.field_with_name(name).is_ok();
+                let identifier = Column::from(column.name.as_str());
+                // The exact name only wins over another case of it. `"UserId"` still
+                // means `UserId`, also if a column has the quotes in its name.
+                let differs_in_case = identifier.name.eq_ignore_ascii_case(&column.name);
+                let sql_name = identifier.relation.is_none() && has(&identifier.name);
+                let column = if has(&column.name) && (differs_in_case || !sql_name) {
                     Column::from_name(column.name)
                 } else {
-                    Column::from(column.name)
+                    identifier
                 };
                 Ok(Transformed::yes(Expr::Column(column)))
             }
@@ -167,8 +173,8 @@ fn resolve_builder_columns(expr: Expr, schema: &ArrowSchema) -> Result<Expr> {
 /// Builder for creating aggregate expressions without using DataFusion or Substrait directly.
 ///
 /// Pass a column name exactly as the dataset has it, such as `UserId`. A name the
-/// dataset does not have is read as a SQL identifier: lowercase, unless it is in
-/// double quotes.
+/// dataset does not have is read as a SQL identifier: lowercase, unless it is quoted.
+/// A quoted name means the column without the quotes if the dataset has one.
 ///
 /// An output column without an alias is named after the column that was read, such as
 /// `sum(UserId)`. Use `alias` to look up a result by a name of your own.

@@ -2167,13 +2167,16 @@ async fn test_scanner_count_rows_with_vector_search_and_filter() {
     assert!(count > 0 && count <= 50);
 }
 
-/// `UserId` and `userid` differ only in case.
+/// `UserId` and `userid` differ only in case. SQL reads the last two names as another
+/// column.
 async fn mixed_case_dataset() -> Dataset {
     let batch = record_batch!(
         ("UserId", Int64, [1, 1, 2]),
         ("userid", Int64, [7, 8, 9]),
         ("Amount", Int64, [10, 10, 30]),
-        ("lower", Int64, [1, 2, 3])
+        ("lower", Int64, [1, 2, 3]),
+        ("\"UserId\"", Int64, [100, 100, 100]),
+        (" lower", Int64, [200, 200, 200])
     )
     .unwrap();
     let schema = batch.schema();
@@ -2190,9 +2193,12 @@ async fn mixed_case_dataset() -> Dataset {
 #[case::exact("UserId", 4)]
 #[case::exact_lowercase("userid", 24)]
 #[case::only_mixed_case("Amount", 50)]
-// These names are not in the dataset and are read as SQL identifiers.
+// These names are read as SQL identifiers.
 #[case::quoted("\"UserId\"", 4)]
+#[case::quotes_in_name("\"\"\"UserId\"\"\"", 300)]
 #[case::other_case("LOWER", 6)]
+#[case::space(" lower", 6)]
+#[case::quoted_space("\" lower\"", 600)]
 #[tokio::test]
 async fn aggregate_builder_column_names(#[case] column: &str, #[case] expected: i64) {
     let mut scan = mixed_case_dataset().await.scan();
