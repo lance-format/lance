@@ -2566,7 +2566,7 @@ pub(super) struct PositionCursor<'a> {
 }
 
 impl<'a> PositionCursor<'a> {
-    fn new(positions: PositionValues<'a>, position_in_query: u32) -> Self {
+    pub(super) fn new(positions: PositionValues<'a>, position_in_query: u32) -> Self {
         Self {
             positions,
             position_in_query,

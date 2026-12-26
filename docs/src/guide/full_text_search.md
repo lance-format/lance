@@ -374,7 +374,7 @@ A column can have several FTS indices with different analyzers or fragment cover
 
     `HybridQueryUDTF` accepts the same `index_name` option for its FTS branch.
 
-All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
+All clauses must resolve to the selected index's single canonical field. Omitted fields and document granularity are inferred from the index; explicit values must agree. Empty names, missing indices, non-FTS indices, incompatible fields or granularity, and phrase queries without indexed positions or `allow_text_fallback` fail with an error. Explicit FTS segment UUIDs must also belong to the selected logical index.
 
 An index with empty or partial fragment coverage is valid. Ordinary FTS retrieval scans unindexed rows with the selected index's analyzer; `fast_search` skips that fallback. Existing behavior for combined searches is preserved: FTS reranking of vector candidates evaluates their text directly, including candidates outside the selected FTS index's coverage.
 
@@ -482,6 +482,8 @@ Phrase queries require an index built with `with_position=True`:
       }
     }
     ```
+
+For an occasional phrase query on an index without positions, set `allow_text_fallback=True` on the `PhraseQuery` (`with_allow_text_fallback(true)` in Rust, the `allowTextFallback` argument of `FullTextQuery.phrase` in Java). Lance then confirms the phrase on the text of each candidate row, which finds the same matches but is much slower. A phrase query inside a Boolean or Boost query always requires positions, and so do list-element documents and the ngram and JSON tokenizers.
 
 Stop words affect phrase positions. If phrases must contain stop words, build the index with `remove_stop_words=False`; otherwise those words are absent from the indexed positions and the exact phrase may not match.
 

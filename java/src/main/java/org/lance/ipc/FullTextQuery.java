@@ -141,7 +141,7 @@ public abstract class FullTextQuery {
   }
 
   public static FullTextQuery phrase(String queryText, String column) {
-    return new PhraseQuery(queryText, column, 0, Optional.empty());
+    return new PhraseQuery(queryText, column, 0, false, Optional.empty());
   }
 
   public static FullTextQuery phrase(
@@ -150,7 +150,7 @@ public abstract class FullTextQuery {
   }
 
   public static FullTextQuery phrase(String queryText, String column, int slop) {
-    return new PhraseQuery(queryText, column, slop, Optional.empty());
+    return new PhraseQuery(queryText, column, slop, false, Optional.empty());
   }
 
   public static FullTextQuery phrase(
@@ -159,8 +159,23 @@ public abstract class FullTextQuery {
         queryText,
         column,
         slop,
+        false,
         Optional.of(
             Objects.requireNonNull(documentGranularity, "documentGranularity must not be null")));
+  }
+
+  /**
+   * Phrase query that can run on an index without positions.
+   *
+   * @param queryText the phrase to search for
+   * @param column the column to search
+   * @param slop the maximum distance between the phrase's terms
+   * @param allowTextFallback see {@link PhraseQuery#isAllowTextFallback()}
+   * @return the phrase query
+   */
+  public static FullTextQuery phrase(
+      String queryText, String column, int slop, boolean allowTextFallback) {
+    return new PhraseQuery(queryText, column, slop, allowTextFallback, Optional.empty());
   }
 
   public static FullTextQuery multiMatch(String queryText, List<String> columns) {
@@ -319,12 +334,14 @@ public abstract class FullTextQuery {
     private final String queryText;
     private final String column;
     private final int slop;
+    private final boolean allowTextFallback;
     private final Optional<DocumentGranularity> documentGranularity;
 
     PhraseQuery(
         String queryText,
         String column,
         int slop,
+        boolean allowTextFallback,
         Optional<DocumentGranularity> documentGranularity) {
       Preconditions.checkArgument(
           queryText != null && !queryText.isEmpty(), "queryText must not be null or empty");
@@ -335,6 +352,7 @@ public abstract class FullTextQuery {
       this.queryText = queryText;
       this.column = column;
       this.slop = slop;
+      this.allowTextFallback = allowTextFallback;
       this.documentGranularity = Objects.requireNonNull(documentGranularity);
     }
 
@@ -355,6 +373,19 @@ public abstract class FullTextQuery {
       return slop;
     }
 
+    /**
+     * Whether to confirm the phrase on the text of each candidate row if the index stores no
+     * positions, instead of failing.
+     *
+     * <p>The rows and scores are those of an index with positions, but reading the text is much
+     * slower. It has no effect on an index with positions. A phrase inside a Boolean or Boost query
+     * always needs positions, and so do list-element documents and the ngram and JSON tokenizers.
+     * Defaults to false.
+     */
+    public boolean isAllowTextFallback() {
+      return allowTextFallback;
+    }
+
     /** Returns the explicit granularity, or empty when query planning should infer it. */
     public Optional<DocumentGranularity> getDocumentGranularity() {
       return documentGranularity;
@@ -366,6 +397,7 @@ public abstract class FullTextQuery {
       if (!(o instanceof PhraseQuery)) return false;
       PhraseQuery other = (PhraseQuery) o;
       return slop == other.slop
+          && allowTextFallback == other.allowTextFallback
           && Objects.equals(documentGranularity, other.documentGranularity)
           && Objects.equals(queryText, other.queryText)
           && Objects.equals(column, other.column);
@@ -373,7 +405,7 @@ public abstract class FullTextQuery {
 
     @Override
     public int hashCode() {
-      return Objects.hash(queryText, column, slop, documentGranularity);
+      return Objects.hash(queryText, column, slop, allowTextFallback, documentGranularity);
     }
 
     @Override
@@ -383,6 +415,7 @@ public abstract class FullTextQuery {
           .add("queryText", queryText)
           .add("column", column)
           .add("slop", slop)
+          .add("allowTextFallback", allowTextFallback)
           .add("documentGranularity", documentGranularity)
           .toString();
     }

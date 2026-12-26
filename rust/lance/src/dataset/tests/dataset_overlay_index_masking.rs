@@ -4716,18 +4716,30 @@ async fn test_fts_combines_indexed_overlay_stale_and_unindexed_rows(
 }
 
 #[rstest]
-#[case::match_query(|terms: &str| FullTextSearchQuery::new(terms.to_owned()))]
-#[case::phrase(|terms: &str| FullTextSearchQuery::new_query(FtsQuery::Phrase(
+#[case::match_query(true, |terms: &str| FullTextSearchQuery::new(terms.to_owned()))]
+#[case::phrase(true, |terms: &str| FullTextSearchQuery::new_query(FtsQuery::Phrase(
     PhraseQuery::new(terms.to_owned()).with_column(Some("text".to_owned())),
 )))]
-#[case::combined_fields(|terms: &str| combined_fields_query(terms, &["text"]))]
+#[case::phrase_without_positions(false, |terms: &str| FullTextSearchQuery::new_query(
+    FtsQuery::Phrase(
+        PhraseQuery::new(terms.to_owned())
+            .with_column(Some("text".to_owned()))
+            .with_allow_text_fallback(true),
+    ),
+))]
+#[case::combined_fields(true, |terms: &str| combined_fields_query(terms, &["text"]))]
 #[tokio::test]
 async fn test_fts_overlay_in_later_fragment_with_external_ids(
+    #[case] with_position: bool,
     #[case] query: fn(&str) -> FullTextSearchQuery,
     #[values(false, true)] fast_search: bool,
 ) {
     let mut dataset = create_text_dataset(true).await;
-    build_text_fts_index_with_positions(&mut dataset).await;
+    if with_position {
+        build_text_fts_index_with_positions(&mut dataset).await;
+    } else {
+        build_text_fts_index(&mut dataset).await;
+    }
     dataset.delete("id = 6").await.unwrap();
     // Row 7 is at offset 1 in fragment 1 even after the preceding deletion.
     // Its old text is "pear tart". Row 0 also has the new text but is masked out.

@@ -209,6 +209,22 @@ pub(super) async fn load_physical_fts_details(
     normalize_inverted_details(segment, details)
 }
 
+/// The error for a phrase on an index without positions. Only a `standalone`
+/// phrase query can use `allow_text_fallback`: the compound scorer checks positions
+/// while it iterates postings and cannot read text, so a phrase inside a Boolean
+/// or Boost query needs positions, even when each leaf gets its own plan.
+pub(super) fn phrase_needs_positions(index_name: &str, standalone: bool) -> Error {
+    let hint = if standalone {
+        ", or set allow_text_fallback=True on the phrase query to check each candidate row's text"
+    } else {
+        ""
+    };
+    Error::invalid_input(format!(
+        "position is not found but required for phrase queries, try recreating the index with \
+         positions (with_position=True){hint} (FTS index '{index_name}')"
+    ))
+}
+
 fn supports_compound_scorer(query: &FtsQuery) -> bool {
     fn supports_shape(query: &FtsQuery) -> bool {
         match query {
@@ -1510,6 +1526,12 @@ impl Scanner {
         {
             return Ok(plan);
         }
+        // Phrases below the root pass `false`; see `phrase_needs_positions`.
+        if let FtsQuery::Phrase(query) = raw_query {
+            return self
+                .plan_phrase_query(query, &params, context, &prefilter_source, true)
+                .await;
+        }
         // Normalize Boolean wrappers after `plan_corpus_query` so a root
         // Boolean never switches into corpus-aware `SharedFtsScorer`. On
         // partial index coverage (non-`fast_search`), keep a root single-clause
@@ -1668,7 +1690,7 @@ impl Scanner {
                         && details.iter().any(|details| !details.with_position)
                     {
                         return Err(Error::invalid_input(
-                            "position is not found but required for phrase queries, try recreating the index with position"
+                            "position is not found but required for phrase queries, try recreating the index with positions (with_position=True)"
                                 .to_string(),
                         ));
                     }
@@ -1685,7 +1707,7 @@ impl Scanner {
                     let details = load_segment_details(&self.dataset, &column, &segments).await?;
                     if !details.with_position {
                         return Err(Error::invalid_input(
-                            "position is not found but required for phrase queries, try recreating the index with position"
+                            "position is not found but required for phrase queries, try recreating the index with positions (with_position=True)"
                                 .to_string(),
                         ));
                     }
@@ -1826,7 +1848,7 @@ impl Scanner {
                     .await?
             }
             FtsQuery::Phrase(query) => {
-                self.plan_phrase_query(query, params, context, prefilter_source)
+                self.plan_phrase_query(query, params, context, prefilter_source, false)
                     .await?
             }
 
@@ -2058,6 +2080,7 @@ impl Scanner {
         params: &FtsSearchParams,
         context: FtsPlanContext<'_>,
         prefilter_source: &PreFilterSource,
+        standalone: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let filter_plan = context.filter_plan;
         let column = query.column.clone().ok_or(Error::invalid_input(
@@ -2154,9 +2177,8 @@ impl Scanner {
                         })?,
                 };
                 let details = load_segment_details(&self.dataset, &column, &segments).await?;
-                if !details.with_position {
-                    return Err(Error::invalid_input("position is not found but required for phrase queries, try recreating the index with position"
-                        .to_string()));
+                if !details.with_position && !(standalone && query.allow_text_fallback) {
+                    return Err(phrase_needs_positions(&index.name, standalone));
                 }
 
                 let has_flat_path = !self.fast_search
@@ -2332,9 +2354,12 @@ impl Scanner {
             }) {
                 return Ok(None);
             }
-            // An index without positions cannot run an indexed phrase. Its phrase planner
-            // keeps reporting that, or scans a selection of unindexed fragments only.
-            if phrase.is_some() && details.iter().any(|details| !details.with_position) {
+            // An index without positions cannot run an indexed phrase unless it may read text.
+            // Its phrase planner keeps reporting that, or scans a selection of unindexed
+            // fragments only.
+            if phrase.is_some_and(|phrase| !phrase.allow_text_fallback)
+                && details.iter().any(|details| !details.with_position)
+            {
                 return Ok(None);
             }
             (corpus_fragments, Some(segments))
