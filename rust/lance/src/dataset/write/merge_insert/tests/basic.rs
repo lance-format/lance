@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_file::writer::FileWriterOptions;
 
 // An update-style merge_insert leaves the source and new fragments with
 // overlapping id ranges; a scattered delete punches holes in that range. A
@@ -305,12 +306,13 @@ async fn merge_insert_nested_key_is_rejected(#[case] keys: Vec<&str>, #[case] pa
 }
 
 #[rstest::rstest]
-#[case::full(false, false)]
-#[case::column_patch(true, false)]
-#[case::partial_column_patch(true, true)]
+#[case::full(None, false)]
+#[case::column_patch(Some(MergeInsertWriteMode::RewriteColumns), false)]
+#[case::partial_column_patch(Some(MergeInsertWriteMode::RewriteColumns), true)]
+#[case::overlay(Some(MergeInsertWriteMode::DataOverlay), true)]
 #[tokio::test]
 async fn merge_insert_uses_explicit_exact_version(
-    #[case] partial: bool,
+    #[case] partial_mode: Option<MergeInsertWriteMode>,
     #[case] partial_rows: bool,
     #[values(false, true)] indexed: bool,
     #[values(
@@ -341,6 +343,7 @@ async fn merge_insert_uses_explicit_exact_version(
         .flat_map(Fragment::referenced_lance_files)
         .map(|file| file.path.clone())
         .collect::<HashSet<_>>();
+    let partial = partial_mode.is_some();
     let mut new_batch = create_new_batch(create_test_schema());
     if partial {
         new_batch = new_batch.project(&[0, 1]).unwrap();
@@ -351,10 +354,10 @@ async fn merge_insert_uses_explicit_exact_version(
     let schema = new_batch.schema();
     let mut builder = MergeInsertBuilder::try_new(dataset, vec!["key".to_string()]).unwrap();
     builder.when_matched(WhenMatched::UpdateAll);
-    if partial {
+    if let Some(mode) = partial_mode {
         builder.when_not_matched(WhenNotMatched::DoNothing);
-        if !indexed {
-            builder.write_mode(MergeInsertWriteMode::RewriteColumns);
+        if !indexed || mode == MergeInsertWriteMode::DataOverlay {
+            builder.write_mode(mode);
         }
     }
     if let Some(target) = target {
@@ -395,6 +398,57 @@ async fn merge_insert_uses_explicit_exact_version(
         dataset.manifest.writer_feature_flags & FLAG_MIXED_DATA_FILE_VERSIONS != 0,
         target.is_some()
     );
+}
+
+pub(super) fn overlay_builder(ds: Arc<Dataset>, keys: &[&str]) -> MergeInsertBuilder {
+    let on = keys.iter().map(|key| key.to_string()).collect();
+    let mut builder = MergeInsertBuilder::try_new(ds, on).unwrap();
+    builder
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::DataOverlay);
+    builder
+}
+
+#[tokio::test]
+async fn test_data_overlay_writer_options() {
+    let ds = create_test_dataset("memory://", LanceFileVersion::V2_1, false).await;
+    let err = overlay_builder(ds, &["key"])
+        .with_params(&WriteParams {
+            file_writer_options: Some(FileWriterOptions {
+                max_page_bytes: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![create_new_batch(create_test_schema())])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("max_page_bytes"), "{err}");
+}
+
+#[tokio::test]
+async fn test_data_overlay_unsupported_options() {
+    let builder = |ds| overlay_builder(ds, &["key"]);
+    let legacy = create_test_dataset("memory://", LanceFileVersion::Legacy, false).await;
+    let err = builder(legacy).try_build().err().unwrap();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains("V2"), "{err}");
+
+    let ds = create_test_dataset("memory://", LanceFileVersion::V2_1, false).await;
+    let err = builder(ds.clone())
+        .mark_sstables_as_compacted("dir", vec![])
+        .try_build()
+        .err()
+        .unwrap();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("MemWAL"), "{err}");
+    let err = builder(ds).target_bases(vec![0]).try_build().err().unwrap();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    assert!(err.to_string().contains("target_bases"), "{err}");
 }
 
 #[rstest::rstest]

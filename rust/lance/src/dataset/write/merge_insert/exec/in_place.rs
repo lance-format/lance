@@ -27,9 +27,10 @@ use lance_datafusion::exec::LanceExecutionOptions;
 
 use crate::Dataset;
 use crate::dataset::write::WriteParams;
+use crate::dataset::write::merge_insert::logical_plan::MergeInsertWriteNode;
 use crate::dataset::write::merge_insert::{
-    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertJob, MergeInsertParams, MergeStats,
-    resolve_target_bases,
+    MERGE_ACTION_COLUMN, MERGE_SOURCE_SENTINEL, MergeInsertJob, MergeInsertParams,
+    MergeInsertWriteStrategy, MergeStats, resolve_target_bases,
 };
 
 use super::ledger::{ControlColumnIndices, MergeLedger};
@@ -39,30 +40,15 @@ use super::{
 };
 use crate::dataset::write::merge_insert::analysis;
 
-/// Patches the source columns into the existing fragments instead of rewriting
-/// whole rows.
-///
-/// This is the v2 counterpart of the legacy in-place write path: the columns
-/// present in the source, excluding join keys, are written as new data files
-/// attached to the fragments that already hold the matched rows, and the old
-/// versions of those columns are tombstoned. Columns absent from the source
-/// are never read or written, which is what makes a narrow update of a wide
-/// table cheap.
-///
-/// Compared to [`super::FullSchemaMergeInsertExec`] this node:
-/// - consumes only the source data columns plus `_rowaddr` / `_rowid` /
-///   `__action` (the target's other columns never enter the plan, so the
-///   target scan does not read them either)
-/// - produces no deletion vectors and keeps fragment ids stable
-///
-/// Row placement is resolved by [`MergeInsertJob::update_fragments`], which
-/// already sorts by row address, groups by fragment, and fills the rows a
-/// fragment did not have an update for. Reusing it keeps a single in-place
-/// column-write implementation rather than adding a second one.
+/// Applies matched updates without moving rows or producing deletion vectors.
+/// The ledger selects updates using `__action` and checks duplicate targets.
+/// Both writers consume the resulting patch stream keyed by `_rowaddr`:
+/// column rewrites fill untouched rows, while overlays stage only changed cells.
 pub struct InPlaceMergeInsertExec {
     input: Arc<dyn ExecutionPlan>,
     dataset: Arc<Dataset>,
     params: MergeInsertParams,
+    write: MergeInsertWriteStrategy,
     /// Duplicates the source stream dropped before the join, in `FirstSeen`
     /// mode. Counted there rather than here, so it has to be folded into the
     /// stats this node reports.
@@ -85,6 +71,7 @@ impl std::fmt::Debug for InPlaceMergeInsertExec {
             .field("input", &self.input)
             .field("dataset", &self.dataset)
             .field("params", &self.params)
+            .field("write", &self.write)
             .field("source_skipped_duplicates", &self.source_skipped_duplicates)
             .field("spill_execution_options", &self.spill_execution_options)
             .field("update_if_deferred", &self.update_if_deferred)
@@ -98,11 +85,7 @@ impl std::fmt::Debug for InPlaceMergeInsertExec {
 impl InPlaceMergeInsertExec {
     pub fn try_new(
         input: Arc<dyn ExecutionPlan>,
-        dataset: Arc<Dataset>,
-        params: MergeInsertParams,
-        source_skipped_duplicates: Arc<AtomicU64>,
-        spill_session_context: SessionContext,
-        spill_execution_options: LanceExecutionOptions,
+        node: &MergeInsertWriteNode,
         write_params: Arc<WriteParams>,
     ) -> DFResult<Self> {
         let empty_schema = Arc::new(Schema::empty());
@@ -115,24 +98,19 @@ impl InPlaceMergeInsertExec {
 
         Ok(Self {
             input,
-            dataset,
-            params,
-            source_skipped_duplicates,
-            spill_session_context,
-            spill_execution_options,
+            dataset: node.dataset.clone(),
+            params: node.params.clone(),
+            write: node.write,
+            source_skipped_duplicates: node.source_skipped_duplicates.clone(),
+            spill_session_context: node.spill_session_context.clone(),
+            spill_execution_options: node.spill_execution_options.clone(),
             write_params,
-            update_if_deferred: false,
+            update_if_deferred: node.deferred.update_if.is_some(),
             pending_data_uploads: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             output: Arc::new(Mutex::new(None)),
         })
-    }
-
-    /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
-    pub fn with_update_if_deferred(mut self) -> Self {
-        self.update_if_deferred = true;
-        self
     }
 
     pub(crate) fn with_pending_data_uploads(
@@ -289,9 +267,10 @@ impl DisplayAs for InPlaceMergeInsertExec {
                     super::when_matched_label(&self.params.when_matched, self.update_if_deferred);
                 write!(
                     f,
-                    "InPlaceMergeInsert: on=[{}], when_matched={}, mode=RewriteColumns",
+                    "InPlaceMergeInsert: on=[{}], when_matched={}, mode={:?}",
                     self.params.on.join(", "),
-                    when_matched
+                    when_matched,
+                    self.write
                 )
             }
             datafusion::physical_plan::DisplayFormatType::TreeRender => {
@@ -334,6 +313,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
             input: children[0].clone(),
             dataset: self.dataset.clone(),
             params: self.params.clone(),
+            write: self.write,
             source_skipped_duplicates: self.source_skipped_duplicates.clone(),
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
@@ -386,6 +366,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
 
         let dataset = self.dataset.clone();
         let params = self.params.clone();
+        let write = self.write;
         let output_holder = self.output.clone();
         let source_skipped_duplicates = self.source_skipped_duplicates.clone();
         let spill_session_context = self.spill_session_context.clone();
@@ -396,54 +377,67 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
         let result_stream = stream::once(async move {
             // Time lazy execution, including upstream waits, rather than stream construction.
             let _write_timer = write_time.timer();
-            let target_bases_info = resolve_target_bases(&dataset, &params).await?;
-            let blob_inventory = analysis::scope(&spill_session_context)
-                .map(|scope| scope.blobs.clone())
-                .unwrap_or_default();
-            let write_result = MergeInsertJob::update_fragments(
-                dataset.clone(),
-                patch_stream,
-                target_bases_info.clone(),
-                &spill_session_context,
-                &spill_execution_options,
-                params.write_version(&dataset),
-                &params.on,
-                write_params,
-                false,
-                blob_inventory.clone(),
-                None,
-                pending_data_uploads,
-            )
-            .await?;
+            let (write_result, target_bases_info, created_blob_payloads) =
+                if write == MergeInsertWriteStrategy::DataOverlay {
+                    let write_result = Box::pin(MergeInsertJob::write_overlays(
+                        dataset.clone(),
+                        patch_stream,
+                        &spill_session_context,
+                        &spill_execution_options,
+                        params.write_version(&dataset),
+                        &params.on,
+                        write_params.file_writer_options.as_ref(),
+                    ))
+                    .await?;
+                    (write_result, None, None)
+                } else {
+                    let target_bases_info = resolve_target_bases(&dataset, &params).await?;
+                    let blob_inventory = analysis::scope(&spill_session_context)
+                        .map(|scope| scope.blobs.clone())
+                        .unwrap_or_default();
+                    let write_result = MergeInsertJob::update_fragments(
+                        dataset.clone(),
+                        patch_stream,
+                        target_bases_info.clone(),
+                        &spill_session_context,
+                        &spill_execution_options,
+                        params.write_version(&dataset),
+                        &params.on,
+                        write_params,
+                        false,
+                        blob_inventory.clone(),
+                        None,
+                        pending_data_uploads,
+                    )
+                    .await?;
 
-            let MergeInsertWriteResult::RewriteColumns {
-                rewritten_fragments,
-                inserted_fragments,
-                ..
-            } = &write_result
-            else {
-                return Err(DataFusionError::Internal(
-                    "In-place merge insert unexpectedly moved rows".to_string(),
-                ));
-            };
+                    let MergeInsertWriteResult::RewriteColumns {
+                        inserted_fragments, ..
+                    } = &write_result
+                    else {
+                        return Err(DataFusionError::Internal(
+                            "In-place merge insert unexpectedly moved rows".to_string(),
+                        ));
+                    };
 
-            // Eligibility forbids inserts and the join is therefore an inner
-            // join, so every row carries a target address and no row is routed
-            // to a new fragment.
-            debug_assert!(
-                inserted_fragments.is_empty(),
-                "in-place merge insert produced {} new fragment(s)",
-                inserted_fragments.len()
-            );
+                    // Eligibility forbids inserts and the join is therefore an inner
+                    // join, so every row carries a target address and no row is routed
+                    // to a new fragment.
+                    debug_assert!(
+                        inserted_fragments.is_empty(),
+                        "in-place merge insert produced {} new fragment(s)",
+                        inserted_fragments.len()
+                    );
+                    (
+                        write_result,
+                        target_bases_info,
+                        (!blob_inventory.is_empty()).then_some(blob_inventory),
+                    )
+                };
 
-            for rewritten in rewritten_fragments {
-                for data_file in &rewritten.added_files {
-                    if let Some(size) = data_file.file_size_bytes.get() {
-                        metrics.bytes_written.add(u64::from(size) as usize);
-                    }
-                    metrics.num_files_written.add(1);
-                }
-            }
+            let (bytes_written, num_files_written) = write_result.written_file_stats();
+            metrics.bytes_written.add(bytes_written as usize);
+            metrics.num_files_written.add(num_files_written as usize);
 
             let mut stats = MergeStats::from(&metrics);
             add_source_skipped_duplicates(&mut stats, &source_skipped_duplicates)?;
@@ -454,7 +448,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 inserted_rows_filter: None,
                 condition_target_columns: Vec::new(),
                 target_bases_info,
-                created_blob_payloads: (!blob_inventory.is_empty()).then_some(blob_inventory),
+                created_blob_payloads,
                 stats,
             };
             if let Ok(mut guard) = output_holder.lock() {
