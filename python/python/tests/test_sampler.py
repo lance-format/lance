@@ -3304,3 +3304,134 @@ def test_sampler_overridden_scanner_pins_snapshot_version(tmp_path):
     maybe_ids = pa.Table.from_batches(maybe_batches)["id"].to_pylist()
     assert len(maybe_ids) == 4
     assert all(val < 6 for val in maybe_ids)
+
+
+def test_full_maybe_sample_override_saved_columns_keeps_saved_filter_and_window(
+    tmp_path,
+):
+    values = pa.array([0, None, 2, 3, None, 5, 6, 7])
+    ds_dir = tmp_path / "interaction"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": range(8),
+                "val": values,
+                "st": pa.StructArray.from_arrays([values], names=["a"]),
+            }
+        ),
+        ds_dir,
+        max_rows_per_file=2,
+    )
+
+    # Gatekeeper reproducer (PR #14063 r5059648523): saved filter + saved list
+    # overridden by quoted nested-field dict with IS NOT NULL filter.
+    view_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={"filter": "id % 2 = 0", "columns": ["id"]},
+    )
+    actual_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL",
+        )
+    )
+    assert actual_dict["value"].to_pylist() == [0, 2, 6]
+
+    # Saved computed-column dict + saved filter overridden by explicit list
+    # with IS NOT NULL filter.
+    view_list = lance.dataset(
+        ds_dir,
+        default_scan_options={"filter": "id % 2 = 0", "columns": {"x": "id * 2"}},
+    )
+    actual_list = pa.Table.from_batches(
+        maybe_sample(view_list, 8, ["val"], batch_size=2, filt="val IS NOT NULL")
+    )
+    assert actual_list["val"].to_pylist() == [0, 2, 6]
+
+    # Saved window alone (dict override and list override) applies before
+    # dropping nulls.
+    view_win_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={"offset": 1, "limit": 5, "columns": ["id"]},
+    )
+    actual_win_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_win_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL",
+        )
+    )
+    assert actual_win_dict["value"].to_pylist() == [2, 3, 5]
+
+    view_win_list = lance.dataset(
+        ds_dir,
+        default_scan_options={
+            "offset": 1,
+            "limit": 5,
+            "columns": {"x": "id * 2"},
+        },
+    )
+    actual_win_list = pa.Table.from_batches(
+        maybe_sample(view_win_list, 8, ["val"], batch_size=2, filt="val IS NOT NULL")
+    )
+    assert actual_win_list["val"].to_pylist() == [2, 3, 5]
+
+    # Saved window combined with saved filter: window selects [2, 4] before
+    # dropping nulls, leaving [2] (not [2, 6]).
+    view_win_filt_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={
+            "filter": "id % 2 = 0",
+            "offset": 1,
+            "limit": 2,
+            "columns": ["id"],
+        },
+    )
+    actual_win_filt_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_win_filt_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL",
+        )
+    )
+    assert actual_win_filt_dict["value"].to_pylist() == [2]
+
+    view_win_filt_list = lance.dataset(
+        ds_dir,
+        default_scan_options={
+            "filter": "id % 2 = 0",
+            "offset": 1,
+            "limit": 2,
+            "columns": {"x": "id * 2"},
+        },
+    )
+    actual_win_filt_list = pa.Table.from_batches(
+        maybe_sample(
+            view_win_filt_list, 8, ["val"], batch_size=2, filt="val IS NOT NULL"
+        )
+    )
+    assert actual_win_filt_list["val"].to_pylist() == [2]
+
+    # Non-null explicit predicate combines with saved filter and evaluates
+    # explicit dict projection.
+    view_combo = lance.dataset(
+        ds_dir,
+        default_scan_options={"filter": "id % 2 = 0", "columns": ["id"]},
+    )
+    actual_combo = pa.Table.from_batches(
+        maybe_sample(
+            view_combo,
+            8,
+            {"value": "id * 10"},
+            batch_size=2,
+            filt="id >= 2",
+        )
+    )
+    assert sorted(actual_combo["value"].to_pylist()) == [20, 40, 60]
