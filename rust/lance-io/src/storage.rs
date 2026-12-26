@@ -681,16 +681,8 @@ impl StorageParams {
             }));
         }
         let environment = if let Ok(raw) = std::env::var("LANCE_IO_THREADS") {
-            let value = raw.trim().parse::<usize>().map_err(|error| {
-                LanceError::invalid_input(format!(
-                    "environment variable LANCE_IO_THREADS must be an integer, got {raw:?}: {error}"
-                ))
-            })?;
-            if value == 0 {
-                return Err(LanceError::invalid_input(
-                    "environment variable LANCE_IO_THREADS must be at least 1, got 0",
-                ));
-            }
+            let value = lance_core::utils::parse::parse_env_int("LANCE_IO_THREADS", &raw, 1)
+                .map_err(LanceError::invalid_input)?;
             Some(value)
         } else {
             None
