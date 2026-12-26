@@ -416,7 +416,7 @@ def test_session_read_memory_limit_splits_wide_scan_requests(tmp_path: Path):
         }
     )
     lance.write_dataset(table, tmp_path)
-    uri = f"file-object-store://{tmp_path}"
+    uri = tmp_path.as_uri().replace("file://", "file-object-store://", 1)
 
     implicit_ds = lance.dataset(uri)
     assert implicit_ds.session().read_memory_limit() is None
