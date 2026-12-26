@@ -1178,19 +1178,36 @@ impl VersionAddressProjection {
         };
 
         let mut addresses = Vec::with_capacity(raw.len());
-        let mut live_docs = RoaringBitmap::new();
+        let mut all_live = true;
+        let mut live_doc_ids = Vec::new();
         for (doc_id, &address) in raw.values().iter().enumerate() {
             match remapper.remap_row_id(address) {
                 Some(current) => {
                     addresses.push(current);
-                    live_docs.insert(doc_id as u32);
+                    if !all_live {
+                        live_doc_ids.push(doc_id as u32);
+                    }
                 }
                 None => {
+                    if all_live {
+                        all_live = false;
+                        live_doc_ids.reserve(raw.len().saturating_sub(1));
+                        live_doc_ids.extend(0..(doc_id as u32));
+                    }
                     // The value in a dead slot is intentionally meaningless;
                     // callers must consult `live_docs` before reading it.
                     addresses.push(0);
                 }
             }
+        }
+        let mut live_docs = RoaringBitmap::new();
+        if all_live {
+            if !raw.is_empty() {
+                live_docs.insert_range(0..=(raw.len() - 1) as u32);
+            }
+        } else {
+            live_docs = RoaringBitmap::from_sorted_iter(live_doc_ids)
+                .expect("doc_id indices are strictly ascending");
         }
         Ok(Self {
             addresses: AddressValues::Owned(Arc::new(addresses)),
@@ -1202,6 +1219,36 @@ impl VersionAddressProjection {
             #[cfg(test)]
             ordered_validation_visited_docs: AtomicUsize::new(0),
         })
+    }
+
+    async fn try_new_async(
+        raw: Arc<UInt64Array>,
+        expected_num_docs: usize,
+        remapper: Option<Arc<dyn RowIdRemapper>>,
+        path: String,
+        ordered_validation: Arc<AtomicU8>,
+    ) -> Result<Self> {
+        const CPU_OFFLOAD_MIN_DOCS: usize = 16_384;
+        if remapper.is_some() && raw.len() >= CPU_OFFLOAD_MIN_DOCS {
+            spawn_cpu(move || {
+                Self::try_new(
+                    raw.as_ref(),
+                    expected_num_docs,
+                    remapper.as_deref(),
+                    &path,
+                    ordered_validation,
+                )
+            })
+            .await
+        } else {
+            Self::try_new(
+                raw.as_ref(),
+                expected_num_docs,
+                remapper.as_deref(),
+                &path,
+                ordered_validation,
+            )
+        }
     }
 
     #[cfg(test)]
@@ -3446,13 +3493,14 @@ impl PartitionDocuments {
                                 )
                                 .await
                             } else {
-                                VersionAddressProjection::try_new(
-                                    row_ids.as_ref(),
+                                VersionAddressProjection::try_new_async(
+                                    row_ids.clone(),
                                     self.num_docs,
-                                    self.remapper.as_deref(),
-                                    &self.path,
+                                    self.remapper.clone(),
+                                    self.path.clone(),
                                     ordered_validation,
                                 )
+                                .await
                             }
                         })
                         .await?;
@@ -3479,13 +3527,14 @@ impl PartitionDocuments {
                         .map(Arc::new)
                     } else {
                         // Legacy synchronous remapping path.
-                        VersionAddressProjection::try_new(
-                            row_ids.as_ref(),
+                        VersionAddressProjection::try_new_async(
+                            row_ids.clone(),
                             self.num_docs,
-                            self.remapper.as_deref(),
-                            &self.path,
+                            self.remapper.clone(),
+                            self.path.clone(),
                             ordered_validation,
                         )
+                        .await
                         .map(Arc::new)
                     }
                 })
@@ -4182,13 +4231,14 @@ impl PartitionDocuments {
                         .await?
                     } else {
                         // Legacy synchronous remapping path.
-                        VersionAddressProjection::try_new(
-                            row_ids.as_ref(),
+                        VersionAddressProjection::try_new_async(
+                            row_ids.clone(),
                             self.num_docs,
-                            self.remapper.as_deref(),
-                            &self.path,
+                            self.remapper.clone(),
+                            self.path.clone(),
                             Arc::clone(&self.ordered_validation),
-                        )?
+                        )
+                        .await?
                     };
 
                     if cache_backed {

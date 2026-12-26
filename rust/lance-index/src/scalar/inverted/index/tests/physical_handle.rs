@@ -217,17 +217,99 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
     let direct_cache_b = cache.with_key_prefix("direct-b");
 
     // 1. Unverified LanceIndexStore (wrapper returns preserves_physical_store_identity() == false)
+    let wrapper = Arc::new(UnverifiedWrapper::default());
+    let weak_wrapper = Arc::downgrade(&wrapper);
     let mut unverified_storage = Storage::local();
-    unverified_storage.apply_wrapper(&UnverifiedWrapper::default());
+    unverified_storage.apply_wrapper(wrapper.as_ref());
+    drop(wrapper);
     assert!(unverified_storage.physical_store_id().is_none());
+    let unverified_storage = Arc::new(unverified_storage);
+    let weak_unverified_storage = Arc::downgrade(&unverified_storage);
     let unverified_store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-        Arc::new(unverified_storage),
+        unverified_storage,
         dir_a.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let weak_unverified_store = Arc::downgrade(&unverified_store);
+    let opened_readers: Arc<Mutex<Vec<Weak<dyn IndexReader>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    #[derive(Debug)]
+    struct ReaderTrackingIndexStore {
+        inner: Arc<dyn IndexStore>,
+        readers: Arc<Mutex<Vec<Weak<dyn IndexReader>>>>,
+    }
+    impl DeepSizeOf for ReaderTrackingIndexStore {
+        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+    #[async_trait]
+    impl IndexStore for ReaderTrackingIndexStore {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.clone(),
+                readers: self.readers.clone(),
+            })
+        }
+        fn io_parallelism(&self) -> usize {
+            self.inner.io_parallelism()
+        }
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<Schema>,
+        ) -> Result<Box<dyn crate::scalar::IndexWriter>> {
+            self.inner.new_index_file(name, schema).await
+        }
+        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+            let reader = self.inner.open_index_file(name).await?;
+            self.readers.lock().unwrap().push(Arc::downgrade(&reader));
+            Ok(reader)
+        }
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                readers: self.readers.clone(),
+            })
+        }
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                readers: self.readers.clone(),
+            })
+        }
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<crate::scalar::IndexFile> {
+            self.inner.copy_index_file(name, dest_store).await
+        }
+        async fn rename_index_file(
+            &self,
+            name: &str,
+            new_name: &str,
+        ) -> Result<crate::scalar::IndexFile> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+        async fn delete_index_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+        async fn list_files_with_sizes(&self) -> Result<Vec<crate::scalar::IndexFile>> {
+            self.inner.list_files_with_sizes().await
+        }
+    }
+
+    let tracked_unverified_store: Arc<dyn IndexStore> = Arc::new(ReaderTrackingIndexStore {
+        inner: unverified_store.clone(),
+        readers: opened_readers.clone(),
+    });
+    let weak_tracked_store = Arc::downgrade(&tracked_unverified_store);
     let weak_index: Weak<dyn ScalarIndex> = {
-        let load_store = unverified_store.clone();
+        let load_store = tracked_unverified_store.clone();
         let load_cache = direct_cache_a.clone();
         let index = InvertedIndexPlugin
             .get_or_insert_in_cache(
@@ -258,9 +340,22 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
         );
         Arc::downgrade(&index)
     };
+    drop(tracked_unverified_store);
     drop(unverified_store);
     assert_eq!(weak_index.strong_count(), 0);
+    assert_eq!(weak_tracked_store.strong_count(), 0);
     assert_eq!(weak_unverified_store.strong_count(), 0);
+    assert_eq!(weak_unverified_storage.strong_count(), 0);
+    assert_eq!(weak_wrapper.strong_count(), 0);
+    let readers = opened_readers.lock().unwrap();
+    assert!(
+        !readers.is_empty(),
+        "expected at least one opened IndexReader"
+    );
+    assert!(
+        readers.iter().all(|w| w.strong_count() == 0),
+        "all opened IndexReaders must be released immediately on handle drop without clearing cache"
+    );
 
     // 2. Custom IndexStore without physical identity via `single_flight_store_bound_open_with_snapshot`
     let custom_a: Arc<dyn IndexStore> = Arc::new(CustomIndexStore {
