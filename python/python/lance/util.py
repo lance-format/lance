@@ -91,6 +91,18 @@ def _check_take_indices(indices, name: str = "indices") -> None:
                 raise ValueError(f"{name} must be non-negative integers, got {i}")
 
 
+def _arrow_integers_to_list(values):
+    """Return an Arrow integer array as a list if its scalars cannot be converted
+    to a Python integer, as in PyArrow 14 to 16, and other values as they are."""
+    if (
+        not hasattr(pa.Int64Scalar, "__index__")
+        and isinstance(values, (pa.Array, pa.ChunkedArray))
+        and pa.types.is_integer(values.type)
+    ):
+        return values.to_pylist()
+    return values
+
+
 def _check_io_parallelism(io_parallelism) -> Optional[int]:
     """Return a take's ``io_parallelism`` as an int, or raise if it is invalid."""
     if io_parallelism is None:

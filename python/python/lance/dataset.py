@@ -116,6 +116,7 @@ from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
 from .util import (
+    _arrow_integers_to_list,
     _check_io_parallelism,
     _check_take_indices,
     _normalize_index_segment_ids,
@@ -197,13 +198,13 @@ def _resolve_blob_selection(
 
     if ids is not None:
         _check_take_indices(ids, "ids")
-        return "ids", ids
+        return "ids", _arrow_integers_to_list(ids)
     if addresses is not None:
         _check_take_indices(addresses, "addresses")
-        return "addresses", addresses
+        return "addresses", _arrow_integers_to_list(addresses)
     if indices is not None:
         _check_take_indices(indices)
-        return "indices", indices
+        return "indices", _arrow_integers_to_list(indices)
     raise ValueError("Either ids, addresses, or indices must be specified")
 
 
