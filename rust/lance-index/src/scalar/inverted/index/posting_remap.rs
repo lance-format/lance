@@ -1638,14 +1638,34 @@ struct PostingChunkPlan {
     is_oversized_stage1: bool,
 }
 
+/// Conservative upper bound on the live `LENGTH_COL` Arrow batch retained by
+/// [`PostingChunkPlanner`] during streaming remap (`4 B/row` UInt32 length
+/// values plus Arrow buffer metadata).
+pub(in crate::scalar::inverted) fn chunk_planner_window_bytes(
+    total_tokens: usize,
+    max_chunk_tokens: usize,
+) -> usize {
+    if total_tokens == 0 {
+        return 0;
+    }
+    let window_rows = total_tokens
+        .min(LENGTH_SCAN_WINDOW_ROWS)
+        .min(max_chunk_tokens.max(256));
+    window_rows
+        .saturating_mul(std::mem::size_of::<u32>())
+        .saturating_add(4096)
+}
+
 /// Incrementally stream `(tok_start, tok_end)` chunk plans by reading
-/// `LENGTH_COL` in 65,536-row windows (<= 256 KiB RAM) without calling
-/// `ensure_metadata_loaded` or collecting a partition-wide `Vec<PostingChunkPlan>`.
+/// `LENGTH_COL` in bounded row windows (`<= 256 KiB` RAM, shrinking with
+/// `max_chunk_tokens`) without calling `ensure_metadata_loaded` or collecting
+/// a partition-wide `Vec<PostingChunkPlan>`.
 struct PostingChunkPlanner<'a> {
     reader: &'a dyn IndexReader,
     total_tokens: usize,
     block_size: usize,
     max_chunk_tokens: usize,
+    window_rows: usize,
     max_children: u64,
     target_entries: u64,
     target_chunk_bytes: usize,
@@ -1665,11 +1685,13 @@ impl<'a> PostingChunkPlanner<'a> {
         max_chunk_tokens: usize,
         target_chunk_bytes: usize,
     ) -> Self {
+        let max_chunk_tokens = max_chunk_tokens.max(1);
         Self {
             reader,
             total_tokens: reader.num_rows(),
             block_size,
-            max_chunk_tokens: max_chunk_tokens.max(1),
+            max_chunk_tokens,
+            window_rows: LENGTH_SCAN_WINDOW_ROWS.min(max_chunk_tokens.max(256)),
             max_children: POSTING_READ_MAX_LIST_CHILDREN.max(1),
             // Posting columns average <= ~8 B per posting entry; preserve the exact
             // normal multi-token chunk boundaries while flagging single-token chunks
@@ -1685,6 +1707,12 @@ impl<'a> PostingChunkPlanner<'a> {
         }
     }
 
+    fn resident_bytes(&self) -> usize {
+        self.win_batch
+            .as_ref()
+            .map_or(0, |b| b.get_array_memory_size())
+    }
+
     async fn next_chunk(&mut self) -> Result<Option<PostingChunkPlan>> {
         if self.next_tok >= self.total_tokens {
             self.win_batch = None;
@@ -1698,10 +1726,10 @@ impl<'a> PostingChunkPlanner<'a> {
 
         while self.next_tok < self.total_tokens {
             if self.win_batch.is_none() || self.next_tok >= self.win_end {
-                // Drop the previous 65,536-row length window before loading the next.
+                // Drop the previous length window before loading the next.
                 self.win_batch = None;
-                let win_start = (self.next_tok / LENGTH_SCAN_WINDOW_ROWS) * LENGTH_SCAN_WINDOW_ROWS;
-                let win_end = (win_start + LENGTH_SCAN_WINDOW_ROWS).min(self.total_tokens);
+                let win_start = (self.next_tok / self.window_rows) * self.window_rows;
+                let win_end = (win_start + self.window_rows).min(self.total_tokens);
                 let batch = self
                     .reader
                     .read_range(win_start..win_end, Some(&[LENGTH_COL]))
@@ -2562,7 +2590,8 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
                                 plans
                                     .capacity()
                                     .saturating_mul(std::mem::size_of::<RowPlan>()),
-                            );
+                            )
+                            .saturating_add(chunk_planner.resident_bytes());
                         let singleton_workspace_bytes = src_ws
                             .saturating_add(largest_block)
                             .saturating_add(projected.saturating_mul(2));

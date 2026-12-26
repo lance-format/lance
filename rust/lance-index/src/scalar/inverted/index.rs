@@ -150,7 +150,7 @@ pub(super) use search_candidates::*;
 use token_set::TokenBacking;
 pub use token_set::*;
 pub(in crate::scalar::inverted) use token_set::{
-    DictionaryOpenBudget, FST_BUILDER_WORKSPACE_BYTES,
+    DictionaryOpenBudget, fst_builder_workspace_bytes,
 };
 
 /// Walk `posting` as `(row_id, frequency)` over the rows that still exist,

@@ -171,6 +171,10 @@ impl TokenSet {
         self.token_map().len()
     }
 
+    pub(in crate::scalar::inverted) fn total_token_bytes(&self) -> usize {
+        self.total_length
+    }
+
     /// Estimate the uncompressed Arrow `RecordBatch` bytes allocated by
     /// [`Self::to_remapped_batch`] for `format`.
     ///
@@ -245,10 +249,22 @@ impl TokenSet {
     }
 }
 
-/// Conservative construction workspace for `fst 0.4.7`'s `fst::MapBuilder`
-/// (`Registry::new(10_000, 2)` allocates 20,000 `RegistryCell` entries plus
-/// transition vectors and unfinished-node stack before emitting output bytes).
-pub(in crate::scalar::inverted) const FST_BUILDER_WORKSPACE_BYTES: usize = 1_280 << 10;
+/// Conservative construction workspace for `fst 0.4.7`'s `fst::MapBuilder`.
+///
+/// `fst::MapBuilder::new` allocates a fixed 20,000-cell `Registry` (`~1 MiB`
+/// base) and retains transition vectors proportional to active dictionary
+/// bytes up to its documented `~20 MiB` upper bound.
+pub(in crate::scalar::inverted) fn fst_builder_workspace_bytes(
+    token_count: usize,
+    estimated_token_bytes: usize,
+) -> usize {
+    if token_count == 0 {
+        return 0;
+    }
+    let base = 1usize << 20;
+    let dynamic = estimated_token_bytes.saturating_mul(48).min(19usize << 20);
+    base.saturating_add(dynamic)
+}
 
 /// Shared dictionary memory budget enforced while opening an `InvertedIndex`
 /// under a cgroup memory limit (or test override) so multi-partition dictionary
@@ -461,21 +477,26 @@ impl TokenSet {
                 "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
             ));
         };
-        let fst_workspace = if format == TokenSetFormat::Arrow {
-            FST_BUILDER_WORKSPACE_BYTES
+        let est_uncompressed_usize = usize::try_from(est_uncompressed).unwrap_or(usize::MAX);
+        let preflight_fst_workspace = if format == TokenSetFormat::Arrow {
+            fst_builder_workspace_bytes(reader.num_rows(), est_uncompressed_usize)
         } else {
             0
         };
-        let transient_peak = usize::try_from(est_uncompressed)
-            .unwrap_or(usize::MAX)
+        let transient_peak = est_uncompressed_usize
             .saturating_mul(2)
-            .saturating_add(fst_workspace);
+            .saturating_add(preflight_fst_workspace);
         let mut reservation = budget.try_reserve(transient_peak)?;
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
-        let batch_peak = batch
-            .get_array_memory_size()
+        let batch_bytes = batch.get_array_memory_size();
+        let decode_fst_workspace = if format == TokenSetFormat::Arrow {
+            fst_builder_workspace_bytes(batch.num_rows(), batch_bytes)
+        } else {
+            0
+        };
+        let batch_peak = batch_bytes
             .saturating_mul(2)
-            .saturating_add(fst_workspace);
+            .saturating_add(decode_fst_workspace);
         reservation.expand_to(batch_peak)?;
         let tokens = Self::decode_batch(batch, format).await?;
         reservation.commit(tokens.deep_size_of())?;
@@ -553,11 +574,6 @@ impl TokenSet {
         let cache_estimated_bytes = payload_bytes
             .and_then(|bytes| usize::try_from(bytes).ok())
             .and_then(|bytes| bytes.checked_mul(2));
-        let fst_workspace = if format == TokenSetFormat::Arrow {
-            FST_BUILDER_WORKSPACE_BYTES
-        } else {
-            0
-        };
         let reservation = match dict_budget {
             Some(budget) => {
                 let meta_uncompressed =
@@ -578,10 +594,15 @@ impl TokenSet {
                         "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
                     ));
                 };
-                let reserve_bytes = usize::try_from(preflight_base)
-                    .unwrap_or(usize::MAX)
+                let preflight_usize = usize::try_from(preflight_base).unwrap_or(usize::MAX);
+                let preflight_fst_workspace = if format == TokenSetFormat::Arrow {
+                    fst_builder_workspace_bytes(reader.num_rows(), preflight_usize)
+                } else {
+                    0
+                };
+                let reserve_bytes = preflight_usize
                     .saturating_mul(2)
-                    .saturating_add(fst_workspace);
+                    .saturating_add(preflight_fst_workspace);
                 Some(Arc::new(std::sync::Mutex::new(Some(
                     budget.try_reserve(reserve_bytes)?,
                 ))))
@@ -596,10 +617,15 @@ impl TokenSet {
             async move { reader.read_range(0..reader.num_rows(), None).await },
             move |batch| async move {
                 if let Some(res_slot) = &reservation_for_decode {
-                    let batch_peak = batch
-                        .get_array_memory_size()
+                    let batch_bytes = batch.get_array_memory_size();
+                    let decode_fst_workspace = if format == TokenSetFormat::Arrow {
+                        fst_builder_workspace_bytes(batch.num_rows(), batch_bytes)
+                    } else {
+                        0
+                    };
+                    let batch_peak = batch_bytes
                         .saturating_mul(2)
-                        .saturating_add(fst_workspace);
+                        .saturating_add(decode_fst_workspace);
                     if let Some(res) = res_slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                         res.expand_to(batch_peak)?;
                     }

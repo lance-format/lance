@@ -564,23 +564,24 @@ impl crate::scalar::lance_format::FtsDocumentColumns for IdentityPayload {
 /// copied directly through a non-local streaming store without decoding its
 /// posting lists.
 #[rstest::rstest]
-#[case::plain(false, false, 3)]
-#[case::covering(true, false, 2)]
-#[case::filtered_covering(true, true, 0)]
+#[case::plain(false, false, 3, 1)]
+#[case::covering(true, false, 2, 1)]
+#[case::filtered_covering(true, true, 0, 6)]
 #[tokio::test]
 async fn test_merge_existing_segments_copies_oversized_unchanged_partition_streaming_store(
     #[case] covering: bool,
     #[case] filter_source: bool,
     #[case] expected_copies: usize,
+    #[case] budget_mb: u64,
 ) -> Result<()> {
     let params = InvertedIndexParams::default()
         .with_position(true)
         .stem(false)
         .num_workers(1)
-        .memory_limit_mb(1)
+        .memory_limit_mb(budget_mb)
         .format_version(InvertedListFormatVersion::V2);
 
-    // Build source 0 large enough that estimated_decoded_bytes >= 1 MiB.
+    // Build source 0 large enough that estimated_decoded_bytes >= budget_mb MiB.
     let src0_dir = TempDir::default();
     let src0_raw = LanceIndexStore::new(
         Arc::new(Storage::local()),
@@ -595,20 +596,45 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     } else {
         src0_raw
     });
-    let mut rows0 = Vec::with_capacity(9_000);
-    for i in 0..9_000u32 {
-        let addr = u64::from(RowAddress::new_from_parts(0, i));
-        let text = format!(
-            "oversizedanchor alpha{} beta{} gamma{} delta{} epsilon{}",
-            i % 900,
-            (i * 7) % 900,
-            (i * 13) % 900,
-            (i * 19) % 900,
-            i
-        );
-        rows0.push((addr, text));
-    }
-    let mut b0 = InvertedIndexBuilder::new(params.clone().memory_limit_mb(16));
+    let rows0 = if filter_source {
+        // Bounded vocabulary (~802 tokens) with ~20 postings/doc across 12,000
+        // docs so `estimated_decoded_bytes >= 6 MiB` while the rebuilt FST
+        // workspace fits cleanly inside the 6 MiB strict budget (and strictly
+        // rejects at 1 MiB).
+        let mut rows = Vec::with_capacity(12_000);
+        for i in 0..12_000u32 {
+            let addr = u64::from(RowAddress::new_from_parts(0, i));
+            let base = format!(
+                "oversizedanchor alpha{} beta{} gamma{} delta{}",
+                i % 200,
+                (i * 7) % 200,
+                (i * 13) % 200,
+                (i * 19) % 200,
+            );
+            let mut text = format!("{base} {base} {base} {base}");
+            if i == 37 {
+                text.push_str(" deletedonlydoc37");
+            }
+            rows.push((addr, text));
+        }
+        rows
+    } else {
+        let mut rows = Vec::with_capacity(9_000);
+        for i in 0..9_000u32 {
+            let addr = u64::from(RowAddress::new_from_parts(0, i));
+            let text = format!(
+                "oversizedanchor alpha{} beta{} gamma{} delta{} epsilon{}",
+                i % 900,
+                (i * 7) % 900,
+                (i * 13) % 900,
+                (i * 19) % 900,
+                i
+            );
+            rows.push((addr, text));
+        }
+        rows
+    };
+    let mut b0 = InvertedIndexBuilder::new(params.clone().memory_limit_mb(32));
     b0.update(
         batch_stream(make_text_batch(&rows0)),
         src0_raw.as_ref(),
@@ -665,22 +691,57 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     };
     let est = estimate_partition_decoded_bytes(&idx0.partitions[0]);
     assert!(
-        est >= 1024 * 1024,
-        "expected source 0 estimated decoded bytes >= 1 MiB, got {est}"
+        est >= budget_mb << 20,
+        "expected source 0 estimated decoded bytes >= {budget_mb} MiB, got {est}"
     );
+
+    let deleted = u64::from(RowAddress::new_from_parts(0, 37));
+    let make_filter = || {
+        filter_source.then(|| {
+            let mut deleted_rows = lance_select::RowAddrTreeMap::new();
+            deleted_rows.insert(deleted);
+            OldIndexDataFilter::RowAddresses {
+                to_keep: RoaringBitmap::from_iter([0]),
+                deleted_rows,
+                to_remove: RoaringBitmap::new(),
+            }
+        })
+    };
+
+    if filter_source {
+        // Strict 1 MiB budget cannot accommodate FST rebuild workspace +
+        // LocalWriter + covering gather buffers and must fail closed.
+        let tight_dir = TempDir::default();
+        let tight_store = Arc::new(
+            LanceIndexStore::new(
+                Arc::new(Storage::local()),
+                tight_dir.obj_path(),
+                Arc::new(LanceCache::no_cache()),
+            )
+            .with_fts_document_columns(Arc::new(IdentityPayload {
+                version: 0,
+                largest_request: AtomicUsize::new(0),
+            })),
+        );
+        let mut tight_builder = InvertedIndexBuilder::new(params.clone().memory_limit_mb(1))
+            .with_format_version(InvertedListFormatVersion::V2);
+        let tight_sources =
+            stream::iter([Ok((idx0.clone(), make_filter())), Ok((idx1.clone(), None))]).boxed();
+        let err = tight_builder
+            .update_from_source_stream(
+                batch_stream(make_text_batch(&[])),
+                tight_store.as_ref(),
+                tight_sources,
+                None,
+            )
+            .await
+            .expect_err("1 MiB strict filtered FST covering rewrite must fail closed");
+        assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    }
 
     let mut merge_builder = InvertedIndexBuilder::new(params.clone())
         .with_format_version(InvertedListFormatVersion::V2);
-    let deleted = u64::from(RowAddress::new_from_parts(0, 37));
-    let filter = filter_source.then(|| {
-        let mut deleted_rows = lance_select::RowAddrTreeMap::new();
-        deleted_rows.insert(deleted);
-        OldIndexDataFilter::RowAddresses {
-            to_keep: RoaringBitmap::from_iter([0]),
-            deleted_rows,
-            to_remove: RoaringBitmap::new(),
-        }
-    });
+    let filter = make_filter();
     let sources = stream::iter([Ok((idx0, filter)), Ok((idx1, None))]).boxed();
     let empty_batch = make_text_batch(&[]);
     merge_builder
@@ -700,12 +761,12 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 
     let merged = InvertedIndex::load(dest_raw.clone(), None, &LanceCache::no_cache()).await?;
     if covering {
-        // A single gather must fit inside the entire configured 1 MiB worker budget.
+        // A single gather must fit inside the configured worker budget.
         // Check the request handed to the provider, before the file writer can split it.
         let max_rows = payload.largest_request.load(Ordering::Relaxed);
         assert!(
-            max_rows > 1 && max_rows * 1024 <= 1 << 20,
-            "requested {max_rows} wide values"
+            max_rows > 1 && (max_rows as u64) * 1024 <= (budget_mb << 20),
+            "requested {max_rows} wide values under {budget_mb} MiB budget"
         );
         let mut seen = Vec::new();
         for id in merged.partition_ids() {
@@ -1716,6 +1777,18 @@ impl IndexReader for Stage1RangeTrackingReader {
     fn schema(&self) -> &lance_core::datatypes::Schema {
         self.inner.schema()
     }
+
+    fn file_size_bytes(&self) -> Option<u64> {
+        self.inner.file_size_bytes()
+    }
+
+    async fn try_prepare_binary_value(
+        &self,
+        column: &str,
+        row: u64,
+    ) -> Result<Option<Arc<dyn crate::scalar::IndexBinaryReader>>> {
+        self.inner.try_prepare_binary_value(column, row).await
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1827,9 +1900,9 @@ async fn test_remap_high_cardinality_low_df_multi_partition_strict_budget() -> R
     ));
 
     let num_partitions = 2u64;
-    let docs_per_partition = 2_048u32;
-    let tokens_per_doc = 16usize;
-    let tokens_per_partition = docs_per_partition as usize * tokens_per_doc; // 32,768 singleton tokens/part
+    let docs_per_partition = 8_192u32;
+    let tokens_per_doc = 32usize;
+    let tokens_per_partition = docs_per_partition as usize * tokens_per_doc; // 262,144 singleton tokens/part
     let build_params = InvertedIndexParams::default()
         .with_position(false)
         .stem(false)
@@ -1877,13 +1950,14 @@ async fn test_remap_high_cardinality_low_df_multi_partition_strict_budget() -> R
         stage1_read_calls: stage1_read_calls.clone(),
     });
 
-    // Strict 4 MiB explicit budget: 32,768 singleton tokens need >4.5 MiB of
+    // Strict 32 MiB explicit budget: 262,144 singleton tokens need >38 MiB of
     // Stage 1 per-token structural allocations if unshrunk, so the planner must
-    // split Stage 1 reads strictly below `tokens_per_partition`.
+    // split Stage 1 reads strictly below `tokens_per_partition` while keeping
+    // headroom for the 20 MiB FST rebuild workspace.
     let remap_params = InvertedIndexParams::default()
         .with_position(false)
         .stem(false)
-        .memory_limit_mb(4)
+        .memory_limit_mb(32)
         .format_version(InvertedListFormatVersion::V2);
     let mut remapper = InvertedIndexBuilder::from_existing_index(
         remap_params,

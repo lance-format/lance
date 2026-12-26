@@ -963,7 +963,7 @@ impl InvertedPartition {
         .await
     }
 
-    pub(super) async fn load_with_dictionary_budget(
+    pub(in crate::scalar::inverted) async fn load_with_dictionary_budget(
         store: Arc<dyn IndexStore>,
         id: u64,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
@@ -2106,7 +2106,11 @@ impl InvertedPartition {
                     .saturating_mul(posting_remap::STREAM_CHUNK_PER_TOKEN_OVERHEAD_BYTES);
                 let read_window = chunk_b
                     .saturating_mul(2)
-                    .saturating_add(chunk_token_overhead);
+                    .saturating_add(chunk_token_overhead)
+                    .saturating_add(posting_remap::chunk_planner_window_bytes(
+                        self.tokens.len(),
+                        max_tok,
+                    ));
                 let max_batch_footprint = b_bytes
                     .saturating_add(b_rows.saturating_mul(64))
                     .saturating_mul(2);
@@ -2289,9 +2293,14 @@ impl InvertedPartition {
                     dest_store,
                     token_size.or(Some(tokens_resident_bytes as u64)),
                 );
-                let doc_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                let doc_upload = crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
                     dest_store,
-                    Some((docs.len() as u64).saturating_mul(doc_row_bytes as u64)),
+                    &docs,
+                    None,
+                    doc_row_bytes,
+                    &[],
+                    None,
+                    false,
                 );
                 (token_upload, doc_upload)
             };
@@ -2300,7 +2309,7 @@ impl InvertedPartition {
                 .estimated_remapped_batch_bytes(self.token_set_format);
             let fst_rebuild_workspace_bytes =
                 if self.token_set_format == TokenSetFormat::Fst && old_data_filter.is_some() {
-                    FST_BUILDER_WORKSPACE_BYTES
+                    fst_builder_workspace_bytes(self.tokens.len(), self.tokens.total_token_bytes())
                 } else {
                     0
                 };
@@ -2311,9 +2320,16 @@ impl InvertedPartition {
                 .saturating_add(remapped_token_batch_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(token_upload_bound);
+            let doc_write_batch_bytes =
+                crate::scalar::inverted::builder::estimate_doc_write_batch_bytes(
+                    dest_store,
+                    &docs,
+                    doc_row_bytes,
+                );
             let doc_phase_peak = docs_resident_bytes
                 .saturating_add(retained_tokens_after_drop)
                 .saturating_add(retained_reader_after_drop)
+                .saturating_add(doc_write_batch_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(doc_upload_bound);
             let post_posting_peak = token_phase_peak.max(doc_phase_peak);
@@ -2626,7 +2642,7 @@ impl InvertedPartition {
                 TokenSet::remapped_rank_scratch_bytes(removed_token_ids.len(), tokens.len());
             let fst_workspace_bytes =
                 if token_set_format == TokenSetFormat::Fst && !removed_token_ids.is_empty() {
-                    FST_BUILDER_WORKSPACE_BYTES
+                    fst_builder_workspace_bytes(tokens.len(), tokens.total_token_bytes())
                 } else {
                     0
                 };

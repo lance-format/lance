@@ -439,6 +439,15 @@ impl InvertedIndex {
             .iter()
             .map(|index| index.partitions.len() as u64)
             .sum();
+        let all_segments_resident_bytes: usize = segments
+            .iter()
+            .flat_map(|seg| seg.partitions.iter())
+            .map(|p| {
+                p.tokens
+                    .deep_size_of()
+                    .saturating_add(p.inverted_list.deep_size_of())
+            })
+            .sum();
         let sources = stream::iter(
             segments
                 .iter()
@@ -446,8 +455,15 @@ impl InvertedIndex {
                 .zip(old_data_filters.iter().cloned())
                 .map(Ok),
         );
-        Self::merge_source_stream(sources.boxed(), Some(total), new_data, dest_store, progress)
-            .await
+        Self::merge_source_stream_with_resident_bytes(
+            sources.boxed(),
+            Some(total),
+            new_data,
+            dest_store,
+            progress,
+            all_segments_resident_bytes,
+        )
+        .await
     }
 
     /// Merge lazily opened segments. Each filter belongs to the segment it travels with.
@@ -467,11 +483,30 @@ impl InvertedIndex {
     /// # Ok(()) }
     /// ```
     pub async fn merge_source_stream(
+        sources: stream::BoxStream<'_, Result<(Arc<Self>, Option<OldIndexDataFilter>)>>,
+        total_partitions: Option<u64>,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        Self::merge_source_stream_with_resident_bytes(
+            sources,
+            total_partitions,
+            new_data,
+            dest_store,
+            progress,
+            0,
+        )
+        .await
+    }
+
+    async fn merge_source_stream_with_resident_bytes(
         mut sources: stream::BoxStream<'_, Result<(Arc<Self>, Option<OldIndexDataFilter>)>>,
         total_partitions: Option<u64>,
         new_data: SendableRecordBatchStream,
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
+        retained_segments_resident_bytes: usize,
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
@@ -504,6 +539,19 @@ impl InvertedIndex {
             builder = first.to_builder().with_progress(progress);
             builder.update(new_data, dest_store, None).await?
         } else {
+            let peeked_second_resident_bytes: usize = second
+                .as_ref()
+                .map(|(seg, _)| {
+                    seg.partitions
+                        .iter()
+                        .map(|p| {
+                            p.tokens
+                                .deep_size_of()
+                                .saturating_add(p.inverted_list.deep_size_of())
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
             builder = InvertedIndexBuilder::new(compat.params.clone())
                 .with_progress(progress)
                 .with_token_set_format(compat.token_set_format)
@@ -519,7 +567,14 @@ impl InvertedIndex {
                 });
             let sources = stream::iter([Ok((first, filter))]).chain(following).boxed();
             builder
-                .update_from_source_stream(new_data, dest_store, sources, total_partitions)
+                .update_from_source_stream_with_resident_bytes(
+                    new_data,
+                    dest_store,
+                    sources,
+                    total_partitions,
+                    retained_segments_resident_bytes,
+                    peeked_second_resident_bytes,
+                )
                 .await?
         };
 
