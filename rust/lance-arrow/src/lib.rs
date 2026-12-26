@@ -715,21 +715,13 @@ impl RecordBatchExt for RecordBatch {
     }
 
     fn drop_column(&self, name: &str) -> Result<Self> {
-        let mut fields = vec![];
-        let mut columns = vec![];
-        for i in 0..self.schema().fields.len() {
-            if self.schema().field(i).name() != name {
-                fields.push(self.schema().field(i).clone());
-                columns.push(self.column(i).clone());
+        let mut indices = Vec::with_capacity(self.num_columns());
+        for (index, field) in self.schema_ref().fields().iter().enumerate() {
+            if field.name() != name {
+                indices.push(index);
             }
         }
-        Self::try_new(
-            Arc::new(Schema::new_with_metadata(
-                fields,
-                self.schema().metadata().clone(),
-            )),
-            columns,
-        )
+        self.project(&indices)
     }
 
     fn rename_column(&self, index: usize, new_name: &str) -> Result<RecordBatch> {
@@ -4516,6 +4508,16 @@ mod tests {
             panic!("expected an error for non-binary array");
         };
         assert!(error.to_string().contains("Expecting a binary type"));
+    }
+
+    #[test]
+    fn test_drop_last_column_preserves_row_count() {
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2])).unwrap();
+
+        let dropped = batch.drop_column("id").unwrap();
+
+        assert_eq!(dropped.num_columns(), 0);
+        assert_eq!(dropped.num_rows(), batch.num_rows());
     }
 
     #[test]
