@@ -14,9 +14,12 @@ use crate::index_progress::JavaIndexBuildProgress;
 use crate::traits::{FromJObjectWithEnv, FromJString, export_vec, import_vec_to_rust};
 use crate::utils::{get_scalar_index_params, get_vector_index_params};
 use crate::{block_on, traits::IntoJava};
-use arrow::array::Float32Array;
+use arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, Float32Array, ListArray, StringArray, StructArray,
+};
+use arrow::buffer::OffsetBuffer;
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Schema};
+use arrow::datatypes::{DataType, Field, Int64Type, Schema};
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::ffi_stream::FFI_ArrowArrayStream;
 use arrow::record_batch::{RecordBatch, RecordBatchIterator};
@@ -41,6 +44,7 @@ use lance_index::vector::{DEFAULT_QUERY_PARALLELISM, Query};
 use lance_index::{FtsPrewarmOptions, IndexParams, IndexType, PrewarmOptions};
 use lance_linalg::distance::DistanceType;
 use lance_table::io::manifest::read_manifest_indexes;
+use roaring::RoaringBitmap;
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -1525,20 +1529,39 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetZonemapStats(
 ) {
     ok_or_throw_without_return!(
         env,
-        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, stream_addr)
+        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, false, stream_addr)
     )
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetAllZonemapStats(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    jcolumn_name: JString,
+    stream_addr: jlong,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_get_zonemap_stats(&mut env, java_dataset, jcolumn_name, true, stream_addr)
+    )
+}
+
+/// Exports the zones of the column's first zonemap index, or of every zonemap
+/// index on it when `every_index` is set, as one batch per index segment.
 fn inner_get_zonemap_stats(
     env: &mut JNIEnv,
     java_dataset: JObject,
     jcolumn_name: JString,
+    every_index: bool,
     stream_addr: jlong,
 ) -> Result<()> {
     use lance::dataset::index::LanceIndexStoreExt;
     use lance::index::DatasetIndexExt;
     use lance_index::scalar::lance_format::LanceIndexStore;
     use lance_index::scalar::zonemap::{ZoneMapIndex, ZoneMapIndexVersion};
+    use lance_table::format::overlay::staleness::{
+        collect_overlay_stale_frags, overlaid_fragments,
+    };
 
     let column_name: String = jcolumn_name.extract(env)?;
 
@@ -1566,13 +1589,18 @@ fn inner_get_zonemap_stats(
         if java_zone_type(&field.data_type()).is_none() {
             return export_zone_stats(Vec::new(), stream_addr);
         }
+        // Indices record the column by its canonical path, which quotes a
+        // name that needs it; the caller may have spelled it differently.
+        let field_path = dataset.schema().field_path(field.id)?;
 
         // Do all async work in a single block_on call to avoid nested runtime issues
         block_on(async {
-            // Find the zonemap index for this column using describe_indices
+            // Find the zonemap index for this column using describe_indices.
+            // This is the listing `getIndexes` exposes, so a caller can look
+            // up the segment of every zone it gets back.
             let descriptions = dataset
                 .describe_indices(Some(lance_index::IndexCriteria {
-                    for_column: Some(&column_name),
+                    for_column: Some(&field_path),
                     has_name: None,
                     must_support_fts: false,
                     fts_document_granularity: None,
@@ -1582,63 +1610,78 @@ fn inner_get_zonemap_stats(
                 .await
                 .map_err(Error::from)?;
 
-            let zonemap_desc = descriptions
+            let zonemap_descs = descriptions
                 .iter()
-                .find(|desc| desc.index_type().to_lowercase().contains("zonemap"));
+                .filter(|desc| desc.index_type().to_lowercase().contains("zonemap"))
+                .take(if every_index { usize::MAX } else { 1 });
 
-            match zonemap_desc {
-                Some(desc) => {
-                    let mut indices = dataset
-                        .load_indices_by_name(desc.name())
+            let overlaid = overlaid_fragments(dataset.fragments());
+            let mut batches = Vec::new();
+            for desc in zonemap_descs {
+                let mut indices = dataset
+                    .load_indices_by_name(desc.name())
+                    .await
+                    .map_err(Error::from)?;
+                indices.sort_by_key(|idx| {
+                    idx.fragment_bitmap
+                        .as_ref()
+                        .and_then(|bitmap| bitmap.iter().next())
+                        .unwrap_or_default()
+                });
+
+                for index in &indices {
+                    // The live fragments whose values the segment still
+                    // describes. Unknown coverage counts as none.
+                    let mut stale = RoaringBitmap::new();
+                    collect_overlay_stale_frags(index, &overlaid, &mut stale, dataset.schema())?;
+                    let current = index
+                        .effective_fragment_bitmap(dataset.fragment_bitmap())
+                        .unwrap_or_default()
+                        - stale;
+
+                    // Decode through the index's own reader (version check,
+                    // invariants, typed bounds) but read only the zones:
+                    // no null bitmap, no cache entry.
+                    let version = ZoneMapIndexVersion::from_metadata(
+                        u32::try_from(index.index_version).unwrap_or(u32::MAX),
+                    )
+                    .map_err(Error::from)?;
+                    let store = LanceIndexStore::from_dataset_for_existing(&dataset, index)
                         .await
                         .map_err(Error::from)?;
-                    indices.sort_by_key(|idx| {
-                        idx.fragment_bitmap
-                            .as_ref()
-                            .and_then(|bitmap| bitmap.iter().next())
-                            .unwrap_or_default()
-                    });
-
-                    let mut batches = Vec::with_capacity(indices.len());
-                    for index in &indices {
-                        // Decode through the index's own reader (version check,
-                        // invariants, typed bounds) but read only the zones:
-                        // no null bitmap, no cache entry.
-                        let version = ZoneMapIndexVersion::from_metadata(
-                            u32::try_from(index.index_version).unwrap_or(u32::MAX),
+                    batches.push((
+                        desc.name().to_string(),
+                        index.uuid,
+                        ZoneMapIndex::load_zone_statistics(
+                            &store,
+                            version,
+                            &index.local_fragment_aliases,
                         )
-                        .map_err(Error::from)?;
-                        let store = LanceIndexStore::from_dataset_for_existing(&dataset, index)
-                            .await
-                            .map_err(Error::from)?;
-                        batches.push(
-                            ZoneMapIndex::load_zone_statistics(
-                                &store,
-                                version,
-                                &index.local_fragment_aliases,
-                            )
-                            .await
-                            .map_err(Error::from)?,
-                        );
-                    }
-                    // A UInt64 bound fits a Java long only up to i64::MAX. One
-                    // zone above that and the column reports no stats rather
-                    // than a wrapped value.
-                    if field.data_type() == arrow_schema::DataType::UInt64
-                        && batches.iter().any(uint64_max_exceeds_java_long)
-                    {
-                        return Ok(Vec::new());
-                    }
-                    Ok::<_, Error>(batches)
+                        .await
+                        .map_err(Error::from)?,
+                        current,
+                    ));
                 }
-                None => Ok(Vec::new()),
             }
+            // A UInt64 bound fits a Java long only up to i64::MAX. One
+            // zone above that and the column reports no stats rather
+            // than a wrapped value.
+            if field.data_type() == arrow_schema::DataType::UInt64
+                && batches
+                    .iter()
+                    .any(|(_, _, batch, _)| uint64_max_exceeds_java_long(batch))
+            {
+                return Ok(Vec::new());
+            }
+            Ok::<_, Error>(batches)
         })?
     };
 
     let batches = zonemap_batches
         .iter()
-        .map(zones_for_java)
+        .map(|(index_name, segment_uuid, zones, current)| {
+            segment_zones_batch(index_name, segment_uuid, zones_for_java(zones, current)?)
+        })
         .collect::<Result<Vec<_>>>()?;
     export_zone_stats(batches, stream_addr)
 }
@@ -1668,8 +1711,9 @@ fn java_zone_type(data_type: &DataType) -> Option<DataType> {
 }
 
 /// The columns of a segment's zones that `ZoneStats` holds, in their Java types.
-fn zones_for_java(zones: &RecordBatch) -> Result<RecordBatch> {
-    let columns = [
+/// A zone is current when `current` has its fragment.
+fn zones_for_java(zones: &RecordBatch, current: &RoaringBitmap) -> Result<RecordBatch> {
+    let mut columns = [
         "fragment_id",
         "zone_start",
         "zone_length",
@@ -1692,7 +1736,38 @@ fn zones_for_java(zones: &RecordBatch) -> Result<RecordBatch> {
         Ok((name, cast(column, &java_type)?, true))
     })
     .collect::<Result<Vec<_>>>()?;
+    let is_current: BooleanArray = columns[0]
+        .1
+        .as_primitive::<Int64Type>()
+        .values()
+        .iter()
+        .map(|&id| Some(u32::try_from(id).is_ok_and(|id| current.contains(id))))
+        .collect();
+    columns.push(("current", Arc::new(is_current), true));
     Ok(RecordBatch::try_from_iter_with_nullable(columns)?)
+}
+
+/// One row for an index segment: its index name, its UUID, and its zones as a
+/// list of structs.
+fn segment_zones_batch(index_name: &str, uuid: &Uuid, zones: RecordBatch) -> Result<RecordBatch> {
+    let zones = StructArray::from(zones);
+    let zones = ListArray::new(
+        Arc::new(Field::new_list_field(zones.data_type().clone(), false)),
+        OffsetBuffer::from_lengths([zones.len()]),
+        Arc::new(zones),
+        None,
+    );
+    Ok(RecordBatch::try_from_iter([
+        (
+            "index_name",
+            Arc::new(StringArray::from(vec![index_name])) as ArrayRef,
+        ),
+        (
+            "segment_uuid",
+            Arc::new(StringArray::from(vec![uuid.to_string()])),
+        ),
+        ("zones", Arc::new(zones)),
+    ])?)
 }
 
 /// Exports the batches to the stream Java allocated. Java reads all of them by
@@ -1716,7 +1791,6 @@ fn export_zone_stats(batches: Vec<RecordBatch>, stream_addr: jlong) -> Result<()
 /// Whether any zone's UInt64 `max` is above `i64::MAX`. Since `min <= max`,
 /// a column whose every `max` fits a Java long has every bound fit.
 fn uint64_max_exceeds_java_long(zones: &RecordBatch) -> bool {
-    use arrow_array::Array;
     zones
         .column_by_name("max")
         .and_then(|col| col.as_any().downcast_ref::<arrow_array::UInt64Array>())

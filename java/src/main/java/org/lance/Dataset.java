@@ -73,8 +73,11 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.BigIntVector;
-import org.apache.arrow.vector.FieldVector;
+import org.apache.arrow.vector.BitVector;
+import org.apache.arrow.vector.ValueVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.ListVector;
+import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
@@ -2904,6 +2907,9 @@ public class Dataset implements Closeable {
    * <p>The zonemap index file is typically small (one row per zone), so this is a lightweight
    * metadata-only operation suitable for calling on the driver during scan planning.
    *
+   * <p>A segment can keep zones that no longer describe the data. Prune only on zones that are
+   * {@link ZoneStats#isCurrent() current}, and scan every fragment that has none.
+   *
    * @param columnName the column name
    * @return list of per-zone statistics, ordered by (fragment_id, zone_start)
    */
@@ -2923,8 +2929,48 @@ public class Dataset implements Closeable {
   private native void nativeGetZonemapStats(String columnName, long streamAddress);
 
   /**
-   * Builds the zones from the Arrow columns they cross JNI in. Creating them on the native side
-   * takes several JNI calls per zone, which dominates the read of a large index.
+   * Read the zone statistics of every zonemap index on a column.
+   *
+   * <p>{@link #getZonemapStats(String)} reads the first zonemap index it finds on the column; this
+   * method reads every one and returns the zones of each of its segments as they are persisted.
+   * Each zone carries the name of its index ({@link ZoneStats#getIndexName()}) and the UUID of its
+   * segment ({@link ZoneStats#getSegmentUuid()}). Bounds are converted, and a column whose type
+   * cannot be converted yields an empty list, exactly as in {@link #getZonemapStats(String)}. For
+   * an unsigned 64-bit column, a value above {@link Long#MAX_VALUE} in any segment of any of these
+   * indices yields an empty list.
+   *
+   * <p>The result is not a snapshot of the current data. A segment keeps the zones of a fragment
+   * that was deleted or compacted away, or whose column was rewritten, after the segment was built,
+   * so a fragment can appear in several segments with values from different times. Prune only on
+   * zones that are {@link ZoneStats#isCurrent() current}, and scan every fragment that has none.
+   *
+   * <p>The segments read are the ones {@link #getIndexes()} lists. The dataset can keep a segment
+   * on record without listing it, for example once a fragment reuse index leaves it no live
+   * fragment. Queries do not use such a segment and none of its zones is current, so no zone that a
+   * caller could prune on is missing.
+   *
+   * @param columnName the column name
+   * @return the zones, grouped by index and then by segment
+   */
+  public List<ZoneStats> getAllZonemapStats(String columnName) {
+    Preconditions.checkArgument(
+        columnName != null && !columnName.isEmpty(), "columnName cannot be null or empty");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      try (BufferAllocator zoneAllocator = new RootAllocator();
+          ArrowArrayStream stream = ArrowArrayStream.allocateNew(zoneAllocator)) {
+        nativeGetAllZonemapStats(columnName, stream.memoryAddress());
+        return readZoneStats(zoneAllocator, stream);
+      }
+    }
+  }
+
+  private native void nativeGetAllZonemapStats(String columnName, long streamAddress);
+
+  /**
+   * Builds the zones from the Arrow columns they cross JNI in, one batch per index segment.
+   * Creating them on the native side takes several JNI calls per zone, which dominates the read of
+   * a large index.
    *
    * <p>The allocator must have no limit: an import that fails on one leaks the native zones.
    */
@@ -2932,16 +2978,22 @@ public class Dataset implements Closeable {
       BufferAllocator zoneAllocator, ArrowArrayStream stream) {
     List<ZoneStats> stats = new ArrayList<>();
     try (ArrowReader reader = Data.importArrayStream(zoneAllocator, stream)) {
-      VectorSchemaRoot zones = reader.getVectorSchemaRoot();
+      VectorSchemaRoot segment = reader.getVectorSchemaRoot();
       while (reader.loadNextBatch()) {
-        BigIntVector fragmentIds = (BigIntVector) zones.getVector("fragment_id");
-        BigIntVector zoneStarts = (BigIntVector) zones.getVector("zone_start");
-        BigIntVector zoneLengths = (BigIntVector) zones.getVector("zone_length");
-        FieldVector mins = zones.getVector("min");
-        FieldVector maxs = zones.getVector("max");
-        BigIntVector nullCounts = (BigIntVector) zones.getVector("null_count");
-        BigIntVector nanCounts = (BigIntVector) zones.getVector("nan_count");
-        for (int i = 0; i < zones.getRowCount(); i++) {
+        String indexName = segment.getVector("index_name").getObject(0).toString();
+        UUID segmentUuid =
+            UUID.fromString(segment.getVector("segment_uuid").getObject(0).toString());
+        StructVector zones =
+            (StructVector) ((ListVector) segment.getVector("zones")).getDataVector();
+        BigIntVector fragmentIds = (BigIntVector) zones.getChild("fragment_id");
+        BigIntVector zoneStarts = (BigIntVector) zones.getChild("zone_start");
+        BigIntVector zoneLengths = (BigIntVector) zones.getChild("zone_length");
+        ValueVector mins = zones.getChild("min");
+        ValueVector maxs = zones.getChild("max");
+        BigIntVector nullCounts = (BigIntVector) zones.getChild("null_count");
+        BigIntVector nanCounts = (BigIntVector) zones.getChild("nan_count");
+        BitVector current = (BitVector) zones.getChild("current");
+        for (int i = 0; i < zones.getValueCount(); i++) {
           stats.add(
               new ZoneStats(
                   (int) fragmentIds.get(i),
@@ -2950,7 +3002,10 @@ public class Dataset implements Closeable {
                   zoneBound(mins, i),
                   zoneBound(maxs, i),
                   nullCounts.get(i),
-                  nanCounts.get(i)));
+                  nanCounts.get(i),
+                  indexName,
+                  segmentUuid,
+                  current.get(i) != 0));
         }
       }
     } catch (IOException e) {
@@ -2959,7 +3014,7 @@ public class Dataset implements Closeable {
     return stats;
   }
 
-  private static Comparable<?> zoneBound(FieldVector bounds, int zone) {
+  private static Comparable<?> zoneBound(ValueVector bounds, int zone) {
     // getObject returns an empty string for a null when Arrow's null check is turned off.
     Object bound = bounds.isNull(zone) ? null : bounds.getObject(zone);
     return bound instanceof Text ? bound.toString() : (Comparable<?>) bound;

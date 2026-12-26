@@ -17,9 +17,13 @@ import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
+import org.lance.MetadataColumns;
+import org.lance.SourcedTransaction;
 import org.lance.WriteParams;
+import org.lance.fragment.OverlayWriter;
 import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.scalar.ZoneStats;
+import org.lance.operation.DataOverlay;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -53,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -322,6 +327,109 @@ public class ZonemapStatsTest {
   }
 
   @Test
+  public void testGetAllZonemapStatsReadsEveryZonemap(@TempDir Path tempDir) {
+    String path = tempDir.resolve("all_zonemaps").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
+      writeIntFragment(allocator, path, 1, 0, 50).close();
+      writeIntFragment(allocator, path, 2, 50, 50).close();
+
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        IndexParams indexParams =
+            IndexParams.builder()
+                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{}"))
+                .build();
+        Map<String, UUID> segments = new HashMap<>();
+        for (String name : Arrays.asList("zm_a", "zm_b")) {
+          Index index =
+              dataset.createIndex(
+                  IndexOptions.builder(
+                          Collections.singletonList("value"), IndexType.ZONEMAP, indexParams)
+                      .withIndexName(name)
+                      .build());
+          segments.put(name, index.uuid());
+        }
+
+        // The original method still reads one zonemap, and names it too.
+        List<ZoneStats> first = dataset.getZonemapStats("value");
+        assertEquals(2, first.size());
+        for (ZoneStats zone : first) {
+          assertEquals(segments.get(zone.getIndexName()), zone.getSegmentUuid());
+        }
+        List<ZoneStats> stats = dataset.getAllZonemapStats("value");
+        assertEquals(4, stats.size());
+        for (ZoneStats zone : stats) {
+          assertEquals(segments.get(zone.getIndexName()), zone.getSegmentUuid());
+        }
+        // A quoted column name finds the same zonemaps.
+        assertEquals(4, dataset.getAllZonemapStats("`value`").size());
+        assertTrue(dataset.getAllZonemapStats("id").isEmpty());
+      }
+    }
+  }
+
+  @Test
+  public void testOutdatedZonesAreNotCurrent(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("overlay_after_zonemap").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
+      writeIntFragment(allocator, path, 1, 0, 50).close();
+      writeIntFragment(allocator, path, 2, 50, 50).close();
+
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        IndexParams indexParams =
+            IndexParams.builder()
+                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{}"))
+                .build();
+        dataset.createIndex(
+            IndexOptions.builder(Collections.singletonList("value"), IndexType.ZONEMAP, indexParams)
+                .withIndexName("zm")
+                .build());
+        assertTrue(dataset.getAllZonemapStats("value").stream().allMatch(ZoneStats::isCurrent));
+
+        // The first zone's max is 490. An overlay then moves its first row's value above it.
+        Fragment fragment = dataset.getFragments().get(0);
+        DataOverlay.DataOverlayGroup group;
+        try (OverlayWriter writer = fragment.writeOverlay(Collections.singletonList("value"));
+            VectorSchemaRoot batch =
+                VectorSchemaRoot.of(
+                    new UInt8Vector(MetadataColumns.ROWADDR, allocator),
+                    new IntVector("value", allocator))) {
+          batch.allocateNew();
+          ((UInt8Vector) batch.getVector(0)).setSafe(0, (long) fragment.getId() << 32);
+          ((IntVector) batch.getVector(1)).setSafe(0, 1000);
+          batch.setRowCount(1);
+          writer.writeBatch(batch);
+          group = writer.finish().orElseThrow();
+        }
+
+        try (SourcedTransaction staged =
+                dataset
+                    .newTransactionBuilder()
+                    .operation(
+                        DataOverlay.builder().groups(Collections.singletonList(group)).build())
+                    .build();
+            Dataset committed = staged.commit()) {
+          // The overlaid fragment's zone keeps its old bounds; the other fragment is untouched.
+          List<ZoneStats> zones = committed.getAllZonemapStats("value");
+          assertEquals(2, zones.size());
+          assertEquals(fragment.getId(), zones.get(0).getFragmentId());
+          assertEquals(490L, zones.get(0).getMax());
+          assertFalse(zones.get(0).isCurrent());
+          assertTrue(zones.get(1).isCurrent());
+          assertEquals(1, committed.countRows("value = 1000"));
+
+          // Deleting every row of the other fragment removes it from the dataset.
+          committed.delete("id >= 50");
+          assertEquals(1, committed.getFragments().size());
+          assertTrue(
+              committed.getAllZonemapStats("value").stream().noneMatch(ZoneStats::isCurrent));
+        }
+      }
+    }
+  }
+
+  @Test
   public void testGetZonemapStatsWrongColumnReturnsEmpty(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("wrong_col").toString();
     try (BufferAllocator allocator = new RootAllocator()) {
@@ -556,6 +664,8 @@ public class ZonemapStatsTest {
           assertNull(stats.get(1).getMax(), column);
           assertEquals(2, stats.get(1).getNullCount(), column);
           assertEquals(2, stats.get(1).getZoneStart(), column);
+          List<ZoneStats> all = dataset.getAllZonemapStats(column);
+          assertEquals(stats.toString(), all.toString(), column);
         }
       }
     }
@@ -579,6 +689,7 @@ public class ZonemapStatsTest {
     try (BufferAllocator limited = new RootAllocator(64);
         Dataset dataset = Dataset.open(path, limited)) {
       assertEquals(1, dataset.getZonemapStats("value").size());
+      assertEquals(1, dataset.getAllZonemapStats("value").size());
     }
   }
 

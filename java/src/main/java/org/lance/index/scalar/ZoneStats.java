@@ -14,6 +14,7 @@
 package org.lance.index.scalar;
 
 import java.io.Serializable;
+import java.util.UUID;
 
 /**
  * Per-zone statistics from a zonemap index.
@@ -44,6 +45,47 @@ public class ZoneStats implements Serializable {
   private final Comparable<?> max;
   private final long nullCount;
   private final long nanCount;
+  private final String indexName;
+  private final UUID segmentUuid;
+  private final boolean current;
+
+  /**
+   * Constructs a zone read from an index segment.
+   *
+   * @param fragmentId the fragment this zone belongs to
+   * @param zoneStart the starting row offset within the fragment
+   * @param zoneLength the span of row offsets (last_offset - first_offset + 1); may differ from
+   *     physical row count if rows have been deleted
+   * @param min the minimum value in the zone, or null if the zone has no comparable value
+   * @param max the maximum value in the zone, or null if the zone has no comparable value
+   * @param nullCount the number of null values in the zone
+   * @param nanCount the number of NaN values in the zone; see {@link #getNanCount()}
+   * @param indexName the name of the zonemap index the zone was read from
+   * @param segmentUuid the UUID of the index segment the zone was read from
+   * @param current whether the zone still describes the data; see {@link #isCurrent()}
+   */
+  public ZoneStats(
+      int fragmentId,
+      long zoneStart,
+      long zoneLength,
+      Comparable<?> min,
+      Comparable<?> max,
+      long nullCount,
+      long nanCount,
+      String indexName,
+      UUID segmentUuid,
+      boolean current) {
+    this.fragmentId = fragmentId;
+    this.zoneStart = zoneStart;
+    this.zoneLength = zoneLength;
+    this.min = min;
+    this.max = max;
+    this.nullCount = nullCount;
+    this.nanCount = nanCount;
+    this.indexName = indexName;
+    this.segmentUuid = segmentUuid;
+    this.current = current;
+  }
 
   /**
    * Constructs a new ZoneStats instance.
@@ -65,13 +107,7 @@ public class ZoneStats implements Serializable {
       Comparable<?> max,
       long nullCount,
       long nanCount) {
-    this.fragmentId = fragmentId;
-    this.zoneStart = zoneStart;
-    this.zoneLength = zoneLength;
-    this.min = min;
-    this.max = max;
-    this.nullCount = nullCount;
-    this.nanCount = nanCount;
+    this(fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount, null, null, false);
   }
 
   /** Constructs a zone with no NaN values; see {@link #getNanCount()}. */
@@ -145,11 +181,56 @@ public class ZoneStats implements Serializable {
     return nanCount;
   }
 
+  /**
+   * Returns the name of the zonemap index this zone was read from.
+   *
+   * @return the index name, or null if the zone was not read from an index
+   */
+  public String getIndexName() {
+    return indexName;
+  }
+
+  /**
+   * Returns the UUID of the index segment this zone was read from.
+   *
+   * @return the segment UUID, or null if the zone was not read from an index
+   */
+  public UUID getSegmentUuid() {
+    return segmentUuid;
+  }
+
+  /**
+   * Returns whether the bounds still hold in the dataset version the zone was read from: its
+   * fragment is in the dataset, its segment covers the fragment, and no data overlay committed
+   * after the segment was built changed the column in the fragment. Pruning on a zone that is not
+   * current can skip matching rows.
+   *
+   * <p>All zones of a fragment in the same segment are current or none is, so dropping the others
+   * never leaves a fragment partly described. Deleted rows do not matter here: the bounds hold for
+   * the remaining rows, but the null and NaN counts can include deleted ones.
+   *
+   * @return true if the zone can be used for pruning; false if it cannot, or if the zone was not
+   *     read from an index
+   */
+  public boolean isCurrent() {
+    return current;
+  }
+
   @Override
   public String toString() {
     return String.format(
         "ZoneStats{fragmentId=%d, zoneStart=%d, zoneLength=%d,"
-            + " min=%s, max=%s, nullCount=%d, nanCount=%d}",
-        fragmentId, zoneStart, zoneLength, min, max, nullCount, nanCount);
+            + " min=%s, max=%s, nullCount=%d, nanCount=%d, indexName=%s, segmentUuid=%s,"
+            + " current=%b}",
+        fragmentId,
+        zoneStart,
+        zoneLength,
+        min,
+        max,
+        nullCount,
+        nanCount,
+        indexName,
+        segmentUuid,
+        current);
   }
 }
