@@ -485,6 +485,16 @@ pub struct FileReaderOptions {
     /// Size of chunks when reading large pages. Pages larger than this
     /// will be read in multiple chunks to control memory usage.
     /// Default: 8MB (DEFAULT_READ_CHUNK_SIZE)
+    ///
+    /// On a whole-page backend (`file+direct://` or a backend configured with
+    /// `with_whole_page_reads(true)`), the effective read chunk size is
+    /// `read_chunk_size.max(max_iop_size)`. Raising smaller values to the
+    /// backend's `max_iop_size` avoids splitting adjacent chunks that the
+    /// scheduler immediately re-coalesces into one physical read and then
+    /// reassembles with an extra `concat_chunks` memory copy. The per-request
+    /// physical I/O size remains capped by the backend's `max_iop_size`;
+    /// values larger than `max_iop_size` are honored as the logical chunk
+    /// size. On other backends the explicit value is used as-is.
     pub read_chunk_size: u64,
     /// If set, the reader will produce batches whose total size in bytes
     /// is approximately this value. The row-based `batch_size` remains an
@@ -2918,9 +2928,11 @@ impl DecodeEngine {
                 && ranges.len() == 1
                 && let Some(single_get_index) = plan.single_get_index()
             {
-                let max_span = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE)
-                    .min(self.options.read_chunk_size)
-                    .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
+                let max_span = single_get::max_span_bytes(
+                    self.scheduler.supports_whole_page_reads(),
+                    self.options.read_chunk_size,
+                    self.scheduler.max_iop_size(),
+                );
                 if let Some(span) = single_get_index.plan_span(
                     ranges[0].clone(),
                     max_span,

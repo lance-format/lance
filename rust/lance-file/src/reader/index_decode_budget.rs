@@ -141,6 +141,14 @@ impl EncodingsIo for PrefetchedRangesIo {
         self.inner.has_payload_read_budget()
     }
 
+    fn supports_whole_page_reads(&self) -> bool {
+        self.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.inner.max_iop_size()
+    }
+
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
         if self.holds.is_empty() {
             return self.inner.decode_reservation();
@@ -3582,5 +3590,43 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn prefetched_ranges_io_forwards_whole_page_capabilities() {
+        #[derive(Debug)]
+        struct StubIo;
+
+        impl EncodingsIo for StubIo {
+            fn has_payload_read_budget(&self) -> bool {
+                true
+            }
+
+            fn supports_whole_page_reads(&self) -> bool {
+                true
+            }
+
+            fn max_iop_size(&self) -> Option<u64> {
+                Some(64 * 1024 * 1024)
+            }
+
+            fn submit_request(
+                &self,
+                _: Vec<Range<u64>>,
+                _: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                Box::pin(async { unreachable!() })
+            }
+        }
+
+        let io: Arc<dyn EncodingsIo> = Arc::new(PrefetchedRangesIo {
+            inner: Arc::new(StubIo),
+            entries: Arc::from([]),
+            holds: Arc::from([]),
+            batch_workspace: batch_decode_workspace([DataType::Int32]).unwrap(),
+        });
+        assert!(io.has_payload_read_budget());
+        assert!(io.supports_whole_page_reads());
+        assert_eq!(io.max_iop_size(), Some(64 * 1024 * 1024));
     }
 }
