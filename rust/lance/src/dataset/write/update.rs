@@ -22,16 +22,16 @@ use crate::{Error, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, LargeListArray, ListArray, RecordBatch, StructArray,
-    new_null_array,
+    new_empty_array, new_null_array,
 };
 use arrow_buffer::NullBuffer;
-use arrow_cast::{CastOptions, can_cast_types};
+use arrow_cast::CastOptions;
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema as ArrowSchema, SchemaRef};
 use arrow_select::nullif::nullif;
 use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::ExprSchemable;
+use datafusion::logical_expr::{ColumnarValue, ExprSchemable};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
@@ -1740,36 +1740,48 @@ fn check_json_source(assigned: &Field, source: &DataType, column: &str) -> Resul
         };
         field.clone().with_data_type(data_type)
     }
-    if !has_json_fields(assigned) {
+    if !can_build_array(source) {
         return Ok(());
     }
-    match (assigned.data_type(), source) {
-        // The planner casts structs that Arrow cannot: it matches fields by name
-        // and fills missing ones with null.
-        (DataType::Struct(fields), DataType::Struct(sources)) => {
-            for field in fields {
-                if let Some((_, source)) = sources.find(field.name()) {
-                    check_json_source(field, source.data_type(), column)?;
-                }
-            }
-        }
-        (
-            DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _),
-            DataType::List(source)
-            | DataType::LargeList(source)
-            | DataType::FixedSizeList(source, _),
-        ) => check_json_source(item, source.data_type(), column)?,
-        _ => {}
-    }
-    if can_cast_types(source, assigned.data_type())
-        && !can_cast_types(source, with_json_views(assigned).data_type())
-    {
+    // Run the cast of the update on no rows. `can_cast_types` is not enough: it can
+    // match the fields of a struct by position where the cast matches them by name.
+    let no_rows = ColumnarValue::Array(new_empty_array(source));
+    let casts_to = |field: &Field| {
+        let data_type = relax_nested_nullability(field.data_type());
+        no_rows.cast_to(&data_type, None).is_ok()
+    };
+    if casts_to(assigned) && !casts_to(&with_json_views(assigned)) {
         return Err(Error::invalid_input(format!(
             "Cannot assign {source} to column '{column}': JSON must be text, or bytes that \
              hold JSON. Cast a number to a string first"
         )));
     }
     Ok(())
+}
+
+/// Whether `new_empty_array` takes this type. It panics on types that no array can
+/// have but SQL can name, such as `Dictionary(Utf8, Int64)`. Their casts fail later.
+fn can_build_array(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(keys, values) => {
+            keys.is_dictionary_key_type() && can_build_array(values)
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            run_ends.data_type().is_run_ends_type() && can_build_array(values.data_type())
+        }
+        DataType::Map(entries, _) => {
+            matches!(entries.data_type(), DataType::Struct(fields) if fields.len() == 2)
+                && can_build_array(entries.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().all(|f| can_build_array(f.data_type())),
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _) => can_build_array(item.data_type()),
+        DataType::Union(..) => false,
+        _ => true,
+    }
 }
 
 /// Refuse a struct assigned to the blob v2 field `blob` of `column` unless it
@@ -1975,8 +1987,9 @@ mod tests {
     use arrow_array::record_batch;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
-        Decimal128Array, Float64Array, Int32Array, Int64Array, MapArray, RecordBatchIterator,
-        StringArray, StructArray, TimestampMicrosecondArray, UInt32Array, UInt64Array,
+        Decimal128Array, FixedSizeListArray, Float64Array, Int32Array, Int64Array, MapArray,
+        RecordBatchIterator, StringArray, StructArray, TimestampMicrosecondArray, UInt32Array,
+        UInt64Array,
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_cast::display::array_value_to_string;
@@ -2652,6 +2665,12 @@ mod tests {
         assert_eq!(filtered_batch["id"].as_primitive::<Int64Type>().value(0), 2);
     }
 
+    #[test]
+    fn test_check_json_source_skips_types_without_arrays() {
+        let source = "Dictionary(Utf8, Int64)".parse().unwrap();
+        check_json_source(&json_field("j", true), &source, "j").unwrap();
+    }
+
     /// `expected` is the stored value of the first row, or part of the error.
     #[rstest]
     #[case::text_bytes("j", "X'7b226b223a20317d'", Ok(r#"{"k": 1}"#))]
@@ -2669,6 +2688,21 @@ mod tests {
     #[case::map("m", "map(['a'], [j2])", Ok(r#"{a: {"n":1}}"#))]
     #[case::map_text("m", "map(['a'], ['5'])", Ok("{a: 5}"))]
     #[case::map_of_lists("ml", "map(['a'], [named_struct('j', '5')])", Ok("{a: [{j: 5}]}"))]
+    #[case::map_reordered_struct_text(
+        "ms",
+        "map(['a'], [named_struct('n', '1', 'j', '32')])",
+        Ok("{a: {j: 32, n: 1}}")
+    )]
+    #[case::map_partial_positional_struct(
+        "ms",
+        "map(['a'], [named_struct('x', '1', 'j', 32)])",
+        Ok("{a: {j: 1, n: 32}}")
+    )]
+    #[case::list_partial_positional_struct(
+        "f",
+        "make_array(named_struct('x', '1', 'j', 32))",
+        Ok("[{j: 1, n: 32}]")
+    )]
     #[case::bad_bytes("j", "X'6e6f74'", Err("is not JSON"))]
     #[case::bad_bytes_in_one_row(
         "j",
@@ -2709,6 +2743,21 @@ mod tests {
     #[case::integer_map_after_null(
         "m",
         "CASE WHEN id = 1 THEN map(['a'], [NULL]) ELSE map(['a'], [32]) END",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_map(
+        "ms",
+        "map(['a'], [named_struct('n', '1', 'j', 32)])",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_fixed_size_list(
+        "f",
+        "named_struct('n', '1', 'j', 32)",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_dictionary(
+        "f",
+        r#"arrow_cast(named_struct('n', '1', 'j', 32), 'Dictionary(Int32, Struct("n": Utf8, "j": Int64))')"#,
         Err("Cast a number to a string first")
     )]
     #[tokio::test]
@@ -2754,6 +2803,23 @@ mod tests {
             Field::new("value", structs.data_type().clone(), true),
             Arc::new(structs),
         );
+        let named_structs: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::new(json_field("j", true)), jsonb(["1", "2"])),
+            (
+                Arc::new(Field::new("n", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["x", "y"])) as ArrayRef,
+            ),
+        ]));
+        let map_of_structs = map(
+            Field::new("value", named_structs.data_type().clone(), true),
+            named_structs.clone(),
+        );
+        let fixed_size_list = FixedSizeListArray::new(
+            Arc::new(Field::new("item", named_structs.data_type().clone(), true)),
+            1,
+            named_structs,
+            None,
+        );
         let map = map(json_field("value", true), jsonb(["1", "2"]));
         let mut blobs = crate::BlobArrayBuilder::new(2);
         blobs.push_bytes(b"zero").unwrap();
@@ -2774,7 +2840,9 @@ mod tests {
             json_field("j2", true),
             Field::new("l", list.data_type().clone(), true),
             Field::new("m", map.data_type().clone(), true),
+            Field::new("ms", map_of_structs.data_type().clone(), true),
             Field::new("ml", map_of_lists.data_type().clone(), true),
+            Field::new("f", fixed_size_list.data_type().clone(), true),
             Field::new("b", blob_and_map.data_type().clone(), true),
         ]));
         let batch = RecordBatch::try_new(
@@ -2785,7 +2853,9 @@ mod tests {
                 jsonb([r#"{"n":1}"#, r#"{"n":2}"#]),
                 Arc::new(list),
                 Arc::new(map),
+                Arc::new(map_of_structs),
                 Arc::new(map_of_lists),
+                Arc::new(fixed_size_list),
                 Arc::new(blob_and_map),
             ],
         )
