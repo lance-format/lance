@@ -2417,10 +2417,6 @@ impl PartitionDocuments {
         }
     }
 
-    async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        self.row_ids_column_with_io_stats(None).await
-    }
-
     async fn row_ids_column_with_io_stats(
         &self,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,

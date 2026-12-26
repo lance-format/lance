@@ -189,9 +189,12 @@ fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamRemapKnobPla
             .saturating_mul(2);
         let pipeline = max_batch_footprint.saturating_mul(q_sz.saturating_add(2));
         let needed = if inputs.can_stream {
+            let posting_reader_validation_peak =
+                PostingListReader::validation_roster_peak_bytes(inputs.posting_rows);
             let stream_phase = read_window
                 .saturating_add(pipeline)
                 .saturating_add(inputs.writer_retained_bytes)
+                .saturating_add(posting_reader_validation_peak)
                 .saturating_add(inputs.scratch_overhead_bytes);
             inputs.doc_load_peak_bytes.max(
                 inputs
@@ -1450,7 +1453,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         covered: &[i32],
     ) -> Result<Vec<IndexFile>> {
-        self.remap_with_existing_tokens(mapping, src_store, dest_store, covered, &HashMap::new())
+        self.remap_with_existing_tokens(mapping, src_store, dest_store, covered, &HashMap::new(), 0)
             .await
     }
 
@@ -1461,6 +1464,7 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         covered: &[i32],
         existing_tokens: &HashMap<u64, Arc<TokenSet>>,
+        existing_partition_overhead_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         self.validate_build()?;
@@ -1527,11 +1531,12 @@ impl InvertedIndexBuilder {
             self.params.block_size,
         );
 
-        let resident_tokens_bytes: usize = existing_tokens
+        let resident_open_bytes: usize = existing_tokens
             .values()
             .map(|tokens| tokens.deep_size_of())
-            .sum();
-        let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_tokens_bytes);
+            .sum::<usize>()
+            .saturating_add(existing_partition_overhead_bytes);
+        let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_open_bytes);
         let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
         let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
             1
@@ -1855,12 +1860,20 @@ impl InvertedIndexBuilder {
                     .saturating_add(doc_load_chunk_bytes.max(translation_peak_bytes))
                     .saturating_add(removed_docs_bytes);
                 let removed_tokens_bytes = posting_rows.saturating_mul(4);
+                let (
+                    posting_reader_validation_peak_bytes,
+                    posting_reader_validation_resident_bytes,
+                ) = if can_stream {
+                    PostingListReader::validation_roster_budget_bytes(posting_reader_raw.as_ref())
+                } else {
+                    (0, 0)
+                };
                 let mut token_phase_bytes = existing_token_set
                     .as_ref()
                     .map(|t| {
                         // `existing_token_set`'s resident `deep_size_of()` is
                         // already subtracted from `raw_budget_bytes` via
-                        // `resident_tokens_bytes`; charge only the newly built
+                        // `resident_open_bytes`; charge only the newly built
                         // remapped batch here to avoid double-counting.
                         t.estimated_remapped_batch_bytes(token_set_format)
                     })
@@ -2543,9 +2556,11 @@ impl InvertedIndexBuilder {
                         let refined_token_phase = existing_token_set
                             .as_ref()
                             .map(|t| {
-                                t.deep_size_of().saturating_add(
-                                    t.estimated_remapped_batch_bytes(token_set_format),
-                                )
+                                // `existing_token_set`'s resident `deep_size_of()` is
+                                // already subtracted from `raw_budget_bytes` via
+                                // `resident_open_bytes`; charge only the newly built
+                                // remapped batch here to avoid double-counting.
+                                t.estimated_remapped_batch_bytes(token_set_format)
                             })
                             .unwrap_or_else(|| refined_tokens_bytes.saturating_mul(4))
                             .saturating_add(refined_token_writer_retained);
@@ -2768,6 +2783,7 @@ impl InvertedIndexBuilder {
                         .saturating_add(read_window_bytes)
                         .saturating_add(output_pipeline_bytes)
                         .saturating_add(writer_retained_bytes)
+                        .saturating_add(posting_reader_validation_peak_bytes)
                         .saturating_add(posting_upload_bound)
                         .saturating_add(scratch_overhead_bytes)
                         .saturating_add(covering_bytes);
@@ -2882,6 +2898,7 @@ impl InvertedIndexBuilder {
                             doc_resident_bytes
                                 .saturating_add(removed_docs_bytes)
                                 .saturating_add(removed_tokens_bytes)
+                                .saturating_add(posting_reader_validation_resident_bytes)
                                 .saturating_add(writer_retained_bytes)
                                 .saturating_add(posting_upload_bound),
                         );
@@ -2972,7 +2989,7 @@ impl InvertedIndexBuilder {
                         }
                     };
                     // `existing_token_set` is already subtracted from
-                    // `raw_budget_bytes` via `resident_tokens_bytes`; only
+                    // `raw_budget_bytes` via `resident_open_bytes`; only
                     // charge `tokens_arc.deep_size_of()` when loaded locally
                     // for this partition.
                     let additional_tokens_bytes = if token_loaded_locally {

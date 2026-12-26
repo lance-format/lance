@@ -2024,6 +2024,11 @@ impl InvertedIndex {
             .iter()
             .map(|part| (part.id(), part.tokens.clone()))
             .collect();
+        let existing_partition_overhead_bytes: usize = self
+            .partitions
+            .iter()
+            .map(|part| part.inverted_list.deep_size_of())
+            .sum();
         let files = builder
             .remap_with_existing_tokens(
                 mapping,
@@ -2031,6 +2036,7 @@ impl InvertedIndex {
                 dest_store,
                 fields,
                 &existing_tokens,
+                existing_partition_overhead_bytes,
             )
             .await?;
 

@@ -431,12 +431,16 @@ impl TokenSet {
             return Self::load(reader, format).await;
         };
         let file_bytes = reader.file_size_bytes();
-        let fallback_row_bytes = (reader.num_rows() as u64).saturating_mul(64);
         let est_uncompressed = match (file_bytes, uncompressed_bound) {
             (Some(a), Some(b)) => a.max(b),
             (Some(a), None) => a,
             (None, Some(b)) => b,
-            (None, None) => fallback_row_bytes,
+            (None, None) if reader.num_rows() == 0 => 0,
+            (None, None) => {
+                return Err(Error::backpressure(
+                    "FTS index open dictionary size unavailable under strict dictionary budget",
+                ));
+            }
         };
         let transient_peak = usize::try_from(est_uncompressed)
             .unwrap_or(usize::MAX)
@@ -530,7 +534,12 @@ impl TokenSet {
                     (Some(a), Some(b)) => a.max(b),
                     (Some(a), None) => a,
                     (None, Some(b)) => b,
-                    (None, None) => (reader.num_rows() as u64).saturating_mul(64),
+                    (None, None) if reader.num_rows() == 0 => 0,
+                    (None, None) => {
+                        return Err(Error::backpressure(
+                            "FTS index open dictionary size unavailable under strict dictionary budget",
+                        ));
+                    }
                 };
                 let reserve_bytes = usize::try_from(preflight_base)
                     .unwrap_or(usize::MAX)

@@ -4242,3 +4242,153 @@ async fn test_to_remapped_batch_with_budget_rejects_oversized_fst_expansion() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown() -> Result<()> {
+    use async_trait::async_trait;
+    use std::any::Any;
+    use std::ops::Range;
+
+    struct OpaqueReader {
+        inner: Arc<dyn IndexReader>,
+        read_range_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl IndexReader for OpaqueReader {
+        async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+            self.inner.read_record_batch(n, batch_size).await
+        }
+        async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+            self.inner.read_global_buffer(index).await
+        }
+        async fn read_range(
+            &self,
+            range: Range<usize>,
+            projection: Option<&[&str]>,
+        ) -> Result<RecordBatch> {
+            self.read_range_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_range(range, projection).await
+        }
+        async fn num_batches(&self, batch_size: u64) -> u32 {
+            self.inner.num_batches(batch_size).await
+        }
+        fn num_rows(&self) -> usize {
+            self.inner.num_rows()
+        }
+        fn schema(&self) -> &lance_core::datatypes::Schema {
+            self.inner.schema()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct OpaqueStore {
+        inner: Arc<dyn IndexStore>,
+        token_read_calls: Arc<AtomicUsize>,
+    }
+
+    impl DeepSizeOf for OpaqueStore {
+        fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+            self.inner.deep_size_of_children(context)
+        }
+    }
+
+    #[async_trait]
+    impl IndexStore for OpaqueStore {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn clone_arc(&self) -> Arc<dyn IndexStore> {
+            Arc::new(self.clone())
+        }
+        fn io_parallelism(&self) -> usize {
+            self.inner.io_parallelism()
+        }
+        fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_priority(io_priority),
+                token_read_calls: self.token_read_calls.clone(),
+            })
+        }
+        fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+            Arc::new(Self {
+                inner: self.inner.with_io_buffer_size(bytes),
+                token_read_calls: self.token_read_calls.clone(),
+            })
+        }
+        async fn new_index_file(
+            &self,
+            name: &str,
+            schema: Arc<Schema>,
+        ) -> Result<Box<dyn IndexWriter>> {
+            self.inner.new_index_file(name, schema).await
+        }
+        async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
+            let reader = self.inner.open_index_file(name).await?;
+            if name.ends_with(TOKENS_FILE) {
+                Ok(Arc::new(OpaqueReader {
+                    inner: reader,
+                    read_range_calls: self.token_read_calls.clone(),
+                }))
+            } else {
+                Ok(reader)
+            }
+        }
+        async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<()> {
+            self.inner.copy_index_file(name, dest_store).await
+        }
+        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<()> {
+            self.inner.rename_index_file(name, new_name).await
+        }
+        async fn delete_index_file(&self, name: &str) -> Result<()> {
+            self.inner.delete_index_file(name).await
+        }
+    }
+
+    let mem_obj = Arc::new(Storage::memory());
+    let store = Arc::new(LanceIndexStore::new(
+        mem_obj,
+        lance_io::storage::Path::from("opaque_dict_budget_test"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let mut builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    let rows: Vec<(u64, String)> = (0..128u32)
+        .map(|d| {
+            (
+                u64::from(RowAddress::new_from_parts(0, d)),
+                format!("tok_{d:04}"),
+            )
+        })
+        .collect();
+    builder
+        .update(batch_stream(make_text_batch(&rows)), store.as_ref(), None)
+        .await?;
+
+    let token_read_calls = Arc::new(AtomicUsize::new(0));
+    let opaque = Arc::new(OpaqueStore {
+        inner: store,
+        token_read_calls: token_read_calls.clone(),
+    });
+    let err = InvertedIndex::load_with_dictionary_budget_for_test(
+        opaque,
+        &LanceCache::no_cache(),
+        64 << 20,
+        true,
+    )
+    .await
+    .expect_err("unknown dictionary size under strict budget must fail closed before reading");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert_eq!(
+        token_read_calls.load(Ordering::SeqCst),
+        0,
+        "must reject before calling read_range on unknown-size token reader"
+    );
+
+    Ok(())
+}

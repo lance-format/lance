@@ -984,8 +984,23 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
+                let validation_res = match dict_budget {
+                    Some(budget) => {
+                        let (peak, resident) = PostingListReader::validation_roster_budget_bytes(
+                            invert_list_file.as_ref(),
+                        );
+                        Some((budget.try_reserve(peak)?, resident))
+                    }
+                    None => None,
+                };
                 let budget = index_payload_budget(store.as_ref());
-                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
+                let reader =
+                    PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget)
+                        .await?;
+                if let Some((res, resident)) = validation_res {
+                    res.commit(resident)?;
+                }
+                Result::Ok(reader)
             },
             store.open_index_file(&docs_path_owned),
         )?;
@@ -1039,8 +1054,23 @@ impl InvertedPartition {
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
+                let validation_res = match dict_budget {
+                    Some(budget) => {
+                        let (peak, resident) = PostingListReader::validation_roster_budget_bytes(
+                            invert_list_file.as_ref(),
+                        );
+                        Some((budget.try_reserve(peak)?, resident))
+                    }
+                    None => None,
+                };
                 let budget = index_payload_budget(store.as_ref());
-                PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget).await
+                let reader =
+                    PostingListReader::try_new_with_budget(invert_list_file, index_cache, budget)
+                        .await?;
+                if let Some((res, resident)) = validation_res {
+                    res.commit(resident)?;
+                }
+                Result::Ok(reader)
             },
             store.open_index_file(&docs_path),
         )?;
