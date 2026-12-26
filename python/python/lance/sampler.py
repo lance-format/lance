@@ -150,6 +150,8 @@ def _filtered_efficient_sample(
     target_takes: int,
     filter: str,
     with_row_id: Optional[bool],
+    *,
+    strip_saved_columns: bool = True,
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
@@ -192,13 +194,16 @@ def _filtered_efficient_sample(
 
     shards = _shuffled_filtered_shards(num_shards)
 
+    scan_dataset = (
+        _without_saved_columns(dataset, columns) if strip_saved_columns else dataset
+    )
     tables = []
     remaining_rows = n
     buffered_rows = 0
     for shard in shards:
         start = shard * shard_size
         end = min(start + shard_size, total_records)
-        table = dataset.to_table(
+        table = scan_dataset.to_table(
             columns=columns,
             offset=offset + start,
             limit=(end - start),
@@ -346,19 +351,19 @@ def _ordered_binary_sample_columns(
     return names if has_binary else None
 
 
-def _sample_saved_scan(
+def _snapshot_dataset(dataset: lance.LanceDataset) -> lance.LanceDataset:
+    """Shallow-copy a dataset to pin its version while keeping a scanner override."""
+    snapshot = copy.copy(dataset)
+    if "scanner" in vars(dataset):
+        snapshot.scanner = vars(dataset)["scanner"]
+    return snapshot
+
+
+def _without_saved_columns(
     dataset: lance.LanceDataset,
-    n: int,
-    columns: Optional[Union[list[str], dict[str, str]]],
-    shuffle: bool,
-) -> pa.Table:
-    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
-    n = operator.index(n)
-    if n < 0:
-        raise ValueError("Sample larger than population or is negative")
-    if isinstance(columns, tuple):
-        # take accepts a tuple of names, the scanner only a list.
-        columns = list(columns)
+    columns: Optional[Union[list[str], dict[str, str], tuple[str, ...]]],
+) -> lance.LanceDataset:
+    """Return a shallow copy without saved ``columns`` when explicit columns apply."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}
     if (
         columns is not None
@@ -375,6 +380,23 @@ def _sample_saved_scan(
         dataset._default_scan_options = {
             key: value for key, value in defaults.items() if key != "columns"
         }
+    return dataset
+
+
+def _sample_saved_scan(
+    dataset: lance.LanceDataset,
+    n: int,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    shuffle: bool,
+) -> pa.Table:
+    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
+    n = operator.index(n)
+    if n < 0:
+        raise ValueError("Sample larger than population or is negative")
+    if isinstance(columns, tuple):
+        # take accepts a tuple of names, the scanner only a list.
+        columns = list(columns)
+    dataset = _without_saved_columns(dataset, columns)
     late_columns = (
         _ordered_binary_sample_columns(dataset, columns, shuffle) if n else None
     )
@@ -537,6 +559,10 @@ def maybe_sample(
     if max_takes <= 0:
         raise ValueError(f"max_takes must be positive, got {max_takes}")
 
+    orig_dataset = dataset
+    has_scanner_override = isinstance(
+        dataset, lance.LanceDataset
+    ) and "scanner" in vars(dataset)
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)
     elif type(dataset) is lance.LanceDataset:
@@ -561,7 +587,12 @@ def maybe_sample(
         include_deleted or _has_saved_row_selection(dataset)
     )
     if full_scan or scoped_sample:
-        batches = dataset.to_batches(
+        scan_source = (
+            orig_dataset
+            if has_scanner_override
+            else _without_saved_columns(dataset, columns)
+        )
+        batches = scan_source.to_batches(
             columns=columns,
             batch_size=batch_size,
             filter=filt,
@@ -579,7 +610,14 @@ def maybe_sample(
         return
     if filt is not None:
         yield from _filtered_efficient_sample(
-            dataset, n, columns, batch_size, max_takes, filt, with_row_id
+            dataset,
+            n,
+            columns,
+            batch_size,
+            max_takes,
+            filt,
+            with_row_id,
+            strip_saved_columns=not has_scanner_override,
         )
         return
 
@@ -771,7 +809,7 @@ class FragmentSampler(Sampler):
                 with_row_id=with_row_id,
             )
             return
-        scanner = dataset.scanner(
+        scanner = _without_saved_columns(dataset, columns).scanner(
             batch_size=batch_size,
             columns=columns,
             filter=filter,
@@ -822,7 +860,7 @@ def _scan_rows_in_fragments(
     """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
     # Every rank runs this scan, so all of them must pick the same rows: an
     # unordered scan can apply the window to a different order each time.
-    scanner = dataset.scanner(
+    scanner = _without_saved_columns(dataset, columns).scanner(
         batch_size=batch_size,
         columns=columns,
         filter=filter,
@@ -1044,13 +1082,17 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         rows_accumulated = 0
         rows_to_skip = self._rank
         indices = None
-        for batch in dataset.scanner(
-            columns=columns,
-            batch_readahead=batch_readahead,
-            filter=filter,
-            scan_in_order=True,
-            with_row_id=with_row_id,
-        ).to_batches():
+        for batch in (
+            _without_saved_columns(dataset, columns)
+            .scanner(
+                columns=columns,
+                batch_readahead=batch_readahead,
+                filter=filter,
+                scan_in_order=True,
+                with_row_id=with_row_id,
+            )
+            .to_batches()
+        ):
             if rows_to_skip >= batch.num_rows:
                 # This batch ends before this rank's next row.
                 rows_to_skip -= batch.num_rows
@@ -1141,8 +1183,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     ) -> Generator[pa.RecordBatch, None, None]:
         # Resolve the IDs against the same snapshot even if the caller writes
         # to the dataset between batches.
-        snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
+        snapshot = _snapshot_dataset(dataset)
+        id_source = (
+            _without_saved_columns(snapshot, [])
+            if type(dataset) is lance.LanceDataset
+            else dataset
+        )
+        row_ids = id_source.to_table(
             columns=[],
             filter=filter,
             with_row_id=True,
@@ -1185,8 +1232,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     ) -> Generator[pa.RecordBatch, None, None]:
         # Offsets passed to take and take_scan address the whole dataset, not the
         # saved scan, so resolve the selected rows once and take them by ID.
-        snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
+        snapshot = _snapshot_dataset(dataset)
+        id_source = (
+            _without_saved_columns(snapshot, [])
+            if type(dataset) is lance.LanceDataset
+            else dataset
+        )
+        row_ids = id_source.to_table(
             columns=[],
             with_row_id=True,
             scan_in_order=True,
