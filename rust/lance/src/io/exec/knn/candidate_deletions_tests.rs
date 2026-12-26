@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::datatypes::{Float32Type, UInt64Type};
+use arrow::datatypes::{Float32Type, Int32Type, UInt64Type};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch, RecordBatchIterator,
@@ -17,7 +18,8 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::vector::DIST_COL;
-use lance_index::vector::bq::RQBuildParams;
+use lance_index::vector::bq::storage::{RabitQuantizationMetadata, RabitQueryEstimator};
+use lance_index::vector::bq::{RQBuildParams, RQRotationType};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
 use lance_index::vector::pq::PQBuildParams;
@@ -227,8 +229,8 @@ const SEARCHES: [Search; 4] = [
     },
     // Fewer than k rows are in range, so this one searches all partitions.
     Search {
-        k: 20,
-        distance_range: (Some(0.9), Some(1.0)),
+        k: 30,
+        distance_range: (Some(0.2), Some(0.5)),
         ..NEAREST
     },
 ];
@@ -311,6 +313,16 @@ async fn without_waiting<T>(search: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), search)
         .await
         .expect("the search waits for deletions it does not need")
+}
+
+/// The result of `search`, which must wait for the deletion files held back by
+/// `reads`.
+async fn after_release<T: Debug>(search: impl Future<Output = T>, reads: &GatedReads) -> T {
+    tokio::pin!(search);
+    let early = timeout(Duration::from_millis(100), &mut search).await;
+    assert!(early.is_err(), "the search did not wait: {early:?}");
+    reads.release_all();
+    search.await
 }
 
 #[rstest]
@@ -403,13 +415,85 @@ async fn cold_search_waits_for_all_deletions(#[case] row_ids: RowIds, #[case] se
     let expected = search.run(&open_warm(dir.as_str()).await).await;
     assert!(!expected.is_empty());
     let (cold, reads) = open_gated(dir.as_str()).await;
-    let found = search.run(&cold);
-    tokio::pin!(found);
-    assert!(
-        timeout(Duration::from_millis(100), &mut found)
-            .await
-            .is_err()
-    );
-    reads.release_all();
-    assert_eq!(found.await, expected);
+    assert_eq!(after_release(search.run(&cold), &reads).await, expected);
+}
+
+/// RaBitQ with several bits skips a row whose estimated distance is above the
+/// distances found so far. Here the deleted row 0 makes it skip row 1, the
+/// nearest one, and then row 2 takes the place of row 0. Checking whether row 2
+/// is deleted does not reveal this.
+#[tokio::test]
+async fn cold_search_waits_when_a_deleted_row_can_hide_the_nearest() {
+    const DIM: usize = 64;
+    const NUM_ROWS: usize = 3 * NUM_FRAGMENTS;
+    let dir = TempStrDir::default();
+    let mut vectors = vec![100.0; NUM_ROWS * DIM];
+    vectors[..DIM].fill(0.0);
+    vectors[DIM..2 * DIM].fill(1.0);
+    vectors[DIM] = 15.0;
+    vectors[2 * DIM..3 * DIM].fill(0.25);
+    let fixed_size = |values: Vec<f32>| {
+        FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32).unwrap()
+    };
+    let batch = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..NUM_ROWS as i32)) as ArrayRef,
+        ),
+        ("vector", Arc::new(fixed_size(vectors))),
+    ])
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Without a rotation the estimates are the same in every run.
+    let identity = (0..DIM * DIM).map(|i| f32::from(i / DIM == i % DIM));
+    let mut rabit = RQBuildParams::with_rotation_type(4, RQRotationType::Matrix);
+    rabit.rotation = Some(RabitQuantizationMetadata {
+        rotate_mat: Some(fixed_size(identity.collect())),
+        rotate_mat_position: None,
+        fast_rotation_signs: None,
+        rotation_type: RQRotationType::Matrix,
+        code_dim: DIM as u32,
+        num_bits: 4,
+        packed: false,
+        query_estimator: RabitQueryEstimator::RawQuery,
+    });
+    let centroid = Arc::new(fixed_size(vec![0.0; DIM]));
+    let ivf = IvfBuildParams::try_with_centroids(1, centroid).unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(DistanceType::L2, ivf, rabit);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    dataset.delete("id % 3 = 0").await.unwrap();
+
+    let nearest = |dataset: Dataset| async move {
+        let mut query = vec![0.0; DIM];
+        query[0] = 15.0;
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &Float32Array::from(query), 1)
+            .unwrap()
+            .project(&["id"])
+            .unwrap();
+        let hits = scan.try_into_batch().await.unwrap();
+        hits["id"].as_primitive::<Int32Type>().values().to_vec()
+    };
+    assert_eq!(nearest(open_warm(dir.as_str()).await).await, [1]);
+    let reads = Arc::new(GatedReads::new(|location| {
+        let deletion_file = location.as_ref().split_once("_deletions/");
+        deletion_file.is_some_and(|(_, file)| !file.starts_with("0-"))
+    }));
+    let cold = open(dir.as_str(), Some(reads.clone())).await;
+    reads.arm();
+    assert_eq!(after_release(nearest(cold), &reads).await, [1]);
 }
