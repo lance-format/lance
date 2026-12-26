@@ -423,7 +423,9 @@ async fn stage_file(
             Error::invalid_input(format!("source file {path} changed size"))
         }
         Ok(_) => return Ok((output, true)),
-        Err(err) => Error::from(err),
+        // Preserve the copy API's I/O error contract and the storage error's
+        // not-found kind instead of reclassifying a missing source file.
+        Err(err) => Error::from(std::io::Error::from(err)),
     };
     // The copy may have written its destination before validation failed.
     // This fresh path has not yet been handed to CommitArtifacts.

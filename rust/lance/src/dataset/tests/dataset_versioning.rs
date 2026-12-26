@@ -8883,7 +8883,7 @@ async fn merge_branch_appends_rejects_invalid_records_on_replay(#[case] value: &
     tx.transaction_properties = Some(Arc::new(properties));
     let mut manifest = published.manifest().clone();
     write_manifest_file_to_path(
-        &published.table_state.object_store,
+        &published.table_state.storage,
         &mut manifest,
         None,
         &published.manifest_location().path,
@@ -8953,7 +8953,7 @@ async fn merge_branch_appends_reads_cold_tips() {
     let path = child
         .transactions_dir()
         .join(child.manifest().transaction_file.as_deref().unwrap());
-    child.table_state.object_store.delete(&path).await.unwrap();
+    child.table_state.storage.delete(&path).await.unwrap();
     let err = warm.merge_appends(&child, 1, "review").await.unwrap_err();
     assert!(
         err.to_string()
@@ -9014,7 +9014,7 @@ async fn merge_branch_appends_rejects_replaced_main_during_copy(
         }),
     );
     let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
-    let target = main.with_object_store_wrappers([
+    let target = main.with_backend_wrappers([
         Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     let result = target.merge_appends(&child, 1, "release").await;
@@ -9061,7 +9061,7 @@ async fn merge_branch_appends_reclaims_copies_after_failed_validation() {
         }),
     );
     let wrapper = BranchTagReadPolicy(Arc::new(Mutex::new(policy)));
-    let target = main.with_object_store_wrappers([
+    let target = main.with_backend_wrappers([
         Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>
     ]);
     let files = || {
