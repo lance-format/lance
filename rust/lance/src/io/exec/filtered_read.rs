@@ -8,6 +8,7 @@ mod physical_windows;
 mod read_estimates;
 mod read_schemas;
 mod row_stream;
+mod struct_projection;
 
 use budgeted::{MultipartConsumers, SharedUnits};
 use opened_fragment::{FragmentOpener, OpenedFragmentRead};
@@ -53,6 +54,7 @@ use datafusion_physical_expr::{EquivalenceProperties, Partitioning, PhysicalExpr
 use datafusion_physical_plan::Statistics;
 use datafusion_physical_plan::filter::FilterExec;
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, MetricsSet, Time};
+use datafusion_physical_plan::projection::ProjectionExec;
 use futures::stream::BoxStream;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, future};
 use lance_arrow::{DataTypeExt, RecordBatchExt};
@@ -4285,6 +4287,13 @@ impl ExecutionPlan for FilteredReadExec {
             output_schema,
             measured,
         )))
+    }
+
+    fn try_swapping_with_projection(
+        &self,
+        projection: &ProjectionExec,
+    ) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+        self.try_narrow_structs(projection)
     }
 
     fn fetch(&self) -> Option<usize> {
