@@ -589,9 +589,9 @@ re-stamped on retry), like the created-at / last-updated-at version sequences.
 A DataOverlay operation only changes cells within existing fragments and preserves
 physical row addresses, so — like DataReplacement — it is intentionally permissive.
 Because overlays stack and the higher `committed_version` wins each covered cell,
-independent backfills never conflict, and a concurrent Delete simply makes the
-overlay value for a deleted offset inert. Here are the operations that conflict
-with DataOverlay:
+independent backfills never conflict. A concurrent Delete that keeps the target
+fragment makes the overlay value for a deleted offset inert. Here are the
+operations that conflict with DataOverlay:
 
 - Overwrite
 - Restore
@@ -604,13 +604,17 @@ The following operations are retryable conflicts with DataOverlay:
   the overlay's offsets are no longer valid; the writer must re-read the new
   fragment, recompute, and retry.
 - Merge (always).
-- A row-moving Update that touches an overlaid fragment — a delete-and-reinsert
-  update (any update that is not a `REWRITE_COLUMNS` column rewrite) relocates the
-  updated rows into new fragments, so the overlay's physical offsets no longer
-  address them; the writer must re-read and retry.
+- Delete or Update that removes a target fragment. The pending overlay has no
+  fragment to attach to.
+- Project that drops a field supplied by the pending overlay.
+- A row-moving Update that relocates a row covered by the pending overlay. In
+  each target fragment, a move invalidates the overlay if any of its fields covers
+  the moved offset. The overlay can rebase when the fragment survives and the
+  moved offsets are disjoint from its coverage.
 
-DataOverlay is compatible with another DataOverlay (any fields), Append, Delete, a
-`REWRITE_COLUMNS` column rewrite, and DataReplacement, because all of these
+DataOverlay is compatible with another DataOverlay (any fields), Append, a Delete
+that only marks rows as deleted, a `REWRITE_COLUMNS` column rewrite, and
+DataReplacement, because all of these
 preserve physical row addresses: overlay offsets stay valid, the overlay is newer
 and wins its covered cells, and the version gate excludes those cells from any
 rebuilt index.
