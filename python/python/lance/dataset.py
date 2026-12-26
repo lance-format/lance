@@ -12,7 +12,7 @@ import re
 import time
 import warnings
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import timedelta
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -2890,7 +2890,8 @@ class LanceDataset(pa.dataset.Dataset):
         then read only the selected rows. The result has the schema of the
         saved scan, so options such as ``columns`` or ``with_row_id`` change the
         columns returned. Sampling the whole dataset uses the ``random`` module
-        and :meth:`take`.
+        and :meth:`take`, and still applies saved ``columns``, ``with_row_id``,
+        and ``with_row_address`` options.
 
         Parameters
         ----------
@@ -2900,7 +2901,8 @@ class LanceDataset(pa.dataset.Dataset):
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
-            All columns are fetched if None or unspecified.
+            Uses the dataset's saved ``columns`` if set, or all columns
+            otherwise, when None or unspecified.
         randomize_order: bool, default True
             If False, return the sampled rows in dataset order, or in scan
             order when sampling a saved scan.
@@ -2912,7 +2914,11 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         table : Table
         """
-        from .sampler import _has_saved_row_selection, _sample_saved_scan
+        from .sampler import (
+            _has_saved_row_selection,
+            _sample_saved_scan,
+            _take_columns,
+        )
 
         defaults = self._default_scan_options or {}
         if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
@@ -2928,6 +2934,7 @@ class LanceDataset(pa.dataset.Dataset):
             # Sort the indices in order to increase the locality and thus reduce
             # the number of random reads.
             indices = sorted(indices)
+        columns = _take_columns(self, columns, None)
         return self.take(indices, columns, **kwargs)
 
     def take(
@@ -7903,8 +7910,8 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         begin_version: Optional[int] = None,
         end_version: Optional[int] = None,
-        begin_date: Optional[datetime] = None,
-        end_date: Optional[datetime] = None,
+        begin_date: Optional[ts_types] = None,
+        end_date: Optional[ts_types] = None,
         expected_begin_version: Optional[int] = None,
         expected_end_version: Optional[int] = None,
     ) -> "DatasetDelta":
@@ -7933,8 +7940,9 @@ class LanceDataset(pa.dataset.Dataset):
         end_version : int, optional
             The end version (inclusive) for the comparison range.
             Must be used together with ``begin_version``.
-        begin_date : datetime, optional
-            Exclusive start of a time window. A naive datetime, or one whose
+        begin_date : datetime or str, optional
+            Exclusive start of a time window. Accepts the same values as
+            ``asof``, including a pandas ``Timestamp``. A naive datetime, or one whose
             ``utcoffset()`` is ``None``, is a local wall time, matching
             :meth:`versions` and ``asof``. An aware datetime converts as an
             instant. Must not be combined with a version range.
@@ -7945,7 +7953,7 @@ class LanceDataset(pa.dataset.Dataset):
             commit. The latest commit at or before this microsecond is
             excluded. Commits that share a microsecond are one boundary, the
             later commit, so this start skips every commit in that microsecond.
-        end_date : datetime, optional
+        end_date : datetime or str, optional
             Inclusive end of a time window, interpreted the same way as
             ``begin_date``. The latest commit at or before this microsecond is
             included, which keeps every commit that shares it. Requires

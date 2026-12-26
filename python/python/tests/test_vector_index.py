@@ -1518,6 +1518,30 @@ def test_validate_vector_index_nested_column(tmp_path, sample_size):
     validate_vector_index(dataset, "`top`.`mid`.`v-1`", sample_size=sample_size)
 
 
+@pytest.mark.parametrize(
+    "default_scan_options",
+    [
+        {"offset": 1},
+        {"limit": 0},
+        {"filter": "id = 0"},
+        {"columns": ["id"]},
+    ],
+)
+def test_validate_vector_index_ignores_default_scan_options(
+    tmp_path, default_scan_options
+):
+    rng = np.random.default_rng(13964)
+    vecs = pa.FixedSizeListArray.from_arrays(
+        pa.array(rng.standard_normal(64 * 8).astype(np.float32)), 8
+    )
+    ds = lance.write_dataset(pa.table({"id": range(64), "vec": vecs}), tmp_path)
+    ds.create_index("vec", index_type="IVF_FLAT", num_partitions=2)
+    view = lance.dataset(tmp_path, default_scan_options=default_scan_options)
+    expected_options = dict(view._default_scan_options)
+    validate_vector_index(view, "vec", sample_size=5)
+    assert view._default_scan_options == expected_options
+
+
 @pytest.mark.parametrize("precision", ["highest", "medium"])
 def test_torch_cpu_index_preserves_matmul_precision(tmp_path, precision):
     import subprocess

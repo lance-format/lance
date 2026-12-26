@@ -465,7 +465,15 @@ def _take_columns(
         return columns
 
     if columns is None:
-        columns = dataset._ds.schema.names
+        raw_names = dataset._ds.schema.names
+        extras = [
+            name
+            for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))
+            if enabled and name not in raw_names
+        ]
+        if not extras:
+            return None
+        return [*(_quoted(name) for name in raw_names), *extras]
     extras = [
         name
         for enabled, name in ((add_row_id, "_rowid"), (add_row_addr, "_rowaddr"))

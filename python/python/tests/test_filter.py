@@ -1202,6 +1202,104 @@ def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
     assert duckdb.sql(query).fetchall() == [(2,)]
 
 
+_DATE_FILTER_TIME = datetime(2024, 6, 15, 12, 30)
+
+
+@pytest.mark.parametrize("type_", [pa.date32(), pa.date64()], ids=str)
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda col: col > _DATE_FILTER_TIME, id="gt"),
+        pytest.param(lambda col: col <= _DATE_FILTER_TIME, id="le"),
+        pytest.param(lambda col: col == datetime(2024, 6, 15), id="eq_midnight"),
+        pytest.param(lambda col: ~(col > pd.Timestamp("1969-12-31 12:00")), id="not"),
+        pytest.param(lambda col: col == pc.field("ts"), id="timestamp_column"),
+        pytest.param(lambda col: pc.field("s", "col") > _DATE_FILTER_TIME, id="struct"),
+        pytest.param(
+            lambda col: (col < _DATE_FILTER_TIME) & (pc.field("cat") == "a"),
+            id="with_dictionary",
+        ),
+    ],
+)
+def test_pyarrow_filter_on_date_with_datetime(
+    tmp_path: Path, make_expr, indexed, type_
+):
+    """PyArrow casts a date column to compare it with a datetime, and its
+    Substrait serializer rejects that cast. The PyArrow table filter is the
+    expected result."""
+    days = [None, date(1969, 12, 31), date(2024, 6, 14), date(2024, 6, 15)]
+    col = pa.array([*days, date(2024, 6, 16)], type_)
+    times = [None, *(datetime(2024, 6, day, day % 2) for day in (13, 14, 15, 16))]
+    table = pa.table(
+        {
+            "id": range(5),
+            "col": col,
+            "ts": pa.array(times, pa.timestamp("us")),
+            "s": pa.StructArray.from_arrays([col], ["col"]),
+            "cat": pa.array(["a", "a", "a", "b", "b"]).dictionary_encode(),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    if indexed:
+        ds.create_scalar_index("col", "BTREE")
+
+    expr = make_expr(pc.field("col"))
+    expected = table.filter(expr)["id"].to_pylist()
+    assert 0 < len(expected) < 4
+    assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected
+    assert ds.count_rows(filter=expr) == len(expected)
+
+    ds.delete(expr)
+    kept = [i for i in range(5) if i not in expected]
+    assert sorted(ds.to_table()["id"].to_pylist()) == kept
+
+
+@pytest.mark.parametrize("type_", [pa.date32(), pa.date64()], ids=str)
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        # Lance and PyArrow select different rows for the first three.
+        pytest.param(lambda late: pc.if_else(late, False, True), id="if_else"),
+        pytest.param(
+            lambda late: late & (pc.field("score") > pc.field("limit")), id="nan"
+        ),
+        pytest.param(lambda late: late & pc.field("id").isin([1.0]), id="float_isin"),
+        # Lance compares a date with a timestamp in nanoseconds.
+        pytest.param(
+            lambda late: pc.field("col") > datetime(1600, 1, 1, 12), id="out_of_range"
+        ),
+    ],
+)
+def test_pyarrow_filter_on_date_with_datetime_rejects(tmp_path: Path, make_expr, type_):
+    table = pa.table(
+        {
+            "id": range(3),
+            "col": pa.array([None, date(2024, 6, 14), date(2024, 6, 16)], type_),
+            "score": [1.0, 1.0, float("nan")],
+            "limit": [0.5, 0.5, 0.5],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    expr = make_expr(pc.field("col") > _DATE_FILTER_TIME)
+    with pytest.raises((ValueError, OSError)):
+        ds.to_table(filter=expr)
+    with pytest.raises((ValueError, OSError)):
+        ds.delete(expr)
+    assert ds.count_rows() == 3
+
+
+def test_polars_filter_on_date64(tmp_path: Path):
+    """Polars reads date64 as a datetime, and compares it with one."""
+    pl = pytest.importorskip("polars")
+
+    days = [date(2024, 6, 14), date(2024, 6, 15), date(2024, 6, 16), None]
+    table = pa.table({"id": range(4), "day": pa.array(days, pa.date64())})
+    ds = lance.write_dataset(table, tmp_path)
+    frame = pl.scan_pyarrow_dataset(ds).filter(pl.col("day") > date(2024, 6, 15))
+    assert frame.collect()["id"].to_list() == [2]
+
+
 def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
     """A literal that microseconds cannot hold must fail, not be rounded."""
     table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})
