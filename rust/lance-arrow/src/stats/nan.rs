@@ -4,6 +4,9 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
 use arrow_array::{Array, ArrayRef};
+use half::f16;
+
+use crate::scalar::ArrowScalar;
 
 /// Exact NaN counts for one array: every NaN, and the subset whose sign bit
 /// is set. Negative NaNs sort below negative infinity under Arrow Rust
@@ -20,6 +23,51 @@ pub struct NanCounts {
 /// into `u64`.
 const CHUNK_LEN: usize = 256;
 
+/// Map an IEEE-754 bit pattern into a signed total-order key matching
+/// `total_cmp` (including `-0.0 < +0.0` and `-Inf < finite < +Inf`).
+///
+/// Every non-NaN falls strictly inside `(SIGNED::MIN, SIGNED::MAX)`, so those
+/// two extremes act as branchless NaN sentinels. Applying the same XOR mask a
+/// second time recovers the original float bits.
+#[inline]
+pub(super) fn float_total_order_key_u16(bits: u16) -> i16 {
+    let signed = bits as i16;
+    let mask = ((signed >> 15) as u16) >> 1;
+    signed ^ (mask as i16)
+}
+
+#[inline]
+pub(super) fn float_bits_from_key_u16(key: i16) -> u16 {
+    let mask = ((key >> 15) as u16) >> 1;
+    (key as u16) ^ mask
+}
+
+#[inline]
+pub(super) fn float_total_order_key_u32(bits: u32) -> i32 {
+    let signed = bits as i32;
+    let mask = ((signed >> 31) as u32) >> 1;
+    signed ^ (mask as i32)
+}
+
+#[inline]
+pub(super) fn float_bits_from_key_u32(key: i32) -> u32 {
+    let mask = ((key >> 31) as u32) >> 1;
+    (key as u32) ^ mask
+}
+
+#[inline]
+pub(super) fn float_total_order_key_u64(bits: u64) -> i64 {
+    let signed = bits as i64;
+    let mask = ((signed >> 63) as u64) >> 1;
+    signed ^ (mask as i64)
+}
+
+#[inline]
+pub(super) fn float_bits_from_key_u64(key: i64) -> u64 {
+    let mask = ((key >> 63) as u64) >> 1;
+    (key as u64) ^ mask
+}
+
 /// Scan a contiguous slice of float values for NaNs and negative NaNs using
 /// IEEE-754 bit patterns.
 ///
@@ -30,8 +78,8 @@ macro_rules! scan_nans_bits {
     ($slice:expr, $counts:expr, $acc_ty:ty, $shifted_exp_mask:expr, $sign_mask:expr) => {{
         let mut total = 0u64;
         let mut negative = 0u64;
-        let mut chunks = $slice.chunks_exact(CHUNK_LEN);
-        for chunk in &mut chunks {
+        let (chunks, remainder) = $slice.as_chunks::<CHUNK_LEN>();
+        for chunk in chunks {
             let mut chunk_total: $acc_ty = 0;
             let mut chunk_negative: $acc_ty = 0;
             for &value in chunk {
@@ -43,7 +91,7 @@ macro_rules! scan_nans_bits {
             total += u64::from(chunk_total);
             negative += u64::from(chunk_negative);
         }
-        for &value in chunks.remainder() {
+        for &value in remainder {
             let bits = value.to_bits();
             let is_nan = (bits << 1) > $shifted_exp_mask;
             total += u64::from(is_nan);
@@ -54,40 +102,189 @@ macro_rules! scan_nans_bits {
     }};
 }
 
-macro_rules! count_nans_typed {
-    ($array:expr, $arrow_type:ty, $acc_ty:ty, $shifted_exp_mask:expr, $sign_mask:expr) => {{
+macro_rules! scan_float_stats_bits {
+    (
+        $slice:expr,
+        $counts:expr,
+        $min_key:expr,
+        $max_key:expr,
+        $acc_ty:ty,
+        $signed_ty:ty,
+        $shifted_exp_mask:expr,
+        $sign_mask:expr,
+        $key_fn:ident
+    ) => {{
+        let mut total = 0u64;
+        let mut negative = 0u64;
+        let mut min_k: $signed_ty = $min_key;
+        let mut max_k: $signed_ty = $max_key;
+        let (chunks, remainder) = $slice.as_chunks::<CHUNK_LEN>();
+        for chunk in chunks {
+            let mut chunk_total: $acc_ty = 0;
+            let mut chunk_negative: $acc_ty = 0;
+            for &value in chunk {
+                let bits = value.to_bits();
+                let is_nan = (bits << 1) > $shifted_exp_mask;
+                chunk_total += <$acc_ty>::from(is_nan);
+                chunk_negative += <$acc_ty>::from(is_nan & ((bits & $sign_mask) != 0));
+                let key = $key_fn(bits);
+                let k_min = if is_nan { <$signed_ty>::MAX } else { key };
+                let k_max = if is_nan { <$signed_ty>::MIN } else { key };
+                min_k = min_k.min(k_min);
+                max_k = max_k.max(k_max);
+            }
+            total += u64::from(chunk_total);
+            negative += u64::from(chunk_negative);
+        }
+        for &value in remainder {
+            let bits = value.to_bits();
+            let is_nan = (bits << 1) > $shifted_exp_mask;
+            total += u64::from(is_nan);
+            negative += u64::from(is_nan & ((bits & $sign_mask) != 0));
+            let key = $key_fn(bits);
+            let k_min = if is_nan { <$signed_ty>::MAX } else { key };
+            let k_max = if is_nan { <$signed_ty>::MIN } else { key };
+            min_k = min_k.min(k_min);
+            max_k = max_k.max(k_max);
+        }
+        $counts.total += total;
+        $counts.negative += negative;
+        $min_key = min_k;
+        $max_key = max_k;
+    }};
+}
+
+macro_rules! count_nans_typed_ranges {
+    ($array:expr, $ranges:expr, $arrow_type:ty, $acc_ty:ty, $shifted_exp_mask:expr, $sign_mask:expr) => {{
         let typed = $array.as_primitive::<$arrow_type>();
         let values = typed.values().as_ref();
         let mut counts = NanCounts::default();
-        match typed.nulls().filter(|nulls| nulls.null_count() != 0) {
-            None => scan_nans_bits!(values, counts, $acc_ty, $shifted_exp_mask, $sign_mask),
-            Some(nulls) if nulls.null_count() == typed.len() => return counts,
-            Some(nulls) => {
-                for (start, end) in nulls.valid_slices() {
-                    scan_nans_bits!(
-                        &values[start..end],
-                        counts,
-                        $acc_ty,
-                        $shifted_exp_mask,
-                        $sign_mask
-                    );
-                }
-            }
-        }
+        super::for_each_valid_subrange(
+            typed.nulls(),
+            typed.null_count(),
+            typed.len(),
+            $ranges,
+            |start, end| {
+                scan_nans_bits!(
+                    &values[start..end],
+                    counts,
+                    $acc_ty,
+                    $shifted_exp_mask,
+                    $sign_mask
+                );
+            },
+        );
         counts
     }};
 }
 
-/// Count the non-null NaN values in an array, split by sign bit.
-///
-/// Returns zero counts for non-float types.
-pub fn count_nans_signed(array: &ArrayRef) -> NanCounts {
+macro_rules! scan_float_stats_typed_ranges {
+    (
+        $array:expr,
+        $ranges:expr,
+        $arrow_type:ty,
+        $native_ty:ty,
+        $acc_ty:ty,
+        $signed_ty:ty,
+        $shifted_exp_mask:expr,
+        $sign_mask:expr,
+        $key_fn:ident,
+        $bits_fn:ident
+    ) => {{
+        let typed = $array.as_primitive::<$arrow_type>();
+        let values = typed.values().as_ref();
+        let mut counts = NanCounts::default();
+        let mut min_key = <$signed_ty>::MAX;
+        let mut max_key = <$signed_ty>::MIN;
+        super::for_each_valid_subrange(
+            typed.nulls(),
+            typed.null_count(),
+            typed.len(),
+            $ranges,
+            |start, end| {
+                scan_float_stats_bits!(
+                    &values[start..end],
+                    counts,
+                    min_key,
+                    max_key,
+                    $acc_ty,
+                    $signed_ty,
+                    $shifted_exp_mask,
+                    $sign_mask,
+                    $key_fn
+                );
+            },
+        );
+        let min_scalar = (min_key != <$signed_ty>::MAX)
+            .then(|| ArrowScalar::from(<$native_ty>::from_bits($bits_fn(min_key))));
+        let max_scalar = (max_key != <$signed_ty>::MIN)
+            .then(|| ArrowScalar::from(<$native_ty>::from_bits($bits_fn(max_key))));
+        (counts, min_scalar, max_scalar)
+    }};
+}
+
+/// Compute signed NaN counts and non-NaN `(min, max)` scalars in a single
+/// branchless pass over `ranges` of a `Float16`, `Float32`, or `Float64` array.
+pub(super) fn scan_float_stats_in_ranges(
+    array: &ArrayRef,
+    ranges: &[(usize, usize)],
+) -> (NanCounts, Option<ArrowScalar>, Option<ArrowScalar>) {
     use arrow_schema::DataType::*;
     match array.data_type() {
-        Float16 => count_nans_typed!(array, Float16Type, u16, 0xF800, 0x8000),
-        Float32 => count_nans_typed!(array, Float32Type, u32, 0xFF00_0000, 0x8000_0000),
-        Float64 => count_nans_typed!(
+        Float16 => scan_float_stats_typed_ranges!(
             array,
+            ranges,
+            Float16Type,
+            f16,
+            u16,
+            i16,
+            0xF800,
+            0x8000,
+            float_total_order_key_u16,
+            float_bits_from_key_u16
+        ),
+        Float32 => scan_float_stats_typed_ranges!(
+            array,
+            ranges,
+            Float32Type,
+            f32,
+            u32,
+            i32,
+            0xFF00_0000,
+            0x8000_0000,
+            float_total_order_key_u32,
+            float_bits_from_key_u32
+        ),
+        Float64 => scan_float_stats_typed_ranges!(
+            array,
+            ranges,
+            Float64Type,
+            f64,
+            u64,
+            i64,
+            0xFFE0_0000_0000_0000,
+            0x8000_0000_0000_0000,
+            float_total_order_key_u64,
+            float_bits_from_key_u64
+        ),
+        _ => (NanCounts::default(), None, None),
+    }
+}
+
+/// Count the non-null NaN values within `ranges` of `array`, split by sign bit.
+pub(super) fn count_nans_signed_in_ranges(
+    array: &ArrayRef,
+    ranges: &[(usize, usize)],
+) -> NanCounts {
+    use arrow_schema::DataType::*;
+    match array.data_type() {
+        Float16 => count_nans_typed_ranges!(array, ranges, Float16Type, u16, 0xF800, 0x8000),
+        Float32 => {
+            count_nans_typed_ranges!(array, ranges, Float32Type, u32, 0xFF00_0000, 0x8000_0000)
+        }
+        Float64 => count_nans_typed_ranges!(
+            array,
+            ranges,
             Float64Type,
             u64,
             0xFFE0_0000_0000_0000,
@@ -95,6 +292,13 @@ pub fn count_nans_signed(array: &ArrayRef) -> NanCounts {
         ),
         _ => NanCounts::default(),
     }
+}
+
+/// Count the non-null NaN values in an array, split by sign bit.
+///
+/// Returns zero counts for non-float types.
+pub fn count_nans_signed(array: &ArrayRef) -> NanCounts {
+    count_nans_signed_in_ranges(array, &[(0, array.len())])
 }
 
 /// Count the number of non-null NaN values in an array.
@@ -454,5 +658,83 @@ mod tests {
             count_nans_signed(&a64_ref),
             reference_count(&a64, f64::is_nan, f64::is_sign_negative)
         );
+    }
+
+    #[test]
+    fn test_float_total_order_key_roundtrip_and_ordering() {
+        for bits in 0u16..=u16::MAX {
+            let key = float_total_order_key_u16(bits);
+            assert_eq!(float_bits_from_key_u16(key), bits);
+            let f = f16::from_bits(bits);
+            if !f.is_nan() {
+                assert!(key > i16::MIN && key < i16::MAX);
+            }
+        }
+        let ordered_f16 = [
+            f16::NEG_INFINITY,
+            f16::MIN,
+            f16::from_f32(-1.0),
+            f16::from_bits(0x8001),
+            f16::from_bits(0x8000), // -0.0
+            f16::from_bits(0x0000), // +0.0
+            f16::from_bits(0x0001),
+            f16::from_f32(1.0),
+            f16::MAX,
+            f16::INFINITY,
+        ];
+        for pair in ordered_f16.windows(2) {
+            assert!(
+                float_total_order_key_u16(pair[0].to_bits())
+                    < float_total_order_key_u16(pair[1].to_bits())
+            );
+        }
+
+        let ordered_f32 = [
+            f32::NEG_INFINITY,
+            f32::MIN,
+            -1.0_f32,
+            f32::from_bits(0x8000_0001),
+            -0.0_f32,
+            0.0_f32,
+            f32::from_bits(0x0000_0001),
+            1.0_f32,
+            f32::MAX,
+            f32::INFINITY,
+        ];
+        for &v in &ordered_f32 {
+            let key = float_total_order_key_u32(v.to_bits());
+            assert!(key > i32::MIN && key < i32::MAX);
+            assert_eq!(float_bits_from_key_u32(key), v.to_bits());
+        }
+        for pair in ordered_f32.windows(2) {
+            assert!(
+                float_total_order_key_u32(pair[0].to_bits())
+                    < float_total_order_key_u32(pair[1].to_bits())
+            );
+        }
+
+        let ordered_f64 = [
+            f64::NEG_INFINITY,
+            f64::MIN,
+            -1.0_f64,
+            f64::from_bits(0x8000_0000_0000_0001),
+            -0.0_f64,
+            0.0_f64,
+            f64::from_bits(0x0000_0000_0000_0001),
+            1.0_f64,
+            f64::MAX,
+            f64::INFINITY,
+        ];
+        for &v in &ordered_f64 {
+            let key = float_total_order_key_u64(v.to_bits());
+            assert!(key > i64::MIN && key < i64::MAX);
+            assert_eq!(float_bits_from_key_u64(key), v.to_bits());
+        }
+        for pair in ordered_f64.windows(2) {
+            assert!(
+                float_total_order_key_u64(pair[0].to_bits())
+                    < float_total_order_key_u64(pair[1].to_bits())
+            );
+        }
     }
 }
