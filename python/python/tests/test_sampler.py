@@ -1266,6 +1266,61 @@ def test_full_scan_maybe_sample_keeps_deleted_rows_with_null_row_id(
     )
 
 
+def test_full_scan_maybe_sample_keeps_prefilter_and_aggregate_filters_in_scan(
+    tmp_path,
+):
+    data = pa.table(
+        {
+            "id": range(20),
+            "text": ["hello " + ("a " * (20 - i)) for i in range(20)],
+            "value": [None if i < 8 else i for i in range(20)],
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(np.repeat(np.arange(20, dtype="float32"), 2)), 2
+            ),
+        }
+    )
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=7)
+    ds.create_scalar_index("text", index_type="INVERTED")
+    filt = "value is not null"
+
+    for opts in (
+        {"nearest": {"column": "vec", "q": [0.0, 0.0], "k": 4}, "prefilter": True},
+        {"full_text_query": "hello", "prefilter": True, "limit": 4},
+    ):
+        view = lance.dataset(tmp_path, default_scan_options=opts)
+        expected = view.to_table(columns=["value"], filter=filt)
+        actual = pa.Table.from_batches(maybe_sample(view, 20, ["value"], filt=filt))
+        assert actual.num_rows == expected.num_rows > 0
+        assert sorted(actual["value"].to_pylist()) == sorted(
+            expected["value"].to_pylist()
+        )
+
+    datafusion = pytest.importorskip("datafusion")
+    import json
+
+    from datafusion.substrait import Plan, Producer
+
+    ctx = datafusion.SessionContext()
+    ctx.register_record_batches("source", [data.drop_columns(["vec"]).to_batches()])
+    q = ctx.sql("SELECT max(value) AS total FROM source")
+    plan = json.loads(
+        Producer.to_substrait_plan(q.logical_plan().inputs()[0], ctx).to_json()
+    )
+    plan["relations"][0]["root"]["names"] = ["total"]
+    agg = Plan.from_json(json.dumps(plan)).encode()
+
+    agg_view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "substrait_aggregate": agg,
+            "fragments": lance.dataset(tmp_path).get_fragments()[:2],
+        },
+    )
+    agg_expected = agg_view.to_table(columns=["value"], filter=filt)
+    agg_actual = pa.Table.from_batches(maybe_sample(agg_view, 20, ["value"], filt=filt))
+    assert agg_actual.equals(agg_expected)
+
+
 def test_full_scan_maybe_sample_preserves_identifier_case(tmp_path):
     lance.write_dataset(
         pa.table({"value": [0, 1, None, 3], "Value": [None, 10, 20, 30]}), tmp_path

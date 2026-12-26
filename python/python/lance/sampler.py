@@ -647,6 +647,22 @@ def maybe_sample(
         drop_null_in_memory = _is_single_column_not_null_filter(
             columns, filt, dataset
         ) and (include_deleted or _has_saved_row_selection(dataset))
+        if defaults.get("substrait_aggregate") is not None or (
+            defaults.get("prefilter")
+            and any(
+                defaults.get(key) is not None
+                for key in (
+                    "nearest",
+                    "minhash_search",
+                    "full_text_query",
+                    "full_text_search",
+                )
+            )
+        ):
+            # Prefiltered searches and substrait_aggregate need the filter in
+            # the scan so candidates are selected and aliased aggregate schemas
+            # are matched by DataFusion rather than dropped after scanning.
+            drop_null_in_memory = False
         batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
