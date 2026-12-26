@@ -3,6 +3,7 @@
 
 """Bfloat16 support."""
 
+import array
 import sys
 from typing import Any, Optional, Union
 
@@ -192,13 +193,30 @@ if _PANDAS_AVAILABLE:
                 )
             return PandasBFloat16Array(data)
 
+        def _normalize_buffer_indices(self, indices):
+            # Arrow and Python buffers have no NumPy dtype attribute. Preserve
+            # their unsigned values until bounds have been checked, since
+            # converting to np.intp can turn an invalid position into -1.
+            if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+                if not pa.types.is_unsigned_integer(indices.type):
+                    return indices
+                if indices.null_count:
+                    raise IndexError("unsigned indices cannot contain nulls")
+            elif not isinstance(indices, (array.array, memoryview)):
+                return indices
+
+            positions = np.asarray(indices)
+            if positions.dtype.kind == "u" and (positions >= len(self)).any():
+                raise IndexError("indices are out-of-bounds")
+            return positions
+
         def __getitem__(self, item):
             if isinstance(item, int) or is_integer(item):
                 return self.data[item].as_py()
             if isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
 
-            item = check_array_indexer(self, item)
+            item = check_array_indexer(self, self._normalize_buffer_indices(item))
             if not isinstance(item, np.ndarray):
                 raise NotImplementedError()
             if np.issubdtype(item.dtype, np.bool_):
@@ -213,7 +231,7 @@ if _PANDAS_AVAILABLE:
             return self.data.nbytes
 
         def take(self, indices, *, allow_fill=False, fill_value=None):
-            indices = np.asarray(indices, dtype=np.intp)
+            indices = np.asarray(self._normalize_buffer_indices(indices), dtype=np.intp)
             n = len(self)
             if allow_fill:
                 if not isna(fill_value):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import array
 import io
 import math
 import os
@@ -199,10 +200,59 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
 
 
 @pytest.mark.parametrize(
+    "indexer",
+    [
+        pa.array([0, 2**64 - 1], type=pa.uint64()),
+        pa.chunked_array([[0], [2**64 - 1]], type=pa.uint64()),
+        array.array("Q", [0, 2**64 - 1]),
+        memoryview(array.array("Q", [0, 2**64 - 1])),
+    ],
+    ids=["arrow", "chunked", "buffer", "memoryview"],
+)
+@pytest.mark.parametrize("operation", ["getitem", "take", "fill"])
+def test_bf16_pandas_unsigned_index_overflow(indexer, operation):
+    values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    with pytest.raises(IndexError):
+        if operation == "getitem":
+            values[indexer]
+        else:
+            values.take(indexer, allow_fill=operation == "fill")
+
+
+@pytest.mark.parametrize(
+    "indexer",
+    [
+        pa.array([None, 1], type=pa.uint64()),
+        pa.chunked_array([[1], [None]], type=pa.uint64()),
+    ],
+)
+def test_bf16_pandas_null_unsigned_indices(indexer):
+    values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    with pytest.raises(IndexError):
+        values[indexer]
+    with pytest.raises(IndexError):
+        values.take(indexer)
+    with pytest.raises(IndexError):
+        values.take(indexer, allow_fill=True)
+
+
+def test_bf16_pandas_signed_fill_indices():
+    values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    indices = array.array("q", [-1, 0])
+    assert values.take(indices).tolist() == bfloat16_array([2.0, 1.0]).to_pylist()
+    assert values.take(indices, allow_fill=True).tolist() == [None, BFloat16(1.0)]
+
+
+@pytest.mark.parametrize(
     ("indexer", "expected"),
     [
         pytest.param([3, 1, -4, 3], [4.0, None, 1.0, 4.0], id="integer-list"),
         pytest.param(np.array([2, 0]), [2.5, 1.0], id="integer-array"),
+        pytest.param(pa.array([2, 0], type=pa.uint64()), [2.5, 1.0], id="arrow"),
+        pytest.param(
+            pa.chunked_array([[2], [0]], type=pa.uint64()), [2.5, 1.0], id="chunked"
+        ),
+        pytest.param(array.array("Q", [2, 0]), [2.5, 1.0], id="buffer"),
         pytest.param([], [], id="empty-indexer"),
         pytest.param([True, False, True, False], [1.0, 2.5], id="boolean-list"),
         pytest.param(
