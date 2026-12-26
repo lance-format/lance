@@ -1840,6 +1840,13 @@ impl InvertedIndexBuilder {
                     src_store.open_index_file(&doc_src),
                     src_store.open_index_file(&posting_src),
                 )?;
+                // Snapshot metadata tied to `doc_reader` immediately so later
+                // fallback `InvertedPartition::load` or same-store destination
+                // writes cannot overwrite or evict the live `Weak` entry.
+                let doc_cached_meta = crate::scalar::lance_format::opened_index_file_metadata(
+                    src_store.as_ref(),
+                    &doc_src,
+                );
 
                 let doc_rows = doc_reader.num_rows();
                 let doc_identity_column =
@@ -2535,6 +2542,7 @@ impl InvertedIndexBuilder {
                                                 reader: doc_reader.clone(),
                                                 src_store: src_store.as_ref(),
                                                 doc_path: &doc_src,
+                                                cached_meta: doc_cached_meta.clone(),
                                                 fields: covered,
                                                 removed: &[],
                                                 batch_bytes: covering_read_bytes,
@@ -2595,6 +2603,7 @@ impl InvertedIndexBuilder {
                                     reader: doc_reader.clone(),
                                     src_store: src_store.as_ref(),
                                     doc_path: &doc_src,
+                                    cached_meta: doc_cached_meta.clone(),
                                     fields: covered,
                                     removed: &[],
                                     batch_bytes: covering_read_bytes,
@@ -2685,6 +2694,7 @@ impl InvertedIndexBuilder {
                         reader: doc_reader.clone(),
                         src_store: src_store.as_ref(),
                         doc_path: &doc_src,
+                        cached_meta: doc_cached_meta.clone(),
                         fields: covered,
                         removed: &removed,
                         batch_bytes: covering_read_bytes,
@@ -3160,6 +3170,7 @@ impl InvertedIndexBuilder {
                         reader: doc_reader.clone(),
                         src_store: src_store.as_ref(),
                         doc_path: &doc_src,
+                        cached_meta: doc_cached_meta.clone(),
                         fields: covered,
                         removed: &removed,
                         batch_bytes: covering_read_bytes,
@@ -3172,15 +3183,10 @@ impl InvertedIndexBuilder {
                             ),
                         ),
                     };
-                    let cached_meta = crate::scalar::lance_format::opened_index_file_metadata(
-                        src_store.as_ref(),
-                        &doc_src,
-                    );
                     match validate_remapped_docs_read_budget(
                         &docs,
                         docs.identity_column(),
                         &precheck_carried,
-                        cached_meta.as_ref(),
                     )
                     .await
                     {
@@ -3536,6 +3542,7 @@ impl InvertedIndexBuilder {
                         reader: doc_reader.clone(),
                         src_store: src_store.as_ref(),
                         doc_path: &doc_src,
+                        cached_meta: doc_cached_meta.clone(),
                         fields: covered,
                         removed: removed_arc.as_slice(),
                         batch_bytes: covering_read_bytes,
@@ -3782,6 +3789,7 @@ impl InvertedIndexBuilder {
                     reader: doc_reader,
                     src_store: src_store.as_ref(),
                     doc_path: &doc_src,
+                    cached_meta: doc_cached_meta,
                     fields: covered,
                     removed: &removed,
                     batch_bytes: covering_read_bytes,
@@ -4446,13 +4454,22 @@ impl InnerBuilder {
         // for the posting lists, we need to remap the doc ids:
         // - if the a row is removed, we need to shift the doc ids of the following rows
         // - if a row is updated (assigned a new row id), we don't need to do anything with the posting lists
+        let total_tokens = self.posting_lists.len();
         let mut token_id = 0;
         let mut removed_token_ids = Vec::new();
+        let push_removed_token = |vec: &mut Vec<u32>, id: u32| {
+            if vec.len() == vec.capacity() {
+                let remaining = total_tokens.saturating_sub(vec.len()).max(1);
+                let grow = vec.capacity().max(1024).min(remaining);
+                vec.reserve_exact(grow);
+            }
+            vec.push(id);
+        };
         self.posting_lists.retain_mut(|posting_list| {
             posting_list.remap(removed);
             let keep = !posting_list.is_empty();
             if !keep {
-                removed_token_ids.push(token_id as u32);
+                push_removed_token(&mut removed_token_ids, token_id as u32);
             }
             token_id += 1;
             keep
@@ -4642,17 +4659,7 @@ impl InnerBuilder {
             // overwriting postings or tokens so a rejection never leaves a
             // same-store destination with mismatched files.
             if let Some(carried_ref) = carried.as_ref() {
-                let cached_meta = crate::scalar::lance_format::opened_index_file_metadata(
-                    carried_ref.src_store,
-                    carried_ref.doc_path,
-                );
-                validate_remapped_docs_read_budget(
-                    &docs,
-                    identity_column,
-                    carried_ref,
-                    cached_meta.as_ref(),
-                )
-                .await?;
+                validate_remapped_docs_read_budget(&docs, identity_column, carried_ref).await?;
             }
             let posting_file = Self::write_posting_lists_inner(
                 id,
@@ -5234,6 +5241,7 @@ pub(super) struct RemappedColumns<'a> {
     reader: Arc<dyn crate::scalar::IndexReader>,
     src_store: &'a dyn IndexStore,
     doc_path: &'a str,
+    cached_meta: Option<std::sync::Weak<lance_file::reader::CachedFileMetadata>>,
     removed: &'a [u32],
     fields: &'a [i32],
     batch_bytes: Option<u64>,
@@ -5244,11 +5252,18 @@ async fn validate_remapped_docs_read_budget(
     docs: &DocSet,
     identity_column: &'static str,
     carried: &RemappedColumns<'_>,
-    cached_meta: Option<&std::sync::Weak<lance_file::reader::CachedFileMetadata>>,
 ) -> Result<()> {
     let Some(strict_budget) = carried.strict_read_budget_bytes else {
         return Ok(());
     };
+    if carried.reader.num_rows() != docs.len() + carried.removed.len() {
+        return Err(Error::index(
+            "FTS remap document and posting populations differ",
+        ));
+    }
+    let cached_meta = carried.cached_meta.clone().or_else(|| {
+        crate::scalar::lance_format::opened_index_file_metadata(carried.src_store, carried.doc_path)
+    });
     let base_schema = docs.batch_schema(identity_column);
     let declared = super::covering_document_fields(carried.reader.schema(), carried.fields)
         .unwrap_or_default();
@@ -5282,6 +5297,7 @@ async fn validate_remapped_docs_read_budget(
         .saturating_add(4usize)
         .saturating_add(docs.coord_rank().saturating_mul(4));
     let batch_rows = memory::covering_batch_rows(&schema, carried.batch_bytes);
+    let mut output_offset = 0usize;
     let mut discarded = carried.removed.iter().copied().peekable();
     for start in (0..carried.reader.num_rows()).step_by(batch_rows) {
         let end = (start + batch_rows).min(carried.reader.num_rows());
@@ -5294,13 +5310,36 @@ async fn validate_remapped_docs_read_budget(
         if count == 0 {
             continue;
         }
-        let base_batch_bytes = count.saturating_mul(base_row_bytes);
         let fixed_read_bytes = (end - start).saturating_mul(fixed_width_row_bytes);
         let fixed_filter_bytes = if count < (end - start) {
             count.saturating_mul(fixed_width_row_bytes)
         } else {
             0
         };
+        let min_known_bytes = count
+            .saturating_mul(base_row_bytes)
+            .saturating_add(fixed_read_bytes)
+            .saturating_add(fixed_filter_bytes);
+        if min_known_bytes > strict_budget {
+            return Err(Error::backpressure(format!(
+                "FTS carried covering batch rows {start}..{end} requires at least \
+                 {min_known_bytes} bytes (fixed_read={fixed_read_bytes}, \
+                 fixed_filter={fixed_filter_bytes}), exceeding strict memory budget \
+                 {strict_budget} bytes"
+            )));
+        }
+        // Compute exact Arrow base-batch memory size (including alignment and
+        // `ArrayData` overhead) so pre-validation matches `write_remapped_docs`
+        // byte-for-byte.
+        let base_batch =
+            docs.to_batch_range(identity_column, output_offset..output_offset + count)?;
+        let base_batch_bytes = base_batch
+            .columns()
+            .iter()
+            .map(|c| c.get_array_memory_size())
+            .sum::<usize>();
+        drop(base_batch);
+        output_offset += count;
         let known_batch_bytes = base_batch_bytes
             .saturating_add(fixed_read_bytes)
             .saturating_add(fixed_filter_bytes);
@@ -5322,7 +5361,7 @@ async fn validate_remapped_docs_read_budget(
                 start..end,
                 remaining,
                 count < (end - start),
-                cached_meta,
+                cached_meta.as_ref(),
             )
             .await?;
         }
@@ -5344,24 +5383,22 @@ async fn write_remapped_docs(
             "FTS remap document and posting populations differ",
         ));
     }
-    // Snapshot source file metadata and pre-validate strict covering budgets
-    // BEFORE `store.new_index_file` evicts any same-path metadata entry or
-    // opens a destination writer when remapping within the same store.
-    let cached_meta = crate::scalar::lance_format::opened_index_file_metadata(
-        carried.src_store,
-        carried.doc_path,
-    );
-    validate_remapped_docs_read_budget(docs, identity_column, &carried, cached_meta.as_ref())
-        .await?;
+    // Pre-validate strict covering budgets using the live `doc_reader`
+    // metadata snapshot BEFORE `store.new_index_file` evicts any same-path
+    // metadata entry or opens a destination writer on same-store remap.
+    validate_remapped_docs_read_budget(docs, identity_column, &carried).await?;
     let RemappedColumns {
         reader,
         src_store,
         doc_path,
+        cached_meta,
         removed,
         fields,
         batch_bytes,
         strict_read_budget_bytes,
     } = carried;
+    let cached_meta = cached_meta
+        .or_else(|| crate::scalar::lance_format::opened_index_file_metadata(src_store, doc_path));
     let total_tokens = docs.total_tokens_num();
     let base_schema = docs.batch_schema(identity_column);
     let declared = super::covering_document_fields(reader.schema(), fields).unwrap_or_default();

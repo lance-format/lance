@@ -209,15 +209,19 @@ impl PostingList {
                 }
                 max_block_positions = max_block_positions.max(cur_block_positions);
                 // `CompressedPostingListIterator` holds one decoded block
-                // (`max_block_positions` u32s) plus an owned per-doc copy
-                // (`OwnedPositionsIter`, up to `max_doc_positions` u32s);
-                // `into_builder` copies into `positions_buf` (another
-                // `max_doc_positions` u32s) while building `PostingListBuilder`
-                // (`total_positions` u32s) + `Box<PostingListOverflow>`.
+                // (`decoded_positions`, up to `2 * max_block_positions` u32s
+                // under `VarintDocDelta` geometric `Vec` growth) plus a per-doc
+                // buffer (`OwnedPositionsIter` / `decompress_positions`, up to
+                // `2 * max_doc_positions` u32s); `into_builder` copies into
+                // `positions_buf` (`max_doc_positions` u32s via `reserve_exact`)
+                // while building `PostingListBuilder` (up to
+                // `2 * total_positions` u32s including `Vec` growth slack) +
+                // `Box<PostingListOverflow>`.
                 base.saturating_add(positional_overflow).saturating_add(
                     total_positions
-                        .saturating_add(max_block_positions)
-                        .saturating_add(max_doc_positions.saturating_mul(2))
+                        .saturating_mul(2)
+                        .saturating_add(max_block_positions.saturating_mul(2))
+                        .saturating_add(max_doc_positions.saturating_mul(3))
                         .saturating_mul(std::mem::size_of::<u32>()),
                 )
             }
@@ -277,6 +281,9 @@ impl PostingList {
                 for (doc_id, freq, positions) in posting.iter() {
                     if let Some(positions) = positions {
                         positions_buf.clear();
+                        if positions_buf.capacity() < freq as usize {
+                            positions_buf.reserve_exact(freq as usize);
+                        }
                         positions_buf.extend(positions);
                         builder.add_slice(doc_id, positions_buf.len() as u32, Some(&positions_buf));
                     } else {

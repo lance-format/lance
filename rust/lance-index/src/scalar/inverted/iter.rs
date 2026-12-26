@@ -74,7 +74,14 @@ impl Iterator for OwnedPositionsIter {
         self.index += 1;
         Some(position)
     }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.positions.len().saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
 }
+
+impl ExactSizeIterator for OwnedPositionsIter {}
 
 pub struct CompressedPostingListIterator {
     remainder: usize,

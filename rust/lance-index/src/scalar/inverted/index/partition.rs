@@ -2689,7 +2689,16 @@ impl InvertedPartition {
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(posting_upload_bound)
                 .saturating_add(legacy_metadata_bytes);
+            let max_removed_tokens = self.tokens.len();
             let mut removed_token_ids = Vec::new();
+            let push_removed_token = |vec: &mut Vec<u32>, token_id: u32| {
+                if vec.len() == vec.capacity() {
+                    let remaining = max_removed_tokens.saturating_sub(vec.len()).max(1);
+                    let grow = vec.capacity().max(1024).min(remaining);
+                    vec.reserve_exact(grow);
+                }
+                vec.push(token_id);
+            };
             for (tok_start, tok_end) in chunk_ranges {
                 let (chunk_postings, chunk_batch_bytes) = self
                     .inverted_list
@@ -2757,7 +2766,7 @@ impl InvertedPartition {
                         pb.remap(&removed);
                     }
                     if pb.is_empty() {
-                        removed_token_ids.push(token_id);
+                        push_removed_token(&mut removed_token_ids, token_id);
                         continue;
                     }
                     pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
@@ -2780,9 +2789,9 @@ impl InvertedPartition {
             let posting_file = writer.finish().await?;
             drop(writer);
             drop(batch_builder);
+            drop(removed);
             (posting_file, removed_token_ids)
         };
-        drop(removed);
         drop(self.inverted_list);
 
         let token_set_format = self.token_set_format;
