@@ -1714,6 +1714,47 @@ fn test_stream_remap_knob_plan_bounds_high_cardinality_tokens_and_shrinks_strict
         "30 normal 4.2 MiB partitions at 2.5 GiB should preserve coalesced >= 6 MiB read chunks: {:?}",
         normal_plan
     );
+
+    // Stage 2 covering reads never overlap Stage 1 posting streaming, so an
+    // 8 MiB covering budget whose Stage 2 total (`post_stream + covering`)
+    // remains below Stage 1 must not shrink `target_chunk_bytes` or inflate
+    // `needed_bytes`.
+    let covering_plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+        covering_bytes: 8 << 20,
+        ..normal_inputs
+    });
+    assert_eq!(
+        covering_plan.target_chunk_bytes, normal_plan.target_chunk_bytes,
+        "covering_bytes must only be charged to Stage 2, not Stage 1 read chunks: {:?}",
+        covering_plan
+    );
+    assert_eq!(
+        covering_plan.needed_bytes, normal_plan.needed_bytes,
+        "non-overlapping Stage 2 covering_bytes below Stage 1 peak must not inflate needed_bytes: {:?}",
+        covering_plan
+    );
+
+    // Cloud single-PUT upload bound (`5 MiB`) alongside `2.67 MiB` multi-part
+    // write buffer must still fit 30 partitions in 1 concurrent wave at 2.5 GiB
+    // while keeping `target_chunk_bytes >= 6 MiB`.
+    let cloud_upload_plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+        writer_retained_bytes: (2_796_202usize).saturating_add(5 << 20),
+        ..normal_inputs
+    });
+    let cloud_permits = cloud_upload_plan
+        .needed_bytes
+        .div_ceil(1 << 20)
+        .clamp(1, total_permits);
+    assert!(
+        cloud_permits.saturating_mul(30) <= total_permits,
+        "30 cloud 4.2 MiB partitions at 2.5 GiB should fit in 1 concurrent wave (permits={cloud_permits}, total={total_permits}): {:?}",
+        cloud_upload_plan
+    );
+    assert!(
+        cloud_upload_plan.target_chunk_bytes >= (6 << 20),
+        "30 cloud 4.2 MiB partitions at 2.5 GiB should keep >= 6 MiB read chunks: {:?}",
+        cloud_upload_plan
+    );
 }
 
 #[derive(Clone)]
@@ -5009,8 +5050,10 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     drop(posting_reader);
 
     // End-to-end partial-delete remap targeting the DEFAULT unbounded `s3://`
-    // store automatically wraps it with constant-size upload parts, succeeding
-    // above the multipart ceiling (128 MiB) and failing closed below it (4 MiB).
+    // store wraps writers with runtime upload caps sized from the known source
+    // file sizes, succeeding under 128 MiB and 4 MiB for this ~367 KiB V2.2
+    // partition while still failing closed when strict budget < working set +
+    // upload cap (1 MiB).
     let mapping: HashMap<u64, Option<u64>> = (0..num_docs)
         .map(|d| {
             let old = u64::from(RowAddress::new_from_parts(0, d));
@@ -5047,6 +5090,35 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         "successful cloud remap must emit partition files"
     );
 
+    let (cloud_4m_storage, _) = Storage::from_uri_and_params(
+        {
+            let reg = Arc::new(StorageRegistry::default());
+            reg.insert("s3", Arc::new(CloudMemoryProvider));
+            reg
+        },
+        "s3://fts-v22-lz4-dict-4m/",
+        &StorageParams::default(),
+    )
+    .await?;
+    let cloud_dest_4m = Arc::new(LanceIndexStore::with_format_version(
+        cloud_4m_storage,
+        lance_io::storage::Path::from("dest_4m"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let mut strict_4m_remapper = InvertedIndexBuilder::from_existing_index(
+        params.clone().memory_limit_mb(4),
+        Some(src_store.clone()),
+        vec![part_id],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    strict_4m_remapper
+        .remap(&partial_map, src_store.clone(), cloud_dest_4m.as_ref())
+        .await
+        .expect("small (~367 KiB) V2.2 cloud partition must succeed under 4 MiB strict budget");
+
     let (cloud_tight_storage, _) = Storage::from_uri_and_params(
         {
             let reg = Arc::new(StorageRegistry::default());
@@ -5064,7 +5136,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
         lance_file::version::ConcreteFileVersion::V2_2,
     ));
     let mut strict_tight_remapper = InvertedIndexBuilder::from_existing_index(
-        params.memory_limit_mb(4),
+        params.memory_limit_mb(1),
         Some(src_store.clone()),
         vec![part_id],
         TokenSetFormat::Fst,
@@ -5074,7 +5146,9 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     let err = strict_tight_remapper
         .remap(&partial_map, src_store.clone(), cloud_dest_tight.as_ref())
         .await
-        .expect_err("cloud remap must still fail closed when strict budget < upload ceiling");
+        .expect_err(
+            "cloud remap must still fail closed when strict budget < working set + upload cap",
+        );
     assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
 
     // Growing-part + runtime upload-cap checks (supporting >50 GiB expansion
@@ -5157,6 +5231,38 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     assert_eq!(
         index_file_write_unknown_size_upload_bound_bytes(var_cloud_store.as_ref()),
         expected_27gib_bound
+    );
+    // 2b. Small/medium known source sizes on growing cloud stores must size
+    //     their initial runtime-capped upload bound from the known source size
+    //     (plus bounded framing headroom) rather than jumping to the 100-part
+    //     (500 MiB) multipart ceiling, preserving concurrent partition admission
+    //     under tight cgroup budgets (e.g. 2560 MiB / 512 MiB).
+    let (_, small_tok_bound) =
+        select_unknown_size_upload_store_and_bound(cloud_dest_unbounded.as_ref(), 112_924);
+    assert!(
+        small_tok_bound <= (512 << 10),
+        "112 KiB unknown-size cloud rewrite should stay sub-MiB, got {small_tok_bound}"
+    );
+    let (_, small_inv_bound) =
+        select_unknown_size_upload_store_and_bound(cloud_dest_unbounded.as_ref(), 3_982_132);
+    assert!(
+        small_inv_bound <= initial_part,
+        "3.8 MiB unknown-size cloud rewrite should stay single-PUT (<= {initial_part}), got {small_inv_bound}"
+    );
+    let (_, med_inv_bound) =
+        select_unknown_size_upload_store_and_bound(cloud_dest_unbounded.as_ref(), 7_025_459);
+    assert!(
+        med_inv_bound <= initial_part.saturating_mul(2),
+        "6.7 MiB unknown-size cloud rewrite should stay at <= 2 * initial_part, got {med_inv_bound}"
+    );
+    let (_, zero_hint_bound) =
+        select_unknown_size_upload_store_and_bound(cloud_dest_unbounded.as_ref(), 0);
+    assert_eq!(
+        zero_hint_bound,
+        index_file_write_upload_bound_bytes(
+            cloud_dest_unbounded.as_ref(),
+            Some((initial_part as u64).saturating_mul(100)),
+        )
     );
     let (_, var_mem_bound) = remap::select_doc_write_store_and_upload_bound_for_rows(
         mem_dest.as_ref(),

@@ -122,8 +122,13 @@ pub(super) fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamR
                     .doc_resident_bytes
                     .saturating_add(inputs.removed_docs_bytes)
                     .saturating_add(inputs.removed_tokens_bytes)
-                    .saturating_add(stream_phase.max(inputs.post_stream_phase_bytes))
-                    .saturating_add(inputs.covering_bytes),
+                    .saturating_add(
+                        stream_phase.max(
+                            inputs
+                                .post_stream_phase_bytes
+                                .saturating_add(inputs.covering_bytes),
+                        ),
+                    ),
             )
         } else {
             usize::try_from(estimated_merge_working_set_bytes(inputs.stored_bytes))
@@ -176,6 +181,35 @@ pub(super) fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamR
                 }
                 if posting_batch_rows > 4_096 {
                     posting_batch_rows = (posting_batch_rows / 2).max(4_096);
+                }
+                (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+                    target_chunk_bytes,
+                    posting_batch_bytes,
+                    write_queue_size,
+                    max_chunk_tokens,
+                    posting_batch_rows,
+                );
+            }
+            while needed_bytes > fair_share && target_chunk_bytes > (6 << 20) {
+                target_chunk_bytes = target_chunk_bytes
+                    .saturating_sub(target_chunk_bytes / 4)
+                    .max(6 << 20);
+                (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
+                    target_chunk_bytes,
+                    posting_batch_bytes,
+                    write_queue_size,
+                    max_chunk_tokens,
+                    posting_batch_rows,
+                );
+            }
+            while needed_bytes > fair_share
+                && (posting_batch_bytes > (1 << 20) || posting_batch_rows > 2_048)
+            {
+                if posting_batch_bytes > (1 << 20) {
+                    posting_batch_bytes = (posting_batch_bytes / 2).max(1 << 20);
+                }
+                if posting_batch_rows > 2_048 {
+                    posting_batch_rows = (posting_batch_rows / 2).max(2_048);
                 }
                 (read_window_bytes, output_pipeline_bytes, needed_bytes) = compute(
                     target_chunk_bytes,
@@ -324,13 +358,28 @@ impl InvertedIndexBuilder {
         let strict_memory_limit = policy.constrained_cgroup_limit.is_some()
             || self.params.memory_limit_mb.is_some()
             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+        let resident_open_bytes: usize = existing_tokens
+            .values()
+            .map(|tokens| tokens.deep_size_of())
+            .sum::<usize>()
+            .saturating_add(existing_partition_overhead_bytes);
+        let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_open_bytes);
+        let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
+        let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
+            1
+        } else {
+            get_num_compute_intensive_cpus()
+                .min(self.partitions.len())
+                .min(max_by_budget)
+                .max(1)
+        };
         let (write_store, applied_write_buffer_bytes) = {
             let explicit_write_buffer = self.params.memory_limit_mb.map(|mb| {
                 let limit = (mb << 20).max(1 << 20);
                 (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
             });
-            let multi_partition_write_buffer = (self.partitions.len() > 1).then(|| {
-                let per_part = (raw_budget_bytes / self.partitions.len().saturating_mul(8).max(1))
+            let multi_partition_write_buffer = (max_concurrency > 1).then(|| {
+                let per_part = (raw_budget_bytes / max_concurrency.saturating_mul(16).max(1))
                     .clamp(256 << 10, 8 << 20);
                 u64::try_from(per_part).unwrap_or(8 << 20)
             });
@@ -371,21 +420,6 @@ impl InvertedIndexBuilder {
             self.params.block_size,
         );
 
-        let resident_open_bytes: usize = existing_tokens
-            .values()
-            .map(|tokens| tokens.deep_size_of())
-            .sum::<usize>()
-            .saturating_add(existing_partition_overhead_bytes);
-        let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_open_bytes);
-        let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
-        let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
-            1
-        } else {
-            get_num_compute_intensive_cpus()
-                .min(self.partitions.len())
-                .min(max_by_budget)
-                .max(1)
-        };
         let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
         let parallel_available_budget_bytes =
             budget_after_tokens.saturating_sub(pre_open_overhead_bytes);
@@ -412,11 +446,11 @@ impl InvertedIndexBuilder {
         let budget_semaphore = Arc::new(tokio::sync::Semaphore::new(total_permits));
         let oversized_gate = Arc::new(tokio::sync::Mutex::new(()));
         let cancel_siblings = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Keep token and document writes strictly sequential under constrained
-        // (< 2 GiB) cgroups or explicit `memory_limit_mb` budgets; under ample
-        // memory, overlap them to save a full object-store PUT RTT per partition.
-        let serialize_token_and_doc_writes =
-            policy.constrained_cgroup_limit.is_some() || self.params.memory_limit_mb.is_some();
+        // Serialize token and document writes upfront under explicit
+        // `memory_limit_mb` budgets; under cgroup limits, dynamically serialize
+        // whenever `stage2_parallel_with_upload > allowed_bytes` so partitions
+        // that fit comfortably still overlap their object-store PUT RTTs.
+        let serialize_token_and_doc_writes = self.params.memory_limit_mb.is_some();
 
         // Only list partition file sizes when coordinating multiple partitions;
         // single-partition segments (e.g. 180-segment tables) run exclusively
@@ -481,10 +515,21 @@ impl InvertedIndexBuilder {
                 let posting_src = posting_file_path(part_id);
                 let token_src = token_file_path(part_id);
 
-                let (doc_reader, posting_reader_raw) = tokio::try_join!(
-                    src_store.open_index_file(&doc_src),
-                    src_store.open_index_file(&posting_src),
-                )?;
+                let (doc_reader, posting_reader_raw, mut preopened_token_reader) =
+                    if existing_token_set.is_none() {
+                        let (doc_res, post_res, tok_res) = tokio::join!(
+                            src_store.open_index_file(&doc_src),
+                            src_store.open_index_file(&posting_src),
+                            src_store.open_index_file(&token_src),
+                        );
+                        (doc_res?, post_res?, tok_res.ok())
+                    } else {
+                        let (doc_reader, posting_reader_raw) = tokio::try_join!(
+                            src_store.open_index_file(&doc_src),
+                            src_store.open_index_file(&posting_src),
+                        )?;
+                        (doc_reader, posting_reader_raw, None)
+                    };
                 // Snapshot metadata tied to `doc_reader` immediately so later
                 // fallback `InvertedPartition::load` or same-store destination
                 // writes cannot overwrite or evict the live `Weak` entry.
@@ -566,9 +611,13 @@ impl InvertedIndexBuilder {
                     && (!part_with_position || part_format_version.uses_shared_position_stream());
 
                 let mut known_posting_file_bytes = known_posting_file_bytes;
-                let mut known_tokens_file_bytes = known_tokens_file_bytes;
+                let mut known_tokens_file_bytes = known_tokens_file_bytes.or_else(|| {
+                    preopened_token_reader
+                        .as_ref()
+                        .and_then(|r| r.file_size_bytes())
+                        .map(|b| usize::try_from(b).unwrap_or(usize::MAX))
+                });
                 let mut known_doc_file_bytes = known_doc_file_bytes;
-                let mut preopened_token_reader: Option<Arc<dyn IndexReader>> = None;
                 let mut stored_bytes = if !can_stream {
                     match known_stored_bytes {
                         Some(bytes) if bytes > 0 => bytes,
@@ -752,15 +801,14 @@ impl InvertedIndexBuilder {
                 };
                 let doc_write_phase_bytes =
                     doc_write_batch_bytes.saturating_add(doc_writer_retained_bytes);
-                let covering_bytes = covering_read_bytes.map_or(0, |b| b as usize);
+                let covering_bytes = if covered.is_empty() {
+                    0
+                } else {
+                    covering_read_bytes.map_or(0, |b| b as usize)
+                };
                 let scratch_overhead_bytes = (available_budget_bytes / 16).clamp(64 << 10, 2 << 20);
 
-                let base_chunk_bytes =
-                    usize::try_from(constrained_posting_read_chunk_target_bytes(
-                        lance_core::memory::cgroup_memory_limit_bytes(),
-                    ))
-                    .unwrap_or(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES)
-                    .min(REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES);
+                let base_chunk_bytes = REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES;
                 let (
                     initial_posting_upload_bound,
                     initial_token_upload_bound,
@@ -925,10 +973,18 @@ impl InvertedIndexBuilder {
                 if can_copy && removed.is_empty() {
                     let source_posting_schema = Schema::from(posting_reader_raw.schema());
                     if source_posting_schema == *target_posting_schema {
-                        let token_reader = src_store.open_index_file(&token_src).await?;
+                        let token_reader = match preopened_token_reader.as_ref() {
+                            Some(reader) => reader.clone(),
+                            None => {
+                                let reader = src_store.open_index_file(&token_src).await?;
+                                preopened_token_reader = Some(reader.clone());
+                                reader
+                            }
+                        };
                         if token_schema_matches_format(token_reader.as_ref(), token_set_format) {
                             let token_reader_size = token_reader.file_size_bytes();
                             drop(token_reader);
+                            drop(preopened_token_reader.take());
                             let posting_size_known = known_posting_file_bytes
                                 .map(|b| b as u64)
                                 .or_else(|| posting_reader_raw.file_size_bytes());
@@ -1078,6 +1134,8 @@ impl InvertedIndexBuilder {
                             } else {
                                 let mut parallel_strict_covering_read_budget = None;
                                 let mut doc_only_write_store = write_store.clone_arc();
+                                let mut fp1_doc_write_non_upload_bytes = 0usize;
+                                let mut fp1_doc_upload_bound = 0usize;
                                 if strict_memory_limit {
                                     let need_copy_sizes = !index_file_copy_uses_native_local_copy(
                                         src_store.as_ref(),
@@ -1141,6 +1199,8 @@ impl InvertedIndexBuilder {
                                         .saturating_add(doc_write_phase_bytes)
                                         .saturating_add(covering_bytes)
                                         .saturating_add(scratch_overhead_bytes);
+                                    fp1_doc_write_non_upload_bytes = doc_write_non_upload_bytes;
+                                    fp1_doc_upload_bound = doc_upload_bound;
                                     let doc_load_with_scratch_bytes =
                                         doc_load_peak_bytes.saturating_add(scratch_overhead_bytes);
                                     let doc_rewrite_with_upload_bytes = doc_load_with_scratch_bytes
@@ -1395,6 +1455,78 @@ impl InvertedIndexBuilder {
                                             PartitionRemapResult::NeedsExclusiveRetry,
                                         );
                                     }
+                                    Err(err)
+                                        if exclusive_mode
+                                            && strict_memory_limit
+                                            && is_upload_cap_backpressure(&err) =>
+                                    {
+                                        let seq_non_covering_fixed = docs
+                                            .deep_size_of()
+                                            .saturating_add(doc_writer_retained_bytes);
+                                        let seq_probe =
+                                            (!covered.is_empty()).then(|| RemappedColumns {
+                                                reader: doc_reader.clone(),
+                                                src_store: src_store.as_ref(),
+                                                doc_path: &doc_src,
+                                                cached_meta: doc_cached_meta.clone(),
+                                                fields: covered,
+                                                removed: &[],
+                                                batch_bytes: covering_read_bytes,
+                                                strict_read_budget_bytes: None,
+                                            });
+                                        let (effective_doc_upload_cap, strict_covering_read_budget) =
+                                            plan_strict_doc_upload_and_covering_budget(
+                                                write_store,
+                                                &docs,
+                                                docs.identity_column(),
+                                                exclusive_available_budget_bytes,
+                                                seq_non_covering_fixed,
+                                                fp1_doc_write_non_upload_bytes,
+                                                fp1_doc_upload_bound,
+                                                true,
+                                                strict_memory_limit,
+                                                seq_probe,
+                                            )
+                                            .await?;
+                                        let retry_doc_store = index_store_with_upload_memory_cap(
+                                            write_store,
+                                            effective_doc_upload_cap,
+                                        );
+                                        let retry_carried =
+                                            (!covered.is_empty()).then(|| RemappedColumns {
+                                                reader: doc_reader.clone(),
+                                                src_store: src_store.as_ref(),
+                                                doc_path: &doc_src,
+                                                cached_meta: doc_cached_meta.clone(),
+                                                fields: covered,
+                                                removed: &[],
+                                                batch_bytes: covering_read_bytes,
+                                                strict_read_budget_bytes:
+                                                    strict_covering_read_budget,
+                                            });
+                                        let doc_file = InnerBuilder::write_docs_inner(
+                                            part_id,
+                                            docs.identity_column(),
+                                            retry_doc_store.as_ref(),
+                                            &docs,
+                                            &doc_src,
+                                            retry_carried,
+                                            None,
+                                        )
+                                        .await?;
+                                        drop(docs);
+                                        let posting_file = src_store
+                                            .copy_index_file_to(
+                                                &posting_src,
+                                                &posting_src,
+                                                dest_store,
+                                            )
+                                            .await?;
+                                        let token_file = src_store
+                                            .copy_index_file_to(&token_src, &token_src, dest_store)
+                                            .await?;
+                                        (posting_file, token_file, doc_file)
+                                    }
                                     Err(err) => return Err(err),
                                 };
                                 tracing::debug!(
@@ -1443,6 +1575,7 @@ impl InvertedIndexBuilder {
                         }
                     }
                     drop(posting_reader_raw);
+                    drop(preopened_token_reader);
                     // Release retained empty-vector capacity before opening writers
                     // so all-deleted partitions do not hold pre-truncation buffers
                     // alongside `BufWriter` / encoder allocations.
@@ -1929,8 +2062,7 @@ impl InvertedIndexBuilder {
                         .saturating_add(writer_retained_bytes)
                         .saturating_add(posting_reader_validation_peak_bytes)
                         .saturating_add(posting_upload_bound)
-                        .saturating_add(scratch_overhead_bytes)
-                        .saturating_add(covering_bytes);
+                        .saturating_add(scratch_overhead_bytes);
                     let stage2_parallel_with_upload = resident_common
                         .saturating_add(token_phase_with_upload)
                         .saturating_add(doc_phase_with_upload)
@@ -2166,8 +2298,7 @@ impl InvertedIndexBuilder {
                         .saturating_add(output_pipeline_bytes)
                         .saturating_add(writer_retained_bytes)
                         .saturating_add(posting_reader_validation_peak_bytes)
-                        .saturating_add(scratch_overhead_bytes)
-                        .saturating_add(covering_bytes);
+                        .saturating_add(scratch_overhead_bytes);
                     let max_stage1_upload_cap = if strict_memory_limit && exclusive_mode {
                         exclusive_runtime_upload_cap(
                             write_store,
@@ -2474,6 +2605,7 @@ impl InvertedIndexBuilder {
                     };
                     let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
                     let mut strict_stream_covering_read_budget: Option<usize> = None;
+                    let mut exclusive_token_upload_cap_opt: Option<usize> = None;
                     if strict_memory_limit {
                         let actual_batch_bytes = token_batch.get_array_memory_size();
                         let framed_token_bytes = (actual_batch_bytes as u64).saturating_add(
@@ -2509,6 +2641,7 @@ impl InvertedIndexBuilder {
                                  budget of {exclusive_available_budget_bytes} bytes"
                             )));
                         };
+                        exclusive_token_upload_cap_opt = Some(exclusive_token_cap);
                         if !exclusive_mode && actual_write_peak > reserve_bytes {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
@@ -2633,6 +2766,9 @@ impl InvertedIndexBuilder {
                             effective_token_upload_cap,
                         );
                     }
+                    let token_batch_retry =
+                        (exclusive_mode && strict_memory_limit && !serialize_token_and_doc_writes)
+                            .then(|| token_batch.clone());
                     let write_tokens = async {
                         let mut token_writer = token_write_store
                             .new_index_file(&token_src, token_batch.schema())
@@ -2701,6 +2837,83 @@ impl InvertedIndexBuilder {
                                     && reserve_bytes < exclusive_available_budget_bytes =>
                             {
                                 return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                            }
+                            Err(err)
+                                if exclusive_mode
+                                    && strict_memory_limit
+                                    && is_upload_cap_backpressure(&err) =>
+                            {
+                                let retry_batch = token_batch_retry.expect(
+                                    "exclusive strict parallel Stage 2 preserves token_batch for retry",
+                                );
+                                let retry_token_store = match exclusive_token_upload_cap_opt {
+                                    Some(cap) => {
+                                        index_store_with_upload_memory_cap(write_store, cap)
+                                    }
+                                    None => write_store.clone_arc(),
+                                };
+                                let mut token_writer = retry_token_store
+                                    .new_index_file(&token_src, retry_batch.schema())
+                                    .await?;
+                                token_writer.write_record_batch(retry_batch).await?;
+                                let token_file = token_writer.finish().await?;
+
+                                let non_covering_fixed = doc_resident_bytes
+                                    .saturating_add(removed_docs_bytes)
+                                    .saturating_add(doc_writer_retained_bytes);
+                                let non_covering_base = doc_resident_bytes
+                                    .saturating_add(removed_docs_bytes)
+                                    .saturating_add(doc_write_phase_bytes)
+                                    .saturating_add(covering_bytes)
+                                    .saturating_add(scratch_overhead_bytes);
+                                let probe = (!covered.is_empty()).then(|| RemappedColumns {
+                                    reader: doc_reader.clone(),
+                                    src_store: src_store.as_ref(),
+                                    doc_path: &doc_src,
+                                    cached_meta: doc_cached_meta.clone(),
+                                    fields: covered,
+                                    removed: removed_arc.as_slice(),
+                                    batch_bytes: covering_read_bytes,
+                                    strict_read_budget_bytes: None,
+                                });
+                                let (retry_doc_cap, retry_covering_budget) =
+                                    plan_strict_doc_upload_and_covering_budget(
+                                        write_store,
+                                        docs_arc.as_ref(),
+                                        docs_arc.identity_column(),
+                                        exclusive_available_budget_bytes,
+                                        non_covering_fixed,
+                                        non_covering_base,
+                                        doc_upload_bound,
+                                        true,
+                                        strict_memory_limit,
+                                        probe,
+                                    )
+                                    .await?;
+                                let retry_doc_store =
+                                    index_store_with_upload_memory_cap(write_store, retry_doc_cap);
+                                let retry_carried =
+                                    (!covered.is_empty()).then(|| RemappedColumns {
+                                        reader: doc_reader.clone(),
+                                        src_store: src_store.as_ref(),
+                                        doc_path: &doc_src,
+                                        cached_meta: doc_cached_meta.clone(),
+                                        fields: covered,
+                                        removed: removed_arc.as_slice(),
+                                        batch_bytes: covering_read_bytes,
+                                        strict_read_budget_bytes: retry_covering_budget,
+                                    });
+                                let doc_file = InnerBuilder::write_docs_inner(
+                                    part_id,
+                                    docs_arc.identity_column(),
+                                    retry_doc_store.as_ref(),
+                                    docs_arc.as_ref(),
+                                    &doc_src,
+                                    retry_carried,
+                                    None,
+                                )
+                                .await?;
+                                (token_file, doc_file)
                             }
                             Err(err) => return Err(err),
                         }

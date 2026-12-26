@@ -1066,11 +1066,14 @@ pub(crate) fn index_store_with_upload_memory_cap(
 /// - `LocalWriter`: returns `256 KiB + 2 MiB` (`local_writer_memory_bound_bytes(None)`).
 /// - Positively identified cloud stores (`Storage::is_cloud()`): keeps native
 ///   growing multipart parts (no 50 GiB / 10,000-part constant-part limit),
-///   charges `index_file_write_upload_bound_bytes(dest_store, Some(min_known.max(100 * initial_upload_size())))`,
+///   sizes the initial upload memory cap from `min_known_bytes` plus bounded
+///   framing/re-encoding headroom when `min_known_bytes > 0` (falling back to
+///   `100 * initial_upload_size()` only when no source size hint is available),
 ///   and wraps `dest_store` with `index_store_with_upload_memory_cap` so
 ///   `ObjectWriter` can never silently grow past its reserved upload budget
 ///   (returning `Error::Backpressure` before allocating a larger part buffer,
-///   allowing callers to retry in exclusive mode with a larger budget).
+///   allowing callers to retry in exclusive mode or escalate via
+///   `next_growing_cloud_upload_cap`).
 /// - In-memory (`memory://`, `shared-memory://`) and opaque custom `IndexStore`
 ///   wrappers: fail closed (`usize::MAX`).
 pub(crate) fn select_unknown_size_upload_store_and_bound(
@@ -1089,8 +1092,15 @@ pub(crate) fn select_unknown_size_upload_store_and_bound(
     if !lance_store.storage.is_cloud() {
         return (dest_store.clone_arc(), usize::MAX);
     }
-    let tier0_bytes = (lance_io::object_writer::initial_upload_size() as u64).saturating_mul(100);
-    let probe_bytes = min_known_bytes.max(tier0_bytes);
+    let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+    let probe_bytes = if min_known_bytes > 0 {
+        let headroom = (min_known_bytes / 4)
+            .min(initial_part)
+            .saturating_add(65_536);
+        min_known_bytes.saturating_add(headroom)
+    } else {
+        initial_part.saturating_mul(100)
+    };
     let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe_bytes));
     let bounded = index_store_with_upload_memory_cap(dest_store, bound);
     (bounded, bound)
@@ -1143,9 +1153,19 @@ pub(crate) fn select_rewrite_upload_store_and_bound(
                     src_reader.map_or(0, |r| r.num_rows() as u64),
                     src_reader.map_or(4, |r| r.schema().fields.len()),
                 ));
-                let effective = known_file_bytes
-                    .map(|k| k.max(framed_meta))
-                    .unwrap_or(framed_meta);
+                let effective = if index_store_enforces_runtime_upload_cap(dest_store)
+                    && let Some(k) = known_file_bytes
+                    && k > 0
+                {
+                    let expected = k
+                        .saturating_add((k / 16).min(256 << 10))
+                        .saturating_add(65_536);
+                    expected.min(framed_meta).max(k)
+                } else {
+                    known_file_bytes
+                        .map(|k| k.max(framed_meta))
+                        .unwrap_or(framed_meta)
+                };
                 let bound = index_file_write_upload_bound_bytes(dest_store, Some(effective));
                 (index_store_with_upload_memory_cap(dest_store, bound), bound)
             }
