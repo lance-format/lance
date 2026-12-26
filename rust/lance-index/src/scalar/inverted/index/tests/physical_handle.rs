@@ -347,15 +347,17 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
     assert_eq!(weak_unverified_store.strong_count(), 0);
     assert_eq!(weak_unverified_storage.strong_count(), 0);
     assert_eq!(weak_wrapper.strong_count(), 0);
-    let readers = opened_readers.lock().unwrap();
-    assert!(
-        !readers.is_empty(),
-        "expected at least one opened IndexReader"
-    );
-    assert!(
-        readers.iter().all(|w| w.strong_count() == 0),
-        "all opened IndexReaders must be released immediately on handle drop without clearing cache"
-    );
+    {
+        let readers = opened_readers.lock().unwrap();
+        assert!(
+            !readers.is_empty(),
+            "expected at least one opened IndexReader"
+        );
+        assert!(
+            readers.iter().all(|w| w.strong_count() == 0),
+            "all opened IndexReaders must be released immediately on handle drop without clearing cache"
+        );
+    }
 
     // 2. Custom IndexStore without physical identity via `single_flight_store_bound_open_with_snapshot`
     let custom_a: Arc<dyn IndexStore> = Arc::new(CustomIndexStore {
