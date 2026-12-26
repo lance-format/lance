@@ -1022,6 +1022,69 @@ async fn test_indexed_merge_insert_composite_key_delete_with_insert() {
     );
 }
 
+#[tokio::test]
+async fn test_indexed_first_seen_preserves_target_control_columns() {
+    let initial = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [10, 11, 12, 13]),
+        ("target__rowaddr", UInt64, [100, 101, 102, 103]),
+        ("target__rowid", UInt64, [200, 201, 202, 203]),
+        ("untouched", Int32, [30, 31, 32, 33])
+    )
+    .unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        })
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+
+    // Only id 3 matches. Even the unmatched row points to a valid row in the first fragment.
+    let source = record_batch!(
+        ("id", Int32, [3, 3, 99]),
+        ("value", Int32, [20, 21, 99]),
+        ("target__rowaddr", UInt64, [0, 1, 2]),
+        ("target__rowid", UInt64, [0, 1, 2])
+    )
+    .unwrap();
+    let (updated, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+
+    let rows = updated.scan().try_into_batch().await.unwrap();
+    let expected = record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Int32, [10, 11, 12, 20]),
+        ("target__rowaddr", UInt64, [100, 101, 102, 0]),
+        ("target__rowid", UInt64, [200, 201, 202, 0]),
+        ("untouched", Int32, [30, 31, 32, 33])
+    )
+    .unwrap();
+    assert_eq!(rows.columns(), expected.columns());
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_skipped_duplicates, 1);
+}
+
 /// A delete whose source contains duplicate keys matching the same target
 /// row applies `source_dedupe_behavior` on the indexed-scan path, exactly
 /// like an update: the default `Fail` aborts (naming the ambiguous key),

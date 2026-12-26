@@ -680,11 +680,19 @@ impl MergeInsertJob {
             NullEquality::NullEqualsNothing,
         )?);
         let joined = if let Some(source_ordinal_column) = source_ordinal_column {
-            let output_schema = joined
-                .schema()
-                .as_ref()
-                .without_column(&source_ordinal_column);
-            Arc::new(project(joined, &output_schema)?) as Arc<dyn ExecutionPlan>
+            // A source column can share a name with a prefixed target column
+            // (e.g. target__rowaddr), so preserve each column by position.
+            let schema = joined.schema();
+            let exprs = schema
+                .fields()
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| field.name() != &source_ordinal_column)
+                .map(|(idx, field)| {
+                    let col = Arc::new(Column::new(field.name(), idx)) as Arc<dyn PhysicalExpr>;
+                    (col, field.name().clone())
+                });
+            Arc::new(ProjectionExec::try_new(exprs, joined)?) as Arc<dyn ExecutionPlan>
         } else {
             joined
         };
