@@ -196,33 +196,6 @@ def _matches_not_null_filter(identifier: str, filt: str) -> bool:
     )
 
 
-_SYSTEM_COLUMNS = (
-    "_rowid",
-    "_rowaddr",
-    "_row_last_updated_at_version",
-    "_row_created_at_version",
-    "_rowoffset",
-)
-
-
-def _unquote_sql_root(segment: str) -> tuple[str, bool]:
-    if len(segment) >= 2 and segment.startswith("`") and segment.endswith("`"):
-        inner = segment[1:-1]
-        if "`" not in inner.replace("``", ""):
-            return inner.replace("``", "`"), True
-    return segment, False
-
-
-def _resolve_root_name(name: str, names: list[str]) -> Optional[str]:
-    if name in names:
-        return name
-    folded = name.encode("utf-8").lower()
-    return next(
-        (field for field in names if field.encode("utf-8").lower() == folded),
-        None,
-    )
-
-
 def _matches_partial_not_null_filter(
     column: str, filt: str, dataset: lance.LanceDataset
 ) -> bool:
@@ -230,70 +203,33 @@ def _matches_partial_not_null_filter(
         column, filt
     ):
         return True
-    if not filt.lower().endswith(" is not null"):
-        return False
-    prefix = filt[: -len(" is not null")]
-    col_root, col_dot, col_rest = column.partition(".")
-    pref_root, pref_dot, pref_rest = prefix.partition(".")
-    if col_dot != pref_dot or col_rest != pref_rest:
-        return False
-    if col_dot:
-        col_name, col_quoted = _unquote_sql_root(col_root)
-        pref_name, pref_quoted = _unquote_sql_root(pref_root)
-        if col_quoted != pref_quoted:
-            return False
-    else:
-        col_name, pref_name = col_root, pref_root
-    if pref_name.encode("utf-8").lower() != col_name.encode("utf-8").lower():
-        return False
-    raw_ds = getattr(dataset, "_ds", None)
-    schema = (
-        getattr(raw_ds, "schema", None)
-        if raw_ds is not None
-        else getattr(dataset, "schema", None)
-    )
-    if schema is None:
-        return False
-    defaults = getattr(dataset, "_default_scan_options", None) or {}
-    extra = list(_SYSTEM_COLUMNS)
-    if (
-        defaults.get("nearest") is not None
-        or defaults.get("minhash_search") is not None
+    if filt.lower() not in (
+        f"{column} is not null".lower(),
+        f"{_quoted(column)} is not null".lower(),
     ):
-        extra.append("_distance")
-        if (
-            defaults.get("nearest") is not None
-            and pref_name.encode("utf-8").lower() == b"query_index"
-            and "query_index" not in schema.names
-            and type(dataset) is lance.LanceDataset
-            and "scanner" not in vars(dataset)
-        ):
-            try:
-                projected = (
-                    _without_saved_columns(dataset, [])
-                    .scanner(columns=[])
-                    .projected_schema.names
-                )
-            except Exception:
-                projected = ()
-            if "query_index" in projected:
-                extra.append("query_index")
-    if (
-        defaults.get("full_text_query") is not None
-        or defaults.get("full_text_search") is not None
-    ):
-        extra.extend(("_score", "_doc_index"))
-    names = [
-        *schema.names,
-        *(col for col in extra if col not in schema.names),
-    ]
-    resolved_col = (
-        _resolve_root_name(col_name, names)
-        if col_dot
-        else (col_name if col_name in names else None)
-    )
-    resolved_pref = _resolve_root_name(pref_name, names)
-    return resolved_col is not None and resolved_col == resolved_pref
+        return False
+    if not isinstance(dataset, lance.LanceDataset):
+        return False
+    plain = lance.LanceDataset.__copy__(dataset)
+    defaults = getattr(plain, "_default_scan_options", None)
+    if defaults:
+        plain._default_scan_options = {
+            k: v
+            for k, v in defaults.items()
+            if k not in ("columns", "filter", "substrait_filter", "substrait_aggregate")
+        }
+    canonical_col = column if "." in column else _quoted(column)
+    canonical_filt = f"{canonical_col} is not null"
+    try:
+        plan_user = plain.scanner(
+            columns=[column], filter=filt, use_scalar_index=False
+        ).explain_plan(verbose=False)
+        plan_canon = plain.scanner(
+            columns=[column], filter=canonical_filt, use_scalar_index=False
+        ).explain_plan(verbose=False)
+    except Exception:
+        return False
+    return plan_user == plan_canon
 
 
 def _is_single_column_not_null_filter(
@@ -354,9 +290,8 @@ def _filtered_efficient_sample(
         # Names that differ only by case are different fields.
         drop_null = _matches_not_null_filter(source, filter)
     else:
-        # Keep single quoted names exact, and resolve bare or nested roots by Lance's
-        # exact-then-first ASCII case-insensitive lookup while keeping child segments
-        # exact.
+        # Accept exact matches directly; for case-only variants, ask Lance's planner
+        # whether the filter resolves to the same column as the projection.
         drop_null = len(columns) == 1 and _matches_partial_not_null_filter(
             columns[0], filter, dataset
         )

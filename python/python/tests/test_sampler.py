@@ -3931,3 +3931,81 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
                 filt="_distance IS NOT NULL",
             )
         )
+
+    from lance.indices import IndexConfig
+    from lance.query import MatchQuery
+
+    fts_collide_dir = tmp_path / "ds_fts_collide"
+    fts_collide_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "txt": [f"hello world {i}" for i in range(10)],
+                "tags": [["hello world", f"item {i}"] for i in range(10)],
+                "_DOC_INDEX": [None if i % 2 == 0 else i * 10 for i in range(10)],
+            }
+        ),
+        fts_collide_dir,
+    )
+    fts_collide_ds.create_scalar_index("txt", index_type="INVERTED", name="txt_idx")
+    fts_collide_ds.create_scalar_index(
+        "tags",
+        IndexConfig("INVERTED", {"document_granularity": "list_element"}),
+        name="tags_idx",
+    )
+    v_row_fts = lance.dataset(
+        fts_collide_dir,
+        default_scan_options={"full_text_query": MatchQuery("hello", "txt")},
+    )
+    actual_doc_stored = pa.Table.from_batches(
+        maybe_sample(
+            v_row_fts, 2, ["_DOC_INDEX"], batch_size=2, filt="_doc_index IS NOT NULL"
+        )
+    )
+    doc_stored_vals = actual_doc_stored["_DOC_INDEX"].to_pylist()
+    assert len(doc_stored_vals) == 2 and all(
+        v is not None and v % 20 == 10 for v in doc_stored_vals
+    )
+    v_list_fts = lance.dataset(
+        fts_collide_dir,
+        default_scan_options={"full_text_query": MatchQuery("hello", "tags")},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                v_list_fts,
+                2,
+                ["_DOC_INDEX"],
+                batch_size=2,
+                filt="_doc_index IS NOT NULL",
+            )
+        )
+    fts_plain_dir = tmp_path / "ds_fts_plain"
+    fts_plain_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "tags": [["hello world", f"item {i}"] for i in range(10)],
+            }
+        ),
+        fts_plain_dir,
+    )
+    fts_plain_ds.create_scalar_index(
+        "tags",
+        IndexConfig("INVERTED", {"document_granularity": "list_element"}),
+        name="tags_idx",
+    )
+    v_list_fts_plain = lance.dataset(
+        fts_plain_dir,
+        default_scan_options={"full_text_query": MatchQuery("hello", "tags")},
+    )
+    actual_doc_virt = pa.Table.from_batches(
+        maybe_sample(
+            v_list_fts_plain,
+            2,
+            ["_doc_index"],
+            batch_size=2,
+            filt="_DOC_INDEX IS NOT NULL",
+        )
+    )
+    assert len(actual_doc_virt["_doc_index"].to_pylist()) == 2
