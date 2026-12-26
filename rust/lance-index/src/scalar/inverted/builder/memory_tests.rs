@@ -4334,14 +4334,31 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
                 Ok(reader)
             }
         }
-        async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<()> {
+        async fn copy_index_file(
+            &self,
+            name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
             self.inner.copy_index_file(name, dest_store).await
         }
-        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<()> {
+        async fn copy_index_file_to(
+            &self,
+            src_name: &str,
+            dest_name: &str,
+            dest_store: &dyn IndexStore,
+        ) -> Result<IndexFile> {
+            self.inner
+                .copy_index_file_to(src_name, dest_name, dest_store)
+                .await
+        }
+        async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<IndexFile> {
             self.inner.rename_index_file(name, new_name).await
         }
         async fn delete_index_file(&self, name: &str) -> Result<()> {
             self.inner.delete_index_file(name).await
+        }
+        async fn list_files_with_sizes(&self) -> Result<Vec<IndexFile>> {
+            self.inner.list_files_with_sizes().await
         }
     }
 
@@ -4372,9 +4389,19 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
 
     let token_read_calls = Arc::new(AtomicUsize::new(0));
     let opaque = Arc::new(OpaqueStore {
-        inner: store,
+        inner: store.clone(),
         token_read_calls: token_read_calls.clone(),
     });
+    // Non-cloud / opaque wrapper stores must fail closed for unknown-width covering uploads.
+    assert_eq!(
+        index_file_write_unknown_covering_upload_bound_bytes(opaque.as_ref(), 1024),
+        usize::MAX
+    );
+    assert_eq!(
+        index_file_write_unknown_covering_upload_bound_bytes(store.as_ref(), 1024),
+        usize::MAX
+    );
+
     let err = InvertedIndex::load_with_dictionary_budget_for_test(
         opaque,
         &LanceCache::no_cache(),

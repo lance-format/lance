@@ -248,7 +248,7 @@ impl TokenSet {
 /// Shared dictionary memory budget enforced while opening an `InvertedIndex`
 /// under a cgroup memory limit (or test override) so multi-partition dictionary
 /// decoding cannot OOM before remap/merge admission begins.
-pub(super) struct DictionaryOpenBudget {
+pub(in crate::scalar::inverted) struct DictionaryOpenBudget {
     limit_bytes: usize,
     accounted_bytes: std::sync::Mutex<usize>,
 }
@@ -259,7 +259,7 @@ pub(super) struct DictionaryOpenReservation {
 }
 
 impl DictionaryOpenBudget {
-    pub(super) fn new(limit_bytes: usize) -> Arc<Self> {
+    pub(in crate::scalar::inverted) fn new(limit_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes,
             accounted_bytes: std::sync::Mutex::new(0),
@@ -421,7 +421,7 @@ impl TokenSet {
         Self::decode_batch(batch, format).await
     }
 
-    pub(super) async fn load_with_budget(
+    pub(in crate::scalar::inverted) async fn load_with_budget(
         reader: Arc<dyn IndexReader>,
         format: TokenSetFormat,
         dict_budget: Option<&Arc<DictionaryOpenBudget>>,

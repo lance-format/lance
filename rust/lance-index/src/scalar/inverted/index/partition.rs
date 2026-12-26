@@ -2069,6 +2069,12 @@ impl InvertedPartition {
             && self.inverted_list.posting_tail_codec() == format_version.posting_tail_codec()
             && self.inverted_list.block_size() == block_size;
         let tokens_resident_bytes = self.tokens.deep_size_of();
+        let posting_reader_resident_bytes = self.inverted_list.deep_size_of();
+        let retained_reader_after_drop = if Arc::strong_count(&self.inverted_list) > 1 {
+            posting_reader_resident_bytes
+        } else {
+            0
+        };
         let removed_tokens_bytes = self.tokens.len().saturating_mul(4);
         let target_schema = inverted_list_schema_for_version_with_block_size(
             with_position,
@@ -2132,6 +2138,7 @@ impl InvertedPartition {
                 .saturating_add(est_docs_chunk)
                 .saturating_add(est_removed_docs)
                 .saturating_add(tokens_resident_bytes)
+                .saturating_add(posting_reader_resident_bytes)
                 .saturating_add(removed_tokens_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(min_pipeline);
@@ -2272,10 +2279,12 @@ impl InvertedPartition {
                 .estimated_remapped_batch_bytes(self.token_set_format);
             let token_phase_peak = docs_resident_bytes
                 .saturating_add(tokens_resident_bytes)
+                .saturating_add(retained_reader_after_drop)
                 .saturating_add(remapped_token_batch_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(token_upload_bound);
             let doc_phase_peak = docs_resident_bytes
+                .saturating_add(retained_reader_after_drop)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(doc_upload_bound);
             let post_posting_peak = token_phase_peak.max(doc_phase_peak);
@@ -2307,6 +2316,7 @@ impl InvertedPartition {
                 let non_stream_posting_peak = docs_resident_bytes
                     .saturating_add(removed_docs_bytes)
                     .saturating_add(tokens_resident_bytes)
+                    .saturating_add(posting_reader_resident_bytes)
                     .saturating_add(removed_tokens_bytes)
                     .saturating_add(writer_retained_bytes)
                     .saturating_add(posting_upload_bound)
@@ -2328,6 +2338,7 @@ impl InvertedPartition {
             let fixed_resident_bytes = docs_resident_bytes
                 .saturating_add(removed_docs_bytes)
                 .saturating_add(tokens_resident_bytes)
+                .saturating_add(posting_reader_resident_bytes)
                 .saturating_add(removed_tokens_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(posting_upload_bound);
@@ -2505,6 +2516,7 @@ impl InvertedPartition {
             let legacy_fixed_resident = docs_resident_bytes
                 .saturating_add(removed_docs_bytes)
                 .saturating_add(tokens_resident_bytes)
+                .saturating_add(posting_reader_resident_bytes)
                 .saturating_add(removed_tokens_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(posting_upload_bound)
@@ -2585,6 +2597,7 @@ impl InvertedPartition {
                 TokenSet::remapped_rank_scratch_bytes(removed_token_ids.len(), tokens.len());
             let build_fixed = docs_resident_bytes
                 .saturating_add(tokens_resident_bytes)
+                .saturating_add(retained_reader_after_drop)
                 .saturating_add(removed_ids_bytes)
                 .saturating_add(rank_scratch_bytes);
             if build_fixed > raw_budget {

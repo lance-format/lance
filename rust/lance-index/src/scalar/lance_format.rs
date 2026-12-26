@@ -675,21 +675,25 @@ pub(crate) fn index_file_write_upload_bound_bytes(
 /// byte size is unknown up front.
 ///
 /// - Local stores (`LocalWriter`) stay bounded to `256 KiB + 2 MiB`.
-/// - In-memory stores (`memory://`, `shared-memory://`) fail closed (`usize::MAX`)
-///   because `InMemoryUpload` buffers `2 * output_size` in RAM.
-/// - Cloud / remote stores charge their effective concurrent multipart upload bound.
+/// - Positively identified cloud stores (`Storage::is_cloud()`) charge their
+///   effective concurrent multipart upload bound.
+/// - All other stores (in-memory `memory://` / `shared-memory://` or opaque
+///   custom `IndexStore` wrappers) fail closed (`usize::MAX`).
 pub(crate) fn index_file_write_unknown_covering_upload_bound_bytes(
     dest_store: &dyn IndexStore,
     min_known_bytes: u64,
 ) -> usize {
-    let dest_obj = dest_store
+    let Some(dest_obj) = dest_store
         .as_any()
         .downcast_ref::<LanceIndexStore>()
-        .map(|s| s.storage.as_ref());
-    if dest_obj.is_some_and(storage_uses_local_writer) {
+        .map(|s| s.storage.as_ref())
+    else {
+        return usize::MAX;
+    };
+    if storage_uses_local_writer(dest_obj) {
         return usize::try_from(local_writer_memory_bound_bytes(None)).unwrap_or(usize::MAX);
     }
-    if dest_obj.is_some_and(is_in_memory_storage) {
+    if !dest_obj.is_cloud() {
         return usize::MAX;
     }
     let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
@@ -702,10 +706,7 @@ pub(crate) fn index_file_write_unknown_covering_upload_bound_bytes(
     let probe_size = initial_part
         .saturating_mul(effective_slots)
         .max(min_known_bytes);
-    let full_bound = match dest_obj {
-        Some(obj) => obj.upload_memory_bound_bytes(probe_size),
-        None => lance_io::object_writer::upload_memory_bound_bytes(probe_size, false),
-    };
+    let full_bound = dest_obj.upload_memory_bound_bytes(probe_size);
     let part_size_upper = full_bound.div_ceil(configured_slots);
     let bound = part_size_upper.saturating_mul(effective_slots);
     usize::try_from(bound).unwrap_or(usize::MAX)

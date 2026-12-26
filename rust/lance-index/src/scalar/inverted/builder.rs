@@ -788,14 +788,23 @@ impl InvertedIndexBuilder {
                 },
                 Err(shared) => (shared.partitions.as_ref().clone(), false),
             };
-            let mut live_sibling_tokens_bytes: usize =
-                partitions.iter().map(|p| p.tokens.deep_size_of()).sum();
+            let mut live_sibling_resident_bytes: usize = partitions
+                .iter()
+                .map(|p| {
+                    p.tokens
+                        .deep_size_of()
+                        .saturating_add(p.inverted_list.deep_size_of())
+                })
+                .sum();
             for partition in partitions {
-                let this_tokens_bytes = partition.tokens.deep_size_of();
+                let this_resident_bytes = partition
+                    .tokens
+                    .deep_size_of()
+                    .saturating_add(partition.inverted_list.deep_size_of());
                 let this_uniquely_owned =
                     index_exclusively_owned && Arc::strong_count(&partition) == 1;
-                let other_live_tokens_bytes =
-                    live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                let other_live_resident_bytes =
+                    live_sibling_resident_bytes.saturating_sub(this_resident_bytes);
                 let partition = Arc::unwrap_or_clone(partition);
                 let estimated_incoming = estimate_partition_decoded_bytes(&partition);
 
@@ -871,8 +880,8 @@ impl InvertedIndexBuilder {
                         if !copy_not_supported {
                             drop(partition);
                             if this_uniquely_owned {
-                                live_sibling_tokens_bytes =
-                                    live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                                live_sibling_resident_bytes =
+                                    live_sibling_resident_bytes.saturating_sub(this_resident_bytes);
                             }
                             files.extend(copied_files);
                             self.new_partitions.push(new_id);
@@ -928,15 +937,15 @@ impl InvertedIndexBuilder {
                             || self.params.memory_limit_mb.is_some()
                             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
                         if stream_strict_limit
-                            && other_live_tokens_bytes as u64 >= base_stream_budget_bytes
+                            && other_live_resident_bytes as u64 >= base_stream_budget_bytes
                         {
                             return Err(Error::backpressure(format!(
-                                "FTS filtered rewrite sibling dictionaries ({other_live_tokens_bytes} bytes) \
-                                 exceed strict memory budget of {base_stream_budget_bytes} bytes"
+                                "FTS filtered rewrite sibling partition state ({other_live_resident_bytes} bytes) \
+                                 exceeds strict memory budget of {base_stream_budget_bytes} bytes"
                             )));
                         }
-                        let stream_budget_bytes =
-                            base_stream_budget_bytes.saturating_sub(other_live_tokens_bytes as u64);
+                        let stream_budget_bytes = base_stream_budget_bytes
+                            .saturating_sub(other_live_resident_bytes as u64);
                         let (stream_dest_store, applied_stream_write_buffer) = {
                             let explicit = self.params.memory_limit_mb.map(|_| {
                                 let limit = stream_budget_bytes.max(1);
@@ -981,8 +990,8 @@ impl InvertedIndexBuilder {
                             files.extend(rewritten_files);
                         }
                         if this_uniquely_owned {
-                            live_sibling_tokens_bytes =
-                                live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                            live_sibling_resident_bytes =
+                                live_sibling_resident_bytes.saturating_sub(this_resident_bytes);
                         }
                         processed += 1;
                         self.progress
@@ -1020,8 +1029,8 @@ impl InvertedIndexBuilder {
                     .into_builder_for_format(self.format_version)
                     .await?;
                 if this_uniquely_owned {
-                    live_sibling_tokens_bytes =
-                        live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                    live_sibling_resident_bytes =
+                        live_sibling_resident_bytes.saturating_sub(this_resident_bytes);
                 }
                 if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
@@ -2977,6 +2986,11 @@ impl InvertedIndexBuilder {
                         .expect("completed stream remap must return posting file");
                     let removed_token_ids = stats.removed_token_ids;
 
+                    let removed_ids_live_bytes = removed_tokens_bytes.max(
+                        removed_token_ids
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<u32>()),
+                    );
                     let token_loaded_locally = existing_token_set.is_none();
                     let tokens_arc = match existing_token_set {
                         Some(tokens) => tokens,
@@ -2985,7 +2999,50 @@ impl InvertedIndexBuilder {
                                 Some(reader) => reader,
                                 None => src_store.open_index_file(&token_src).await?,
                             };
-                            Arc::new(TokenSet::load(token_reader, token_set_format).await?)
+                            if strict_memory_limit {
+                                let token_uncompressed = crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                                    src_store.as_ref(),
+                                    &token_src,
+                                )
+                                .flatten();
+                                let size_known = token_reader.num_rows() == 0
+                                    || token_reader.file_size_bytes().is_some()
+                                    || token_uncompressed.is_some();
+                                let active_load_budget = if exclusive_mode {
+                                    exclusive_available_budget_bytes
+                                } else {
+                                    reserve_bytes
+                                };
+                                let pre_load_fixed = doc_resident_bytes
+                                    .saturating_add(removed_docs_bytes)
+                                    .saturating_add(removed_ids_live_bytes)
+                                    .saturating_add(token_writer_retained_bytes)
+                                    .saturating_add(token_upload_bound)
+                                    .saturating_add(scratch_overhead_bytes);
+                                let allowed_for_dict =
+                                    active_load_budget.saturating_sub(pre_load_fixed);
+                                let dict_budget = DictionaryOpenBudget::new(allowed_for_dict);
+                                match TokenSet::load_with_budget(
+                                    token_reader,
+                                    token_set_format,
+                                    Some(&dict_budget),
+                                    token_uncompressed,
+                                )
+                                .await
+                                {
+                                    Ok(tokens) => Arc::new(tokens),
+                                    Err(Error::Backpressure { .. })
+                                        if !exclusive_mode && size_known =>
+                                    {
+                                        return Result::Ok(
+                                            PartitionRemapResult::NeedsExclusiveRetry,
+                                        );
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            } else {
+                                Arc::new(TokenSet::load(token_reader, token_set_format).await?)
+                            }
                         }
                     };
                     // `existing_token_set` is already subtracted from
@@ -3000,11 +3057,6 @@ impl InvertedIndexBuilder {
                     let rank_scratch_bytes = TokenSet::remapped_rank_scratch_bytes(
                         removed_token_ids.len(),
                         tokens_arc.len(),
-                    );
-                    let removed_ids_live_bytes = removed_tokens_bytes.max(
-                        removed_token_ids
-                            .capacity()
-                            .saturating_mul(std::mem::size_of::<u32>()),
                     );
                     if strict_memory_limit {
                         let actual_token_phase = additional_tokens_bytes
