@@ -996,6 +996,9 @@ async fn test_read_only_recovery_coherence_retry_and_exhaustion() {
 //    slot-inclusive accounting, FTS background_maintenance=false, and cancellation
 // =============================================================================
 
+type CreateEnterHook = Arc<dyn Fn(usize) + Send + Sync>;
+type InsertEnterHook = Arc<dyn Fn(usize, &RecordBatch) + Send + Sync>;
+
 struct CountingPlugin {
     create_calls: Arc<AtomicUsize>,
     insert_calls: Arc<AtomicUsize>,
@@ -1003,8 +1006,8 @@ struct CountingPlugin {
     reported_create_bytes: usize,
     reported_insert_bytes: usize,
     fail_insert_on_call: Option<usize>,
-    on_create_enter: Option<Arc<dyn Fn(usize) + Send + Sync>>,
-    on_insert_enter: Option<Arc<dyn Fn(usize, &RecordBatch) + Send + Sync>>,
+    on_create_enter: Option<CreateEnterHook>,
+    on_insert_enter: Option<InsertEnterHook>,
 }
 
 impl fmt::Debug for CountingPlugin {
@@ -1020,7 +1023,7 @@ struct CountingIndex {
     reported_bytes: AtomicUsize,
     reported_insert_bytes: usize,
     fail_insert_on_call: Option<usize>,
-    on_insert_enter: Option<Arc<dyn Fn(usize, &RecordBatch) + Send + Sync>>,
+    on_insert_enter: Option<InsertEnterHook>,
 }
 
 impl fmt::Debug for CountingIndex {
@@ -1313,7 +1316,7 @@ async fn test_read_only_recovery_post_normalization_admission() {
         ],
     )
     .unwrap();
-    let raw_bytes = BatchStore::estimate_batches_retained_bytes(&[raw_batch.clone()]);
+    let raw_bytes = BatchStore::estimate_batches_retained_bytes(std::slice::from_ref(&raw_batch));
 
     write_raw_wal_entry(&dataset, shard_id, 1, 1, false, Some(1), &[raw_batch]).await;
 
