@@ -213,6 +213,75 @@ def test_add_columns_udf_infers_schema_from_blobs(
     assert (seen[0] == pa.large_binary()) == (version == "2.1")
 
 
+@pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
+@pytest.mark.parametrize("shape", ["list", "struct_list", "list_struct"])
+def test_add_columns_udf_infers_schema_from_nested_blobs(tmp_path, shape, options):
+    metadata = {"lance-encoding:blob": "true"}
+    blob = pa.field("item", pa.large_binary(), metadata=metadata)
+    struct = pa.struct([blob.with_name("x"), ("n", pa.int64())])
+    data_type, value = {
+        "list": (pa.list_(blob), [b"abc", None]),
+        "struct_list": (pa.struct([("x", pa.list_(blob))]), {"x": [b"abc"]}),
+        "list_struct": (pa.list_(struct), [{"x": b"abc", "n": 1}]),
+    }[shape]
+    data = pa.table({"id": [0], "blob": pa.array([value], data_type)})
+    lance.write_dataset(data, tmp_path, data_storage_version="2.0")
+    dataset = lance.dataset(tmp_path, default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch)
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one)
+
+    sample, first = seen
+    assert sample.equals(first)
+    assert sample.column("blob").to_pylist() == [value]
+
+
+@pytest.mark.parametrize("all_binary", [False, True])
+def test_add_columns_udf_infers_schema_from_blob_list_next_to_blob_v2(
+    tmp_path, all_binary
+):
+    """Reading such a list can open the file of the Blob v2, here a missing one."""
+    file = tmp_path / "files" / "external.bin"
+    file.parent.mkdir()
+    file.write_bytes(b"external")
+    bases = [lance.DatasetBasePath(path=str(file.parent), name="files")]
+
+    metadata = {"lance-encoding:blob": "true"}
+    blob = pa.field("new", pa.large_binary(), metadata=metadata)
+    nested = pa.struct([("old", pa.list_(blob.with_name("item"))), blob])
+    row = {"s": {"old": [b"abc"], "new": b"de"}}
+    lance.write_dataset(
+        pa.Table.from_pylist([row], pa.schema([("s", nested)])),
+        tmp_path / "table",
+        data_storage_version="2.0",
+        initial_bases=bases,
+    )
+    external = lance.blob_array([lance.Blob.from_uri(file.as_uri())])
+    lance.write_dataset(
+        pa.table({"s": pa.StructArray.from_arrays([external], names=["new"])}),
+        tmp_path / "table",
+        mode="append",
+        data_storage_version="2.2",
+    )
+    file.unlink()
+    options = {"blob_handling": "all_binary"} if all_binary else None
+    dataset = lance.dataset(tmp_path / "table", default_scan_options=options)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.column("s").to_pylist()[0]["old"])
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one)
+
+    description = [{"position": 0, "size": 3}]
+    assert seen[:2] == [[b"abc"] if all_binary else description, [b"abc"]]
+
+
 @pytest.mark.parametrize("read_columns", [None, ["old"], ["s"]])
 @pytest.mark.parametrize("options", [None, {"blob_handling": "all_binary"}])
 def test_add_columns_udf_infers_schema_from_mixed_blobs(
