@@ -5860,3 +5860,291 @@ async fn test_remap_v22_420k_docs_exclusive_runtime_upload_cap_strict_16mib() ->
 
     Ok(())
 }
+
+/// R51 regression test 1: constant-part cloud stores (such as Cloudflare R2
+/// with `use_constant_size_upload_parts = true`) cannot escalate past their
+/// initial upload bound via `next_growing_cloud_upload_cap`. Rewriting a
+/// compressed V2.2 covering page (32 x 192 KiB identical values stored in a
+/// single ~192 KiB constant page, expanding to ~6 MiB across smaller pages)
+/// must preserve the full constant-part bound and succeed end-to-end when
+/// exclusive headroom suffices instead of trapping under a tightened ~304 KiB
+/// cap.
+#[tokio::test]
+async fn test_constant_part_cloud_covering_expansion_remap_succeeds() -> Result<()> {
+    use crate::scalar::lance_format::{
+        index_file_write_unknown_size_upload_bound_bytes,
+        index_file_write_uses_growing_cloud_parts, select_rewrite_upload_store_and_bound,
+        select_unknown_size_upload_store_and_bound,
+    };
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::storage::providers::BackendConfig;
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+
+    #[derive(Debug)]
+    struct ConstantWideBinaryCovering;
+
+    #[async_trait]
+    impl crate::scalar::lance_format::FtsDocumentColumns for ConstantWideBinaryCovering {
+        fn schema(&self, documents: &Schema) -> Arc<Schema> {
+            let mut fields = documents.fields.to_vec();
+            fields.push(Arc::new(Field::new("payload", DataType::Binary, false)));
+            let mut metadata = documents.metadata.clone();
+            metadata.insert("covering_field_ids".into(), "1".into());
+            Arc::new(Schema::new_with_metadata(fields, metadata))
+        }
+
+        async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch> {
+            let n = documents.num_rows();
+            let constant_val = vec![0xABu8; 192 * 1024];
+            let mut builder = arrow_array::builder::BinaryBuilder::with_capacity(n, n * 192 * 1024);
+            for _ in 0..n {
+                builder.append_value(&constant_val);
+            }
+            let mut arrays = documents.columns().to_vec();
+            arrays.push(Arc::new(builder.finish()));
+            Ok(RecordBatch::try_new(schema, arrays)?)
+        }
+    }
+
+    #[derive(Debug)]
+    struct ConstantPartCloudMemoryProvider;
+
+    #[async_trait]
+    impl StorageProvider for ConstantPartCloudMemoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: url::Url,
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
+            let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+            config.scheme = "s3".to_string();
+            config.is_local = false;
+            config.is_remote = true;
+            config.io_parallelism = 64;
+            config.use_constant_size_upload_parts = true;
+            Ok(config)
+        }
+    }
+
+    let registry = Arc::new(StorageRegistry::default());
+    registry.insert("s3", Arc::new(ConstantPartCloudMemoryProvider));
+    let (r2_storage, _) = Storage::from_uri_and_params(
+        registry,
+        "s3://r51-constant-part-cloud-test/",
+        &StorageParams::default(),
+    )
+    .await?;
+    assert!(r2_storage.is_cloud());
+    assert!(r2_storage.use_constant_size_upload_parts);
+
+    let src_store = Arc::new(
+        LanceIndexStore::with_format_version(
+            r2_storage.clone(),
+            lance_io::storage::Path::from("r51_r2_const_covering_src"),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_fts_document_columns(Arc::new(ConstantWideBinaryCovering)),
+    );
+    let dest_store = Arc::new(LanceIndexStore::with_format_version(
+        r2_storage,
+        lance_io::storage::Path::from("r51_r2_const_covering_dest"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    assert!(!index_file_write_uses_growing_cloud_parts(
+        dest_store.as_ref()
+    ));
+
+    // Constant-part cloud store must preserve its full constant-part upload
+    // bound rather than shrinking to ~304 KiB for a 192 KiB compressed input.
+    let expected_const_bound =
+        index_file_write_unknown_size_upload_bound_bytes(dest_store.as_ref());
+    assert!(expected_const_bound >= (5 << 20));
+    let (_, unknown_bound) =
+        select_unknown_size_upload_store_and_bound(dest_store.as_ref(), 192 * 1024);
+    assert_eq!(unknown_bound, expected_const_bound);
+
+    let rows: Vec<(u64, String)> = (0..32u32)
+        .map(|d| {
+            (
+                u64::from(RowAddress::new_from_parts(0, d)),
+                format!("tok{d}"),
+            )
+        })
+        .collect();
+    let mut build = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    build
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    // Open source doc file so metadata is populated, then confirm same-version
+    // carried variable-width covering rewrite preserves the uncompressed
+    // `framed_meta` multipart bound (~10 MiB for 6.3 MiB expanded output)
+    // instead of shrinking to the ~192 KiB compressed source size.
+    let src_doc_reader = src_store.open_index_file(&doc_file_path(0)).await?;
+    let src_doc_compressed = src_doc_reader.file_size_bytes().unwrap_or(0);
+    assert!(src_doc_compressed < (1 << 20));
+    let (_, doc_rewrite_bound) = select_rewrite_upload_store_and_bound(
+        src_store.as_ref(),
+        &doc_file_path(0),
+        Some(src_doc_reader.as_ref()),
+        dest_store.as_ref(),
+        Some(src_doc_compressed),
+        false,
+    );
+    assert!(
+        doc_rewrite_bound >= (10 << 20),
+        "constant-part cloud store must not tighten rewrite bound to compressed size ({src_doc_compressed}); got {doc_rewrite_bound}"
+    );
+    drop(src_doc_reader);
+
+    let mut mapping: HashMap<u64, Option<u64>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (addr, _))| {
+            (
+                *addr,
+                Some(u64::from(RowAddress::new_from_parts(2, i as u32))),
+            )
+        })
+        .collect();
+    mapping.insert(rows[0].0, None);
+    let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    // Budget comfortably holds constant-part upload + expanded covering write.
+    let budget_mb = (expected_const_bound / (1 << 20)) as u64 + 24;
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(budget_mb)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper
+        .remap_with((&partial_map).into(), src_store, dest_store.as_ref(), &[1])
+        .await?;
+
+    let post_doc_reader = dest_store.open_index_file(&doc_file_path(0)).await?;
+    assert_eq!(post_doc_reader.num_rows(), 31);
+    let post_batch = post_doc_reader
+        .read_range(0..31, Some(&["payload"]))
+        .await?;
+    let payloads = post_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<arrow_array::BinaryArray>()
+        .expect("binary payload column");
+    assert_eq!(payloads.len(), 31);
+    assert!(
+        (0..31).all(|i| payloads.value(i).len() == 192 * 1024 && payloads.value(i)[0] == 0xAB),
+        "all 31 surviving covering payloads must remain intact after constant-part cloud rewrite"
+    );
+
+    Ok(())
+}
+
+/// R51 regression test 2: constrained cgroup local remaps (`serialize_token_and_doc_writes == false`
+/// initially) must fall back to sequential Stage 2 admission (`max(token, doc)`) before rejecting
+/// with `Error::Backpressure`, independently of runtime upload-cap support.
+#[test]
+fn test_constrained_cgroup_local_remap_serializes_stage2_before_backpressure() {
+    use super::remap::{
+        StreamRemapKnobInputs, plan_stream_remap_knobs,
+        plan_stream_remap_knobs_with_stage2_fallback,
+    };
+
+    // Reproduce exact 512 MiB cgroup (~128 MiB budget) local-writer scenario:
+    // 6M docs (~72 MiB resident), 100K posting rows, 512 KiB FST, 2.25 MiB local upload.
+    // Parallel Stage 2 demand (~130.7 MiB) exceeds 128 MiB while sequential Stage 2
+    // (~114.7 MiB, or < 127 MiB including local upload and scratch) fits cleanly.
+    let budget = (128 << 20) - (64 << 10);
+    let local_upload = (256 << 10) + (2 << 20);
+    let doc_resident_bytes = 6_000_000 * 12; // 72 MiB
+    let token_phase_with_upload = (20 << 20) + local_upload; // ~22.25 MiB
+    let doc_phase_with_upload = (36 << 20) + local_upload; // ~38.25 MiB
+    let scratch_overhead_bytes = 2 << 20;
+
+    let base_inputs = StreamRemapKnobInputs {
+        can_stream: true,
+        exclusive_mode: true,
+        max_concurrency: 1,
+        posting_rows: 100_000,
+        known_posting_file_bytes: Some(16 << 20),
+        stored_bytes: 96 << 20,
+        doc_load_peak_bytes: 72 << 20,
+        doc_resident_bytes,
+        removed_docs_bytes: 1 << 20,
+        removed_tokens_bytes: 512 << 10,
+        writer_retained_bytes: (8 << 20) + local_upload,
+        post_stream_phase_bytes: token_phase_with_upload + doc_phase_with_upload,
+        covering_bytes: 0,
+        scratch_overhead_bytes,
+        base_chunk_bytes: 16 << 20,
+        base_posting_batch_bytes: 8 << 20,
+        base_write_queue_size: 2,
+        base_posting_batch_rows: 65_536,
+        available_budget_bytes: budget,
+        partition_pool_bytes: budget,
+    };
+
+    // Confirm parallel Stage 2 alone exceeds the 128 MiB budget (~132 MiB > 128 MiB).
+    let parallel_only = plan_stream_remap_knobs(&base_inputs);
+    assert!(
+        parallel_only.needed_bytes > budget,
+        "expected parallel Stage 2 ({}) to exceed 128 MiB budget ({budget})",
+        parallel_only.needed_bytes
+    );
+
+    // Confirm Stage 2 serialization fallback admits the local remap under 128 MiB
+    // and flips `serialized = true`.
+    let (seq_plan, serialized) = plan_stream_remap_knobs_with_stage2_fallback(
+        base_inputs,
+        token_phase_with_upload,
+        doc_phase_with_upload,
+        false,
+        budget,
+    );
+    assert!(serialized, "fallback must enable Stage 2 serialization");
+    assert!(
+        seq_plan.needed_bytes <= budget,
+        "expected sequential Stage 2 ({}) to fit within 128 MiB budget ({budget})",
+        seq_plan.needed_bytes
+    );
+
+    // When parallel Stage 2 already fits comfortably (e.g. 256 MiB budget),
+    // fallback must preserve parallel Stage 2 (`serialized = false`) to keep
+    // object-store PUT RTT overlap intact.
+    let ample_budget = 256 << 20;
+    let mut ample_inputs = base_inputs;
+    ample_inputs.available_budget_bytes = ample_budget;
+    ample_inputs.partition_pool_bytes = ample_budget;
+    let (ample_plan, ample_serialized) = plan_stream_remap_knobs_with_stage2_fallback(
+        ample_inputs,
+        token_phase_with_upload,
+        doc_phase_with_upload,
+        false,
+        ample_budget,
+    );
+    assert!(
+        !ample_serialized,
+        "parallel Stage 2 should stay enabled when budget has headroom"
+    );
+    assert!(ample_plan.needed_bytes <= ample_budget);
+}

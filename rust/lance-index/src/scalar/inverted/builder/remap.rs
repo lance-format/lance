@@ -293,6 +293,39 @@ pub(super) fn plan_stream_remap_knobs(inputs: &StreamRemapKnobInputs) -> StreamR
     }
 }
 
+/// Plans streaming remap knobs with Stage 2 token+doc serialization fallback:
+/// tries parallel Stage 2 (`token + doc`) when `serialize_token_and_doc_writes`
+/// is `false`, and automatically falls back to sequential Stage 2
+/// (`max(token, doc)`) whenever parallel Stage 2 exceeds `target_budget_bytes`
+/// — independently of whether the destination store supports runtime upload-cap
+/// escalation (so constrained local `LocalWriter` remaps serialize Stage 2
+/// before rejecting with `Error::Backpressure`).
+pub(super) fn plan_stream_remap_knobs_with_stage2_fallback(
+    mut inputs: StreamRemapKnobInputs,
+    token_phase_with_upload: usize,
+    doc_phase_with_upload: usize,
+    serialize_token_and_doc_writes: bool,
+    target_budget_bytes: usize,
+) -> (StreamRemapKnobPlan, bool) {
+    let seq_post_stream = token_phase_with_upload.max(doc_phase_with_upload);
+    inputs.post_stream_phase_bytes = if serialize_token_and_doc_writes {
+        seq_post_stream
+    } else {
+        token_phase_with_upload.saturating_add(doc_phase_with_upload)
+    };
+    let plan = plan_stream_remap_knobs(&inputs);
+    if serialize_token_and_doc_writes || plan.needed_bytes <= target_budget_bytes {
+        return (plan, serialize_token_and_doc_writes);
+    }
+    inputs.post_stream_phase_bytes = seq_post_stream;
+    let seq_plan = plan_stream_remap_knobs(&inputs);
+    if seq_plan.needed_bytes <= target_budget_bytes || seq_plan.needed_bytes < plan.needed_bytes {
+        (seq_plan, true)
+    } else {
+        (plan, false)
+    }
+}
+
 impl InvertedIndexBuilder {
     /// Remap through an in-memory mapping (the legacy entry point).
     pub async fn remap(
@@ -860,43 +893,47 @@ impl InvertedIndexBuilder {
                     token_phase_bytes.saturating_add(initial_token_upload_bound);
                 let initial_doc_write_phase_bytes =
                     doc_write_phase_bytes.saturating_add(initial_doc_upload_bound);
-                let initial_post_stream_phase_bytes = if serialize_token_and_doc_writes {
-                    initial_token_phase_bytes.max(initial_doc_write_phase_bytes)
-                } else {
-                    initial_token_phase_bytes.saturating_add(initial_doc_write_phase_bytes)
-                };
-                let StreamRemapKnobPlan {
-                    mut target_chunk_bytes,
-                    mut posting_batch_bytes,
-                    mut write_queue_size,
-                    mut max_chunk_tokens,
-                    mut posting_batch_rows,
-                    mut read_window_bytes,
-                    mut output_pipeline_bytes,
-                    mut needed_bytes,
-                } = plan_stream_remap_knobs(&StreamRemapKnobInputs {
-                    can_stream,
-                    exclusive_mode,
-                    max_concurrency,
-                    posting_rows,
-                    known_posting_file_bytes,
-                    stored_bytes,
-                    doc_load_peak_bytes,
-                    doc_resident_bytes,
-                    removed_docs_bytes,
-                    removed_tokens_bytes,
-                    writer_retained_bytes: writer_retained_bytes
-                        .saturating_add(initial_posting_upload_bound),
-                    post_stream_phase_bytes: initial_post_stream_phase_bytes,
-                    covering_bytes,
-                    scratch_overhead_bytes,
-                    base_chunk_bytes,
-                    base_posting_batch_bytes: policy.write_options.posting_batch_bytes,
-                    base_write_queue_size: policy.write_options.write_queue_size,
-                    base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
+                let (
+                    StreamRemapKnobPlan {
+                        mut target_chunk_bytes,
+                        mut posting_batch_bytes,
+                        mut write_queue_size,
+                        mut max_chunk_tokens,
+                        mut posting_batch_rows,
+                        mut read_window_bytes,
+                        mut output_pipeline_bytes,
+                        mut needed_bytes,
+                    },
+                    mut serialize_token_and_doc_writes,
+                ) = plan_stream_remap_knobs_with_stage2_fallback(
+                    StreamRemapKnobInputs {
+                        can_stream,
+                        exclusive_mode,
+                        max_concurrency,
+                        posting_rows,
+                        known_posting_file_bytes,
+                        stored_bytes,
+                        doc_load_peak_bytes,
+                        doc_resident_bytes,
+                        removed_docs_bytes,
+                        removed_tokens_bytes,
+                        writer_retained_bytes: writer_retained_bytes
+                            .saturating_add(initial_posting_upload_bound),
+                        post_stream_phase_bytes: 0,
+                        covering_bytes,
+                        scratch_overhead_bytes,
+                        base_chunk_bytes,
+                        base_posting_batch_bytes: policy.write_options.posting_batch_bytes,
+                        base_write_queue_size: policy.write_options.write_queue_size,
+                        base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
+                        available_budget_bytes,
+                        partition_pool_bytes,
+                    },
+                    initial_token_phase_bytes,
+                    initial_doc_write_phase_bytes,
+                    serialize_token_and_doc_writes,
                     available_budget_bytes,
-                    partition_pool_bytes,
-                });
+                );
 
                 // Lightweight doc-only working set needed to check whether
                 // Fast Path 1 (copy-only) or Fast Path 2 (all-deleted) applies
@@ -1792,12 +1829,6 @@ impl InvertedIndexBuilder {
                             refined_token_phase.saturating_add(refined_token_upload);
                         let refined_doc_phase_with_upload =
                             doc_write_phase_bytes.saturating_add(refined_doc_upload);
-                        let refined_post_stream = if serialize_token_and_doc_writes {
-                            refined_token_phase_with_upload.max(refined_doc_phase_with_upload)
-                        } else {
-                            refined_token_phase_with_upload
-                                .saturating_add(refined_doc_phase_with_upload)
-                        };
                         known_posting_file_bytes = refined_posting_bytes;
                         if refined_tokens_opt.is_some() {
                             known_tokens_file_bytes = refined_tokens_opt;
@@ -1806,29 +1837,38 @@ impl InvertedIndexBuilder {
                         tokens_file_bytes = refined_tokens_bytes;
                         stored_bytes = refined_stored_bytes;
                         token_phase_bytes = refined_token_phase;
-                        let refined_plan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
-                            can_stream,
-                            exclusive_mode,
-                            max_concurrency,
-                            posting_rows,
-                            known_posting_file_bytes: refined_posting_bytes,
-                            stored_bytes: refined_stored_bytes,
-                            doc_load_peak_bytes,
-                            doc_resident_bytes,
-                            removed_docs_bytes,
-                            removed_tokens_bytes,
-                            writer_retained_bytes: writer_retained_bytes
-                                .saturating_add(refined_posting_upload),
-                            post_stream_phase_bytes: refined_post_stream,
-                            covering_bytes,
-                            scratch_overhead_bytes,
-                            base_chunk_bytes,
-                            base_posting_batch_bytes: policy.write_options.posting_batch_bytes,
-                            base_write_queue_size: policy.write_options.write_queue_size,
-                            base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
-                            available_budget_bytes,
-                            partition_pool_bytes,
-                        });
+                        let (refined_plan, refined_serialized) =
+                            plan_stream_remap_knobs_with_stage2_fallback(
+                                StreamRemapKnobInputs {
+                                    can_stream,
+                                    exclusive_mode: true,
+                                    max_concurrency,
+                                    posting_rows,
+                                    known_posting_file_bytes: refined_posting_bytes,
+                                    stored_bytes: refined_stored_bytes,
+                                    doc_load_peak_bytes,
+                                    doc_resident_bytes,
+                                    removed_docs_bytes,
+                                    removed_tokens_bytes,
+                                    writer_retained_bytes: writer_retained_bytes
+                                        .saturating_add(refined_posting_upload),
+                                    post_stream_phase_bytes: 0,
+                                    covering_bytes,
+                                    scratch_overhead_bytes,
+                                    base_chunk_bytes,
+                                    base_posting_batch_bytes: policy
+                                        .write_options
+                                        .posting_batch_bytes,
+                                    base_write_queue_size: policy.write_options.write_queue_size,
+                                    base_posting_batch_rows: *LANCE_FTS_POSTING_BATCH_ROWS,
+                                    available_budget_bytes: exclusive_available_budget_bytes,
+                                    partition_pool_bytes,
+                                },
+                                refined_token_phase_with_upload,
+                                refined_doc_phase_with_upload,
+                                serialize_token_and_doc_writes,
+                                exclusive_available_budget_bytes,
+                            );
                         if refined_plan.needed_bytes <= exclusive_available_budget_bytes {
                             if exclusive_mode {
                                 target_chunk_bytes = refined_plan.target_chunk_bytes;
@@ -1838,6 +1878,7 @@ impl InvertedIndexBuilder {
                                 posting_batch_rows = refined_plan.posting_batch_rows;
                                 read_window_bytes = refined_plan.read_window_bytes;
                                 output_pipeline_bytes = refined_plan.output_pipeline_bytes;
+                                serialize_token_and_doc_writes = refined_serialized;
                                 reserved_full_rewrite = true;
                             } else {
                                 drop(docs);
@@ -1908,6 +1949,7 @@ impl InvertedIndexBuilder {
                                     read_window_bytes = runtime_capped_plan.read_window_bytes;
                                     output_pipeline_bytes =
                                         runtime_capped_plan.output_pipeline_bytes;
+                                    serialize_token_and_doc_writes = true;
                                     reserved_full_rewrite = true;
                                 } else {
                                     drop(docs);
@@ -1939,7 +1981,6 @@ impl InvertedIndexBuilder {
                 // rewrites (`invert.lance`, `tokens.lance`, `docs.lance`) before
                 // writing any destination file so strict budgets cannot be
                 // bypassed by deleting a single document.
-                let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
                 let mut posting_upload_bound = 0usize;
                 let mut token_upload_bound = 0usize;
                 let mut doc_upload_bound = 0usize;
