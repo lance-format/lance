@@ -2044,6 +2044,118 @@ async fn test_merge_insert_with_params_stores_external_blob_outside_bases(
     );
 }
 
+/// Each fragment has a dictionary of 100 tags, and together they hold more than
+/// an `Int8` key addresses. A merge that joins rows of all of them must still
+/// write every tag back, whether it comes from the target or from the source.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_merge_insert_joins_more_dictionary_values_than_keys(
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(false, true)] enable_stable_row_ids: bool,
+    #[values(false, true)] source_has_tags: bool,
+) {
+    let tag_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", tag_type.clone(), true),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let rows = |ids: std::ops::Range<i64>, prefix: &str, value: i64| {
+        let tags = ids
+            .clone()
+            .map(|id| (id % 7 != 0).then(|| format!("{prefix}-{id}")))
+            .collect::<StringArray>();
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(ids.clone())),
+                arrow_cast::cast(&tags, &tag_type).unwrap(),
+                Arc::new(Int64Array::from_iter_values(ids.map(|_| value))),
+            ],
+        )
+        .unwrap()
+    };
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(rows(0..100, "old", 0))], schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for start in [100, 200] {
+        let batch = rows(start..start + 100, "old", 0);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Updates ids 50 to 299 and inserts 300 to 349.
+    let mut source = [50, 150, 250]
+        .into_iter()
+        .map(|start| rows(start..start + 100, "new", 1))
+        .collect::<Vec<_>>();
+    if !source_has_tags {
+        source = source
+            .into_iter()
+            .map(|batch| batch.project(&[0, 2]).unwrap())
+            .collect();
+    }
+    let (merged, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_batches(source)
+        .await
+        .unwrap();
+    assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (250, 50));
+
+    let mut actual = Vec::new();
+    let batches = merged
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    for batch in batches {
+        assert_eq!(batch["tag"].data_type(), &tag_type);
+        let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+        let tags = arrow_cast::cast(&batch["tag"], &DataType::Utf8).unwrap();
+        let values = batch["value"].as_primitive::<arrow_array::types::Int64Type>();
+        for (row, tag) in tags.as_string::<i32>().iter().enumerate() {
+            actual.push((ids.value(row), tag.map(str::to_string), values.value(row)));
+        }
+    }
+    actual.sort();
+
+    let expected = (0..350)
+        .map(|id| {
+            let prefix = match (id, source_has_tags) {
+                (0..50, _) | (50..300, false) => Some("old"),
+                (_, true) => Some("new"),
+                (_, false) => None,
+            };
+            let tag = prefix
+                .filter(|_| id % 7 != 0)
+                .map(|prefix| format!("{prefix}-{id}"));
+            (id, tag, i64::from(id >= 50))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
 /// The file options of `with_params` reach every path that writes new
 /// rows: with one row per file, three inserted rows make three fragments.
 #[rstest::rstest]
