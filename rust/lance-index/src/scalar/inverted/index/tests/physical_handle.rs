@@ -620,16 +620,13 @@ impl CacheBackend for SimulatedTieredBackend {
         if let Some(codec) = codec {
             let mut buf = Vec::new();
             if codec.serialize(&entry, &mut buf).is_ok() {
-                self.disk.lock().unwrap().insert(key.clone(), (buf, size));
+                self.disk.lock().unwrap().insert(*key, (buf, size));
             }
             self.ram_persistent
                 .insert(key, entry, size, Some(codec))
                 .await;
         } else {
-            self.ram_only
-                .lock()
-                .unwrap()
-                .insert(key.clone(), (entry, size));
+            self.ram_only.lock().unwrap().insert(*key, (entry, size));
         }
     }
 
@@ -1508,7 +1505,7 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
     );
     assert!(
         InvertedIndex::merge_segments(
-            &[snapshot.clone()],
+            std::slice::from_ref(&snapshot),
             empty_stream(),
             &dest_store,
             &[None],

@@ -4473,6 +4473,7 @@ struct LoadedLeaf {
     scorer: Arc<MemBM25Scorer>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum LoadedDocuments {
     Legacy(Arc<DocSet>),
     Modern {

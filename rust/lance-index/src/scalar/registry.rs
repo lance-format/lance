@@ -851,10 +851,11 @@ where
         .await
     {
         Ok(entry) => {
-            if unverified_store && is_fts_scalar_index(entry.index().as_ref()) {
-                if let Some(load) = take_scalar_index_load(&pending_load)? {
-                    return load.await;
-                }
+            if unverified_store
+                && is_fts_scalar_index(entry.index().as_ref())
+                && let Some(load) = take_scalar_index_load(&pending_load)?
+            {
+                return load.await;
             }
             entry
         }
