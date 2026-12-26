@@ -173,13 +173,6 @@ pub(crate) fn physical_store_identity(store: &dyn IndexStore) -> Option<Physical
     })
 }
 
-pub(crate) fn is_unverified_lance_store(store: &dyn IndexStore) -> bool {
-    store
-        .as_any()
-        .downcast_ref::<LanceIndexStore>()
-        .is_some_and(|s| s.storage.physical_store_id().is_none())
-}
-
 /// Lifetime-safe identity of an admitted index store's [`PayloadReadBudget`].
 /// Keeping a `Weak` guard prevents allocator ABA reuse of the `ArcInner`
 /// address without keeping the budget strongly alive.

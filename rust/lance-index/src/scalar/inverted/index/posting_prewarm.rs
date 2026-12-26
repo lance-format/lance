@@ -1121,12 +1121,6 @@ impl PostingListReader {
         Ok(chunk_count)
     }
 
-    /// Loop-invariant inputs shared by every chunk build: shares the pinned
-    /// `Arc<LoadedPostingMetadata>` directly without cloning `Vec`s.
-    pub(super) fn chunk_build_state(&self) -> ChunkBuildState {
-        self.chunk_build_state_with_metadata(self.loaded_v2_metadata())
-    }
-
     pub(super) fn chunk_build_state_with_metadata(
         &self,
         pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,

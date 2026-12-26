@@ -2793,7 +2793,7 @@ impl PartitionDocuments {
             scoring_ready: self
                 .cached_lengths()
                 .is_some_and(|lengths| lengths.scoring_ready()),
-            reverse_lookup_ready: self.has_cached_reverse_lookup(),
+            reverse_lookup_ready: self.pin_or_size_reverse_lookup().0.is_some(),
             ascending_addresses_ready: CachedRowAddressOrder::from_raw(
                 self.ordered_validation.load(AtomicOrdering::Acquire),
             ) != CachedRowAddressOrder::Unknown,
