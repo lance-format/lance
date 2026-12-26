@@ -2797,3 +2797,68 @@ fn wide_window_preserves_first_pair_offsets_across_blocks() {
         }
     }
 }
+
+// A lead block spans several middle blocks. The final follower leaves hits
+// in earlier blocks, the resident block and a partial tail. Give those rows
+// different frequencies so resolving against the wrong block changes scores.
+#[rstest]
+fn wide_late_frequencies_cross_full_blocks_and_tail(
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+    #[values(0, 11)] tail: usize,
+) {
+    let n = block_size * 7 + tail;
+    let docs = unit_length_docs(n);
+    let build = || {
+        [3u32, 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(term, stride)| {
+                let rows = (0..n as u32)
+                    .step_by(stride as usize)
+                    .map(|id| (id, 1 + (id + term as u32) % 7))
+                    .collect::<Vec<_>>();
+                wide_clause(term as u32, 1.0, &rows, block_size, n)
+            })
+            .collect::<Vec<_>>()
+    };
+    let forced =
+        assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &FtsSearchParams::default());
+    assert_eq!(forced.rows.len(), n.div_ceil(3));
+    assert!(forced.windows >= 3);
+}
+
+/// Only the first hit survives, although the middle cursor has reached its
+/// tail. Resolving that hit's frequency must not evict the tail's documents.
+#[rstest]
+fn late_frequency_lookup_preserves_the_last_probed_block(
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+) {
+    let boundary = block_size as u32;
+    let n = block_size * 3;
+    let docs = unit_length_docs(n);
+    // Force a PFor exception for the only survivor in the 256-entry block.
+    let mut middle = (0..=boundary).map(|id| (id, 3)).collect::<Vec<_>>();
+    middle[0].1 = 8193;
+    let last = (0..n as u32)
+        .filter(|&id| id != boundary)
+        .map(|id| (id, 1))
+        .collect::<Vec<_>>();
+    let build = || {
+        vec![
+            wide_clause(0, 1.0, &[(0, 1), (boundary, 1)], block_size, n),
+            wide_clause(1, 1.0, &middle, block_size, n),
+            wide_clause(2, 1.0, &last, block_size, n),
+        ]
+    };
+    let mut wand = Wand::new(Operator::And, build().into_iter(), &docs, UnitScorer)
+        .with_bulk_and_mode(BulkAndMode::On)
+        .with_bulk_and_wide(WideOverride::Always);
+    let hits = wand
+        .search(&FtsSearchParams::default(), &NoOpMetricsCollector)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].document, 0);
+    assert!(hits[0].freqs.contains(&(1, 8193)));
+    let state = wand.lead[1].compressed.as_mut().unwrap().get_mut();
+    assert_eq!(state.doc_ids, [boundary]);
+}

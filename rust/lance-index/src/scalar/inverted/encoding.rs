@@ -1298,6 +1298,21 @@ pub(super) fn decompress_posting_block_doc_ids(
     decompress_posting_block_doc_ids_direct(block, doc_ids, block_size)
 }
 
+/// Skip the document stream of a previously decoded full block. Its header
+/// stores the initial document followed by the bit width. Tails use a
+/// different encoding and must go through the normal tail decoder.
+pub(super) fn full_block_frequency_offset(block: &[u8], block_size: usize) -> usize {
+    let header = posting_block_score_prefix_len(block_size) + size_of::<u32>();
+    let bits = block[header];
+    header
+        + 1
+        + match block_size {
+            BitPacker4x::BLOCK_LEN => BitPacker4x::compressed_block_size(bits),
+            BitPacker8x::BLOCK_LEN => BitPacker8x::compressed_block_size(bits),
+            _ => unreachable!("validated posting block size should be supported"),
+        }
+}
+
 /// Decode the frequency stream of a full posting block directly into
 /// `frequencies` from the offset returned by [`decompress_posting_block_doc_ids_direct`].
 pub(super) fn decompress_posting_block_frequencies_direct(
@@ -1561,6 +1576,25 @@ mod tests {
     }
 
     #[test]
+    fn full_block_frequency_offset_handles_extreme_bit_widths() -> Result<()> {
+        for size in [BitPacker4x::BLOCK_LEN, BitPacker8x::BLOCK_LEN] {
+            for bits in [0, 1, 8, 16, 24, 31, 32] {
+                let mut block = vec![0; posting_block_score_prefix_len(size)];
+                let mut ids = vec![0; size];
+                ids[size - 1] = ((1u64 << bits) - 1) as u32;
+                encode_posting_block_payload(&ids, &vec![1; size], &mut block)?;
+                let mut decoded = Vec::new();
+                assert_eq!(
+                    full_block_frequency_offset(&block, size),
+                    decompress_posting_block_doc_ids_direct(&block, &mut decoded, size)
+                );
+                assert_eq!(decoded, ids);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_posting_doc_ids_and_frequencies_decode_independently() -> Result<()> {
         for block_size in [BitPacker4x::BLOCK_LEN, BitPacker8x::BLOCK_LEN] {
             let doc_ids = (0..block_size as u32)
@@ -1587,6 +1621,10 @@ mod tests {
                 block_size,
             );
             assert_eq!(decoded_doc_ids, doc_ids);
+            assert_eq!(
+                full_block_frequency_offset(block, block_size),
+                frequency_offset
+            );
             let mut decoded_frequencies = Vec::new();
             decompress_posting_block_frequencies(
                 block,

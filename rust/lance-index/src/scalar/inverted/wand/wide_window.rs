@@ -1064,7 +1064,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 continue;
             }
             let rep = reuse.map_or(p, |reuse| reuse.physical_rep(p));
-            let posting = &self.lead[rep];
+            let posting = &mut self.lead[rep];
             let PostingList::Compressed(ref list) = posting.list else {
                 unreachable!("bulk AND requires compressed postings");
             };
@@ -1076,11 +1076,21 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let packed = st.freq[p * cap + i];
                 let (block, _) = unpack_follower_index(packed, shift, mask);
                 debug_assert!(block < num_blocks);
-                // SAFETY: intersection has released its decoded-state borrows.
-                // Read this block's frequencies before decoding another block
-                // of the same iterator.
-                let state = unsafe { &*posting.ensure_compressed_block_ptr(list, block) };
-                let freqs = state.freqs.as_slice();
+                let state = posting
+                    .compressed
+                    .as_mut()
+                    .expect("compressed posting")
+                    .get_mut();
+                let freqs = if block < state.block_idx {
+                    // The scoring pass fills lens only after all TFs are resolved.
+                    state.read_earlier_frequencies(list, block, &mut st.lens);
+                    st.lens.as_slice()
+                } else {
+                    // SAFETY: intersection has released its decoded-state borrows.
+                    // Consume frequencies before the next block of this posting.
+                    let state = unsafe { &*posting.ensure_compressed_block_ptr(list, block) };
+                    state.freqs.as_slice()
+                };
                 while i < n {
                     let packed = st.freq[p * cap + i];
                     let (row_block, offset) = unpack_follower_index(packed, shift, mask);
