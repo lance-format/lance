@@ -86,6 +86,7 @@ use lance_core::{
     utils::tokio::get_num_compute_intensive_cpus,
 };
 use lance_datafusion::{
+    dictionary_keys::{narrow_dictionary_keys, widen_dictionary_keys},
     exec::{
         ExecutionAnalysis, ExecutionOutcome, LanceExecutionOptions, OneShotExec,
         analyze_plan_report_with_error, analyze_plan_with_context, new_session_context,
@@ -643,6 +644,17 @@ impl MergeInsertJob {
                 "indexed merge-insert target must have exactly one partition before sorting, got {target_partition_count}"
             )));
         }
+        // The sorts and the join gather rows of many batches, and those can have more
+        // dictionary values together than the keys of a column address.
+        let input_types = source_input
+            .schema()
+            .fields()
+            .iter()
+            .chain(target.schema().fields())
+            .map(|field| field.data_type().clone())
+            .collect::<Vec<_>>();
+        let source_input = widen_dictionary_keys(source_input);
+        let target = widen_dictionary_keys(target);
         let source_input = bound_sort_input(source_input, budget.batch_bytes);
         let target = bound_sort_input(target, budget.batch_bytes);
         // A sort spilled to several runs keeps a merge reservation until its output is read,
@@ -679,6 +691,17 @@ impl MergeInsertJob {
             sort_options,
             NullEquality::NullEqualsNothing,
         )?);
+        // The join returns the columns of the source, then those of the target.
+        let restored_schema = Schema::new(
+            joined
+                .schema()
+                .fields()
+                .iter()
+                .zip(input_types)
+                .map(|(field, data_type)| field.as_ref().clone().with_data_type(data_type))
+                .collect::<Vec<_>>(),
+        );
+        let joined = narrow_dictionary_keys(joined, &restored_schema)?;
         let joined = if let Some(source_ordinal_column) = source_ordinal_column {
             let output_schema = joined
                 .schema()

@@ -374,6 +374,131 @@ async fn test_indexed_merge_insert() {
     assert_eq!(ds.count_rows(None).await.unwrap(), 2048);
 }
 
+/// Every fragment and every source batch has a dictionary of its own, which together
+/// hold more tags than an `Int8` key addresses. The sorts and the join of an indexed
+/// merge gather rows of all of them.
+#[rstest::rstest]
+#[case::whole_rows(&[0, 1, 2], 1, None)]
+#[case::tag_only(&[0, 1], 1, None)]
+#[case::few_tags_per_fragment(&[0, 1], 5, None)]
+#[case::condition_on_tag(&[0, 2], 1, Some("target.tag != 'x'"))]
+#[tokio::test]
+async fn test_indexed_merge_insert_gathers_different_dictionaries(
+    #[case] source_columns: &[usize],
+    #[case] step: usize,
+    #[case] condition: Option<&str>,
+    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(false, true)] enable_stable_row_ids: bool,
+) {
+    const FRAGMENTS: i64 = 8;
+    let tag_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("tag", tag_type.clone(), true),
+        Field::new("value", DataType::Int64, true),
+    ]));
+    let tag = |id: i64, prefix: &str| (id % 7 != 0).then(|| format!("{prefix}-{id}"));
+    let rows = |fragment: i64, step: usize, prefix: &str, value: i64| {
+        let ids = (fragment * 100..(fragment + 1) * 100)
+            .step_by(step)
+            .collect::<Vec<_>>();
+        let tags = ids
+            .iter()
+            .map(|id| tag(*id, prefix))
+            .collect::<StringArray>();
+        let values = Int64Array::from(vec![value; ids.len()]);
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                arrow_cast::cast(&tags, &tag_type).unwrap(),
+                Arc::new(values),
+            ],
+        )
+        .unwrap()
+    };
+
+    let target = (0..FRAGMENTS)
+        .map(|fragment| Ok(rows(fragment, 1, "old", 0)))
+        .collect::<Vec<_>>();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(target, schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            enable_stable_row_ids,
+            max_rows_per_file: 100,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), FRAGMENTS as usize);
+    dataset
+        .create_index(
+            &["id"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let source = (0..FRAGMENTS)
+        .map(|fragment| {
+            rows(fragment, step, "new", 1)
+                .project(source_columns)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let when_matched = match condition {
+        Some(condition) => WhenMatched::update_if(&dataset, condition).unwrap(),
+        None => WhenMatched::UpdateAll,
+    };
+    let (merged, _) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(when_matched)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_batches(source)
+        .await
+        .unwrap();
+
+    let batches = merged
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    for batch in batches {
+        assert_eq!(batch["tag"].data_type(), &tag_type);
+        let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+        let tags = arrow_cast::cast(&batch["tag"], &DataType::Utf8).unwrap();
+        let values = batch["value"].as_primitive::<arrow_array::types::Int64Type>();
+        for (row, tag) in tags.as_string::<i32>().iter().enumerate() {
+            actual.push((ids.value(row), tag.map(str::to_string), values.value(row)));
+        }
+    }
+    actual.sort();
+
+    let expected = (0..FRAGMENTS * 100)
+        .map(|id| {
+            // The condition is null, and so not met, where the tag is.
+            let is_updated =
+                id % step as i64 == 0 && (condition.is_none() || tag(id, "old").is_some());
+            let supplies = |column: usize| is_updated && source_columns.contains(&column);
+            let prefix = if supplies(1) { "new" } else { "old" };
+            (id, tag(id, prefix), i64::from(supplies(2)))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
 /// Multi-column (composite key) merge_insert when one or more join
 /// columns have a scalar index.  Before this change the indexed path
 /// was hard-gated to single-column joins; composite-key merges fell

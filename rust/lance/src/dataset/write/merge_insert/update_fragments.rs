@@ -46,6 +46,7 @@ use lance_core::{
 use lance_datafusion::{
     chunker::chunk_stream,
     dataframe::BatchStreamGrouper,
+    dictionary_keys::{narrow_dictionary_keys, widen_dictionary_keys},
     exec::{LanceExecutionOptions, provider_to_stream},
     utils::{from_datafusion_stream, reader_to_stream},
 };
@@ -391,13 +392,17 @@ impl MergeInsertJob {
         let sorted_plan = sorted.create_physical_plan().await?;
         // Walk the physical plan and bound the input batches of every sort node:
         // small ones are joined, and oversized ones are cut (deep-copying slices).
+        // The sorts, and the merge of their partitions, can also gather more dictionary
+        // values into a batch than the keys of a column address, so they run with wider
+        // keys.
+        let sorted_schema = sorted_plan.schema();
         let capped_plan = sorted_plan
             .transform_down(|node| {
                 if node.downcast_ref::<SortExec>().is_some() {
                     let children = node.children();
                     let new_children: Vec<Arc<dyn ExecutionPlan>> = children
                         .into_iter()
-                        .map(|c| bound_sort_input(c.clone(), batch_bytes))
+                        .map(|c| bound_sort_input(widen_dictionary_keys(c.clone()), batch_bytes))
                         .collect();
                     let new_node = replace_children_if_necessary(node, new_children)?;
                     Ok(Transformed::yes(new_node))
@@ -406,6 +411,7 @@ impl MergeInsertJob {
                 }
             })?
             .data;
+        let capped_plan = narrow_dictionary_keys(capped_plan, &sorted_schema)?;
         let capped_stream = if analysis::scope(&session_ctx).is_some() {
             // The fragment session has its own budget-derived batch size. Preserve it.
             let mut options = spill_execution_options.clone();

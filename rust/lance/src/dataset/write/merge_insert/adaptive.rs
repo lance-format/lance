@@ -301,7 +301,8 @@ fn fixed_width_bits(data_type: &DataType) -> Option<u64> {
 /// its decoded rows stay within the merge's byte limit. Otherwise only their
 /// stored size is known, and a compressed value can decode to many times that,
 /// so a batch holds the rows of one fragment, or those of several up to
-/// `INDEXED_JOIN_BATCH_ROWS`.
+/// `INDEXED_JOIN_BATCH_ROWS`. That is also the limit where a dictionary column has
+/// 8-bit keys: they address at least that many values, one for each row.
 fn gather_batches(
     rows: SendableRecordBatchStream,
     fragment_column: &str,
@@ -312,9 +313,18 @@ fn gather_batches(
         .iter()
         .map(|field| fixed_width_bits(field.data_type()))
         .sum::<Option<u64>>();
+    let has_8_bit_keys = rows.schema().fields().iter().any(|field| {
+        matches!(field.data_type(), DataType::Dictionary(key, _)
+            if matches!(key.as_ref(), DataType::Int8 | DataType::UInt8))
+    });
     let (groups, max_rows) = if omitted_row_bits.is_some() {
         let groups = chunk_concat_stream(rows, INDEXED_JOIN_BATCH_ROWS);
-        (groups.boxed(), BATCH_SIZE_FALLBACK)
+        let max_rows = if has_8_bit_keys {
+            INDEXED_JOIN_BATCH_ROWS
+        } else {
+            BATCH_SIZE_FALLBACK
+        };
+        (groups.boxed(), max_rows)
     } else {
         let groups = BatchStreamGrouper::new(rows, fragment_column.into())
             .map_ok(|(_, batches)| stream::iter(batches.into_iter().map(Ok)))
