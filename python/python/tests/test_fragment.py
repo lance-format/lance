@@ -1762,6 +1762,32 @@ def _aligned_values(fragment, batch_size):
         )
 
 
+def test_joins_accept_large_strings(tmp_path):
+    """pandas 3 gives large_string columns, also for a table that stores string."""
+    table = pa.table({"key": ["a", "b", "c"], "value": ["1", "2", None]})
+    dataset = lance.write_dataset(table, tmp_path)
+    fragment = dataset.get_fragments()[0]
+
+    added = pa.table({"key": ["c", "a"], "tag": ["C", "A"]})
+    added = added.cast(pa.schema({"key": pa.large_string(), "tag": pa.large_string()}))
+    metadata, schema = fragment.merge(added, "key")
+    dataset.merge(added, "key")
+    assert dataset.to_table()["tag"].to_pylist() == ["A", None, "C"]
+    assert metadata.num_rows == 3 and schema.to_pyarrow() == dataset.schema
+
+    changed = pa.table({"key": ["c", "a"], "value": ["30", "10"]}).cast(
+        pa.schema({"key": pa.large_string(), "value": pa.large_string()})
+    )
+    metadata, fields = dataset.get_fragments()[0].update_columns(changed, left_on="key")
+    operation = LanceOperation.Update(
+        updated_fragments=[metadata], fields_modified=fields
+    )
+    dataset = lance.LanceDataset.commit(
+        dataset.uri, operation, read_version=dataset.version
+    )
+    assert dataset.to_table()["value"] == pa.chunked_array([["10", "2", "30"]])
+
+
 def test_fragment_update_columns_from_stream(tmp_path):
     data = pa.table(
         {

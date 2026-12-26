@@ -65,6 +65,7 @@ use lance_table::format::Fragment;
 use super::Dataset;
 use super::fragment::FileFragment;
 use super::hash_joiner::HashJoiner;
+use super::join_representation::to_table_representation;
 use super::schema_evolution::{cleanup_new_column_data_files, merge_introduces_required_field};
 use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
@@ -485,6 +486,18 @@ async fn merge_fragments_with_options(
     // `_rowid` or `_rowaddr`) so reserved metadata names cannot collide with internal join columns.
     write_schema.validate_writable()?;
 
+    let version = target
+        .dataset()
+        .manifest
+        .data_storage_format
+        .lance_file_format();
+    // A merge into a table without rows only changes the schema, so it reads no key.
+    let stream = if fragments.is_empty() {
+        stream
+    } else {
+        to_table_representation(stream, left_schema, left_on, right_on, version)
+    };
+    let right_schema = stream.schema();
     match prepare_rhs(stream, right_on, &options).await? {
         PreparedRhs::InMemory(batches, stats) => {
             let result = run_hash_merge(

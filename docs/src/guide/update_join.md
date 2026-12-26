@@ -210,7 +210,9 @@ The strategy changes execution characteristics, not the logical update operation
 - Rows with a matching RHS key receive the supplied replacement column values.
 - Rows without a match retain their existing values.
 - The RHS must contain the join column and at least one existing fragment column to update.
-- Left and right join-key types must match.
+- Left and right join-key types must match. String and binary columns can use another Arrow type for
+  the same values, such as `large_string` for `string`. Lance converts them to the stored type,
+  except to a dictionary in a file of the legacy format.
 - `right_on` is removed from the replacement payload, so it cannot be updated.
 - When `left_on` and `right_on` are different, a replacement column named `left_on` is allowed
   and updates the left join key.

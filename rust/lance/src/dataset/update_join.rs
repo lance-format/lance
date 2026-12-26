@@ -62,6 +62,7 @@ use roaring::RoaringBitmap;
 
 use super::fragment::{FileFragment, FragReadConfig, FragmentUpdateColumnsResult};
 use super::hash_joiner::HashJoiner;
+use super::join_representation::to_table_representation;
 use super::merge_join::accounting::{expanded_key_bytes, merged_output_row_bytes};
 use super::merge_join::spill::{
     build_stage6_runtime_env, maybe_trim_allocator_after_wide_chunk,
@@ -745,13 +746,20 @@ pub(super) async fn update_columns_with_options(
         )));
     }
 
-    let original_right_schema = right_reader.schema();
-    if original_right_schema.field_with_name(right_on).is_err() {
+    if right_reader.schema().field_with_name(right_on).is_err() {
         return Err(Error::invalid_input(format!(
             "Column {} does not exist in the right side fragment",
             right_on
         )));
     }
+    let version = fragment
+        .dataset()
+        .manifest
+        .data_storage_format
+        .lance_file_format();
+    let right_reader =
+        to_table_representation(right_reader, fragment.schema(), left_on, right_on, version);
+    let original_right_schema = right_reader.schema();
     let requested_write_schema = original_right_schema.as_ref().without_column(right_on);
     if requested_write_schema.fields().is_empty() {
         return Err(Error::invalid_input(format!(
