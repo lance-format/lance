@@ -1913,6 +1913,140 @@ async fn test_commit_index_merge_results_accepts_deferred_frag_reuse() {
     assert_eq!(batch.num_rows(), 5, "the merged index must answer queries");
 }
 
+/// A source keeps the old vectors of a fragment whose indexed column was
+/// rewritten in place, and a newer segment covers that fragment. The merged
+/// segment covers it too, so the merge must leave the old vectors out, also
+/// while the remap of a compaction is pending.
+#[rstest]
+#[case::fragment_that_never_moved(0..10)]
+#[case::compacted_fragment(38..40)]
+#[tokio::test]
+async fn test_index_merge_drops_rewritten_vectors_with_deferred_frag_reuse(
+    #[case] rewritten_ids: std::ops::Range<i32>,
+) {
+    use crate::dataset::{MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched};
+    use arrow_array::ArrayRef;
+
+    // The ids of all rows, nearest first.
+    async fn search(dataset: &Dataset, use_index: bool) -> Vec<i32> {
+        let query = Float32Array::from(vec![0.0f32; 8]);
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &query, 100)
+            .unwrap()
+            .use_index(use_index)
+            .project(&["id"])
+            .unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        batch["id"].as_primitive::<Int32Type>().values().to_vec()
+    }
+
+    // Four fragments of ten rows, and a column that the rewrite leaves alone.
+    let test_dir = TempStrDir::default();
+    let reader = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col("other", array::step::<Int32Type>())
+        .col("vector", array::rand_vec::<Float32Type>(8.into()))
+        .into_reader_rows(RowCount::from(40), BatchCount::from(1));
+    let mut dataset = Dataset::write(
+        reader,
+        test_dir.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            max_rows_per_group: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32; 8]), 8).unwrap(),
+    );
+    let ivf_params = IvfBuildParams::try_with_centroids(1, centroids).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf_params);
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Only the last fragment has enough deleted rows to be compacted.
+    dataset.delete("id >= 30 and id < 38").await.unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 10,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dataset.fragment_bitmap().as_ref(),
+        &RoaringBitmap::from_iter([0, 1, 2, 4])
+    );
+    let frag_reuse_index = dataset.load_index_by_name(FRAG_REUSE_INDEX_NAME).await;
+    assert!(frag_reuse_index.unwrap().is_some());
+
+    let num_values = rewritten_ids.len() * 8;
+    let vectors = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values((0..num_values).map(|value| 5.0 + value as f32)),
+        8,
+    )
+    .unwrap();
+    let ids = Int32Array::from_iter_values(rewritten_ids);
+    let source = RecordBatch::try_from_iter([
+        ("id", Arc::new(ids) as ArrayRef),
+        ("vector", Arc::new(vectors) as ArrayRef),
+    ])
+    .unwrap();
+    MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    dataset.checkout_latest().await.unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 2);
+
+    let expected = search(&dataset, false).await;
+    assert_eq!(expected.len(), 32);
+    assert_eq!(search(&dataset, true).await, expected);
+
+    let plan = dataset
+        .plan_index_segment_merge("vector_idx", 2, None)
+        .await
+        .unwrap();
+    let result = dataset.execute_index_merge_task(&plan, 0).await.unwrap();
+    dataset
+        .commit_index_merge_results(&plan, vec![result])
+        .await
+        .unwrap();
+
+    let segments = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(segments.len(), 1);
+    assert_eq!(
+        segments[0].fragment_bitmap.as_ref().unwrap(),
+        dataset.fragment_bitmap().as_ref()
+    );
+    assert_eq!(search(&dataset, true).await, expected);
+}
+
 /// An output whose durable files carry a different metric than its sources
 /// must not publish, even with empty reported details.
 ///
