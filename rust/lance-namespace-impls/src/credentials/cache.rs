@@ -510,6 +510,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_stale_entries_evicted_on_insert() {
+        const ROTATED_TOKENS: usize = 100;
+        let cached = CachingCredentialVendor::new(Box::new(MockVendor::new(3600 * 1000)));
+        for token_index in 0..ROTATED_TOKENS {
+            let identity = Identity {
+                api_key: None,
+                auth_token: Some(format!("token-{token_index}")),
+            };
+            cached
+                .vend_credentials("s3://bucket/table", Some(&identity))
+                .await
+                .unwrap();
+        }
+        assert_eq!(cached.cache_size().await, ROTATED_TOKENS);
+
+        // Age every entry past its TTL, as happens when per-user tokens rotate.
+        for entry in cached.cache.write().await.values_mut() {
+            entry.cached_until = Instant::now();
+        }
+
+        let fresh = Identity {
+            api_key: None,
+            auth_token: Some("token-fresh".to_string()),
+        };
+        cached
+            .vend_credentials("s3://bucket/table", Some(&fresh))
+            .await
+            .unwrap();
+        assert_eq!(cached.cache_size().await, 1);
+    }
+
+    #[tokio::test]
     async fn test_empty_identity_not_served_from_no_identity_entry() {
         let cached = CachingCredentialVendor::new(Box::new(MockVendor::new(3600 * 1000)));
         let empty = Identity {
