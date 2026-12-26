@@ -504,7 +504,8 @@ def _conform_to_inferred_schema(rows: list[dict[str, Any]], schema: pa.Schema):
     becomes ``inf`` in a float32 column. Compare every converted value with the
     row's own value, and fail if a field was dropped or a value changed.
     """
-    new = list(dict.fromkeys(k for row in rows for k in row if k not in schema.names))
+    field_names = set(schema.names)
+    new = list(dict.fromkeys(k for row in rows for k in row if k not in field_names))
     columns = []
     unfit = None
     for field in schema:
