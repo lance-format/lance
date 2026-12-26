@@ -1572,6 +1572,40 @@ def test_filter_on_type_old_pyarrow_cannot_write(tmp_path, values, value):
     assert ds.to_table(filter=pc.field("col") < value)["id"].to_pylist() == [1]
 
 
+@pytest.mark.skipif(
+    int(pa.__version__.split(".")[0]) >= 16,
+    reason="PyArrow 16 can write large_string to Substrait",
+)
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        # Lance orders NaN above every number.
+        pytest.param(pc.field("score") > pc.field("limit"), id="nan_field"),
+        pytest.param(pc.field("score") > 1.0, id="nan_literal"),
+        # Lance takes the second branch for a null condition.
+        pytest.param(pc.if_else(pc.field("tag") == "a", False, True), id="if_else"),
+        pytest.param(pc.field("score").isin([float("nan")]), id="isin"),
+    ],
+)
+def test_old_pyarrow_rejects_filter_with_other_result(tmp_path, predicate):
+    """A column that needs the retry must not let such a filter through."""
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "large": pa.array(["a", "b", "c"], pa.large_string()),
+            "score": [float("nan"), 2.0, None],
+            "limit": [1.0, 1.0, 1.0],
+            "tag": ["a", None, "b"],
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        ds.to_table(filter=predicate)
+    with pytest.raises(pa.ArrowNotImplementedError):
+        ds.delete(predicate)
+    assert ds.count_rows() == 3
+
+
 @pytest.mark.parametrize("literal_type", [pa.large_string(), pa.large_binary()])
 @pytest.mark.parametrize("column", ["id", "name", "large", "category"])
 def test_filter_rejects_null_large_literal(tmp_path, column, literal_type):

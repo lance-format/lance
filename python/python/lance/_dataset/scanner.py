@@ -429,7 +429,9 @@ def _normalize_orderings(
 _PYARROW_WRITES_ACERO_TYPES = int(pa.__version__.split(".")[0]) >= 16
 
 
-def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
+def _needs_substrait_placeholder(
+    t: pa.DataType, nested: bool = False, retry: bool = False
+) -> bool:
     """Return True if *t* contains a type that PyArrow's substrait serializer
     or Lance's substrait decoder cannot handle.
 
@@ -454,8 +456,8 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     Older PyArrow has no substrait conversion for these types, except for
     unsigned integers outside a list, struct or map. Nor has it one for
     timestamps, unless they are in microseconds without a time zone or in UTC.
-    ``_bind_for_old_pyarrow`` replaces some of these types first, but not inside
-    a list or map.
+    Outside a list, struct or map, these types only need a placeholder if *retry*
+    is True. Then the filter must pass the checks in ``_serialize_expression``.
     """
     if (
         pa.types.is_fixed_size_list(t)
@@ -467,31 +469,38 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
         return True
     if isinstance(t, pa.lib.BaseExtensionType):
         return True
-    if not _PYARROW_WRITES_ACERO_TYPES and (
-        (nested and pa.types.is_unsigned_integer(t))
-        or pa.types.is_large_string(t)
-        or pa.types.is_large_binary(t)
-        or pa.types.is_date64(t)
-        or pa.types.is_time32(t)
-        or pa.types.is_time64(t)
-        or pa.types.is_dictionary(t)
-        or (pa.types.is_timestamp(t) and (t.unit != "us" or t.tz not in (None, "UTC")))
-    ):
-        return True
+    if not _PYARROW_WRITES_ACERO_TYPES:
+        if (nested or retry) and (
+            pa.types.is_unsigned_integer(t)
+            or pa.types.is_large_string(t)
+            or pa.types.is_large_binary(t)
+            or pa.types.is_date64(t)
+            or pa.types.is_time32(t)
+            or pa.types.is_time64(t)
+        ):
+            return True
+        if retry and (
+            pa.types.is_dictionary(t)
+            or (
+                pa.types.is_timestamp(t)
+                and (t.unit != "us" or t.tz not in (None, "UTC"))
+            )
+        ):
+            return True
     if pa.types.is_dictionary(t):
-        return _needs_substrait_placeholder(t.value_type, nested)
+        return _needs_substrait_placeholder(t.value_type, nested, retry)
     if pa.types.is_struct(t):
         for i in range(t.num_fields):
             f = t.field(i)
             if f.metadata is not None:
                 return True
-            if _needs_substrait_placeholder(f.type, nested=True):
+            if _needs_substrait_placeholder(f.type, nested=True, retry=retry):
                 return True
     if pa.types.is_list(t):
-        return _needs_substrait_placeholder(t.value_type, nested=True)
+        return _needs_substrait_placeholder(t.value_type, nested=True, retry=retry)
     if pa.types.is_map(t):
         return any(
-            _needs_substrait_placeholder(child, nested=True)
+            _needs_substrait_placeholder(child, nested=True, retry=retry)
             for child in (t.key_type, t.item_type)
         )
     return False
@@ -730,7 +739,7 @@ def _substrait_bindable_field(
     placeholder is an empty struct with the name of the field, which only a null
     check accepts.
     """
-    if not _needs_substrait_placeholder(field.type, nested):
+    if not _needs_substrait_placeholder(field.type, nested, retry=named):
         return field
     if pa.types.is_struct(field.type):
         # Field metadata does not affect a filter, and Substrait rejects it.
@@ -741,7 +750,7 @@ def _substrait_bindable_field(
             for i in range(field.type.num_fields)
         ]
         struct_type = pa.struct(children)
-        if not _needs_substrait_placeholder(struct_type, nested):
+        if not _needs_substrait_placeholder(struct_type, nested, retry=named):
             return field.with_type(struct_type)
     if named:
         return pa.field(field.name, pa.struct([]))
@@ -751,6 +760,8 @@ def _substrait_bindable_field(
 def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
     """Return the schema that binds dictionaries as their values, and columns that
     need a placeholder as one that a null check accepts."""
+    if not _PYARROW_WRITES_ACERO_TYPES:
+        fields = [f.with_type(_bind_for_old_pyarrow(f.type)) for f in fields]
     return pa.schema(
         [
             _substrait_bindable_field(
@@ -774,10 +785,6 @@ def _serialize_expression(
     from pyarrow.substrait import serialize_expressions
 
     _reject_null_large_literal(expression)
-    if not _PYARROW_WRITES_ACERO_TYPES:
-        schema = pa.schema(
-            [field.with_type(_bind_for_old_pyarrow(field.type)) for field in schema]
-        )
     # Keep each field's position so Substrait references still resolve against
     # the stored schema when PyArrow cannot serialize an unrelated field's type.
     scalar_schema = pa.schema(
