@@ -214,6 +214,9 @@ pub(super) fn resolve_route(
     // partially indexed composite key and would under-match (e.g. a delete
     // silently no-ops), so those take the full path.
     let probes_index = may_probe_index(params)
+        // A source-only tombstone field has no counterpart in the index
+        // probe's target projection. The plan can evaluate it after the join.
+        && !(shape == SourceShape::KeysUsable && params.matched_delete_if.is_some())
         && !is_partial_delete_with_insert
         && !write_mode_needs_plan
         && params
@@ -713,7 +716,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Fields};
     use rstest::rstest;
 
-    use super::super::SourceDedupeBehavior;
+    use super::super::{MatchedDeleteCondition, SourceDedupeBehavior};
     use super::*;
 
     /// `key` and `key2` join, `a` is a plain column, `s` a struct.
@@ -757,6 +760,7 @@ mod tests {
         MergeInsertParams {
             on: vec!["key".to_string()],
             when_matched,
+            matched_delete_if: None,
             insert_not_matched,
             delete_not_matched_by_source,
             conflict_retries: 10,
@@ -1286,6 +1290,47 @@ mod tests {
             ConcreteFileVersion::V2_1,
         );
         assert_eq!(result.is_ok(), is_valid, "{result:?}");
+    }
+
+    fn conditional_delete() -> MergeInsertParams {
+        let mut params = params(WhenMatched::Delete, false, WhenNotMatchedBySource::Keep);
+        params.matched_delete_if = Some(Box::new(MatchedDeleteCondition::Sql(
+            "source.a > target.a".to_string(),
+        )));
+        params
+    }
+
+    #[rstest]
+    #[case::full(full_source(), SourceShape::Full)]
+    #[case::subset(source(&["key", "a"]), SourceShape::Subset { missing: vec!["key2".into(), "s".into()] })]
+    fn conditional_delete_uses_indexed_legacy_delete_only(
+        #[case] source: Schema,
+        #[case] shape: SourceShape,
+    ) {
+        let route = resolve(&conditional_delete(), &source, &target_schema(), &["key"]).unwrap();
+        assert_eq!(
+            route,
+            MergeRoute {
+                shape,
+                engine: legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DeleteOnly),
+            }
+        );
+    }
+
+    #[test]
+    fn conditional_delete_with_source_only_columns_uses_plan() {
+        let source = Schema::new(vec![
+            Field::new("key", DataType::UInt32, false),
+            Field::new("incoming_version", DataType::Int64, true),
+        ]);
+        let route = resolve(&conditional_delete(), &source, &target_schema(), &["key"]).unwrap();
+        assert_eq!(
+            route,
+            MergeRoute {
+                shape: SourceShape::KeysUsable,
+                engine: plan(JoinType::Inner, MergeInsertWriteStrategy::DeleteOnly),
+            }
+        );
     }
 
     #[rstest]
