@@ -1907,12 +1907,12 @@ impl InvertedIndexBuilder {
                 let mut reserved_full_rewrite = true;
                 let reserve_bytes = if needed_bytes > available_budget_bytes {
                     if strict_memory_limit {
-                        if doc_check_bytes > available_budget_bytes {
+                        if doc_check_bytes > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
                                 "FTS remap partition {part_id} requires {needed_bytes} bytes \
                                  (doc_check={doc_check_bytes}, docs={doc_resident_bytes}, \
                                  writer_retained={writer_retained_bytes}), \
-                                 exceeding strict memory budget of {available_budget_bytes} bytes"
+                                 exceeding strict memory budget of {exclusive_available_budget_bytes} bytes"
                             )));
                         }
                         if !exclusive_mode && doc_check_bytes > partition_pool_bytes {
@@ -2058,11 +2058,11 @@ impl InvertedIndexBuilder {
                                             .max()
                                             .unwrap_or(0)
                                             .saturating_add(scratch_overhead_bytes);
-                                        if sequential_copy_peak > available_budget_bytes {
+                                        if sequential_copy_peak > exclusive_available_budget_bytes {
                                             return Err(Error::backpressure(format!(
                                                 "FTS remap partition {part_id} streaming file copy \
                                                  requires ~{sequential_copy_peak} bytes, exceeding \
-                                                 strict memory budget of {available_budget_bytes} \
+                                                 strict memory budget of {exclusive_available_budget_bytes} \
                                                  bytes"
                                             )));
                                         }
@@ -2190,14 +2190,14 @@ impl InvertedIndexBuilder {
                                             .saturating_add(scratch_overhead_bytes);
                                         let combined_phase_peak =
                                             doc_rewrite_with_upload_bytes.max(sequential_copy_peak);
-                                        if combined_phase_peak > available_budget_bytes {
+                                        if combined_phase_peak > exclusive_available_budget_bytes {
                                             return Err(Error::backpressure(format!(
                                                 "FTS remap partition {part_id} copy+doc-rewrite \
                                                  requires {combined_phase_peak} bytes \
                                                  (doc_rewrite={doc_rewrite_with_upload_bytes}, \
                                                  doc_upload={doc_upload_bound}, \
                                                  copy_peak={sequential_copy_peak}), exceeding \
-                                                 strict memory budget of {available_budget_bytes} \
+                                                 strict memory budget of {exclusive_available_budget_bytes} \
                                                  bytes"
                                             )));
                                         }
@@ -2284,11 +2284,11 @@ impl InvertedIndexBuilder {
                 // without reading invert.lance or tokens.lance.
                 if docs.is_empty() {
                     if !reserved_full_rewrite {
-                        if doc_rewrite_bytes > available_budget_bytes {
+                        if doc_rewrite_bytes > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
                                 "FTS remap partition {part_id} empty-partition write requires \
                                  {doc_rewrite_bytes} bytes, exceeding strict memory budget \
-                                 of {available_budget_bytes} bytes"
+                                 of {exclusive_available_budget_bytes} bytes"
                             )));
                         }
                         if !exclusive_mode && doc_rewrite_bytes > reserve_bytes {
@@ -2521,7 +2521,7 @@ impl InvertedIndexBuilder {
                             available_budget_bytes,
                             partition_pool_bytes,
                         });
-                        if refined_plan.needed_bytes <= available_budget_bytes {
+                        if refined_plan.needed_bytes <= exclusive_available_budget_bytes {
                             if exclusive_mode {
                                 target_chunk_bytes = refined_plan.target_chunk_bytes;
                                 posting_batch_bytes = refined_plan.posting_batch_bytes;
@@ -2543,10 +2543,13 @@ impl InvertedIndexBuilder {
                     if !reserved_full_rewrite {
                         drop(docs);
                         drop(_budget_permit);
+                        if !exclusive_mode && needed_bytes <= exclusive_available_budget_bytes {
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
                         return Err(Error::backpressure(format!(
                             "FTS remap partition {part_id} requires {needed_bytes} bytes \
                              (docs={doc_resident_bytes}, writer_retained={writer_retained_bytes}), \
-                             exceeding strict memory budget of {available_budget_bytes} bytes"
+                             exceeding strict memory budget of {exclusive_available_budget_bytes} bytes"
                         )));
                     }
                 }
@@ -2703,7 +2706,7 @@ impl InvertedIndexBuilder {
                         } else {
                             upload_plan.needed_bytes.max(stage2_with_upload)
                         };
-                        if upload_needed_bytes > available_budget_bytes {
+                        if upload_needed_bytes > exclusive_available_budget_bytes {
                             drop(docs);
                             drop(_budget_permit);
                             return Err(Error::backpressure(format!(
@@ -2711,7 +2714,7 @@ impl InvertedIndexBuilder {
                                  (posting_upload={posting_upload_bound}, \
                                  token_upload={token_upload_bound}, \
                                  doc_upload={doc_upload_bound}), exceeding strict memory \
-                                 budget of {available_budget_bytes} bytes"
+                                 budget of {exclusive_available_budget_bytes} bytes"
                             )));
                         }
                         if !exclusive_mode && upload_needed_bytes > reserve_bytes {
@@ -2860,12 +2863,12 @@ impl InvertedIndexBuilder {
                             .saturating_add(removed_tokens_bytes)
                             .saturating_add(actual_token_phase)
                             .saturating_add(scratch_overhead_bytes);
-                        if token_stage_peak > available_budget_bytes {
+                        if token_stage_peak > exclusive_available_budget_bytes {
                             return Err(Error::backpressure(format!(
                                 "FTS remap partition {part_id} token rewrite requires \
                                  {token_stage_peak} bytes (tokens={}, remapped_batch={}, \
                                  upload={token_upload_bound}), exceeding strict memory budget of \
-                                 {available_budget_bytes} bytes",
+                                 {exclusive_available_budget_bytes} bytes",
                                 tokens_arc.deep_size_of(),
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
                             )));

@@ -477,7 +477,7 @@ impl DocSet {
 
     pub(crate) fn shrink_to_fit(&mut self) {
         self.row_ids.shrink_to_fit();
-        self.num_tokens.shrink_to_fit();
+        self.num_tokens.as_mut_vec().shrink_to_fit();
         for col in &mut self.doc_indices {
             col.shrink_to_fit();
         }
