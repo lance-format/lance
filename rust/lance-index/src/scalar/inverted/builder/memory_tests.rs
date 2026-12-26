@@ -5991,8 +5991,9 @@ async fn test_constant_part_cloud_covering_expansion_remap_succeeds() -> Result<
 
     // Open source doc file so metadata is populated, then confirm same-version
     // carried variable-width covering rewrite preserves the uncompressed
-    // `framed_meta` multipart bound (~10 MiB for 6.3 MiB expanded output)
-    // instead of shrinking to the ~192 KiB compressed source size.
+    // `framed_meta` multipart bound (>= 2 parts when expanded > 1 part, or at
+    // least `initial_upload_size()` when a single part is >= 6.3 MiB) instead
+    // of shrinking to the ~192 KiB compressed source size.
     let src_doc_reader = src_store.open_index_file(&doc_file_path(0)).await?;
     let src_doc_compressed = src_doc_reader.file_size_bytes().unwrap_or(0);
     assert!(src_doc_compressed < (1 << 20));
@@ -6004,9 +6005,16 @@ async fn test_constant_part_cloud_covering_expansion_remap_succeeds() -> Result<
         Some(src_doc_compressed),
         false,
     );
+    let initial_part = lance_io::object_writer::initial_upload_size();
+    let expanded_min_bytes = 32 * 192 * 1024;
+    let min_expected_doc_bound = if expanded_min_bytes > initial_part {
+        initial_part.saturating_mul(2)
+    } else {
+        expanded_min_bytes
+    };
     assert!(
-        doc_rewrite_bound >= (10 << 20),
-        "constant-part cloud store must not tighten rewrite bound to compressed size ({src_doc_compressed}); got {doc_rewrite_bound}"
+        doc_rewrite_bound >= min_expected_doc_bound,
+        "constant-part cloud store must not tighten rewrite bound to compressed size ({src_doc_compressed}); expected >= {min_expected_doc_bound}, got {doc_rewrite_bound}"
     );
     drop(src_doc_reader);
 
@@ -6147,4 +6155,156 @@ fn test_constrained_cgroup_local_remap_serializes_stage2_before_backpressure() {
         "parallel Stage 2 should stay enabled when budget has headroom"
     );
     assert!(ample_plan.needed_bytes <= ample_budget);
+}
+
+/// R52 regression test: growing-part cloud rewrites whose compressed V2.2
+/// `ConstantLayout` posting file (~140 KiB) expands across multiple pages
+/// (~1.86+ MiB single-PUT staging) under a tight 14 MiB explicit budget must
+/// replan Stage 1 (shrinking `read_window_bytes` and `output_pipeline_bytes`)
+/// to reclaim upload headroom and succeed instead of returning `Backpressure`.
+#[tokio::test]
+async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_14mib() -> Result<()>
+{
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::storage::providers::BackendConfig;
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+
+    #[derive(Debug)]
+    struct GrowingCloudMemoryProvider;
+
+    #[async_trait]
+    impl StorageProvider for GrowingCloudMemoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: url::Url,
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
+            let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+            config.scheme = "s3".to_string();
+            config.is_local = false;
+            config.is_remote = true;
+            config.io_parallelism = 64;
+            config.use_constant_size_upload_parts = false;
+            Ok(config)
+        }
+    }
+
+    let registry = Arc::new(StorageRegistry::default());
+    registry.insert("s3", Arc::new(GrowingCloudMemoryProvider));
+    let (cloud_storage, _) = Storage::from_uri_and_params(
+        registry,
+        "s3://r52-stage1-upload-replan/",
+        &StorageParams::default(),
+    )
+    .await?;
+    assert!(cloud_storage.is_cloud());
+    assert!(!cloud_storage.use_constant_size_upload_parts);
+
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage.clone(),
+        lance_io::storage::Path::from("r52_const_pos_src"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let dest_store = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage,
+        lance_io::storage::Path::from("r52_const_pos_dest"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+
+    // 48-term constant positional V2.2 fixture (~140 KiB on disk via
+    // ConstantLayout, expanding to ~1.86+ MiB across smaller pages during
+    // tight-budget streaming rewrite).
+    let mut inner = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        true,
+        TokenSetFormat::Fst,
+        InvertedListFormatVersion::V2,
+        128,
+    );
+    let num_docs = 512u32;
+    for d in 0..num_docs {
+        inner
+            .docs
+            .append(u64::from(RowAddress::new_from_parts(0, d)), 128);
+    }
+    let shared_positions: Vec<u32> = (0..128u32).map(|p| p * 80_000 + (p * 37) % 1_009).collect();
+    for t in 0..48u32 {
+        inner.tokens.get_or_add(&format!("term{t:03}"));
+        let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            true,
+            InvertedListFormatVersion::V2.posting_tail_codec(),
+            128,
+        );
+        for d in 0..num_docs {
+            pb.add(
+                d,
+                PositionRecorder::Position(shared_positions.clone().into()),
+            );
+        }
+        inner.posting_lists.push(pb);
+    }
+    inner.write(src_store.as_ref()).await?;
+
+    let src_posting_size = src_store
+        .list_files_with_sizes()
+        .await?
+        .into_iter()
+        .find(|f| f.path == posting_file_path(0))
+        .expect("source posting file")
+        .size_bytes;
+    assert!(
+        src_posting_size < (1 << 20),
+        "V2.2 fixture should compress via ConstantLayout below 1 MiB, got {src_posting_size}"
+    );
+
+    let mut mapping: HashMap<u64, Option<u64>> = (0..num_docs)
+        .map(|d| {
+            let old = u64::from(RowAddress::new_from_parts(0, d));
+            let new = u64::from(RowAddress::new_from_parts(4, d));
+            (old, Some(new))
+        })
+        .collect();
+    mapping.insert(u64::from(RowAddress::new_from_parts(0, 0)), None);
+    let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(14)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper
+        .remap_with((&partial_map).into(), src_store, dest_store.as_ref(), &[])
+        .await?;
+
+    let dest_posting_size = dest_store
+        .list_files_with_sizes()
+        .await?
+        .into_iter()
+        .find(|f| f.path == posting_file_path(0))
+        .expect("remapped posting file")
+        .size_bytes;
+    assert!(
+        dest_posting_size > src_posting_size.saturating_mul(4),
+        "remapped posting file ({dest_posting_size}) should expand past compressed ConstantLayout source ({src_posting_size})"
+    );
+
+    let remapped = InvertedIndex::load(dest_store, None, &LanceCache::no_cache()).await?;
+    let hits = run_fts_query(&remapped, &["term000"], Operator::Or, false).await;
+    assert_eq!(hits.len(), (num_docs - 1) as usize);
+    assert!(
+        hits.iter()
+            .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 4)
+    );
+
+    Ok(())
 }

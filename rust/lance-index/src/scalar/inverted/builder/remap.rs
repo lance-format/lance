@@ -2332,15 +2332,16 @@ impl InvertedIndexBuilder {
                     let stage1_growing_cloud = strict_memory_limit
                         && exclusive_mode
                         && index_file_write_uses_growing_cloud_parts(write_store);
-                    let stage1_non_upload_base = doc_resident_bytes
+                    let stage1_fixed_base = doc_resident_bytes
                         .saturating_add(removed_docs_bytes)
                         .saturating_add(removed_tokens_bytes)
-                        .saturating_add(read_window_bytes)
-                        .saturating_add(output_pipeline_bytes)
                         .saturating_add(writer_retained_bytes)
                         .saturating_add(posting_reader_validation_peak_bytes)
                         .saturating_add(scratch_overhead_bytes);
-                    let max_stage1_upload_cap = if strict_memory_limit && exclusive_mode {
+                    let stage1_non_upload_base = stage1_fixed_base
+                        .saturating_add(read_window_bytes)
+                        .saturating_add(output_pipeline_bytes);
+                    let mut max_stage1_upload_cap = if strict_memory_limit && exclusive_mode {
                         exclusive_runtime_upload_cap(
                             write_store,
                             posting_upload_bound,
@@ -2349,6 +2350,16 @@ impl InvertedIndexBuilder {
                         .unwrap_or(posting_upload_bound)
                     } else {
                         posting_upload_bound
+                    };
+                    let max_reclaimable_stage1_upload_cap = if stage1_growing_cloud {
+                        exclusive_runtime_upload_cap(
+                            write_store,
+                            posting_upload_bound,
+                            exclusive_available_budget_bytes.saturating_sub(stage1_fixed_base),
+                        )
+                        .unwrap_or(max_stage1_upload_cap)
+                    } else {
+                        max_stage1_upload_cap
                     };
                     let mut effective_posting_upload_cap =
                         if stage1_growing_cloud && posting_upload_bound > max_stage1_upload_cap {
@@ -2423,6 +2434,78 @@ impl InvertedIndexBuilder {
                                 ) {
                                     effective_posting_upload_cap = next_cap;
                                     continue;
+                                }
+                                // Reclaim Stage 1 read-window and output-pipeline
+                                // buffers by replanning against the next higher
+                                // upload tier before rejecting with Backpressure.
+                                if let Some(candidate_cap) = next_growing_cloud_upload_cap(
+                                    write_store,
+                                    effective_posting_upload_cap,
+                                    max_reclaimable_stage1_upload_cap,
+                                ) {
+                                    let replan = plan_stream_remap_knobs(&StreamRemapKnobInputs {
+                                        can_stream,
+                                        exclusive_mode: true,
+                                        max_concurrency,
+                                        posting_rows,
+                                        known_posting_file_bytes,
+                                        stored_bytes,
+                                        doc_load_peak_bytes,
+                                        doc_resident_bytes,
+                                        removed_docs_bytes,
+                                        removed_tokens_bytes,
+                                        writer_retained_bytes: writer_retained_bytes
+                                            .saturating_add(posting_reader_validation_peak_bytes)
+                                            .saturating_add(candidate_cap),
+                                        post_stream_phase_bytes: 0,
+                                        covering_bytes: 0,
+                                        scratch_overhead_bytes,
+                                        base_chunk_bytes: cur_target_chunk_bytes,
+                                        base_posting_batch_bytes: posting_batch_bytes,
+                                        base_write_queue_size: write_queue_size,
+                                        base_posting_batch_rows: posting_batch_rows,
+                                        available_budget_bytes: exclusive_available_budget_bytes,
+                                        partition_pool_bytes,
+                                    });
+                                    let replan_non_upload = stage1_fixed_base
+                                        .saturating_add(replan.read_window_bytes)
+                                        .saturating_add(replan.output_pipeline_bytes);
+                                    let replan_max_upload_cap = exclusive_runtime_upload_cap(
+                                        write_store,
+                                        posting_upload_bound,
+                                        exclusive_available_budget_bytes
+                                            .saturating_sub(replan_non_upload),
+                                    )
+                                    .unwrap_or(0);
+                                    let chosen_cap = if replan_non_upload
+                                        .saturating_add(candidate_cap)
+                                        <= exclusive_available_budget_bytes
+                                        && candidate_cap <= replan_max_upload_cap
+                                    {
+                                        Some(candidate_cap)
+                                    } else {
+                                        next_growing_cloud_upload_cap(
+                                            write_store,
+                                            effective_posting_upload_cap,
+                                            replan_max_upload_cap,
+                                        )
+                                    };
+                                    if let Some(next_cap) = chosen_cap
+                                        && replan_non_upload.saturating_add(next_cap)
+                                            <= exclusive_available_budget_bytes
+                                    {
+                                        cur_target_chunk_bytes =
+                                            replan.target_chunk_bytes.min(cur_target_chunk_bytes);
+                                        cur_max_chunk_tokens =
+                                            replan.max_chunk_tokens.min(cur_max_chunk_tokens);
+                                        posting_batch_bytes = replan.posting_batch_bytes;
+                                        posting_batch_rows = replan.posting_batch_rows;
+                                        write_queue_size = replan.write_queue_size;
+                                        output_pipeline_bytes = replan.output_pipeline_bytes;
+                                        max_stage1_upload_cap = replan_max_upload_cap;
+                                        effective_posting_upload_cap = next_cap;
+                                        continue;
+                                    }
                                 }
                                 return Err(err);
                             }
