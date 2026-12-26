@@ -250,6 +250,10 @@ pub use self::BLOB_V2_LOGICAL_FIELDS as BLOB_V2_USER_FIELDS;
 #[deprecated(note = "use BLOB_V2_LOGICAL_TYPE")]
 pub use self::BLOB_V2_LOGICAL_TYPE as BLOB_V2_USER_TYPE;
 
+/// Immutable field metadata. With value `key-v1`, FTS resolves Utf8 keys
+/// against an external document snapshot instead of tokenizing the keys.
+pub const FTS_SOURCE_KEY: &str = "lance:fts_source";
+
 pub const BLOB_LOGICAL_TYPE: &str = "blob";
 
 /// LogicalType is a string presentation of arrow type.

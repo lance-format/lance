@@ -473,6 +473,12 @@ impl FlatMatchFilterExec {
                     "MatchQuery document granularity was not resolved".to_string(),
                 )
             })?;
+        let target = resolve_fts_field(dataset.schema(), &column, document_granularity)?;
+        if dataset.is_external_fts_field(target.final_field_id) {
+            return Err(DataFusionError::NotImplemented(
+                "external FTS does not support a post-filter; use a prefilter".into(),
+            ));
+        }
         let mut tokenizer = match preset_segments {
             Some(segments) => {
                 Self::load_tokenizer_from_preset_segments(
@@ -1157,7 +1163,11 @@ impl ExecutionPlan for FlatMatchQueryExec {
         let unindexed_input = self
             .unindexed_input
             .execute(partition, context.clone())
-            .and_then(|stream| document_input(stream, &document_column).map_err(Into::into));
+            .and_then(|stream| {
+                let target = resolve_fts_field(ds.schema(), &column, document_granularity)?;
+                let stream = ds.fts_documents(target.final_field_id, stream, &document_column)?;
+                document_input(stream, &document_column).map_err(Into::into)
+            });
         let unindexed_input = match unindexed_input {
             Ok(input) => input,
             Err(error) => {

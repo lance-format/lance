@@ -652,6 +652,8 @@ pub(crate) async fn load_fts_training_data(
     .await?;
     if resolved.has_lists() {
         inverted::transform_fts_document_stream(stream, resolved.clone())
+    } else if train {
+        dataset.fts_documents(resolved.final_field_id, stream, VALUE_COLUMN_NAME)
     } else {
         Ok(stream)
     }

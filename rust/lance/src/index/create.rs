@@ -557,6 +557,14 @@ fn execute_segment<'a>(
             Some(params) => crate::index::fts_covering::resolve(dataset, &params.covering_columns)?,
             None => vec![],
         };
+        if options.preprocessed_data.is_some()
+            && target.inverted_params.is_some()
+            && dataset.is_external_fts_field(target.field_id)
+        {
+            return Err(Error::invalid_input(
+                "external FTS requires a snapshot scan, not preprocessed rows",
+            ));
+        }
         let created_index = match (options.index_type, options.params.index_name()) {
             (
                 IndexType::Bitmap

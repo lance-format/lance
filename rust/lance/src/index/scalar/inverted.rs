@@ -673,6 +673,15 @@ pub(crate) fn resolve_fts_field(
         &mut canonical_names,
         &mut final_field_id,
     )?;
+    if let Some(source) = schema
+        .field_by_id(final_field_id)
+        .and_then(|field| field.metadata.get(lance_core::datatypes::FTS_SOURCE_KEY))
+        && (source != "key-v1" || !remaining_names.is_empty() || root.data_type() != DataType::Utf8)
+    {
+        return Err(Error::invalid_input(format!(
+            "unsupported FTS source '{source}' for '{path}': expected key-v1 on a top-level Utf8 field"
+        )));
+    }
     let list_depth = traversal.list_depth();
     if document_granularity.is_list_element() && list_depth == 0 {
         return Err(Error::invalid_input(format!(

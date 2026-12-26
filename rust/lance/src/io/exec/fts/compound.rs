@@ -923,8 +923,12 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .with_phrase_slop(None);
 
             let residual_context = context.clone();
+            let residual_dataset = dataset.clone();
+            let residual_column = column.clone();
             let residual_indexing = async move {
                 let residual_input = residual_input.execute(partition, residual_context)?;
+                let residual_input =
+                    residual_dataset.fts_documents(field_id, residual_input, &residual_column)?;
                 index_query_local_residual(residual_input, residual_seed, allowed_terms).await
             };
             let scorer_build = async {

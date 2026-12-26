@@ -1395,7 +1395,17 @@ impl Scanner {
                 .resolve_fts_query_document_granularity(resolved.query)
                 .await?;
         }
-        self.fts_document_granularity(&resolved.query)?;
+        let granularity = self.fts_document_granularity(&resolved.query)?;
+        if self.fast_search {
+            for column in resolved.columns() {
+                let field = resolve_fts_field(self.dataset.schema(), &column, granularity)?;
+                if self.dataset.is_external_fts_field(field.final_field_id) {
+                    return Err(Error::invalid_input(
+                        "fast_search can omit uncovered external FTS rows; disable fast_search",
+                    ));
+                }
+            }
+        }
         Ok(resolved)
     }
 

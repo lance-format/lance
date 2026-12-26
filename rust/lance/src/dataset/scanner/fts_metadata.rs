@@ -30,7 +30,7 @@ use crate::dataset::index::IndexReadSchedulers;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::loading::load_all_indices;
 use crate::index::scalar::inverted::{
-    load_fts_tokenizer_params, load_segment_details, load_segment_params,
+    load_fts_tokenizer_params, load_segment_details, load_segment_params, resolve_fts_field,
 };
 use crate::index::scalar::open_scalar_index_for_pruning;
 use crate::io::exec::fts::default_text_tokenizer;
@@ -437,7 +437,11 @@ impl Scanner {
         );
         scope.project(&[column])?;
         let plan = scope.create_plan().await?;
-        let mut stream = execute_plan_with_context(plan, scope.execution_options(), context)?;
+        let stream = execute_plan_with_context(plan, scope.execution_options(), context)?;
+        let field = resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+        let mut stream = self
+            .dataset
+            .fts_documents(field.final_field_id, stream, column)?;
         // A fully prefetched stream can remain ready across many batches. Give
         // other queries and cancellation a turn between documents in that case.
         let mut text_bytes = 0usize;
