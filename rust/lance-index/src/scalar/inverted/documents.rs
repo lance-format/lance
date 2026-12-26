@@ -322,7 +322,24 @@ impl DocLengths {
         )
     }
 
-    fn scoring_ready(&self) -> bool {
+    #[cfg(test)]
+    pub(super) fn try_new_for_test(
+        lengths: ScalarBuffer<u32>,
+        expected_docs: usize,
+        persisted_total_tokens: Option<u64>,
+        quantized_scoring: bool,
+        path: &str,
+    ) -> Result<Self> {
+        Self::try_new(
+            lengths,
+            expected_docs,
+            persisted_total_tokens,
+            quantized_scoring,
+            path,
+        )
+    }
+
+    pub(super) fn scoring_ready(&self) -> bool {
         !self.quantized_scoring || self.norms.get().is_some()
     }
 
@@ -1493,7 +1510,7 @@ impl ResidentAddressProjection {
     /// cannot tell from an exhausted cursor. A remapper is attached whenever the
     /// dataset carries a fragment reuse index, even when it retains every
     /// document, so liveness has to be decided on cardinality.
-    fn dense_and_strictly_ascending(&self) -> bool {
+    pub(super) fn dense_and_strictly_ascending(&self) -> bool {
         // A cached invalid verdict already decides the answer. Asking for the
         // ordered view would rebuild its diagnostics by rescanning the documents
         // up to the first violation, only to discard them.

@@ -352,6 +352,16 @@ impl InvertedIndex {
     }
 
     #[cfg(test)]
+    pub(super) fn physical_key_ref(&self) -> Option<&FtsPhysicalIndexCacheKey> {
+        self.physical_key.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn payload_cache_ref(&self) -> &WeakLanceCache {
+        &self.payload_cache
+    }
+
+    #[cfg(test)]
     pub(in crate::scalar::inverted) fn physical_handle_weak(
         &self,
     ) -> Option<Weak<PhysicalInvertedIndex>> {
@@ -1645,14 +1655,19 @@ impl InvertedIndex {
         phys_cache: &LanceCache,
         results_are_row_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
-        metadata_open_failed: &AtomicBool,
-        legacy_posting_detected: &AtomicBool,
+        metadata_open_error: &std::sync::Mutex<Option<Error>>,
     ) -> Result<PhysicalInvertedIndex> {
+        const PHYSICAL_METADATA_OPEN_FAILED_SENTINEL: &str =
+            "__lance_internal_fts_physical_metadata_open_failed__";
+        const PHYSICAL_LEGACY_POSTING_SENTINEL: &str =
+            "__lance_internal_fts_physical_legacy_posting__";
+
         let reader = match store.open_index_file(METADATA_FILE).await {
             Ok(reader) => reader,
             Err(err) => {
-                metadata_open_failed.store(true, Ordering::Release);
-                return Err(err);
+                let msg = format!("{PHYSICAL_METADATA_OPEN_FAILED_SENTINEL}: {err}");
+                *metadata_open_error.lock().unwrap() = Some(err);
+                return Err(Error::internal(msg));
             }
         };
         let IndexOpenSettings {
@@ -1684,10 +1699,7 @@ impl InvertedIndex {
                 let Some(v2) =
                     PostingListReader::parse_v2_file_descriptor(posting_reader.as_ref())?
                 else {
-                    legacy_posting_detected.store(true, Ordering::Release);
-                    return Err(Error::not_supported(
-                        "legacy non-V2 posting layout is not cached in PhysicalInvertedIndex",
-                    ));
+                    return Err(Error::not_supported(PHYSICAL_LEGACY_POSTING_SENTINEL));
                 };
                 let docs_meta =
                     PartitionDocuments::parse_file_metadata(docs_reader.as_ref(), &docs_path)?;
@@ -1972,8 +1984,12 @@ impl InvertedIndex {
                 .await;
             }
 
-            let metadata_open_failed = AtomicBool::new(false);
-            let legacy_posting_detected = AtomicBool::new(false);
+            const PHYSICAL_METADATA_OPEN_FAILED_SENTINEL: &str =
+                "__lance_internal_fts_physical_metadata_open_failed__";
+            const PHYSICAL_LEGACY_POSTING_SENTINEL: &str =
+                "__lance_internal_fts_physical_legacy_posting__";
+
+            let metadata_open_error = std::sync::Mutex::new(None);
             let loaded = if phys_cache.capacity_bytes() != Some(0) {
                 phys_cache
                     .get_or_insert_with_key(exact_key.clone(), || async {
@@ -1982,8 +1998,7 @@ impl InvertedIndex {
                             &phys_cache,
                             results_are_row_addresses,
                             normalized_requested.clone(),
-                            &metadata_open_failed,
-                            &legacy_posting_detected,
+                            &metadata_open_error,
                         )
                         .await
                     })
@@ -1994,8 +2009,7 @@ impl InvertedIndex {
                     &phys_cache,
                     results_are_row_addresses,
                     normalized_requested.clone(),
-                    &metadata_open_failed,
-                    &legacy_posting_detected,
+                    &metadata_open_error,
                 )
                 .await
                 .map(Arc::new)
@@ -2015,7 +2029,33 @@ impl InvertedIndex {
                     )
                     .await;
                 }
-                Err(metadata_error) if metadata_open_failed.load(Ordering::Acquire) => {
+                Err(err) if err.to_string().contains(PHYSICAL_METADATA_OPEN_FAILED_SENTINEL) => {
+                    // For a coalesced waiter behind a failing leader, recover the
+                    // concrete `METADATA_FILE` error only when `TOKENS_FILE` is absent.
+                    let metadata_error = match metadata_open_error.lock().unwrap().take() {
+                        Some(orig) => orig,
+                        None => match store.open_index_file(TOKENS_FILE).await {
+                            Ok(token_reader) => {
+                                if normalized_requested.is_some() {
+                                    return Err(Error::invalid_input(format!(
+                                        "partition-scoped FTS load requires partitioned metadata.lance: {err}"
+                                    )));
+                                }
+                                return Self::load_legacy_for_remapping(
+                                    store,
+                                    token_reader,
+                                    remapping,
+                                    is_batch_entry,
+                                    &phys_cache,
+                                )
+                                .await;
+                            }
+                            Err(_) => match store.open_index_file(METADATA_FILE).await {
+                                Err(orig) => orig,
+                                Ok(_) => err,
+                            },
+                        },
+                    };
                     let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
                         store.as_ref(),
                         metadata_error,
@@ -2031,7 +2071,7 @@ impl InvertedIndex {
                     )
                     .await;
                 }
-                Err(_) if legacy_posting_detected.load(Ordering::Acquire) => {
+                Err(err) if err.to_string().contains(PHYSICAL_LEGACY_POSTING_SENTINEL) => {
                     // Fall through to the direct partitioned loader below with
                     // `phys_cache` so legacy non-V2 partitioned fixtures still load.
                     return Self::load_direct_partitioned(
@@ -2377,6 +2417,7 @@ impl InvertedIndex {
         &self,
         options: &FtsPrewarmOptions,
     ) -> Result<FtsPrewarmResult> {
+        self.ensure_live()?;
         let mut state = self.prewarm_state.lock().await;
         if state.satisfies(options.with_position)
             && self

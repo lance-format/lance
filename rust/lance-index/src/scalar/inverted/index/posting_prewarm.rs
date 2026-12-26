@@ -117,12 +117,10 @@ where
     if cache.peek_resident_with_key(key).await {
         return cache.get_resident_with_key(key).await.is_some();
     }
-    if !cache.supports_non_promoting_reads() {
-        return cache.get_with_key(key).await.is_some();
+    if cache.supports_non_promoting_reads() {
+        return cache.get_without_promotion_with_key(key).await.is_some();
     }
-    cache.peek_tier_with_key(key).await != CacheTier::Absent
-        && cache.get_without_promotion_with_key(key).await.is_some()
-        && cache.peek_tier_with_key(key).await != CacheTier::Absent
+    cache.get_with_key(key).await.is_some()
 }
 
 impl PostingListReader {
@@ -249,16 +247,7 @@ impl PostingListReader {
             let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
                 warm_cache.get_resident_with_key(&bkey).await
             } else if non_promoting {
-                if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
-                    None
-                } else {
-                    let loaded = warm_cache.get_without_promotion_with_key(&bkey).await;
-                    if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
-                        None
-                    } else {
-                        loaded
-                    }
-                }
+                warm_cache.get_without_promotion_with_key(&bkey).await
             } else {
                 warm_cache.get_with_key(&bkey).await
             };
@@ -435,16 +424,7 @@ impl PostingListReader {
                     let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
                         warm_cache.get_resident_with_key(&bkey).await
                     } else if non_promoting {
-                        if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
-                            None
-                        } else {
-                            let loaded = warm_cache.get_without_promotion_with_key(&bkey).await;
-                            if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
-                                None
-                            } else {
-                                loaded
-                            }
-                        }
+                        warm_cache.get_without_promotion_with_key(&bkey).await
                     } else {
                         warm_cache.get_with_key(&bkey).await
                     };

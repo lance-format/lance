@@ -530,6 +530,28 @@ impl CacheBackend for SimulatedTieredBackend {
         self.ram_persistent.get_resident(key).await
     }
 
+    fn supports_non_promoting_reads(&self) -> bool {
+        true
+    }
+
+    async fn get_without_promotion(
+        &self,
+        key: &InternalCacheKey,
+        codec: Option<CacheCodec>,
+    ) -> Option<CacheEntry> {
+        if let Some(hit) = self.get_resident(key).await {
+            return Some(hit);
+        }
+        let disk_entry = self.disk.lock().unwrap().get(key).cloned();
+        if let Some((bytes, _size)) = disk_entry
+            && let Some(codec) = codec
+        {
+            self.disk_reads.fetch_add(1, Ordering::Relaxed);
+            return codec.deserialize(&bytes::Bytes::from(bytes)).hit();
+        }
+        None
+    }
+
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
         if let Some(hit) = self.get_resident(key).await {
             return Some(hit);
@@ -540,9 +562,7 @@ impl CacheBackend for SimulatedTieredBackend {
         {
             self.disk_reads.fetch_add(1, Ordering::Relaxed);
             self.promotions.fetch_add(1, Ordering::Relaxed);
-            let decoded = codec
-                .deserialize(&bytes::Bytes::from(bytes))
-                .into_option()?;
+            let decoded = codec.deserialize(&bytes::Bytes::from(bytes)).hit()?;
             self.ram_persistent
                 .insert(key, decoded.clone(), size, Some(codec))
                 .await;
@@ -685,9 +705,13 @@ async fn test_demand_read_boundary_recovery_after_ram_eviction_and_disk_only_non
     backend.promotions.store(0, Ordering::Relaxed);
     reads.store(0, Ordering::Relaxed);
 
-    // Passive residency check must NOT promote from disk tier or read storage.
-    let diag = inv.prewarm_residency_result(false).await;
-    assert!(!diag.fully_resident);
+    // 1. Passive residency diagnostics (`passive_only = true`) must perform 0
+    // disk reads, 0 promotions, 0 storage reads, and leave boundaries unpinned.
+    let passive = inv.prewarm_residency_diagnostics(false).await;
+    assert!(
+        !passive.fully_resident(),
+        "passive RAM-only diagnostics must report non-resident after persistent RAM eviction"
+    );
     assert_eq!(backend.disk_reads.load(Ordering::Relaxed), 0);
     assert_eq!(backend.promotions.load(Ordering::Relaxed), 0);
     assert_eq!(reads.load(Ordering::Relaxed), 0);
@@ -700,7 +724,34 @@ async fn test_demand_read_boundary_recovery_after_ram_eviction_and_disk_only_non
         "passive check must leave PostingGroupBoundaries unpromoted"
     );
 
-    // Now execute a REAL demand query on the SAME live handle WITHOUT calling
+    // 2. Active disk-only readiness (`prewarm_residency_result`, `passive_only = false`)
+    // verifies persistent entries via non-promoting reads with 0 promotions,
+    // 0 storage reads, and does NOT pin `PostingGroupBoundaries` in RAM.
+    let active = inv.prewarm_residency_result(false).await;
+    assert!(
+        active.fully_resident,
+        "active non-promoting readiness check must verify disk-only entries without promoting"
+    );
+    assert!(
+        backend.disk_reads.load(Ordering::Relaxed) >= 1,
+        "active readiness check must read disk tier via get_without_promotion"
+    );
+    assert_eq!(
+        backend.promotions.load(Ordering::Relaxed),
+        0,
+        "active non-promoting readiness check must perform 0 RAM promotions"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert!(
+        inv.partitions[0]
+            .inverted_list
+            .grouping
+            .current_boundaries()
+            .is_none(),
+        "active disk-only readiness check must NOT pin PostingGroupBoundaries in RAM"
+    );
+
+    // 3. Now execute a REAL demand query on the SAME live handle WITHOUT calling
     // `ensure_grouping_boundaries_restored()` manually: boundaries and posting
     // groups must recover from the disk tier with ZERO source storage reads!
     let rows = search_term(inv, "tok0042").await;
@@ -922,7 +973,7 @@ async fn test_plugin_cache_without_resident_probe_zero_demand_gets() {
 
     backend.gets.store(0, Ordering::Relaxed);
     backend.get_or_inserts.store(0, Ordering::Relaxed);
-    let _diag = inv.prewarm_residency_result(false).await;
+    let _diag = inv.prewarm_residency_diagnostics(false).await;
     assert_eq!(
         backend.gets.load(Ordering::Relaxed),
         0,
@@ -1136,6 +1187,18 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
     assert!(!snapshot.supports_wand_exactness_certificate());
     assert!(snapshot.statistics().is_err());
     assert!(snapshot.to_builder().is_err());
+    assert!(
+        inv_a.prewarmed_query_state_ready(false),
+        "live handle must remain query-ready before idle snapshot prewarm check"
+    );
+    assert!(
+        snapshot.prewarm().await.is_err(),
+        "idle FtsMappingSnapshot must fail closed on prewarm()"
+    );
+    assert!(
+        inv_a.prewarmed_query_state_ready(false),
+        "rejected snapshot.prewarm() must not clear live handle shared readiness flags"
+    );
 
     let empty_schema = Arc::new(Schema::new(vec![
         Field::new("doc", DataType::Utf8, false),
@@ -1150,7 +1213,7 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
     let dest_dir = TempObjDir::default();
     let dest_store = LanceIndexStore::new(
         Storage::local().into(),
-        dest_dir,
+        dest_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     );
     assert!(
@@ -1189,16 +1252,17 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
 #[tokio::test]
 async fn test_pin_proof_replacement_races_and_ordered_validation_rebind() {
     let dir = TempObjDir::default();
-    let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+    let writer_store = Arc::new(LanceIndexStore::new(
         Storage::local().into(),
         dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
     let details = write_v2_fts_docs(
-        store.as_any().downcast_ref::<LanceIndexStore>().unwrap(),
+        &writer_store,
         &[("alpha", 10), ("beta", 20), ("gamma", 30), ("delta", 40)],
     )
     .await;
+    let store: Arc<dyn IndexStore> = writer_store.clone();
 
     let cache = LanceCache::with_capacity(16 * 1024 * 1024);
     let load_store = store.clone();
@@ -1260,6 +1324,90 @@ async fn test_pin_proof_replacement_races_and_ordered_validation_rebind() {
     // Re-prewarming must re-admit every evicted key cleanly.
     inv_a.prewarm().await.unwrap();
     assert!(inv_a.prewarm_residency_result(false).await.fully_resident);
+
+    // Explicit replacement race A -> B on `DocLengthsKey`: replace the cached
+    // entry with an unnormalized `DocLengths` (`scoring_ready() == false`) while
+    // `pinned_lengths` (`A`) stays pinned by a concurrent reader.
+    let unnorm_b = Arc::new(
+        crate::scalar::inverted::documents::DocLengths::try_new_for_test(
+            arrow::buffer::ScalarBuffer::from(vec![1_u32, 1, 1, 1]),
+            4,
+            None,
+            true,
+            "part_0_docs.lance",
+        )
+        .unwrap(),
+    );
+    assert!(!unnorm_b.scoring_ready());
+    let part0_cache = inv_a.payload_cache_ref().with_key_prefix("part-0");
+    assert!(
+        part0_cache
+            .insert_with_key(&DocLengthsKey { partition_id: 0 }, unnorm_b.clone())
+            .await
+    );
+    assert!(
+        !inv_a.prewarm_residency_result(false).await.fully_resident,
+        "unnormalized replacement DocLengths in cache must report non-resident even while old normalized Arc is pinned"
+    );
+    inv_a.prewarm().await.unwrap();
+    assert!(
+        unnorm_b.scoring_ready(),
+        "prewarm must initialize quantized norms on replacement DocLengths B"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &inv_a.partitions[0]
+                .docs
+                .modern()
+                .unwrap()
+                .cached_lengths()
+                .unwrap(),
+            &unnorm_b
+        ),
+        "live handle must rebind its shared_lengths weak pointer to replacement B"
+    );
+    assert!(inv_a.prewarm_residency_result(false).await.fully_resident);
+
+    // Explicit replacement race P1 -> P2 on `FtsPhysicalIndexCacheKey`: overwrite
+    // the cache key with a distinct `Arc<PhysicalInvertedIndex>` (`P2`) while
+    // handle A still pins `P1`.
+    let isolated_cache = LanceCache::with_capacity(8 * 1024 * 1024);
+    let idx_p2 = InvertedIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &isolated_cache,
+        )
+        .await
+        .unwrap();
+    let inv_p2 = idx_p2.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let phys_p2 = inv_p2.physical_handle_ref().unwrap().clone();
+    assert!(!Arc::ptr_eq(&pinned_phys, &phys_p2));
+    let phys_key = inv_a.physical_key_ref().unwrap();
+    assert!(
+        inv_a
+            .payload_cache_ref()
+            .insert_with_key(phys_key, phys_p2)
+            .await
+    );
+    assert!(
+        !inv_a.prewarm_residency_result(false).await.fully_resident,
+        "replaced FtsPhysicalIndexCacheKey (P1 -> P2) must report non-resident for handle holding P1"
+    );
+    inv_a.prewarm().await.unwrap();
+    assert!(inv_a.prewarm_residency_result(false).await.fully_resident);
+    let restored_phys = inv_a
+        .payload_cache_ref()
+        .get_resident_with_key(phys_key)
+        .await
+        .expect("FtsPhysicalIndexCacheKey republished");
+    assert!(
+        Arc::ptr_eq(&restored_phys, &pinned_phys),
+        "prewarm must republish live handle's P1 into FtsPhysicalIndexCacheKey"
+    );
+
     drop((pinned_v2, pinned_lengths, pinned_phys));
 
     // Rebind from the cached snapshot: `ordered_validation` is preserved across
@@ -1286,4 +1434,333 @@ async fn test_pin_proof_replacement_races_and_ordered_validation_rebind() {
         visited_before,
         "rebound handle must reuse shared ordered_validation without rescanning"
     );
+}
+
+/// Concurrent legacy opens coalesced inside Moka `get_or_insert_with_key`:
+/// 1. Unpartitioned 0.27.0 legacy index (missing `metadata.lance`, present `tokens.lance`);
+/// 2. Partitioned V1 non-V2 index (triggers `PHYSICAL_LEGACY_POSTING_SENTINEL`);
+/// 3. Concrete I/O error on `metadata.lance` when `tokens.lance` is absent (waiter
+///    recovers concrete `Error::IO` rather than returning a sentinel string).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_concurrent_legacy_open_fallback_on_moka() {
+    use std::time::Duration;
+
+    // 1. Real 0.27.0 unpartitioned legacy fixture: coalesce leader + waiter on Moka.
+    {
+        let legacy_fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
+        );
+        let legacy_obj_path = lance_io::storage::Path::from_filesystem_path(&legacy_fixture_path)
+            .expect("valid legacy fixture path");
+
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let metadata_calls = Arc::new(AtomicUsize::new(0));
+
+        let wrapper = VerifiedRequestWrapper::default();
+        let entered_clone = leader_entered.clone();
+        let rx_clone = release_rx.clone();
+        let calls_clone = metadata_calls.clone();
+        wrapper.policy.lock().unwrap().set_before_policy(
+            "pause_legacy_metadata",
+            Arc::new(move |_, path| {
+                if path.filename() == Some(crate::scalar::inverted::METADATA_FILE)
+                    && calls_clone.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    entered_clone.notify_one();
+                    if let Some(rx) = rx_clone.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                Ok(())
+            }),
+        );
+        let mut storage = Storage::local();
+        storage.apply_wrapper(&wrapper);
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            Arc::new(storage),
+            legacy_obj_path,
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let details = prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails::default())
+            .unwrap();
+        let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+
+        let t1 = tokio::spawn({
+            let store = store.clone();
+            let details = details.clone();
+            let cache = cache.clone();
+            async move {
+                InvertedIndexPlugin
+                    .load_index(store, &details, 0, None, &cache)
+                    .await
+            }
+        });
+        leader_entered.notified().await;
+
+        let t2 = tokio::spawn({
+            let store = store.clone();
+            let details = details.clone();
+            let cache = cache.clone();
+            async move {
+                InvertedIndexPlugin
+                    .load_index(store, &details, 0, None, &cache)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            metadata_calls.load(Ordering::SeqCst),
+            1,
+            "second caller must coalesce behind leader in Moka single-flight"
+        );
+        release_tx.send(()).unwrap();
+
+        let idx1 = t1.await.unwrap().expect("leader legacy open must succeed");
+        let idx2 = t2
+            .await
+            .unwrap()
+            .expect("coalesced waiter legacy open must succeed");
+        for idx in [idx1, idx2] {
+            let inv = idx.as_any().downcast_ref::<InvertedIndex>().unwrap();
+            assert!(inv.is_legacy());
+            let tokens = Arc::new(Tokens::new(vec!["happy".to_owned()], DocType::Text));
+            let params = Arc::new(FtsSearchParams::default().with_limit(Some(10)));
+            let hits = inv
+                .bm25_search_documents(
+                    tokens,
+                    params,
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+        }
+    }
+
+    // 2. Partitioned V1 (non-V2 posting layout): coalesce leader + waiter on Moka.
+    {
+        let dir = TempObjDir::default();
+        let writer_store = Arc::new(LanceIndexStore::new(
+            Storage::local().into(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("doc", DataType::Utf8, false),
+            Field::new(ROW_ADDR, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["alpha beta", "beta gamma"])),
+                Arc::new(UInt64Array::from(vec![10_u64, 20_u64])),
+            ],
+        )
+        .unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            futures::stream::iter(vec![Ok(batch)]),
+        ));
+        let params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false)
+            .format_version(InvertedListFormatVersion::V1);
+        let mut builder = InvertedIndexBuilder::new(params);
+        let files = builder
+            .update(stream, writer_store.as_ref(), None)
+            .await
+            .unwrap();
+        let details = builder
+            .into_created_index(
+                files,
+                crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            )
+            .unwrap()
+            .index_details;
+
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let invert_calls = Arc::new(AtomicUsize::new(0));
+
+        let wrapper = VerifiedRequestWrapper::default();
+        let entered_clone = leader_entered.clone();
+        let rx_clone = release_rx.clone();
+        let calls_clone = invert_calls.clone();
+        wrapper.policy.lock().unwrap().set_before_policy(
+            "pause_v1_posting",
+            Arc::new(move |_, path| {
+                if path.filename() == Some("part_0_invert.lance")
+                    && calls_clone.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    entered_clone.notify_one();
+                    if let Some(rx) = rx_clone.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+                Ok(())
+            }),
+        );
+        let mut storage = Storage::local();
+        storage.apply_wrapper(&wrapper);
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            Arc::new(storage),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+
+        let t1 = tokio::spawn({
+            let store = store.clone();
+            let details = details.clone();
+            let cache = cache.clone();
+            async move {
+                InvertedIndexPlugin
+                    .load_index(
+                        store,
+                        &details,
+                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+                        None,
+                        &cache,
+                    )
+                    .await
+            }
+        });
+        leader_entered.notified().await;
+
+        let t2 = tokio::spawn({
+            let store = store.clone();
+            let details = details.clone();
+            let cache = cache.clone();
+            async move {
+                InvertedIndexPlugin
+                    .load_index(
+                        store,
+                        &details,
+                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+                        None,
+                        &cache,
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            invert_calls.load(Ordering::SeqCst),
+            1,
+            "second caller must coalesce behind leader on partitioned V1 open"
+        );
+        release_tx.send(()).unwrap();
+
+        let idx1 = t1
+            .await
+            .unwrap()
+            .expect("leader partitioned V1 open must succeed");
+        let idx2 = t2
+            .await
+            .unwrap()
+            .expect("coalesced waiter partitioned V1 open must succeed");
+        for idx in [idx1, idx2] {
+            let inv = idx.as_any().downcast_ref::<InvertedIndex>().unwrap();
+            assert_eq!(search_term(inv, "beta").await, vec![10, 20]);
+        }
+    }
+
+    // 3. Transient `metadata.lance` I/O failure with no `tokens.lance`: both
+    // leader and coalesced waiter must preserve concrete `Error::IO`.
+    {
+        let dir = TempObjDir::default();
+        let leader_entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let metadata_calls = Arc::new(AtomicUsize::new(0));
+
+        let wrapper = VerifiedRequestWrapper::default();
+        let entered_clone = leader_entered.clone();
+        let rx_clone = release_rx.clone();
+        let calls_clone = metadata_calls.clone();
+        wrapper.policy.lock().unwrap().set_before_policy(
+            "fail_metadata_io",
+            Arc::new(move |_, path| {
+                if path.filename() == Some(crate::scalar::inverted::METADATA_FILE) {
+                    if calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                        entered_clone.notify_one();
+                        if let Some(rx) = rx_clone.lock().unwrap().take() {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                    }
+                    return Err(Error::io("simulated metadata.lance I/O failure"));
+                }
+                Ok(())
+            }),
+        );
+        let mut storage = Storage::local();
+        storage.apply_wrapper(&wrapper);
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            Arc::new(storage),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let details = prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails::default())
+            .unwrap();
+        let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+
+        let t1 = tokio::spawn({
+            let store = store.clone();
+            let details = details.clone();
+            let cache = cache.clone();
+            async move {
+                InvertedIndexPlugin
+                    .load_index(
+                        store,
+                        &details,
+                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+                        None,
+                        &cache,
+                    )
+                    .await
+            }
+        });
+        leader_entered.notified().await;
+
+        let t2 = tokio::spawn({
+            let store = store.clone();
+            let details = details.clone();
+            let cache = cache.clone();
+            async move {
+                InvertedIndexPlugin
+                    .load_index(
+                        store,
+                        &details,
+                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+                        None,
+                        &cache,
+                    )
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(metadata_calls.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+
+        for err in [
+            t1.await.unwrap().unwrap_err(),
+            t2.await.unwrap().unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::IO { .. }),
+                "expected concrete Error::IO, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("simulated metadata.lance I/O failure"),
+                "expected original I/O failure message, got {err}"
+            );
+        }
+    }
 }

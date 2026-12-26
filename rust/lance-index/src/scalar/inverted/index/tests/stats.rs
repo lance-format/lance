@@ -705,12 +705,15 @@ async fn test_loaded_bm25_stats_reports_invalid_loaded_token_id() {
         let PostingMetadata::V2 { local, .. } = &mut posting_reader.metadata else {
             panic!("test requires modern posting metadata");
         };
-        Arc::get_mut(local)
-            .expect("test metadata should have one owner")
-            .get_mut()
-            .expect("metadata was loaded above")
-            .lengths
-            .clear();
+        Arc::get_mut(
+            Arc::get_mut(local)
+                .expect("test metadata cell should have one owner")
+                .get_mut()
+                .expect("metadata was loaded above"),
+        )
+        .expect("test loaded metadata should have one owner")
+        .lengths
+        .clear();
     }
 
     let terms = ["t0".to_string()];
