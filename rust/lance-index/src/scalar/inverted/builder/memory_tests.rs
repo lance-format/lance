@@ -598,11 +598,11 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
     });
     let rows0 = if filter_source {
         // Bounded vocabulary (~802 distinct tokens) with 48 distinct tokens per
-        // document across 25,000 docs (~1.2M unique postings -> invert.lance >= 4.5 MiB,
+        // document across 50,000 docs (~2.4M unique postings -> invert.lance >= 7 MiB,
         // `estimated_decoded_bytes >= 6 MiB`) while the rebuilt FST workspace
         // fits cleanly inside the 6 MiB strict budget (and rejects at 1 MiB).
-        let mut rows = Vec::with_capacity(25_000);
-        for i in 0..25_000u32 {
+        let mut rows = Vec::with_capacity(50_000);
+        for i in 0..50_000u32 {
             let addr = u64::from(RowAddress::new_from_parts(0, i));
             let mut text = String::from("oversizedanchor");
             let base = (i * 17) % 800;
@@ -634,7 +634,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
         }
         rows
     };
-    let mut b0 = InvertedIndexBuilder::new(params.clone().memory_limit_mb(64));
+    let mut b0 = InvertedIndexBuilder::new(params.clone().memory_limit_mb(128));
     b0.update(
         batch_stream(make_text_batch(&rows0)),
         src0_raw.as_ref(),

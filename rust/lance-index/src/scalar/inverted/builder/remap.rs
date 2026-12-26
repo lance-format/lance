@@ -1043,6 +1043,11 @@ impl InvertedIndexBuilder {
                                         let doc_file = src_store
                                             .copy_index_file_to(&doc_src, &doc_src, dest_store)
                                             .await?;
+                                        tracing::debug!(
+                                            partition_id = part_id,
+                                            row_ids_changed = false,
+                                            "completed fast-path-1 unchanged FTS partition remap"
+                                        );
                                         return Result::Ok(PartitionRemapResult::Done(vec![
                                             posting_file,
                                             token_file,
@@ -1060,6 +1065,11 @@ impl InvertedIndexBuilder {
                                         .copy_index_file_to(&token_src, &token_src, dest_store),
                                     src_store.copy_index_file_to(&doc_src, &doc_src, dest_store),
                                 )?;
+                                tracing::debug!(
+                                    partition_id = part_id,
+                                    row_ids_changed = false,
+                                    "completed fast-path-1 unchanged FTS partition remap"
+                                );
                                 return Result::Ok(PartitionRemapResult::Done(vec![
                                     posting_file,
                                     token_file,
@@ -1231,6 +1241,11 @@ impl InvertedIndexBuilder {
                                         let token_file = src_store
                                             .copy_index_file_to(&token_src, &token_src, dest_store)
                                             .await?;
+                                        tracing::debug!(
+                                            partition_id = part_id,
+                                            row_ids_changed = true,
+                                            "completed fast-path-1 doc-only FTS partition remap"
+                                        );
                                         return Result::Ok(PartitionRemapResult::Done(vec![
                                             posting_file,
                                             token_file,
@@ -1286,6 +1301,11 @@ impl InvertedIndexBuilder {
                                     }
                                     Err(err) => return Err(err),
                                 };
+                                tracing::debug!(
+                                    partition_id = part_id,
+                                    row_ids_changed = true,
+                                    "completed fast-path-1 doc-only FTS partition remap"
+                                );
                                 return Result::Ok(PartitionRemapResult::Done(vec![
                                     posting_file,
                                     token_file,
@@ -1392,6 +1412,10 @@ impl InvertedIndexBuilder {
                                 ),
                             )?
                         };
+                    tracing::debug!(
+                        partition_id = part_id,
+                        "completed fast-path-2 empty FTS partition remap"
+                    );
                     return Result::Ok(PartitionRemapResult::Done(vec![
                         posting_file,
                         token_file,
