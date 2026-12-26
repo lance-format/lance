@@ -411,6 +411,13 @@ increments the shared major version number.</p>
   language also selects exact matching. See
   <a href="../full_text_search/#boolean-and-fuzzy-queries">Boolean and fuzzy queries</a>.</p>
 </li>
+<li>
+<p>In Python, an exception raised by a UDF passed to <code>add_columns</code> or
+  <code>LanceFragment.merge_columns</code> now reaches the caller as that exception,
+  instead of <code>OSError</code> (<code>add_columns</code>) or <code>ValueError</code> (<code>merge_columns</code>).
+  Code that catches <code>OSError</code>/<code>ValueError</code> around these calls to handle UDF
+  failures needs to catch the UDF's exception type instead.</p>
+</li>
 </ul>
 <h2 id="unreleased-rust-storage-api">Unreleased: Rust Storage API<a class="headerlink" href="#unreleased-rust-storage-api" title="Permanent link">&para;</a></h2>
 <p>This is a source-level breaking change with no deprecated aliases. Update
