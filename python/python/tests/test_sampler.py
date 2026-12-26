@@ -2887,3 +2887,87 @@ def test_dataset_sample_saved_order_by(tmp_path, preserve_numpy_state):
     assert len(override_twice) == 4
     assert override_twice == sorted(override_twice, reverse=True)
     assert override_narrow._default_scan_options == override_before
+
+
+def test_dataset_sample_subclass_list_override_and_private_slots(tmp_path):
+    data = pa.table({"id": range(10), "x": range(10)})
+    uri = tmp_path / "data"
+    lance.write_dataset(data, uri)
+
+    class PrivateSlotDataset(lance.LanceDataset):
+        __slots__ = ("__token",)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.__token = "t"
+
+        def scanner(self, *args, **kwargs):
+            assert self.__token == "t"
+            return super().scanner(*args, **kwargs)
+
+    class CountingDataset(lance.LanceDataset):
+        calls = 0
+
+        def scanner(self, *args, **kwargs):
+            self.calls += 1
+            return super().scanner(*args, **kwargs)
+
+    opts = {"filter": "id >= 5", "columns": ["x"]}
+    slot_ds = PrivateSlotDataset(uri, default_scan_options=dict(opts))
+    assert sorted(slot_ds.sample(5, columns=["id"])["id"].to_pylist()) == [
+        5,
+        6,
+        7,
+        8,
+        9,
+    ]
+    assert sorted(slot_ds.sample(5, columns={"y": "id * 2"})["y"].to_pylist()) == [
+        10,
+        12,
+        14,
+        16,
+        18,
+    ]
+
+    cnt_ds = CountingDataset(uri, default_scan_options=dict(opts))
+    assert sorted(cnt_ds.sample(5, columns=["id"])["id"].to_pylist()) == [
+        5,
+        6,
+        7,
+        8,
+        9,
+    ]
+    assert cnt_ds.calls == 1
+
+    # Underscore-only class names keep double-underscore slots unmangled.
+    class _(lance.LanceDataset):
+        __slots__ = ("__token",)
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.__token = "u"
+
+        def scanner(self, *args, **kwargs):
+            assert self.__token == "u"
+            return super().scanner(*args, **kwargs)
+
+    class View(_):
+        pass
+
+    u_list_ds = View(uri, default_scan_options=dict(opts))
+    assert sorted(u_list_ds.sample(5, columns={"y": "id * 2"})["y"].to_pylist()) == [
+        10,
+        12,
+        14,
+        16,
+        18,
+    ]
+    u_dict_opts = {"filter": "id >= 5", "columns": {"y": "id * 2"}}
+    u_dict_ds = View(uri, default_scan_options=u_dict_opts)
+    assert sorted(u_dict_ds.sample(5, columns=["id"])["id"].to_pylist()) == [
+        5,
+        6,
+        7,
+        8,
+        9,
+    ]

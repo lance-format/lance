@@ -10,6 +10,7 @@ import math
 import operator
 import random
 import re
+import types
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
@@ -383,6 +384,9 @@ def _scan_without_saved_columns(
         scan_ds = copy.copy(dataset)
         scan_ds._default_scan_options = without_columns
         return scan_fn(scan_ds)
+    if not isinstance(columns, dict) and not isinstance(defaults["columns"], dict):
+        # An explicit list replaces a saved list without copying the subclass.
+        return scan_fn(dataset)
     # Preserve subclass overrides because LanceDataset.__copy__ always returns
     # a plain LanceDataset.
     cls = type(dataset)
@@ -392,11 +396,22 @@ def _scan_without_saved_columns(
         slots = base.__dict__.get("__slots__", ())
         if isinstance(slots, str):
             slots = (slots,)
+        prefix = base.__name__.lstrip("_")
         for slot in slots:
             if slot in ("__dict__", "__weakref__"):
                 continue
-            if hasattr(dataset, slot):
-                setattr(scan_ds, slot, getattr(dataset, slot))
+            attr = (
+                f"_{prefix}{slot}"
+                if prefix and slot.startswith("__") and not slot.endswith("__")
+                else slot
+            )
+            member = base.__dict__.get(attr)
+            if isinstance(member, types.MemberDescriptorType):
+                try:
+                    value = member.__get__(dataset, cls)
+                except AttributeError:
+                    continue
+                member.__set__(scan_ds, value)
     if hasattr(dataset, "_ds"):
         scan_ds._ds = copy.copy(dataset._ds)
     if getattr(dataset, "_read_params", None):
