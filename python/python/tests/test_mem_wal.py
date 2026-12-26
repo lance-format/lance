@@ -830,6 +830,24 @@ def test_shard_writer_lsm_scanner_includes_own_sstables(tmp_path):
             time.sleep(0.05)
 
 
+def test_merge_new_column_refused_on_mem_wal_table(tmp_path):
+    # Row 1 is newer in the WAL, where a merged column would read null.
+    ds_path = str(tmp_path / "base")
+    ds = lance.write_dataset(
+        _lookup_table([0, 1], "base"), ds_path, schema=_LOOKUP_SCHEMA
+    )
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(_lookup_table([1], "wal"))
+    labels = pa.table({"id": pa.array([0, 1], pa.int64()), "label": ["zero", "one"]})
+
+    with pytest.raises(OSError, match="cannot add a computed column"):
+        ds.merge(labels, "id")
+    with pytest.raises(ValueError, match="cannot add a computed column"):
+        ds.get_fragments()[0].merge(labels, "id")
+    assert lance.dataset(ds_path).schema.names == ["id", "name"]
+
+
 def test_shard_writer_lsm_scanner_skips_compacted_sstables(tmp_path):
     # Two writers upsert the same key, and a compactor merges both SSTables
     # into the base table. A writer reopened on that base must read the newer

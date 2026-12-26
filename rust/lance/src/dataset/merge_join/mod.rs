@@ -65,7 +65,9 @@ use lance_table::format::Fragment;
 use super::Dataset;
 use super::fragment::FileFragment;
 use super::hash_joiner::HashJoiner;
-use super::schema_evolution::{cleanup_new_column_data_files, merge_introduces_required_field};
+use super::schema_evolution::{
+    cleanup_new_column_data_files, merge_introduces_required_field, reject_partial_add_on_mem_wal,
+};
 use super::transaction::{Operation, TransactionBuilder};
 use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
@@ -472,6 +474,8 @@ async fn merge_fragments_with_options(
             "The right side has no columns besides the join key '{right_on}', so there is nothing to merge"
         )));
     }
+    // Only committed rows are joined, so rows still in the WAL would miss the values.
+    reject_partial_add_on_mem_wal(target.dataset(), false).await?;
 
     let out_schema = Arc::new(right_schema.project(&keep_indices)?);
     let mut new_schema: Schema = left_schema.merge(out_schema.as_ref())?;

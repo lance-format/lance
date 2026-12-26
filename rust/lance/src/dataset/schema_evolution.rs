@@ -874,8 +874,8 @@ fn adds_only_nulls(dataset: &Dataset, transforms: &NewColumnTransform) -> Result
     }
 }
 
-/// Refuse an `add_columns` that would leave the MemWAL's rows behind, whether it
-/// names the dataset or one fragment.
+/// Refuse an `add_columns` or a keyed merge that would leave the MemWAL's rows
+/// behind, whether it names the dataset or one fragment.
 ///
 /// A table without a MemWAL is unaffected: its presence is the only thing this
 /// looks at. Having drained the WAL first is not an exemption, because nothing
@@ -884,7 +884,10 @@ fn adds_only_nulls(dataset: &Dataset, transforms: &NewColumnTransform) -> Result
 ///
 /// Takes the decision already made rather than the transform: a reference to it
 /// held across the await would have to be `Sync`, which its boxed reader is not.
-async fn reject_partial_add_on_mem_wal(dataset: &Dataset, only_nulls: bool) -> Result<()> {
+pub(super) async fn reject_partial_add_on_mem_wal(
+    dataset: &Dataset,
+    only_nulls: bool,
+) -> Result<()> {
     if only_nulls {
         return Ok(());
     }
@@ -2318,6 +2321,70 @@ mod test {
             )
             .await
             .expect("an always-null value must be allowed on a fragment too");
+    }
+
+    /// A keyed merge joins its new columns onto the committed rows only, so it is
+    /// refused like a computed column, on the dataset and on one fragment.
+    #[tokio::test]
+    async fn merge_on_a_mem_wal_table_is_refused() {
+        use crate::dataset::mem_wal::DatasetMemWalExt;
+        use arrow_array::Int64Array;
+
+        let right = || {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("id", DataType::Int64, false),
+                ArrowField::new("added", DataType::Int64, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(vec![1i64])),
+                    Arc::new(Int64Array::from(vec![Some(7i64)])),
+                ],
+            )
+            .unwrap();
+            RecordBatchIterator::new([Ok(batch)], schema)
+        };
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))])
+                .unwrap();
+        let uri = format!("memory://mem_wal_merge_guard_{}", uuid::Uuid::new_v4());
+        let batches = RecordBatchIterator::new([Ok(batch)], schema);
+        let mut dataset = Dataset::write(batches, &uri, Some(WriteParams::default()))
+            .await
+            .unwrap();
+        dataset
+            .initialize_mem_wal()
+            .unsharded()
+            .execute()
+            .await
+            .unwrap();
+        let version = dataset.manifest.version;
+
+        let mut fragment = dataset.get_fragments().remove(0);
+        let fragment_err = fragment
+            .merge_columns(right(), "id", "id")
+            .await
+            .map(|_| ())
+            .expect_err("a fragment merge must be refused");
+        let dataset_err = dataset
+            .merge(right(), "id", "id")
+            .await
+            .expect_err("a dataset merge must be refused");
+        for err in [fragment_err, dataset_err] {
+            assert!(
+                matches!(err, Error::InvalidInput { .. })
+                    && err.to_string().contains("cannot add a computed column"),
+                "unexpected error: {err}"
+            );
+        }
+        assert_eq!(dataset.manifest.version, version);
+        assert!(dataset.schema().field("added").is_none());
     }
 
     /// The guard reads nothing but the MemWAL's presence: every expression it
