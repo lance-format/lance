@@ -197,6 +197,68 @@ def test_v1_style_field_nullable_vector_overrides_allow_none():
     assert is_nullable(FakeV1Field(str, allow_none=False)) is False
 
 
+@pytest.mark.parametrize("value, dtype", [(0.5, pa.float32()), (0.1, pa.float64())])
+def test_custom_dump_preserves_declared_types(tmp_path, value, dtype):
+    import math
+
+    import lance
+    from pydantic import ConfigDict, computed_field
+
+    class Color(str, Enum):
+        RED = "red"
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        embedding: Vector(2) = Field(serialization_alias="vector")
+        label: Optional[str] = None
+        color: Color
+
+        @computed_field
+        @property
+        def score(self) -> float:
+            return float("nan")
+
+    row = Row(embedding=[float("nan"), value], color=Color.RED)
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.schema.field("vector").type == pa.list_(dtype, 2)
+    assert ds.schema.field("label").type == pa.string()
+    assert pa.types.is_dictionary(ds.schema.field("color").type)
+    result = ds.to_table().to_pylist()[0]
+    assert math.isnan(result["score"]) and math.isnan(result["vector"][0])
+    assert result["vector"][1] == value
+
+
+@pytest.mark.parametrize("use_child", [False, True])
+def test_field_core_schema_serialization(tmp_path, use_child):
+    from typing import Annotated
+
+    import lance
+    from pydantic import GetPydanticSchema, PlainSerializer, SerializeAsAny
+
+    class Base(BaseModel):
+        id: int
+
+    class Child(Base):
+        note: str
+
+    class Payment(BaseModel):
+        amount: Annotated[
+            int,
+            GetPydanticSchema(
+                lambda tp, handler: handler.generate_schema(
+                    Annotated[tp, PlainSerializer(lambda x: x / 100)]
+                )
+            ),
+        ]
+
+    class Parent(BaseModel):
+        child: SerializeAsAny[Base]
+
+    row = Parent(child=Child(id=1, note="paid")) if use_child else Payment(amount=175)
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.to_table().to_pylist() == [row.model_dump()]
+
+
 def test_merge_insert_preserves_aliased_values_with_dataset_schema(tmp_path):
     import lance
     from pydantic import ConfigDict
@@ -246,4 +308,4 @@ def test_pydantic_explicit_schema_preserves_custom_key(tmp_path, custom_schema):
     ds = lance.write_dataset(
         [Reading(id=7, score=9)], tmp_path, schema=pydantic_to_schema(Reading)
     )
-    assert ds.to_table()["id"].to_pylist() == [7]
+    assert ds.to_table().to_pydict() == {"id": [7], "score": [9]}

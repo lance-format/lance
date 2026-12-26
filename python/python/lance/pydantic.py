@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import inspect
+import math
 import sys
 import types
 from abc import ABC, abstractmethod
+from collections.abc import Iterator, Mapping
 from datetime import date, datetime, time, timedelta
 from enum import Enum
 from numbers import Number
@@ -26,7 +28,7 @@ from typing import Any, Callable, Dict, Generator, List, Type, Union, _GenericAl
 import pyarrow as pa
 import pydantic
 
-from .dependencies import _check_for_numpy, _dump_model, _enum_values
+from .dependencies import _check_for_numpy, _dump_model, _enum_values, model_to_dict
 from .dependencies import numpy as np
 
 _PYDANTIC_V2 = hasattr(pydantic, "GetCoreSchemaHandler")
@@ -634,7 +636,17 @@ def _prepare_pydantic_rows(model, rows, schema: pa.Schema) -> pa.Schema:
     return pa.schema(source_fields)
 
 
-def _pydantic_table_with_schema(model, data, schema: pa.Schema) -> pa.Table:
+def _pydantic_table(model, data, schema, *, match_model_fields=False) -> pa.Table:
+    if _has_custom_serialization(model):
+        return _serialized_table(model, data, schema)
+    if schema is None or not match_model_fields:
+        use_names = schema is None or _use_declared_names(model, schema)
+        if schema is None:
+            schema = pydantic_to_schema(model)
+        rows = [model_to_dict(item, use_field_names=use_names) for item in data]
+        return pa.Table.from_pylist(rows, schema=schema)
+
+    # from_pydantic_model validates explicit schemas against the model fields.
     fields = _model_fields(model)
     if sorted(fields) != sorted(schema.names):
         raise ValueError(f"Model fields {list(fields)} do not match {schema.names}")
@@ -643,27 +655,473 @@ def _pydantic_table_with_schema(model, data, schema: pa.Schema) -> pa.Table:
     return pa.Table.from_pylist(rows, schema=source_schema).cast(schema)
 
 
+def _has_custom_serialization(model) -> bool:
+    if not _PYDANTIC_V2:
+        return False
+
+    # Inspect the compiled schema as field metadata can install serializers
+    # without decorators, including on nested types and SerializeAsAny fields.
+    pending = [model.__pydantic_core_schema__]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, (dict, list, tuple)) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        if not isinstance(node, dict):
+            pending.extend(node)
+            continue
+        if not isinstance(node.get("type"), str):
+            # A field map can itself have fields named default or metadata.
+            pending.extend(node.values())
+            continue
+        if "serialization" in node:
+            return True
+        if node["type"] == "model":
+            cls = node["cls"]
+            decorators = cls.__pydantic_decorators__
+            if (
+                cls.model_dump is not pydantic.BaseModel.model_dump
+                or cls.model_config.get("extra") == "allow"
+                or any(
+                    "__get_pydantic_core_schema__" in base.__dict__
+                    for base in cls.__mro__
+                    if base is not pydantic.BaseModel
+                )
+                or decorators.model_serializers
+                or decorators.field_serializers
+                or decorators.computed_fields
+            ):
+                return True
+        pending.extend(v for k, v in node.items() if k not in ("metadata", "default"))
+    return False
+
+
+def _dump_names(model, keys):
+    # Any serializer can select by_alias independently of the model default.
+    fields = model.model_fields
+    if not any(field.serialization_alias is not None for field in fields.values()):
+        return {}
+    declared = set()
+    aliases = {}
+    duplicates = set()
+    for name, field in fields.items():
+        if field.exclude:
+            continue
+        declared.add(name)
+        alias = field.serialization_alias
+        key = name if alias is None else alias
+        if key in aliases:
+            duplicates.add(key)
+        aliases[key] = name
+    alias_only = keys & (aliases.keys() - declared)
+    name_only = keys & (declared - aliases.keys())
+    if alias_only and name_only:
+        raise ValueError("Mixed declared and aliased Pydantic fields")
+    if name_only:
+        return {}
+    if not alias_only:
+        # In an alias cycle the same keys can name different annotations.
+        # Guessing here can silently reorder positional model values.
+        for key, name in aliases.items():
+            if key in keys and key != name:
+                raise ValueError(
+                    f"Ambiguous aliases in {model.__name__} for {key!r} and {name!r}"
+                )
+        if not model.model_config.get("serialize_by_alias"):
+            return {}
+    if duplicates:
+        raise ValueError(f"Duplicate serialized Pydantic field {min(duplicates)!r}")
+    return aliases
+
+
+def _serialized_value(value, annotation=None, dtype=None):
+    if isinstance(value, pa.Scalar):
+        if isinstance(value, pa.StructScalar) and value.is_valid:
+            fields = dict(value.items())
+            if len(fields) != len(value.type):
+                raise ValueError("Duplicate names in serialized Pydantic record")
+            value = fields
+        elif (
+            pa.types.is_dictionary(value.type)
+            or pa.types.is_union(value.type)
+            or pa.types.is_run_end_encoded(value.type)
+        ):
+            # Follow the selected child without converting nested times to Python.
+            return (
+                _serialized_value(value.value, annotation, dtype)
+                if value.is_valid
+                else None
+            )
+        elif isinstance(value, (pa.ExtensionScalar, pa.MapScalar)):
+            return value
+        elif isinstance(value, pa.ListScalar) and value.is_valid:
+            if pa.types.is_floating(value.type.value_type):
+                value = value.as_py()
+            else:
+                value = list(value.values)
+        elif pa.types.is_temporal(value.type):
+            # Python time has only microsecond precision, even inside containers.
+            return value
+        else:
+            value = value.as_py()
+    if _check_for_numpy(value) and isinstance(value, (np.ndarray, np.generic)):
+        # tolist() turns nanosecond timestamps and durations into integers.
+        if value.dtype.kind in "Mm":
+            unit, step = np.datetime_data(value.dtype)
+            if step != 1 or unit not in ("s", "ms", "us", "ns"):
+                raise ValueError(f"Unsupported NumPy temporal dtype {value.dtype}")
+            if isinstance(value, np.ma.MaskedArray):
+                # Arrow uses the explicit mask instead of detecting NaT as well.
+                value = value.filled(value.dtype.type("NaT", unit))
+            if value.ndim == 0:
+                return pa.array(value.reshape(1))[0]
+            if value.ndim == 1:
+                return list(pa.array(value))
+            return [_serialized_value(child, None) for child in value]
+        if value.dtype.names is not None:
+            # Structured arrays can contain temporal fields at any depth.
+            value = list(value) if value.ndim else tuple(value[()])
+        else:
+            value = value.tolist()
+    if value is None:
+        return None
+    annotation = _unwrap_optional_annotation(annotation) or annotation
+    fields = {}
+    positional = False
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.BaseModel):
+        fields = annotation.model_fields
+        if isinstance(value, tuple):
+            # A model serializer may return positional values or name/value pairs.
+            if all(
+                isinstance(pair, (tuple, list))
+                and len(pair) == 2
+                and isinstance(pair[0], str)
+                for pair in value
+            ):
+                pairs = dict(value)
+                if len(pairs) != len(value):
+                    raise ValueError("Duplicate names in serialized Pydantic record")
+                value = pairs
+            else:
+                value = dict(zip(fields, value, strict=True))
+                positional = True
+    if isinstance(value, tuple) and isinstance(dtype, pa.StructType):
+        # Arrow interprets tuples positionally and lists as key/value pairs.
+        if len(set(dtype.names)) != len(dtype):
+            raise ValueError("Duplicate names in serialized Pydantic struct")
+        value = dict(zip(dtype.names, value, strict=True))
+    if isinstance(value, Mapping):
+        types = (
+            {field.name: field.type for field in dtype}
+            if isinstance(dtype, (pa.Schema, pa.StructType))
+            else {}
+        )
+        # Prefer dump keys when they fit. A declared-name schema can require
+        # renaming a whole cycle of aliases, including keys already in the schema.
+        aliases = (
+            _dump_names(annotation, value.keys()) if fields and not positional else {}
+        )
+        use_names = (
+            types
+            and set(aliases.values()) <= types.keys()
+            and not aliases.keys() <= types.keys()
+        )
+        result = {}
+        for key, item in value.items():
+            name = aliases.get(key, key)
+            target = name if use_names or (key not in types and name in types) else key
+            if target in result:
+                raise ValueError(f"Duplicate serialized Pydantic field {target!r}")
+            field = fields.get(name)
+            result[target] = _serialized_value(
+                item,
+                field.annotation if field is not None else None,
+                types.get(target),
+            )
+        return result
+    if isinstance(value, list) and value and all(type(x) is float for x in value):
+        # Keep the dump's precision for bulk validation of dense embeddings.
+        return np.asarray(value)
+    if isinstance(value, (list, tuple, Iterator)):
+        child_type = (
+            dtype.value_type
+            if isinstance(dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType))
+            else None
+        )
+        return [
+            _serialized_value(
+                item,
+                _sequence_item_type(annotation, i),
+                child_type,
+            )
+            for i, item in enumerate(value)
+        ]
+    return _enum_values(value)
+
+
+def _matches_dump(value, stored):
+    if isinstance(value, pa.ExtensionScalar) and value.type.storage_type == stored.type:
+        return value.value.equals(stored) if value.is_valid else not stored.is_valid
+    if isinstance(value, pa.Scalar):
+        return value.equals(stored)
+    if isinstance(value, np.ndarray):
+        if (
+            isinstance(stored, pa.ListScalar)
+            and stored.is_valid
+            and pa.types.is_floating(stored.type.value_type)
+            and stored.values.null_count == 0
+        ):
+            return np.array_equal(
+                value, stored.values.to_numpy(zero_copy_only=False), equal_nan=True
+            )
+        value = value.tolist()
+    if (
+        isinstance(value, list)
+        and isinstance(stored, pa.ListScalar)
+        and stored.is_valid
+    ):
+        stored = stored.values
+        return len(value) == len(stored) and all(
+            _matches_dump(x, y) for x, y in zip(value, stored)
+        )
+    if (
+        isinstance(value, dict)
+        and stored.is_valid
+        and isinstance(stored, pa.StructScalar)
+    ):
+        return all(
+            k in stored and _matches_dump(v, stored[k]) for k, v in value.items()
+        )
+    stored = stored.as_py()
+    if isinstance(value, float) and math.isnan(value):
+        return isinstance(stored, float) and math.isnan(stored)
+    return value == stored
+
+
+def _dump_fields(model, rows):
+    fields = model.model_fields
+    names = dict.fromkeys(key for row in rows for key in row)
+    aliases = _dump_names(model, names.keys())
+    for name in names if rows else (aliases or fields):
+        yield name, fields.get(aliases.get(name, name))
+
+
+def _declared_dump_type(annotation, field, values):
+    annotation = _unwrap_optional_annotation(annotation) or annotation
+    if inspect.isclass(annotation) and issubclass(annotation, pydantic.BaseModel):
+        rows = [v for v in values if isinstance(v, dict)]
+        fields = []
+        for name, child in _dump_fields(annotation, rows):
+            if child is None:
+                continue
+            dtype = _declared_dump_type(
+                child.annotation, child, (row.get(name) for row in rows)
+            )
+            nullable = (
+                pa.types.is_null(dtype)
+                or is_nullable(child)
+                or any(row.get(name) is None for row in rows)
+            )
+            fields.append(pa.field(name, dtype, nullable))
+        return pa.struct(fields)
+    if (
+        getattr(annotation, "__origin__", None) in (list, tuple)
+        and getattr(annotation, "__args__", ())
+        and not _is_mixed_tuple(annotation)
+    ):
+        items = (item for row in values if isinstance(row, list) for item in row)
+        return pa.list_(_declared_dump_type(annotation.__args__[0], field, items))
+    try:
+        return _pydantic_type_to_arrow_type(annotation, field)
+    except (TypeError, ValueError, NotImplementedError):
+        # Only this leaf needs inference. Its siblings may still carry vector
+        # dimensions, dictionary encodings or a type for an all-null field.
+        return pa.null()
+
+
+def _inferred_column(name, values, dtype):
+    try:
+        return _serialized_column(name, values, dtype, infer=True)
+    except ValueError:
+        if dtype is None:
+            raise
+
+    # A changed leaf must not erase sibling types or fixed vector dimensions.
+    present = [v for v in values if v is not None]
+    if pa.types.is_struct(dtype) and all(isinstance(v, dict) for v in present):
+        fields = []
+        for field in dtype:
+            children = [v.get(field.name) for v in present]
+            child = _inferred_column(field.name, children, field.type)
+            fields.append(
+                field.with_type(child.type).with_nullable(
+                    field.nullable or child.null_count > 0
+                )
+            )
+        names = set(dtype.names)
+        for key in dict.fromkeys(k for v in present for k in v if k not in names):
+            child = _serialized_column(key, [v.get(key) for v in present], None)
+            fields.append(pa.field(key, child.type))
+        dtype = pa.struct(fields)
+    elif isinstance(dtype, (pa.ListType, pa.FixedSizeListType)) and all(
+        isinstance(v, (list, np.ndarray)) for v in present
+    ):
+        children = [item for v in present for item in v]
+        child = _inferred_column(name, children, dtype.value_type)
+        size = dtype.list_size if pa.types.is_fixed_size_list(dtype) else -1
+        dtype = pa.list_(child.type, size)
+    else:
+        dtype = None
+    return _serialized_column(name, values, dtype)
+
+
+def _dense_source_type(values, dtype):
+    if not isinstance(dtype, (pa.ListType, pa.FixedSizeListType)):
+        return None
+    if pa.types.is_floating(dtype.value_type):
+        if not all(v is None or isinstance(v, np.ndarray) for v in values):
+            return None
+        child = pa.float64()
+    elif isinstance(dtype.value_type, (pa.ListType, pa.FixedSizeListType)):
+        if not all(v is None or isinstance(v, list) for v in values):
+            return None
+        child = _dense_source_type(
+            [item for v in values if v is not None for item in v], dtype.value_type
+        )
+        if child is None:
+            return None
+    else:
+        return None
+    size = dtype.list_size if pa.types.is_fixed_size_list(dtype) else -1
+    return pa.list_(child, size)
+
+
+def _cast_temporal_scalars(value, dtype):
+    # Arrow builders require exact scalar types. Convert units with Arrow's
+    # safe cast and check the reverse cast for conversions such as date32.
+    if isinstance(value, pa.Scalar) and pa.types.is_temporal(dtype):
+        # A round trip can restore the same integer after dropping a timezone.
+        if pa.types.is_timestamp(dtype):
+            compatible = pa.types.is_timestamp(value.type) and value.type.tz == dtype.tz
+        else:
+            compatible = any(
+                kind(value.type) and kind(dtype)
+                for kind in (pa.types.is_time, pa.types.is_date, pa.types.is_duration)
+            )
+        if not compatible:
+            raise ValueError(f"Cannot preserve {value.type} as {dtype}")
+        converted = value.cast(dtype)
+        if not converted.cast(value.type).equals(value):
+            raise ValueError(f"Cannot preserve {value.type} as {dtype}")
+        return converted
+    if isinstance(value, dict) and pa.types.is_struct(dtype):
+        return {
+            key: _cast_temporal_scalars(item, dtype.field(key).type)
+            if key in dtype.names
+            else item
+            for key, item in value.items()
+        }
+    if isinstance(value, list) and isinstance(
+        dtype, (pa.ListType, pa.LargeListType, pa.FixedSizeListType)
+    ):
+        return [_cast_temporal_scalars(item, dtype.value_type) for item in value]
+    return value
+
+
+def _serialized_column(name, values, dtype, *, infer=False):
+    # Arrow can truncate floats even when constructing a nested integer array.
+    try:
+        source_type = _dense_source_type(values, dtype)
+        if source_type is not None:
+            source = pa.array(values, type=source_type)
+            column = source.cast(dtype)
+            # Casting changes only the floating leaves. Arrow's equals treats
+            # two NaNs as unequal, even if both are exactly representable.
+            before, after = source, column
+            while not pa.types.is_floating(before.type):
+                before, after = before.values, after.values
+            if np.array_equal(
+                before.to_numpy(zero_copy_only=False),
+                after.to_numpy(zero_copy_only=False),
+                equal_nan=True,
+            ):
+                return column
+            if infer:
+                return source
+        else:
+            try:
+                column = pa.array(values, type=dtype)
+            except pa.ArrowInvalid:
+                if dtype is None:
+                    # Arrow cannot infer mixed Python and Arrow scalars when
+                    # the first non-null value is an Arrow scalar.
+                    first = next((v for v in values if v is not None), None)
+                    if not isinstance(first, pa.Scalar) or not pa.types.is_temporal(
+                        first.type
+                    ):
+                        raise
+                    dtype = first.type
+                values = [_cast_temporal_scalars(v, dtype) for v in values]
+                column = pa.array(values, type=dtype)
+    except (TypeError, ValueError, OverflowError, NotImplementedError) as exc:
+        raise ValueError(
+            f"Cannot convert serialized Pydantic field {name!r}: {exc}"
+        ) from exc
+    for i, (value, scalar) in enumerate(zip(values, column, strict=True)):
+        if not _matches_dump(value, scalar):
+            raise ValueError(
+                f"Cannot preserve serialized Pydantic field {name!r} at row {i} "
+                f"as {column.type}"
+            )
+    return column
+
+
+def _serialized_table(model, data, schema):
+    rows = [_serialized_value(item.model_dump(), model, schema) for item in data]
+    if not all(isinstance(row, dict) and row for row in rows):
+        raise ValueError("Pydantic serialization must produce nonempty records")
+    if schema is not None:
+        names = set(schema.names)
+        for i, row in enumerate(rows):
+            if extra := row.keys() - names:
+                raise ValueError(
+                    f"Schema omits serialized Pydantic fields {extra} at row {i}"
+                )
+        columns = [
+            _serialized_column(
+                field.name, [row.get(field.name) for row in rows], field.type
+            )
+            for field in schema
+        ]
+        return pa.Table.from_arrays(columns, schema=schema)
+
+    # Keep declared vector dimensions, dictionary encoding and all-null types
+    # when they still describe the dump. Infer changed or additional columns.
+    columns = []
+    inferred_fields = []
+    for name, field in _dump_fields(model, rows):
+        values = [row.get(name) for row in rows]
+        dtype = (
+            _declared_dump_type(field.annotation, field, values)
+            if field is not None
+            else None
+        )
+        nullable = True
+        column = _inferred_column(name, values, dtype)
+        if field is not None and column.type == dtype:
+            nullable = is_nullable(field) or column.null_count > 0
+        columns.append(column)
+        inferred_fields.append(pa.field(name, column.type, nullable=nullable))
+    return pa.Table.from_arrays(columns, schema=pa.schema(inferred_fields))
+
+
 def _use_declared_names(model, schema: pa.Schema) -> bool:
     """Recognize plain scalar models written back with their inferred schema."""
     if not _PYDANTIC_V2 or not model.model_config.get("serialize_by_alias"):
         return False
     fields = model.model_fields
-    decorators = model.__pydantic_decorators__
-    # A custom serializer can change values as well as names. Nested models
-    # may have their own serialization policy.
-    if (
-        schema.names != list(fields)
-        or model.model_dump is not pydantic.BaseModel.model_dump
-        or model.model_config.get("extra") == "allow"
-        or any(
-            "__get_pydantic_core_schema__" in base.__dict__
-            for base in model.__mro__
-            if base is not pydantic.BaseModel
-        )
-        or decorators.model_serializers
-        or decorators.field_serializers
-        or decorators.computed_fields
-    ):
+    if schema.names != list(fields):
         return False
     for field in fields.values():
         annotation = _unwrap_optional_annotation(field.annotation) or field.annotation

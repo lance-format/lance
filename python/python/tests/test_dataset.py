@@ -503,6 +503,456 @@ def test_from_pydantic_model_read_only_rows(tmp_path: Path, wrap):
     assert ds.to_table()["count"].to_pylist() == [3, 7]
 
 
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("dtype", [None, pa.float64(), pa.float32(), pa.int64()])
+def test_pydantic_serialized_list(tmp_path, entry_point, dtype):
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int]
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            return [v / 100 for v in values]
+
+    rows = [Payment(amounts=[]), Payment(amounts=[175, 101])]
+    schema = pa.schema([("amounts", pa.list_(dtype))]) if dtype else None
+
+    def write():
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, tmp_path, schema=schema)
+        return lance.LanceDataset.from_pydantic_model(
+            Payment, rows, tmp_path, schema=schema
+        )
+
+    if dtype in (pa.int64(), pa.float32()):
+        with pytest.raises(ValueError, match="amounts.*row 1"):
+            write()
+    else:
+        assert write().to_table().to_pylist() == [row.model_dump() for row in rows]
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize(
+    "source, target, tick, expected",
+    [
+        ("ns", "ns", 1, 1),
+        ("us", "ns", 1, 1000),
+        ("ns", "us", 1000, 1),
+        ("ns", "us", 1, None),
+    ],
+)
+def test_pydantic_arrow_nanoseconds(
+    tmp_path, entry_point, source, target, tick, expected
+):
+    from pydantic import field_serializer
+
+    class Clock(BaseModel):
+        tick: int | None
+
+        @field_serializer("tick")
+        def serialize_tick(self, value):
+            tick = pa.scalar(value, pa.time64(source))
+            return {"direct": tick, "nested": pa.scalar({"times": [tick]})}
+
+    time_type = pa.time64(target)
+    nested = pa.struct([("times", pa.list_(time_type))])
+    schema = pa.schema(
+        [("tick", pa.struct([("direct", time_type), ("nested", nested)]))]
+    )
+    rows = [Clock(tick=tick), Clock(tick=None)]
+
+    def write():
+        kwargs = dict(schema=schema, max_rows_per_file=1)
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, tmp_path, **kwargs)
+        return lance.LanceDataset.from_pydantic_model(Clock, rows, tmp_path, **kwargs)
+
+    if expected is None:
+        with pytest.raises(ValueError, match="tick.*lose data"):
+            write()
+        return
+    write()
+    ticks = lance.dataset(tmp_path).to_table()["tick"].combine_chunks()
+    assert ticks.field("direct").cast(pa.int64()).to_pylist() == [expected, None]
+    times = ticks.field("nested").field("times").values
+    assert times.cast(pa.int64()).to_pylist() == [expected, None]
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_numpy_temporal(tmp_path, entry_point):
+    from pydantic import model_serializer
+
+    class Clock(BaseModel):
+        tick: int | None
+
+        @model_serializer
+        def serialize(self):
+            return {
+                "tick": np.datetime64(self.tick, "ns"),
+                "record": np.array((self.tick,), dtype=[("ts", "datetime64[ns]")]),
+                "nested": {"elapsed": np.array([self.tick], dtype="timedelta64[ns]")},
+                "masked_tick": np.ma.array(
+                    self.tick, dtype="datetime64[ns]", mask=False
+                ),
+                "masked_elapsed": np.ma.array(
+                    [[self.tick, 2, None]],
+                    dtype="timedelta64[ns]",
+                    mask=[[False, True, False]],
+                ),
+            }
+
+    rows = [Clock(tick=1), Clock(tick=None)]
+    if entry_point == "write_dataset":
+        lance.write_dataset(rows, tmp_path, max_rows_per_file=1)
+    else:
+        lance.LanceDataset.from_pydantic_model(
+            Clock, rows, tmp_path, max_rows_per_file=1
+        )
+    table = lance.dataset(tmp_path).to_table()
+    ticks = table["tick"].combine_chunks()
+    assert ticks.equals(pa.array([1, None], pa.timestamp("ns")))
+    assert table["record"].combine_chunks().values.equals(ticks)
+    assert table["masked_tick"].combine_chunks().equals(ticks)
+    masked_elapsed = table["masked_elapsed"].combine_chunks().values
+    assert masked_elapsed.equals(
+        pa.array([[1, None, None], [None, None, None]], pa.list_(pa.duration("ns")))
+    )
+    elapsed = table["nested"].combine_chunks().field("elapsed")
+    assert elapsed.equals(pa.array([[1], [None]], pa.list_(pa.duration("ns"))))
+
+
+def test_pydantic_numpy_temporal_multiplier(tmp_path):
+    from pydantic import field_serializer
+
+    class Clock(BaseModel):
+        tick: int
+
+        @field_serializer("tick")
+        def serialize(self, tick):
+            return np.array(tick, dtype="datetime64[2ns]")
+
+    with pytest.raises(ValueError, match=r"datetime64\[2ns\]"):
+        lance.write_dataset([Clock(tick=1)], tmp_path)
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_wrapped_arrow_time(tmp_path, entry_point):
+    from pydantic import model_serializer
+
+    class ClockType(pa.ExtensionType):
+        def __init__(self):
+            super().__init__(pa.time64("ns"), "lance.test.nanoclock")
+
+        def __arrow_ext_serialize__(self):
+            return b""
+
+        @classmethod
+        def __arrow_ext_deserialize__(cls, storage_type, serialized):
+            return cls()
+
+    clock = ClockType()
+    ticks = pa.array([1, None], pa.time64("ns"))
+    codes = pa.array([0, 0], pa.int8())
+    extension = pa.ExtensionArray.from_storage(clock, ticks)
+    wrapped = {
+        "extension": extension,
+        "storage": extension,
+        "dense": pa.UnionArray.from_dense(codes, pa.array([0, 1], pa.int32()), [ticks]),
+        "sparse": pa.UnionArray.from_sparse(codes, [ticks]),
+        "encoded": pa.RunEndEncodedArray.from_arrays([1, 2], ticks),
+    }
+
+    class Row(BaseModel):
+        index: int
+
+        @model_serializer
+        def serialize(self):
+            return {name: array[self.index] for name, array in wrapped.items()}
+
+    schema = pa.schema(
+        [(name, clock if name == "extension" else ticks.type) for name in wrapped]
+    )
+    rows = [Row(index=0), Row(index=1)]
+    pa.register_extension_type(clock)
+    try:
+        if entry_point == "write_dataset":
+            lance.write_dataset(rows, tmp_path, schema=schema)
+        else:
+            lance.LanceDataset.from_pydantic_model(Row, rows, tmp_path, schema=schema)
+        table = lance.dataset(tmp_path).to_table()
+        for name in wrapped:
+            column = table[name].combine_chunks()
+            if name == "extension":
+                column = column.storage
+            assert column.cast(pa.int64()).to_pylist() == [1, None], name
+    finally:
+        pa.unregister_extension_type(clock.extension_name)
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_arrow_timezone(tmp_path, entry_point):
+    from zoneinfo import ZoneInfo
+
+    from pydantic import field_serializer
+
+    timestamp = pa.timestamp("us", "America/New_York")
+
+    class Event(BaseModel):
+        ts: datetime
+
+        @field_serializer("ts")
+        def serialize_ts(self, value):
+            return pa.scalar(value, timestamp) if value.day == 1 else value
+
+    rows = [
+        Event(ts=datetime(2025, 1, day, 7, tzinfo=ZoneInfo(timestamp.tz)))
+        for day in (1, 2)
+    ]
+
+    def write(path, schema=None):
+        if entry_point == "write_dataset":
+            return lance.write_dataset(rows, path, schema=schema)
+        return lance.LanceDataset.from_pydantic_model(Event, rows, path, schema=schema)
+
+    for path in (tmp_path / "arrow_first", tmp_path / "python_first"):
+        write(path)
+        stored = lance.dataset(path).to_table()["ts"].combine_chunks()
+        assert stored.equals(pa.array([row.ts for row in rows], type=timestamp))
+        rows.reverse()
+    with pytest.raises(ValueError, match="ts.*timestamp"):
+        write(tmp_path / "naive", pa.schema([("ts", pa.timestamp("us"))]))
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("as_iterator", [False, True])
+def test_pydantic_integer_serializer_append(tmp_path, entry_point, as_iterator):
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int | None] | None
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            if values is None:
+                return None
+            result = [value / 100 if value is not None else None for value in values]
+            return iter(result) if as_iterator else result
+
+    schema = pa.schema([("amounts", pa.list_(pa.int64()))])
+
+    def write(data, **kwargs):
+        if entry_point == "write_dataset":
+            return lance.write_dataset(data, tmp_path, schema=schema, **kwargs)
+        return lance.LanceDataset.from_pydantic_model(
+            Payment, data, tmp_path, schema=schema, **kwargs
+        )
+
+    rows = [Payment(amounts=None), Payment(amounts=[]), Payment(amounts=[200, None])]
+    ds = write(rows, max_rows_per_file=1)
+    assert len(ds.get_fragments()) == 3
+    before = ds.to_table()
+    assert before.to_pylist() == [
+        {"amounts": None},
+        {"amounts": []},
+        {"amounts": [2, None]},
+    ]
+    with pytest.raises(ValueError, match="amounts.*row 0"):
+        write([Payment(amounts=[175])], mode="append")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == ds.version
+    assert reopened.to_table() == before
+
+
+@pytest.mark.parametrize("serialized", [[float(2**63)], [float("inf")], [float("nan")]])
+def test_pydantic_rejects_invalid_integer_list(tmp_path, serialized):
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int]
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            return serialized
+
+    schema = pa.schema([("amounts", pa.list_(pa.int64()))])
+    uri = tmp_path / "payments"
+    with pytest.raises(ValueError, match="amounts"):
+        lance.write_dataset([Payment(amounts=[])], uri, schema=schema)
+    assert not uri.exists()
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType])
+@pytest.mark.parametrize(
+    "dtype",
+    [None, pa.list_(pa.int64()), pa.large_list(pa.int64()), pa.list_(pa.int64(), 1)],
+)
+def test_pydantic_mapping_is_not_a_sequence(tmp_path, entry_point, wrap, dtype):
+    from pydantic import field_serializer
+
+    class Payment(BaseModel):
+        amounts: list[int]
+
+        @field_serializer("amounts")
+        def dollars(self, values):
+            return wrap({7: 1.75})
+
+    schema = pa.schema([("amounts", dtype)]) if dtype else None
+    rows = [Payment(amounts=[175])]
+    uri = tmp_path / "payments"
+    with pytest.raises(ValueError, match="amounts"):
+        if entry_point == "write_dataset":
+            lance.write_dataset(rows, uri, schema=schema)
+        else:
+            lance.LanceDataset.from_pydantic_model(Payment, rows, uri, schema=schema)
+    assert not uri.exists()
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_serialized_record_keys(tmp_path, entry_point):
+    from pydantic import ConfigDict, computed_field, field_serializer
+
+    class Row(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        price: int
+        optional: int | None = None
+        discount: int = 0
+
+        @field_serializer("discount")
+        def serialize_discount(self, value):
+            return value or None
+
+        @computed_field
+        @property
+        def dollars(self) -> float:
+            return self.price / 100
+
+    rows = [Row(price=175), Row(price=240, discount=10, note="paid")]
+    if entry_point == "write_dataset":
+        lance.write_dataset(rows, tmp_path)
+    else:
+        lance.LanceDataset.from_pydantic_model(Row, rows, tmp_path)
+    ds = lance.dataset(tmp_path)
+    assert not ds.schema.field("price").nullable
+    assert ds.schema.field("optional") == pa.field("optional", pa.int64())
+    assert ds.schema.field("discount").nullable
+    assert ds.schema.field("note").nullable
+    assert ds.to_table().to_pylist() == [
+        dict(rows[0].model_dump(), note=None),
+        rows[1].model_dump(),
+    ]
+    with pytest.raises(ValueError, match="dollars"):
+        lance.write_dataset(
+            rows, tmp_path / "partial", schema=pa.schema([("price", pa.int64())])
+        )
+
+
+def test_pydantic_overridden_dump(tmp_path):
+    class Row(BaseModel):
+        count: int
+
+        def model_dump(self, **kwargs):
+            return {"ratio": self.count / 100}
+
+    row = Row(count=175)
+    ds = lance.LanceDataset.from_pydantic_model(Row, [row], tmp_path)
+    assert ds.to_table().to_pylist() == [row.model_dump()]
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "serialized"),
+    [
+        (int, 175, 1.75),
+        (object, 175, "1.75"),
+        (tuple[int, ...], (), (1.75,)),
+        (list[list[int]], [], [[], [None, 1.75]]),
+    ],
+)
+def test_pydantic_nested_custom_dump(tmp_path, annotation, value, serialized):
+    from lance.pydantic import pydantic_to_schema
+    from pydantic import field_serializer
+
+    class Child(BaseModel):
+        amount: annotation
+        label: str | None = None
+
+        @field_serializer("amount")
+        def dollars(self, value):
+            return serialized
+
+    class Row(BaseModel):
+        children: list[Child]
+
+    row = Row(children=[Child(amount=value)])
+    ds = lance.write_dataset([row], tmp_path / "inferred")
+    assert ds.to_table().to_pylist() == [row.model_dump(mode="json")]
+    paid = Row(children=[Child(amount=value, label="paid")])
+    ds = lance.write_dataset(
+        [paid], tmp_path / "inferred", mode="append", schema=ds.schema
+    )
+    assert (
+        ds.to_table()["children"][1].as_py() == paid.model_dump(mode="json")["children"]
+    )
+    if annotation is not object:
+        with pytest.raises(ValueError, match="children"):
+            lance.write_dataset(
+                [row], tmp_path / "integer", schema=pydantic_to_schema(Row)
+            )
+
+
+@pytest.mark.parametrize("value, dtype", [(0.5, pa.float32()), (0.1, pa.float64())])
+def test_pydantic_serialized_embeddings(tmp_path, value, dtype):
+    from lance.pydantic import MultiVector, Vector
+    from pydantic import field_serializer
+
+    class Nested(BaseModel):
+        vector: Vector(2)
+
+    class Row(BaseModel):
+        id: int
+        vector: Vector(2)
+        embeddings: MultiVector(2)
+        nested: Nested
+
+        @field_serializer("id")
+        def serialize_id(self, value):
+            return str(value)
+
+    vector = [value, 1.0]
+    row = Row(id=1, vector=vector, embeddings=[vector], nested=Nested(vector=vector))
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.schema.field("vector").type == pa.list_(dtype, 2)
+    assert ds.schema.field("embeddings").type == pa.list_(pa.list_(dtype, 2))
+    assert ds.schema.field("nested").type.field("vector").type == pa.list_(dtype, 2)
+    assert ds.to_table().to_pylist() == [row.model_dump()]
+
+
+@pytest.mark.parametrize("container", [list, tuple])
+def test_pydantic_nested_dump_keys(tmp_path, container):
+    from pydantic import ConfigDict, Field, model_serializer
+
+    class Payment(BaseModel):
+        amount: int
+
+        @model_serializer
+        def dollars(self):
+            return {"dollars": self.amount / 100}
+
+    class Invoice(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        payments: list[Payment] if container is list else tuple[Payment, ...]
+        label: str | None = Field(None, serialization_alias="note")
+
+    class Row(BaseModel):
+        invoice: Invoice
+
+    row = Row(invoice=Invoice(payments=[Payment(amount=175)]))
+    ds = lance.write_dataset([row], tmp_path)
+    assert ds.to_table().to_pylist() == [row.model_dump(mode="json")]
+    assert ds.schema.field("invoice").type.field("note").type == pa.string()
+
+
 def test_from_pydantic_model_nested_tuple_iterator(tmp_path: Path):
     from pydantic import field_serializer
 
@@ -534,10 +984,11 @@ def test_from_pydantic_model_mixed_tuple_duplicate_struct_key(tmp_path: Path):
             return {"count": pair[0], b"count": pair[1]}
 
     schema = pa.schema([("pair", pa.struct([("count", pa.int64())]))])
-    ds = lance.LanceDataset.from_pydantic_model(
-        Row, [Row(pair=(7, 0.875))], tmp_path, schema=schema
-    )
-    assert ds.to_table()["pair"].to_pylist() == [{"count": 7}]
+    # Both keys resolve to the same Arrow field. Silently picking one drops data.
+    with pytest.raises(ValueError, match="pair"):
+        lance.LanceDataset.from_pydantic_model(
+            Row, [Row(pair=(7, 0.875))], tmp_path, schema=schema
+        )
 
 
 @pytest.mark.parametrize(
@@ -609,6 +1060,214 @@ def test_from_pydantic_model_timestamp_tuple_precision(tmp_path: Path):
             mode="append",
         )
     assert lance.dataset(tmp_path).version == ds.version
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+def test_pydantic_serialized_positional_struct(tmp_path, write):
+    from pydantic import field_serializer
+
+    class Prediction(BaseModel):
+        model: int
+        result: tuple[int, float]
+
+        @field_serializer("model")
+        def serialize_model(self, value):
+            return str(value)
+
+    dtype = pa.struct([("class_id", pa.int64()), ("confidence", pa.float64())])
+    schema = pa.schema([("model", pa.string()), ("result", dtype)])
+    args = () if write is lance.write_dataset else (Prediction,)
+    row = Prediction(model=3, result=(7, 0.875))
+    for mode in ("create", "append"):
+        write(*args, [row], tmp_path, schema=schema, mode=mode)
+    assert (
+        lance.dataset(tmp_path).to_table().to_pylist()
+        == [{"model": "3", "result": {"class_id": 7, "confidence": 0.875}}] * 2
+    )
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
+@pytest.mark.parametrize(
+    "by_alias,schema_mode",
+    [
+        (False, "infer"),
+        (False, "dump"),
+        (True, "infer"),
+        (True, "dump"),
+        (True, "declared"),
+    ],
+)
+@pytest.mark.parametrize("nested", [False, True])
+def test_pydantic_aliased_model_tuple(tmp_path, write, schema_mode, nested, by_alias):
+    from lance.pydantic import pydantic_to_schema
+    from pydantic import ConfigDict, Field, model_serializer
+
+    class Point(BaseModel):
+        latitude: float
+        longitude: float
+
+        @model_serializer
+        def coordinates(self):
+            return self.latitude, self.longitude
+
+    class ReversedPoint(BaseModel):
+        longitude: float
+        latitude: float
+
+        @model_serializer
+        def coordinates(self):
+            return self.longitude, self.latitude
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=by_alias)
+        point: Point = Field(serialization_alias="other")
+        other: ReversedPoint = Field(serialization_alias="point")
+        origin: Point = Field(serialization_alias="location")
+
+    paris = {"latitude": 48.85, "longitude": 2.35}
+    nyc = {"latitude": 40.7, "longitude": -74.0}
+    row = Row(point=Point(**paris), other=ReversedPoint(**nyc), origin=Point(**paris))
+    expected = (
+        {"other": paris, "point": nyc, "location": paris}
+        if by_alias and schema_mode != "declared"
+        else {"point": paris, "other": nyc, "origin": paris}
+    )
+    dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
+    schema = pa.schema([(name, dtype) for name in expected])
+    if nested:
+
+        class Outer(BaseModel):
+            rows: list[Row]
+
+        row = Outer(rows=[row])
+        expected = {"rows": [expected]}
+        schema = pa.schema([("rows", pa.list_(pa.struct(schema)))])
+    if schema_mode == "declared":
+        schema = pydantic_to_schema(type(row))
+    elif schema_mode == "infer":
+        schema = None
+    args = () if write is lance.write_dataset else (type(row),)
+    for mode in ("create", "append"):
+        write(*args, [row], tmp_path, schema=schema, mode=mode)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [expected] * 2
+
+
+def test_pydantic_overridden_dump_alias(tmp_path):
+    from pydantic import Field, model_serializer
+
+    class Point(BaseModel):
+        latitude: float
+        longitude: float
+
+        @model_serializer
+        def coordinates(self):
+            return self.latitude, self.longitude
+
+    class Row(BaseModel):
+        point: Point = Field(serialization_alias="location")
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(by_alias=True, **kwargs)
+
+    dtype = pa.struct([("longitude", pa.float64()), ("latitude", pa.float64())])
+    schema = pa.schema([("location", dtype)])
+    row = Row(point=Point(latitude=48.85, longitude=2.35))
+    lance.write_dataset([row], tmp_path, schema=schema)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [
+        {"location": {"latitude": 48.85, "longitude": 2.35}}
+    ]
+
+
+def test_pydantic_ambiguous_overridden_dump(tmp_path):
+    from pydantic import Field
+
+    class Row(BaseModel):
+        left: int = Field(serialization_alias="right")
+        right: int = Field(serialization_alias="left")
+
+        def model_dump(self, **kwargs):
+            return super().model_dump(by_alias=True, **kwargs)
+
+    with pytest.raises(ValueError, match="Ambiguous aliases"):
+        lance.write_dataset([Row(left=1, right=2)], tmp_path)
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("by_alias", [False, True])
+@pytest.mark.parametrize("as_list", [False, True])
+@pytest.mark.parametrize("hook", ["model_dump", "field_serializer"])
+def test_pydantic_parent_dump_ambiguous_aliases(tmp_path, by_alias, as_list, hook):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Child(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=not by_alias)
+        point: int = Field(serialization_alias="other")
+        other: int = Field(serialization_alias="point")
+
+    class Parent(BaseModel):
+        child: list[Child] if as_list else Child
+
+        if hook == "model_dump":
+
+            def model_dump(self, **kwargs):
+                return super().model_dump(by_alias=by_alias, **kwargs)
+
+        else:
+
+            @field_serializer("child")
+            def serialize_child(self, value):
+                if as_list:
+                    return [item.model_dump(by_alias=by_alias) for item in value]
+                return value.model_dump(by_alias=by_alias)
+
+    child = Child(point=1, other=2)
+    row = Parent(child=[child] if as_list else child)
+    with pytest.raises(ValueError, match="Ambiguous aliases.*Child"):
+        lance.write_dataset([row], tmp_path)
+    assert not any(tmp_path.iterdir())
+
+
+def test_pydantic_excluded_alias(tmp_path):
+    from lance.pydantic import pydantic_to_schema
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        first: int | None = Field(serialization_alias="x")
+        hidden: int | None = Field(serialization_alias="x", exclude=True)
+
+        @field_serializer("first")
+        def increment(self, value):
+            return value + 1
+
+    row = Row(first=7, hidden=22)
+    lance.write_dataset([row], tmp_path, schema=pydantic_to_schema(Row))
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [
+        {"first": 8, "hidden": None}
+    ]
+
+
+def test_pydantic_duplicate_dump_name(tmp_path):
+    from pydantic import ConfigDict, Field, field_serializer
+
+    class Row(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        first: int = Field(serialization_alias="second")
+        second: int
+
+        @field_serializer("first")
+        def as_text(self, value):
+            return str(value)
+
+    with pytest.raises(
+        ValueError, match="Duplicate serialized Pydantic field 'second'"
+    ):
+        lance.write_dataset([Row(first=1, second=2)], tmp_path)
+    assert not any(tmp_path.iterdir())
 
 
 def test_write_dataset_pydantic_tuple_of_field_values(tmp_path: Path):
