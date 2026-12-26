@@ -24,7 +24,7 @@ use lance_index::mem_wal::ShardManifest;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use log::{debug, info, warn};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, RwLockWriteGuard, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 use uuid::Uuid;
@@ -37,7 +37,7 @@ use super::config::ShardWriterConfig;
 use super::handlers::{IndexApplyHandler, MemTableFlushHandler, sweep_expired_frozen};
 use super::replay::{ReplayResult, replay_memtable_from_wal};
 use super::schema::{
-    Incoming, WriterSchema, prepare_logical_batches, same_index_set,
+    Incoming, WriterSchema, materialize_views, prepare_logical_batches, same_index_set,
     validate_wal_only_batch_schemas,
 };
 use super::stats::{
@@ -299,7 +299,7 @@ fn compact_views(array: ArrayRef) -> ArrayRef {
     }
 }
 
-fn contains_views(data_type: &DataType) -> bool {
+pub(super) fn contains_views(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8View | DataType::BinaryView => true,
         DataType::List(field)
@@ -835,6 +835,26 @@ impl SharedWriterState {
             .track_batch(indexes, target_indexed, target_durable)
     }
 
+    fn needs_freeze(
+        &self,
+        state: &WriterState,
+        incoming_batches: usize,
+        incoming_rows: usize,
+    ) -> bool {
+        // An empty memtable has nothing to freeze. Its indexes alone can exceed
+        // the ceiling, so rotating it would spin.
+        !state.flush_requested
+            && state.memtable.batch_count() != 0
+            && memtable_reached_flush_threshold(
+                &state.memtable,
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            )
+    }
+
     /// Check if memtable flush is needed and trigger if so.
     ///
     /// `incoming_batches` / `incoming_rows`: see [`memtable_reached_flush_threshold`].
@@ -847,26 +867,7 @@ impl SharedWriterState {
         incoming_rows: usize,
         before_freeze: impl FnOnce(&WriterSchema) -> Result<()>,
     ) -> Result<FreezeOutcome> {
-        if state.flush_requested {
-            return Ok(FreezeOutcome::Settled);
-        }
-
-        // An empty memtable has nothing to freeze, and freezing one would spin: its
-        // indexes alone can sit above the ceiling.
-        if state.memtable.batch_count() == 0 {
-            return Ok(FreezeOutcome::Settled);
-        }
-
-        let should_flush = memtable_reached_flush_threshold(
-            &state.memtable,
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        );
-
-        if !should_flush {
+        if !self.needs_freeze(state, incoming_batches, incoming_rows) {
             return Ok(FreezeOutcome::Settled);
         }
 
@@ -1664,6 +1665,10 @@ impl ShardWriter {
     /// This is more efficient than calling put() multiple times for Arrow IPC
     /// streams that contain multiple batches.
     ///
+    /// `Utf8View` and `BinaryView` inputs are materialized as the table's
+    /// `Utf8` and `Binary` columns, including inside nested fields. Each array
+    /// must fit in 32-bit offsets, counting repeated values for every row.
+    ///
     /// In memtable mode a single put or delete must fit in an empty memtable.
     /// If it exceeds [`ShardWriterConfig::max_memtable_batches`], combine batches
     /// or submit smaller writes. [`ShardWriterConfig::max_memtable_rows`] also
@@ -1712,9 +1717,13 @@ impl ShardWriter {
                 logical_schema,
                 v2_0_schema,
             } => {
-                prepare_logical_batches(logical_schema, v2_0_schema.as_ref(), &mut batches)?;
-                validate_wal_only_batch_schemas(&batches)?;
-                self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure)
+                let target =
+                    prepare_logical_batches(logical_schema, v2_0_schema.as_ref(), &mut batches)?
+                        .then_some(logical_schema.as_ref());
+                if target.is_none() {
+                    validate_wal_only_batch_schemas(&batches)?;
+                }
+                self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure, target)
                     .await
             }
         }
@@ -1861,6 +1870,25 @@ impl ShardWriter {
         Ok(result)
     }
 
+    // Prepare views outside the lock. A schema replacement publishes a new Arc,
+    // so discard a stale result (including an error) and retry from the input.
+    async fn prepare_for_current_schema<'a, T>(
+        &self,
+        state_lock: &'a RwLock<WriterState>,
+        mut prepare: impl FnMut(&WriterSchema) -> Result<T>,
+    ) -> Result<(RwLockWriteGuard<'a, WriterState>, T)> {
+        loop {
+            let schema = state_lock.read().await.schema.clone();
+            self.wal_flusher.check_poisoned()?;
+            let prepared = prepare(&schema);
+            let state = state_lock.write().await;
+            self.wal_flusher.check_poisoned()?;
+            if Arc::ptr_eq(&schema, &state.schema) {
+                return Ok((state, prepared?));
+            }
+        }
+    }
+
     /// In-memory half of [`Self::put_memtable`]: insert under `state_lock`,
     /// trigger the WAL flush, and return the watcher un-awaited for the caller
     /// to wait on. `None` when `durable_write` is off. See [`Self::put_no_wait`].
@@ -1899,6 +1927,16 @@ impl ShardWriter {
             )));
         }
 
+        let has_views = match &incoming {
+            Incoming::Rows(rows) => rows.iter().any(|batch| {
+                batch
+                    .columns()
+                    .iter()
+                    .any(|c| contains_views(c.data_type()))
+            }),
+            Incoming::Tombstones(_) => false,
+        };
+        let mut validated = None;
         // The freeze check runs inside the lock immediately after an insert, but the
         // index apply that follows it runs *outside* — and replay hands back a
         // memtable whose indexes were built after its last check too. Either way
@@ -1913,10 +1951,30 @@ impl ShardWriter {
         {
             let mut state = state_lock.write().await;
             self.wal_flusher.check_poisoned()?;
-            if writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |schema| {
-                incoming.validate_before_freeze(schema)
-            })? == FreezeOutcome::Blocked
-            {
+            let outcome = if !has_views {
+                writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |schema| {
+                    incoming.validate_before_freeze(schema)
+                })?
+            } else if !writer_state.needs_freeze(&state, 1, 1) {
+                FreezeOutcome::Settled
+            } else {
+                if !writer_state.may_freeze_memtable() {
+                    return Err(freeze_blocked_error());
+                }
+                drop(state);
+                // JSON encoding can change the input type. Keep the original
+                // for a schema change during validation or admission.
+                let (mut state, checked) = self
+                    .prepare_for_current_schema(state_lock, |schema| {
+                        let mut input = incoming.clone();
+                        input.validate_before_freeze(schema)?;
+                        Ok(input)
+                    })
+                    .await?;
+                validated = Some((state.schema.logical.clone(), checked));
+                writer_state.maybe_trigger_memtable_flush(&mut state, 1, 1, |_| Ok(()))?
+            };
+            if outcome == FreezeOutcome::Blocked {
                 return Err(freeze_blocked_error());
             }
         }
@@ -1937,17 +1995,25 @@ impl ShardWriter {
 
         let start = std::time::Instant::now();
 
-        // Acquire write lock for entire operation (atomic approach)
+        // View expansion can be large. Only commit it under the same schema.
         let (batch_positions, durable_watcher, batch_store, indexes) = {
-            let mut state = state_lock.write().await;
-            // Failure is latched under this same lock. Recheck after admission
-            // and lock waits before preparing or inserting any more rows.
-            self.wal_flusher.check_poisoned()?;
-
-            // Validate against the schema current after admission. A capacity
-            // freeze keeps that schema, and a rejected write must not publish
-            // the rows already in the active memtable.
-            let batches = incoming.shape(&state.schema)?;
+            let (mut state, batches) = if has_views {
+                self.prepare_for_current_schema(state_lock, |schema| {
+                    match validated.take() {
+                        Some((logical, checked)) if Arc::ptr_eq(&logical, &schema.logical) => {
+                            checked
+                        }
+                        _ => incoming.clone(),
+                    }
+                    .shape(schema)
+                })
+                .await?
+            } else {
+                let state = state_lock.write().await;
+                self.wal_flusher.check_poisoned()?;
+                let batches = incoming.shape(&state.schema)?;
+                (state, batches)
+            };
             if writer_state.maybe_trigger_memtable_flush(
                 &mut state,
                 incoming_batches,
@@ -2059,11 +2125,12 @@ impl ShardWriter {
 
     async fn put_wal_only(
         &self,
-        batches: Vec<RecordBatch>,
+        mut batches: Vec<RecordBatch>,
         state: &Arc<WalOnlyState>,
         wal_flush_tx: &mpsc::UnboundedSender<TriggerWalFlush>,
         trigger: &StdRwLock<WalOnlyTriggerState>,
         backpressure: &Arc<dyn BackpressureController>,
+        view_target: Option<&ArrowSchema>,
     ) -> Result<WriteResult> {
         // Reject writes on a fenced writer before enqueuing — see
         // `put_memtable_no_wait`.
@@ -2079,6 +2146,13 @@ impl ShardWriter {
             .await?;
 
         let start = std::time::Instant::now();
+
+        if let Some(target) = view_target {
+            materialize_views(&mut batches, target)?;
+            // A put can mix views and offsets. Compare the exact schemas
+            // going into the single IPC stream, including nested metadata.
+            validate_wal_only_batch_schemas(&batches)?;
+        }
 
         // Push batches into the pending queue and capture the assigned
         // [start, end) range. `next_batch_position` is monotonic across the
