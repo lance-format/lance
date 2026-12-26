@@ -184,6 +184,9 @@ def train_pq_codebook_on_accelerator(
         batch_size=256,
         columns=field_names,
         samples=256,
+        # Index builds are single-node, so train on a sample of the whole dataset
+        # even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
 
     init_centroids = next(iter(ds_init))
@@ -194,6 +197,7 @@ def train_pq_codebook_on_accelerator(
         columns=field_names,
         samples=sample_size,
         cache=True,
+        auto_detect_rank=False,
     )
 
     for sub_vector in range(num_sub_vectors):
@@ -302,6 +306,9 @@ def train_ivf_centroids_on_accelerator(
         columns=[column],
         samples=sample_size,
         filter=filt,
+        # Index builds are single-node, so train on a sample of the whole dataset
+        # even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
 
     init_centroids = _sample_init_centroids(ds, k, filter_nan)
@@ -314,6 +321,7 @@ def train_ivf_centroids_on_accelerator(
         samples=sample_size,
         filter=filt,
         cache=True,
+        auto_detect_rank=False,
     )
 
     LOGGER.info("Training IVF partitions using GPU(%s)", accelerator)
