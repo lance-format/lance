@@ -44,6 +44,10 @@ In Lance, PRs labeled `breaking-change` must update the [migration guide](../gui
 unless they also carry `no-migration-needed`. The exemption only applies to the guide.
 The breaking change still counts toward the version bump.
 
+Breaking changes to the file or index formats carry an additional constraint: they ship opt-in for a period
+before they can become the default, so that readers and writers on different releases keep interoperating.
+See [Guidelines for Mixed Version Support](./mixed_versions.md).
+
 ## Project Specific Release Process
 
 Each project maintains its own detailed release process in a file named `release_process.md`.
