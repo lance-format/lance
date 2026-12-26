@@ -3721,7 +3721,7 @@ mod zone_coverage_verification {
             ds,
             "val_overlay",
             2,
-            &[val_field_id],
+            &[val_field_id.get()],
             OverlayCoverage::dense([0].into_iter().collect()),
             vec![Arc::new(Int64Array::from(vec![200])) as ArrayRef],
         )

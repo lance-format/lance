@@ -3251,7 +3251,7 @@ mod tests {
             let mut fragment = manifest.fragments[0].clone();
             fragment.files = vec![DataFile::new(
                 "new.lance",
-                fields,
+                fields.into_iter().map(FieldId::from).collect(),
                 columns,
                 ConcreteFileVersion::V2_1,
                 None,
@@ -3262,15 +3262,15 @@ mod tests {
 
         let mut rewritten = schema.clone();
         let packed = &mut rewritten.fields[0];
-        packed.id = 3;
+        packed.id = FieldId::from(3);
         for (child, id) in packed.children.iter_mut().zip([4, 5]) {
-            child.id = id;
-            child.parent_id = 3;
+            child.id = FieldId::from(id);
+            child.parent_id = packed.id;
         }
         check(&rewritten, vec![3], vec![0]).unwrap();
 
         let mut only_child_is_new = schema;
-        only_child_is_new.fields[0].children[0].id = 4;
+        only_child_is_new.fields[0].children[0].id = FieldId::from(4);
         for (schema, fields, columns) in [
             // Only x is stored, alone or beside its struct.
             (&rewritten, vec![4], vec![0]),

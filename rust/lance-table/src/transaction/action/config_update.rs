@@ -646,7 +646,7 @@ mod tests {
             &manifest,
             vec![Action::ConfigUpdate(
                 ConfigUpdate::default().with_field_metadata(
-                    FieldRef::Committed(0),
+                    FieldRef::Committed(FieldId::from(0)),
                     merge(&[("comment", Some("unrelated"))]),
                 ),
             )],

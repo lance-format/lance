@@ -13,7 +13,7 @@ mod row_address;
 async fn write_vector_segment_metadata(
     dataset: &mut Dataset,
     index_name: &str,
-    field_id: i32,
+    field_id: FieldId,
     uuid: Uuid,
     fragment_bitmap: impl IntoIterator<Item = u32>,
     _payload: &[u8],
@@ -855,7 +855,7 @@ enum ConcurrentMutation {
 async fn apply_concurrent_mutation(
     dataset: &mut Dataset,
     mutation: ConcurrentMutation,
-    field_id: i32,
+    field_id: FieldId,
 ) {
     use crate::dataset::transaction::{Operation, Transaction};
 
@@ -869,7 +869,7 @@ async fn apply_concurrent_mutation(
             removed_fragment_ids: vec![],
             updated_fragments: vec![fragments[0].clone()],
             new_fragments: vec![],
-            fields_modified: vec![field_id as u32],
+            fields_modified: vec![field_id],
             compacted_sstables: vec![],
             fields_for_preserving_frag_bitmap: vec![],
             update_mode: None,

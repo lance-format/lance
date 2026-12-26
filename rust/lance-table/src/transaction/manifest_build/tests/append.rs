@@ -243,7 +243,7 @@ async fn test_append_reuse_encoded_fragments_pre_reserved_empty_and_tombstoned_p
 
     let mut with_tombstone = manifest_with_sized_fragments(0..3);
     let mut frags = with_tombstone.fragments.as_ref().clone();
-    frags[1].files[1].fields = vec![-2].into();
+    frags[1].files[1].fields = vec![FieldId::TOMBSTONE].into();
     with_tombstone.fragments = Arc::new(frags);
     write_manifest_message(&mut with_tombstone).await;
     assert_eq!(cached_fragment_ids(&with_tombstone), vec![0, 1, 2]);
@@ -362,7 +362,7 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
         let mut f = Fragment::new(id).with_physical_rows(4);
         f.add_file(
             format!("p{id}.lance"),
-            vec![0, 1],
+            vec![FieldId::from(0), FieldId::from(1)],
             vec![0, 1],
             ConcreteFileVersion::V2_0,
             NonZero::new(1000 + id),
@@ -370,7 +370,7 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
         if with_tombstone {
             f.add_file(
                 format!("p{id}_dead.lance"),
-                vec![-2],
+                vec![FieldId::TOMBSTONE],
                 vec![0],
                 ConcreteFileVersion::V2_0,
                 NonZero::new(500),
@@ -398,7 +398,7 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
     base.next_row_id = 12;
     base.clustering = vec![crate::format::ClusteringDefinition {
         id: 2,
-        columns: vec![0],
+        columns: vec![FieldId::from(0)],
         provider: "org.example.cluster".into(),
         version: 1,
     }];
@@ -410,8 +410,8 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
     assert_eq!(cached_fragment_ids(&base), vec![0, 1, 2]);
 
     let mut covering_idx = sample_index_metadata("cov_idx");
-    covering_idx.fields = vec![0, 1];
-    covering_idx.covering_fields = vec![1];
+    covering_idx.fields = vec![FieldId::from(0), FieldId::from(1)];
+    covering_idx.covering_fields = vec![FieldId::from(1)];
     covering_idx.minor_version = 3;
 
     let mut row_addr_idx = sample_index_metadata("btree_v1");
@@ -432,7 +432,7 @@ async fn append_combined_indices_blob_v2_range_segments_clustering_and_cache() {
     let mut new_frag = Fragment::new(0).with_physical_rows(8);
     new_frag.add_file(
         "new_blob22.lance",
-        vec![0, 1],
+        vec![FieldId::from(0), FieldId::from(1)],
         vec![0, 1],
         ConcreteFileVersion::V2_2,
         NonZero::new(2048),

@@ -627,7 +627,7 @@ pub struct Scanner {
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
     /// Columns where FTS bypasses any on-disk inverted index and scans flat
     /// with the supplied tokenizer settings, keyed by resolved final field ID.
-    flat_fts_params: Option<Arc<HashMap<i32, InvertedIndexParams>>>,
+    flat_fts_params: Option<Arc<HashMap<FieldId, InvertedIndexParams>>>,
 
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.

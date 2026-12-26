@@ -703,14 +703,14 @@ mod tests {
         // 5. Dropped column disables reuse
         let mut two_col = backed_manifest();
         let mut extra = added_field("extra");
-        extra.id = 1;
+        extra.id = FieldId::from(1);
         two_col.schema.fields.push(extra);
         let mk = |id: u64| {
             let mut f = two_col.fragments[0].clone();
             f.id = id;
             f.files = vec![DataFile::new(
                 format!("data/{id}.lance"),
-                vec![0, 1],
+                vec![FieldId::from(0), FieldId::from(1)],
                 vec![0, 1],
                 ConcreteFileVersion::V2_0,
                 NonZero::new(1024),
@@ -723,7 +723,7 @@ mod tests {
         assert_staged_reuse(
             two_col,
             vec![vec![Action::DropField(DropField::new(
-                FieldRef::Committed(1),
+                FieldRef::Committed(FieldId::from(1)),
             ))]],
             &[0, 1],
             None,
