@@ -196,6 +196,24 @@ def _matches_not_null_filter(identifier: str, filt: str) -> bool:
     )
 
 
+def _unquote_sql_root(segment: str) -> tuple[str, bool]:
+    if len(segment) >= 2 and segment.startswith("`") and segment.endswith("`"):
+        inner = segment[1:-1]
+        if "`" not in inner.replace("``", ""):
+            return inner.replace("``", "`"), True
+    return segment, False
+
+
+def _resolve_root_name(name: str, names: list[str]) -> Optional[str]:
+    if name in names:
+        return name
+    folded = name.encode("utf-8").lower()
+    return next(
+        (field for field in names if field.encode("utf-8").lower() == folded),
+        None,
+    )
+
+
 def _matches_partial_not_null_filter(
     column: str, filt: str, dataset: lance.LanceDataset
 ) -> bool:
@@ -210,8 +228,14 @@ def _matches_partial_not_null_filter(
     pref_root, pref_dot, pref_rest = prefix.partition(".")
     if col_dot != pref_dot or col_rest != pref_rest:
         return False
-    target = col_root.encode("utf-8").lower()
-    if pref_root.encode("utf-8").lower() != target:
+    if col_dot:
+        col_name, col_quoted = _unquote_sql_root(col_root)
+        pref_name, pref_quoted = _unquote_sql_root(pref_root)
+        if col_quoted != pref_quoted:
+            return False
+    else:
+        col_name, pref_name = col_root, pref_root
+    if pref_name.encode("utf-8").lower() != col_name.encode("utf-8").lower():
         return False
     raw_ds = getattr(dataset, "_ds", None)
     schema = (
@@ -222,13 +246,13 @@ def _matches_partial_not_null_filter(
     if schema is None:
         return False
     names = schema.names
-    if pref_root in names:
-        return False
-    resolved = next(
-        (name for name in names if name.encode("utf-8").lower() == target),
-        None,
+    resolved_col = (
+        _resolve_root_name(col_name, names)
+        if col_dot
+        else (col_name if col_name in names else None)
     )
-    return resolved == col_root
+    resolved_pref = _resolve_root_name(pref_name, names)
+    return resolved_col is not None and resolved_col == resolved_pref
 
 
 def _is_single_column_not_null_filter(
@@ -289,8 +313,9 @@ def _filtered_efficient_sample(
         # Names that differ only by case are different fields.
         drop_null = _matches_not_null_filter(source, filter)
     else:
-        # Match quoted names strictly and bare names by Lance's exact-then-first
-        # ASCII case-insensitive root resolution so sibling columns are not confused.
+        # Keep single quoted names exact, and resolve bare or nested roots by Lance's
+        # exact-then-first ASCII case-insensitive lookup while keeping child segments
+        # exact.
         drop_null = len(columns) == 1 and _matches_partial_not_null_filter(
             columns[0], filter, dataset
         )

@@ -3677,3 +3677,52 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
                 sibling_rev_view, 4, ["st.a"], batch_size=2, filt="St.a is not null"
             )
         )
+
+    for col_name, filt_expr in (
+        ("ST.a", "st.a is not null"),
+        ("`st`.`a`", "`ST`.`a` is not null"),
+        ("`ST`.`a`", "`st`.`a` is not null"),
+        ("`st`.a", "`ST`.a is not null"),
+    ):
+        actual = pa.Table.from_batches(
+            maybe_sample(nested_view, 4, [col_name], batch_size=2, filt=filt_expr)
+        )
+        vals = actual[col_name].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+
+    for col_name, filt_expr in (
+        ("St.a", "st.a is not null"),
+        ("`st`.`a`", "`St`.`a` is not null"),
+    ):
+        actual = pa.Table.from_batches(
+            maybe_sample(sibling_view, 4, [col_name], batch_size=2, filt=filt_expr)
+        )
+        vals = actual[col_name].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+    for col_name, filt_expr in (
+        ("St.a", "ST.a is not null"),
+        ("ST.a", "st.a is not null"),
+        ("`st`.`a`", "`ST`.`a` is not null"),
+    ):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(sibling_view, 4, [col_name], batch_size=2, filt=filt_expr)
+            )
+
+    actual_rev_ok = pa.Table.from_batches(
+        maybe_sample(
+            sibling_rev_view, 4, ["St.a"], batch_size=2, filt="ST.a is not null"
+        )
+    )
+    rev_vals = actual_rev_ok["St.a"].to_pylist()
+    assert len(rev_vals) == 4 and all(v is not None and v % 20 == 0 for v in rev_vals)
+    for col_name, filt_expr in (
+        ("St.a", "st.a is not null"),
+        ("`st`.`a`", "`St`.`a` is not null"),
+    ):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    sibling_rev_view, 4, [col_name], batch_size=2, filt=filt_expr
+                )
+            )
