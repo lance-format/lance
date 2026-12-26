@@ -48,7 +48,9 @@ use lance_core::datatypes::{BlobHandling, Field, OnMissing, Projection};
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID, ROW_OFFSET};
 use lance_datafusion::exec::{
-    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan, into_single_partition,
+    LanceExecutionOptions, StrictBatchSizeExec, analyze_plan, execute_plan,
+    execute_plan_with_context, get_session_context, get_task_context_for_resolved_plan,
+    into_single_partition,
 };
 use lance_datafusion::projection::inlinable_derived_columns;
 use lance_file::version::ConcreteFileVersion;
@@ -82,6 +84,46 @@ use super::{
     OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScanRangePlan, Scanner,
     validate_batch_size,
 };
+
+/// Only an indexed FTS leaf and simple output operators can execute here
+/// without DataFusion's function registries. In particular, a prefilter
+/// can carry an arbitrary subplan. Check concrete types so a wrapper that
+/// delegates downcasts cannot silently opt in.
+fn is_resolved_fts_plan(mut plan: &dyn ExecutionPlan) -> bool {
+    use crate::io::exec::fts::{CompoundQueryExec, MatchQueryExec, PhraseQueryExec};
+    use crate::io::exec::{AddRowIdExec, PreFilterSource};
+    use std::any::Any;
+
+    loop {
+        let node = plan as &dyn Any;
+        if let Some(projection) = node.downcast_ref::<DFProjectionExec>() {
+            if !projection
+                .expr()
+                .iter()
+                .all(|e| (e.expr.as_ref() as &dyn Any).is::<Column>())
+            {
+                return false;
+            }
+            plan = projection.input().as_ref();
+        } else if let Some(limit) = node.downcast_ref::<GlobalLimitExec>() {
+            plan = limit.input().as_ref();
+        } else if node.is::<AddRowIdExec>() {
+            let children = plan.children();
+            let [input] = children.as_slice() else {
+                return false;
+            };
+            plan = (*input).as_ref();
+        } else if let Some(leaf) = node.downcast_ref::<CompoundQueryExec>() {
+            return matches!(leaf.prefilter_source(), PreFilterSource::None);
+        } else if let Some(leaf) = node.downcast_ref::<MatchQueryExec>() {
+            return matches!(leaf.prefilter_source(), PreFilterSource::None);
+        } else if let Some(leaf) = node.downcast_ref::<PhraseQueryExec>() {
+            return matches!(leaf.prefilter_source(), PreFilterSource::None);
+        } else {
+            return false;
+        }
+    }
+}
 
 type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
 
@@ -420,10 +462,15 @@ impl Scanner {
                     Some(cap),
                 )),
             };
-            Ok(DatasetRecordBatchStream::new(execute_plan(
-                plan,
-                self.execution_options(),
-            )?))
+            let options = self.execution_options();
+            let stream = if self.full_text_query.is_some() && is_resolved_fts_plan(plan.as_ref()) {
+                let context =
+                    get_task_context_for_resolved_plan(&get_session_context(&options), &options)?;
+                execute_plan_with_context(plan, options, context)?
+            } else {
+                execute_plan(plan, options)?
+            };
+            Ok(DatasetRecordBatchStream::new(stream))
         }
         .boxed()
     }

@@ -336,7 +336,41 @@ pub fn get_task_context(
     // Build from the session state in place. `SessionContext::state` would clone
     // the whole state (every function map, rule list and option) only to drop
     // it, which is a measurable share of CPU for short queries.
-    let task_ctx = track_execution_memory(TaskContext::from(session_ctx), options);
+    configure_task_context(TaskContext::from(session_ctx), options)
+}
+
+/// Create a fresh execution context without copying the session's function registries.
+///
+/// Use only for plans known to perform no function lookup at execution time,
+/// including their children. Other plans must use [`get_task_context`].
+pub fn get_task_context_for_resolved_plan(
+    session_ctx: &SessionContext,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<TaskContext>> {
+    // Mirror DataFusion's From<&SessionState> under one read lock. Keep the
+    // session's runtime and config, but avoid cloning hundreds of UDF names.
+    let task = {
+        let state = session_ctx.state_ref();
+        let state = state.read();
+        TaskContext::new(
+            None,
+            state.session_id().to_owned(),
+            state.config().clone(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Arc::clone(state.runtime_env()),
+        )
+    };
+    configure_task_context(task, options)
+}
+
+fn configure_task_context(
+    task: TaskContext,
+    options: &LanceExecutionOptions,
+) -> Result<Arc<TaskContext>> {
+    let task_ctx = track_execution_memory(task, options);
     let Some(batch_size) = options.validated_batch_size()? else {
         return Ok(Arc::new(task_ctx));
     };
