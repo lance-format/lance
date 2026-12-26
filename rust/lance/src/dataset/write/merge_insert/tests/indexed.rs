@@ -10,8 +10,23 @@ use datafusion::execution::{
 use lance_datafusion::exec::{ExecutionMetricValue, new_session_context};
 use lance_derive::async_trait;
 
+#[rstest::rstest]
+#[case::upsert(
+    MergeInsertWriteMode::Auto,
+    WhenNotMatched::InsertAll,
+    "fragment_update_sort"
+)]
+#[case::overlay(
+    MergeInsertWriteMode::DataOverlay,
+    WhenNotMatched::DoNothing,
+    "fragment_overlay_sort"
+)]
 #[tokio::test]
-async fn test_indexed_merge_insert_spills_wide_source() {
+async fn test_indexed_merge_insert_spills_wide_source(
+    #[case] mode: MergeInsertWriteMode,
+    #[case] unmatched: WhenNotMatched,
+    #[case] fragment_sort: &str,
+) {
     const POOL_BYTES: u64 = 512 * 1024;
     const ROWS_PER_BATCH: u64 = 64;
     const BATCHES: u32 = 16;
@@ -76,7 +91,8 @@ async fn test_indexed_merge_insert_spills_wide_source() {
     let mut job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched(unmatched)
+        .write_mode(mode)
         // A one-shot source takes the indexed replay path before the probe.
         .conflict_retries(0)
         .with_runtime_env(runtime)
@@ -101,10 +117,19 @@ async fn test_indexed_merge_insert_spills_wide_source() {
         .into_reader_rows(RowCount::from(ROWS_PER_BATCH), BatchCount::from(BATCHES)),
     );
     let (dataset, stats) = job.execute_reader(source).await.unwrap();
-    assert_eq!(
-        (stats.num_updated_rows, stats.num_inserted_rows),
-        (UPDATES, INSERTS)
-    );
+    assert_eq!(stats.num_updated_rows, UPDATES);
+    let first_id = if mode == MergeInsertWriteMode::DataOverlay {
+        // Each fragment spans multiple sort batches. Switching batches must
+        // not close an overlay writer early or split the fragment's coverage.
+        assert_eq!(stats.num_inserted_rows, 0);
+        assert_eq!(stats.num_files_written, 8);
+        assert_eq!(dataset.fragments().len(), 8);
+        assert!(dataset.fragments().iter().all(|f| f.overlays.len() == 1));
+        INSERTS
+    } else {
+        assert_eq!(stats.num_inserted_rows, INSERTS);
+        0
+    };
 
     // Only the wide source and the small address-only probe have been replayed here.
     {
@@ -118,13 +143,13 @@ async fn test_indexed_merge_insert_spills_wide_source() {
     // The join and replay have their own spill counters. Check each SortExec directly.
     // Because unconditional `UpdateAll` projects only target join keys (not the wide
     // `payload` column), `indexed_join`'s target sort stays well within the pool and
-    // no longer needs to spill, while `indexed_source_sort` and `fragment_update_sort`
+    // no longer needs to spill, while the source and fragment sorts
     // still spill the wide source rows.
     let plans = scope.plans();
     for (stage, minimum) in [
         ("indexed_source_sort", 2),
         ("indexed_join", 0),
-        ("fragment_update_sort", 1),
+        (fragment_sort, 1),
     ] {
         let plan = plans.iter().find(|plan| plan.purpose == stage).unwrap();
         let sort = plan
@@ -189,10 +214,10 @@ async fn test_indexed_merge_insert_spills_wide_source() {
     let mut distinct_ids = row_ids.values().to_vec();
     distinct_ids.sort_unstable();
     distinct_ids.dedup();
-    assert_eq!(distinct_ids.len(), ROWS as usize);
+    assert_eq!(distinct_ids.len(), (ROWS - first_id) as usize);
     let mut keys = ids.values().to_vec();
     keys.sort_unstable();
-    assert_eq!(keys, (0..ROWS).collect::<Vec<_>>());
+    assert_eq!(keys, (first_id..ROWS).collect::<Vec<_>>());
     for (i, &id) in ids.values().iter().enumerate() {
         assert_eq!(u64::from(updated.value(i)), ROWS - id);
         if id >= INSERTS {

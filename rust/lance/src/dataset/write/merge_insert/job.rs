@@ -152,6 +152,7 @@ impl MergeInsertJob {
 
     fn should_overlap_data_manifest_write(&self) -> bool {
         self.write_params.overlap_data_manifest_write
+            && self.params.write_mode != MergeInsertWriteMode::DataOverlay
             && self.params.target_bases.is_none()
             && self.params.target_base_names_or_paths.is_none()
             && self.params.target_all_bases.is_none()
@@ -295,10 +296,9 @@ impl MergeInsertJob {
         let schema = source_projection
             .clone()
             .unwrap_or_else(|| source_provider.schema());
-        let add_row_addr = match source_comparison {
-            SchemaComparison::FullCompatible => self.dataset.manifest.uses_stable_row_ids(),
-            SchemaComparison::Subschema => true,
-        };
+        let add_row_addr = source_comparison == SchemaComparison::Subschema
+            || self.params.write_mode == MergeInsertWriteMode::DataOverlay
+            || self.dataset.manifest.uses_stable_row_ids();
 
         // The sort-merge join groups source rows by key. FirstSeen still needs
         // equal-key rows in their original encounter order, so add a temporary
@@ -1225,11 +1225,13 @@ impl MergeInsertJob {
         if let Some(batch_rows) = source_budget.scan.batch_rows {
             target_provider = target_provider.with_batch_size(batch_rows);
         }
-        if route.write != MergeInsertWriteStrategy::RewriteColumns
-            && self
-                .params
-                .carried_lineage_spill_budget(&self.dataset)?
-                .is_some()
+        if !matches!(
+            route.write,
+            MergeInsertWriteStrategy::RewriteColumns | MergeInsertWriteStrategy::DataOverlay
+        ) && self
+            .params
+            .carried_lineage_spill_budget(&self.dataset)?
+            .is_some()
         {
             target_provider = target_provider.with_row_created_at_version()?;
         }
@@ -1468,7 +1470,11 @@ impl MergeInsertJob {
         // filled with NULL and not scanned. A deferred `DeleteIf` reads its
         // columns through the fill (`MergeConditionExec`), so those are still
         // filled from the target.
-        if write != MergeInsertWriteStrategy::RewriteColumns && !delete_unmatched {
+        if !matches!(
+            write,
+            MergeInsertWriteStrategy::RewriteColumns | MergeInsertWriteStrategy::DataOverlay
+        ) && !delete_unmatched
+        {
             // Exhaustive, so a new variant has to decide whether it updates.
             let updates = match self.params.when_matched {
                 WhenMatched::UpdateAll
@@ -1906,6 +1912,7 @@ impl MergeInsertJob {
             self.params.write_version(&self.dataset),
         )?;
         route.check_supported()?;
+        let emit_row_addr = !is_full_schema || route.write == MergeInsertWriteStrategy::DataOverlay;
         // Datafusion doesn't allow duplicate column names, so both joins prefix
         // the target's columns with `target_`.
         let joined = match route.join {
@@ -1953,7 +1960,7 @@ impl MergeInsertJob {
             update_condition,
             source_schema,
             joined.schema().as_ref(),
-            !is_full_schema,
+            emit_row_addr,
             self.dataset.manifest.uses_stable_row_ids(),
             preserve_row_lineage_below,
             inserted_rows_filter,
@@ -2014,6 +2021,18 @@ impl MergeInsertJob {
                 fields_for_preserving_frag_bitmap: all_preserving_field_ids(full_schema),
                 affected_rows: Some(RowAddrTreeMap::from(removed_row_addrs)),
             };
+            (write_result, None)
+        } else if route.write == MergeInsertWriteStrategy::DataOverlay {
+            let write_result = Box::pin(Self::write_overlays(
+                self.dataset.clone(),
+                stream,
+                &self.spill_session_context,
+                &self.spill_execution_options,
+                self.params.write_version(&self.dataset),
+                &self.params.on,
+                self.write_params.file_writer_options.as_ref(),
+            ))
+            .await?;
             (write_result, None)
         } else if route.write == MergeInsertWriteStrategy::RewriteColumns {
             // Partial-schema merge: rewrite the provided columns into existing
@@ -2168,10 +2187,14 @@ impl MergeInsertJob {
             (write_result, inserted_rows_filter)
         };
 
-        let stats = Arc::into_inner(merge_statistics)
+        let mut stats = Arc::into_inner(merge_statistics)
             .unwrap()
             .into_inner()
             .unwrap();
+        if matches!(write_result, MergeInsertWriteResult::DataOverlay { .. }) {
+            (stats.bytes_written, stats.num_files_written) = write_result.written_file_stats();
+            stats.num_attempts = 1;
+        }
 
         Ok(MergeInsertOutput {
             read_version: self.dataset.manifest.version,
@@ -2607,45 +2630,12 @@ impl MergeInsertJob {
             }
         };
         let fragments_touched = output.as_ref().map(MergeInsertOutput::fragments_touched);
-        if indexed && let (Some(stats), Some(output)) = (&mut stats, &output) {
-            stats.bytes_written = 0;
-            stats.num_files_written = 0;
-            let (rewritten, updated, inserted) = match &output.write_result {
-                MergeInsertWriteResult::RewriteColumns {
-                    rewritten_fragments,
-                    inserted_fragments,
-                    ..
-                } => (
-                    Some(rewritten_fragments.as_slice()),
-                    &[][..],
-                    inserted_fragments.as_slice(),
-                ),
-                MergeInsertWriteResult::RewriteRows {
-                    updated_fragments,
-                    inserted_fragments,
-                    ..
-                } => (
-                    None,
-                    updated_fragments.as_slice(),
-                    inserted_fragments.as_slice(),
-                ),
-            };
-            for file in rewritten
-                .into_iter()
-                .flatten()
-                .flat_map(|fragment| &fragment.added_files)
-                .chain(
-                    updated
-                        .iter()
-                        .chain(inserted.iter())
-                        .flat_map(|fragment| &fragment.files),
-                )
-            {
-                if let Some(bytes) = file.file_size_bytes.get() {
-                    stats.bytes_written += u64::from(bytes);
-                }
-                stats.num_files_written += 1;
-            }
+        if indexed
+            && write_mode != MergeInsertWriteStrategy::DataOverlay
+            && let (Some(stats), Some(output)) = (&mut stats, &output)
+        {
+            (stats.bytes_written, stats.num_files_written) =
+                output.write_result.written_file_stats();
         }
         scope.blobs.delete_all().instrument(span.clone()).await;
         if let Some(output) = output {

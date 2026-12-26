@@ -28,6 +28,9 @@ use crate::dataset::write::merge_insert::{
 };
 use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
 
+const OVERLAY_UNSUPPORTED: &str =
+    "Staged transactions do not support MergeInsertWriteMode::DataOverlay";
+
 /// Builder for executing a merge-insert step inside a [`StagedTransaction`].
 pub struct StagedMergeInsertBuilder<'a> {
     tx: &'a mut StagedTransaction,
@@ -71,6 +74,7 @@ impl<'a> StagedMergeInsertBuilder<'a> {
     }
 
     /// Selects how matched rows are written to disk.
+    /// Staged transactions do not support [`MergeInsertWriteMode::DataOverlay`].
     pub fn write_mode(mut self, mode: MergeInsertWriteMode) -> Self {
         self.builder.write_mode(mode);
         self
@@ -136,6 +140,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
     }
 
     fn build_job(&mut self) -> Result<crate::dataset::write::merge_insert::MergeInsertJob> {
+        if self.builder.params().write_mode == MergeInsertWriteMode::DataOverlay {
+            return Err(Error::not_supported(OVERLAY_UNSUPPORTED));
+        }
         let deletion_options = self.tx.deletion_write_options();
         let preserve_below = self
             .tx
@@ -203,6 +210,9 @@ impl<'a> StagedMergeInsertBuilder<'a> {
         let target_bases_info = output.target_bases_info;
 
         match output.write_result {
+            MergeInsertWriteResult::DataOverlay { .. } => {
+                return Err(Error::not_supported(OVERLAY_UNSUPPORTED));
+            }
             MergeInsertWriteResult::RewriteRows {
                 deletions,
                 updated_fragments,

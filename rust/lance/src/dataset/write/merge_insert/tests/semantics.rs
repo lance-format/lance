@@ -1,8 +1,270 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::basic::overlay_builder;
 use super::*;
+use crate::utils::test::covering::create_btree_index;
 use lance_arrow::RecordBatchExt;
+use lance_arrow::json::{JsonArray, json_field};
+use lance_core::datatypes::{BLOB_V2_DESC_FIELD, BLOB_V2_DESC_FIELDS};
+use lance_datafusion::exec::ExecutionOutcome;
+use std::path::Path;
+
+fn data_files(dir: &TempStrDir) -> HashSet<std::ffi::OsString> {
+    std::fs::read_dir(Path::new(dir.as_str()).join("data"))
+        .unwrap()
+        .map(|f| f.unwrap().file_name())
+        .collect()
+}
+
+async fn overlay_cleanup_dataset(dir: &TempStrDir, indexed: bool) -> (Dataset, RecordBatch) {
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![0, 1])) as ArrayRef),
+        (
+            "value",
+            Arc::new(Int32Array::from(vec![10, 11])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    assert!(!batch.schema().field(1).is_nullable());
+    let mut ds = InsertBuilder::new(dir.as_str())
+        .with_params(&WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        })
+        .execute(vec![batch.clone()])
+        .await
+        .unwrap();
+    if indexed {
+        create_btree_index(&mut ds, "id", None).await;
+    }
+    (ds, batch)
+}
+
+#[tokio::test]
+async fn test_data_overlay_indexed_no_matches() {
+    let dir = TempStrDir::default();
+    let (ds, _) = overlay_cleanup_dataset(&dir, true).await;
+    let before = data_files(&dir);
+    let job = overlay_builder(Arc::new(ds), &["id"]).try_build().unwrap();
+    let source = record_batch!(("id", Int32, [2]), ("value", Int32, [42])).unwrap();
+    let report = job
+        .analyze_plan_report_batches(vec![source.clone()])
+        .await
+        .unwrap();
+    assert_eq!(report.index_used, Some(true));
+    assert_eq!(report.fragments_touched, Some(0));
+
+    let (updated, stats) = job.execute_batches(vec![source]).await.unwrap();
+    assert_eq!(stats.num_attempts, 1);
+    assert_eq!(stats.num_updated_rows, 0);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_files_written, 0);
+    assert_eq!(stats.bytes_written, 0);
+    assert_eq!(data_files(&dir), before);
+    assert_eq!(updated.count_rows(None).await.unwrap(), 2);
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_data_overlay_analysis_and_cleanup(#[values(false, true)] indexed: bool) {
+    let dir = TempStrDir::default();
+    let (ds, batch) = overlay_cleanup_dataset(&dir, indexed).await;
+    let version = ds.version().version;
+    let job = overlay_builder(Arc::new(ds), &["id"]).try_build().unwrap();
+    let before = data_files(&dir);
+    if !indexed {
+        let plan = job
+            .explain_plan(Some(&batch.schema()), false)
+            .await
+            .unwrap();
+        assert!(plan.contains("mode=DataOverlay"), "{plan}");
+        let plan = job.analyze_plan_batches(vec![batch.clone()]).await.unwrap();
+        assert!(plan.contains("mode=DataOverlay"), "{plan}");
+        assert_eq!(data_files(&dir), before);
+    }
+    let report = job.analyze_plan_report_batches(vec![batch]).await.unwrap();
+    assert_eq!(report.write_mode, MergeInsertWriteStrategy::DataOverlay);
+    assert_eq!(report.index_used, Some(indexed));
+    assert_eq!(report.fragments_touched, Some(2));
+    let stats = report.stats.unwrap();
+    assert_eq!(stats.num_updated_rows, 2);
+    assert_eq!(stats.num_files_written, 2);
+    assert!(stats.bytes_written > 0);
+    assert_eq!(stats.num_attempts, 1);
+    assert_eq!(data_files(&dir), before);
+
+    // The second fragment fails after the first writer has finished.
+    let invalid = record_batch!(("id", Int32, [0, 1]), ("value", Int32, [Some(20), None])).unwrap();
+    let report = job
+        .analyze_plan_report_batches(vec![invalid.clone()])
+        .await
+        .unwrap();
+    assert_eq!(report.execution.outcome, ExecutionOutcome::Failed);
+    let message = report.execution.error.as_deref().unwrap();
+    assert!(message.to_lowercase().contains("null"), "{message}");
+    assert_eq!(report.fragments_touched, None);
+    assert!(report.stats.is_none());
+    assert_eq!(data_files(&dir), before);
+    let err = job.execute_batches(vec![invalid]).await.unwrap_err();
+    assert!(
+        matches!(err, Error::Arrow { .. } | Error::InvalidInput { .. }),
+        "{err}"
+    );
+    assert!(err.to_string().to_lowercase().contains("null"), "{err}");
+    assert_eq!(data_files(&dir), before);
+    assert_eq!(
+        Dataset::open(dir.as_str()).await.unwrap().version().version,
+        version
+    );
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_data_overlay_rejects_blob_descriptor_for_struct(
+    #[values(false, true)] indexed: bool,
+) {
+    let descriptor = Arc::new(StructArray::new(
+        BLOB_V2_DESC_FIELDS.clone(),
+        vec![
+            Arc::new(arrow_array::UInt8Array::from(vec![0])),
+            Arc::new(UInt64Array::from(vec![0])),
+            Arc::new(UInt64Array::from(vec![0])),
+            Arc::new(UInt32Array::from(vec![0])),
+            Arc::new(StringArray::from(vec![""])),
+        ],
+        None,
+    ));
+    // Only the source marks the otherwise identical struct as a blob descriptor.
+    let key = record_batch!(("id", Int32, [1])).unwrap();
+    let initial = key
+        .try_with_column(
+            BLOB_V2_DESC_FIELD.clone().with_metadata(Default::default()),
+            descriptor.clone(),
+        )
+        .unwrap();
+    let source = key
+        .try_with_column(BLOB_V2_DESC_FIELD.clone(), descriptor)
+        .unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    if indexed {
+        create_btree_index(&mut ds, "id", None).await;
+    }
+    let job = overlay_builder(Arc::new(ds), &["id"]).try_build().unwrap();
+    let err = job.execute_batches(vec![source]).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("DataOverlay")
+            && message.contains("Blob")
+            && message.contains("description"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn test_data_overlay_rejects_plain_binary_for_json() {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        json_field("doc", true),
+        Field::new("other", DataType::Int32, false),
+    ]);
+    let doc = JsonArray::try_from_iter([Some(r#"{"n":1}"#)]).unwrap();
+    let initial = RecordBatch::try_new(
+        Arc::new(schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1])),
+            Arc::new(doc.into_inner()),
+            Arc::new(Int32Array::from(vec![7])),
+        ],
+    )
+    .unwrap();
+    // Same storage and bytes, but without the Lance JSON extension.
+    let source = RecordBatch::try_from_iter([
+        ("id", initial["id"].clone()),
+        ("doc", initial["doc"].clone()),
+    ])
+    .unwrap();
+    let ds = InsertBuilder::new("memory://")
+        .execute(vec![initial])
+        .await
+        .unwrap();
+    let job = overlay_builder(Arc::new(ds), &["id"]).try_build().unwrap();
+    for err in [
+        job.explain_plan(Some(&source.schema()), false)
+            .await
+            .unwrap_err(),
+        job.analyze_plan_batches(vec![source.clone()])
+            .await
+            .unwrap_err(),
+        job.analyze_plan_report_batches(vec![source.clone()])
+            .await
+            .unwrap_err(),
+        job.clone()
+            .execute_uncommitted_batches(vec![source.clone()])
+            .await
+            .err()
+            .unwrap(),
+        job.execute_batches(vec![source]).await.unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("doc") && message.contains("json") && message.contains("large_binary"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_data_overlay_cleans_up_after_tagged_fri_commit_rejection() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::index::frag_reuse_reader::tests::persist_fixture;
+    use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
+
+    let dir = TempStrDir::default();
+    let (mut ds, _) = overlay_cleanup_dataset(&dir, true).await;
+    // Deferred compaction on a table with the sticky flag creates tagged history.
+    let indices = crate::index::loading::load_all_indices(&ds).await.unwrap();
+    let manifest = Arc::make_mut(&mut ds.manifest);
+    manifest.reader_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+    manifest.writer_feature_flags |= FLAG_FRAGMENT_REUSE_INDEX;
+    persist_fixture(&mut ds, indices.as_ref().clone()).await;
+    compact_files(
+        &mut ds,
+        CompactionOptions {
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let before = data_files(&dir);
+    let version = ds.version_id();
+    let source = record_batch!(("id", Int32, [1]), ("value", Int32, [42])).unwrap();
+    let err = overlay_builder(Arc::new(ds), &["id"])
+        .use_index(false)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(
+        err.to_string().contains("Tagged FRI history maintenance"),
+        "{err}"
+    );
+    assert_eq!(data_files(&dir), before);
+    assert_eq!(
+        Dataset::open(dir.as_str()).await.unwrap().version_id(),
+        version
+    );
+}
 
 #[tokio::test]
 async fn test_explain_plan() {
