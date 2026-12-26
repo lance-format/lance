@@ -145,9 +145,18 @@ public class LanceFileWriter implements AutoCloseable {
   public void write(VectorSchemaRoot batch) throws IOException {
     try (ArrowArray ffiArrowArray = ArrowArray.allocateNew(allocator);
         ArrowSchema ffiArrowSchema = ArrowSchema.allocateNew(allocator)) {
-      Data.exportVectorSchemaRoot(
-          allocator, batch, dictionaryProvider, ffiArrowArray, ffiArrowSchema);
-      writeNative(ffiArrowArray.memoryAddress(), ffiArrowSchema.memoryAddress());
+      try {
+        Data.exportVectorSchemaRoot(
+            allocator, batch, dictionaryProvider, ffiArrowArray, ffiArrowSchema);
+        writeNative(ffiArrowArray.memoryAddress(), ffiArrowSchema.memoryAddress());
+      } finally {
+        if (ffiArrowArray.snapshot().release != 0) {
+          ffiArrowArray.release();
+        }
+        if (ffiArrowSchema.snapshot().release != 0) {
+          ffiArrowSchema.release();
+        }
+      }
     }
   }
 

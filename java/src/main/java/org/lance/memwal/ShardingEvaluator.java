@@ -75,13 +75,22 @@ public final class ShardingEvaluator {
     try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator);
         ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
-      Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
-      nativeEvaluate(
-          arrowArray.memoryAddress(),
-          arrowSchema.memoryAddress(),
-          spec,
-          sourcePaths,
-          stream.memoryAddress());
+      try {
+        Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
+        nativeEvaluate(
+            arrowArray.memoryAddress(),
+            arrowSchema.memoryAddress(),
+            spec,
+            sourcePaths,
+            stream.memoryAddress());
+      } finally {
+        if (arrowArray.snapshot().release != 0) {
+          arrowArray.release();
+        }
+        if (arrowSchema.snapshot().release != 0) {
+          arrowSchema.release();
+        }
+      }
       return Data.importArrayStream(allocator, stream);
     }
   }

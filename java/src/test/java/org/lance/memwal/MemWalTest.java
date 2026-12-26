@@ -32,6 +32,7 @@ import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
@@ -368,6 +369,19 @@ public class MemWalTest {
         assertEquals(2, buckets.get(0));
         assertEquals(0, buckets.get(1));
         assertEquals(20, ((IntVector) result.getVector("region")).get(1));
+      }
+
+      try (RootAllocator other = new RootAllocator();
+          VectorSchemaRoot foreign = VectorSchemaRoot.create(input, other)) {
+        foreign.allocateNew();
+        foreign.setRowCount(1);
+        long base = allocator.getAllocatedMemory();
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ShardingEvaluator.evaluate(allocator, foreign, spec));
+        assertThrows(
+            RuntimeException.class, () -> ShardingEvaluator.evaluate(allocator, root, spec));
+        assertEquals(base, allocator.getAllocatedMemory());
       }
     }
   }
@@ -978,9 +992,20 @@ public class MemWalTest {
       key.setSafe(0, 1L);
       key.setValueCount(1);
       try (LsmPointLookupPlanner planner = new LsmPointLookupPlanner(dataset, List.of());
-          ExecutionPlan plan = planner.planLookup(key)) {
+          ExecutionPlan plan = planner.planLookup(key);
+          StructVector badPk = StructVector.empty("pk", allocator);
+          BigIntVector emptyPk = new BigIntVector("id", allocator)) {
         assertEquals(name, plan.datasetSchema().findField("name"));
         assertEquals(name, plan.schema().findField("name"));
+        badPk.addOrGet("a", FieldType.nullable(new ArrowType.Int(32, true)), IntVector.class);
+        badPk.addOrGet(
+            "b", new FieldType(true, new ArrowType.Int(16, true), encoding), SmallIntVector.class);
+        badPk.allocateNew();
+        badPk.setValueCount(1);
+        long base = allocator.getAllocatedMemory();
+        assertThrows(NullPointerException.class, () -> planner.planLookup(badPk));
+        assertThrows(IllegalArgumentException.class, () -> planner.planLookup(emptyPk));
+        assertEquals(base, allocator.getAllocatedMemory());
       }
     }
   }
@@ -1197,6 +1222,13 @@ public class MemWalTest {
           assertTrue(filteredRows > 0, "filtered vector search should return rows");
           assertTrue(
               foundFilteredNearest, "filtered vector search recall missed id " + filteredQueryId);
+          try (Float4Vector wrongDim = new Float4Vector("q", allocator)) {
+            wrongDim.allocateNew(1);
+            wrongDim.setValueCount(1);
+            long base = allocator.getAllocatedMemory();
+            assertThrows(IllegalArgumentException.class, () -> planner.planSearch(wrongDim, 5));
+            assertEquals(base, allocator.getAllocatedMemory());
+          }
         }
       } finally {
         dataset.close();

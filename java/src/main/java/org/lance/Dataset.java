@@ -1137,13 +1137,18 @@ public class Dataset implements Closeable {
     Preconditions.checkNotNull(outputSchema, "outputSchema cannot be null");
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, outputSchema, null, arrowSchema);
-        nativeAddColumnsByBatchUdf(
-            new BatchUdfBridge(udf, allocator),
-            arrowSchema.memoryAddress(),
-            readColumns,
-            batchSize);
+      try (ArrowSchema arrowSchema = Utils.toFfi(outputSchema, allocator)) {
+        try {
+          nativeAddColumnsByBatchUdf(
+              new BatchUdfBridge(udf, allocator),
+              arrowSchema.memoryAddress(),
+              readColumns,
+              batchSize);
+        } finally {
+          if (arrowSchema.snapshot().release != 0) {
+            arrowSchema.release();
+          }
+        }
       }
     }
   }
@@ -1230,7 +1235,13 @@ public class Dataset implements Closeable {
         }
       }
       try (ArrowSchema castSchema = Utils.toFfi(new Schema(castFields), allocator)) {
-        nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
+        try {
+          nativeAlterColumns(columnAlterations, castSchema.memoryAddress());
+        } finally {
+          if (castSchema.snapshot().release != 0) {
+            castSchema.release();
+          }
+        }
       }
     }
   }
