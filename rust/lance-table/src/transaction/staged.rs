@@ -22,6 +22,8 @@ use crate::format::{
 use crate::rowids::version::SpilledRowLineage;
 
 mod decisions;
+#[cfg(test)]
+mod replan_tests;
 mod rows;
 mod schema;
 
