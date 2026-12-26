@@ -1028,6 +1028,16 @@ def test_read_blob_files_preserves_handles_nulls_and_empty_values(
     ]
 
 
+def test_read_blob_files_accept_iterators(dataset_with_blobs):
+    def handles():
+        # The iterator holds the only reference to each handle.
+        return iter(dataset_with_blobs.take_blobs("blobs", indices=[4, 0]))
+
+    assert lance.read_blob_files(handles()) == [(0, b"quux"), (1, b"foo")]
+    ranges = ((handle, 1, 2) for handle in handles())
+    assert lance.read_blob_file_ranges(ranges) == [(0, b"uu"), (1, b"oo")]
+
+
 def test_read_blob_files_does_not_move_cursor(dataset_with_mixed_blob_v2):
     dataset, payloads = dataset_with_mixed_blob_v2
     (handle,) = dataset.take_blobs("blobs", indices=[2])
