@@ -26,7 +26,7 @@ use arrow_buffer::{OffsetBuffer, i256};
 use arrow_cast::cast_with_options;
 use arrow_cast::parse::string_to_datetime;
 use arrow_schema::{
-    DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType as ArrowDataType, Field,
+    DECIMAL128_MAX_PRECISION, DECIMAL256_MAX_PRECISION, DataType as ArrowDataType, Field, Fields,
     SchemaRef, TimeUnit,
 };
 use arrow_select::concat::concat;
@@ -390,6 +390,32 @@ fn json_path_key(key: &str) -> Cow<'_, str> {
     }
 }
 
+/// Find a top-level column by name: the exact match, or else the first one that
+/// matches ignoring ASCII case.
+///
+/// ```
+/// use arrow_schema::{DataType, Field, Fields};
+/// use lance_datafusion::planner::resolve_column;
+///
+/// let columns = Fields::from(vec![
+///     Field::new("userid", DataType::Int64, true),
+///     Field::new("UserId", DataType::Int64, true),
+/// ]);
+/// assert_eq!(resolve_column(&columns, "UserId").unwrap().name(), "UserId");
+/// assert_eq!(resolve_column(&columns, "USERID").unwrap().name(), "userid");
+/// assert!(resolve_column(&columns, "user_id").is_none());
+/// ```
+pub fn resolve_column<'a>(columns: &'a Fields, name: &str) -> Option<&'a Field> {
+    // Try exact match first. Avoid listing every field on a miss.
+    if let Some((_, field)) = columns.find(name) {
+        return Some(field);
+    }
+    columns
+        .iter()
+        .find(|field| field.name().eq_ignore_ascii_case(name))
+        .map(|field| field.as_ref())
+}
+
 pub struct Planner {
     schema: SchemaRef,
     context_provider: LanceContextProvider,
@@ -431,18 +457,11 @@ impl Planner {
     /// Resolve a column name using case-insensitive matching against the schema.
     /// Returns the actual field name if found, otherwise returns the original name.
     fn resolve_column_name(&self, name: &str) -> String {
-        // Try exact match first. Avoid listing every field on a miss.
-        if self.schema.fields().find(name).is_some() {
-            return name.to_string();
+        match resolve_column(self.schema.fields(), name) {
+            Some(field) => field.name().clone(),
+            // Not found in schema - return original (might be computed column, system column, etc.)
+            None => name.to_string(),
         }
-        // Fall back to case-insensitive match
-        for field in self.schema.fields() {
-            if field.name().eq_ignore_ascii_case(name) {
-                return field.name().clone();
-            }
-        }
-        // Not found in schema - return original (might be computed column, system column, etc.)
-        name.to_string()
     }
 
     fn column(&self, idents: &[Ident]) -> Expr {

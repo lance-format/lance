@@ -497,7 +497,20 @@ class LsmScanner:
         return self
 
     def filter(self, expr: str) -> "LsmScanner":
-        """Set a SQL filter expression (e.g. ``"value > 0.5"``)."""
+        """Set a SQL filter expression (e.g. ``"value > 0.5"``).
+
+        An unquoted column name reads the column with exactly that name, or else
+        the first one in schema order that matches ignoring case. A dataset scan
+        does the same, except that it only matches SQL keywords such as ``USER``
+        exactly. Quote a name with double quotes or backticks to only match it
+        exactly here.
+
+        With columns ``UserId`` and ``userid``, in that order, ``UserId = 1`` and
+        ``USERID = 1`` read ``UserId``. Both used to read ``userid``.
+
+        Unquoted struct children are still lowercased: ``info.Score`` reads
+        ``score``.
+        """
         self._raw = self._raw.filter(expr)
         return self
 
@@ -770,7 +783,7 @@ class LsmVectorSearchPlanner:
         ``"dot"``, ``"hamming"``.
     filter : str, optional
         SQL predicate applied as a prefilter to every LSM source before vector
-        candidate selection.
+        candidate selection. Column names resolve as in :meth:`LsmScanner.filter`.
 
     Examples
     --------
