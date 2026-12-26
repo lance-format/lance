@@ -14,7 +14,13 @@
 //! Single-column primary keys do **not** use this — they key the typed
 //! `BTreeMemIndex` on the column value directly.
 
-use arrow_array::{BinaryArray, RecordBatch};
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Date32Array, Date64Array, FixedSizeBinaryArray, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch,
+    StringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+};
+use arrow_buffer::{Buffer, OffsetBuffer};
+use arrow_schema::DataType;
 use datafusion::common::ScalarValue;
 use lance_core::{Error, Result};
 
@@ -29,13 +35,14 @@ fn encode_signed(v: i64) -> u64 {
 /// is escaped to `0x00 0xFF`, then a `0x00 0x00` terminator is appended. The
 /// terminator sorts before any escaped content, so a prefix orders before its
 /// extensions and no value can forge a column boundary.
-fn encode_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    for &b in bytes {
-        out.push(b);
-        if b == 0x00 {
-            out.push(0xFF);
-        }
+#[inline]
+fn encode_bytes(out: &mut Vec<u8>, mut bytes: &[u8]) {
+    while let Some(pos) = bytes.iter().position(|&b| b == 0x00) {
+        out.extend_from_slice(&bytes[..pos]);
+        out.extend_from_slice(&[0x00, 0xFF]);
+        bytes = &bytes[pos + 1..];
     }
+    out.extend_from_slice(bytes);
     out.extend_from_slice(&[0x00, 0x00]);
 }
 
@@ -90,14 +97,127 @@ pub fn encode_pk_tuple(values: &[ScalarValue]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Encode row `row` of `batch`'s PK columns (at `pk_indices`) to one key.
-fn encode_pk_row(batch: &RecordBatch, pk_indices: &[usize], row: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(pk_indices.len() * 9);
-    for &col in pk_indices {
-        let value = ScalarValue::try_from_array(batch.column(col), row)?;
-        encode_value(&mut out, &value)?;
+/// Pre-downcast PK column handle hoisted outside the per-row loop.
+enum PkColumn<'a> {
+    Int8(&'a Int8Array),
+    Int16(&'a Int16Array),
+    Int32(&'a Int32Array),
+    Int64(&'a Int64Array),
+    UInt8(&'a UInt8Array),
+    UInt16(&'a UInt16Array),
+    UInt32(&'a UInt32Array),
+    UInt64(&'a UInt64Array),
+    Date32(&'a Date32Array),
+    Date64(&'a Date64Array),
+    Boolean(&'a BooleanArray),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Binary(&'a BinaryArray),
+    LargeBinary(&'a LargeBinaryArray),
+    FixedSizeBinary(&'a FixedSizeBinaryArray),
+    Fallback(&'a dyn Array),
+}
+
+impl<'a> PkColumn<'a> {
+    fn from_array(col: &'a dyn Array) -> Self {
+        match col.data_type() {
+            DataType::Int8 => col.as_any().downcast_ref::<Int8Array>().map(Self::Int8),
+            DataType::Int16 => col.as_any().downcast_ref::<Int16Array>().map(Self::Int16),
+            DataType::Int32 => col.as_any().downcast_ref::<Int32Array>().map(Self::Int32),
+            DataType::Int64 => col.as_any().downcast_ref::<Int64Array>().map(Self::Int64),
+            DataType::UInt8 => col.as_any().downcast_ref::<UInt8Array>().map(Self::UInt8),
+            DataType::UInt16 => col.as_any().downcast_ref::<UInt16Array>().map(Self::UInt16),
+            DataType::UInt32 => col.as_any().downcast_ref::<UInt32Array>().map(Self::UInt32),
+            DataType::UInt64 => col.as_any().downcast_ref::<UInt64Array>().map(Self::UInt64),
+            DataType::Date32 => col.as_any().downcast_ref::<Date32Array>().map(Self::Date32),
+            DataType::Date64 => col.as_any().downcast_ref::<Date64Array>().map(Self::Date64),
+            DataType::Boolean => col
+                .as_any()
+                .downcast_ref::<BooleanArray>()
+                .map(Self::Boolean),
+            DataType::Utf8 => col.as_any().downcast_ref::<StringArray>().map(Self::Utf8),
+            DataType::LargeUtf8 => col
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .map(Self::LargeUtf8),
+            DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().map(Self::Binary),
+            DataType::LargeBinary => col
+                .as_any()
+                .downcast_ref::<LargeBinaryArray>()
+                .map(Self::LargeBinary),
+            DataType::FixedSizeBinary(_) => col
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .map(Self::FixedSizeBinary),
+            _ => None,
+        }
+        .unwrap_or(Self::Fallback(col))
     }
-    Ok(out)
+
+    #[inline]
+    fn encode_row(&self, out: &mut Vec<u8>, row: usize) -> Result<()> {
+        macro_rules! encode_signed_col {
+            ($arr:expr) => {{
+                if $arr.is_null(row) {
+                    out.push(0x00);
+                } else {
+                    out.push(0x01);
+                    out.extend_from_slice(&encode_signed($arr.value(row) as i64).to_be_bytes());
+                }
+            }};
+        }
+        macro_rules! encode_unsigned_col {
+            ($arr:expr) => {{
+                if $arr.is_null(row) {
+                    out.push(0x00);
+                } else {
+                    out.push(0x01);
+                    out.extend_from_slice(&($arr.value(row) as u64).to_be_bytes());
+                }
+            }};
+        }
+        macro_rules! encode_bytes_col {
+            ($arr:expr) => {{
+                if $arr.is_null(row) {
+                    out.push(0x00);
+                } else {
+                    out.push(0x01);
+                    encode_bytes(out, $arr.value(row).as_ref());
+                }
+            }};
+        }
+
+        match self {
+            Self::Int8(arr) => encode_signed_col!(arr),
+            Self::Int16(arr) => encode_signed_col!(arr),
+            Self::Int32(arr) => encode_signed_col!(arr),
+            Self::Int64(arr) => encode_signed_col!(arr),
+            Self::Date32(arr) => encode_signed_col!(arr),
+            Self::Date64(arr) => encode_signed_col!(arr),
+            Self::UInt8(arr) => encode_unsigned_col!(arr),
+            Self::UInt16(arr) => encode_unsigned_col!(arr),
+            Self::UInt32(arr) => encode_unsigned_col!(arr),
+            Self::UInt64(arr) => encode_unsigned_col!(arr),
+            Self::Boolean(arr) => {
+                if arr.is_null(row) {
+                    out.push(0x00);
+                } else {
+                    out.push(0x01);
+                    out.push(arr.value(row) as u8);
+                }
+            }
+            Self::Utf8(arr) => encode_bytes_col!(arr),
+            Self::LargeUtf8(arr) => encode_bytes_col!(arr),
+            Self::Binary(arr) => encode_bytes_col!(arr),
+            Self::LargeBinary(arr) => encode_bytes_col!(arr),
+            Self::FixedSizeBinary(arr) => encode_bytes_col!(arr),
+            Self::Fallback(arr) => {
+                let value = ScalarValue::try_from_array(*arr, row)?;
+                encode_value(out, &value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Encode every row of `batch`'s PK columns (at `pk_indices`) into a `Binary`
@@ -105,11 +225,50 @@ fn encode_pk_row(batch: &RecordBatch, pk_indices: &[usize], row: usize) -> Resul
 /// indexes directly (its byte backend), so the composite PK reuses the same
 /// index as a single-column one.
 pub fn encode_pk_batch(batch: &RecordBatch, pk_indices: &[usize]) -> Result<BinaryArray> {
-    let mut keys: Vec<Vec<u8>> = Vec::with_capacity(batch.num_rows());
-    for row in 0..batch.num_rows() {
-        keys.push(encode_pk_row(batch, pk_indices, row)?);
+    let num_rows = batch.num_rows();
+    if num_rows == 0 {
+        return Ok(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32].into()),
+            Buffer::from_vec(Vec::<u8>::new()),
+            None,
+        ));
     }
-    Ok(BinaryArray::from_iter_values(keys.iter()))
+
+    if pk_indices.is_empty() {
+        return Ok(BinaryArray::new(
+            OffsetBuffer::new(vec![0i32; num_rows + 1].into()),
+            Buffer::from_vec(Vec::<u8>::new()),
+            None,
+        ));
+    }
+
+    let columns: Vec<PkColumn<'_>> = pk_indices
+        .iter()
+        .map(|&col| PkColumn::from_array(batch.column(col).as_ref()))
+        .collect();
+
+    let mut values = Vec::new();
+    let mut offsets = Vec::with_capacity(num_rows + 1);
+    offsets.push(0i32);
+
+    for row in 0..num_rows {
+        for col in &columns {
+            col.encode_row(&mut values, row)?;
+        }
+        let offset = i32::try_from(values.len()).map_err(|_| {
+            Error::invalid_input(format!(
+                "Encoded composite primary-key batch exceeds i32 offset capacity ({} bytes)",
+                values.len()
+            ))
+        })?;
+        offsets.push(offset);
+    }
+
+    Ok(BinaryArray::new(
+        OffsetBuffer::new(offsets.into()),
+        Buffer::from_vec(values),
+        None,
+    ))
 }
 
 /// Whether [`encode_pk_tuple`] can encode a value of this type.
@@ -139,7 +298,7 @@ pub fn is_encodable(data_type: &arrow_schema::DataType) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Int32Array, StringArray};
+    use arrow_array::{Float64Array, Int32Array, Int64Array, StringArray, UInt64Array};
     use arrow_schema::{DataType, Field, Schema};
     use std::sync::Arc;
 
@@ -224,5 +383,313 @@ mod tests {
         assert_eq!(encoded.value(1), encode_pk_tuple(&tuple(1, "b")).unwrap());
         // (1,"b") encodes below (2,"a").
         assert!(encoded.value(1) < encoded.value(0));
+    }
+
+    fn assert_batch_matches_row_by_row(batch: &RecordBatch, pk_indices: &[usize]) {
+        let encoded = encode_pk_batch(batch, pk_indices).unwrap();
+        assert_eq!(encoded.len(), batch.num_rows());
+        assert_eq!(encoded.null_count(), 0);
+        for row in 0..batch.num_rows() {
+            let row_values: Vec<ScalarValue> = pk_indices
+                .iter()
+                .map(|&col| ScalarValue::try_from_array(batch.column(col), row).unwrap())
+                .collect();
+            let expected = encode_pk_tuple(&row_values).unwrap();
+            assert_eq!(encoded.value(row), expected.as_slice(), "row {row}");
+        }
+    }
+
+    fn build_all_encodable_types_batch() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("i8", DataType::Int8, true),
+            Field::new("i16", DataType::Int16, true),
+            Field::new("i32", DataType::Int32, true),
+            Field::new("i64", DataType::Int64, true),
+            Field::new("u8", DataType::UInt8, true),
+            Field::new("u16", DataType::UInt16, true),
+            Field::new("u32", DataType::UInt32, true),
+            Field::new("u64", DataType::UInt64, true),
+            Field::new("d32", DataType::Date32, true),
+            Field::new("d64", DataType::Date64, true),
+            Field::new("bool", DataType::Boolean, true),
+            Field::new("utf8", DataType::Utf8, true),
+            Field::new("large_utf8", DataType::LargeUtf8, true),
+            Field::new("bin", DataType::Binary, true),
+            Field::new("large_bin", DataType::LargeBinary, true),
+            Field::new("fsb", DataType::FixedSizeBinary(3), true),
+        ]));
+        let fsb = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [
+                Some([0x00, 0x01, 0x02].as_slice()),
+                None,
+                Some([0x00, 0x00, 0x00].as_slice()),
+                Some([0xFF, 0x00, 0x7F].as_slice()),
+                Some([0x01, 0x02, 0x03].as_slice()),
+            ]
+            .into_iter(),
+            3,
+        )
+        .unwrap();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int8Array::from(vec![
+                    Some(i8::MIN),
+                    None,
+                    Some(-1),
+                    Some(0),
+                    Some(i8::MAX),
+                ])),
+                Arc::new(Int16Array::from(vec![
+                    Some(i16::MIN),
+                    Some(0),
+                    None,
+                    Some(-42),
+                    Some(i16::MAX),
+                ])),
+                Arc::new(Int32Array::from(vec![
+                    Some(i32::MIN),
+                    Some(1),
+                    Some(-1),
+                    None,
+                    Some(i32::MAX),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(i64::MIN),
+                    Some(-1),
+                    Some(0),
+                    Some(1),
+                    None,
+                ])),
+                Arc::new(arrow_array::UInt8Array::from(vec![
+                    Some(0),
+                    None,
+                    Some(1),
+                    Some(128),
+                    Some(u8::MAX),
+                ])),
+                Arc::new(arrow_array::UInt16Array::from(vec![
+                    Some(0),
+                    Some(1),
+                    None,
+                    Some(1024),
+                    Some(u16::MAX),
+                ])),
+                Arc::new(arrow_array::UInt32Array::from(vec![
+                    Some(0),
+                    Some(1),
+                    Some(42),
+                    None,
+                    Some(u32::MAX),
+                ])),
+                Arc::new(UInt64Array::from(vec![
+                    Some(0),
+                    Some(1),
+                    Some(99),
+                    Some(u64::MAX),
+                    None,
+                ])),
+                Arc::new(Date32Array::from(vec![
+                    Some(-100),
+                    None,
+                    Some(0),
+                    Some(1),
+                    Some(20_000),
+                ])),
+                Arc::new(Date64Array::from(vec![
+                    Some(-86_400_000),
+                    Some(0),
+                    None,
+                    Some(86_400_000),
+                    Some(1_700_000_000_000),
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(true),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some(""),
+                    Some("a\0b"),
+                    None,
+                    Some("hello"),
+                    Some("z\0\0"),
+                ])),
+                Arc::new(LargeStringArray::from(vec![
+                    Some("large"),
+                    None,
+                    Some("\0"),
+                    Some(""),
+                    Some("end\0"),
+                ])),
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"".as_slice()),
+                    Some(b"\x00\xff"),
+                    Some(b"\x00\x00"),
+                    None,
+                    Some(b"abc"),
+                ])),
+                Arc::new(LargeBinaryArray::from_opt_vec(vec![
+                    Some(b"xy\x00z".as_slice()),
+                    None,
+                    Some(b""),
+                    Some(b"\x00"),
+                    Some(b"\xff\x00\xff"),
+                ])),
+                Arc::new(fsb),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn encode_pk_batch_all_16_types_and_nulls() {
+        let batch = build_all_encodable_types_batch();
+        let pk_indices: Vec<usize> = (0..16).collect();
+        for &col in &pk_indices {
+            assert!(is_encodable(batch.schema().field(col).data_type()));
+        }
+        assert_batch_matches_row_by_row(&batch, &pk_indices);
+    }
+
+    #[test]
+    fn encode_pk_batch_sliced_batch_and_arrays() {
+        let batch = build_all_encodable_types_batch();
+        let pk_indices: Vec<usize> = (0..16).collect();
+        let sliced = batch.slice(1, 3);
+        assert_batch_matches_row_by_row(&sliced, &pk_indices);
+
+        // Also test individually sliced column arrays inside a fresh batch.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("name", DataType::Utf8, true),
+            Field::new("payload", DataType::Binary, true),
+        ]));
+        let id = Arc::new(
+            Int64Array::from(vec![Some(10), Some(20), Some(30), Some(40), Some(50)]).slice(2, 2),
+        );
+        let name = Arc::new(
+            StringArray::from(vec![Some("aa"), Some("bb"), Some("c\0d"), None, Some("ee")])
+                .slice(1, 2),
+        );
+        let payload = Arc::new(
+            BinaryArray::from_opt_vec(vec![
+                Some(b"00".as_slice()),
+                Some(b"11".as_slice()),
+                Some(b"\x00\x01".as_slice()),
+                Some(b"33".as_slice()),
+            ])
+            .slice(2, 2),
+        );
+        let mixed = RecordBatch::try_new(schema, vec![id, name, payload]).unwrap();
+        assert_batch_matches_row_by_row(&mixed, &[0, 1, 2]);
+    }
+
+    #[test]
+    fn encode_pk_batch_empty_batch_and_empty_pk_indices() {
+        // Empty batch with unsupported column type must still succeed.
+        let unsupported_schema = Arc::new(Schema::new(vec![Field::new(
+            "f64",
+            DataType::Float64,
+            true,
+        )]));
+        let empty = RecordBatch::new_empty(unsupported_schema);
+        let encoded = encode_pk_batch(&empty, &[0]).unwrap();
+        assert_eq!(encoded.len(), 0);
+        assert_eq!(encoded.null_count(), 0);
+
+        // Empty pk_indices produces `num_rows` empty binary values.
+        let batch = build_all_encodable_types_batch();
+        let encoded_empty_pk = encode_pk_batch(&batch, &[]).unwrap();
+        assert_eq!(encoded_empty_pk.len(), batch.num_rows());
+        assert_eq!(encoded_empty_pk.null_count(), 0);
+        for row in 0..batch.num_rows() {
+            assert_eq!(encoded_empty_pk.value(row), &[] as &[u8]);
+        }
+    }
+
+    #[test]
+    fn encode_pk_batch_unsupported_type_null_vs_non_null() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("score", DataType::Float64, true),
+        ]));
+        assert!(!is_encodable(schema.field(1).data_type()));
+
+        // All-null unsupported column succeeds with 0x00 tag per row.
+        let all_null = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Float64Array::from(vec![None, None, None])),
+            ],
+        )
+        .unwrap();
+        assert_batch_matches_row_by_row(&all_null, &[0, 1]);
+
+        // Non-null unsupported row returns the exact same error message as encode_pk_tuple.
+        let with_value = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(Float64Array::from(vec![None, Some(1.5)])),
+            ],
+        )
+        .unwrap();
+        let err_batch = encode_pk_batch(&with_value, &[0, 1]).unwrap_err();
+        let err_tuple =
+            encode_pk_tuple(&[ScalarValue::Int32(Some(2)), ScalarValue::Float64(Some(1.5))])
+                .unwrap_err();
+        assert_eq!(err_batch.to_string(), err_tuple.to_string());
+    }
+
+    #[test]
+    fn encode_bytes_wire_format_exact() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"", &[0x00, 0x00]),
+            (b"abc", b"abc\x00\x00"),
+            (b"\x00", &[0x00, 0xFF, 0x00, 0x00]),
+            (b"\x00\x00", &[0x00, 0xFF, 0x00, 0xFF, 0x00, 0x00]),
+            (b"a\x00b\x00\x00c", b"a\x00\xFFb\x00\xFF\x00\xFFc\x00\x00"),
+        ];
+        for (input, expected) in cases {
+            let mut out = Vec::new();
+            encode_bytes(&mut out, input);
+            assert_eq!(out.as_slice(), *expected, "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn encode_pk_batch_skips_null_payload_span() {
+        use arrow_buffer::NullBuffer;
+
+        // First row is null with a 1 MiB backing payload; second row is b"x".
+        let payload_len = 1 << 20;
+        let mut raw = vec![0xAAu8; payload_len + 1];
+        raw[payload_len] = b'x';
+        let bin = BinaryArray::new(
+            OffsetBuffer::new(vec![0i32, payload_len as i32, (payload_len + 1) as i32].into()),
+            Buffer::from_vec(raw),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("payload", DataType::Binary, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(vec![1, 2])), Arc::new(bin)],
+        )
+        .unwrap();
+
+        let encoded = encode_pk_batch(&batch, &[0, 1]).unwrap();
+        assert_eq!(encoded.len(), 2);
+        assert_batch_matches_row_by_row(&batch, &[0, 1]);
+        assert!(
+            encoded.to_data().buffers()[1].capacity() < 4096,
+            "retained buffer should not reserve null payload span"
+        );
     }
 }
