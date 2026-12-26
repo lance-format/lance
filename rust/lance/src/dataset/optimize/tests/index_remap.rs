@@ -6,11 +6,17 @@
 use super::*;
 use crate::dataset::NewColumnTransform;
 use crate::dataset::builder::DatasetBuilder;
+use crate::index::remap::remap_index;
 use crate::index::vector::VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY;
 use crate::utils::test::FailingProxyStore;
 use lance_core::ROW_ADDR;
+use lance_datagen::array;
+use lance_index::IndexParams;
 use lance_index::scalar::btree::BTREE_LOOKUP_NAME;
+use lance_index::scalar::{BatchRowIdRemapper, RowAddrTranslator};
 use lance_io::storage::StorageParams;
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 #[rstest]
 #[case::current(false)]
@@ -1296,6 +1302,166 @@ async fn test_inverted_index_remap_after_compaction(#[case] index_remap_mode: In
         );
     }
 }
+
+/// The fragments that the first index of `dataset` stores row addresses for.
+async fn stored_fragments(dataset: &Dataset) -> RoaringBitmap {
+    /// Keeps every address and records its fragment.
+    #[derive(Debug, Default)]
+    struct Recorder(Mutex<RoaringBitmap>);
+
+    #[async_trait]
+    impl BatchRowIdRemapper for Recorder {
+        async fn remap_row_ids(&self, row_addrs: &[u64]) -> Result<Vec<Option<u64>>> {
+            let fragments = row_addrs
+                .iter()
+                .map(|addr| RowAddress::from(*addr).fragment_id());
+            self.0.lock().unwrap().extend(fragments);
+            Ok(row_addrs.iter().copied().map(Some).collect())
+        }
+    }
+
+    let recorder = Arc::new(Recorder::default());
+    let translator = RowAddrTranslator::batch(recorder.clone());
+    let indices = dataset.load_indices().await.unwrap();
+    let index = indices
+        .iter()
+        .find(|index| !is_system_index(index))
+        .unwrap();
+    remap_index(dataset, &index.uuid, &translator, None)
+        .await
+        .unwrap();
+    recorder.0.lock().unwrap().clone()
+}
+
+/// Regression test for https://github.com/lance-format/lance/issues/5825
+#[rstest]
+#[case::btree("value", IndexType::BTree, ScalarIndexParams::default())]
+#[case::bitmap("value", IndexType::Bitmap, ScalarIndexParams::default())]
+#[case::label_list("labels", IndexType::LabelList, ScalarIndexParams::default())]
+#[case::inverted("text", IndexType::Inverted, InvertedIndexParams::default())]
+#[case::ngram("text", IndexType::NGram, ScalarIndexParams::default())]
+#[case::ivf_flat(
+    "vec",
+    IndexType::IvfFlat,
+    VectorIndexParams::with_ivf_flat_params(DistanceType::L2, small_ivf())
+)]
+#[case::ivf_pq(
+    "vec",
+    IndexType::IvfPq,
+    VectorIndexParams::with_ivf_pq_params(DistanceType::L2, small_ivf(), PQBuildParams::new(8, 4))
+)]
+#[case::ivf_hnsw_sq(
+    "vec",
+    IndexType::IvfHnswSq,
+    VectorIndexParams::with_ivf_hnsw_sq_params(
+        DistanceType::L2,
+        small_ivf(),
+        HnswBuildParams::default(),
+        SQBuildParams::default()
+    )
+)]
+#[tokio::test]
+async fn test_compaction_drops_index_rows_of_removed_fragments(
+    #[case] column: &str,
+    #[case] index_type: IndexType,
+    #[case] params: impl IndexParams,
+    #[values((IndexRemapMode::Direct, false), (IndexRemapMode::Compact, true))] mode: (
+        IndexRemapMode,
+        bool,
+    ),
+) {
+    let (index_remap_mode, enable_stable_row_ids) = mode;
+    let nulls = [false, false, true, false, false, false, false];
+    let labels = array::cycle::<Int64Type>(vec![1, 2, 3, 4, 5]);
+    let text = array::cycle_utf8_literals(&["needle", "hay", "straw"]);
+    let vectors = array::rand_vec::<Float32Type>(Dimension::from(16));
+    let mut dataset = lance_datagen::gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "value",
+            array::cycle::<Int32Type>(vec![1, 2, 3, 4, 5]).with_nulls(&nulls),
+        )
+        .col(
+            "labels",
+            array::rand_list_any(labels, false).with_nulls(&nulls),
+        )
+        .col("text", text.with_nulls(&nulls))
+        .col("vec", vectors.with_nulls(&nulls))
+        .into_ram_dataset_with_params(
+            FragmentCount::from(4),
+            FragmentRowCount::from(50),
+            Some(WriteParams {
+                enable_stable_row_ids,
+                max_rows_per_file: 50,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    // Without this key a vector index on stable row ids needs no remap at all.
+    dataset
+        .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+        .await
+        .unwrap();
+    dataset
+        .create_index(&[column], index_type, None, &params, false)
+        .await
+        .unwrap();
+    // Removes fragments 1 and 2, so compaction does not rewrite them.
+    dataset
+        .delete("(id >= 50 AND id < 150) OR id % 10 = 0")
+        .await
+        .unwrap();
+    let options = CompactionOptions {
+        index_remap_mode,
+        ..Default::default()
+    };
+    let metrics = compact_files(&mut dataset, options, None).await.unwrap();
+    assert_eq!(metrics.fragments_removed, 2);
+
+    assert_eq!(
+        stored_fragments(&dataset).await,
+        **dataset.fragment_bitmap(),
+        "the index must only store rows of live fragments"
+    );
+
+    // The remap must not drop a live row.
+    let mut found = Vec::new();
+    for use_index in [true, false] {
+        let mut scanner = dataset.scan();
+        scanner.project(&["id"]).unwrap();
+        scanner.use_index(use_index).use_scalar_index(use_index);
+        if index_type.is_vector() {
+            let query = Float32Array::from(vec![0.5; 16]);
+            scanner
+                .nearest("vec", &query, 10)
+                .unwrap()
+                .nprobes(2)
+                .refine(4);
+        } else if index_type == IndexType::Inverted && use_index {
+            let query = FullTextSearchQuery::new("needle".to_string());
+            scanner.full_text_search(query).unwrap();
+        } else {
+            let filter = match column {
+                "value" => "value = 3 OR value IS NULL",
+                "labels" => "array_has_any(labels, [1])",
+                _ => "contains(text, 'needle')",
+            };
+            scanner.filter(filter).unwrap();
+        }
+        let batch = scanner.try_into_batch().await.unwrap();
+        let ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        found.push(BTreeSet::from_iter(ids));
+    }
+    if index_type.is_vector() {
+        let recall = found[0].intersection(&found[1]).count() as f32 / 10.0;
+        assert!(recall >= 0.5, "recall {recall}");
+    } else {
+        assert!(!found[0].is_empty());
+        assert_eq!(found[0], found[1]);
+    }
+}
+
 #[tokio::test]
 async fn test_read_inverted_index_with_defer_index_remap() {
     // Generate random words using lance-datagen

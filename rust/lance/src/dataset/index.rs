@@ -16,6 +16,7 @@ use crate::Dataset;
 use crate::dataset::optimize::RemappedIndex;
 use crate::dataset::optimize::remapping::RemapResult;
 use crate::index::DatasetIndexExt;
+use crate::index::append::split_segment_coverage;
 use crate::index::remap::remap_index;
 use crate::index::scalar::{IndexDetails, infer_scalar_index_details};
 use arrow_schema::DataType;
@@ -408,9 +409,6 @@ impl IndexRemapper for DatasetIndexRemapper {
         rewrite_groups: &[RewriteGroup],
     ) -> Result<Vec<RemappedIndex>> {
         let affected_frag_ids = HashSet::<u64>::from_iter(affected_fragment_ids.iter().copied());
-        // The compaction remap is fully materialized: one shared synchronous
-        // translator serves every index.
-        let mapping = RowAddrTranslator::sync(mapping);
         // On a stable-row-id table a row-id-domain index's ids survive the
         // rewrite untouched; translating them through an address map would
         // corrupt them. Of the address-domain indices, only a type that
@@ -437,6 +435,20 @@ impl IndexRemapper for DatasetIndexRemapper {
                     .push(index);
             }
         }
+
+        // `mapping` only knows the fragments of this rewrite and keeps every other
+        // address, so rows of fragments removed earlier would stay in the index.
+        // The fragments of this rewrite are still live in `self.dataset`.
+        let (_, removed) =
+            split_segment_coverage(&self.dataset, affected_by_name.values().flatten().copied());
+        let mapping = if removed.is_empty() {
+            mapping
+        } else {
+            RowAddrRemap::with_removed_fragments(Arc::new(mapping), removed)
+        };
+        // The compaction remap is fully materialized: one shared synchronous
+        // translator serves every index.
+        let mapping = RowAddrTranslator::sync(mapping);
 
         let mut remapped = Vec::with_capacity(self.indices.len());
         let mut visited_names = HashSet::new();
