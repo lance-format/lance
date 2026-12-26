@@ -1210,6 +1210,8 @@ fn validate_vector_index_build_params<'a>(
                 let dim = utils::get_vector_dim(dataset.schema(), column)?;
                 pq.validate_for_index(dim)?;
                 if untrained {
+                    // Untrained definitions drop supplied codebooks and reconstruct PQ with Lloyd.
+                    pq.validate_training_params()?;
                     pq.validate_kmeans_params()?;
                 }
             }
@@ -1220,7 +1222,10 @@ fn validate_vector_index_build_params<'a>(
                     sq.validate()?;
                 }
             }
-            StageParams::RQ(_) => {}
+            StageParams::RQ(rq) => {
+                let dim = utils::get_vector_dim(dataset.schema(), column)?;
+                rq.validate_for_index(dim)?;
+            }
         }
     }
 
@@ -6218,6 +6223,42 @@ mod tests {
         ),
         "PQ kmeans_redos must be greater than 0"
     )]
+    #[case::pq_zero_sample_rate(
+        VectorIndexParams::with_ivf_pq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            lance_index::vector::pq::PQBuildParams {
+                sample_rate: 0,
+                ..lance_index::vector::pq::PQBuildParams::new(4, 4)
+            },
+        ),
+        "PQ sample_rate must be greater than zero"
+    )]
+    #[case::sq_zero_sample_rate(
+        VectorIndexParams::with_ivf_sq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            SQBuildParams {
+                num_bits: 8,
+                sample_rate: 0,
+                ..Default::default()
+            },
+        ),
+        "SQ sample_rate must be greater than zero"
+    )]
+    #[case::rq_unaligned_dim(
+        VectorIndexParams::ivf_rq(1, 1, MetricType::L2),
+        "vector dimension must be divisible by 8 for IVF_RQ"
+    )]
+    #[case::hnsw_rq_unaligned_dim(
+        VectorIndexParams::with_ivf_hnsw_rq_params(
+            MetricType::L2,
+            IvfBuildParams::new(1),
+            HnswBuildParams::default(),
+            RQBuildParams::new(1),
+        ),
+        "vector dimension must be divisible by 8 for IVF_RQ"
+    )]
     #[case::ivf_supplied_centroids_zero_sample_rate(
         VectorIndexParams::with_ivf_flat_params(
             MetricType::L2,
@@ -6366,5 +6407,39 @@ mod tests {
                 "{indexed_rows}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_trained_ivf_pq_with_codebook_allows_zero_kmeans_and_sample_rate() {
+        let reader = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Float32Type>(12.into()))
+            .into_reader_rows(RowCount::from(64), BatchCount::from(1));
+        let mut dataset = Dataset::write(reader, "memory://trained_precomputed_pq", None)
+            .await
+            .unwrap();
+
+        let codebook = Arc::new(Float32Array::from(vec![0.0f32; 16 * 12]));
+        let mut pq = lance_index::vector::pq::PQBuildParams::with_codebook(4, 4, codebook);
+        pq.max_iters = 0;
+        pq.kmeans_redos = 0;
+        pq.sample_rate = 0;
+        let params = VectorIndexParams::with_ivf_pq_params(
+            MetricType::L2,
+            IvfBuildParams {
+                sample_rate: 16,
+                ..IvfBuildParams::new(1)
+            },
+            pq,
+        );
+
+        dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("pq_precomputed".to_string())
+            .train(true)
+            .await
+            .unwrap();
+
+        let indices = dataset.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
     }
 }

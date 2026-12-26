@@ -164,11 +164,24 @@ impl PQBuildParams {
         Ok(())
     }
 
-    /// Validate PQ build parameters against the target vector column dimension.
-    pub fn validate_for_index(&self, dimension: usize) -> Result<()> {
+    /// Validate PQ training parameters used when training a codebook from sampled rows.
+    pub fn validate_training_params(&self) -> Result<()> {
+        if self.sample_rate == 0 {
+            return Err(Error::invalid_input(
+                "PQ sample_rate must be greater than zero",
+            ));
+        }
         self.try_sample_size()?;
         if matches!(self.kmeans_algorithm, KMeansAlgorithm::Lloyd) {
             self.validate_kmeans_params()?;
+        }
+        Ok(())
+    }
+
+    /// Validate PQ build parameters against the target vector column dimension.
+    pub fn validate_for_index(&self, dimension: usize) -> Result<()> {
+        if self.codebook.is_none() {
+            self.validate_training_params()?;
         }
         if !matches!(self.num_bits, 4 | 8) {
             return Err(Error::invalid_input(format!(
