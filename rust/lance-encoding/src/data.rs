@@ -35,6 +35,7 @@ use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use arrow_select::dictionary::garbage_collect_dictionary;
 use lance_arrow::DataTypeExt;
+use lance_arrow::dictionary::addressable_dictionary_values;
 
 use lance_core::{Error, Result};
 
@@ -2118,18 +2119,8 @@ impl DictionaryDataBlock {
             .dictionary
             .into_arrow_impl((*value_type).clone(), true)?;
         // A writer stores every entry it is given, so a page can hold more of them
-        // than the keys address.  No key points at the rest, and arrow panics when it
-        // concatenates arrays that share such a dictionary, or filters or takes from a
-        // list of them.  A key type that is not an integer is reported by the builder.
-        let addressable = key_type
-            .is_dictionary_key_type()
-            .then(|| max_index_val(&key_type).saturating_add(1));
-        let dictionary = match addressable {
-            Some(addressable) if dictionary.len() as u64 > addressable => {
-                dictionary.slice(0, addressable as usize)
-            }
-            _ => dictionary,
-        };
+        // than the keys address, and arrow panics when it rebuilds such an array.
+        let dictionary = addressable_dictionary_values(&key_type, dictionary);
 
         let builder = indices
             .into_builder()

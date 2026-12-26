@@ -21,6 +21,8 @@ use lance_core::Error;
 
 use pyo3::{exceptions::PyIOError, prelude::*};
 
+use crate::executor::attach_callback;
+
 static PY_CONFLICT_ERROR: LazyLock<PyResult<Py<PyAny>>> = LazyLock::new(|| {
     Python::attach(|py| {
         py.import("lance.commit")
@@ -100,7 +102,7 @@ impl CommitLock for PyCommitLock {
     type Lease = PyCommitLease;
 
     async fn lock(&self, version: u64) -> Result<Self::Lease, CommitError> {
-        let lease = Python::attach(|py| -> Result<_, CommitError> {
+        let lease = attach_callback(|py| -> Result<_, CommitError> {
             let lease = self
                 .inner
                 .call1(py, (version,))
@@ -121,7 +123,7 @@ pub struct PyCommitLease {
 #[async_trait::async_trait]
 impl CommitLease for PyCommitLease {
     async fn release(&self, success: bool) -> Result<(), CommitError> {
-        Python::attach(|py| {
+        attach_callback(|py| {
             if success {
                 self.inner
                     .call_method1(py, "__exit__", (py.None(), py.None(), py.None()))

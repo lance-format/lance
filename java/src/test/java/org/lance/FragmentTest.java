@@ -350,6 +350,26 @@ public class FragmentTest {
                     ((VarCharVector) batch.getVector("name")).get(0), StandardCharsets.UTF_8));
             assertEquals(1, ((IntVector) batch.getVector("id")).get(0));
           }
+          for (String version : new String[] {"not-a-version", null}) {
+            long base = allocator.getAllocatedMemory();
+            try (ArrowStreamReader sr = newColumnStream(allocator, 1, 1);
+                ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+              Data.exportArrayStream(allocator, sr, stream);
+              WriteFragmentBuilder wb =
+                  Fragment.write()
+                      .datasetUri(datasetPath)
+                      .allocator(allocator)
+                      .data(stream)
+                      .schema(evolvedDataset.getLanceSchema());
+              if (version != null) wb.dataStorageVersion(version);
+              try {
+                assertThrows(RuntimeException.class, wb::execute);
+              } finally {
+                if (stream.snapshot().release != 0) stream.release();
+              }
+            }
+            assertEquals(base, allocator.getAllocatedMemory());
+          }
         }
       }
     }
@@ -487,6 +507,16 @@ public class FragmentTest {
           Schema schemaRes = scanner.schema();
           assertEquals(testDataset.getSchema(), schemaRes);
         }
+      }
+
+      for (FragmentMetadata frag : new FragmentMetadata[] {null, fragmentMeta}) {
+        FragmentOperation.Overwrite bad =
+            new FragmentOperation.Overwrite(
+                Collections.singletonList(frag), testDataset.getSchema());
+        assertThrows(
+            RuntimeException.class,
+            () -> bad.commit(allocator, datasetPath, Optional.of(999L), Collections.emptyMap()));
+        assertEquals(0, allocator.getAllocatedMemory());
       }
     }
   }

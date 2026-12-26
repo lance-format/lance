@@ -38,7 +38,7 @@ impl Dataset {
     /// # }
     /// ```
     pub fn column_layout_stats(&self) -> Vec<FragmentColumnLayoutStats> {
-        lance_table_runtime::optimize::column_layout_stats(self.schema(), &self.manifest.fragments)
+        lance_table_runtime::optimize::column_layout_stats(self.schema(), self.fragments())
     }
 }
 
@@ -289,5 +289,38 @@ mod tests {
 
         let stats = dataset.column_layout_stats();
         assert_eq!(stats[0].dead_slot_ratio, 0.0, "{stats:?}");
+    }
+
+    #[tokio::test]
+    async fn column_layout_stats_reads_fragments_from_detached_view() {
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "a",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..8))],
+        )
+        .unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch)], schema);
+        let dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.column_layout_stats().len(), 2);
+
+        let mut restricted = dataset.manifest.as_ref().clone();
+        restricted.fragments = Arc::new(vec![dataset.fragments()[1].clone()]);
+        let detached = dataset.with_manifest_view(Arc::new(restricted));
+        let stats = detached.column_layout_stats();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].fragment_id, dataset.fragments()[1].id);
     }
 }

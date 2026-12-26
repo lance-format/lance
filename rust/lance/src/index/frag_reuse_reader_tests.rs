@@ -1183,6 +1183,270 @@ async fn assigned_label_list_tagged_overlapping_contributors(#[case] delete_matc
 }
 
 #[rstest::rstest]
+#[case::range(false)]
+#[case::deleted_match(true)]
+#[tokio::test]
+async fn assigned_zonemap_tagged_overlapping_contributors(#[case] delete_match: bool) {
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+        .with_params(&serde_json::json!({"rows_per_zone": 2}));
+    let original = dataset.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in original.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["i"], IndexType::ZoneMap, &params)
+                .name("i_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("i_idx", "i", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    if delete_match {
+        dataset.delete("i = 6").await.unwrap();
+    }
+    let (transition, destinations) = prepare(&dataset).await;
+    let scope: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    assert!(!scope.is_empty() && scope.is_disjoint(&original));
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    let derived = crate::index::scalar_logical::load_named_scalar_segments(&dataset, "i", "i_idx")
+        .await
+        .unwrap();
+    assert_eq!(derived.len(), 2);
+    assert!(
+        !derived[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(derived[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let dataset = Arc::new(dataset);
+    let expr = datafusion_expr::col("i").gt_eq(datafusion_expr::lit(6i32));
+    let mut scan = dataset.scan();
+    scan.filter("i >= 6")
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut expected = oracle[lance_core::ROW_ADDR]
+        .as_primitive::<arrow_array::types::UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    let universe = dataset
+        .fragments()
+        .iter()
+        .flat_map(|f| {
+            (0..f.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    f.id as u32,
+                    offset,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    let membership = |mask: &lance_select::RowAddrMask| {
+        universe
+            .iter()
+            .copied()
+            .filter(|a| mask.selected(*a))
+            .collect::<Vec<_>>()
+    };
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+        let (bounds, evaluated) = crate::dataset::retrieval::evaluate_assigned_scalar_filter(
+            &dataset,
+            "i_idx",
+            &expr,
+            &scope,
+            assignment,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounds.domain, lance_select::MaskDomain::RowAddress);
+        assert!(!bounds.is_exact());
+        assert!(membership(&bounds.lower).is_empty());
+        let candidates = membership(&bounds.upper);
+        if assignment.len() == 2 {
+            assert_eq!(evaluated, scope);
+            assert!(expected.iter().all(|addr| candidates.contains(addr)));
+            assert!(candidates.len() < universe.len());
+        } else {
+            assert!(evaluated.is_empty());
+            assert_eq!(candidates, universe);
+        }
+        let batch = bounds
+            .serialize(
+                &evaluated,
+                lance_select::result::IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let (decoded, coverage) = lance_select::IndexExprResult::deserialize(&batch).unwrap();
+        assert_eq!(decoded.lower, bounds.lower);
+        assert_eq!(decoded.upper, bounds.upper);
+        assert_eq!(coverage, evaluated);
+    }
+}
+
+#[rstest::rstest]
+#[case::eq(false)]
+#[case::deleted_match(true)]
+#[tokio::test]
+async fn assigned_bloomfilter_tagged_overlapping_contributors(#[case] delete_match: bool) {
+    let mut dataset = lance_datagen::gen_batch()
+        .col("i", lance_datagen::array::step::<Int32Type>())
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BloomFilter).with_params(
+        &serde_json::json!({
+            "number_of_items": 8,
+            "probability": 0.001,
+        }),
+    );
+    let original = dataset.fragment_bitmap().as_ref().clone();
+    let mut staged = Vec::new();
+    for fragment in original.iter() {
+        staged.push(
+            CreateIndexBuilder::new(&mut dataset, &["i"], IndexType::BloomFilter, &params)
+                .name("i_idx".into())
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("i_idx", "i", staged)
+        .await
+        .unwrap();
+    let stored = dataset.load_indices_by_name("i_idx").await.unwrap();
+    assert_eq!(stored.len(), 2);
+    if delete_match {
+        dataset.delete("i = 6").await.unwrap();
+    }
+    let (transition, destinations) = prepare(&dataset).await;
+    let scope: RoaringBitmap = destinations.iter().map(|f| f.id as u32).collect();
+    assert!(!scope.is_empty() && scope.is_disjoint(&original));
+    let content = InlineContent {
+        legacy_versions: vec![],
+        transitions: vec![transition],
+    }
+    .encode_to_vec();
+    install(&mut dataset, content, destinations, false).await;
+    let indices = crate::index::loading::load_all_indices(&dataset)
+        .await
+        .unwrap()
+        .as_ref()
+        .clone();
+    persist_fixture(&mut dataset, indices).await;
+    let derived = crate::index::scalar_logical::load_named_scalar_segments(&dataset, "i", "i_idx")
+        .await
+        .unwrap();
+    assert_eq!(derived.len(), 2);
+    assert!(
+        !derived[0]
+            .fragment_bitmap
+            .as_ref()
+            .unwrap()
+            .is_disjoint(derived[1].fragment_bitmap.as_ref().unwrap())
+    );
+    let dataset = Arc::new(dataset);
+    let expr = datafusion_expr::col("i").eq(datafusion_expr::lit(6i32));
+    let mut scan = dataset.scan();
+    scan.filter("i = 6")
+        .unwrap()
+        .project(&["i"])
+        .unwrap()
+        .with_row_address()
+        .use_scalar_index(false);
+    let oracle = scan.try_into_batch().await.unwrap();
+    let mut expected = oracle[lance_core::ROW_ADDR]
+        .as_primitive::<arrow_array::types::UInt64Type>()
+        .values()
+        .to_vec();
+    expected.sort_unstable();
+    let universe = dataset
+        .fragments()
+        .iter()
+        .flat_map(|f| {
+            (0..f.physical_rows.unwrap() as u32).map(move |offset| {
+                u64::from(lance_core::utils::address::RowAddress::new_from_parts(
+                    f.id as u32,
+                    offset,
+                ))
+            })
+        })
+        .collect::<Vec<_>>();
+    let membership = |mask: &lance_select::RowAddrMask| {
+        universe
+            .iter()
+            .copied()
+            .filter(|a| mask.selected(*a))
+            .collect::<Vec<_>>()
+    };
+    let uuids = stored.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    for assignment in [&uuids[..1], &uuids[1..], uuids.as_slice()] {
+        let (bounds, evaluated) = crate::dataset::retrieval::evaluate_assigned_scalar_filter(
+            &dataset,
+            "i_idx",
+            &expr,
+            &scope,
+            assignment,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(bounds.domain, lance_select::MaskDomain::RowAddress);
+        assert!(!bounds.is_exact());
+        assert!(membership(&bounds.lower).is_empty());
+        let candidates = membership(&bounds.upper);
+        if assignment.len() == 2 {
+            assert_eq!(evaluated, scope);
+            assert!(expected.iter().all(|addr| candidates.contains(addr)));
+            assert!(candidates.len() < universe.len());
+        } else {
+            assert!(evaluated.is_empty());
+            assert_eq!(candidates, universe);
+        }
+        let batch = bounds
+            .serialize(
+                &evaluated,
+                lance_select::result::IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let (decoded, coverage) = lance_select::IndexExprResult::deserialize(&batch).unwrap();
+        assert_eq!(decoded.lower, bounds.lower);
+        assert_eq!(decoded.upper, bounds.upper);
+        assert_eq!(coverage, evaluated);
+    }
+}
+
+#[rstest::rstest]
 #[case::complete("complete")]
 #[case::missing_segment("missing")]
 #[case::unsupported_version("version")]
@@ -1261,7 +1525,7 @@ async fn destination_coverage_requires_every_contributing_segment(#[case] scenar
     for segment in &usable {
         assert_eq!(
             segment.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
     }
     for value in 0..8 {
@@ -1376,7 +1640,7 @@ async fn projected_coverage_does_not_skip_address_translation() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -1426,7 +1690,7 @@ async fn scalar_queries_translate_deleted_sources_and_lazy_blocks(
     let index = dataset.load_index_by_name("i_idx").await.unwrap().unwrap();
     assert_eq!(
         index.fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
 
     let plan = dataset
@@ -1566,7 +1830,7 @@ async fn text_indices_translate_through_the_shared_remapper(#[case] index_type: 
         .unwrap();
     assert_eq!(
         index.fragment_bitmap.as_ref().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref()
+        dataset.fragment_bitmap().as_ref()
     );
     for _ in 0..2 {
         let mut scan = dataset.scan();
@@ -2971,7 +3235,7 @@ async fn republished_tag_rebuilds_coverage_with_the_same_fragment_reuse_index() 
             resolve_query_segment_coverages(&tagged, &[selected])
                 .await
                 .unwrap(),
-            vec![tagged.table_state.fragment_bitmap.as_ref().clone()]
+            vec![tagged.fragment_bitmap().as_ref().clone()]
         );
         if let Some((path, uuid)) = &previous {
             assert_eq!(path, &tagged.manifest_location().path);
@@ -4127,7 +4391,7 @@ async fn selected_segment_recluster_requires_every_contributor() {
         .unwrap();
     assert_eq!(
         selected.fragment_bitmap.as_ref(),
-        Some(dataset.table_state.fragment_bitmap.as_ref())
+        Some(dataset.fragment_bitmap().as_ref())
     );
 
     let message = dataset
@@ -4259,7 +4523,7 @@ async fn projected_bitmap_with_dropped_transition_scans_not_drops() {
         .iter_mut()
         .find(|index| index.name == "i_idx")
         .unwrap();
-    index.fragment_bitmap = Some(dataset.table_state.fragment_bitmap.as_ref().clone());
+    index.fragment_bitmap = Some(dataset.fragment_bitmap().as_ref().clone());
     dataset.index_cache.clear().await;
     let key = IndexMetadataKey {
         version: dataset.manifest.version,
@@ -4774,9 +5038,9 @@ async fn coverage_change_misses_without_new_fri() {
         .collect();
     persist_live(&mut dataset, live).await;
     assert!(
-        !dataset.table_state.fragment_bitmap.contains(10),
+        !dataset.fragment_bitmap().contains(10),
         "{:?}",
-        dataset.table_state.fragment_bitmap
+        dataset.fragment_bitmap()
     );
     let fri_after = fri_entry(
         &crate::index::loading::load_all_indices(&dataset)
@@ -5201,10 +5465,7 @@ async fn vector_merge_keeps_translated_coverage_on_tagged_tables() {
         .filter(|index| index.name == "vector_idx")
         .filter_map(|index| index.fragment_bitmap.clone())
         .fold(RoaringBitmap::new(), |acc, b| acc | b);
-    assert_eq!(
-        derived,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
-    );
+    assert_eq!(derived, dataset.fragment_bitmap().as_ref().clone());
     let (plan, found) = nearest(dataset.clone(), true).await;
     assert!(plan.contains("ANN"), "{plan}");
     assert_eq!(found, truth);
@@ -5332,7 +5593,7 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
+        dataset.fragment_bitmap().as_ref().clone()
     );
     dataset
         .optimize_indices(&OptimizeOptions::default())
@@ -5340,7 +5601,7 @@ async fn vector_rebalance_keeps_translated_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the rebalance keeps the translated coverage"
     );
     let (plan, found) = nearest(&dataset).await;
@@ -5433,7 +5694,7 @@ async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
         .unwrap();
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
+        dataset.fragment_bitmap().as_ref().clone()
     );
     assert_eq!(hits(&dataset).await, 12);
     dataset
@@ -5450,12 +5711,12 @@ async fn inverted_merge_commits_live_coverage_on_tagged_tables() {
     assert_eq!(stored.len(), 1, "{stored:?}");
     assert_eq!(
         stored[0].fragment_bitmap.clone().unwrap(),
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the merge commits the live coverage its file is written for"
     );
     assert_eq!(
         derived(&dataset).await,
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the merge keeps the translated coverage"
     );
     assert_eq!(hits(&dataset).await, 12);
@@ -5586,7 +5847,7 @@ async fn retrain_rebuilds_a_tagged_index_with_nothing_unindexed() {
     );
     assert!(before.iter().all(|segment| {
         segment
-            .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
+            .effective_fragment_bitmap(dataset.fragment_bitmap())
             .is_some_and(|bitmap| bitmap.is_empty())
     }));
 

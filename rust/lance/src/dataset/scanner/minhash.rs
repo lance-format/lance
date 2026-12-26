@@ -242,7 +242,7 @@ impl Scanner {
             .iter()
             .map(|fragment| fragment.id as u32)
             .collect();
-        if target == *self.dataset.table_state.fragment_bitmap
+        if target == **self.dataset.fragment_bitmap()
             || validate_segment_params_compatible(&[], &segments).is_err()
         {
             // Keep the full set so the execution node still reports mismatched parameters.

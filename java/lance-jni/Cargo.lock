@@ -4157,6 +4157,7 @@ dependencies = [
 name = "lance-datafusion"
 version = "17.0.0-beta.5"
 dependencies = [
+ "arc-swap",
  "arrow",
  "arrow-array",
  "arrow-buffer",
@@ -4331,6 +4332,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-ord",
+ "arrow-row",
  "arrow-schema",
  "arrow-select",
  "async-channel",

@@ -3,6 +3,12 @@
 
 use super::*;
 
+use std::collections::HashSet;
+
+use arrow::array::{AsArray, FixedSizeListArray, Float32Array, Int32Array};
+use arrow::buffer::NullBuffer;
+use arrow::datatypes::{DataType, Field, Int32Type, Schema as ArrowSchema};
+use arrow::record_batch::RecordBatch;
 use lance_io::storage::StorageProvider;
 
 mod table_stats;
@@ -317,6 +323,381 @@ async fn test_create_vector_index() {
     assert_eq!(transaction_id, expected_transaction_id);
     let indices = dataset.load_indices().await.unwrap();
     assert!(indices.iter().any(|index| index.name == "vector_idx"));
+}
+
+const TEST_VECTOR_DIM: usize = 16;
+
+fn clustered_vector(id: i32) -> Vec<f32> {
+    let cluster = (id as usize) % 4;
+    let within = (id as usize) / 4;
+    let mut values = Vec::with_capacity(TEST_VECTOR_DIM);
+    for d in 0..TEST_VECTOR_DIM {
+        let center = if d / 4 == cluster { 50.0 } else { 0.0 };
+        let coord = if d / 4 == cluster {
+            (within as f32) * 0.25 + (((within + d) % 5) as f32) * 0.02
+        } else {
+            (within as f32) * 0.05 + (((within + d) % 3) as f32) * 0.01
+        };
+        values.push(center + coord);
+    }
+    values
+}
+
+fn create_clustered_vector_ipc_batch(start_id: i32, count: i32, null_ids: &[i32]) -> Vec<u8> {
+    let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "vector",
+            DataType::FixedSizeList(item_field.clone(), TEST_VECTOR_DIM as i32),
+            true,
+        ),
+    ]));
+    let ids: Vec<i32> = (start_id..start_id + count).collect();
+    let mut values = Vec::with_capacity(ids.len() * TEST_VECTOR_DIM);
+    let mut valid = Vec::with_capacity(ids.len());
+    for &id in &ids {
+        values.extend(clustered_vector(id));
+        valid.push(!null_ids.contains(&id));
+    }
+    let vectors = FixedSizeListArray::try_new(
+        item_field,
+        TEST_VECTOR_DIM as i32,
+        Arc::new(Float32Array::from(values)),
+        Some(NullBuffer::from(valid)),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int32Array::from(ids)), Arc::new(vectors)],
+    )
+    .unwrap();
+    create_ipc_data_from_batches(schema, vec![batch])
+}
+
+/// Creates a 2-fragment table with 320 rows, 4 null vectors, and 8 deleted rows
+/// spanning both fragments, leaving 312 live rows (309 non-null vectors).
+async fn create_multi_fragment_vector_table(
+    namespace: &DirectoryNamespace,
+    table_name: &str,
+) -> Vec<Vec<f32>> {
+    let table_id = vec![table_name.to_string()];
+    let null_ids = [0, 80, 160, 240];
+
+    let mut create_req = CreateTableRequest::new();
+    create_req.id = Some(table_id.clone());
+    namespace
+        .create_table(
+            create_req,
+            Bytes::from(create_clustered_vector_ipc_batch(0, 160, &null_ids)),
+        )
+        .await
+        .unwrap();
+
+    namespace
+        .insert_into_table(
+            InsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                mode: Some("append".to_string()),
+                ..Default::default()
+            },
+            Bytes::from(create_clustered_vector_ipc_batch(160, 160, &null_ids)),
+        )
+        .await
+        .unwrap();
+
+    namespace
+        .delete_from_table(DeleteFromTableRequest {
+            id: Some(table_id),
+            predicate: "id >= 156 AND id < 164".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let dataset = open_dataset(namespace, table_name).await;
+    assert_eq!(dataset.get_fragments().len(), 2);
+    assert_eq!(dataset.count_rows(None).await.unwrap(), 312);
+
+    [40, 81, 122, 203]
+        .into_iter()
+        .map(clustered_vector)
+        .collect()
+}
+
+async fn assert_vector_index_recall(dataset: &Dataset, queries: &[Vec<f32>], nprobes: usize) {
+    const K: usize = 10;
+    let excluded_ids: HashSet<i32> = [0, 80, 160, 240].into_iter().chain(156..164).collect();
+    let mut hits = 0usize;
+    let total = queries.len() * K;
+
+    for query in queries {
+        let query_array = Float32Array::from(query.clone());
+        let truth_batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &query_array, K)
+            .unwrap()
+            .use_index(false)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let truth_ids: HashSet<i32> = truth_batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+
+        let indexed_batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .nearest("vector", &query_array, K)
+            .unwrap()
+            .nprobes(nprobes)
+            .use_index(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        let indexed_ids: HashSet<i32> = indexed_batch["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+
+        assert!(
+            indexed_ids.is_disjoint(&excluded_ids),
+            "indexed search returned deleted or null rows: {indexed_ids:?}"
+        );
+        hits += truth_ids.intersection(&indexed_ids).count();
+    }
+
+    let recall = hits as f64 / total as f64;
+    assert!(
+        recall >= 0.5,
+        "vector index recall@{K} was {recall:.3}, expected >= 0.5"
+    );
+}
+
+#[derive(Default)]
+struct VectorIndexBuildCase {
+    index_type: &'static str,
+    num_partitions: Option<i32>,
+    target_partition_size: Option<i32>,
+    sample_rate: Option<i32>,
+    max_iterations: Option<i32>,
+    num_sub_vectors: Option<i32>,
+    num_bits: Option<i32>,
+    m: Option<i32>,
+    ef_construction: Option<i32>,
+    expected_partitions: u64,
+    expected_sub_vectors: Option<u64>,
+    expected_pq_bits: Option<u64>,
+    expected_rq_bits: Option<u64>,
+    expected_m: Option<u64>,
+    expected_ef_construction: Option<u64>,
+}
+
+#[rstest]
+#[case::ivf_flat(VectorIndexBuildCase {
+    index_type: "IVF_FLAT",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 4,
+    ..Default::default()
+})]
+#[case::ivf_flat_target_partition_size(VectorIndexBuildCase {
+    index_type: "IVF_FLAT",
+    target_partition_size: Some(70),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 4,
+    ..Default::default()
+})]
+#[case::ivf_flat_num_partitions_precedence(VectorIndexBuildCase {
+    index_type: "IVF_FLAT",
+    num_partitions: Some(3),
+    target_partition_size: Some(200),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 3,
+    ..Default::default()
+})]
+#[case::ivf_pq_4bit(VectorIndexBuildCase {
+    index_type: "IVF_PQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    num_sub_vectors: Some(4),
+    num_bits: Some(4),
+    expected_partitions: 4,
+    expected_sub_vectors: Some(4),
+    expected_pq_bits: Some(4),
+    ..Default::default()
+})]
+#[case::ivf_sq(VectorIndexBuildCase {
+    index_type: "IVF_SQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    expected_partitions: 4,
+    ..Default::default()
+})]
+#[case::ivf_rq(VectorIndexBuildCase {
+    index_type: "IVF_RQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    num_bits: Some(4),
+    expected_partitions: 4,
+    expected_rq_bits: Some(4),
+    ..Default::default()
+})]
+#[case::ivf_hnsw_flat(VectorIndexBuildCase {
+    index_type: "IVF_HNSW_FLAT",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    m: Some(8),
+    ef_construction: Some(50),
+    expected_partitions: 4,
+    expected_m: Some(8),
+    expected_ef_construction: Some(50),
+    ..Default::default()
+})]
+#[case::ivf_hnsw_pq(VectorIndexBuildCase {
+    index_type: "IVF_HNSW_PQ",
+    num_partitions: Some(4),
+    sample_rate: Some(32),
+    max_iterations: Some(10),
+    num_sub_vectors: Some(4),
+    num_bits: Some(4),
+    m: Some(8),
+    ef_construction: Some(50),
+    expected_partitions: 4,
+    expected_sub_vectors: Some(4),
+    expected_pq_bits: Some(4),
+    expected_m: Some(8),
+    expected_ef_construction: Some(50),
+    ..Default::default()
+})]
+#[tokio::test]
+async fn test_create_vector_index_applies_build_params(#[case] case: VectorIndexBuildCase) {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    let queries = create_multi_fragment_vector_table(&namespace, "vectors").await;
+
+    let mut request =
+        CreateTableIndexRequest::new("vector".to_string(), case.index_type.to_string());
+    request.id = Some(vec!["vectors".to_string()]);
+    request.name = Some("vector_idx".to_string());
+    request.distance_type = Some("l2".to_string());
+    request.num_partitions = case.num_partitions;
+    request.target_partition_size = case.target_partition_size;
+    request.sample_rate = case.sample_rate;
+    request.max_iterations = case.max_iterations;
+    request.num_sub_vectors = case.num_sub_vectors;
+    request.num_bits = case.num_bits;
+    request.m = case.m;
+    request.ef_construction = case.ef_construction;
+
+    namespace.create_table_index(request).await.unwrap();
+
+    let dataset = open_dataset(&namespace, "vectors").await;
+    let stats: serde_json::Value =
+        serde_json::from_str(&dataset.index_statistics("vector_idx").await.unwrap()).unwrap();
+    let seg = &stats["indices"][0];
+
+    assert_eq!(
+        seg["num_partitions"].as_u64(),
+        Some(case.expected_partitions),
+        "unexpected num_partitions for {}: {seg}",
+        case.index_type
+    );
+    if let Some(expected_sub_vectors) = case.expected_sub_vectors {
+        assert_eq!(
+            seg["sub_index"]["num_sub_vectors"].as_u64(),
+            Some(expected_sub_vectors),
+            "unexpected num_sub_vectors for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_pq_bits) = case.expected_pq_bits {
+        assert_eq!(
+            seg["sub_index"]["nbits"].as_u64(),
+            Some(expected_pq_bits),
+            "unexpected PQ nbits for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_rq_bits) = case.expected_rq_bits {
+        assert_eq!(
+            seg["sub_index"]["num_bits"].as_u64(),
+            Some(expected_rq_bits),
+            "unexpected RQ num_bits for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_m) = case.expected_m {
+        assert_eq!(
+            seg["sub_index"]["params"]["m"].as_u64(),
+            Some(expected_m),
+            "unexpected HNSW m for {}: {seg}",
+            case.index_type
+        );
+    }
+    if let Some(expected_ef_construction) = case.expected_ef_construction {
+        assert_eq!(
+            seg["sub_index"]["params"]["ef_construction"].as_u64(),
+            Some(expected_ef_construction),
+            "unexpected HNSW ef_construction for {}: {seg}",
+            case.index_type
+        );
+    }
+
+    assert_vector_index_recall(&dataset, &queries, case.expected_partitions as usize).await;
+}
+
+#[rstest]
+#[case::zero_partitions("IVF_FLAT", Some(0), None, None, None, "num_partitions")]
+#[case::invalid_pq_bits("IVF_PQ", None, None, Some(6), None, "num_bits")]
+#[case::uneven_sub_vectors("IVF_PQ", None, Some(3), None, None, "must divide")]
+#[case::uneven_hnsw_sub_vectors("IVF_HNSW_PQ", None, Some(3), None, None, "must divide")]
+#[case::small_hnsw_m("IVF_HNSW_FLAT", None, None, None, Some(2), "m must be at least 4")]
+#[tokio::test]
+async fn test_create_vector_index_rejects_invalid_params(
+    #[case] index_type: &str,
+    #[case] num_partitions: Option<i32>,
+    #[case] num_sub_vectors: Option<i32>,
+    #[case] num_bits: Option<i32>,
+    #[case] m: Option<i32>,
+    #[case] expected_fragment: &str,
+    // Index creation also finds a column whose name differs only in case.
+    #[values("vector", "VECTOR")] column: &str,
+) {
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_vector_table(&namespace, "vectors").await;
+
+    let mut request = CreateTableIndexRequest::new(column.to_string(), index_type.to_string());
+    request.id = Some(vec!["vectors".to_string()]);
+    request.num_partitions = num_partitions;
+    request.num_sub_vectors = num_sub_vectors;
+    request.num_bits = num_bits;
+    request.m = m;
+
+    let error = namespace
+        .create_table_index(request)
+        .await
+        .expect_err("invalid vector index param should fail");
+    let message = error.to_string();
+    assert_eq!(mutation_error_code(error), ErrorCode::InvalidInput);
+    assert!(
+        message.contains(expected_fragment),
+        "expected '{expected_fragment}' in error message: {message}"
+    );
 }
 
 #[tokio::test]
@@ -836,6 +1217,41 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
     assert_eq!(people.count_rows(None).await.unwrap(), 3);
 }
 
+// The working directory is process-wide. Even a lock shared by the tests that
+// change it would leave other tests free to resolve paths against the wrong root.
+#[must_use]
+fn rerun_in_child_process() -> bool {
+    const CHILD: &str = "LANCE_NAMESPACE_CHDIR_TEST";
+    let thread = std::thread::current();
+    let name = thread.name().expect("libtest names test threads");
+    if std::env::var_os(CHILD).is_some_and(|value| value == name) {
+        return false;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD, name)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // libtest also exits successfully when the filter matches no tests.
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "child run of {name} exited with {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
+struct RestoreDir(std::path::PathBuf);
+
+impl Drop for RestoreDir {
+    fn drop(&mut self) {
+        std::env::set_current_dir(&self.0).unwrap();
+    }
+}
+
 /// With a relative root, a change of directory before the first write must not
 /// make the drop check a catalog under the new directory: the directory it
 /// deletes stays under the build-time root, where a table registered under
@@ -844,11 +1260,8 @@ async fn test_drop_table_missing_from_manifest_keeps_registered_directory(
 async fn test_drop_table_missing_from_manifest_checks_build_time_catalog() {
     use lance_namespace::models::RegisterTableRequest;
 
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let temp_dir = TempStdDir::default();
@@ -1103,11 +1516,8 @@ impl StorageProvider for ChdirOnFirstExtractProvider {
 /// would still match the root prefix and drop `a/db/nested/db/t.lance`.
 #[tokio::test]
 async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let temp_dir = TempStdDir::default();
@@ -1151,11 +1561,8 @@ async fn test_drop_table_with_relative_root_ignores_concurrent_chdir() {
 /// holds a table of the same name.
 #[tokio::test]
 async fn test_relative_root_stays_put_after_chdir_before_first_write() {
-    struct RestoreDir(std::path::PathBuf);
-    impl Drop for RestoreDir {
-        fn drop(&mut self) {
-            std::env::set_current_dir(&self.0).unwrap();
-        }
+    if rerun_in_child_process() {
+        return;
     }
 
     let id = Some(vec!["t".to_string()]);

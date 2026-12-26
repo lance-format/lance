@@ -53,6 +53,7 @@ use futures::{
 use lance_arrow::*;
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{
     Error, Result,
     cache::{CacheKeySchema, KeyBuilder, LanceCache, UnsizedCacheKey, WeakLanceCache},
@@ -763,8 +764,8 @@ fn existing_index_sources(
         .segments()
         .map(|(metadata, index)| {
             let (Some(effective), Some(deleted)) = (
-                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap),
-                metadata.deleted_fragment_bitmap(&dataset.table_state.fragment_bitmap),
+                metadata.effective_fragment_bitmap(dataset.fragment_bitmap()),
+                metadata.deleted_fragment_bitmap(dataset.fragment_bitmap()),
             ) else {
                 return ExistingIndex::unfiltered(index.clone(), metadata.results_are_row_addrs());
             };
@@ -1006,9 +1007,7 @@ async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static
         let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
         let coverage = merged_metadata
             .iter()
-            .filter_map(|metadata| {
-                metadata.effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
-            })
+            .filter_map(|metadata| metadata.effective_fragment_bitmap(dataset.fragment_bitmap()))
             .fold(RoaringBitmap::new(), |coverage, fragments| {
                 coverage | fragments
             });
@@ -2457,15 +2456,13 @@ pub(crate) async fn remap_index_file_v3_with_budget(
             ))),
         },
         (SubIndexType::Flat, QuantizationType::Product) => {
-            remap_boxed(
-                IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_remapper(
-                    dataset, column, index_dir, index,
-                )?,
-                mapping,
-                owned_fragments,
-                shared_budget,
-            )
-            .await
+            let mut builder = IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_remapper(
+                dataset, column, index_dir, index,
+            )?;
+            // Only sources of a staging merge name their fragments. That merge
+            // reads codes row by row and transposes the merged partitions itself.
+            builder.with_transpose(owned_fragments.is_none());
+            remap_boxed(builder, mapping, owned_fragments, shared_budget).await
         }
         (SubIndexType::Flat, QuantizationType::Scalar) => {
             remap_boxed(
@@ -2804,7 +2801,41 @@ pub(crate) async fn merge_segments(
         dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
+        None,
         Some(row_filters),
+        lance_index::progress::noop_progress(),
+        merge_lone_segment,
+    )
+    .await
+}
+
+/// Merge a caller-defined group whose sources may live under different base
+/// directories, as a shallow clone's imported segments do.
+pub(crate) async fn merge_segments_with_dirs(
+    dataset: &Dataset,
+    segments: Vec<TableIndexMetadata>,
+    source_dirs: Option<&[Path]>,
+) -> Result<TableIndexMetadata> {
+    let merge_lone_segment = match segments.as_slice() {
+        [segment] => is_row_major_rq_shard(dataset, segment).await?,
+        _ => false,
+    };
+    if merge_lone_segment
+        && !dataset.manifest.uses_stable_row_ids()
+        && crate::index::loading::find_frag_reuse_index_meta(dataset)
+            .await?
+            .is_none()
+    {
+        let segment = segments.into_iter().next().unwrap();
+        return pack_row_major_rq_shard(dataset, segment, false).await;
+    }
+    let row_filters = crate::index::merge::vector_merge_row_filters(dataset, &segments).await?;
+    merge_segments_inner(
+        dataset.table_state.storage.as_ref(),
+        &dataset.indices_dir(),
+        segments,
+        source_dirs,
+        row_filters,
         lance_index::progress::noop_progress(),
         merge_lone_segment,
     )
@@ -2821,6 +2852,7 @@ pub(crate) async fn merge_remapped_segments(
         dataset.table_state.storage.as_ref(),
         &dataset.indices_dir(),
         segments,
+        None,
         None,
         lance_index::progress::noop_progress(),
         false,
@@ -2856,6 +2888,7 @@ pub(crate) async fn merge_segments_with_progress(
         storage,
         indices_dir,
         segments,
+        None,
         Some(row_filters),
         progress,
         false,
@@ -2867,6 +2900,7 @@ async fn merge_segments_inner(
     storage: &Storage,
     indices_dir: &Path,
     segments: Vec<TableIndexMetadata>,
+    source_dirs: Option<&[Path]>,
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     merge_lone_segment: bool,
@@ -2910,6 +2944,15 @@ async fn merge_segments_inner(
     }
 
     let index_version = infer_source_index_version(&segments)?;
+    // The result contract carries the oldest source version, because that is
+    // the snapshot the merged rows were last known to be complete at. A
+    // partial round can finish out of order, so the first source is not
+    // necessarily the oldest.
+    let oldest_source_version = segments
+        .iter()
+        .map(|segment| segment.dataset_version)
+        .min()
+        .unwrap_or(merged_segment.dataset_version);
     let segment_uuid = Uuid::new_v4();
     let final_dir = indices_dir.clone().join(segment_uuid.to_string());
     let files = merge_segments_to_dir(
@@ -2917,6 +2960,7 @@ async fn merge_segments_inner(
         indices_dir,
         &final_dir,
         &segments,
+        source_dirs,
         row_filters.as_deref(),
         None,
         progress,
@@ -2932,6 +2976,7 @@ async fn merge_segments_inner(
         files: Some(files),
         clustering_id: None,
         metadata: Default::default(),
+        dataset_version: oldest_source_version,
         ..merged_segment
     };
     Ok(merged_segment)
@@ -3019,11 +3064,13 @@ async fn pack_row_major_rq_shard(
 /// The caller defines the source segment group explicitly. This helper reads
 /// those input segments directly from `indices/<segment_uuid>/` and writes the
 /// merged auxiliary/index files into `final_dir`.
+#[allow(clippy::too_many_arguments)]
 async fn merge_segments_to_dir(
     storage: &Storage,
     indices_dir: &Path,
     final_dir: &Path,
     segments: &[TableIndexMetadata],
+    source_dirs: Option<&[Path]>,
     row_filters: Option<&[lance_index::scalar::OldIndexDataFilter]>,
     _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -3032,23 +3079,23 @@ async fn merge_segments_to_dir(
 
     debug_assert!(!segments.is_empty(), "merge helper needs a source segment");
 
+    // `source_dirs` already point at each segment directory; the fallback
+    // derives that from the shared index root.
+    let source_dir_for = |index: usize, segment: &TableIndexMetadata| {
+        source_dirs.map_or_else(
+            || indices_dir.clone().join(segment.uuid.to_string()),
+            |dirs| dirs[index].clone(),
+        )
+    };
     let aux_paths = segments
         .iter()
-        .map(|segment| {
-            indices_dir
-                .clone()
-                .join(segment.uuid.to_string())
-                .join(INDEX_AUXILIARY_FILE_NAME)
-        })
+        .enumerate()
+        .map(|(index, segment)| source_dir_for(index, segment).join(INDEX_AUXILIARY_FILE_NAME))
         .collect::<Vec<_>>();
     let source_index_paths = segments
         .iter()
-        .map(|segment| {
-            indices_dir
-                .clone()
-                .join(segment.uuid.to_string())
-                .join(INDEX_FILE_NAME)
-        })
+        .enumerate()
+        .map(|(index, segment)| source_dir_for(index, segment).join(INDEX_FILE_NAME))
         .collect::<Vec<_>>();
     let auxiliary_file = if let Some(row_filters) = row_filters {
         lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
@@ -3660,31 +3707,40 @@ where
         .with_balance_factor(1.0)
         .with_hierarchical_node_algorithm(params.kmeans_algorithm.clone())
         .with_on_progress(on_progress);
-    let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
-        data,
-        kmeans_params,
-        dimension,
-        params.num_partitions.unwrap_or(32),
-        params.sample_rate,
-        training.f32_l2(),
-    );
+    let data = data.clone();
+    let num_partitions = params.num_partitions.unwrap_or(32);
+    let sample_rate = params.sample_rate;
+    let training_span = tracing::info_span!("train IVF kmeans");
+    let model = spawn_cpu(move || {
+        training_span.in_scope(|| {
+            let kmeans = lance_index::vector::kmeans::train_kmeans_with_l2::<T>(
+                &data,
+                kmeans_params,
+                dimension,
+                num_partitions,
+                sample_rate,
+                training.f32_l2(),
+            )?;
+            let loss = match training {
+                IvfTraining::Standalone => {
+                    let training_data = FixedSizeListArray::try_new_from_values(
+                        Arc::new(data) as ArrayRef,
+                        dimension as i32,
+                    )?;
+                    Some(kmeans.compute_loss(&training_data)?)
+                }
+                IvfTraining::IndexBuild(_) => None,
+            };
+            Ok(IvfModel::new(
+                FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
+                loss,
+            ))
+        })
+    })
+    .await;
     drop(progress_tx);
     progress_worker.await??;
-    let kmeans = kmeans?;
-    let loss = match training {
-        IvfTraining::Standalone => {
-            let training_data = FixedSizeListArray::try_new_from_values(
-                Arc::new(data.clone()) as ArrayRef,
-                dimension as i32,
-            )?;
-            Some(kmeans.compute_loss(&training_data)?)
-        }
-        IvfTraining::IndexBuild(_) => None,
-    };
-    Ok(IvfModel::new(
-        FixedSizeListArray::try_new_from_values(kmeans.centroids, dimension as i32)?,
-        loss,
-    ))
+    model
 }
 
 /// Given `drawn_offsets`, the chunk takes only rows absent from that set and
@@ -6341,6 +6397,7 @@ mod tests {
     use crate::index::{DatasetIndexExt, IndexSegment, loading::DatasetIndexInternalExt};
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
+    mod int8_rebalance;
     mod optimize;
     mod streaming_bounds;
 
@@ -6992,7 +7049,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: INDEX_NAME.to_string(),
-            fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset.fragment_bitmap().as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -7100,7 +7157,7 @@ mod tests {
             fields: vec![field.id],
             covering_fields: vec![],
             name: format!("{}_remapped", INDEX_NAME),
-            fragment_bitmap: Some(dataset_mut.table_state.fragment_bitmap.as_ref().clone()),
+            fragment_bitmap: Some(dataset_mut.fragment_bitmap().as_ref().clone()),
             index_details: Some(Arc::new(vector_index_details_default())),
             index_version: VECTOR_INDEX_VERSION as i32,
             created_at: Some(chrono::Utc::now()),
@@ -10457,7 +10514,7 @@ mod tests {
             .unwrap();
             let segment = IndexSegment::new(
                 uuid,
-                dataset.table_state.fragment_bitmap.as_ref().clone(),
+                dataset.fragment_bitmap().as_ref().clone(),
                 [dataset.schema().field("vector").unwrap().id],
                 Arc::new(vector_index_details(&params, None)),
                 crate::index::vector::vector_index_version_for(

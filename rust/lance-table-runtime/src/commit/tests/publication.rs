@@ -210,7 +210,7 @@ impl CommitLifecycleHook for FailManagedBlobCopy {
     ) -> lance_core::Result<()> {
         let transactions = destination_base.clone().join(TRANSACTIONS_DIR);
         let files = destination_store
-            .list(Some(transactions))
+            .list(Some(&transactions))
             .try_collect::<Vec<_>>()
             .await?;
         assert_eq!(files.len(), 1, "the transaction file must already exist");
@@ -279,14 +279,14 @@ async fn failed_managed_blob_copy_reclaims_clone_transaction() {
     let versions = target.clone().join(VERSIONS_DIR);
     assert!(
         store
-            .list(Some(versions))
+            .list(Some(&versions))
             .try_next()
             .await
             .unwrap()
             .is_none()
     );
     let transactions = target.join(TRANSACTIONS_DIR);
-    let leaked = store.list(Some(transactions)).try_next().await.unwrap();
+    let leaked = store.list(Some(&transactions)).try_next().await.unwrap();
     assert!(leaked.is_none(), "unexpected transaction file: {leaked:?}");
 }
 
@@ -1013,7 +1013,7 @@ async fn branch_commit_status_transient_read_after_publish(#[case] case: BranchP
             let manifests = main
                 .state
                 .storage
-                .list(Some(branch.state.base.join(VERSIONS_DIR)))
+                .list(Some(&branch.state.base.join(VERSIONS_DIR)))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();

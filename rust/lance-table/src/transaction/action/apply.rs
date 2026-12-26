@@ -845,6 +845,7 @@ impl WorkingManifest {
         }
         self.take_row_id_reservation(&mut next_row_id)?;
         self.take_fragment_id_reservation()?;
+        let mut changed_fragment_ids = self.fragments.changed_fragment_ids();
         let mut fragments = self.build_fragments()?;
 
         let Self {
@@ -882,7 +883,11 @@ impl WorkingManifest {
         Transaction::retain_relevant_indices(&mut indices, &schema, &fragments);
         validate_index_segment_sets(&indices, &touched_index_names)?;
 
-        Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
+        let cleaned_fragment_ids =
+            Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::rejection)?;
+        if let Some(changed) = &mut changed_fragment_ids {
+            changed.extend(cleaned_fragment_ids);
+        }
         Transaction::check_row_lineage_carriers(&fragments).map_err(|(fragment_id, error)| {
             // The check also fails on a committed fragment that lost its carrier
             // before this set ran, which no replay can fix.
@@ -975,8 +980,7 @@ impl WorkingManifest {
             &indices,
             HashMap::new(),
             false,
-            // The actions do not yet say which fragments they leave untouched.
-            None,
+            changed_fragment_ids.as_deref(),
             &build_config,
         )
         .map_err(ApplyError::rejection)?;
@@ -2464,7 +2468,7 @@ fn validate_index_segment_sets(
                     first.covering_fields
                 )));
             }
-            if type_url(segment) != type_url(first) {
+            if !segment.declares_same_type(first) {
                 return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} of type {:?} beside segment {} of type {:?}; \
                      the segments of one index must be the same type",
@@ -5997,6 +6001,32 @@ mod tests {
             ApplyError::Rejected { error, .. }
                 if error.to_string().contains("mixes row-ID and row-address")
         ));
+    }
+
+    #[test]
+    fn test_index_segments_from_other_releases_are_one_type() {
+        let segment = |type_url: &str, fragment: u32| {
+            let mut index = sample_index_metadata("idx");
+            index.index_details = Some(Arc::new(prost_types::Any {
+                type_url: type_url.to_string(),
+                value: Vec::new(),
+            }));
+            index.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment]));
+            index
+        };
+        let validate = |second: &str| {
+            validate_index_segment_sets(
+                &[
+                    segment("/lance.table.BTreeIndexDetails", 0),
+                    segment(second, 1),
+                ],
+                &BTreeSet::from(["idx".to_string()]),
+            )
+        };
+
+        // 0.36 wrote its scalar details under this package.
+        assert!(validate("/lance.index.pb.BTreeIndexDetails").is_ok());
+        assert!(validate("/lance.table.BitmapIndexDetails").is_err());
     }
 
     #[test]

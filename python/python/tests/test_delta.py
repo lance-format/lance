@@ -406,6 +406,37 @@ def test_delta_with_dates():
     assert inserted.column("id").to_pylist() == [3]
 
 
+def test_delta_date_checkpoint(tmp_path):
+    ds = write_dataset(
+        pa.table({"id": [1, 2]}), tmp_path / "data", enable_stable_row_ids=True
+    )
+    begin = ds.get_version()["timestamp"]
+    ds.insert(pa.table({"id": [3]}))
+    end = ds.get_version()["timestamp"]
+    assert end > begin
+    checked = ds.delta(
+        begin_date=begin, end_date=end, expected_begin_version=1, expected_end_version=2
+    )
+    assert checked.get_inserted_rows().read_all()["id"].to_pylist() == [3]
+    ds.expire_versions(before_version=2)
+    with pytest.raises(
+        ValueError, match="begin date resolved to version 0, expected 1"
+    ):
+        checked.change_counts()
+    with pytest.raises(ValueError, match="end date resolved to version 0, expected 1"):
+        ds.delta(
+            begin_date=begin, end_date=begin, expected_end_version=1
+        ).list_transactions()
+
+
+@pytest.mark.parametrize("boundary", ["begin", "end"])
+def test_delta_expectation_requires_date(boundary):
+    ds = write_dataset(pa.table({"id": [1]}), "memory://")
+    name = f"expected_{boundary}_version"
+    with pytest.raises(ValueError, match=f"{name} requires {boundary}_date"):
+        ds.delta(compared_against=1, **{name: 1})
+
+
 def test_delta_equal_date_bounds_are_empty():
     ds = write_dataset(pa.table({"id": [1]}), "memory://", enable_stable_row_ids=True)
     stamp = ds.get_version()["timestamp"]

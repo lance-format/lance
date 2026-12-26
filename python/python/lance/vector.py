@@ -18,7 +18,12 @@ from .dependencies import (
 )
 from .dependencies import numpy as np
 from .log import LOGGER
-from .util import MetricType, _normalize_index_segment_ids, _normalize_metric_type
+from .util import (
+    MetricType,
+    _normalize_index_segment_ids,
+    _normalize_metric_type,
+    _whole_dataset,
+)
 
 if TYPE_CHECKING:
     import uuid
@@ -267,6 +272,7 @@ def train_ivf_centroids_on_accelerator(
     from .torch.data import LanceDataset as TorchDataset
     from .torch.kmeans import KMeans
 
+    dataset = _whole_dataset(dataset)
     metric_type = _normalize_metric_type(metric_type)
     vector_value_type = dataset.schema.field(column).type.value_type
 
@@ -496,6 +502,7 @@ def compute_partitions(
     if torch.device(kmeans.device).type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
+    dataset = _whole_dataset(dataset)
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
@@ -561,8 +568,9 @@ def compute_partitions(
                 # this is expected to be true, so just assert
                 assert vecs.shape[0] == ids.shape[0]
 
-                # Ignore any invalid vectors.
-                mask_gpu = partitions.isfinite() & (partitions >= 0)
+                # Ignore any invalid vectors. Like the CPU build, leave out rows
+                # with infinite values, which can still get a partition here.
+                mask_gpu = (partitions >= 0) & vecs.isfinite().all(dim=1)
                 mask = mask_gpu.cpu()
                 ids = ids[mask]
                 partitions = partitions[mask_gpu]
@@ -624,10 +632,38 @@ def compute_partitions(
     return str(dst_dataset_uri)
 
 
+def _kmeans_from_centroids(dataset, column, centroids, metric_type, accelerator):
+    """Build an accelerator KMeans model from caller-supplied IVF centroids."""
+    from .torch import _to_device
+    from .torch.kmeans import KMeans
+
+    if isinstance(accelerator, str) and not (
+        CUDA_REGEX.match(accelerator) or accelerator == "mps"
+    ):
+        raise ValueError(
+            f"only support 'cuda' or 'mps' as accelerator, got '{accelerator}'."
+        )
+    col_type = dataset.schema.field(column).type
+    is_fst = isinstance(col_type, pa.FixedShapeTensorType)
+    dim = col_type.shape[0] if is_fst else col_type.list_size
+    kmeans = KMeans(0, metric=metric_type, device=accelerator)
+    tensor = kmeans._to_tensor(centroids)
+    if tensor.ndim != 2 or tensor.shape[0] == 0 or tensor.shape[1] != dim:
+        raise ValueError(
+            f"Ivf centroids must be 2D array: (clusters, {dim}), "
+            f"got {tuple(tensor.shape)}"
+        )
+    pq_dtype = col_type.value_type.to_pandas_dtype()
+    target = _to_device(torch.from_numpy(np.empty(0, dtype=pq_dtype)), accelerator)
+    kmeans.k = tensor.shape[0]
+    kmeans.centroids = tensor.to(target.dtype)
+    return kmeans, pq_dtype
+
+
 def one_pass_train_ivf_pq_on_accelerator(
     dataset: LanceDataset,
     column: str,
-    k: int,
+    k: Optional[int],
     metric_type: MetricType,
     accelerator: Union[str, "torch.Device"],
     num_sub_vectors: int,
@@ -636,19 +672,27 @@ def one_pass_train_ivf_pq_on_accelerator(
     sample_rate: int = 256,
     max_iters: int = 50,
     filter_nan: bool = True,
+    ivf_centroids: Optional[Any] = None,
 ):
     metric_type = _normalize_metric_type(metric_type)
-    centroids, kmeans = train_ivf_centroids_on_accelerator(
-        dataset,
-        column,
-        k,
-        metric_type,
-        accelerator,
-        batch_size,
-        sample_rate=sample_rate,
-        max_iters=max_iters,
-        filter_nan=filter_nan,
-    )
+    if ivf_centroids is not None:
+        kmeans, pq_dtype = _kmeans_from_centroids(
+            dataset, column, ivf_centroids, metric_type, accelerator
+        )
+        centroids = ivf_centroids
+    else:
+        centroids, kmeans = train_ivf_centroids_on_accelerator(
+            dataset,
+            column,
+            k,
+            metric_type,
+            accelerator,
+            batch_size,
+            sample_rate=sample_rate,
+            max_iters=max_iters,
+            filter_nan=filter_nan,
+        )
+        pq_dtype = centroids.dtype
     dataset_residuals = compute_partitions(
         dataset,
         column,
@@ -661,7 +705,7 @@ def one_pass_train_ivf_pq_on_accelerator(
     pq_codebook, kmeans_list = train_pq_codebook_on_accelerator(
         dataset_residuals, metric_type, accelerator, num_sub_vectors, batch_size
     )
-    pq_codebook = pq_codebook.astype(dtype=centroids.dtype)
+    pq_codebook = pq_codebook.astype(dtype=pq_dtype)
     return centroids, kmeans, pq_codebook, kmeans_list
 
 
@@ -696,6 +740,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     if torch.device(ivf_kmeans.device).type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = allow_cuda_tf32
 
+    dataset = _whole_dataset(dataset)
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
@@ -749,8 +794,11 @@ def one_pass_assign_ivf_pq_on_accelerator(
                 # this is expected to be true, so just assert
                 assert vecs.shape[0] == ids.shape[0]
 
-                # Ignore any invalid vectors.
-                mask_gpu = partitions.isfinite() & (partitions >= 0)
+                # Ignore any invalid vectors. Like the CPU build, leave out rows
+                # with infinite values, which can still get a partition here.
+                mask_gpu = (partitions >= 0) & vecs.isfinite().all(dim=1)
+                if not mask_gpu.any():
+                    continue
                 ids = ids.to(ivf_kmeans.device)[mask_gpu].cpu().reshape(-1)
                 partitions = partitions[mask_gpu].cpu()
                 vecs = vecs[mask_gpu]

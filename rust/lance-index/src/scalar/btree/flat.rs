@@ -5,7 +5,7 @@ use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
-    ops::Bound,
+    ops::{Bound, Range},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -562,6 +562,12 @@ impl FlatIndex {
 
     pub(crate) fn values(&self) -> &ArrayRef {
         self.data.column(VALUES_COL_IDX)
+    }
+
+    /// The non-null rows when the page was verified to be in value order.
+    pub(super) fn sorted_rows(&self) -> Option<Range<usize>> {
+        self.is_value_sorted
+            .then_some(self.null_prefix_len..self.data.num_rows())
     }
 
     pub(crate) fn value_order(&self) -> Result<UInt32Array> {

@@ -157,6 +157,9 @@ to Blob v2 before encoding. Older files keep their original encoding.
 | `0.1`, `2.0`, `2.1` | Supported for write/read | Not supported |
 | `2.2+` | Accepted as input; written as Blob v2 | Supported for write/read (recommended) |
 
+Version `2.1` cannot store blobs inside a list. Such a write fails, and so does
+compacting a list of blobs into `2.1`. Use `2.2` or later for lists of blobs.
+
 ### Mixing legacy Blob and Blob v2 files
 
 Append with `data_storage_version="2.2"` to start writing Blob v2 into an
@@ -588,6 +591,24 @@ ds = lance.write_dataset(
     allow_external_blob_outside_bases=True,
 )
 ```
+
+### Copy blobs from another dataset
+
+A dataset or a scanner can be the source of `write_dataset`, `write_fragments`,
+`merge_insert` and `merge`:
+
+```python
+import lance
+
+source = lance.dataset("./blobs_v22.lance")
+lance.write_dataset(source.scanner(filter="id < 3"), "./blobs_copy.lance")
+```
+
+The payloads that the source stores are copied. The write fails if a row to copy has an
+external blob: storage options such as the endpoint or the account also decide which object a
+URI finds, so a copied link could find another object. Write such links again with
+`Blob.from_uri`. A scanner with `blob_handling="all_binary"` reads external blobs too, and
+writes Blob v2 columns as plain binary columns.
 
 ## Blob v2: Read Patterns
 

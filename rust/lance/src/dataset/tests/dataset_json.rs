@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::Array;
-use arrow_array::cast::AsArray;
-use lance_arrow::json::is_arrow_json_field;
-use lance_index::{IndexType, scalar::ScalarIndexParams};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::{Array, RecordBatch, RecordBatchIterator, StringArray, cast::AsArray};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use futures::future::BoxFuture;
+use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_arrow::json::{ARROW_JSON_EXT_NAME, is_arrow_json_field};
+use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 
 use crate::Dataset;
-use crate::dataset::ProjectionRequest;
-use crate::dataset::ROW_ID;
+use crate::dataset::{ProjectionRequest, ROW_ID, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::utils::test::copy_test_data_to_tmp;
 
@@ -184,4 +190,73 @@ async fn test_write_arrow_json_stored_as_string_view() {
     assert_eq!(meta.value(0), r#"{"x":1}"#);
     assert!(meta.is_null(1));
     assert_eq!(meta.value(2), "[1,2]");
+}
+
+fn assert_fts_covering_json(
+    dataset: &Dataset,
+    expected_rows: usize,
+    expected_take: usize,
+) -> BoxFuture<'_, crate::Result<()>> {
+    Box::pin(async move {
+        let query = FullTextSearchQuery::new("red".into()).with_column("text".into())?;
+        let mut scan = dataset.scan();
+        scan.full_text_search(query.clone())?
+            .project(&["meta", "_score"])?
+            .with_row_id();
+        assert!(scan.explain_plan(false).await?.contains("FtsCoveringExec"));
+        let expected_metric = format!("covering_take_rows={expected_take}");
+        assert!(scan.analyze_plan().await?.contains(&expected_metric));
+        let covered = scan.try_into_batch().await?;
+        drop(scan);
+
+        let mut ref_scan = dataset.scan();
+        ref_scan
+            .full_text_search(query)?
+            .project(&["text", "meta", "_score"])?
+            .with_row_id();
+        let ref_plan = ref_scan.explain_plan(false).await?;
+        assert!(!ref_plan.contains("FtsCoveringExec"));
+        let mut reference = ref_scan.try_into_batch().await?;
+        let text_idx = reference.schema().index_of("text")?;
+        reference.remove_column(text_idx);
+        assert_eq!(covered.num_rows(), expected_rows);
+        assert!(is_arrow_json_field(
+            covered.schema().field_with_name("meta")?
+        ));
+        assert_eq!(covered, reference);
+        let meta = covered["meta"].as_string::<i32>();
+        assert!(meta.null_count() > 0 && meta.iter().any(|v| v == Some("null")));
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn test_fts_covering_json_column() -> crate::Result<()> {
+    let meta = ArrowField::new("meta", DataType::Utf8, true).with_metadata(HashMap::from([(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    )]));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("text", DataType::Utf8, false),
+        meta,
+    ]));
+    let text = StringArray::from(vec!["red", "red red", "red red red", "red red red red"]);
+    let vals = StringArray::from(vec![Some(r#"{"a":1}"#), None, Some("null"), Some("[2]")]);
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(text), Arc::new(vals)])?;
+    let reader = |b: &RecordBatch| RecordBatchIterator::new([Ok(b.clone())], b.schema());
+    let params = Some(WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    });
+    let mut ds = Dataset::write(reader(&batch), "memory://", params).await?;
+    let idx = InvertedIndexParams::default().with_covering_columns(vec!["meta".into()]);
+    ds.create_index(&["text"], IndexType::Inverted, None, &idx, false)
+        .await?;
+    assert_fts_covering_json(&ds, 4, 0).await?;
+    ds.append(reader(&batch.slice(1, 2)), None).await?;
+    assert_fts_covering_json(&ds, 6, 2).await?;
+    ds.delete("text = 'red'").await?;
+    assert_fts_covering_json(&ds, 5, 2).await?;
+    ds.optimize_indices(&OptimizeOptions::merge(10)).await?;
+    assert_fts_covering_json(&ds, 5, 0).await
 }

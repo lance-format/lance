@@ -882,7 +882,7 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
     let (hops, mut coverage, admitted) = match plan_tagged_remap(
         &ledger,
         &provenance,
-        dataset.table_state.fragment_bitmap.as_ref(),
+        dataset.fragment_bitmap().as_ref(),
         &lineage,
     ) {
         TaggedRemapPlan::Identity => return Ok(()),

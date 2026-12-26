@@ -221,7 +221,7 @@ async fn get_index_files(
                     async move {
                         let prefix = base.join(INDICES_DIR).join(uuid.to_string());
                         let files: Vec<lance_io::storage::ObjectMeta> =
-                            os.list(Some(prefix)).try_collect().await?;
+                            os.list(Some(&prefix)).try_collect().await?;
                         lance_core::Result::Ok((uuid, files))
                     }
                 })
@@ -629,7 +629,10 @@ impl Dataset {
     /// packed/dedicated sidecar files). Inline blobs live inside data files, and externally
     /// owned blob references are not included.
     ///
-    /// Output order is non-deterministic.
+    /// Output order is non-deterministic. On named branches the stream checks
+    /// the branch identity before scanning and again at completion. Consume
+    /// the entire stream and discard all rows on error, even after progress
+    /// reaches the total. Concurrent commits on the same branch remain possible.
     pub async fn tracked_files(&self) -> SendableRecordBatchStream {
         self.tracked_files_with_options(TrackedFilesOptions::default())
             .await
@@ -641,6 +644,13 @@ impl Dataset {
         &self,
         options: TrackedFilesOptions,
     ) -> SendableRecordBatchStream {
+        if let Err(error) = self.table_view().ensure_branch_exists().await {
+            return Box::pin(RecordBatchStreamAdapter::new(
+                TRACKED_FILES_SCHEMA.clone(),
+                futures::stream::once(std::future::ready(Err(error.into()))),
+            ));
+        }
+
         let uri = self.uri().to_string();
         let storage = self.table_state.storage.clone();
         let base = self.table_state.base.clone();
@@ -802,8 +812,25 @@ impl Dataset {
             }
         });
 
-        let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        if self.manifest.branch.is_none() {
+            return Box::pin(RecordBatchStreamAdapter::new(
+                TRACKED_FILES_SCHEMA.clone(),
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ));
+        }
 
+        // Only the receiver sees completion of all three producers and delivery
+        // of their buffered batches. A worker error must take precedence.
+        let stream = futures::stream::try_unfold(
+            (rx, Box::new(self.clone())),
+            |(mut rx, branch)| async move {
+                if let Some(batch) = rx.recv().await {
+                    return Ok(Some((batch?, (rx, branch))));
+                }
+                branch.table_view().ensure_branch_exists().await?;
+                Ok(None)
+            },
+        );
         Box::pin(RecordBatchStreamAdapter::new(
             TRACKED_FILES_SCHEMA.clone(),
             stream,
@@ -830,7 +857,7 @@ impl Dataset {
         let storage = self.table_state.storage.clone();
 
         let stream = storage
-            .list(Some(base.clone()))
+            .list(Some(&base))
             .try_chunks(4000)
             .map_err(|err| Error::from(err.1))
             .and_then(
@@ -982,6 +1009,72 @@ mod tests {
             .collect();
         assert!(types.contains("manifest"), "missing 'manifest' rows");
         assert!(types.contains("data file"), "missing 'data file' rows");
+    }
+
+    #[tokio::test]
+    async fn test_tracked_files_rejects_recreated_branch() {
+        let mut root = Dataset::write(make_simple_batch(), "memory://", None)
+            .await
+            .unwrap();
+        let branch = root.create_branch("exp", 1, None).await.unwrap();
+        let mut stream = branch.tracked_files().await;
+        assert!(stream.try_next().await.unwrap().is_some());
+
+        // Replace the branch after delivery, before the consumer polls for EOF.
+        root.delete_branch("exp").await.unwrap();
+        let replacement = root.create_branch("exp", 1, None).await.unwrap();
+        let err = Error::from(stream.try_next().await.unwrap_err());
+        assert!(matches!(err, Error::RefNotFound { .. }), "{err}");
+        assert!(err.to_string().contains("deleted and recreated"), "{err}");
+        assert!(stream.next().await.is_none());
+
+        let batches = collect_rows(replacement.tracked_files().await).await;
+        assert!(count_rows(&batches) > 0);
+    }
+
+    #[rstest::rstest]
+    #[case::index("list", "_indices")]
+    #[case::blob("get_opts", ".lance")]
+    // Advance the index listing retry delays without waiting on wall time.
+    #[tokio::test(start_paused = true)]
+    async fn test_tracked_files_branch_worker_error(
+        #[case] method: &'static str,
+        #[case] path: &'static str,
+    ) {
+        use crate::utils::test::FailingProxyStore;
+        use lance_index::scalar::ScalarIndexParams;
+
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut root = write_n_fragment_managed_blob_dataset(dir.as_str(), 2).await;
+        let mut branch = root.create_branch("exp", 1, None).await.unwrap();
+        branch
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let failures = Arc::new(FailingProxyStore::new());
+        failures.fail_when(method, path, "file worker failed");
+        failures.fail_after_n(
+            "get_opts",
+            "branches/exp.json",
+            1,
+            "unexpected final lookup",
+        );
+        let branch =
+            branch.with_backend_wrappers([failures as Arc<dyn lance_io::storage::BackendWrapper>]);
+        let mut stream = branch.tracked_files().await;
+        let err = stream
+            .by_ref()
+            .try_for_each(|_| async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("file worker failed"), "{err}");
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]
