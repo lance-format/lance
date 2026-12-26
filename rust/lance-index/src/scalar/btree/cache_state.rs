@@ -901,7 +901,8 @@ mod tests {
         let mut weak_metadata = Vec::new();
         let mut total_metadata_bytes = 0usize;
         for file in &page_files {
-            let metadata = metadata_cache
+            let metadata = store
+                .scoped_metadata_cache()
                 .get_with_key(&MetadataKey(Path::from(file.as_str())))
                 .await
                 .unwrap();

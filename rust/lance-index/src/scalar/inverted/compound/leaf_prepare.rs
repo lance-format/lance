@@ -85,7 +85,9 @@ async fn prepare_batched_leaves(
     metrics: Option<&dyn MetricsCollector>,
 ) -> Result<PreparedBatchedLeaves> {
     if indices.iter().any(|index| {
-        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+        index
+            .store_ref()
+            .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
     }) {
         return Err(Error::backpressure(
             "admitted FTS statistics must prepare each leaf under its query budget",
@@ -156,7 +158,10 @@ async fn prepare_batched_leaves(
 }
 
 fn reject_admitted_segment(index: &InvertedIndex) -> Result<()> {
-    if crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some() {
+    if index
+        .store_ref()
+        .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
+    {
         return Err(Error::backpressure(
             "compound FTS search does not support strict admitted index readers",
         ));
@@ -925,7 +930,7 @@ pub(super) async fn prepare_fts_global_statistics_leaves(
     )?;
     let parallelism = indices
         .iter()
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.store_ref().map_or(1, |store| store.io_parallelism()))
         .max()
         .unwrap_or(1)
         .min(indices.len())

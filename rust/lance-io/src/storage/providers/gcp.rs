@@ -406,6 +406,19 @@ impl StorageProvider for GcsStoreProvider {
             });
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Gcp);
+        backend_config.physical_store_id = if use_opendal {
+            None
+        } else {
+            let gcs_options = storage_options.as_gcs_options();
+            crate::storage::physical_id::gcs_physical_store_id(
+                base_path.host_str().unwrap_or_default(),
+                &gcs_options,
+                &storage_options.0,
+            )
+        };
+        backend_config.physical_store_provenance = Some(
+            super::BuiltinPhysicalProviderKind::Physical(super::BuiltinPhysicalStoreKind::Gcp),
+        );
         Ok(backend_config)
     }
 }

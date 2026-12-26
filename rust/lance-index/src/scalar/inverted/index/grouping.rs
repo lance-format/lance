@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use arc_swap::ArcSwapWeak;
 use lance_core::cache::{CacheCodecImpl, CacheEntryReader, CacheEntryWriter};
+use std::sync::Weak;
 
 pub(super) const DEFAULT_POSTING_GROUP_BYTES: usize = 32 * 1024;
 const UNPLANNED_GROUP_TOKENS: u32 = 128;
@@ -76,21 +78,33 @@ pub(super) enum PostingGrouping {
     },
     Bytes {
         max_bytes: usize,
-        boundaries: Arc<OnceLock<Arc<PostingGroupBoundaries>>>,
+        shared_boundaries: Arc<ArcSwapWeak<PostingGroupBoundaries>>,
+        /// Live-reader-only fallback populated ONLY inside `publish_for_cache`
+        /// (immediately after `insert_with_key`) or `restore` / `ensure_restored`
+        /// (immediately after promoting `get_with_key`) when the backend does not
+        /// retain a strong RAM `Arc` (e.g. `LanceCache::no_cache()`,
+        /// `SerializedPostingCache`, or immediate RAM rejection).
+        /// NEVER populated by non-promoting `get_without_promotion_with_key` reads,
+        /// and NEVER copied into idle `FtsMappingSnapshot`.
+        live_fallback_boundaries: Arc<OnceLock<Arc<PostingGroupBoundaries>>>,
+        boundaries_known: Arc<AtomicBool>,
     },
 }
 
 impl DeepSizeOf for PostingGrouping {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
         match self {
-            Self::Bytes { boundaries, .. }
-                if context.mark_seen(Arc::as_ptr(boundaries) as usize) =>
-            {
-                std::mem::size_of_val(boundaries.as_ref())
-                    + boundaries
-                        .get()
-                        .map(|value| value.deep_size_of_children(context))
-                        .unwrap_or(0)
+            Self::Bytes {
+                live_fallback_boundaries,
+                ..
+            } if context.mark_seen(Arc::as_ptr(live_fallback_boundaries) as usize) => {
+                live_fallback_boundaries
+                    .get()
+                    .map(|value| {
+                        std::mem::size_of_val(live_fallback_boundaries.as_ref())
+                            + value.deep_size_of_children(context)
+                    })
+                    .unwrap_or(0)
             }
             _ => 0,
         }
@@ -133,7 +147,103 @@ impl PostingGrouping {
     pub(super) fn byte_bounded(max_bytes: usize) -> Self {
         Self::Bytes {
             max_bytes,
-            boundaries: Arc::new(OnceLock::new()),
+            shared_boundaries: Arc::new(ArcSwapWeak::from(Weak::new())),
+            live_fallback_boundaries: Arc::new(OnceLock::new()),
+            boundaries_known: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Snapshot clone for idle `FtsMappingSnapshot`: shares the weak directory
+    /// handle and `boundaries_known` flag while ALWAYS clearing
+    /// `live_fallback_boundaries` so idle snapshots hold zero strong references.
+    pub(super) fn snapshot_clone(&self) -> Self {
+        match self {
+            Self::None => Self::None,
+            Self::SyntheticFixed { group_size } => Self::SyntheticFixed {
+                group_size: *group_size,
+            },
+            Self::Bytes {
+                max_bytes,
+                shared_boundaries,
+                boundaries_known,
+                ..
+            } => Self::Bytes {
+                max_bytes: *max_bytes,
+                shared_boundaries: shared_boundaries.clone(),
+                live_fallback_boundaries: Arc::new(OnceLock::new()),
+                boundaries_known: boundaries_known.clone(),
+            },
+        }
+    }
+
+    pub(super) fn current_boundaries(&self) -> Option<Arc<PostingGroupBoundaries>> {
+        match self {
+            Self::Bytes {
+                shared_boundaries,
+                live_fallback_boundaries,
+                ..
+            } => shared_boundaries
+                .load()
+                .upgrade()
+                .or_else(|| live_fallback_boundaries.get().cloned()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn pinned_weak_boundaries(&self) -> Option<Arc<PostingGroupBoundaries>> {
+        match self {
+            Self::Bytes {
+                shared_boundaries, ..
+            } => shared_boundaries.load().upgrade(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn mark_boundaries_known(&self) {
+        if let Self::Bytes {
+            boundaries_known, ..
+        } = self
+        {
+            boundaries_known.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) fn set_shared_boundaries(&self, value: &Arc<PostingGroupBoundaries>) {
+        if let Self::Bytes {
+            shared_boundaries,
+            boundaries_known,
+            ..
+        } = self
+        {
+            shared_boundaries.store(Arc::downgrade(value));
+            boundaries_known.store(true, Ordering::Release);
+        }
+    }
+
+    pub(super) async fn publish_for_cache(
+        &self,
+        value: Arc<PostingGroupBoundaries>,
+        cache: &WeakLanceCache,
+        token_count: usize,
+    ) {
+        if let Self::Bytes {
+            max_bytes,
+            shared_boundaries,
+            live_fallback_boundaries,
+            boundaries_known,
+        } = self
+        {
+            shared_boundaries.store(Arc::downgrade(&value));
+            boundaries_known.store(true, Ordering::Release);
+            let key = PostingGroupBoundariesKey {
+                max_bytes: *max_bytes,
+                token_count,
+            };
+            let retained_in_ram =
+                Arc::strong_count(&value) >= 2 || cache.peek_resident_with_key(&key).await;
+            if !retained_in_ram {
+                let _ = live_fallback_boundaries.set(value);
+            }
         }
     }
 
@@ -146,16 +256,60 @@ impl PostingGrouping {
             if let Some(bounds) = cache.get_with_key(&key).await
                 && bounds.ends.last().copied().map(|end| end as usize) == Some(token_count)
             {
-                self.publish(bounds);
+                self.publish_for_cache(bounds, &WeakLanceCache::from(cache), token_count)
+                    .await;
             }
         }
     }
 
+    /// Promote/restore `PostingGroupBoundariesKey` on demand when a live reader
+    /// previously observed planned byte boundaries (`boundaries_known == true`)
+    /// whose RAM copy was evicted (e.g. after a non-promoting disk readiness check).
+    pub(super) async fn ensure_restored(
+        &self,
+        token_count: usize,
+        cache: &WeakLanceCache,
+    ) -> Option<Arc<PostingGroupBoundaries>> {
+        let Self::Bytes {
+            max_bytes,
+            boundaries_known,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if let Some(bounds) = self.current_boundaries() {
+            return Some(bounds);
+        }
+        if !boundaries_known.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = PostingGroupBoundariesKey {
+            max_bytes: *max_bytes,
+            token_count,
+        };
+        if let Some(bounds) = cache.get_with_key(&key).await
+            && bounds.ends.last().copied().map(|end| end as usize) == Some(token_count)
+        {
+            self.publish_for_cache(bounds.clone(), cache, token_count)
+                .await;
+            return Some(bounds);
+        }
+        None
+    }
+
+    #[cfg(test)]
     pub(super) fn publish(&self, value: Arc<PostingGroupBoundaries>) {
-        if let Self::Bytes { boundaries, .. } = self {
-            // Concurrent prewarms derive the same ranges independently of read
-            // chunk size, positions, or concurrency. Readers share this cell.
-            let _ = boundaries.set(value);
+        if let Self::Bytes {
+            shared_boundaries,
+            live_fallback_boundaries,
+            boundaries_known,
+            ..
+        } = self
+        {
+            shared_boundaries.store(Arc::downgrade(&value));
+            boundaries_known.store(true, Ordering::Release);
+            let _ = live_fallback_boundaries.set(value);
         }
     }
 
@@ -164,6 +318,15 @@ impl PostingGrouping {
     }
 
     pub(super) fn range_for_token(&self, token_id: u32, token_count: usize) -> Option<(u32, u32)> {
+        self.range_for_token_with_bounds(token_id, token_count, None)
+    }
+
+    pub(super) fn range_for_token_with_bounds(
+        &self,
+        token_id: u32,
+        token_count: usize,
+        bounds: Option<&PostingGroupBoundaries>,
+    ) -> Option<(u32, u32)> {
         if token_id as usize >= token_count {
             return None;
         }
@@ -176,26 +339,34 @@ impl PostingGrouping {
                     start.saturating_add(*group_size).min(token_count as u32),
                 ))
             }
-            Self::Bytes { boundaries, .. } => Some(match boundaries.get() {
-                Some(bounds) => {
-                    let slot = bounds.ends.partition_point(|end| *end <= token_id);
-                    (
-                        slot.checked_sub(1)
-                            .map(|slot| bounds.ends[slot])
-                            .unwrap_or(0),
-                        bounds.ends[slot],
-                    )
-                }
-                None => {
-                    let start = token_id / UNPLANNED_GROUP_TOKENS * UNPLANNED_GROUP_TOKENS;
-                    (
-                        start,
-                        start
-                            .saturating_add(UNPLANNED_GROUP_TOKENS)
-                            .min(token_count as u32),
-                    )
-                }
-            }),
+            Self::Bytes { .. } => {
+                let loaded = if bounds.is_none() {
+                    self.current_boundaries()
+                } else {
+                    None
+                };
+                let effective = bounds.or(loaded.as_deref());
+                Some(match effective {
+                    Some(bounds) => {
+                        let slot = bounds.ends.partition_point(|end| *end <= token_id);
+                        (
+                            slot.checked_sub(1)
+                                .map(|slot| bounds.ends[slot])
+                                .unwrap_or(0),
+                            bounds.ends[slot],
+                        )
+                    }
+                    None => {
+                        let start = token_id / UNPLANNED_GROUP_TOKENS * UNPLANNED_GROUP_TOKENS;
+                        (
+                            start,
+                            start
+                                .saturating_add(UNPLANNED_GROUP_TOKENS)
+                                .min(token_count as u32),
+                        )
+                    }
+                })
+            }
         }
     }
 

@@ -784,6 +784,13 @@ where
 /// ).await
 /// # }
 /// ```
+fn is_fts_scalar_index(index: &dyn ScalarIndex) -> bool {
+    index
+        .as_any()
+        .downcast_ref::<crate::scalar::inverted::InvertedIndex>()
+        .is_some()
+}
+
 pub async fn single_flight_store_bound_open_with_snapshot<Rebind, RebindFuture, Snapshot>(
     index_store: Arc<dyn IndexStore>,
     cache: &LanceCache,
@@ -796,6 +803,27 @@ where
     RebindFuture: Future<Output = Result<Option<Arc<dyn ScalarIndex>>>> + Send,
     Snapshot: Fn(&dyn ScalarIndex) -> Result<Option<Arc<dyn ScalarIndex>>> + Send + Sync,
 {
+    let unverified_store =
+        crate::scalar::lance_format::physical_store_identity(index_store.as_ref()).is_none();
+    let mut load = load;
+    if unverified_store {
+        if let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await {
+            if is_fts_scalar_index(entry.index().as_ref()) {
+                return load.await;
+            }
+        } else {
+            // Cold miss on a store without verified physical identity: load
+            // before touching `cache` so any loaded `InvertedIndex` (independent
+            // of load mode, including direct-load closures and custom IndexStores)
+            // bypasses `ScalarIndexCacheKey` publication completely.
+            let index = load.await?;
+            if is_fts_scalar_index(index.as_ref()) {
+                return Ok(index);
+            }
+            load = Box::pin(async move { Ok(index) });
+        }
+    }
+
     let pending_load = Arc::new(Mutex::new(Some(load)));
     let cache_load = pending_load.clone();
     let loaded_index = Arc::new(OnceLock::new());
@@ -832,7 +860,10 @@ where
     }
 
     let binding = entry.binding.load_full();
-    if index_store.is_same_storage_binding(binding.index_store.as_ref())
+    if binding
+        .index_store
+        .upgrade()
+        .is_some_and(|cached_store| index_store.is_same_storage_binding(cached_store.as_ref()))
         && binding.cache_handle.same_handle(cache)
         && let Some(index) = binding.live_index()
     {
@@ -855,7 +886,12 @@ where
             )),
         );
         if !Arc::ptr_eq(&previous, &binding)
-            && index_store.is_same_storage_binding(previous.index_store.as_ref())
+            && previous
+                .index_store
+                .upgrade()
+                .is_some_and(|cached_store| {
+                    index_store.is_same_storage_binding(cached_store.as_ref())
+                })
             && previous.cache_handle.same_handle(cache)
             && let Some(index) = previous.live_index()
         {
@@ -898,9 +934,32 @@ fn take_scalar_index_load<'a>(
         .map(|mut pending_load| pending_load.take())
 }
 
+enum BindingStore {
+    Strong(Arc<dyn IndexStore>),
+    Weak(Weak<dyn IndexStore>),
+}
+
+impl BindingStore {
+    fn upgrade(&self) -> Option<Arc<dyn IndexStore>> {
+        match self {
+            Self::Strong(store) => Some(store.clone()),
+            Self::Weak(store) => store.upgrade(),
+        }
+    }
+}
+
+impl DeepSizeOf for BindingStore {
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        match self {
+            Self::Strong(store) => store.deep_size_of_children(context),
+            Self::Weak(_) => 0,
+        }
+    }
+}
+
 /// Cached scalar state together with the store binding used to open it.
 struct StoreBoundScalarIndexBinding {
-    index_store: Arc<dyn IndexStore>,
+    index_store: BindingStore,
     index: Arc<dyn ScalarIndex>,
     // With a snapshot, active requests may share a live reader, but the cache
     // must not extend that reader's lifetime. None preserves live-only plugins.
@@ -923,9 +982,13 @@ impl StoreBoundScalarIndexBinding {
         snapshot: Option<Arc<dyn ScalarIndex>>,
         cache_handle: WeakLanceCache,
     ) -> Self {
-        let (index, live_index) = match snapshot {
-            Some(snapshot) => (snapshot, Some(Arc::downgrade(&index))),
-            None => (index, None),
+        let (index_store, index, live_index) = match snapshot {
+            Some(snapshot) => (
+                BindingStore::Weak(Arc::downgrade(&index_store)),
+                snapshot,
+                Some(Arc::downgrade(&index)),
+            ),
+            None => (BindingStore::Strong(index_store), index, None),
         };
         Self {
             index_store,
@@ -996,7 +1059,10 @@ impl StoreBoundScalarIndexCacheEntry {
         cache: &LanceCache,
     ) -> Option<Arc<dyn ScalarIndex>> {
         let binding = self.binding.load();
-        (index_store.is_same_storage_binding(binding.index_store.as_ref())
+        (binding
+            .index_store
+            .upgrade()
+            .is_some_and(|cached_store| index_store.is_same_storage_binding(cached_store.as_ref()))
             && binding.cache_handle.same_handle(cache))
         .then(|| binding.live_index())
         .flatten()
@@ -1030,8 +1096,8 @@ impl StoreBoundScalarIndexCacheEntry {
         if !binding.cache_handle.same_handle(cache) {
             return None;
         }
-        let cached_store = binding
-            .index_store
+        let cached_store_arc = binding.index_store.upgrade()?;
+        let cached_store = cached_store_arc
             .as_any()
             .downcast_ref::<LanceIndexStore>()?;
         if !cached_store.matches_warm_cache_binding(

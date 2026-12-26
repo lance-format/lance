@@ -387,6 +387,10 @@ impl IoMetricsGuard {
 }
 
 impl BackendWrapper for IOTracker {
+    fn preserves_physical_store_identity(&self) -> bool {
+        true
+    }
+
     fn wrap(
         &self,
         _store_prefix: &str,

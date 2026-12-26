@@ -226,7 +226,9 @@ async fn combined_fields_search_impl(
         .iter()
         .flat_map(|column| &column.indices)
         .any(|index| {
-            crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+            index
+                .store_ref()
+                .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
         })
     {
         return Err(Error::backpressure(
@@ -256,7 +258,7 @@ async fn combined_fields_search_impl(
     let io_cap = columns
         .iter()
         .flat_map(|col| col.indices.iter())
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.store_ref().map_or(1, |store| store.io_parallelism()))
         .min()
         .unwrap_or(1)
         .clamp(1, Semaphore::MAX_PERMITS);

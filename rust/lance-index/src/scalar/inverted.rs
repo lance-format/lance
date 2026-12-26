@@ -318,7 +318,9 @@ pub(super) fn reject_admitted_compound_inputs(
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
 ) -> Result<()> {
     if indices.iter().any(|index| {
-        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+        index
+            .store_ref()
+            .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
     }) {
         return Err(Error::backpressure(
             "compound FTS search does not support strict admitted index readers",
@@ -655,7 +657,7 @@ async fn load_bm25_stats_for_terms(
     // per window instead of the sum over all segments.
     let parallelism = indices
         .iter()
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.store_ref().map_or(1, IndexStore::io_parallelism))
         .max()
         .unwrap_or(1)
         .min(indices.len());
@@ -717,9 +719,10 @@ async fn prepare_exact_bm25_admitted(
     residual: Option<ResidualBm25Stats<'_>>,
 ) -> Result<PreparedBm25Query> {
     let bound_overflow = || lance_core::Error::backpressure("FTS statistics workspace overflows");
-    let identity =
-        crate::scalar::lance_format::AdmittedBudgetIdentity::from_store(indices[0].store.as_ref())
-            .ok_or_else(|| {
+    let identity = crate::scalar::lance_format::AdmittedBudgetIdentity::from_store(
+        indices[0].live_store()?.as_ref(),
+    )
+    .ok_or_else(|| {
                 lance_core::Error::internal("admitted FTS segment is missing its budget identity")
             })?;
     if let Some(scorer) = base_scorer {
@@ -844,7 +847,10 @@ pub async fn prepare_bm25_query_with_operator(
     let mut shared_budget = None;
     let mut has_unadmitted_segment = false;
     for index in indices {
-        match crate::scalar::lance_format::index_payload_budget(index.store.as_ref()) {
+        match index
+            .store_ref()
+            .and_then(crate::scalar::lance_format::index_payload_budget)
+        {
             Some(budget) if shared_budget.is_none() => shared_budget = Some(budget),
             Some(budget)
                 if shared_budget.is_some_and(|shared| std::ptr::addr_eq(shared, budget)) => {}
@@ -941,7 +947,9 @@ pub async fn build_global_bm25_scorer(
     metrics: Option<&dyn crate::scalar::MetricsCollector>,
 ) -> Result<MemBM25Scorer> {
     if indices.iter().any(|index| {
-        crate::scalar::lance_format::index_payload_budget(index.store.as_ref()).is_some()
+        index
+            .store_ref()
+            .is_some_and(|store| crate::scalar::lance_format::index_payload_budget(store).is_some())
     }) {
         return Err(Error::backpressure(
             "retain the prepared query when using admitted FTS statistics",
@@ -1209,12 +1217,14 @@ impl InvertedIndexPlugin {
                 InvertedIndex::load_with_remapping(index_store, Some(remapping), segment_cache)
                     .in_domain_of_version(index_version)
                     .with_partition_ids(partition_ids)
+                    .with_physical_cache()
                     .await?
             }
             None => {
                 InvertedIndex::load(index_store, frag_reuse_index, segment_cache)
                     .in_domain_of_version(index_version)
                     .with_partition_ids(partition_ids)
+                    .with_physical_cache()
                     .await?
             }
         };
@@ -1325,6 +1335,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     ) -> Result<Arc<dyn ScalarIndex>> {
         let index = InvertedIndex::load(index_store, frag_reuse_index, cache)
             .in_domain_of_version(index_version)
+            .with_physical_cache()
             .await?;
         let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
@@ -1367,6 +1378,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     ) -> Result<Arc<dyn ScalarIndex>> {
         let index = InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache)
             .in_domain_of_version(index_version)
+            .with_physical_cache()
             .await?;
         let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
@@ -1386,6 +1398,9 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         cache: &LanceCache,
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
+        if crate::scalar::lance_format::physical_store_identity(index_store.as_ref()).is_none() {
+            return load.await;
+        }
         let rebind_store = index_store.clone();
         let rebind_cache = cache.clone();
         single_flight_store_bound_open_with_snapshot(
@@ -1416,6 +1431,14 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         cache: &LanceCache,
         index: Arc<dyn ScalarIndex>,
     ) -> Result<()> {
+        if crate::scalar::lance_format::physical_store_identity(index_store.as_ref()).is_none()
+            || index
+                .as_any()
+                .downcast_ref::<InvertedIndex>()
+                .is_some_and(|inverted| inverted.unverified_physical_store)
+        {
+            return Ok(());
+        }
         let snapshot = self.cache_snapshot(index.as_ref())?;
         cache
             .insert_unsized_with_key(
@@ -1481,6 +1504,9 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        if crate::scalar::lance_format::physical_store_identity(index_store.as_ref()).is_none() {
+            return Ok(None);
+        }
         let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
             return Ok(None);
         };

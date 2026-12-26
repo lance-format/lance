@@ -119,7 +119,8 @@ type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)
 pub struct LanceIndexStore {
     storage: Arc<Storage>,
     index_dir: Path,
-    metadata_cache: Arc<LanceCache>,
+    caller_metadata_cache: Arc<LanceCache>,
+    scoped_metadata_cache: Arc<LanceCache>,
     scheduler: Arc<ScanScheduler>,
     /// Cached file sizes (filename -> size in bytes)
     /// When set, used to avoid HEAD calls when opening files
@@ -154,6 +155,29 @@ pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn Payloa
         .downcast_ref::<LanceIndexStore>()?
         .payload_read_budget
         .as_deref()
+}
+
+/// Verified physical storage target plus index directory for cross-open payload sharing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalStoreIdentity {
+    pub(crate) store_id: lance_io::storage::PhysicalStoreId,
+    pub(crate) index_dir: String,
+}
+
+pub(crate) fn physical_store_identity(store: &dyn IndexStore) -> Option<PhysicalStoreIdentity> {
+    let lance_store = store.as_any().downcast_ref::<LanceIndexStore>()?;
+    let store_id = lance_store.storage.physical_store_id()?;
+    Some(PhysicalStoreIdentity {
+        store_id,
+        index_dir: lance_store.index_dir.to_string(),
+    })
+}
+
+pub(crate) fn is_unverified_lance_store(store: &dyn IndexStore) -> bool {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .is_some_and(|s| s.storage.physical_store_id().is_none())
 }
 
 /// Lifetime-safe identity of an admitted index store's [`PayloadReadBudget`].
@@ -303,6 +327,21 @@ impl LanceIndexStore {
         )
     }
 
+    /// Derive the physical-store-scoped metadata cache unconditionally so
+    /// capacity changes (e.g. `QuickCache::resize(0 -> N)`) never expose an
+    /// unscoped namespace across distinct endpoints or unverified stores.
+    fn scope_metadata_cache(storage: &Storage, caller: &Arc<LanceCache>) -> Arc<LanceCache> {
+        match storage.physical_store_id() {
+            Some(store_id) => Arc::new(caller.with_key_prefix(&format!("phys/{store_id}"))),
+            None => Arc::new(LanceCache::no_cache()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scoped_metadata_cache(&self) -> &LanceCache {
+        self.scoped_metadata_cache.as_ref()
+    }
+
     /// Create a new index store at the given directory with a specific format version
     pub fn with_format_version(
         storage: Arc<Storage>,
@@ -312,10 +351,12 @@ impl LanceIndexStore {
     ) -> Self {
         let scheduler =
             ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
+        let scoped_metadata_cache = Self::scope_metadata_cache(&storage, &metadata_cache);
         Self {
             storage,
             index_dir,
-            metadata_cache,
+            caller_metadata_cache: metadata_cache,
+            scoped_metadata_cache,
             scheduler,
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
@@ -350,7 +391,7 @@ impl LanceIndexStore {
             && self.index_dir == *index_dir
             && self.format_version == format_version
             && self
-                .metadata_cache
+                .caller_metadata_cache
                 .matches_child_handle(metadata_cache, index_dir.as_ref())
     }
 
@@ -375,14 +416,19 @@ impl LanceIndexStore {
     /// # }
     /// ```
     pub fn for_index_dir(&self, index_dir: Path, metadata_cache: Arc<LanceCache>) -> Self {
-        let metadata_cache = if self.payload_read_budget.is_some() {
-            self.metadata_cache.clone()
+        let (caller_metadata_cache, scoped_metadata_cache) = if self.payload_read_budget.is_some() {
+            (
+                self.caller_metadata_cache.clone(),
+                self.scoped_metadata_cache.clone(),
+            )
         } else {
-            metadata_cache
+            let scoped = Self::scope_metadata_cache(&self.storage, &metadata_cache);
+            (metadata_cache, scoped)
         };
         Self {
             index_dir,
-            metadata_cache,
+            caller_metadata_cache,
+            scoped_metadata_cache,
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             admitted_file_roster: None,
@@ -434,7 +480,9 @@ impl LanceIndexStore {
             );
         }
         self.payload_read_budget = Some(budget);
-        self.metadata_cache = Arc::new(LanceCache::no_cache());
+        let no_cache = Arc::new(LanceCache::no_cache());
+        self.caller_metadata_cache = no_cache.clone();
+        self.scoped_metadata_cache = no_cache;
         self
     }
 
@@ -575,7 +623,7 @@ impl LanceIndexStore {
     ) -> Result<Option<CoveringFile>> {
         let path = self.index_file_path(name)?;
         let Some(metadata) = self
-            .metadata_cache
+            .scoped_metadata_cache
             .get_resident_with_key(&IndexFileMetadataKey { path: &path })
             .await
         else {
@@ -636,7 +684,7 @@ impl LanceIndexStore {
             file.clone()
         };
         let metadata = self
-            .metadata_cache
+            .scoped_metadata_cache
             .get_or_insert_with_key(IndexFileMetadataKey { path }, || {
                 CurrentFileReader::read_all_metadata(&metadata_file)
             })
@@ -1774,7 +1822,7 @@ impl LanceIndexStore {
             None,
             Arc::<DecoderPlugins>::default(),
             metadata,
-            &self.metadata_cache,
+            &self.scoped_metadata_cache,
             options,
         )
         .await?;
@@ -1801,7 +1849,11 @@ impl LanceIndexStore {
         let metadata_key = IndexFileMetadataKey { path: &path };
 
         // Fast path: metadata already cached -> zero I/O, no extra scheduler.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+        if let Some(metadata) = self
+            .scoped_metadata_cache
+            .get_with_key(&metadata_key)
+            .await
+        {
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
                 .scheduler
@@ -1856,7 +1908,7 @@ impl LanceIndexStore {
         match versions::open_self_described_reader(
             prefetch_file_scheduler,
             Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
+            &self.scoped_metadata_cache,
             options.clone(),
         )
         .await?
@@ -1864,7 +1916,7 @@ impl LanceIndexStore {
             OpenedFileReader::V1 { .. } => Ok(None),
             OpenedFileReader::Current(reader) => {
                 let metadata = reader.metadata().clone();
-                self.metadata_cache
+                self.scoped_metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
                 // Drop `reader` / `prefetch_scheduler` before rebinding bare `inner`
@@ -1929,7 +1981,10 @@ impl LanceIndexStore {
         // same (immutable) file. Build the reader from it directly so that no
         // footer/schema/column-metadata bytes are fetched again.
         if self.payload_read_budget.is_none()
-            && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
+            && let Some(metadata) = self
+                .scoped_metadata_cache
+                .get_with_key(&metadata_key)
+                .await
         {
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler
@@ -1958,7 +2013,7 @@ impl LanceIndexStore {
         match versions::open_self_described_reader(
             open_file_scheduler,
             Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
+            &self.scoped_metadata_cache,
             options.clone(),
         )
         .await?
@@ -1974,7 +2029,7 @@ impl LanceIndexStore {
                 let reader = V1FileReader::try_new_self_described(
                     &self.storage,
                     &path,
-                    Some(&self.metadata_cache),
+                    Some(&self.scoped_metadata_cache),
                 )
                 .await?;
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
@@ -1986,7 +2041,7 @@ impl LanceIndexStore {
                     )));
                 }
                 let metadata = reader.metadata().clone();
-                self.metadata_cache
+                self.scoped_metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
                 if open_io_stats.is_some() && !bind_returned_reader {
@@ -2039,7 +2094,7 @@ impl IndexStore for LanceIndexStore {
             && !self.has_custom_io_budget
             && self.payload_read_budget.is_none()
             && self.io_priority == 0
-            && !cache.shares_backend_with(&self.metadata_cache)
+            && !cache.shares_backend_with(&self.caller_metadata_cache)
     }
 
     fn io_parallelism(&self) -> usize {
@@ -2802,7 +2857,7 @@ mod tests {
         let store = LanceIndexStore::with_format_version(
             store.storage.clone(),
             store.index_dir.clone(),
-            store.metadata_cache.clone(),
+            store.caller_metadata_cache.clone(),
             ConcreteFileVersion::V2_3,
         );
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -3139,7 +3194,7 @@ mod tests {
         let store = LanceIndexStore::with_format_version(
             storage.clone(),
             base.index_dir,
-            base.metadata_cache,
+            base.caller_metadata_cache,
             ConcreteFileVersion::V2_1,
         );
         let schema = Arc::new(ArrowSchema::new(vec![
@@ -4857,7 +4912,7 @@ mod tests {
         let store = LanceIndexStore::with_format_version(
             storage,
             store.index_dir,
-            store.metadata_cache,
+            store.caller_metadata_cache,
             version,
         );
         let batch = arrow_array::record_batch!(
@@ -4890,7 +4945,7 @@ mod tests {
                 scheduler,
                 None,
                 Arc::default(),
-                &store.metadata_cache,
+                &store.scoped_metadata_cache,
                 FileReaderOptions {
                     batch_size_bytes: Some(bytes),
                     ..Default::default()
@@ -4948,7 +5003,7 @@ mod tests {
         let store = LanceIndexStore::with_format_version(
             storage,
             store.index_dir,
-            store.metadata_cache,
+            store.caller_metadata_cache,
             ConcreteFileVersion::V2_2,
         );
         // One value in the middle is larger than the limit on its own.
@@ -5004,7 +5059,7 @@ mod tests {
         let store = LanceIndexStore::with_format_version(
             storage,
             store.index_dir,
-            store.metadata_cache,
+            store.caller_metadata_cache,
             ConcreteFileVersion::V2_2,
         );
         let batch = arrow_array::record_batch!(

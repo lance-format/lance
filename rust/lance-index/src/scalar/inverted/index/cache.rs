@@ -264,6 +264,60 @@ impl CacheKey for PostingMetadataKey {
     }
 }
 
+/// RAM-only cache key for a partition's bulk V2 posting metadata
+/// (`max_scores` + `lengths`, `8 * num_tokens` bytes). Owned and weighed by
+/// Moka when cache-backed so idle snapshots retain zero strong references.
+#[derive(Debug, Clone)]
+pub(super) struct PartitionPostingMetadataKey {
+    pub(super) partition_id: u64,
+}
+
+impl CacheKey for PartitionPostingMetadataKey {
+    type ValueType = LoadedPostingMetadata;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!("partition-posting-metadata-{}", self.partition_id).into()
+    }
+
+    fn type_name() -> &'static str {
+        "PartitionPostingMetadata"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.scalar.inverted.partition-posting-metadata-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u64(self.partition_id);
+    }
+}
+
+/// Fetch the actual RAM-resident `Arc<K::ValueType>` for a RAM-only (`codec() == None`)
+/// key during active prewarm verification/recovery, without recording unsupported
+/// resident probes as misses and without ever touching disk.
+pub(in crate::scalar::inverted) async fn fetch_active_warm_ram_entry<K>(
+    cache: &WeakLanceCache,
+    key: &K,
+) -> Option<Arc<K::ValueType>>
+where
+    K: CacheKey,
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    debug_assert!(
+        K::codec().is_none(),
+        "fetch_active_warm_ram_entry is strictly for RAM-only (codec == None) keys"
+    );
+    let warm_cache = cache.with_load_origin(lance_core::cache::CacheLoadOrigin::Warm);
+    if warm_cache.peek_resident_with_key(key).await {
+        return warm_cache.get_resident_with_key(key).await;
+    }
+    if warm_cache.supports_non_promoting_reads() {
+        warm_cache.get_without_promotion_with_key(key).await
+    } else {
+        warm_cache.get_with_key(key).await
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PositionKey {
     pub token_id: u32,

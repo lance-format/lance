@@ -174,18 +174,43 @@ impl AzureBlobStoreProvider {
         transport: Transport,
         // Concrete rather than `dyn`, so the caller keeps the handle a paginated listing
         // needs: `PaginatedListStore` is a separate trait from `Storage`.
-    ) -> Result<Arc<MicrosoftAzure>> {
+    ) -> Result<(Arc<MicrosoftAzure>, Option<crate::storage::PhysicalStoreId>)> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
         let retry_config = storage_options.client_retry_config()?;
 
+        let azure_options = storage_options.as_azure_options();
+        let has_dynamic_provider = accessor.as_ref().is_some_and(|a| a.has_provider());
         let mut builder = MicrosoftAzureBuilder::new()
             .with_url(base_path.as_ref())
             .with_retry(retry_config)
             .with_client_options(storage_options.client_options()?);
-        for (key, value) in storage_options.as_azure_options() {
-            builder = builder.with_config(key, value);
+        for (key, value) in &azure_options {
+            builder = builder.with_config(*key, value.clone());
         }
+
+        let physical_store_id = {
+            let container = builder
+                .get_config_value(&AzureConfigKey::ContainerName)
+                .unwrap_or_default();
+            let account = builder
+                .get_config_value(&AzureConfigKey::AccountName)
+                .unwrap_or_default();
+            let use_fabric = builder
+                .get_config_value(&AzureConfigKey::UseFabricEndpoint)
+                .is_some_and(|v| str_is_truthy(&v));
+            let endpoint = builder.get_config_value(&AzureConfigKey::Endpoint);
+            crate::storage::physical_id::azure_physical_store_id(
+                base_path,
+                &container,
+                &account,
+                use_fabric,
+                endpoint.as_deref(),
+                &azure_options,
+                &storage_options.0,
+                has_dynamic_provider,
+            )
+        };
 
         if let Some(credentials) =
             build_dynamic_credential_provider::<AzureCredential>(accessor).await?
@@ -200,9 +225,12 @@ impl AzureBlobStoreProvider {
             transport,
         ));
 
-        Ok(Arc::new(builder.build().map_err(
-            crate::storage::backend::object_store::from_error,
-        )?))
+        let store = Arc::new(
+            builder
+                .build()
+                .map_err(crate::storage::backend::object_store::from_error)?,
+        );
+        Ok((store, physical_store_id))
     }
 
     fn calculate_storage_prefix_with_env(
@@ -277,7 +305,7 @@ impl StorageProvider for AzureBlobStoreProvider {
         let store_prefix = self.calculate_storage_prefix(&base_path, params.storage_options())?;
         let throttle_state = shared_throttle_state(&store_prefix, params, Default::default())?;
 
-        let (backend, directory_backend) = if use_opendal {
+        let (backend, directory_backend, physical_store_id) = if use_opendal {
             reject_http_connector_for_opendal(params)?;
             let store = self
                 .build_opendal_azure_store(&base_path, &storage_options)
@@ -290,9 +318,9 @@ impl StorageProvider for AzureBlobStoreProvider {
                 store.directory_view(),
             )
                 as Arc<dyn OSObjectStore>);
-            (backend, Some(dir))
+            (backend, Some(dir), None)
         } else {
-            let store = self
+            let (store, physical_store_id) = self
                 .build_microsoft_azure_store(
                     &base_path,
                     &storage_options,
@@ -305,7 +333,7 @@ impl StorageProvider for AzureBlobStoreProvider {
                 store.clone() as Arc<dyn OSObjectStore>,
                 store as Arc<dyn PaginatedListStore>,
             );
-            (backend, None)
+            (backend, None, physical_store_id)
         };
 
         let directory_backend = directory_backend.map(|dir| {
@@ -330,6 +358,10 @@ impl StorageProvider for AzureBlobStoreProvider {
             });
         backend_config.opendal_path_encoding = use_opendal;
         backend_config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Azure);
+        backend_config.physical_store_id = physical_store_id;
+        backend_config.physical_store_provenance = Some(
+            super::BuiltinPhysicalProviderKind::Physical(super::BuiltinPhysicalStoreKind::Azure),
+        );
         Ok(backend_config)
     }
 

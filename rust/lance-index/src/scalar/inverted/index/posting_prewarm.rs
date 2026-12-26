@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::metrics::{Held, get_or_load};
-use lance_core::cache::CacheLoadOrigin;
+use lance_core::cache::{CacheLoadOrigin, CacheTier};
 
 /// Extract per-token shared position streams directly from a raw chunk batch
 /// and project the batch down to posting columns only, releasing Arrow position
@@ -81,6 +81,50 @@ fn extract_shared_positions_and_strip_columns(
     Ok((posting_batch, positions))
 }
 
+// A disk-only partition can have hundreds of thousands of per-token
+// entries. Bound serial lookups during the optional reuse walk, then let the
+// ordinary chunk reader warm the partition. The directory, posting groups
+// and positions share this budget. Final readiness checks are independent.
+const MAX_LOCAL_READS_PER_PARTITION: usize = 32;
+
+async fn probe_cached_value<K: CacheKey>(
+    cache: &WeakLanceCache,
+    key: &K,
+    local_reads_left: &mut usize,
+) -> Option<Arc<K::ValueType>>
+where
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    let value = match cache.peek_tier_with_key(key).await {
+        // A racing eviction must not turn a RAM lookup into unbudgeted I/O.
+        CacheTier::Resident => cache.get_resident_with_key(key).await?,
+        CacheTier::Local if cache.supports_non_promoting_reads() => {
+            *local_reads_left = local_reads_left.checked_sub(1)?;
+            cache.get_without_promotion_with_key(key).await?
+        }
+        _ => return None,
+    };
+    // A transient rescue entry can disappear during the value read.
+    (cache.peek_tier_with_key(key).await != CacheTier::Absent).then_some(value)
+}
+
+// Verify lower tiers with an actual read even if the earlier probe exhausted
+// its budget. Backends without tier support keep the original warm lookup.
+async fn present_after_prewarm<K: CacheKey>(cache: &WeakLanceCache, key: &K) -> bool
+where
+    K::ValueType: DeepSizeOf + Send + Sync + 'static,
+{
+    if cache.peek_resident_with_key(key).await {
+        return cache.get_resident_with_key(key).await.is_some();
+    }
+    if !cache.supports_non_promoting_reads() {
+        return cache.get_with_key(key).await.is_some();
+    }
+    cache.peek_tier_with_key(key).await != CacheTier::Absent
+        && cache.get_without_promotion_with_key(key).await.is_some()
+        && cache.peek_tier_with_key(key).await != CacheTier::Absent
+}
+
 impl PostingListReader {
     pub(super) async fn prewarm_residency_status(
         &self,
@@ -117,27 +161,55 @@ impl PostingListReader {
             return true;
         }
 
-        let mut seen_groups = BTreeSet::new();
-        for token_id in 0..self.len() as u32 {
-            if let Some((start, end)) = self.group_range_for_token(token_id) {
-                if seen_groups.insert((start, end))
-                    && !self
-                        .index_cache
-                        .peek_resident_with_key(&posting_list_group_cache_key(
-                            start,
-                            end,
-                            self.has_impacts,
-                        ))
-                        .await
+        if self.use_physical_cache
+            && let Some(partition_id) = self.partition_id
+            && !self
+                .index_cache
+                .peek_resident_with_key(&PartitionPostingMetadataKey { partition_id })
+                .await
+        {
+            return false;
+        }
+
+        if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping
+            && !self
+                .index_cache
+                .peek_resident_with_key(&PostingGroupBoundariesKey {
+                    max_bytes: *max_bytes,
+                    token_count: self.len(),
+                })
+                .await
+        {
+            return false;
+        }
+
+        let pinned_bounds = self.grouping.current_boundaries();
+        let mut token_id = 0u32;
+        while (token_id as usize) < self.len() {
+            if let Some((start, end)) =
+                self.group_range_for_token_with_bounds(token_id, pinned_bounds.as_deref())
+            {
+                if !self
+                    .index_cache
+                    .peek_resident_with_key(&posting_list_group_cache_key(
+                        start,
+                        end,
+                        self.has_impacts,
+                    ))
+                    .await
                 {
                     return false;
                 }
-            } else if !self
-                .index_cache
-                .peek_resident_with_key(&posting_list_cache_key(token_id, self.has_impacts))
-                .await
-            {
-                return false;
+                token_id = end;
+            } else {
+                if !self
+                    .index_cache
+                    .peek_resident_with_key(&posting_list_cache_key(token_id, self.has_impacts))
+                    .await
+                {
+                    return false;
+                }
+                token_id += 1;
             }
         }
         true
@@ -148,32 +220,79 @@ impl PostingListReader {
             return true;
         }
 
+        // RAM-only V2 bulk metadata: verify strictly in RAM (0 disk reads, 0 promotions).
+        if self.use_physical_cache
+            && self.index_cache.is_enabled()
+            && let Some(partition_id) = self.partition_id
+        {
+            let key = PartitionPostingMetadataKey { partition_id };
+            let Some(actual) = fetch_active_warm_ram_entry(&self.index_cache, &key).await else {
+                return false;
+            };
+            if let PostingMetadata::V2 { shared, .. } = &self.metadata {
+                shared.store(Arc::downgrade(&actual));
+            }
+        }
+
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
         let non_promoting = warm_cache.supports_non_promoting_reads();
-        let mut seen_groups = BTreeSet::new();
-        for token_id in 0..self.len() as u32 {
-            if let Some((start, end)) = self.group_range_for_token(token_id) {
-                let key = posting_list_group_cache_key(start, end, self.has_impacts);
-                if seen_groups.insert((start, end)) {
-                    let entry = if non_promoting {
-                        warm_cache.get_without_promotion_with_key(&key).await
+
+        // Codec-backed byte-group boundaries: fetch via non-promoting persistent
+        // read when evicted from RAM, pin strictly locally for this loop, and
+        // NEVER touch `live_fallback_boundaries` so disk-only tiers release
+        // `PostingGroupBoundaries` immediately on return with 0 promotions.
+        let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping {
+            let bkey = PostingGroupBoundariesKey {
+                max_bytes: *max_bytes,
+                token_count: self.len(),
+            };
+            let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
+                warm_cache.get_resident_with_key(&bkey).await
+            } else if non_promoting {
+                if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
+                    None
+                } else {
+                    let loaded = warm_cache.get_without_promotion_with_key(&bkey).await;
+                    if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
+                        None
                     } else {
-                        warm_cache.get_with_key(&key).await
-                    };
-                    if entry.is_none() {
-                        return false;
+                        loaded
                     }
                 }
             } else {
-                let key = posting_list_cache_key(token_id, self.has_impacts);
-                let entry = if non_promoting {
-                    warm_cache.get_without_promotion_with_key(&key).await
-                } else {
-                    warm_cache.get_with_key(&key).await
-                };
-                if entry.is_none() {
+                warm_cache.get_with_key(&bkey).await
+            };
+            let Some(bounds) = bounds else {
+                return false;
+            };
+            if bounds.ends.last().copied().map(|end| end as usize) != Some(self.len()) {
+                return false;
+            }
+            self.grouping.mark_boundaries_known();
+            if warm_cache.peek_resident_with_key(&bkey).await {
+                self.grouping.set_shared_boundaries(&bounds);
+            }
+            Some(bounds)
+        } else {
+            None
+        };
+
+        let mut token_id = 0u32;
+        while (token_id as usize) < self.len() {
+            if let Some((start, end)) =
+                self.group_range_for_token_with_bounds(token_id, local_bounds.as_deref())
+            {
+                let key = posting_list_group_cache_key(start, end, self.has_impacts);
+                if !present_after_prewarm(&warm_cache, &key).await {
                     return false;
                 }
+                token_id = end;
+            } else {
+                let key = posting_list_cache_key(token_id, self.has_impacts);
+                if !present_after_prewarm(&warm_cache, &key).await {
+                    return false;
+                }
+                token_id += 1;
             }
         }
         true
@@ -194,19 +313,195 @@ impl PostingListReader {
 
     async fn positions_present_after_prewarm(&self) -> bool {
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
-        let non_promoting = warm_cache.supports_non_promoting_reads();
         for token_id in 0..self.len() as u32 {
-            let key = PositionKey { token_id };
-            let entry = if non_promoting {
-                warm_cache.get_without_promotion_with_key(&key).await
-            } else {
-                warm_cache.get_with_key(&key).await
-            };
-            if entry.is_none() {
+            if !present_after_prewarm(&warm_cache, &PositionKey { token_id }).await {
                 return false;
             }
         }
         true
+    }
+
+    /// Passive RAM residency or active serving availability check for an idle
+    /// `FtsMappingSnapshotPartition` without requiring a live `IndexStore` or
+    /// `PostingListReader`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn prewarm_status_from_snapshot(
+        index_cache: &WeakLanceCache,
+        partition_id: u64,
+        num_rows: usize,
+        has_position: bool,
+        has_impacts: bool,
+        grouping: &PostingGrouping,
+        shared_v2_metadata: &Arc<arc_swap::ArcSwapWeak<LoadedPostingMetadata>>,
+        with_position: bool,
+        passive_only: bool,
+    ) -> (bool, Option<bool>) {
+        if num_rows == 0 {
+            return (true, with_position.then_some(true));
+        }
+
+        // Passive RAM residency (strictly peek_resident_with_key only).
+        let postings_resident = 'passive: {
+            if !index_cache
+                .peek_resident_with_key(&PartitionPostingMetadataKey { partition_id })
+                .await
+            {
+                break 'passive false;
+            }
+            if let PostingGrouping::Bytes { max_bytes, .. } = grouping
+                && !index_cache
+                    .peek_resident_with_key(&PostingGroupBoundariesKey {
+                        max_bytes: *max_bytes,
+                        token_count: num_rows,
+                    })
+                    .await
+            {
+                break 'passive false;
+            }
+            let pinned_bounds = grouping.current_boundaries();
+            let mut token_id = 0u32;
+            while (token_id as usize) < num_rows {
+                if let Some((start, end)) = grouping.range_for_token_with_bounds(
+                    token_id,
+                    num_rows,
+                    pinned_bounds.as_deref(),
+                ) {
+                    if !index_cache
+                        .peek_resident_with_key(&posting_list_group_cache_key(
+                            start,
+                            end,
+                            has_impacts,
+                        ))
+                        .await
+                    {
+                        break 'passive false;
+                    }
+                    token_id = end;
+                } else {
+                    if !index_cache
+                        .peek_resident_with_key(&posting_list_cache_key(token_id, has_impacts))
+                        .await
+                    {
+                        break 'passive false;
+                    }
+                    token_id += 1;
+                }
+            }
+            true
+        };
+
+        let positions_resident = if with_position {
+            if !has_position {
+                Some(false)
+            } else {
+                let mut ok = true;
+                for token_id in 0..num_rows as u32 {
+                    if !index_cache
+                        .peek_resident_with_key(&PositionKey { token_id })
+                        .await
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                Some(ok)
+            }
+        } else {
+            None
+        };
+
+        if passive_only {
+            return (postings_resident, positions_resident);
+        }
+
+        let postings_ready = if postings_resident {
+            true
+        } else {
+            'active: {
+                if index_cache.is_enabled() {
+                    let mkey = PartitionPostingMetadataKey { partition_id };
+                    let Some(actual) = fetch_active_warm_ram_entry(index_cache, &mkey).await else {
+                        break 'active false;
+                    };
+                    shared_v2_metadata.store(std::sync::Arc::downgrade(&actual));
+                }
+                let warm_cache = index_cache.with_load_origin(CacheLoadOrigin::Warm);
+                let non_promoting = warm_cache.supports_non_promoting_reads();
+                let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = grouping {
+                    let bkey = PostingGroupBoundariesKey {
+                        max_bytes: *max_bytes,
+                        token_count: num_rows,
+                    };
+                    let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
+                        warm_cache.get_resident_with_key(&bkey).await
+                    } else if non_promoting {
+                        if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
+                            None
+                        } else {
+                            let loaded = warm_cache.get_without_promotion_with_key(&bkey).await;
+                            if warm_cache.peek_tier_with_key(&bkey).await == CacheTier::Absent {
+                                None
+                            } else {
+                                loaded
+                            }
+                        }
+                    } else {
+                        warm_cache.get_with_key(&bkey).await
+                    };
+                    let Some(bounds) = bounds else {
+                        break 'active false;
+                    };
+                    if bounds.ends.last().copied().map(|end| end as usize) != Some(num_rows) {
+                        break 'active false;
+                    }
+                    grouping.mark_boundaries_known();
+                    if warm_cache.peek_resident_with_key(&bkey).await {
+                        grouping.set_shared_boundaries(&bounds);
+                    }
+                    Some(bounds)
+                } else {
+                    None
+                };
+                let mut token_id = 0u32;
+                while (token_id as usize) < num_rows {
+                    if let Some((start, end)) = grouping.range_for_token_with_bounds(
+                        token_id,
+                        num_rows,
+                        local_bounds.as_deref(),
+                    ) {
+                        let key = posting_list_group_cache_key(start, end, has_impacts);
+                        if !present_after_prewarm(&warm_cache, &key).await {
+                            break 'active false;
+                        }
+                        token_id = end;
+                    } else {
+                        let key = posting_list_cache_key(token_id, has_impacts);
+                        if !present_after_prewarm(&warm_cache, &key).await {
+                            break 'active false;
+                        }
+                        token_id += 1;
+                    }
+                }
+                true
+            }
+        };
+
+        let positions_ready = match positions_resident {
+            Some(false) if has_position => {
+                let warm_cache = index_cache.with_load_origin(CacheLoadOrigin::Warm);
+                let mut ok = true;
+                for token_id in 0..num_rows as u32 {
+                    if !present_after_prewarm(&warm_cache, &PositionKey { token_id }).await {
+                        ok = false;
+                        break;
+                    }
+                }
+                Some(ok)
+            }
+            ready => ready,
+        };
+
+        (postings_ready, positions_ready)
     }
 
     /// Build posting lists for one chunk's token range from `chunk_batch`, rebasing
@@ -293,9 +588,121 @@ impl PostingListReader {
         with_position: bool,
         chunk_concurrency: usize,
     ) -> Result<()> {
+        if self.reuse_cached_postings(with_position).await? {
+            return Ok(());
+        }
         self.prewarm_posting_lists_chunked(with_position, None, chunk_concurrency)
             .await?;
         Ok(())
+    }
+
+    /// A new address view can reuse physical postings, but it validates
+    /// resident groups against `num_docs` before marking tokens validated.
+    /// Also performs pin-proof recovery of `PostingGroupBoundariesKey` when an
+    /// active query still pins evicted boundaries (0 source I/O).
+    pub(super) async fn reuse_cached_postings(&self, with_position: bool) -> Result<bool> {
+        let (Some(num_docs), PostingMetadata::V2 { .. }) = (self.modern_num_docs, &self.metadata)
+        else {
+            return Ok(false);
+        };
+        if !self.grouping.is_grouped() || (with_position && !self.has_positions()) {
+            return Ok(false);
+        }
+        let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
+        let mut local_reads_left = MAX_LOCAL_READS_PER_PARTITION;
+        let token_count = self.len();
+        let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping {
+            let key = PostingGroupBoundariesKey {
+                max_bytes: *max_bytes,
+                token_count,
+            };
+            let directory =
+                match probe_cached_value(&warm_cache, &key, &mut local_reads_left).await {
+                    Some(dir) => Some(dir),
+                    None => {
+                        // Pin-proof recovery: if an active query still pins evicted
+                        // boundaries, re-insert them into `warm_cache` with 0 source I/O.
+                        if let Some(pinned) = self.grouping.pinned_weak_boundaries()
+                            && pinned.ends.last().copied().map(|n| n as usize) == Some(token_count)
+                        {
+                            warm_cache.insert_with_key(&key, pinned.clone()).await;
+                            self.grouping
+                                .publish_for_cache(pinned.clone(), &warm_cache, token_count)
+                                .await;
+                            Some(pinned)
+                        } else {
+                            None
+                        }
+                    }
+                };
+            let Some(directory) = directory else {
+                return Ok(false);
+            };
+            if directory.ends.last().copied().map(|n| n as usize) != Some(token_count) {
+                return Ok(false);
+            }
+            self.grouping.mark_boundaries_known();
+            if warm_cache.peek_resident_with_key(&key).await {
+                self.grouping.set_shared_boundaries(&directory);
+            }
+            Some(directory)
+        } else {
+            None
+        };
+        let Some(loaded) = self.ensure_v2_metadata_cached_and_pinned(&warm_cache).await? else {
+            return Ok(false);
+        };
+        let mut start = 0;
+        while (start as usize) < token_count {
+            let Some((first, end)) =
+                self.group_range_for_token_with_bounds(start, local_bounds.as_deref())
+            else {
+                return Ok(false);
+            };
+            if first != start || end <= start || end as usize > token_count {
+                return Err(Error::index(format!(
+                    "invalid posting range [{first}, {end}) at token {start}"
+                )));
+            }
+            let key = posting_list_group_cache_key(start, end, self.has_impacts);
+            let Some(group) = probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
+            else {
+                return Ok(false);
+            };
+            let lengths = loaded
+                .lengths
+                .get(start as usize..end as usize)
+                .ok_or_else(|| {
+                    Error::index(format!("missing posting lengths for [{start}, {end})"))
+                })?;
+            if group.len() != lengths.len() {
+                return Err(Error::index(format!(
+                    "posting group [{start}, {end}) contains {} rows",
+                    group.len()
+                )));
+            }
+            group.validate_modern_doc_ids(start, Some(lengths), num_docs)?;
+            drop(group);
+            for token in start..end {
+                self.publish_modern_posting_validated(token).await?;
+            }
+            start = end;
+            tokio::task::consume_budget().await;
+        }
+        if with_position {
+            for token_id in 0..start {
+                let key = PositionKey { token_id };
+                if !warm_cache.peek_resident_with_key(&key).await
+                    && probe_cached_value(&warm_cache, &key, &mut local_reads_left)
+                        .await
+                        .is_none()
+                {
+                    return Ok(false);
+                }
+                tokio::task::consume_budget().await;
+            }
+        }
+        Ok(true)
     }
 
     fn prewarm_ranges(
@@ -303,15 +710,12 @@ impl PostingListReader {
         grouping: &PostingGrouping,
         chunk_tokens_override: Option<usize>,
         file_size_bytes: u64,
+        pinned_v2_metadata: Option<&LoadedPostingMetadata>,
     ) -> (Vec<(usize, usize)>, usize, u64) {
         let token_count = self.len();
-        let total_postings = match &self.metadata {
-            PostingMetadata::V2 { metadata } => metadata
-                .get()
-                .map(|loaded| loaded.lengths.iter().map(|&len| u64::from(len)).sum())
-                .unwrap_or(0),
-            PostingMetadata::LegacyV1 { .. } => 0,
-        };
+        let total_postings = pinned_v2_metadata
+            .map(|loaded| loaded.lengths.iter().map(|&len| u64::from(len)).sum())
+            .unwrap_or(0);
         if let Some(chunk_tokens) = chunk_tokens_override {
             let chunk_tokens = chunk_tokens.max(1);
             return (
@@ -320,9 +724,7 @@ impl PostingListReader {
                 total_postings,
             );
         }
-        if let PostingMetadata::V2 { metadata } = &self.metadata
-            && let Some(loaded) = metadata.get()
-        {
+        if let Some(loaded) = pinned_v2_metadata {
             let ranges = prewarm_weighted_chunk_ranges(
                 grouping,
                 &loaded.lengths,
@@ -355,6 +757,7 @@ impl PostingListReader {
         file_size_bytes: u64,
         total_postings: u64,
         direct_position_threshold_bytes: u64,
+        pinned_v2_metadata: Option<&LoadedPostingMetadata>,
     ) -> bool {
         if !whole_positions::enabled() || self.is_legacy_layout() {
             return false;
@@ -362,10 +765,7 @@ impl PostingListReader {
         if direct_position_threshold_bytes == 0 {
             return true;
         }
-        let PostingMetadata::V2 { metadata } = &self.metadata else {
-            return false;
-        };
-        let Some(loaded) = metadata.get() else {
+        let Some(loaded) = pinned_v2_metadata else {
             return false;
         };
         let Some(&length) = loaded.lengths.get(token_id) else {
@@ -389,6 +789,7 @@ impl PostingListReader {
         total_postings: u64,
         direct_position_threshold_bytes: u64,
         warm_cache: &WeakLanceCache,
+        pinned_v2_metadata: Option<&LoadedPostingMetadata>,
     ) -> Result<RecordBatch> {
         let position_codec = match (with_position, self.positions_layout) {
             (true, PositionsLayout::SharedStream(codec)) => Some(codec),
@@ -406,6 +807,7 @@ impl PostingListReader {
                 file_size_bytes,
                 total_postings,
                 direct_position_threshold_bytes,
+                pinned_v2_metadata,
             )
         {
             let token_id = u32::try_from(tok_start)
@@ -446,6 +848,7 @@ impl PostingListReader {
         Ok(posting_batch)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prewarm_byte_groups(
         &self,
         max_bytes: usize,
@@ -453,6 +856,7 @@ impl PostingListReader {
         chunk_tokens_override: Option<usize>,
         chunk_concurrency: usize,
         direct_position_threshold_bytes: u64,
+        pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
     ) -> Result<usize> {
         let token_count = self.len();
         let file_size_bytes = self.posting_data_size_bytes();
@@ -460,6 +864,7 @@ impl PostingListReader {
             &PostingGrouping::None,
             chunk_tokens_override,
             file_size_bytes,
+            pinned_v2_metadata.as_deref(),
         );
         let chunk_count = ranges.len();
         let effective_concurrency = chunk_concurrency.clamp(1, PREWARM_MAX_CONCURRENCY);
@@ -468,6 +873,7 @@ impl PostingListReader {
             with_position && matches!(self.positions_layout, PositionsLayout::SharedStream(_));
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
         let planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new(max_bytes)));
+        let pinned_for_reads = pinned_v2_metadata.as_deref();
         let reads = stream::iter(ranges)
             .map(|(start, end)| {
                 let warm_cache = &warm_cache;
@@ -480,6 +886,7 @@ impl PostingListReader {
                         total_postings,
                         direct_position_threshold_bytes,
                         warm_cache,
+                        pinned_for_reads,
                     )
                     .await
                     .map(|batch| (batch, end == token_count))
@@ -507,11 +914,14 @@ impl PostingListReader {
                 })?
             }
         });
+        let pinned_for_groups = &pinned_v2_metadata;
         let published = prepared
             .map(|result| {
                 let warm_cache = &warm_cache;
                 async move {
-                    let groups = self.build_packed_groups(result?, inline_metadata).await?;
+                    let groups = self
+                        .build_packed_groups(result?, inline_metadata, pinned_for_groups.clone())
+                        .await?;
                     // Keep publication inside the buffered future: a spill waiting for
                     // backpressure must not stop polling other chunks' reads and builds.
                     let mut ends = Vec::with_capacity(groups.len());
@@ -546,7 +956,9 @@ impl PostingListReader {
                     bounds.clone(),
                 )
                 .await;
-            self.grouping.publish(bounds);
+            self.grouping
+                .publish_for_cache(bounds, &warm_cache, token_count)
+                .await;
         }
         Ok(chunk_count)
     }
@@ -582,9 +994,11 @@ impl PostingListReader {
             ));
         }
 
-        // Make max_scores/lengths available for query-local packed views. The
-        // materialized fallback also clones them into its blocking build task.
-        self.ensure_metadata_loaded().await?;
+        // Make max_scores/lengths available and pinned for the entire prewarm pass.
+        let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
+        let pinned_v2_metadata = self
+            .ensure_v2_metadata_cached_and_pinned(&warm_cache)
+            .await?;
         if let PostingGrouping::Bytes { max_bytes, .. } = self.grouping {
             return self
                 .prewarm_byte_groups(
@@ -593,6 +1007,7 @@ impl PostingListReader {
                     chunk_tokens_override,
                     chunk_concurrency,
                     direct_position_threshold_bytes,
+                    pinned_v2_metadata,
                 )
                 .await;
         }
@@ -606,19 +1021,22 @@ impl PostingListReader {
                 || matches!(self.positions_layout, PositionsLayout::SharedStream(_)));
         let inline_metadata =
             with_position && matches!(self.positions_layout, PositionsLayout::SharedStream(_));
-        // Packed groups reuse the reader's bulk metadata at query time, so they
-        // do not need the temporary full-partition metadata clones used by the
-        // materialized fallback.
-        let state = (!use_packed_groups).then(|| self.chunk_build_state());
+        // Packed groups reuse the reader's bulk metadata at query time.
+        let state = (!use_packed_groups)
+            .then(|| self.chunk_build_state_with_metadata(pinned_v2_metadata.clone()));
         let token_count = self.len();
         let posting_data_size_bytes = self.posting_data_size_bytes();
-        let (chunk_ranges, chunk_tokens, total_postings) =
-            self.prewarm_ranges(&grouping, chunk_tokens_override, posting_data_size_bytes);
+        let (chunk_ranges, chunk_tokens, total_postings) = self.prewarm_ranges(
+            &grouping,
+            chunk_tokens_override,
+            posting_data_size_bytes,
+            pinned_v2_metadata.as_deref(),
+        );
         let chunk_count = chunk_ranges.len();
         let chunk_concurrency = chunk_concurrency.clamp(1, PREWARM_MAX_CONCURRENCY);
-        let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
 
         let read_build_start = Instant::now();
+        let pinned_for_stream = &pinned_v2_metadata;
         stream::iter(chunk_ranges)
             .map(|(tok_start, tok_end)| {
                 let state = state.as_ref();
@@ -638,6 +1056,7 @@ impl PostingListReader {
                                 total_postings,
                                 direct_position_threshold_bytes,
                                 warm_cache,
+                                pinned_for_stream.clone(),
                             )
                             .await?;
                         for (start, end, group) in groups {
@@ -694,24 +1113,27 @@ impl PostingListReader {
         Ok(chunk_count)
     }
 
-    /// Loop-invariant inputs shared by every chunk build: the metadata vecs
-    /// (`Arc`d so chunks share them without re-cloning) plus codec/layout.
+    /// Loop-invariant inputs shared by every chunk build: shares the pinned
+    /// `Arc<LoadedPostingMetadata>` directly without cloning `Vec`s.
     pub(super) fn chunk_build_state(&self) -> ChunkBuildState {
-        let (offsets, max_scores, lengths) = match &self.metadata {
+        self.chunk_build_state_with_metadata(self.loaded_v2_metadata())
+    }
+
+    pub(super) fn chunk_build_state_with_metadata(
+        &self,
+        pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
+    ) -> ChunkBuildState {
+        let (offsets, legacy_max_scores, v2_metadata) = match &self.metadata {
             PostingMetadata::LegacyV1 {
                 offsets,
                 max_scores,
             } => (Some(offsets.clone()), max_scores.clone(), None),
-            PostingMetadata::V2 { metadata } => (
-                None,
-                metadata.get().map(|loaded| loaded.max_scores.clone()),
-                metadata.get().map(|loaded| loaded.lengths.clone()),
-            ),
+            PostingMetadata::V2 { .. } => (None, None, pinned_v2_metadata),
         };
         ChunkBuildState {
             offsets: offsets.map(Arc::new),
-            max_scores: max_scores.map(Arc::new),
-            lengths: lengths.map(Arc::new),
+            legacy_max_scores: legacy_max_scores.map(Arc::new),
+            v2_metadata,
             posting_tail_codec: self.posting_tail_codec,
             block_size: self.block_size,
             positions_layout: self.positions_layout,
@@ -745,16 +1167,19 @@ impl PostingListReader {
             // V2 doesn't use chunk_end_row (one row per token); pass tok_end.
             None => (None, tok_end),
         };
-        let max_scores = state.max_scores.clone();
-        let lengths = state.lengths.clone();
+        let legacy_max_scores = state.legacy_max_scores.clone();
+        let v2_metadata = state.v2_metadata.clone();
         let posting_tail_codec = state.posting_tail_codec;
         let block_size = state.block_size;
         let positions_layout = state.positions_layout;
         let num_docs = self.modern_num_docs;
         let posting_lists = spawn_blocking(move || {
             let ctx = PostingBuildCtx {
-                max_scores: max_scores.as_deref().map(|v| v.as_slice()),
-                lengths: lengths.as_deref().map(|v| v.as_slice()),
+                max_scores: v2_metadata
+                    .as_deref()
+                    .map(|m| m.max_scores.as_slice())
+                    .or_else(|| legacy_max_scores.as_deref().map(|v| v.as_slice())),
+                lengths: v2_metadata.as_deref().map(|m| m.lengths.as_slice()),
                 posting_tail_codec,
                 block_size,
                 positions_layout,
@@ -810,6 +1235,7 @@ impl PostingListReader {
         total_postings: u64,
         direct_position_threshold_bytes: u64,
         warm_cache: &WeakLanceCache,
+        pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
     ) -> Result<Vec<(u32, u32, PostingListGroup)>> {
         debug_assert!(grouping.is_grouped());
         debug_assert!(!self.is_legacy_layout());
@@ -823,6 +1249,7 @@ impl PostingListReader {
                 total_postings,
                 direct_position_threshold_bytes,
                 warm_cache,
+                pinned_v2_metadata.as_deref(),
             )
             .await?;
         let groups = grouping
@@ -836,27 +1263,23 @@ impl PostingListReader {
                 )
             })
             .collect();
-        self.build_packed_groups(groups, inline_metadata).await
+        self.build_packed_groups(groups, inline_metadata, pinned_v2_metadata)
+            .await
     }
 
     async fn build_packed_groups(
         &self,
         batches: Vec<PostingGroupBatch>,
         inline_metadata: bool,
+        pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
     ) -> Result<Vec<(u32, u32, PostingListGroup)>> {
         let posting_tail_codec = self.posting_tail_codec;
         let block_size = self.block_size;
         let num_docs = self.modern_num_docs;
-        let PostingMetadata::V2 { metadata } = &self.metadata else {
-            return Err(Error::internal(
-                "packed prewarm requires modern posting metadata",
-            ));
-        };
-        let metadata = metadata.clone();
+        let loaded = pinned_v2_metadata.ok_or_else(|| {
+            Error::internal("packed prewarm requires loaded modern posting metadata")
+        })?;
         let groups = spawn_blocking(move || {
-            let loaded = metadata.get().ok_or_else(|| {
-                Error::internal("packed prewarm requires loaded posting metadata")
-            })?;
             let mut groups = Vec::with_capacity(batches.len());
             for (start, end, batch) in batches {
                 let mut group_batch = batch.shrink_to_fit()?;
@@ -1007,7 +1430,7 @@ impl PostingListReader {
     where
         F: FnMut(PostingList) -> Result<()>,
     {
-        self.ensure_metadata_loaded().await?;
+        let pinned_v2 = self.ensure_v2_metadata_pinned().await?;
         let token_count = self.len();
         let chunk_tokens = chunk_tokens_override
             .unwrap_or_else(|| {
@@ -1017,10 +1440,15 @@ impl PostingListReader {
         let max_list_children = max_list_children_override
             .unwrap_or(POSTING_READ_MAX_LIST_CHILDREN)
             .max(1);
-        let chunk_ranges =
-            self.posting_read_chunk_ranges(chunk_tokens, max_list_children, with_position)?;
+        let chunk_ranges = self.posting_read_chunk_ranges_with_byte_target_and_metadata(
+            chunk_tokens,
+            max_list_children,
+            with_position,
+            None,
+            pinned_v2.as_deref(),
+        )?;
         let chunk_count = chunk_ranges.len();
-        let state = self.chunk_build_state();
+        let state = self.chunk_build_state_with_metadata(pinned_v2);
 
         if with_position
             && matches!(&self.metadata, PostingMetadata::V2 { .. })
@@ -1086,8 +1514,8 @@ impl PostingListReader {
         with_position: bool,
         mode: ChunkPostingMode,
     ) -> Result<Vec<PostingList>> {
-        self.ensure_metadata_loaded().await?;
-        let state = self.chunk_build_state();
+        let pinned_v2 = self.ensure_v2_metadata_pinned().await?;
+        let state = self.chunk_build_state_with_metadata(pinned_v2);
         self.build_chunk_postings(tok_start, tok_end, with_position, &state, mode)
             .await
             .map(|postings| postings.into_iter().map(|(_, posting)| posting).collect())
@@ -1100,26 +1528,30 @@ impl PostingListReader {
     /// is not available in metadata, so those reads stay at one token per batch.
     /// For row-based legacy indexes, persisted posting row offsets provide the
     /// best available bound.
+    #[cfg(test)]
     pub(super) fn posting_read_chunk_ranges(
         &self,
         max_tokens: usize,
         max_list_children: u64,
         with_position: bool,
     ) -> Result<Vec<(usize, usize)>> {
-        self.posting_read_chunk_ranges_with_byte_target(
+        let pinned_v2 = self.loaded_v2_metadata();
+        self.posting_read_chunk_ranges_with_byte_target_and_metadata(
             max_tokens,
             max_list_children,
             with_position,
             None,
+            pinned_v2.as_deref(),
         )
     }
 
-    pub(super) fn posting_read_chunk_ranges_with_byte_target(
+    pub(super) fn posting_read_chunk_ranges_with_byte_target_and_metadata(
         &self,
         max_tokens: usize,
         max_list_children: u64,
         with_position: bool,
         target_chunk_bytes: Option<u64>,
+        pinned_v2_metadata: Option<&LoadedPostingMetadata>,
     ) -> Result<Vec<(usize, usize)>> {
         if with_position
             && matches!(&self.metadata, PostingMetadata::V2 { .. })
@@ -1132,10 +1564,7 @@ impl PostingListReader {
 
         let weighted_budget = target_chunk_bytes.and_then(|target_bytes| {
             let file_size_bytes = self.posting_data_size_bytes();
-            let PostingMetadata::V2 { metadata } = &self.metadata else {
-                return None;
-            };
-            let loaded = metadata.get()?;
+            let loaded = pinned_v2_metadata?;
             let total_postings: u64 = loaded.lengths.iter().map(|&len| u64::from(len)).sum();
             (target_bytes > 0 && file_size_bytes > 0 && total_postings > 0).then_some((
                 loaded.lengths.as_slice(),
@@ -1152,7 +1581,11 @@ impl PostingListReader {
             let mut list_children = 0u64;
             let mut chunk_bytes = 0u64;
             while tok_end < self.len() && tok_end - tok_start < max_tokens {
-                let next_children = self.max_list_children_for_token(tok_end, with_position);
+                let next_children = self.max_list_children_for_token(
+                    tok_end,
+                    with_position,
+                    pinned_v2_metadata,
+                );
                 if next_children > max_list_children {
                     return Err(Error::index(format!(
                         "posting token {tok_end} requires {next_children} List child values, exceeding the per-batch limit {max_list_children}"
@@ -1186,7 +1619,12 @@ impl PostingListReader {
         Ok(ranges)
     }
 
-    fn max_list_children_for_token(&self, token_id: usize, with_position: bool) -> u64 {
+    fn max_list_children_for_token(
+        &self,
+        token_id: usize,
+        with_position: bool,
+        pinned_v2_metadata: Option<&LoadedPostingMetadata>,
+    ) -> u64 {
         match &self.metadata {
             PostingMetadata::LegacyV1 { offsets, .. } => {
                 let start = offsets[token_id];
@@ -1196,9 +1634,8 @@ impl PostingListReader {
                     .unwrap_or_else(|| self.reader.num_rows());
                 (end - start) as u64
             }
-            PostingMetadata::V2 { metadata } => {
-                let loaded = metadata
-                    .get()
+            PostingMetadata::V2 { .. } => {
+                let loaded = pinned_v2_metadata
                     .expect("v2 metadata must be loaded before planning chunked posting reads");
                 let posting_length = u64::from(loaded.lengths[token_id]);
                 let posting_blocks = posting_length.div_ceil(self.block_size as u64);
@@ -1225,7 +1662,7 @@ impl PostingListReader {
 
     /// Sync lookup of `(max_score, length)` from the bulk-loaded metadata.
     /// Only safe after [`Self::ensure_metadata_loaded`]; callers that hold
-    /// the OnceCell-loaded reference (e.g. chunked bulk reads and prewarm) use
+    /// the loaded reference (e.g. chunked bulk reads and prewarm) use
     /// this to avoid the per-token IO path.
     #[cfg(test)]
     pub(super) fn bulk_metadata_for_token(&self, token_id: u32) -> (Option<f32>, Option<u32>) {
@@ -1233,8 +1670,8 @@ impl PostingListReader {
             PostingMetadata::LegacyV1 { max_scores, .. } => {
                 (max_scores.as_ref().map(|m| m[token_id as usize]), None)
             }
-            PostingMetadata::V2 { metadata } => {
-                let loaded = metadata.get().expect(
+            PostingMetadata::V2 { .. } => {
+                let loaded = self.loaded_v2_metadata().expect(
                     "v2 metadata must be bulk-loaded before bulk_metadata_for_token; call ensure_metadata_loaded first",
                 );
                 (
@@ -1434,12 +1871,12 @@ pub(super) enum ChunkPostingMode {
     Merge,
 }
 
-/// Loop-invariant state for [`PostingListReader::build_chunk_postings`]. The
-/// metadata vecs are `Arc`d so each chunk's blocking build shares them cheaply.
+/// Loop-invariant state for [`PostingListReader::build_chunk_postings`].
+/// Shares the pinned `Arc<LoadedPostingMetadata>` directly without cloning `Vec`s.
 pub(super) struct ChunkBuildState {
     offsets: Option<Arc<Vec<usize>>>,
-    max_scores: Option<Arc<Vec<f32>>>,
-    lengths: Option<Arc<Vec<u32>>>,
+    legacy_max_scores: Option<Arc<Vec<f32>>>,
+    v2_metadata: Option<Arc<LoadedPostingMetadata>>,
     posting_tail_codec: PostingTailCodec,
     block_size: usize,
     positions_layout: PositionsLayout,

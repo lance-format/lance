@@ -313,7 +313,7 @@ async fn test_prepare_bm25_query_fetches_segment_stats_concurrently() {
 
     let window = indices
         .iter()
-        .map(|index| index.store.io_parallelism())
+        .map(|index| index.live_store().unwrap().io_parallelism())
         .max()
         .unwrap_or(1)
         .min(indices.len());
@@ -702,10 +702,10 @@ async fn test_loaded_bm25_stats_reports_invalid_loaded_token_id() {
             Arc::get_mut(&mut partitions[0]).expect("test partition should have one owner");
         let posting_reader = Arc::get_mut(&mut partition.inverted_list)
             .expect("test posting reader should have one owner");
-        let PostingMetadata::V2 { metadata } = &mut posting_reader.metadata else {
+        let PostingMetadata::V2 { local, .. } = &mut posting_reader.metadata else {
             panic!("test requires modern posting metadata");
         };
-        Arc::get_mut(metadata)
+        Arc::get_mut(local)
             .expect("test metadata should have one owner")
             .get_mut()
             .expect("metadata was loaded above")
@@ -1864,7 +1864,8 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
 async fn test_scan_term_statistics_read_only_target_lengths(#[case] num_tokens: usize) {
     let (index, counter, _tmpdir) = load_counted_v2_index(num_tokens, LanceCache::no_cache()).await;
     counter.docs_opened.store(0, Ordering::Relaxed);
-    let frequencies = read_inverted_term_frequencies(index.store.as_ref(), &["t0", "T0", "absent"])
+    let frequencies =
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &["t0", "T0", "absent"])
         .await
         .unwrap();
     assert_eq!(frequencies, [Some(1), Some(0), Some(0)]);
@@ -1891,7 +1892,7 @@ async fn test_vocabulary_diagnostic_reads_lengths_not_documents_or_postings() {
         rows
     };
     let produce = async {
-        visit_inverted_term_frequencies(index.store.as_ref(), &pool, &tx)
+        visit_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &pool, &tx)
             .await
             .unwrap();
         drop(tx);
@@ -1908,7 +1909,7 @@ async fn test_vocabulary_diagnostic_reads_lengths_not_documents_or_postings() {
     let small_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     assert!(
-        visit_inverted_term_frequencies(index.store.as_ref(), &small_pool, &tx)
+        visit_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &small_pool, &tx)
             .await
             .is_err()
     );
@@ -3046,7 +3047,7 @@ async fn test_read_inverted_term_frequencies_batches_ranges() {
 
     // Empty input issues zero reads.
     assert_eq!(
-        read_inverted_term_frequencies(index.store.as_ref(), &[])
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &[])
             .await
             .unwrap(),
         Vec::<Option<u64>>::new()
@@ -3056,7 +3057,7 @@ async fn test_read_inverted_term_frequencies_batches_ranges() {
 
     // Absent-only input issues zero reads.
     assert_eq!(
-        read_inverted_term_frequencies(index.store.as_ref(), &["absent"])
+        read_inverted_term_frequencies(index.live_store().unwrap().as_ref(), &["absent"])
             .await
             .unwrap(),
         vec![Some(0)]
@@ -3066,7 +3067,7 @@ async fn test_read_inverted_term_frequencies_batches_ranges() {
     // Out-of-order, duplicate, contiguous, non-contiguous, and absent terms
     // must coalesce into a single ordered read_ranges([0..3, 5..6, 8..9], [LENGTH_COL]).
     let freqs = read_inverted_term_frequencies(
-        index.store.as_ref(),
+        index.live_store().unwrap().as_ref(),
         &["t5", "t1", "absent", "t2", "t5", "t8", "t0"],
     )
     .await
@@ -3101,7 +3102,8 @@ async fn test_read_inverted_term_frequencies_error_paths() {
     let (base_index, _tmpdir) =
         build_recorded_segment(&[&["alpha", "beta", "gamma"]], base_rec, 4, None, None).await;
     let inner_store = base_index
-        .store
+        .live_store()
+        .unwrap()
         .as_any()
         .downcast_ref::<BatchRecordingStore>()
         .unwrap()

@@ -1678,6 +1678,13 @@ async fn uncached_index_store_for_existing(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<Arc<dyn IndexStore>> {
+    Ok(Arc::new(uncached_fts_store(dataset, segment).await?))
+}
+
+pub(super) async fn uncached_fts_store(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<LanceIndexStore> {
     let index_dir = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
@@ -1689,11 +1696,9 @@ async fn uncached_index_store_for_existing(
         Arc::new(LanceCache::no_cache()),
         format_version,
     );
-    Ok(Arc::new(
-        store
-            .with_file_sizes(segment.file_size_map())
-            .with_file_metadata_sizes(segment.file_metadata_size_map()),
-    ))
+    Ok(store
+        .with_file_sizes(segment.file_size_map())
+        .with_file_metadata_sizes(segment.file_metadata_size_map()))
 }
 
 /// Open an FTS segment solely to read reference training parameters and update

@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::metrics::{get_cached, get_or_load};
+use arc_swap::ArcSwapWeak;
+use std::sync::Weak;
 
 pub(super) fn stored_posting_lengths(batch: &RecordBatch) -> Result<&UInt32Array> {
     batch
@@ -60,10 +62,21 @@ pub(super) async fn read_posting_metadata_row(
     Ok((max_score, length))
 }
 
+#[derive(Debug, DeepSizeOf)]
 pub(super) struct PostingFileMetadata {
-    schema: lance_core::datatypes::Schema,
-    num_rows: usize,
-    file_size: Option<u64>,
+    pub(super) schema: lance_core::datatypes::Schema,
+    pub(super) num_rows: usize,
+    pub(super) file_size: Option<u64>,
+}
+
+impl PostingFileMetadata {
+    pub(super) fn from_reader(reader: &dyn IndexReader) -> Self {
+        Self {
+            schema: reader.schema().clone(),
+            num_rows: reader.num_rows(),
+            file_size: reader.file_size_bytes(),
+        }
+    }
 }
 
 /// A request's reader is opened only when decoded posting data is missing.
@@ -82,25 +95,30 @@ pub(super) enum PostingReader {
 }
 
 impl PostingReader {
-    fn with_store(&self, store: Arc<dyn IndexStore>, path: String) -> Self {
-        let metadata = match self {
-            Self::Opened { reader, metadata } => metadata
-                .get_or_init(|| {
-                    Arc::new(PostingFileMetadata {
-                        schema: reader.schema().clone(),
-                        num_rows: reader.num_rows(),
-                        file_size: reader.file_size_bytes(),
-                    })
-                })
-                .clone(),
-            Self::Deferred { metadata, .. } => metadata.clone(),
-        };
+    pub(super) fn deferred(
+        metadata: Arc<PostingFileMetadata>,
+        store: Arc<dyn IndexStore>,
+        path: String,
+    ) -> Self {
         Self::Deferred {
             metadata,
             store,
             path,
             reader: OnceCell::new(),
         }
+    }
+
+    pub(super) fn file_metadata(&self) -> Arc<PostingFileMetadata> {
+        match self {
+            Self::Opened { reader, metadata } => metadata
+                .get_or_init(|| Arc::new(PostingFileMetadata::from_reader(reader.as_ref())))
+                .clone(),
+            Self::Deferred { metadata, .. } => metadata.clone(),
+        }
+    }
+
+    fn with_store(&self, store: Arc<dyn IndexStore>, path: String) -> Self {
+        Self::deferred(self.file_metadata(), store, path)
     }
 
     /// Share immutable open state while binding a recorder only for this read.
@@ -222,6 +240,9 @@ pub struct PostingListReader {
     pub(super) modern_postings_validated: Arc<AtomicBool>,
     pub(super) modern_num_docs: Option<usize>,
 
+    pub(super) partition_id: Option<u64>,
+    pub(super) use_physical_cache: bool,
+
     pub(super) index_cache: WeakLanceCache,
 
     #[cfg(test)]
@@ -249,16 +270,18 @@ pub(super) enum PostingMetadata {
         max_scores: Option<Vec<f32>>,
     },
     /// V2: per-token `max_score` and `length` live as columns in the
-    /// posting file. The bulk vectors are filled lazily by
-    /// `ensure_metadata_loaded`, and the stats path can also fetch a single
-    /// token via `posting_len_for_token` without forcing the bulk load.
+    /// posting file. When physical caching is enabled on a live cache, Moka
+    /// owns the bulk table under [`PartitionPostingMetadataKey`] and `shared`
+    /// holds a weak reference so idle snapshots retain zero strong weight.
+    /// `local` serves direct loads, admitted readers, and zero-capacity caches.
     V2 {
-        metadata: Arc<OnceCell<LoadedPostingMetadata>>,
+        local: Arc<OnceCell<Arc<LoadedPostingMetadata>>>,
+        shared: Arc<ArcSwapWeak<LoadedPostingMetadata>>,
     },
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct LoadedPostingMetadata {
+#[derive(Debug, Clone, DeepSizeOf)]
+pub(in crate::scalar::inverted) struct LoadedPostingMetadata {
     pub(super) max_scores: Vec<f32>,
     pub(super) lengths: Vec<u32>,
 }
@@ -290,9 +313,11 @@ impl std::fmt::Debug for PostingListReader {
                     .field("offsets", offsets)
                     .field("max_scores", max_scores);
             }
-            PostingMetadata::V2 { metadata } => {
-                s.field("layout", &"v2")
-                    .field("metadata_loaded", &metadata.initialized());
+            PostingMetadata::V2 { local, shared } => {
+                s.field("layout", &"v2").field(
+                    "metadata_loaded",
+                    &(local.initialized() || shared.load().strong_count() > 0),
+                );
             }
         }
         s.finish()
@@ -306,7 +331,7 @@ impl DeepSizeOf for PostingListReader {
                 offsets,
                 max_scores,
             } => offsets.deep_size_of_children(context) + max_scores.deep_size_of_children(context),
-            PostingMetadata::V2 { metadata } => metadata
+            PostingMetadata::V2 { local, .. } => local
                 .get()
                 .map(|loaded| {
                     loaded.max_scores.deep_size_of_children(context)
@@ -327,7 +352,53 @@ impl DeepSizeOf for PostingListReader {
     }
 }
 
+pub(super) struct V2PostingFileDescriptor {
+    pub(super) metadata: Arc<PostingFileMetadata>,
+    pub(super) has_position: bool,
+    pub(super) has_impacts: bool,
+    pub(super) max_score_includes_k1_plus_1: bool,
+    pub(super) posting_tail_codec: PostingTailCodec,
+    pub(super) block_size: usize,
+    pub(super) positions_layout: PositionsLayout,
+}
+
 impl PostingListReader {
+    pub(super) fn parse_v2_file_descriptor(
+        reader: &dyn IndexReader,
+    ) -> Result<Option<V2PostingFileDescriptor>> {
+        if reader.schema().field(POSTING_COL).is_none() {
+            return Ok(None);
+        }
+        let positions_layout = if reader.schema().field(COMPRESSED_POSITION_COL).is_some() {
+            PositionsLayout::SharedStream(parse_shared_position_codec(&reader.schema().metadata)?)
+        } else if reader.schema().field(POSITION_COL).is_some() {
+            PositionsLayout::LegacyPerDoc
+        } else {
+            PositionsLayout::None
+        };
+        let posting_tail_codec = parse_posting_tail_codec(&reader.schema().metadata)?;
+        let block_size = parse_posting_block_size(&reader.schema().metadata)?;
+        let has_position = positions_layout != PositionsLayout::None;
+        let has_impacts = reader.schema().field(IMPACT_COL).is_some();
+        let schema_metadata = &reader.schema().metadata;
+        let max_score_includes_k1_plus_1 = schema_metadata.contains_key(FTS_FORMAT_VERSION_KEY)
+            || schema_metadata.contains_key(POSTING_TAIL_CODEC_KEY)
+            || schema_metadata.contains_key(POSTING_BLOCK_SIZE_KEY)
+            || schema_metadata.contains_key(POSITIONS_LAYOUT_KEY)
+            || schema_metadata.contains_key(POSITIONS_CODEC_KEY)
+            || has_impacts
+            || matches!(positions_layout, PositionsLayout::SharedStream(_));
+        Ok(Some(V2PostingFileDescriptor {
+            metadata: Arc::new(PostingFileMetadata::from_reader(reader)),
+            has_position,
+            has_impacts,
+            max_score_includes_k1_plus_1,
+            posting_tail_codec,
+            block_size,
+            positions_layout,
+        }))
+    }
+
     pub(crate) async fn try_new(
         reader: Arc<dyn IndexReader>,
         index_cache: &LanceCache,
@@ -372,7 +443,8 @@ impl PostingListReader {
             }
         } else {
             PostingMetadata::V2 {
-                metadata: Arc::new(OnceCell::new()),
+                local: Arc::new(OnceCell::new()),
+                shared: Arc::new(ArcSwapWeak::from(Weak::new())),
             }
         };
 
@@ -422,10 +494,182 @@ impl PostingListReader {
             _validation_reservation: validation_reservation,
             modern_postings_validated: Arc::new(AtomicBool::new(false)),
             modern_num_docs: None,
+            partition_id: None,
+            use_physical_cache: false,
             index_cache,
             #[cfg(test)]
             position_read_hooks: Arc::new(std::sync::Mutex::new((None, None))),
         })
+    }
+
+    /// Construct a deferred V2 posting reader from a cached
+    /// [`PhysicalInvertedPartition`] handle, binding its weak metadata and
+    /// grouping handles to the physically-scoped partition cache.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn from_physical(
+        store: Arc<dyn IndexStore>,
+        path: String,
+        partition_id: u64,
+        metadata: Arc<PostingFileMetadata>,
+        has_position: bool,
+        has_impacts: bool,
+        max_score_includes_k1_plus_1: bool,
+        posting_tail_codec: PostingTailCodec,
+        block_size: usize,
+        positions_layout: PositionsLayout,
+        modern_doc_id_validations: Option<Arc<[AtomicBool]>>,
+        modern_postings_validated: Arc<AtomicBool>,
+        modern_num_docs: Option<usize>,
+        grouping: Option<PostingGrouping>,
+        shared_v2_metadata: Option<Arc<ArcSwapWeak<LoadedPostingMetadata>>>,
+        part_cache: &LanceCache,
+    ) -> Result<Self> {
+        let num_rows = metadata.num_rows;
+        let grouping = match grouping {
+            Some(grouping) => grouping,
+            None => {
+                PostingGrouping::for_reader(false, positions_layout, num_rows, part_cache).await?
+            }
+        };
+        let shared = shared_v2_metadata.unwrap_or_else(|| Arc::new(ArcSwapWeak::from(Weak::new())));
+        Ok(Self::from_physical_with_grouping(
+            store,
+            path,
+            partition_id,
+            metadata,
+            has_position,
+            has_impacts,
+            max_score_includes_k1_plus_1,
+            posting_tail_codec,
+            block_size,
+            positions_layout,
+            modern_doc_id_validations,
+            modern_postings_validated,
+            modern_num_docs,
+            grouping,
+            shared,
+            WeakLanceCache::from(part_cache),
+        ))
+    }
+
+    /// Synchronous sibling of [`Self::from_physical`] used when rebinding an
+    /// idle `FtsMappingSnapshot` whose [`PostingGrouping`] is already known.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_physical_with_grouping(
+        store: Arc<dyn IndexStore>,
+        path: String,
+        partition_id: u64,
+        metadata: Arc<PostingFileMetadata>,
+        has_position: bool,
+        has_impacts: bool,
+        max_score_includes_k1_plus_1: bool,
+        posting_tail_codec: PostingTailCodec,
+        block_size: usize,
+        positions_layout: PositionsLayout,
+        modern_doc_id_validations: Option<Arc<[AtomicBool]>>,
+        modern_postings_validated: Arc<AtomicBool>,
+        modern_num_docs: Option<usize>,
+        grouping: PostingGrouping,
+        shared_v2_metadata: Arc<ArcSwapWeak<LoadedPostingMetadata>>,
+        index_cache: WeakLanceCache,
+    ) -> Self {
+        let num_rows = metadata.num_rows;
+        let reader = Self {
+            reader: PostingReader::deferred(metadata, store, path),
+            num_rows,
+            metadata: PostingMetadata::V2 {
+                local: Arc::new(OnceCell::new()),
+                shared: shared_v2_metadata,
+            },
+            has_position,
+            has_impacts,
+            max_score_includes_k1_plus_1,
+            posting_tail_codec,
+            block_size,
+            positions_layout,
+            grouping,
+            modern_doc_id_validations,
+            _validation_reservation: None,
+            modern_postings_validated,
+            modern_num_docs,
+            partition_id: Some(partition_id),
+            use_physical_cache: true,
+            index_cache,
+            #[cfg(test)]
+            position_read_hooks: Arc::new(std::sync::Mutex::new((None, None))),
+        };
+        reader.prebind_v2_metadata_from_cache();
+        reader
+    }
+
+    /// O(1) non-I/O RAM probe to bind `shared` to an already-resident
+    /// [`PartitionPostingMetadataKey`] so the first sync query on a new
+    /// address mapping hits with zero source I/O.
+    pub(super) fn prebind_v2_metadata_from_cache(&self) {
+        if !self.use_physical_cache || self.is_empty() {
+            return;
+        }
+        let (Some(partition_id), PostingMetadata::V2 { shared, .. }) =
+            (self.partition_id, &self.metadata)
+        else {
+            return;
+        };
+        if shared.load().strong_count() > 0 {
+            return;
+        }
+        if let Some(loaded) = self
+            .index_cache
+            .try_get_immediate_with_key(&PartitionPostingMetadataKey { partition_id })
+        {
+            shared.store(Arc::downgrade(&loaded));
+        }
+    }
+
+    pub(super) fn shared_v2_metadata_handle(&self) -> Option<Arc<ArcSwapWeak<LoadedPostingMetadata>>> {
+        match &self.metadata {
+            PostingMetadata::V2 { shared, .. } => Some(shared.clone()),
+            PostingMetadata::LegacyV1 { .. } => None,
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn loaded_v2_metadata(&self) -> Option<Arc<LoadedPostingMetadata>> {
+        match &self.metadata {
+            PostingMetadata::LegacyV1 { .. } => None,
+            PostingMetadata::V2 { local, shared } => {
+                shared.load().upgrade().or_else(|| local.get().cloned())
+            }
+        }
+    }
+
+    pub(in crate::scalar::inverted) fn posting_len_with_v2_metadata(
+        &self,
+        token_id: u32,
+        pinned_v2: Option<&LoadedPostingMetadata>,
+    ) -> Option<usize> {
+        let token_id = token_id as usize;
+        match &self.metadata {
+            PostingMetadata::LegacyV1 { offsets, .. } => {
+                let offset = offsets.get(token_id).copied()?;
+                let next_offset = offsets
+                    .get(token_id.checked_add(1)?)
+                    .copied()
+                    .unwrap_or(self.reader.num_rows());
+                next_offset.checked_sub(offset)
+            }
+            PostingMetadata::V2 { .. } => pinned_v2?
+                .lengths
+                .get(token_id)
+                .copied()
+                .map(|length| length as usize),
+        }
+    }
+
+    fn uses_cached_v2_metadata(&self, cache: &WeakLanceCache) -> Option<u64> {
+        if self.use_physical_cache && cache.is_enabled() {
+            self.partition_id
+        } else {
+            None
+        }
     }
 
     /// Reuse immutable posting state with deferred I/O through the current store.
@@ -444,7 +688,7 @@ impl PostingListReader {
         path: String,
         index_cache: Option<&LanceCache>,
     ) -> Result<Self> {
-        let PostingMetadata::V2 { metadata } = &self.metadata else {
+        let PostingMetadata::V2 { local, shared } = &self.metadata else {
             return Err(Error::not_supported(
                 "rebinding legacy FTS posting readers requires a full index load",
             ));
@@ -453,7 +697,8 @@ impl PostingListReader {
             reader: self.reader.with_store(store, path),
             num_rows: self.num_rows,
             metadata: PostingMetadata::V2 {
-                metadata: metadata.clone(),
+                local: local.clone(),
+                shared: shared.clone(),
             },
             has_position: self.has_position,
             has_impacts: self.has_impacts,
@@ -466,6 +711,8 @@ impl PostingListReader {
             _validation_reservation: self._validation_reservation.clone(),
             modern_postings_validated: self.modern_postings_validated.clone(),
             modern_num_docs: self.modern_num_docs,
+            partition_id: self.partition_id,
+            use_physical_cache: self.use_physical_cache,
             index_cache: index_cache
                 .map(WeakLanceCache::from)
                 .unwrap_or_else(|| self.index_cache.clone()),
@@ -551,9 +798,9 @@ impl PostingListReader {
                     .unwrap_or(self.reader.num_rows());
                 next_offset - offsets[token_id]
             }
-            PostingMetadata::V2 { metadata } => {
-                let metadata = metadata
-                    .get()
+            PostingMetadata::V2 { .. } => {
+                let metadata = self
+                    .loaded_v2_metadata()
                     .expect("v2 posting metadata must be bulk-loaded before sync posting_len; call ensure_metadata_loaded first");
                 metadata.lengths[token_id] as usize
             }
@@ -576,8 +823,8 @@ impl PostingListReader {
                     .unwrap_or(self.reader.num_rows());
                 next_offset.checked_sub(offset)
             }
-            PostingMetadata::V2 { metadata } => metadata
-                .get()?
+            PostingMetadata::V2 { .. } => self
+                .loaded_v2_metadata()?
                 .lengths
                 .get(token_id)
                 .copied()
@@ -589,7 +836,7 @@ impl PostingListReader {
     pub(crate) fn posting_lengths_loaded(&self) -> bool {
         match &self.metadata {
             PostingMetadata::LegacyV1 { .. } => true,
-            PostingMetadata::V2 { metadata } => self.is_empty() || metadata.get().is_some(),
+            PostingMetadata::V2 { .. } => self.is_empty() || self.loaded_v2_metadata().is_some(),
         }
     }
 
@@ -608,8 +855,8 @@ impl PostingListReader {
                 .iter()
                 .map(|&token_id| self.posting_len(token_id))
                 .collect()),
-            PostingMetadata::V2 { metadata } => {
-                if let Some(metadata) = metadata.get() {
+            PostingMetadata::V2 { .. } => {
+                if let Some(metadata) = self.loaded_v2_metadata() {
                     return Ok(token_ids
                         .iter()
                         .map(|&token_id| metadata.lengths[token_id as usize] as usize)
@@ -711,8 +958,8 @@ impl PostingListReader {
     ) -> Result<usize> {
         match &self.metadata {
             PostingMetadata::LegacyV1 { .. } => Ok(self.posting_len(token_id)),
-            PostingMetadata::V2 { metadata } => {
-                if let Some(metadata) = metadata.get() {
+            PostingMetadata::V2 { .. } => {
+                if let Some(metadata) = self.loaded_v2_metadata() {
                     return Ok(metadata.lengths[token_id as usize] as usize);
                 }
                 let (_, length) = self.posting_metadata_for_token(token_id, metrics).await?;
@@ -738,8 +985,8 @@ impl PostingListReader {
             PostingMetadata::LegacyV1 { max_scores, .. } => {
                 Ok((max_scores.as_ref().map(|m| m[token_id as usize]), None))
             }
-            PostingMetadata::V2 { metadata } => {
-                if let Some(loaded) = metadata.get() {
+            PostingMetadata::V2 { .. } => {
+                if let Some(loaded) = self.loaded_v2_metadata() {
                     return Ok((
                         Some(loaded.max_scores[token_id as usize]),
                         Some(loaded.lengths[token_id as usize]),
@@ -773,8 +1020,8 @@ impl PostingListReader {
     pub(crate) async fn cached_posting_metadata(&self, token_id: u32) -> Option<(f32, u32)> {
         match &self.metadata {
             PostingMetadata::LegacyV1 { .. } => None,
-            PostingMetadata::V2 { metadata } => {
-                if let Some(loaded) = metadata.get() {
+            PostingMetadata::V2 { .. } => {
+                if let Some(loaded) = self.loaded_v2_metadata() {
                     let idx = token_id as usize;
                     return Some((*loaded.max_scores.get(idx)?, *loaded.lengths.get(idx)?));
                 }
@@ -786,35 +1033,97 @@ impl PostingListReader {
         }
     }
 
+    async fn read_v2_bulk_metadata(&self) -> Result<LoadedPostingMetadata> {
+        let batch = self
+            .reader
+            .get()
+            .await?
+            .read_range(
+                0..self.reader.num_rows(),
+                Some(&[MAX_SCORE_COL, LENGTH_COL]),
+            )
+            .await?;
+        let mut max_scores = batch[MAX_SCORE_COL]
+            .as_primitive::<Float32Type>()
+            .values()
+            .to_vec();
+        let mut lengths = stored_posting_lengths(&batch)?.values().to_vec();
+        max_scores.shrink_to_fit();
+        lengths.shrink_to_fit();
+        Ok(LoadedPostingMetadata {
+            max_scores,
+            lengths,
+        })
+    }
+
+    /// Force the v2 bulk metadata (`max_scores`, `lengths`) into memory and
+    /// return an operation-scoped pinned `Arc` so concurrent cache eviction
+    /// cannot drop it mid-operation. Returns `Ok(None)` for legacy v1 layouts.
+    pub(super) async fn ensure_v2_metadata_pinned(
+        &self,
+    ) -> Result<Option<Arc<LoadedPostingMetadata>>> {
+        let PostingMetadata::V2 { local, shared } = &self.metadata else {
+            return Ok(None);
+        };
+        if let Some(loaded) = self.loaded_v2_metadata() {
+            return Ok(Some(loaded));
+        }
+        if let Some(partition_id) = self.uses_cached_v2_metadata(&self.index_cache) {
+            let loaded = self
+                .index_cache
+                .get_or_insert_with_key(
+                    PartitionPostingMetadataKey { partition_id },
+                    || self.read_v2_bulk_metadata(),
+                )
+                .await?;
+            shared.store(Arc::downgrade(&loaded));
+            return Ok(Some(loaded));
+        }
+        let loaded = local
+            .get_or_try_init(|| async { Ok::<_, Error>(Arc::new(self.read_v2_bulk_metadata().await?)) })
+            .await?;
+        Ok(Some(loaded.clone()))
+    }
+
+    /// Pin-proof warm prewarm verification/recovery for V2 bulk metadata:
+    /// verifies actual presence in `warm_cache`, re-inserting an already-pinned
+    /// `Arc` with zero source I/O if evicted while a query held it, or loading
+    /// via single-flight into `warm_cache` otherwise.
+    pub(super) async fn ensure_v2_metadata_cached_and_pinned(
+        &self,
+        warm_cache: &WeakLanceCache,
+    ) -> Result<Option<Arc<LoadedPostingMetadata>>> {
+        let PostingMetadata::V2 { local, shared } = &self.metadata else {
+            return Ok(None);
+        };
+        if let Some(partition_id) = self.uses_cached_v2_metadata(warm_cache) {
+            let key = PartitionPostingMetadataKey { partition_id };
+            if let Some(actual) = fetch_active_warm_ram_entry(&self.index_cache, &key).await {
+                shared.store(Arc::downgrade(&actual));
+                return Ok(Some(actual));
+            }
+            if let Some(pinned) = self.loaded_v2_metadata() {
+                warm_cache.insert_with_key(&key, pinned.clone()).await;
+                shared.store(Arc::downgrade(&pinned));
+                return Ok(Some(pinned));
+            }
+            let loaded = warm_cache
+                .get_or_insert_with_key(key, || self.read_v2_bulk_metadata())
+                .await?;
+            shared.store(Arc::downgrade(&loaded));
+            return Ok(Some(loaded));
+        }
+        let loaded = local
+            .get_or_try_init(|| async { Ok::<_, Error>(Arc::new(self.read_v2_bulk_metadata().await?)) })
+            .await?;
+        Ok(Some(loaded.clone()))
+    }
+
     /// Force the v2 bulk metadata (`max_scores`, `lengths`) into
     /// memory. Cheap to call repeatedly; no-op for legacy v1 indexes whose
     /// metadata is already populated from schema metadata at `try_new` time.
     pub(crate) async fn ensure_metadata_loaded(&self) -> Result<()> {
-        let PostingMetadata::V2 { metadata } = &self.metadata else {
-            return Ok(());
-        };
-        metadata
-            .get_or_try_init(|| async {
-                let batch = self
-                    .reader
-                    .get()
-                    .await?
-                    .read_range(
-                        0..self.reader.num_rows(),
-                        Some(&[MAX_SCORE_COL, LENGTH_COL]),
-                    )
-                    .await?;
-                let max_scores = batch[MAX_SCORE_COL]
-                    .as_primitive::<Float32Type>()
-                    .values()
-                    .to_vec();
-                let lengths = stored_posting_lengths(&batch)?.values().to_vec();
-                Ok::<LoadedPostingMetadata, Error>(LoadedPostingMetadata {
-                    max_scores,
-                    lengths,
-                })
-            })
-            .await?;
+        let _ = self.ensure_v2_metadata_pinned().await?;
         Ok(())
     }
 
@@ -887,7 +1196,10 @@ impl PostingListReader {
         metrics: &dyn MetricsCollector,
         read_policy: PostingReadPolicy,
     ) -> Result<PostingList> {
-        let mut posting = match self.group_range_for_token(token_id) {
+        let pinned_bounds = self.ensure_grouping_boundaries_restored().await;
+        let mut posting = match self
+            .group_range_for_token_with_bounds(token_id, pinned_bounds.as_deref())
+        {
             // Grouped path (issue #7040): one cache entry covers rows
             // [start, end), so neighbouring rare terms share a single read.
             Some((start, end)) => {
@@ -1177,6 +1489,17 @@ impl PostingListReader {
         ready
     }
 
+    /// Restore evicted byte-group boundaries on demand before selecting a
+    /// posting group range. No-op when boundaries are already resident or were
+    /// never planned for this reader.
+    pub(super) async fn ensure_grouping_boundaries_restored(
+        &self,
+    ) -> Option<Arc<PostingGroupBoundaries>> {
+        self.grouping
+            .ensure_restored(self.len(), &self.index_cache)
+            .await
+    }
+
     /// Map a token id to its cache group's row range `[start, end)`, or `None`
     /// when grouping is not available so the caller falls back to the per-token
     /// path. In v2 the token id is the row offset, so the group range is also
@@ -1185,14 +1508,23 @@ impl PostingListReader {
         self.grouping.range_for_token(token_id, self.len())
     }
 
+    pub(super) fn group_range_for_token_with_bounds(
+        &self,
+        token_id: u32,
+        bounds: Option<&PostingGroupBoundaries>,
+    ) -> Option<(u32, u32)> {
+        self.grouping
+            .range_for_token_with_bounds(token_id, self.len(), bounds)
+    }
+
     /// The columns a posting group of rows `[start, end)` reads: a single
     /// token whose metadata is already loaded skips the metadata columns.
     async fn posting_group_columns(&self, start: u32, end: u32) -> Vec<&'static str> {
         let skip_metadata_cols = if start + 1 == end {
             match &self.metadata {
                 PostingMetadata::LegacyV1 { .. } => true,
-                PostingMetadata::V2 { metadata } => {
-                    metadata.get().is_some()
+                PostingMetadata::V2 { .. } => {
+                    self.loaded_v2_metadata().is_some()
                         || self
                             .index_cache
                             .get_with_key(&PostingMetadataKey { token_id: start })

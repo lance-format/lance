@@ -236,7 +236,7 @@ async fn test_scalar_cache_uses_current_storage(#[case] request_wrappers: bool) 
                 .downcast_ref::<InvertedIndex>()
                 .unwrap()
                 .partition_count(),
-            index: initial.clone(),
+            index: Some(initial.clone()),
         }],
         None,
     )
@@ -250,7 +250,7 @@ async fn test_scalar_cache_uses_current_storage(#[case] request_wrappers: bool) 
         "a new request must serve the prewarmed index without opening partition files"
     );
 
-    let scalar_cache = dataset.index_cache.for_index(&index_meta.uuid, None);
+    let scalar_cache = scalar::scalar_index_cache(&dataset, &index_meta, &None);
     let cached = scalar_cache
         .get_unsized_with_key(&ScalarIndexCacheKey)
         .await
@@ -1244,5 +1244,571 @@ mod concurrent_scoped_prewarm {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("prewarm"), "{error}");
+    }
+
+    #[derive(Debug)]
+    struct UnverifiedCountingWrapper {
+        index_path: String,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl lance_io::storage::BackendWrapper for UnverifiedCountingWrapper {
+        fn wrap(
+            &self,
+            _storage_prefix: &str,
+            original: Arc<dyn lance_io::storage::StorageBackend>,
+        ) -> Arc<dyn lance_io::storage::StorageBackend> {
+            let mut policy = lance_io::utils::testing::ProxyBackendPolicy::new();
+            let index_path = self.index_path.clone();
+            let reads = self.reads.clone();
+            policy.set_before_policy(
+                "count_unverified_reads",
+                Arc::new(move |_, path| {
+                    if path.as_ref().contains(&index_path) {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                }),
+            );
+            Arc::new(lance_io::utils::testing::ProxyBackend::new(
+                original,
+                Arc::new(Mutex::new(policy)),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unverified_fts_dataset_prewarm_strict_and_best_effort_zero_reads() {
+        let dir = TempStrDir::default();
+        let data = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::fill_utf8("alpha beta gamma".to_string()))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(16),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut writer = Dataset::write(data, dir.as_str(), None).await.unwrap();
+        writer
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_idx".into()),
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        writer
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".into()),
+                &ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::BTree),
+                true,
+            )
+            .await
+            .unwrap();
+        let index_meta = writer
+            .load_index_by_name("text_idx")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wrapper = Arc::new(UnverifiedCountingWrapper {
+            index_path: format!("_indices/{}", index_meta.uuid),
+            reads: reads.clone(),
+        });
+        let dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![wrapper],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        assert!(dataset.table_state.storage.physical_store_id().is_none());
+
+        // 1. Strict default `prewarm_index` fails with NotSupported and 0 index reads.
+        reads.store(0, Ordering::Relaxed);
+        let err = dataset.prewarm_index("text_idx").await.unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        // 2. Explicit Strict `FtsPrewarmMode::Strict` fails with NotSupported and 0 index reads.
+        let strict_opts = PrewarmOptions::Fts(
+            FtsPrewarmOptions::default().with_mode(lance_index::FtsPrewarmMode::Strict),
+        );
+        let err = dataset
+            .prewarm_index_with_options("text_idx", strict_opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        // 3. Explicit BestEffort returns partial diagnostics with 0 index reads.
+        let best_effort_opts = PrewarmOptions::Fts(
+            FtsPrewarmOptions::default().with_mode(lance_index::FtsPrewarmMode::BestEffort),
+        );
+        let res = dataset
+            .prewarm_index_with_options("text_idx", best_effort_opts.clone())
+            .await
+            .unwrap();
+        assert!(!res.fully_resident);
+        assert!(
+            res.diagnostics
+                .as_ref()
+                .is_some_and(|d| !d.failing_segments.is_empty())
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        // 4. Non-FTS index with Fts options still returns InvalidInput.
+        let err = dataset
+            .prewarm_index_with_options("id_idx", best_effort_opts)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+
+        // 5. Direct single-handle `InvertedIndex::prewarm()` still succeeds without
+        // publishing to `ScalarIndexCacheKey`.
+        let opened = dataset
+            .open_scalar_index("text", &index_meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        opened.prewarm().await.unwrap();
+        let scalar_cache = scalar::scalar_index_cache(&dataset, &index_meta, &None);
+        assert!(
+            scalar_cache
+                .get_unsized_with_key(&ScalarIndexCacheKey)
+                .await
+                .is_none(),
+            "unverified FTS must never publish to ScalarIndexCacheKey"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unverified_fts_zero_retention_whole_and_subset_opens() {
+        let dir = TempStrDir::default();
+        let data = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::fill_utf8("alpha beta".to_string()))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(16),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut writer = Dataset::write(data, dir.as_str(), None).await.unwrap();
+        writer
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_idx".into()),
+                &InvertedIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let index_meta = writer
+            .load_index_by_name("text_idx")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wrapper = Arc::new(UnverifiedCountingWrapper {
+            index_path: format!("_indices/{}", index_meta.uuid),
+            reads: reads.clone(),
+        });
+        let dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![wrapper],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+
+        // Whole-segment open bypasses `ScalarIndexCacheKey` & `live_index_for_lance_store`.
+        let whole_a = dataset
+            .open_scalar_index("text", &index_meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let whole_b = dataset
+            .open_scalar_index("text", &index_meta.uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(
+            !Arc::ptr_eq(&whole_a, &whole_b),
+            "unverified FTS whole opens must never share a cached live handle"
+        );
+        let inv_a = whole_a.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        let part_ids = inv_a.partition_ids();
+        assert!(!part_ids.is_empty());
+
+        // Partition-subset open also bypasses `ScalarIndexCacheKey` & `live_index_for_lance_store`.
+        let sub_a = scalar::open_inverted_index_partitions(
+            &dataset,
+            "text",
+            &index_meta.uuid,
+            Some(&part_ids[..1]),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let sub_b = scalar::open_inverted_index_partitions(
+            &dataset,
+            "text",
+            &index_meta.uuid,
+            Some(&part_ids[..1]),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !Arc::ptr_eq(&sub_a, &sub_b),
+            "unverified FTS subset opens must never share a cached live handle"
+        );
+
+        let scalar_cache = scalar::scalar_index_cache(&dataset, &index_meta, &None);
+        assert!(
+            scalar_cache
+                .get_unsized_with_key(&ScalarIndexCacheKey)
+                .await
+                .is_none()
+        );
+    }
+
+    #[derive(Debug)]
+    struct FlippingBackend {
+        inner: Arc<dyn StorageBackend>,
+        from_prefix: String,
+        to_prefix: String,
+        flipped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FlippingBackend {
+        fn map_path(&self, location: &Path) -> Path {
+            if !self.flipped.load(Ordering::Relaxed) {
+                return location.clone();
+            }
+            let raw = location.as_ref();
+            if let Some(rest) = raw.strip_prefix(&self.from_prefix) {
+                Path::from(format!("{}{}", self.to_prefix, rest))
+            } else {
+                location.clone()
+            }
+        }
+    }
+
+    #[async_trait]
+    impl StorageBackend for FlippingBackend {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> OSResult<PutResult> {
+            let mapped = self.map_path(location);
+            self.inner.put_opts(&mapped, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> OSResult<Box<dyn MultipartUpload>> {
+            let mapped = self.map_path(location);
+            self.inner.put_multipart_opts(&mapped, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+            let mapped = self.map_path(location);
+            self.inner.get_opts(&mapped, options).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> OSResult<Vec<bytes::Bytes>> {
+            let mapped = self.map_path(location);
+            self.inner.get_ranges(&mapped, ranges).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, OSResult<Path>>,
+        ) -> BoxStream<'static, OSResult<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            let mapped = prefix.map(|p| self.map_path(p));
+            self.inner.list(mapped.as_ref())
+        }
+
+        fn list_with_offset(
+            &self,
+            prefix: Option<&Path>,
+            offset: &Path,
+        ) -> BoxStream<'static, OSResult<ObjectMeta>> {
+            let mapped = prefix.map(|p| self.map_path(p));
+            let mapped_off = self.map_path(offset);
+            self.inner.list_with_offset(mapped.as_ref(), &mapped_off)
+        }
+
+        async fn list_paginated(
+            &self,
+            prefix: Option<&str>,
+            options: PaginatedListOptions,
+        ) -> OSResult<PaginatedListResult> {
+            self.inner.list_paginated(prefix, options).await
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
+            let mapped = prefix.map(|p| self.map_path(p));
+            self.inner.list_with_delimiter(mapped.as_ref()).await
+        }
+
+        async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
+            let mapped_from = self.map_path(from);
+            let mapped_to = self.map_path(to);
+            self.inner
+                .copy_opts(&mapped_from, &mapped_to, options)
+                .await
+        }
+
+        async fn rename_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: lance_io::storage::RenameOptions,
+        ) -> OSResult<()> {
+            let mapped_from = self.map_path(from);
+            let mapped_to = self.map_path(to);
+            self.inner
+                .rename_opts(&mapped_from, &mapped_to, options)
+                .await
+        }
+    }
+
+    #[derive(Debug)]
+    struct FlippingWrapper {
+        from_prefix: String,
+        to_prefix: String,
+        flipped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl BackendWrapper for FlippingWrapper {
+        fn wrap(
+            &self,
+            _store_prefix: &str,
+            original: Arc<dyn StorageBackend>,
+        ) -> Arc<dyn StorageBackend> {
+            Arc::new(FlippingBackend {
+                inner: original,
+                from_prefix: self.from_prefix.clone(),
+                to_prefix: self.to_prefix.clone(),
+                flipped: self.flipped.clone(),
+            })
+        }
+    }
+
+    /// Dynamic/unverified backend flipping from dataset A to dataset B at the
+    /// same URI + index UUID under a shared Session must NEVER return stale A
+    /// results on either whole-segment or partition-subset opens.
+    #[tokio::test]
+    async fn test_unverified_fts_dynamic_backend_flip_whole_and_subset() {
+        let dir_a = TempStrDir::default();
+        let dir_b = TempStrDir::default();
+        let dir_b_tmp = TempStrDir::default();
+
+        // Write dataset A with term "only_a".
+        let data_a = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::fill_utf8("only_a shared".to_string()))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(8),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut ds_a = Dataset::write(data_a, dir_a.as_str(), None).await.unwrap();
+        ds_a.create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_idx".into()),
+            &InvertedIndexParams::default().stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+        let uuid = ds_a
+            .load_index_by_name("text_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .uuid;
+
+        // Copy dataset A to dir_b so both share the exact same relative layout
+        // and index UUID, then overwrite dir_b's FTS index files in place with
+        // a brand-new index containing "only_b" under the SAME UUID.
+        copy_test_data_to_tmp(dir_a.as_str(), dir_b.as_str());
+        let data_b = gen_batch()
+            .col("id", array::step::<Int32Type>())
+            .col("text", array::fill_utf8("only_b shared".to_string()))
+            .into_reader_rows(
+                lance_datagen::RowCount::from(8),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut ds_b_tmp = Dataset::write(data_b, dir_b_tmp.as_str(), None)
+            .await
+            .unwrap();
+        ds_b_tmp
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_idx".into()),
+                &InvertedIndexParams::default().stem(false),
+                true,
+            )
+            .await
+            .unwrap();
+        let uuid_b = ds_b_tmp
+            .load_index_by_name("text_idx")
+            .await
+            .unwrap()
+            .unwrap()
+            .uuid;
+        let dst_idx_dir = std::path::Path::new(dir_b.as_str())
+            .join("_indices")
+            .join(uuid.to_string());
+        std::fs::remove_dir_all(&dst_idx_dir).unwrap();
+        copy_test_data_to_tmp(
+            &std::path::Path::new(dir_b_tmp.as_str())
+                .join("_indices")
+                .join(uuid_b.to_string())
+                .to_string_lossy(),
+            &dst_idx_dir.to_string_lossy(),
+        );
+
+        let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrapper = Arc::new(FlippingWrapper {
+            from_prefix: Path::from_filesystem_path(dir_a.as_str())
+                .unwrap()
+                .as_ref()
+                .to_owned(),
+            to_prefix: Path::from_filesystem_path(dir_b.as_str())
+                .unwrap()
+                .as_ref()
+                .to_owned(),
+            flipped: flipped.clone(),
+        });
+        let session = Arc::new(Session::default());
+
+        let ds = DatasetBuilder::from_uri(dir_a.as_str())
+            .with_session(session.clone())
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![wrapper],
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        assert!(ds.table_state.storage.physical_store_id().is_none());
+
+        // Read A (whole + subset), keep handles alive while flipping to B!
+        let whole_a = ds
+            .open_scalar_index("text", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let inv_a = whole_a.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        let part_ids = inv_a.partition_ids();
+        let sub_a = scalar::open_inverted_index_partitions(
+            &ds,
+            "text",
+            &uuid,
+            Some(&part_ids[..1]),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let (rows_a, _) = sub_a
+            .bm25_search(
+                Arc::new(lance_index::scalar::inverted::query::Tokens::new(
+                    vec!["only_a".into()],
+                    lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+                )),
+                Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
+                lance_index::scalar::inverted::query::Operator::Or,
+                Arc::new(lance_index::prefilter::NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!rows_a.is_empty());
+
+        // Flip backend A -> B while `whole_a` and `sub_a` are STILL ALIVE!
+        flipped.store(true, Ordering::SeqCst);
+
+        let whole_b = ds
+            .open_scalar_index("text", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let inv_b = whole_b.as_any().downcast_ref::<InvertedIndex>().unwrap();
+        let (rows_b_whole, _) = inv_b
+            .bm25_search(
+                Arc::new(lance_index::scalar::inverted::query::Tokens::new(
+                    vec!["only_b".into()],
+                    lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+                )),
+                Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
+                lance_index::scalar::inverted::query::Operator::Or,
+                Arc::new(lance_index::prefilter::NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!rows_b_whole.is_empty(), "whole open after A->B flip must see B");
+        let (rows_a_after_flip, _) = inv_b
+            .bm25_search(
+                Arc::new(lance_index::scalar::inverted::query::Tokens::new(
+                    vec!["only_a".into()],
+                    lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+                )),
+                Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
+                lance_index::scalar::inverted::query::Operator::Or,
+                Arc::new(lance_index::prefilter::NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rows_a_after_flip.is_empty(), "whole open after A->B flip must NOT see stale A");
+
+        let sub_b = scalar::open_inverted_index_partitions(
+            &ds,
+            "text",
+            &uuid,
+            Some(&part_ids[..1]),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let (rows_b_sub, _) = sub_b
+            .bm25_search(
+                Arc::new(lance_index::scalar::inverted::query::Tokens::new(
+                    vec!["only_b".into()],
+                    lance_index::scalar::inverted::document_tokenizer::DocType::Text,
+                )),
+                Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
+                lance_index::scalar::inverted::query::Operator::Or,
+                Arc::new(lance_index::prefilter::NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!rows_b_sub.is_empty(), "subset open after A->B flip must see B");
+        drop((whole_a, sub_a));
     }
 }
