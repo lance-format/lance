@@ -813,9 +813,9 @@ impl RecordBatchExt for RecordBatch {
     }
 
     fn with_metadata(&self, metadata: HashMap<String, String>) -> Result<RecordBatch> {
-        let mut schema = self.schema_ref().as_ref().clone();
-        schema.metadata = metadata;
-        Self::try_new(schema.into(), self.columns().into())
+        let mut batch = self.clone();
+        *batch.schema_metadata_mut() = metadata;
+        Ok(batch)
     }
 
     fn take(&self, indices: &UInt32Array) -> Result<Self> {
@@ -3557,6 +3557,21 @@ mod tests {
             )
             .unwrap()
         )
+    }
+
+    #[test]
+    fn test_metadata_after_empty_projection() {
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2]))
+            .unwrap()
+            .project(&[])
+            .unwrap();
+        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+        let updated = batch.with_metadata(metadata.clone()).unwrap();
+
+        assert_eq!(updated.num_rows(), 2);
+        assert_eq!(updated.num_columns(), 0);
+        assert_eq!(updated.metadata(), &metadata);
+        assert!(batch.metadata().is_empty());
     }
 
     #[test]
