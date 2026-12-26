@@ -3788,3 +3788,146 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
     assert len(stored_sys_vals) == 4 and all(
         v is not None and v % 20 == 10 for v in stored_sys_vals
     )
+
+    actual_rowoffset = pa.Table.from_batches(
+        maybe_sample(
+            lower_ds, 4, ["_rowoffset"], batch_size=2, filt="_ROWOFFSET IS NOT NULL"
+        )
+    )
+    rowoffset_vals = actual_rowoffset["_rowoffset"].to_pylist()
+    assert len(rowoffset_vals) == 4 and all(v is not None for v in rowoffset_vals)
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                lower_ds,
+                4,
+                ["_rowoffset"],
+                batch_size=2,
+                filt="`_ROWOFFSET` IS NOT NULL",
+            )
+        )
+
+    rowoffset_collide_dir = tmp_path / "ds_rowoffset_collide"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "_Rowoffset": [None if i % 2 == 0 else i * 10 for i in range(40)],
+            }
+        ),
+        rowoffset_collide_dir,
+    )
+    rowoffset_collide_view = lance.dataset(
+        rowoffset_collide_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                rowoffset_collide_view,
+                4,
+                ["_Rowoffset"],
+                batch_size=2,
+                filt="_rowoffset IS NOT NULL",
+            )
+        )
+    for bad_ro_filt in ("_Rowoffset IS NOT NULL", "_ROWOFFSET IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    rowoffset_collide_view,
+                    4,
+                    ["_rowoffset"],
+                    batch_size=2,
+                    filt=bad_ro_filt,
+                )
+            )
+    actual_stored_ro = pa.Table.from_batches(
+        maybe_sample(
+            rowoffset_collide_view,
+            4,
+            ["_Rowoffset"],
+            batch_size=2,
+            filt="_ROWOFFSET IS NOT NULL",
+        )
+    )
+    stored_ro_vals = actual_stored_ro["_Rowoffset"].to_pylist()
+    assert len(stored_ro_vals) == 4 and all(
+        v is not None and v % 20 == 10 for v in stored_ro_vals
+    )
+
+    search_dir = tmp_path / "ds_search"
+    vecs = pa.array(
+        [[float(i), 0.0] for i in range(10)], type=pa.list_(pa.float32(), 2)
+    )
+    search_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "v": vecs,
+                "txt": [f"hello world {i}" for i in range(10)],
+            }
+        ),
+        search_dir,
+    )
+    search_ds.create_scalar_index("txt", index_type="INVERTED")
+    v_nn = lance.dataset(
+        search_dir,
+        default_scan_options={"nearest": {"column": "v", "q": [0.0, 0.0], "k": 5}},
+    )
+    actual_dist = pa.Table.from_batches(
+        maybe_sample(v_nn, 2, ["_distance"], batch_size=2, filt="_DISTANCE IS NOT NULL")
+    )
+    assert len(actual_dist["_distance"].to_pylist()) == 2
+    v_bnn = lance.dataset(
+        search_dir,
+        default_scan_options={
+            "nearest": {"column": "v", "q": [[0.0, 0.0], [1.0, 0.0]], "k": 3}
+        },
+    )
+    actual_qi = pa.Table.from_batches(
+        maybe_sample(
+            v_bnn, 2, ["query_index"], batch_size=2, filt="QUERY_INDEX IS NOT NULL"
+        )
+    )
+    assert len(actual_qi["query_index"].to_pylist()) == 2
+    v_fts = lance.dataset(search_dir, default_scan_options={"full_text_query": "hello"})
+    actual_score = pa.Table.from_batches(
+        maybe_sample(v_fts, 2, ["_score"], batch_size=2, filt="_SCORE IS NOT NULL")
+    )
+    assert len(actual_score["_score"].to_pylist()) == 2
+
+    dist_collide_dir = tmp_path / "ds_dist_collide"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "v": vecs,
+                "_DISTANCE": [None if i % 2 == 0 else float(i) for i in range(10)],
+            }
+        ),
+        dist_collide_dir,
+    )
+    v_dist_collide = lance.dataset(
+        dist_collide_dir,
+        default_scan_options={"nearest": {"column": "v", "q": [0.0, 0.0], "k": 5}},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                v_dist_collide,
+                2,
+                ["_distance"],
+                batch_size=2,
+                filt="_DISTANCE IS NOT NULL",
+            )
+        )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                v_dist_collide,
+                2,
+                ["_DISTANCE"],
+                batch_size=2,
+                filt="_distance IS NOT NULL",
+            )
+        )

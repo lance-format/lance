@@ -201,6 +201,7 @@ _SYSTEM_COLUMNS = (
     "_rowaddr",
     "_row_last_updated_at_version",
     "_row_created_at_version",
+    "_rowoffset",
 )
 
 
@@ -253,9 +254,38 @@ def _matches_partial_not_null_filter(
     )
     if schema is None:
         return False
+    defaults = getattr(dataset, "_default_scan_options", None) or {}
+    extra = list(_SYSTEM_COLUMNS)
+    if (
+        defaults.get("nearest") is not None
+        or defaults.get("minhash_search") is not None
+    ):
+        extra.append("_distance")
+        if (
+            defaults.get("nearest") is not None
+            and pref_name.encode("utf-8").lower() == b"query_index"
+            and "query_index" not in schema.names
+            and type(dataset) is lance.LanceDataset
+            and "scanner" not in vars(dataset)
+        ):
+            try:
+                projected = (
+                    _without_saved_columns(dataset, [])
+                    .scanner(columns=[])
+                    .projected_schema.names
+                )
+            except Exception:
+                projected = ()
+            if "query_index" in projected:
+                extra.append("query_index")
+    if (
+        defaults.get("full_text_query") is not None
+        or defaults.get("full_text_search") is not None
+    ):
+        extra.extend(("_score", "_doc_index"))
     names = [
         *schema.names,
-        *(col for col in _SYSTEM_COLUMNS if col not in schema.names),
+        *(col for col in extra if col not in schema.names),
     ]
     resolved_col = (
         _resolve_root_name(col_name, names)
