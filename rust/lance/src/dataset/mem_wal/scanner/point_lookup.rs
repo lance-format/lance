@@ -28,6 +28,7 @@ use lance_arrow::RecordBatchExt;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 use lance_core::{Result, is_system_column};
 use lance_datafusion::exec::OneShotExec;
+use lance_datafusion::expr::safe_coerce_scalar;
 use tracing::instrument;
 
 use crate::dataset::blob::prepared_blob_batch_to_descriptors;
@@ -39,7 +40,8 @@ use super::block_list::sstable_io_parallelism_cap;
 use super::collector::{InMemoryMemTableRef, LsmDataSourceCollector};
 use super::data_source::LsmDataSource;
 use super::exec::{
-    BloomFilterGuardExec, CoalesceFirstExec, SsTablePointLookupExec, compute_pk_hash_from_scalars,
+    BloomFilterGuardExec, CoalesceFirstExec, PkBloomHashes, SsTablePointLookupExec,
+    is_supported_pk_type,
 };
 use super::generation_read::{GenerationRead, memtable_matches_table};
 use super::projection::{
@@ -284,6 +286,46 @@ impl LsmPointLookupPlanner {
         }
     }
 
+    /// Compute the primary-key bloom filter hash after coercing `pk_values` to
+    /// the PK column types declared in `self.base_schema`.
+    ///
+    /// Returns `None` if any PK column cannot be resolved, has a type outside
+    /// [`is_supported_pk_type`], or any literal cannot be losslessly coerced to
+    /// its column type (for example `Float64(2.0)`, `Float64(1.9)`, or
+    /// `Int64(i64::MAX)` against an `Int32` PK, or `LargeBinary` against a
+    /// `Binary` PK). Callers treat `None` as fail-open (skip the bloom filter
+    /// guard) so DataFusion evaluates exact equality coercion semantics.
+    fn bloom_hash_for_pk(&self, pk_values: &[ScalarValue]) -> Option<PkBloomHashes> {
+        if pk_values.len() != self.pk_columns.len() {
+            return None;
+        }
+        let mut exact_match = true;
+        for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
+            let field = self.base_schema.field_with_name(col_name).ok()?;
+            if !is_supported_pk_type(field.data_type()) {
+                return None;
+            }
+            if &value.data_type() != field.data_type() {
+                exact_match = false;
+            }
+        }
+        if exact_match {
+            return Some(PkBloomHashes::from_coerced(pk_values));
+        }
+
+        let mut coerced = Vec::with_capacity(pk_values.len());
+        for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
+            let field = self.base_schema.field_with_name(col_name).ok()?;
+            let scalar = if &value.data_type() == field.data_type() {
+                value.clone()
+            } else {
+                safe_coerce_scalar(value, field.data_type())?
+            };
+            coerced.push(scalar);
+        }
+        Some(PkBloomHashes::from_coerced(&coerced))
+    }
+
     /// Build the coalesced point-lookup plan: each source scanned newest-first,
     /// unioned under `CoalesceFirstExec`, output in the *carry* schema (canonical
     /// output + the `_tombstone` marker). `None` when there are no sources at
@@ -304,7 +346,7 @@ impl LsmPointLookupPlanner {
             )));
         }
 
-        let pk_hash = compute_pk_hash_from_scalars(pk_values);
+        let pk_hashes = self.bloom_hash_for_pk(pk_values);
         let filter_expr = self.build_pk_filter_expr(pk_values)?;
         let sources = self.collector.collect_uncompacted().await?;
 
@@ -365,11 +407,13 @@ impl LsmPointLookupPlanner {
                 let limited: Arc<dyn ExecutionPlan> =
                     Arc::new(GlobalLimitExec::new(scan, 0, Some(1)));
 
-                if let Some(bf) = self.bloom_filters.get(&generation) {
+                if let (Some(pk_hashes), Some(bf)) =
+                    (pk_hashes, self.bloom_filters.get(&generation))
+                {
                     Arc::new(BloomFilterGuardExec::new(
                         limited,
                         bf.clone(),
-                        pk_hash,
+                        pk_hashes.for_filter(bf),
                         generation,
                     ))
                 } else {
@@ -793,11 +837,11 @@ impl LsmPointLookupPlanner {
 
         let mut out = Vec::new();
         for chunk in keys.chunks(ON_DISK_LOOKUP_CHUNK_KEYS) {
-            let mut pending: HashMap<ScalarValue, u64> = chunk
+            let mut pending: HashMap<ScalarValue, Option<PkBloomHashes>> = chunk
                 .iter()
                 .map(|k| {
-                    let hash = compute_pk_hash_from_scalars(std::slice::from_ref(k));
-                    (k.clone(), hash)
+                    let hashes = self.bloom_hash_for_pk(std::slice::from_ref(k));
+                    (k.clone(), hashes)
                 })
                 .collect();
             let mut cursor = 0usize;
@@ -1399,7 +1443,7 @@ async fn execute_wave_arm(
 async fn reconcile_wave_arm(
     (batches, leftover): WaveArmOutput,
     pk: &str,
-    pending: &mut HashMap<ScalarValue, u64>,
+    pending: &mut HashMap<ScalarValue, Option<PkBloomHashes>>,
     out: &mut Vec<RecordBatch>,
 ) -> Result<()> {
     for batch in batches {
@@ -1427,7 +1471,7 @@ async fn reconcile_wave_arm(
 /// once every pending key is covered so overlapping misses never re-probe the
 /// remaining suffix quadratically.
 fn select_disjoint_wave(
-    pending: &HashMap<ScalarValue, u64>,
+    pending: &HashMap<ScalarValue, Option<PkBloomHashes>>,
     start_idx: usize,
     blooms: &[Option<&Arc<Sbbf>>],
 ) -> (Vec<(usize, Vec<ScalarValue>)>, usize) {
@@ -1444,8 +1488,8 @@ fn select_disjoint_wave(
         };
         let mut candidate_keys = Vec::new();
         let mut overlaps = false;
-        for (key, &key_hash) in pending {
-            if !bf.check_hash(key_hash) {
+        for (key, &key_hashes) in pending {
+            if !key_hashes.is_none_or(|h| h.might_contain(bf)) {
                 continue;
             }
             if covered.contains(key) {
@@ -1683,6 +1727,7 @@ fn probe_memtable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::mem_wal::scanner::exec::compute_pk_hash_from_scalars;
     use arrow_array::cast::AsArray;
     use arrow_array::{
         ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray,
@@ -4746,10 +4791,10 @@ mod tests {
 
     #[test]
     fn test_select_disjoint_wave_stops_at_unbloomed_and_overlap() {
-        let pending: HashMap<ScalarValue, u64> = (0..4)
+        let pending: HashMap<ScalarValue, Option<PkBloomHashes>> = (0..4)
             .map(|i| {
                 let k = ScalarValue::Int32(Some(i));
-                let h = compute_pk_hash_from_scalars(std::slice::from_ref(&k));
+                let h = Some(PkBloomHashes::from_coerced(std::slice::from_ref(&k)));
                 (k, h)
             })
             .collect();

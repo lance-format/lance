@@ -25,6 +25,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 use super::index::IndexStore;
+use super::scanner::exec::compute_pk_hash;
 use super::util::{WatchableOnceCell, WatchableOnceCellReader};
 use super::wal::WalFlushFailure;
 use super::wal::WalFlushResult;
@@ -686,36 +687,37 @@ impl MemTable {
 
     /// Update the bloom filter with primary keys from a batch.
     fn update_bloom_filter(&mut self, batch: &RecordBatch) -> Result<()> {
-        let bloom = &mut self.pk_bloom_filter;
+        if self.pk_field_ids.is_empty() {
+            return Ok(());
+        }
 
-        // Get primary key columns
-        let pk_columns: Vec<_> = self
+        // Resolve primary key column indices in composite-key order.
+        let pk_indices: Vec<usize> = self
             .pk_field_ids
             .iter()
             .filter_map(|&field_id| {
-                // Find column by field ID
                 self.lance_schema
                     .fields
                     .iter()
                     .position(|f| f.id == field_id)
-                    .and_then(|idx| batch.column(idx).clone().into())
+                    .filter(|&idx| idx < batch.num_columns())
             })
             .collect();
 
-        if pk_columns.len() != self.pk_field_ids.len() {
+        if pk_indices.len() != self.pk_field_ids.len() {
             return Err(Error::invalid_input("Batch is missing primary key columns"));
         }
 
-        // Insert each row's primary key hash
+        let bloom = &mut self.pk_bloom_filter;
         for row_idx in 0..batch.num_rows() {
-            let hash = compute_row_hash(&pk_columns, row_idx);
+            let hash = compute_pk_hash(batch, &pk_indices, row_idx);
             bloom.insert_hash(hash);
         }
 
         // Per column, not per row: the loop above is what costs something here.
-        self.pk_bytes += pk_columns
+        self.pk_bytes += pk_indices
             .iter()
-            .map(|column| batch_store::StoredBatch::estimate_array_size(&column.to_data()))
+            .map(|&idx| batch_store::StoredBatch::estimate_array_size(&batch.column(idx).to_data()))
             .sum::<usize>();
 
         Ok(())
@@ -827,6 +829,9 @@ impl MemTable {
     ///
     /// Uses bloom filter for fast negative lookups.
     /// Returns true if the key might exist, false if definitely not present.
+    ///
+    /// `pk_hash` must be computed with `compute_pk_hash` or
+    /// `compute_pk_hash_from_scalars` using schema-typed primary key values.
     pub fn might_contain_pk(&self, pk_hash: u64) -> bool {
         self.pk_bloom_filter.check_hash(pk_hash)
     }
@@ -960,35 +965,6 @@ impl MemTable {
     pub fn batch_store(&self) -> Arc<BatchStore> {
         self.batch_store.clone()
     }
-}
-
-/// Compute a hash for a row's primary key values.
-fn compute_row_hash(columns: &[Arc<dyn Array>], row_idx: usize) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-
-    for col in columns {
-        // Hash the scalar value at this row
-        let is_null = col.is_null(row_idx);
-        is_null.hash(&mut hasher);
-
-        if !is_null {
-            // Hash based on data type
-            if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int32Array>() {
-                arr.value(row_idx).hash(&mut hasher);
-            } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::Int64Array>() {
-                arr.value(row_idx).hash(&mut hasher);
-            } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::StringArray>() {
-                arr.value(row_idx).hash(&mut hasher);
-            } else if let Some(arr) = col.as_any().downcast_ref::<arrow_array::BinaryArray>() {
-                arr.value(row_idx).hash(&mut hasher);
-            }
-            // Add more types as needed
-        }
-    }
-
-    hasher.finish()
 }
 
 #[cfg(test)]
@@ -1271,5 +1247,221 @@ mod tests {
 
         // Now full
         assert!(memtable.should_flush(1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn test_memtable_bloom_filter_supports_all_13_pk_types() {
+        use super::super::scanner::exec::compute_pk_hash_from_scalars;
+        use arrow_array::{
+            ArrayRef, BinaryArray, BooleanArray, Int8Array, Int16Array, Int64Array,
+            LargeBinaryArray, LargeStringArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+        };
+        use datafusion::common::ScalarValue;
+
+        type PkCase = (
+            &'static str,
+            DataType,
+            ArrayRef,
+            ScalarValue,
+            ScalarValue,
+            Vec<ScalarValue>,
+        );
+        let cases: Vec<PkCase> = vec![
+            (
+                "int8",
+                DataType::Int8,
+                Arc::new(Int8Array::from(vec![1_i8, 2_i8])),
+                ScalarValue::Int8(Some(1)),
+                ScalarValue::Int8(Some(2)),
+                (10_i8..30).map(|v| ScalarValue::Int8(Some(v))).collect(),
+            ),
+            (
+                "int16",
+                DataType::Int16,
+                Arc::new(Int16Array::from(vec![100_i16, 200_i16])),
+                ScalarValue::Int16(Some(100)),
+                ScalarValue::Int16(Some(200)),
+                (1000_i16..1020)
+                    .map(|v| ScalarValue::Int16(Some(v)))
+                    .collect(),
+            ),
+            (
+                "int32",
+                DataType::Int32,
+                Arc::new(Int32Array::from(vec![10_i32, 20_i32])),
+                ScalarValue::Int32(Some(10)),
+                ScalarValue::Int32(Some(20)),
+                (1000_i32..1020)
+                    .map(|v| ScalarValue::Int32(Some(v)))
+                    .collect(),
+            ),
+            (
+                "int64",
+                DataType::Int64,
+                Arc::new(Int64Array::from(vec![10_i64, 20_i64])),
+                ScalarValue::Int64(Some(10)),
+                ScalarValue::Int64(Some(20)),
+                (1000_i64..1020)
+                    .map(|v| ScalarValue::Int64(Some(v)))
+                    .collect(),
+            ),
+            (
+                "uint8",
+                DataType::UInt8,
+                Arc::new(UInt8Array::from(vec![1_u8, 2_u8])),
+                ScalarValue::UInt8(Some(1)),
+                ScalarValue::UInt8(Some(2)),
+                (10_u8..30).map(|v| ScalarValue::UInt8(Some(v))).collect(),
+            ),
+            (
+                "uint16",
+                DataType::UInt16,
+                Arc::new(UInt16Array::from(vec![100_u16, 200_u16])),
+                ScalarValue::UInt16(Some(100)),
+                ScalarValue::UInt16(Some(200)),
+                (1000_u16..1020)
+                    .map(|v| ScalarValue::UInt16(Some(v)))
+                    .collect(),
+            ),
+            (
+                "uint32",
+                DataType::UInt32,
+                Arc::new(UInt32Array::from(vec![100_u32, 200_u32])),
+                ScalarValue::UInt32(Some(100)),
+                ScalarValue::UInt32(Some(200)),
+                (1000_u32..1020)
+                    .map(|v| ScalarValue::UInt32(Some(v)))
+                    .collect(),
+            ),
+            (
+                "uint64",
+                DataType::UInt64,
+                Arc::new(UInt64Array::from(vec![100_u64, 200_u64])),
+                ScalarValue::UInt64(Some(100)),
+                ScalarValue::UInt64(Some(200)),
+                (1000_u64..1020)
+                    .map(|v| ScalarValue::UInt64(Some(v)))
+                    .collect(),
+            ),
+            (
+                "boolean",
+                DataType::Boolean,
+                Arc::new(BooleanArray::from(vec![false, true])),
+                ScalarValue::Boolean(Some(false)),
+                ScalarValue::Boolean(Some(true)),
+                vec![],
+            ),
+            (
+                "utf8",
+                DataType::Utf8,
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+                ScalarValue::Utf8(Some("alpha".to_string())),
+                ScalarValue::Utf8(Some("beta".to_string())),
+                (0..20)
+                    .map(|i| ScalarValue::Utf8(Some(format!("absent_{i}"))))
+                    .collect(),
+            ),
+            (
+                "large_utf8",
+                DataType::LargeUtf8,
+                Arc::new(LargeStringArray::from(vec!["alpha", "beta"])),
+                ScalarValue::LargeUtf8(Some("alpha".to_string())),
+                ScalarValue::LargeUtf8(Some("beta".to_string())),
+                (0..20)
+                    .map(|i| ScalarValue::LargeUtf8(Some(format!("absent_{i}"))))
+                    .collect(),
+            ),
+            (
+                "binary",
+                DataType::Binary,
+                Arc::new(BinaryArray::from_vec(vec![
+                    b"alpha".as_slice(),
+                    b"beta".as_slice(),
+                ])),
+                ScalarValue::Binary(Some(b"alpha".to_vec())),
+                ScalarValue::Binary(Some(b"beta".to_vec())),
+                (0..20)
+                    .map(|i| ScalarValue::Binary(Some(format!("absent_{i}").into_bytes())))
+                    .collect(),
+            ),
+            (
+                "large_binary",
+                DataType::LargeBinary,
+                Arc::new(LargeBinaryArray::from_vec(vec![
+                    b"alpha".as_slice(),
+                    b"beta".as_slice(),
+                ])),
+                ScalarValue::LargeBinary(Some(b"alpha".to_vec())),
+                ScalarValue::LargeBinary(Some(b"beta".to_vec())),
+                (0..20)
+                    .map(|i| ScalarValue::LargeBinary(Some(format!("absent_{i}").into_bytes())))
+                    .collect(),
+            ),
+        ];
+
+        for (label, dt, pk_col, key_a, key_b, absent_keys) in cases {
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("pk", dt, false),
+                Field::new("val", DataType::Int32, true),
+            ]));
+            let mut memtable = MemTable::new(schema.clone(), 1, vec![0]).unwrap();
+            let batch =
+                RecordBatch::try_new(schema, vec![pk_col, Arc::new(Int32Array::from(vec![1, 2]))])
+                    .unwrap();
+            memtable.insert(batch).await.unwrap();
+
+            assert!(
+                memtable.might_contain_pk(compute_pk_hash_from_scalars(&[key_a])),
+                "bloom filter missed inserted key_a for PK type {label}"
+            );
+            assert!(
+                memtable.might_contain_pk(compute_pk_hash_from_scalars(&[key_b])),
+                "bloom filter missed inserted key_b for PK type {label}"
+            );
+            if !absent_keys.is_empty() {
+                assert!(
+                    absent_keys.iter().any(|k| !memtable
+                        .might_contain_pk(compute_pk_hash_from_scalars(std::slice::from_ref(k)))),
+                    "bloom filter returned true for all 20 absent keys for PK type {label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_memtable_bloom_filter_composite_key_with_non_legacy_types_and_nulls() {
+        use super::super::scanner::exec::compute_pk_hash_from_scalars;
+        use arrow_array::{LargeStringArray, UInt16Array};
+        use datafusion::common::ScalarValue;
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("a", DataType::UInt16, false),
+            Field::new("b", DataType::LargeUtf8, true),
+            Field::new("val", DataType::Int32, true),
+        ]));
+        let mut memtable = MemTable::new(schema.clone(), 1, vec![0, 1]).unwrap();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(UInt16Array::from(vec![1_u16, 2_u16])),
+                Arc::new(LargeStringArray::from(vec![Some("alpha"), None])),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        memtable.insert(batch).await.unwrap();
+
+        assert!(memtable.might_contain_pk(compute_pk_hash_from_scalars(&[
+            ScalarValue::UInt16(Some(1)),
+            ScalarValue::LargeUtf8(Some("alpha".to_string())),
+        ])));
+        assert!(memtable.might_contain_pk(compute_pk_hash_from_scalars(&[
+            ScalarValue::UInt16(Some(2)),
+            ScalarValue::Null,
+        ])));
+        assert!(memtable.might_contain_pk(compute_pk_hash_from_scalars(&[
+            ScalarValue::UInt16(Some(2)),
+            ScalarValue::LargeUtf8(None),
+        ])));
     }
 }
