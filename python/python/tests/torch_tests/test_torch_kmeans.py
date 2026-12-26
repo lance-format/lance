@@ -22,6 +22,7 @@ from lance.vector import (  # noqa: E402
     one_pass_assign_ivf_pq_on_accelerator,
     one_pass_train_ivf_pq_on_accelerator,
     train_ivf_centroids_on_accelerator,
+    train_pq_codebook_on_accelerator,
 )
 
 
@@ -659,6 +660,125 @@ def test_ivf_pq_assignment_skips_batch_without_finite_rows(tmp_path: Path, value
     )
     row_ids = lance.dataset(uri).to_table()["row_id"].to_pylist()
     assert sorted(row_ids) == [*range(8), *range(16, 24)]
+
+
+@pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
+def test_accelerated_ivf_pq_with_four_bits(tmp_path: Path, metric):
+    from lance._dataset.index import VectorIndexReader
+
+    values = np.random.default_rng(0).standard_normal((600, 8)).astype(np.float32)
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 8)
+    ds = lance.write_dataset(pa.table({"vector": vectors}), tmp_path / "source")
+    options = dict(metric=metric, num_partitions=2, num_sub_vectors=4, num_bits=4)
+
+    accelerator = torch.device("cpu")
+    ivf_centroids, ivf, pq_codebook, pq = one_pass_train_ivf_pq_on_accelerator(
+        ds, "vector", 2, metric, accelerator, num_sub_vectors=4, num_bits=4
+    )
+    assert pq_codebook.shape == (4, 16, 2)
+    uri, _ = one_pass_assign_ivf_pq_on_accelerator(
+        ds, "vector", metric, accelerator, ivf, pq, num_bits=4
+    )
+    codes = lance.dataset(uri).to_table().sort_by("row_id")["__pq_code"].to_pylist()
+    assert len(codes) == 600
+
+    # The CPU build gives the same codes for the same centroids and codebook.
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        name="pq",
+        ivf_centroids=ivf_centroids,
+        pq_codebook=pq_codebook,
+        **options,
+    )
+    reader = VectorIndexReader(ds, "pq")
+    for partition in range(2):
+        row_ids, stored = reader.read_partition(partition, with_vector=True).columns
+        # The index stores the first byte of all rows, then the second one.
+        stored = np.array(stored.to_pylist()).reshape(2, -1).T
+        assert stored.tolist() == [codes[row_id] for row_id in row_ids.to_pylist()]
+
+    ds = ds.create_index(
+        "vector", "IVF_PQ", name="pq", replace=True, accelerator=accelerator, **options
+    )
+    assert len(ds.describe_indices()) == 1
+    validate_vector_index(ds, "vector", refine_factor=20, sample_size=16)
+
+
+def test_accelerated_ivf_pq_checks_options_before_training(tmp_path: Path, monkeypatch):
+    train_ivf = Mock(side_effect=AssertionError("training must not run"))
+    monkeypatch.setattr("lance.vector.train_ivf_centroids_on_accelerator", train_ivf)
+    vectors = pa.array([[0.0] * 6] * 300, pa.list_(pa.float32(), 6))
+    ds = lance.write_dataset(pa.table({"vector": vectors}), tmp_path / "source")
+    options = dict(num_partitions=1, accelerator=torch.device("cpu"))
+    with pytest.raises(ValueError, match="num_bits must be 4 or 8, got 5"):
+        ds.create_index("vector", "IVF_PQ", num_sub_vectors=2, num_bits=5, **options)
+    with pytest.raises(ValueError, match="num_sub_vectors must be divisible by 2"):
+        ds.create_index("vector", "IVF_PQ", num_sub_vectors=3, num_bits=4, **options)
+    for option in ("sample_rate", "max_iters"):
+        with pytest.raises(ValueError, match=f"must be positive, got .*{option}=0"):
+            ds.create_index(
+                "vector", "IVF_PQ", num_sub_vectors=2, **{option: 0}, **options
+            )
+
+
+def test_accelerated_ivf_pq_uses_training_options(tmp_path: Path, monkeypatch):
+    train_ivf = Mock(wraps=lance.vector.train_ivf_centroids_on_accelerator)
+    monkeypatch.setattr("lance.vector.train_ivf_centroids_on_accelerator", train_ivf)
+    train_pq = Mock(wraps=lance.vector.train_pq_codebook_on_accelerator)
+    monkeypatch.setattr("lance.vector.train_pq_codebook_on_accelerator", train_pq)
+    values = pa.array(np.random.default_rng(0).standard_normal(4000), pa.float32())
+    table = pa.table({"vector": pa.FixedSizeListArray.from_arrays(values, 4)})
+    options = dict(num_partitions=2, num_sub_vectors=2, accelerator=torch.device("cpu"))
+    # The size of the training sample does not fit in a uint8.
+    options.update(num_bits=np.uint8(4), sample_rate=np.uint8(20), max_iters=3)
+
+    # Neither an empty dataset nor train=False has anything to train.
+    empty = lance.write_dataset(table.slice(0, 0), tmp_path / "empty")
+    ds = lance.write_dataset(table, tmp_path / "source")
+    for dataset in (empty, ds):
+        dataset.create_index("vector", "IVF_PQ", train=False, **options)
+        assert [index.name for index in dataset.describe_indices()] == ["vector_idx"]
+    train_ivf.assert_not_called()
+
+    ds.create_index("vector", "IVF_PQ", replace=True, **options)
+    for train in (train_ivf, train_pq):
+        assert train.call_args.kwargs["sample_rate"] == 20
+        assert train.call_args.kwargs["max_iters"] == 3
+    residuals = train_pq.call_args.args[0]
+    assert lance.dataset(residuals).count_rows() == 16 * 20
+
+    loader = Mock(wraps=lance.torch.data.LanceDataset)
+    monkeypatch.setattr("lance.torch.data.LanceDataset", loader)
+    _, trained = train_pq_codebook_on_accelerator(
+        residuals,
+        "l2",
+        "cpu",
+        2,
+        num_bits=np.uint8(4),
+        sample_rate=np.uint8(20),
+        max_iters=3,
+    )
+    assert loader.call_args.kwargs["samples"] == 16 * 20
+    assert [kmeans.max_iters for kmeans in trained] == [3, 3]
+
+
+def test_accelerated_ivf_pq_accepts_narrow_integers(tmp_path: Path):
+    """The number of centroids and of bits in a code do not fit in a uint8."""
+    values = pa.array(np.random.default_rng(0).standard_normal(512 * 32), pa.float32())
+    table = pa.table({"vector": pa.FixedSizeListArray.from_arrays(values, 32)})
+    ds = lance.write_dataset(table, tmp_path)
+    options = dict(num_bits=np.uint8(8), sample_rate=np.uint8(2), max_iters=np.uint8(2))
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=1,
+        num_sub_vectors=32,
+        accelerator=torch.device("cpu"),
+        **options,
+    )
+    pq = ds.stats.index_stats("vector_idx")["indices"][0]["sub_index"]
+    assert (pq["nbits"], pq["num_sub_vectors"]) == (8, 32)
 
 
 @pytest.mark.gpu
