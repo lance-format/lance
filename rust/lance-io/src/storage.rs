@@ -236,9 +236,7 @@ const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
 pub const DIRECT_IO_MIN_IOP_SIZE: u64 = 64 * 1024 * 1024;
 
 pub static DEFAULT_MAX_IOP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_MAX_IOP_SIZE")
-        .map(|val| val.parse().unwrap())
-        .unwrap_or(16 * 1024 * 1024)
+    lance_core::utils::parse::parse_env_int_or("LANCE_MAX_IOP_SIZE", 16 * 1024 * 1024, 0)
 });
 
 pub const DEFAULT_DOWNLOAD_RETRY_COUNT: usize = 3;
