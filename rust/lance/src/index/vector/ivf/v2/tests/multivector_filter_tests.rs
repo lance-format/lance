@@ -284,26 +284,30 @@ async fn test_multivector_xtr_many_query_vectors_in_a_small_spilling_pool() {
     let expected = scanner().await.try_into_batch().await.unwrap();
     assert_eq!(expected.num_rows(), 5);
 
-    let plan = scanner().await.create_plan().await.unwrap();
-    let options = LanceExecutionOptions {
-        use_spilling: true,
-        mem_pool_size: Some(64 * 1024 * 1024),
-        ..Default::default()
-    };
-    let batches = execute_plan(plan, options)
-        .unwrap()
-        .try_collect::<Vec<_>>()
-        .await
-        .unwrap();
-    let actual = arrow::compute::concat_batches(&expected.schema(), &batches).unwrap();
-    assert_eq!(
-        actual.column_by_name("id").unwrap().to_data(),
-        expected.column_by_name("id").unwrap().to_data()
-    );
-    assert_eq!(
-        actual.column_by_name(DIST_COL).unwrap().to_data(),
-        expected.column_by_name(DIST_COL).unwrap().to_data()
-    );
+    // Repeated, because how many query vectors hold memory at the same time
+    // depends on when their partitions arrive.
+    for _ in 0..10 {
+        let plan = scanner().await.create_plan().await.unwrap();
+        let options = LanceExecutionOptions {
+            use_spilling: true,
+            mem_pool_size: Some(64 * 1024 * 1024),
+            ..Default::default()
+        };
+        let batches = execute_plan(plan, options)
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        let actual = arrow::compute::concat_batches(&expected.schema(), &batches).unwrap();
+        assert_eq!(
+            actual.column_by_name("id").unwrap().to_data(),
+            expected.column_by_name("id").unwrap().to_data()
+        );
+        assert_eq!(
+            actual.column_by_name(DIST_COL).unwrap().to_data(),
+            expected.column_by_name(DIST_COL).unwrap().to_data()
+        );
+    }
 }
 
 /// A matching row is not crowded out of the candidates of a query vector by
