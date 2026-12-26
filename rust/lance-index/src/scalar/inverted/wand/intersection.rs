@@ -3,6 +3,11 @@
 
 //! Pairwise intersection of the sorted, distinct DocIDs in posting blocks.
 
+#[cfg(target_arch = "x86_64")]
+use std::arch::x86_64::{
+    __m128i, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_movemask_ps, _mm_or_si128, _mm_shuffle_epi32,
+};
+
 /// Appends the DocIDs present in both sorted, distinct inputs to `out`.
 type IntersectFn = unsafe fn(&[u32], &[u32], &mut Vec<u32>);
 
@@ -50,14 +55,33 @@ lance_core::target_kernel! {
     }
 }
 
+/// Compare all 4 x 4 document pairs. The narrow path only needs the left
+/// mask. Inlining lets it drop the inverse rotations for the right mask.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn tile_masks(left_docs: __m128i, right_docs: __m128i) -> (usize, usize) {
+    let m0 = _mm_cmpeq_epi32(left_docs, right_docs);
+    let m1 = _mm_cmpeq_epi32(left_docs, _mm_shuffle_epi32::<0x39>(right_docs));
+    let m2 = _mm_cmpeq_epi32(left_docs, _mm_shuffle_epi32::<0x4e>(right_docs));
+    let m3 = _mm_cmpeq_epi32(left_docs, _mm_shuffle_epi32::<0x93>(right_docs));
+    let left = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
+    // Undo the three rotations to get the same matches in B's
+    // coordinates. Sorted, distinct inputs pair the hits by rank.
+    let right = _mm_or_si128(
+        _mm_or_si128(m0, _mm_shuffle_epi32::<0x93>(m1)),
+        _mm_or_si128(_mm_shuffle_epi32::<0x4e>(m2), _mm_shuffle_epi32::<0x39>(m3)),
+    );
+    let ml = _mm_movemask_ps(_mm_castsi128_ps(left)) as usize;
+    let mr = _mm_movemask_ps(_mm_castsi128_ps(right)) as usize;
+    (ml, mr)
+}
+
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use std::arch::x86_64::{
-        _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128, _mm_movemask_ps, _mm_or_si128,
-        _mm_shuffle_epi32,
-    };
+    use std::arch::x86_64::_mm_loadu_si128;
 
-    use super::{IntersectFn, intersect_scalar};
+    use super::{IntersectFn, intersect_scalar, tile_masks};
 
     lance_core::target_kernel! {
         #[target_features("avx2")]
@@ -79,18 +103,13 @@ mod x86 {
                 // tile. Equality needs no signedness conversion for high DocIDs.
                 // SAFETY: both slices have at least four entries at these offsets;
                 // unaligned loads are permitted.
-                let mut mask = unsafe {
-                    let av = _mm_loadu_si128(left.as_ptr().add(a).cast());
-                    let mut bv = _mm_loadu_si128(right.as_ptr().add(b).cast());
-                    let mut eq = _mm_cmpeq_epi32(av, bv);
-                    bv = _mm_shuffle_epi32::<0x39>(bv);
-                    eq = _mm_or_si128(eq, _mm_cmpeq_epi32(av, bv));
-                    bv = _mm_shuffle_epi32::<0x39>(bv);
-                    eq = _mm_or_si128(eq, _mm_cmpeq_epi32(av, bv));
-                    bv = _mm_shuffle_epi32::<0x39>(bv);
-                    eq = _mm_or_si128(eq, _mm_cmpeq_epi32(av, bv));
-                    _mm_movemask_ps(_mm_castsi128_ps(eq)) as u32
+                let (av, bv) = unsafe {
+                    (
+                        _mm_loadu_si128(left.as_ptr().add(a).cast()),
+                        _mm_loadu_si128(right.as_ptr().add(b).cast()),
+                    )
                 };
+                let mut mask = tile_masks(av, bv).0;
                 while mask != 0 {
                     out.push(left[a + mask.trailing_zeros() as usize]);
                     mask &= mask - 1;
