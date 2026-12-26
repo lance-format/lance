@@ -132,6 +132,8 @@ pub struct FullSchemaMergeInsertExec {
     /// The caller's write parameters for the data files this node writes.
     write_params: Arc<WriteParams>,
     update_if_deferred: bool,
+    /// Present only when executing inside a [`crate::dataset::staged::StagedTransaction`].
+    staged_context: Option<super::super::StagedWriteContext>,
     /// Optional collector for deferred single-PUT uploads on eligible
     /// committed merge-insert attempts.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
@@ -166,6 +168,7 @@ impl FullSchemaMergeInsertExec {
             source_blob_columns,
             write_params,
             update_if_deferred: false,
+            staged_context: None,
             pending_data_uploads: None,
         })
     }
@@ -173,6 +176,14 @@ impl FullSchemaMergeInsertExec {
     /// Marks the `UpdateIf` condition as evaluated by `MergeConditionExec`.
     pub fn with_update_if_deferred(mut self) -> Self {
         self.update_if_deferred = true;
+        self
+    }
+
+    pub(in crate::dataset::write::merge_insert) fn with_staged_context(
+        mut self,
+        context: super::super::StagedWriteContext,
+    ) -> Self {
+        self.staged_context = Some(context);
         self
     }
 
@@ -538,6 +549,7 @@ impl FullSchemaMergeInsertExec {
         row_ids: &RowIdSequence,
         created_at: Option<&RowDatasetVersionSequence>,
         spill_budget: Option<usize>,
+        allow_partial: bool,
     ) -> lance_core::Result<()> {
         let sizes = fragments
             .iter()
@@ -552,16 +564,12 @@ impl FullSchemaMergeInsertExec {
                     })
             })
             .collect::<lance_core::Result<Vec<_>>>()?;
-        let row_ids = rechunk_sequences(
-            [row_ids.clone()],
-            sizes.iter().copied(),
-            spill_budget.is_none(),
-        )
-        .map_err(|error| {
-            Error::internal(format!(
-                "Captured row ids do not match merge insert output: {error}"
-            ))
-        })?;
+        let row_ids = rechunk_sequences([row_ids.clone()], sizes.iter().copied(), allow_partial)
+            .map_err(|error| {
+                Error::internal(format!(
+                    "Captured row ids do not match merge insert output: {error}"
+                ))
+            })?;
         let Some(limit) = spill_budget else {
             for (fragment, sequence) in fragments.iter_mut().zip(row_ids) {
                 fragment.row_id_meta = Some(RowIdMeta::Inline(write_row_ids(&sequence).into()));
@@ -847,6 +855,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             source_blob_columns: self.source_blob_columns.clone(),
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
+            staged_context: self.staged_context.clone(),
             pending_data_uploads: self.pending_data_uploads.clone(),
         }))
     }
@@ -945,12 +954,18 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         if let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema()) {
             ledger = ledger.with_inserted_rows_filter(field_ids);
         }
+        ledger.preserve_row_lineage_below = self
+            .staged_context
+            .as_ref()
+            .and_then(|context| context.preserve_row_lineage_below);
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));
-        let separate_streams = spill_budget.is_some();
+        let separate_streams = spill_budget.is_some()
+            || (self.staged_context.is_some() && self.dataset.manifest.uses_stable_row_ids());
         let (write_data_streams, splitter) = if separate_streams {
             // A spilled sequence must cover every row in its fragment. Inserts
             // need commit-assigned ids and creation versions that can change on
-            // rebase, so they cannot share a fragment with spilled updates.
+            // rebase, so they cannot share a fragment with updated rows when
+            // separated for spilling or Transaction V2 lowering.
             let (updates, inserts, splitter) =
                 self.split_updates_and_inserts(input_stream, ledger.clone(), true)?;
             (vec![updates, inserts], Some(splitter))
@@ -969,6 +984,11 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         let source_blob_columns = self.source_blob_columns.clone();
         let created_blob_payloads = self.created_blob_payloads.clone();
         let caller_write_params = self.write_params.clone();
+        let deletion_write_options = self
+            .staged_context
+            .as_ref()
+            .map(|context| context.deletion_write_options.clone());
+        let allow_partial_lineage = !separate_streams;
         let pending_data_uploads = self.pending_data_uploads.clone();
 
         let result_stream = stream::once(async move {
@@ -1039,6 +1059,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         row_ids,
                         captured.created_at_sequence(),
                         spill_budget,
+                        allow_partial_lineage,
                     )
                     .await?;
                 }
@@ -1047,7 +1068,9 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                 let deletions = write_deletions(
                     dataset.table_view(),
                     &outcome.removed_row_addrs,
-                    &DeletionWriteOptions::default(),
+                    deletion_write_options
+                        .as_ref()
+                        .unwrap_or(&DeletionWriteOptions::default()),
                 )
                 .await?;
                 Ok((outcome, deletions))
@@ -1110,6 +1133,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
                         affected_rows: Some(RowAddrTreeMap::from(outcome.removed_row_addrs)),
                     },
                     inserted_rows_filter,
+                    condition_target_columns: Vec::new(),
                     target_bases_info: cleanup_bases,
                     created_blob_payloads: (!created_blob_payloads.is_empty())
                         .then_some(created_blob_payloads),
@@ -1392,6 +1416,7 @@ mod tests {
             &row_ids,
             Some(&created_at),
             Some(limit),
+            false,
         )
         .await
         .unwrap();
@@ -1437,6 +1462,7 @@ mod tests {
             &row_ids,
             Some(&too_few),
             Some(0),
+            false,
         )
         .await
         .unwrap_err();

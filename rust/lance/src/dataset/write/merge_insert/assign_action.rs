@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::{MERGE_SOURCE_SENTINEL, MergeInsertParams, WhenNotMatchedBySource};
+use super::{
+    MERGE_SOURCE_SENTINEL, MergeInsertParams, WhenNotMatchedBySource, resolve_top_level_field_id,
+};
 use crate::{Result, dataset::WhenMatched};
 use datafusion::common::{
     Column, TableReference,
@@ -176,6 +178,66 @@ pub fn condition_reads_target(condition: &Expr, dataset_schema: &Schema) -> bool
     })
 }
 
+/// Top-level dataset columns referenced by a merge condition, ignoring `source`-qualified columns.
+pub(super) fn condition_target_columns(condition: &Expr, dataset_schema: &Schema) -> Vec<String> {
+    let mut columns = Vec::new();
+    let mut push_if_resolved = |candidate: &str| {
+        if let Some(name) = resolve_top_level_field_id(dataset_schema, candidate)
+            .and_then(|id| dataset_schema.field_by_id(id))
+            .map(|f| &f.name)
+            && !columns.iter().any(|existing| existing == name)
+        {
+            columns.push(name.clone());
+        }
+    };
+    let _ = condition.apply(|expr| match expr {
+        Expr::ScalarFunction(function) if function.func.name() == "get_field" => {
+            if let [Expr::Column(root), Expr::Literal(name, _), ..] = function.args.as_slice()
+                && root.relation.is_none()
+                && matches!(root.name.as_str(), "target" | "source")
+            {
+                if root.name == "target"
+                    && let Some(Some(name)) = name.try_as_str()
+                {
+                    push_if_resolved(name);
+                }
+                return Ok(TreeNodeRecursion::Jump);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }
+        Expr::Column(col) => {
+            let candidate = match col.relation.as_ref() {
+                None => Some(col.name.as_str()),
+                Some(TableReference::Bare { table }) => {
+                    target_or_bare_column(table.as_ref(), col.name.as_str())
+                }
+                Some(TableReference::Partial { schema, table }) => {
+                    target_or_bare_column(schema.as_ref(), table.as_ref())
+                }
+                Some(TableReference::Full {
+                    catalog, schema, ..
+                }) => target_or_bare_column(catalog.as_ref(), schema.as_ref()),
+            };
+            if let Some(candidate) = candidate {
+                push_if_resolved(candidate);
+            }
+            Ok(TreeNodeRecursion::Continue)
+        }
+        _ => Ok(TreeNodeRecursion::Continue),
+    });
+    columns
+}
+
+fn target_or_bare_column<'a>(qualifier: &'a str, field: &'a str) -> Option<&'a str> {
+    if qualifier.eq_ignore_ascii_case("target") {
+        Some(field)
+    } else if !qualifier.eq_ignore_ascii_case("source") {
+        Some(qualifier)
+    } else {
+        None
+    }
+}
+
 /// Rewrites the column references of a condition planned over a `source` and a
 /// `target` struct column (the merger's form) to fields of those structs,
 /// following the rule of [`condition_reads_target`]: an unqualified dataset
@@ -245,26 +307,6 @@ pub fn bind_struct_columns(
         .map_err(crate::Error::from)
 }
 
-/// The top-level `target` struct fields a condition bound by
-/// [`bind_struct_columns`] reads, in order of first reference.
-pub fn struct_target_columns(condition: &Expr) -> Result<Vec<String>> {
-    let mut columns: Vec<String> = Vec::new();
-    condition.apply(|expr| {
-        if let Expr::ScalarFunction(function) = expr
-            && function.func.name() == "get_field"
-            && let [Expr::Column(root), Expr::Literal(name, _), ..] = function.args.as_slice()
-            && root.relation.is_none()
-            && root.name == "target"
-            && let Some(Some(name)) = name.try_as_str()
-            && !columns.iter().any(|column| column == name)
-        {
-            columns.push(name.to_string());
-        }
-        Ok(TreeNodeRecursion::Continue)
-    })?;
-    Ok(columns)
-}
-
 /// The nested `target` fields a condition bound by [`bind_struct_columns`]
 /// reads, each as the field names from the top-level column down, in order
 /// of first reference. A read of a whole column is not listed.
@@ -304,7 +346,6 @@ pub fn struct_target_nested_fields(condition: &Expr) -> Result<Vec<Vec<String>>>
     })?;
     Ok(paths)
 }
-
 /// Transforms merge insert parameters into a logical expression. The output
 /// is a single "action" column, that describes what to do with each row.
 ///
