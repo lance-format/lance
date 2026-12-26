@@ -557,6 +557,7 @@ async fn publish_manifest(
     // The schema spec requires both bits on every commit whose schema holds such
     // a field, so this runs even when the caller skips the flag recomputation.
     lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest);
+    lance_table::feature_flags::apply_external_fts_feature_flag(manifest)?;
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();

@@ -243,6 +243,21 @@ pub use write::WriteResult;
 pub use write::{DEFAULT_BLOB_UPLOAD_DEADLINE, MAX_WAL_FLUSH_INTERVAL};
 pub use write::{ShardWriterConfig, WriterOptions};
 
+// Active generations have no snapshot-bound document provider. Refuse the
+// whole search before mixing their key postings with committed documents.
+fn require_stored_fts(schema: &lance_core::datatypes::Schema, id: i32) -> lance_core::Result<()> {
+    if schema.field_by_id(id).is_some_and(|field| {
+        field
+            .metadata
+            .contains_key(lance_core::datatypes::FTS_SOURCE_KEY)
+    }) {
+        return Err(lance_core::Error::not_supported(
+            "MemWAL does not support external FTS documents".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

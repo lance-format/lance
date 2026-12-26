@@ -899,8 +899,8 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 ))
             })?;
             let granularity = first_index.params().get_document_granularity();
-            let field_id =
-                resolve_fts_field(dataset.schema(), &column, granularity)?.final_field_id;
+            let field = resolve_fts_field(dataset.schema(), &column, granularity)?;
+            let field_id = field.final_field_id;
             let tokenizer = first_index.tokenizer();
             let doc_type = tokenizer.doc_type();
             let residual_seed = QueryLocalFtsIndex::try_with_loaded_tokenizer(
@@ -924,7 +924,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
 
             let residual_context = context.clone();
             let residual_dataset = dataset.clone();
-            let residual_column = column.clone();
+            let residual_column = field.root_column;
             let residual_indexing = async move {
                 let residual_input = residual_input.execute(partition, residual_context)?;
                 let residual_input =

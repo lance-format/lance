@@ -4,8 +4,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatch, RecordBatchIterator, StringArray, cast::AsArray};
+use arrow_array::{
+    Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray, cast::AsArray,
+};
 use arrow_schema::{DataType, Field, Schema};
+use datafusion::{physical_plan::collect, prelude::SessionContext};
+use lance::dataset::mem_wal::index::IndexStore;
+use lance::dataset::mem_wal::memtable::batch_store::BatchStore;
+use lance::dataset::mem_wal::scanner::{
+    InMemoryMemTableRef, LsmDataSourceCollector, LsmFtsSearchPlanner,
+};
 use lance::dataset::{WriteParams, optimize::compact_files};
 use lance::index::DatasetIndexExt;
 use lance::{Dataset, Error, Result};
@@ -15,13 +23,23 @@ use lance_index::{
     optimize::OptimizeOptions,
     scalar::{FullTextSearchQuery, InvertedIndexParams},
 };
+use lance_table::feature_flags::{
+    FLAG_EXTERNAL_FTS, ensure_can_read_manifest, ensure_can_write_manifest,
+};
 use rstest::rstest;
 
 fn batch(keys: Vec<&str>) -> impl arrow_array::RecordBatchReader + Send {
-    let field = Field::new("id", DataType::Utf8, false).with_metadata(HashMap::from([(
-        FTS_SOURCE_KEY.to_owned(),
-        "key-v1".to_owned(),
-    )]));
+    rows(keys, true)
+}
+
+fn rows(keys: Vec<&str>, external: bool) -> impl RecordBatchReader + Send {
+    let mut field = Field::new("id", DataType::Utf8, false);
+    if external {
+        field = field.with_metadata(HashMap::from([(
+            FTS_SOURCE_KEY.to_owned(),
+            "key-v1".to_owned(),
+        )]));
+    }
     let schema = Arc::new(Schema::new(vec![field]));
     let batch =
         RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(keys))]).unwrap();
@@ -221,4 +239,137 @@ async fn flat_lookup_is_bounded_and_preserves_duplicate_keys() {
         matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("fast_search"),
         "{err}"
     );
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn fts_does_not_change_key_filters(#[case] external: bool) {
+    let mut ds = Dataset::write(rows(vec!["orange"], external), "memory://", None)
+        .await
+        .unwrap();
+    let filter = || Some("contains_tokens(id, 'orange')".to_string());
+    assert_eq!(ds.count_rows(filter()).await.unwrap(), 1);
+    if external {
+        let snapshot = ds.snapshot_identity().unwrap();
+        ds = ds
+            .with_fts_source("id", &snapshot, |_| async {
+                Ok(HashMap::from([("orange".into(), "banana".into())]))
+            })
+            .unwrap();
+    }
+    ds.create_index(
+        &["id"],
+        IndexType::Inverted,
+        None,
+        &InvertedIndexParams::default()
+            .max_token_length(None)
+            .stem(false),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.count_rows(filter()).await.unwrap(), 1);
+    assert_eq!(
+        search(&ds, if external { "banana" } else { "orange" })
+            .await
+            .unwrap(),
+        ["orange"]
+    );
+    ds.append(rows(vec!["orange"], external), None)
+        .await
+        .unwrap();
+    assert_eq!(ds.count_rows(filter()).await.unwrap(), 2);
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn fts_mem_wal_requires_stored_documents(#[case] external: bool) {
+    let mut input = rows(vec![if external { "orange" } else { "banana" }], external);
+    let schema = input.schema();
+    let batch_store = Arc::new(BatchStore::with_capacity(2));
+    batch_store.append(input.next().unwrap().unwrap()).unwrap();
+    let collector = LsmDataSourceCollector::without_base_table("memory://base", vec![])
+        .with_active_memtable(
+            uuid::Uuid::new_v4(),
+            InMemoryMemTableRef {
+                batch_store,
+                index_store: Arc::new(IndexStore::new()),
+                schema: schema.clone(),
+                generation: 1,
+            },
+        );
+    let planner = LsmFtsSearchPlanner::new(collector, vec![], schema);
+    let query = FullTextSearchQuery::new("banana".into())
+        .with_column("id".into())
+        .unwrap();
+    let plan = planner.plan_search(query, Some(10), None).await;
+    if external {
+        let err = plan.unwrap_err();
+        assert!(err.to_string().contains("external FTS"), "{err}");
+    } else {
+        let batches = collect(plan.unwrap(), SessionContext::new().task_ctx())
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    }
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[tokio::test]
+async fn fts_flags_follow_only_marked_schemas(#[case] external: bool) {
+    let ds = Dataset::write(rows(vec!["orange"], external), "memory://", None)
+        .await
+        .unwrap();
+    let mut manifest = ds.manifest().clone();
+    assert_eq!(FLAG_EXTERNAL_FTS, 1 << 27);
+    assert_eq!(
+        manifest.reader_feature_flags & FLAG_EXTERNAL_FTS != 0,
+        external
+    );
+    assert_eq!(
+        manifest.writer_feature_flags & FLAG_EXTERNAL_FTS != 0,
+        external
+    );
+    ensure_can_read_manifest(&manifest).unwrap();
+    ensure_can_write_manifest(&manifest).unwrap();
+    manifest.reader_feature_flags ^= FLAG_EXTERNAL_FTS;
+    assert!(ensure_can_read_manifest(&manifest).is_err());
+    assert!(ensure_can_write_manifest(&manifest).is_err());
+    manifest.writer_feature_flags ^= FLAG_EXTERNAL_FTS;
+    assert!(ensure_can_read_manifest(&manifest).is_err());
+    assert!(ensure_can_write_manifest(&manifest).is_err());
+}
+
+#[tokio::test]
+async fn fts_invalid_mode_and_null_keys_fail() {
+    let schema = |mode: &str| {
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, true).with_metadata(HashMap::from([(
+                FTS_SOURCE_KEY.to_owned(),
+                mode.to_owned(),
+            )])),
+        ]))
+    };
+    let input = |schema: Arc<Schema>| {
+        let keys = StringArray::from(vec![None::<&str>]);
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(keys)]).unwrap();
+        RecordBatchIterator::new(vec![Ok(batch)], schema)
+    };
+    let err = Dataset::write(input(schema("unknown")), "memory://", None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(FTS_SOURCE_KEY), "{err}");
+    let mut ds = bind(
+        Dataset::write(input(schema("key-v1")), "memory://", None)
+            .await
+            .unwrap(),
+    );
+    let err = build(&mut ds).await.unwrap_err();
+    assert!(err.to_string().contains("must not be null"), "{err}");
 }

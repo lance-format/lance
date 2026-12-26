@@ -9,7 +9,7 @@ use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
 use crate::format::{IndexMetadata, Manifest};
 use lance_core::{
     Error, Result,
-    datatypes::{Schema, first_decimal32_or_decimal64_field},
+    datatypes::{FTS_SOURCE_KEY, Schema, first_decimal32_or_decimal64_field},
 };
 use lance_file::version::ConcreteFileVersion;
 
@@ -201,8 +201,11 @@ pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The manifest has a persistent table UUID. Older writers would discard it.
 pub const FLAG_TABLE_UUID: u64 = 1 << 26;
+/// Full-text search on marked fields resolves external documents by key.
+/// Both bits follow the schema, including before the first index is built.
+pub const FLAG_EXTERNAL_FTS: u64 = 1 << 27;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 27;
+pub const FLAG_UNKNOWN: u64 = 1 << 28;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -662,6 +665,7 @@ pub fn apply_feature_flags(
     manifest.writer_feature_flags |= deletion_file_paths_writer;
 
     apply_decimal32_and_decimal64_feature_flag(manifest);
+    apply_external_fts_feature_flag(manifest)?;
 
     // If any fragment has row ids, they must all have row ids.
     let has_row_ids = manifest
@@ -766,6 +770,60 @@ pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) {
         manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
         manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
     }
+}
+
+fn has_external_fts(schema: &Schema) -> Result<bool> {
+    let mut found = false;
+    for field in schema.fields_pre_order() {
+        let Some(mode) = field.metadata.get(FTS_SOURCE_KEY) else {
+            continue;
+        };
+        if mode != "key-v1"
+            || field.logical_type.as_str() != "string"
+            || !schema.fields.iter().any(|root| root.id == field.id)
+        {
+            return Err(Error::invalid_input(format!(
+                "{FTS_SOURCE_KEY}=key-v1 requires a top-level string field, got '{}' with mode '{mode}'",
+                field.name
+            )));
+        }
+        found = true;
+    }
+    Ok(found)
+}
+
+/// Derive both external FTS flags from the current schema, including on restore.
+/// Older readers would tokenize keys on uncovered rows and older writers
+/// could extend the index with those keys.
+///
+/// ```
+/// # use lance_table::{feature_flags::apply_external_fts_feature_flag, format::Manifest};
+/// # fn prepare(manifest: &mut Manifest) -> lance_core::Result<()> {
+/// apply_external_fts_feature_flag(manifest)?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn apply_external_fts_feature_flag(manifest: &mut Manifest) -> Result<()> {
+    if has_external_fts(&manifest.schema)? {
+        manifest.reader_feature_flags |= FLAG_EXTERNAL_FTS;
+        manifest.writer_feature_flags |= FLAG_EXTERNAL_FTS;
+    } else {
+        manifest.reader_feature_flags &= !FLAG_EXTERNAL_FTS;
+        manifest.writer_feature_flags &= !FLAG_EXTERNAL_FTS;
+    }
+    Ok(())
+}
+
+fn validate_external_fts_manifest(manifest: &Manifest) -> Result<()> {
+    if has_external_fts(&manifest.schema)?
+        != (manifest.reader_feature_flags & FLAG_EXTERNAL_FTS != 0)
+    {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            "The external FTS feature flags must match the schema",
+        ));
+    }
+    Ok(())
 }
 
 /// Set or clear the local-fragment-alias bit from the index list.
@@ -1047,6 +1105,7 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
         "This dataset cannot be read by this version of Lance. Please upgrade \
          Lance to read this dataset.",
     )?;
+    validate_external_fts_manifest(manifest)?;
     validate_decimal32_and_decimal64_manifest(manifest)
 }
 
@@ -1073,6 +1132,7 @@ pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
     validate_paired_feature_flags(manifest)?;
     validate_non_reusable_field_id_flags(manifest)?;
     ensure_supported_writer_flags(manifest.writer_feature_flags)?;
+    validate_external_fts_manifest(manifest)?;
     validate_decimal32_and_decimal64_manifest(manifest)
 }
 
@@ -1172,6 +1232,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
 
     for (flag, name) in [
         (FLAG_MIXED_DATA_FILE_VERSIONS, "mixed data-file-version"),
+        (FLAG_EXTERNAL_FTS, "external FTS"),
         (FLAG_MANAGED_BLOBS, "Managed Blob"),
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
         (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
@@ -1581,7 +1642,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1815,7 +1876,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2722,7 +2783,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

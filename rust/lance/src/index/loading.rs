@@ -1290,6 +1290,11 @@ impl Dataset {
             if index_details.is_vector() {
                 continue;
             }
+            // SQL predicates such as contains_tokens inspect the stored key.
+            // Postings for the document cannot prune candidates for the key.
+            if index_details.supports_fts() && self.is_external_fts_field(keyed_columns[0].id) {
+                continue;
+            }
             // A list-element index finds its key fields by ID; plan with the
             // names they have now, or not at all if one is gone or changed.
             if list_element::is_list_element(&index_details.0) {

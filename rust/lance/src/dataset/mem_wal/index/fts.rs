@@ -5944,6 +5944,7 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
 
     fn validate(&self, ctx: &MemIndexBuildContext<'_>) -> Result<()> {
         let (column, field_id) = ctx.single_column()?;
+        crate::dataset::mem_wal::require_stored_fts(ctx.schema, field_id)?;
         let params = ctx.params::<FtsParams>()?;
         params
             .params
@@ -5989,6 +5990,7 @@ impl FtsMemIndexPlugin {
         background_maintenance: bool,
     ) -> Result<Arc<dyn MemIndex>> {
         let (column, field_id) = ctx.single_column()?;
+        crate::dataset::mem_wal::require_stored_fts(ctx.schema, field_id)?;
         let params = ctx.params::<FtsParams>()?;
         let index = match &params.resolved_field {
             Some(resolved) => FtsMemIndex::try_with_resolved_field_and_maintenance(

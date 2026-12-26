@@ -33,6 +33,9 @@ impl Dataset {
     /// Declare a top-level Utf8 key field with Arrow metadata
     /// `lance:fts_source=key-v1` at table creation. Keys must be non-null
     /// and identify immutable text: if a document changes, change its key.
+    /// Only tables with such fields require the external FTS reader and writer
+    /// flags. Upgrade all clients before creating a marked table. MemWAL does
+    /// not support full-text search on external documents.
     /// FTS on that field indexes the resolved documents. Filters, projections,
     /// and other index types continue to operate on the stored keys.
     ///

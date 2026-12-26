@@ -2634,6 +2634,8 @@ impl Transaction {
                 use_stable_row_ids,
                 config.disable_transaction_file(),
             )?;
+        } else {
+            crate::feature_flags::apply_external_fts_feature_flag(&mut manifest)?;
         }
 
         // Set after apply_feature_flags, which resets both flag words -- and a
