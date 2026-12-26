@@ -5,7 +5,7 @@
 """Tests for predicate pushdown"""
 
 import random
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -671,7 +671,6 @@ def test_filter_on_column_beside_root_extension_type(tmp_path):
             pa.array([timedelta(seconds=1)] * 2, pa.duration("us")), id="duration"
         ),
         pytest.param(pa.array([Decimal(1)] * 2, pa.decimal256(40, 0)), id="decimal256"),
-        pytest.param(pa.array([1, 2], pa.time64("us")), id="time64_us"),
         pytest.param(pa.array([[1], [2]], pa.list_(pa.uint8())), id="list_of_uint8"),
         pytest.param(
             pa.array([{"x": 1}] * 2, pa.struct([("x", pa.uint32())])),
@@ -727,7 +726,6 @@ _PLACEHOLDER_COLUMNS = [
         pa.array([timedelta(1), None, timedelta(0), timedelta(2)], pa.duration("us")),
         id="duration",
     ),
-    pytest.param(pa.array([1, None, 0, 2], pa.time64("us")), id="time64_us"),
     pytest.param(
         pa.array([Decimal(1), None, Decimal(0), Decimal(2)], pa.decimal256(40, 0)),
         id="decimal256",
@@ -795,6 +793,54 @@ def test_pyarrow_filter_rejects_unsupported_substrait_type(tmp_path, column):
         with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
             ds.delete(expr)
     assert ds.count_rows() == 4
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pyarrow_filter_on_microsecond_time(tmp_path: Path, indexed: bool):
+    """PyArrow stores datetime.time as time64("us"), and writes it to Substrait as
+    another type than the other time types."""
+    times = pa.array([time(8), time(12, 30, 0, 1), None, time(23, 59, 59, 999999)])
+    assert times.type == pa.time64("us")
+    table = pa.table(
+        {
+            "id": range(4),
+            "t": times,
+            "s": pa.StructArray.from_arrays([times], ["t"]),
+            "end": pa.array([time(9)] * 4),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    if indexed:
+        ds.create_scalar_index("t", "BTREE")
+
+    t = pc.field("t")
+    noon = time(12, 30, 0, 1)
+    for expr in [
+        t == noon,
+        t != noon,
+        t > noon,
+        t <= noon,
+        t.isin([time(8), noon]),
+        t.is_null(),
+        t < pc.field("end"),
+        pc.field("s", "t") >= noon,
+        (t > time(1)) & (pc.field("id") > 0),
+    ]:
+        expected = table.filter(expr)["id"].to_pylist()
+        assert ds.to_table(filter=expr)["id"].to_pylist() == expected, expr
+        assert ds.count_rows(filter=expr) == len(expected), expr
+
+    ds.delete(t > noon)
+    assert ds.to_table()["id"].to_pylist() == [0, 1, 2]
+
+
+def test_duckdb_filter_on_time(tmp_path: Path):
+    duckdb = pytest.importorskip("duckdb")
+
+    table = pa.table({"id": range(3), "t": [time(8), time(12, 30), None]})
+    ds = lance.write_dataset(table, tmp_path)  # noqa: F841
+    query = "SELECT id FROM ds WHERE t > TIME '09:00:00'"
+    assert duckdb.sql(query).fetchall() == [(1,)]
 
 
 _NS_FILTER_TIME = datetime(2024, 1, 2, 3, 4, 5, 678901)

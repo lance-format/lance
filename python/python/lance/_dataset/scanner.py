@@ -443,8 +443,6 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
     * A struct whose fields carry non-``None`` metadata — substrait rejects
       such structs.  Extension types leave ``metadata={}`` on struct fields
       after a lance round-trip; ``{}`` is non-``None``.
-    * ``time64("us")`` — PyArrow writes it as substrait ``time``, which Lance
-      cannot decode.
 
     PyArrow 16 and later write unsigned integers, ``large_string``,
     ``large_binary``, ``date64``, ``time32`` and ``time64("ns")`` as Arrow's
@@ -457,7 +455,6 @@ def _needs_substrait_placeholder(t: pa.DataType, nested: bool = False) -> bool:
         or pa.types.is_large_list(t)
         or pa.types.is_duration(t)
         or pa.types.is_decimal256(t)
-        or (pa.types.is_time64(t) and t.unit == "us")
     ):
         return True
     if isinstance(t, pa.lib.BaseExtensionType):

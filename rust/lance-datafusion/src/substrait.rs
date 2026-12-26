@@ -539,6 +539,22 @@ fn deprecated_timestamp_precision(type_variation_reference: u32) -> Option<i32> 
     }
 }
 
+/// The precision of Substrait's deprecated `time` literals and types, which are always
+/// microseconds. PyArrow writes `time64("us")` as this type, and DataFusion only decodes
+/// `precision_time`.
+const DEPRECATED_TIME_PRECISION: i32 = 6;
+
+#[allow(deprecated)]
+fn normalize_deprecated_time_literal(lit: &mut Literal) {
+    if let Some(LiteralType::Time(value)) = lit.literal_type {
+        lit.literal_type = Some(LiteralType::PrecisionTime(PrecisionTime {
+            precision: DEPRECATED_TIME_PRECISION,
+            value,
+        }));
+        lit.type_variation_reference = TIME_64_TYPE_VARIATION_REF;
+    }
+}
+
 #[allow(deprecated)]
 fn normalize_deprecated_timestamp_literal(lit: &mut Literal) {
     let Some(precision) = deprecated_timestamp_precision(lit.type_variation_reference) else {
@@ -579,6 +595,13 @@ fn normalize_deprecated_timestamp_type(ty: &mut Type) {
                     nullability: ts.nullability,
                 }));
             }
+        }
+        Some(Kind::Time(time)) => {
+            ty.kind = Some(Kind::PrecisionTime(r#type::PrecisionTime {
+                precision: DEPRECATED_TIME_PRECISION,
+                type_variation_reference: TIME_64_TYPE_VARIATION_REF,
+                nullability: time.nullability,
+            }));
         }
         Some(Kind::List(list)) => {
             if let Some(element) = list.r#type.as_deref_mut() {
@@ -875,6 +898,7 @@ fn normalize_expr(
     {
         RexType::Literal(lit) => {
             normalize_deprecated_timestamp_literal(lit);
+            normalize_deprecated_time_literal(lit);
             resolve_acero_literal(lit, acero_types)?;
             validate_literal(lit)
         }
@@ -2319,6 +2343,27 @@ mod tests {
         );
     }
 
+    /// PyArrow writes a `time64("us")` literal as the deprecated `time`, for which DataFusion has
+    /// no consumer branch.
+    #[tokio::test]
+    async fn test_deprecated_time_literal() {
+        const NOON: i64 = 43_200_000_000;
+
+        #[allow(deprecated)]
+        let expr = parse_unpruned_expr(RexType::Literal(Literal {
+            nullable: false,
+            type_variation_reference: 0,
+            literal_type: Some(LiteralType::Time(NOON)),
+        }))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            expr,
+            Expr::Literal(ScalarValue::Time64Microsecond(Some(NOON)), None)
+        );
+    }
+
     fn substrait_literal(literal_type: LiteralType) -> Literal {
         Literal {
             literal_type: Some(literal_type),
@@ -2480,7 +2525,8 @@ mod tests {
     }
 
     /// PyArrow before 16 declares `timestamp[us]` and `timestamp[us, UTC]` fields with the
-    /// deprecated types, so they must decode even when the filter ignores them.
+    /// deprecated types, and every version does so for `time64[us]`, so they must decode even
+    /// when the filter ignores them.
     #[rstest]
     #[case::timestamp(
         Kind::Timestamp(r#type::Timestamp {
@@ -2495,6 +2541,13 @@ mod tests {
             nullability: Nullability::Nullable as i32,
         }),
         ScalarValue::TimestampMicrosecond(Some(1), Some("UTC".into()))
+    )]
+    #[case::time(
+        Kind::Time(r#type::Time {
+            type_variation_reference: 0,
+            nullability: Nullability::Nullable as i32,
+        }),
+        ScalarValue::Time64Microsecond(Some(1))
     )]
     #[case::list_of_timestamp_tz(
         Kind::List(Box::new(r#type::List {
