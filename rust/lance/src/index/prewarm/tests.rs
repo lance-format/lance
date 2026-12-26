@@ -1628,10 +1628,10 @@ mod concurrent_scoped_prewarm {
         let dir_b = TempStrDir::default();
         let dir_b_tmp = TempStrDir::default();
 
-        // Write dataset A with term "only_a".
+        // Write dataset A with term "onlya".
         let data_a = gen_batch()
             .col("id", array::step::<Int32Type>())
-            .col("text", array::fill_utf8("only_a shared".to_string()))
+            .col("text", array::fill_utf8("onlya shared".to_string()))
             .into_reader_rows(
                 lance_datagen::RowCount::from(8),
                 lance_datagen::BatchCount::from(1),
@@ -1669,11 +1669,11 @@ mod concurrent_scoped_prewarm {
 
         // Copy dataset A to dir_b so both share the exact same relative layout
         // and index UUID, then overwrite dir_b's FTS index files in place with
-        // a brand-new index containing "only_b" under the SAME UUID.
+        // a brand-new index containing "onlyb" under the SAME UUID.
         copy_dir_all(std::path::Path::new(dir_a.as_str()), std::path::Path::new(dir_b.as_str()));
         let data_b = gen_batch()
             .col("id", array::step::<Int32Type>())
-            .col("text", array::fill_utf8("only_b shared".to_string()))
+            .col("text", array::fill_utf8("onlyb shared".to_string()))
             .into_reader_rows(
                 lance_datagen::RowCount::from(8),
                 lance_datagen::BatchCount::from(1),
@@ -1752,7 +1752,7 @@ mod concurrent_scoped_prewarm {
         let (rows_a, _) = sub_a
             .bm25_search(
                 Arc::new(lance_index::scalar::inverted::query::Tokens::new(
-                    vec!["only_a".into()],
+                    vec!["onlya".into()],
                     lance_index::scalar::inverted::document_tokenizer::DocType::Text,
                 )),
                 Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
@@ -1776,7 +1776,7 @@ mod concurrent_scoped_prewarm {
         let (rows_b_whole, _) = inv_b
             .bm25_search(
                 Arc::new(lance_index::scalar::inverted::query::Tokens::new(
-                    vec!["only_b".into()],
+                    vec!["onlyb".into()],
                     lance_index::scalar::inverted::document_tokenizer::DocType::Text,
                 )),
                 Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
@@ -1791,7 +1791,7 @@ mod concurrent_scoped_prewarm {
         let (rows_a_after_flip, _) = inv_b
             .bm25_search(
                 Arc::new(lance_index::scalar::inverted::query::Tokens::new(
-                    vec!["only_a".into()],
+                    vec!["onlya".into()],
                     lance_index::scalar::inverted::document_tokenizer::DocType::Text,
                 )),
                 Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),
@@ -1816,7 +1816,7 @@ mod concurrent_scoped_prewarm {
         let (rows_b_sub, _) = sub_b
             .bm25_search(
                 Arc::new(lance_index::scalar::inverted::query::Tokens::new(
-                    vec!["only_b".into()],
+                    vec!["onlyb".into()],
                     lance_index::scalar::inverted::document_tokenizer::DocType::Text,
                 )),
                 Arc::new(lance_index::scalar::inverted::query::FtsSearchParams::default()),

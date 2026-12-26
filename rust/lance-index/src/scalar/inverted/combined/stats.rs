@@ -237,6 +237,11 @@ pub async fn build_combined_bm25_scorer(
     corpus: CombinedCorpusStats<'_>,
     metrics: Option<&dyn MetricsCollector>,
 ) -> Result<CombinedFieldsBM25Scorer> {
+    for column in columns {
+        for index in &column.indices {
+            index.ensure_live()?;
+        }
+    }
     if columns
         .iter()
         .flat_map(|column| &column.indices)

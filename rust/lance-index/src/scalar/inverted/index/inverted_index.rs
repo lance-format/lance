@@ -124,6 +124,32 @@ pub(super) struct FtsMappingSnapshot {
     pub(super) partitions: Arc<Vec<FtsMappingSnapshotPartition>>,
 }
 
+impl DeepSizeOf for FtsMappingSnapshot {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        let key_bytes = self
+            .physical_key
+            .partition_ids
+            .as_ref()
+            .map_or(0, |ids| ids.len().saturating_mul(std::mem::size_of::<u64>()));
+        let identity_bytes = self.physical_identity.index_dir.capacity();
+        let parts_vec_bytes = std::mem::size_of::<Vec<FtsMappingSnapshotPartition>>()
+            .saturating_add(
+                self.partitions
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FtsMappingSnapshotPartition>()),
+            );
+        let parts_children: usize = self
+            .partitions
+            .iter()
+            .map(|p| p.deep_size_of_children(context))
+            .sum();
+        key_bytes
+            .saturating_add(identity_bytes)
+            .saturating_add(parts_vec_bytes)
+            .saturating_add(parts_children)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct FtsMappingSnapshotPartition {
     pub(super) id: u64,
@@ -135,6 +161,15 @@ pub(super) struct FtsMappingSnapshotPartition {
     pub(super) shared_v2_metadata: Arc<ArcSwapWeak<LoadedPostingMetadata>>,
     pub(super) docs_shared: PartitionDocumentsSharedState,
     pub(super) part_cache: WeakLanceCache,
+}
+
+impl DeepSizeOf for FtsMappingSnapshotPartition {
+    fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
+        self.grouping
+            .deep_size_of_children(context)
+            .saturating_add(std::mem::size_of::<ArcSwapWeak<LoadedPostingMetadata>>())
+            .saturating_add(self.docs_shared.deep_size_of_children(context))
+    }
 }
 
 #[derive(Clone)]
@@ -318,7 +353,16 @@ impl Debug for InvertedIndex {
 
 impl DeepSizeOf for InvertedIndex {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.partitions.deep_size_of_children(context)
+        let partitions_bytes = self.partitions.deep_size_of_children(context);
+        let snapshot_bytes = self
+            .snapshot
+            .as_ref()
+            .map_or(0, |snap| snap.deep_size_of_children(context));
+        let deleted_bytes = self.deleted_fragments.serialized_size();
+        partitions_bytes
+            .saturating_add(snapshot_bytes)
+            .saturating_add(deleted_bytes)
+            .saturating_add(std::mem::size_of::<InvertedPrewarmState>())
     }
 }
 
@@ -1655,19 +1699,29 @@ impl InvertedIndex {
         phys_cache: &LanceCache,
         results_are_row_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
-        metadata_open_error: &std::sync::Mutex<Option<Error>>,
     ) -> Result<PhysicalInvertedIndex> {
-        const PHYSICAL_METADATA_OPEN_FAILED_SENTINEL: &str =
-            "__lance_internal_fts_physical_metadata_open_failed__";
+        const PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL: &str =
+            "__lance_internal_fts_physical_legacy_unpartitioned__";
         const PHYSICAL_LEGACY_POSTING_SENTINEL: &str =
             "__lance_internal_fts_physical_legacy_posting__";
 
         let reader = match store.open_index_file(METADATA_FILE).await {
             Ok(reader) => reader,
-            Err(err) => {
-                let msg = format!("{PHYSICAL_METADATA_OPEN_FAILED_SENTINEL}: {err}");
-                *metadata_open_error.lock().unwrap() = Some(err);
-                return Err(Error::internal(msg));
+            Err(metadata_error) => {
+                // Resolve legacy unpartitioned vs real metadata error inside the
+                // single-flight leader so Moka's `CloneableError` delivers the
+                // exact concrete error to every coalesced waiter without retrying
+                // `metadata.lance` or leaking sentinels, and only returns the
+                // legacy sentinel when `TOKENS_FILE` actually exists.
+                Self::resolve_legacy_fallback_after_metadata_error(
+                    store.as_ref(),
+                    metadata_error,
+                    requested_partitions.as_ref(),
+                )
+                .await?;
+                return Err(Error::not_supported(
+                    PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL,
+                ));
             }
         };
         let IndexOpenSettings {
@@ -1984,12 +2038,11 @@ impl InvertedIndex {
                 .await;
             }
 
-            const PHYSICAL_METADATA_OPEN_FAILED_SENTINEL: &str =
-                "__lance_internal_fts_physical_metadata_open_failed__";
+            const PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL: &str =
+                "__lance_internal_fts_physical_legacy_unpartitioned__";
             const PHYSICAL_LEGACY_POSTING_SENTINEL: &str =
                 "__lance_internal_fts_physical_legacy_posting__";
 
-            let metadata_open_error = std::sync::Mutex::new(None);
             let loaded = if phys_cache.capacity_bytes() != Some(0) {
                 phys_cache
                     .get_or_insert_with_key(exact_key.clone(), || async {
@@ -1998,7 +2051,6 @@ impl InvertedIndex {
                             &phys_cache,
                             results_are_row_addresses,
                             normalized_requested.clone(),
-                            &metadata_open_error,
                         )
                         .await
                     })
@@ -2009,7 +2061,6 @@ impl InvertedIndex {
                     &phys_cache,
                     results_are_row_addresses,
                     normalized_requested.clone(),
-                    &metadata_open_error,
                 )
                 .await
                 .map(Arc::new)
@@ -2029,39 +2080,8 @@ impl InvertedIndex {
                     )
                     .await;
                 }
-                Err(err) if err.to_string().contains(PHYSICAL_METADATA_OPEN_FAILED_SENTINEL) => {
-                    // For a coalesced waiter behind a failing leader, recover the
-                    // concrete `METADATA_FILE` error only when `TOKENS_FILE` is absent.
-                    let metadata_error = match metadata_open_error.lock().unwrap().take() {
-                        Some(orig) => orig,
-                        None => match store.open_index_file(TOKENS_FILE).await {
-                            Ok(token_reader) => {
-                                if normalized_requested.is_some() {
-                                    return Err(Error::invalid_input(format!(
-                                        "partition-scoped FTS load requires partitioned metadata.lance: {err}"
-                                    )));
-                                }
-                                return Self::load_legacy_for_remapping(
-                                    store,
-                                    token_reader,
-                                    remapping,
-                                    is_batch_entry,
-                                    &phys_cache,
-                                )
-                                .await;
-                            }
-                            Err(_) => match store.open_index_file(METADATA_FILE).await {
-                                Err(orig) => orig,
-                                Ok(_) => err,
-                            },
-                        },
-                    };
-                    let token_reader = Self::resolve_legacy_fallback_after_metadata_error(
-                        store.as_ref(),
-                        metadata_error,
-                        normalized_requested.as_ref(),
-                    )
-                    .await?;
+                Err(err) if err.to_string().contains(PHYSICAL_LEGACY_UNPARTITIONED_SENTINEL) => {
+                    let token_reader = store.open_index_file(TOKENS_FILE).await?;
                     return Self::load_legacy_for_remapping(
                         store,
                         token_reader,

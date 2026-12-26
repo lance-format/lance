@@ -241,6 +241,9 @@ pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
     operator: Operator,
     flat: Option<&BTreeMap<u32, BTreeSet<String>>>,
 ) -> Result<Tokens> {
+    for index in indices.clone() {
+        index.ensure_live()?;
+    }
     let prefix_group = prefix_query_group(tokens, params);
     super::super::select_fuzzy_terms(
         tokens,
@@ -301,6 +304,7 @@ impl InvertedIndex {
         limit: usize,
         candidates: &mut BTreeSet<String>,
     ) -> Result<()> {
+        self.ensure_live()?;
         // The caller owns one compiled automaton for this source token. Reuse
         // it across every physical partition instead of rebuilding a DFA per
         // dictionary.
@@ -1387,6 +1391,7 @@ impl InvertedIndex {
         initial_score_floor: Option<f32>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.ensure_live()?;
         self.bm25_search_prepared_documents_impl(
             prepared,
             params,
@@ -1620,6 +1625,7 @@ impl InvertedIndex {
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<(u64, f32)>> {
+        self.ensure_live()?;
         if self.is_legacy() {
             return Err(Error::not_supported_source(
                 "bm25_search_prepared_after does not support legacy inverted index format; use the general FTS pagination fallback"
@@ -1684,6 +1690,7 @@ impl InvertedIndex {
         memory: Option<Arc<FtsSearchMemory>>,
         output: impl FnMut(ScoredDoc, u64) -> T + Send,
     ) -> Result<FtsSearchResults<T>> {
+        self.ensure_live()?;
         if !boost.is_finite() {
             return Err(Error::invalid_input(format!(
                 "stable row ID FTS requires finite boost, got {boost}"

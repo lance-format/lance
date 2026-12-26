@@ -222,6 +222,11 @@ async fn combined_fields_search_impl(
     metrics: &dyn MetricsCollector,
     stable_resolver: Option<FtsStableRowIdResolver>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    for column in columns {
+        for index in &column.indices {
+            index.ensure_live()?;
+        }
+    }
     if columns
         .iter()
         .flat_map(|column| &column.indices)

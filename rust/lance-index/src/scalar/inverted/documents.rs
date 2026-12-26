@@ -1826,6 +1826,18 @@ pub(super) struct PartitionDocumentsSharedState {
     pub(super) prewarm_complete: Arc<OnceCell<()>>,
 }
 
+impl DeepSizeOf for PartitionDocumentsSharedState {
+    fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+        std::mem::size_of::<ArcSwapWeak<DocLengths>>()
+            + std::mem::size_of::<ArcSwapWeak<VersionAddressProjection>>()
+            + std::mem::size_of::<ArcSwapWeak<AddressDocIdLookup>>()
+            + std::mem::size_of::<ArcSwapWeak<UInt64Array>>()
+            + std::mem::size_of::<SharedAddressReservationTable>()
+            + std::mem::size_of::<AtomicU8>()
+            + std::mem::size_of::<OnceCell<()>>()
+    }
+}
+
 /// Modern query-side document state for one partition.
 pub(super) struct PartitionDocuments {
     store: Arc<dyn IndexStore>,

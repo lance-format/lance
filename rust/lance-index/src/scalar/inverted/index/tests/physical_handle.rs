@@ -209,10 +209,12 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
         dir_b.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
-    write_v2_fts_docs(&base_store_a, &[("alpha common", 10), ("beta", 11)]).await;
-    write_v2_fts_docs(&base_store_b, &[("alpha common", 20), ("gamma", 21)]).await;
+    let details_a = write_v2_fts_docs(&base_store_a, &[("alpha common", 10), ("beta", 11)]).await;
+    let details_b = write_v2_fts_docs(&base_store_b, &[("alpha common", 20), ("gamma", 21)]).await;
 
     let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+    let direct_cache_a = cache.with_key_prefix("direct-a");
+    let direct_cache_b = cache.with_key_prefix("direct-b");
 
     // 1. Unverified LanceIndexStore (wrapper returns preserves_physical_store_identity() == false)
     let mut unverified_storage = Storage::local();
@@ -226,7 +228,7 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
     let weak_unverified_store = Arc::downgrade(&unverified_store);
     let weak_index: Weak<dyn ScalarIndex> = {
         let load_store = unverified_store.clone();
-        let load_cache = cache.clone();
+        let load_cache = direct_cache_a.clone();
         let index = InvertedIndexPlugin
             .get_or_insert_in_cache(
                 unverified_store.clone(),
@@ -267,7 +269,7 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
     let weak_custom_a = Arc::downgrade(&custom_a);
     let weak_custom_index: Weak<dyn ScalarIndex> = {
         let load_store = custom_a.clone();
-        let load_cache = cache.clone();
+        let load_cache = direct_cache_a.clone();
         let index = single_flight_store_bound_open_with_snapshot(
             custom_a.clone(),
             &cache,
@@ -294,13 +296,48 @@ async fn test_unverified_fts_zero_retention_and_weak_release_direct_load() {
     assert_eq!(weak_custom_index.strong_count(), 0);
     assert_eq!(weak_custom_a.strong_count(), 0);
 
-    // Subsequent open on dir_b sees fresh dir_b data with zero cross-contamination.
+    // Direct load with caller-scoped prefix sees fresh dir_b data cleanly.
     let custom_b: Arc<dyn IndexStore> = Arc::new(CustomIndexStore {
         inner: base_store_b.clone(),
     });
-    let index_b = InvertedIndex::load(custom_b, None, &cache).await.unwrap();
+    let index_b = InvertedIndex::load(custom_b.clone(), None, &direct_cache_b)
+        .await
+        .unwrap();
     assert_eq!(search_term(&index_b, "alpha").await, vec![20]);
     assert_eq!(search_term(&index_b, "gamma").await, vec![21]);
+
+    // 3. Plugin path cross-store isolation on the SAME unprefixed `&cache`:
+    // unverified opens receive distinct `unverified/{uuid}` namespaces so A and B
+    // never cross-contaminate.
+    let custom_a_plugin: Arc<dyn IndexStore> = Arc::new(CustomIndexStore {
+        inner: base_store_a.clone(),
+    });
+    let plugin_a = InvertedIndexPlugin
+        .load_index(
+            custom_a_plugin,
+            &details_a,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &cache,
+        )
+        .await
+        .unwrap();
+    let plugin_a_inv = plugin_a.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    assert_eq!(search_term(plugin_a_inv, "alpha").await, vec![10]);
+
+    let plugin_b = InvertedIndexPlugin
+        .load_index(
+            custom_b,
+            &details_b,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &cache,
+        )
+        .await
+        .unwrap();
+    let plugin_b_inv = plugin_b.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    assert_eq!(search_term(plugin_b_inv, "alpha").await, vec![20]);
+    assert_eq!(search_term(plugin_b_inv, "gamma").await, vec![21]);
 }
 
 /// Verified plugin loads must release request-owned `IndexStore`/`Storage`/wrapper
@@ -613,7 +650,8 @@ impl CacheBackend for SimulatedTieredBackend {
     }
 
     async fn num_entries(&self) -> usize {
-        self.ram_only.lock().unwrap().len() + self.ram_persistent.num_entries().await
+        let ram_only_entries = self.ram_only.lock().unwrap().len();
+        ram_only_entries + self.ram_persistent.num_entries().await
     }
 
     async fn size_bytes(&self) -> usize {
@@ -794,8 +832,8 @@ async fn test_zero_capacity_to_nonzero_resize_cross_endpoint_isolation() {
         shared_index_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
-    let details_a = write_v2_fts_docs(&writer_a, &[("shared", 1), ("only_a", 2)]).await;
-    let details_b = write_v2_fts_docs(&writer_b, &[("shared", 101), ("only_b", 102)]).await;
+    let details_a = write_v2_fts_docs(&writer_a, &[("shared", 1), ("onlya", 2)]).await;
+    let details_b = write_v2_fts_docs(&writer_b, &[("shared", 101), ("onlyb", 102)]).await;
 
     let backend = Arc::new(QuickCacheBackend::with_capacity(0));
     let cache = LanceCache::with_backend(backend.clone());
@@ -872,8 +910,8 @@ async fn test_zero_capacity_to_nonzero_resize_cross_endpoint_isolation() {
         .unwrap();
     let inv_b = idx_b.as_any().downcast_ref::<InvertedIndex>().unwrap();
     assert_eq!(search_term(inv_b, "shared").await, vec![101]);
-    assert_eq!(search_term(inv_b, "only_b").await, vec![102]);
-    assert!(search_term(inv_b, "only_a").await.is_empty());
+    assert_eq!(search_term(inv_b, "onlyb").await, vec![102]);
+    assert!(search_term(inv_b, "onlya").await.is_empty());
 }
 
 /// Compact `AddressDocIdLookup` Moka weights: `Identity` charges 0 bytes of
@@ -1198,6 +1236,62 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
     assert!(
         inv_a.prewarmed_query_state_ready(false),
         "rejected snapshot.prewarm() must not clear live handle shared readiness flags"
+    );
+
+    // Idle snapshot must fail closed on fuzzy expansion and combined-field search/stats
+    // instead of silently returning empty results over its empty `partitions` vec.
+    let probe_tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let fuzzy_params = FtsSearchParams::new().with_fuzziness(Some(1));
+    assert!(
+        snapshot
+            .expand_fuzzy_tokens(&probe_tokens, &fuzzy_params)
+            .is_err(),
+        "expand_fuzzy_tokens must reject idle FtsMappingSnapshot"
+    );
+    let live_col = crate::scalar::inverted::CombinedFieldColumn {
+        column: "doc".to_owned(),
+        weight: 1.0,
+        indices: vec![Arc::new(inv_a.clone())],
+        stale_rows: None,
+    };
+    let live_scorer = crate::scalar::inverted::build_combined_bm25_scorer(
+        &[live_col],
+        &probe_tokens,
+        crate::scalar::inverted::CombinedCorpusStats::IndexOnly,
+        None,
+    )
+    .await
+    .unwrap();
+    let snap_col = crate::scalar::inverted::CombinedFieldColumn {
+        column: "doc".to_owned(),
+        weight: 1.0,
+        indices: vec![snapshot.clone()],
+        stale_rows: None,
+    };
+    assert!(
+        crate::scalar::inverted::build_combined_bm25_scorer(
+            std::slice::from_ref(&snap_col),
+            &probe_tokens,
+            crate::scalar::inverted::CombinedCorpusStats::IndexOnly,
+            None,
+        )
+        .await
+        .is_err(),
+        "build_combined_bm25_scorer must reject idle FtsMappingSnapshot"
+    );
+    assert!(
+        crate::scalar::inverted::combined_fields_search(
+            &[snap_col],
+            &probe_tokens,
+            &FtsSearchParams::new().with_limit(Some(10)),
+            Operator::Or,
+            &live_scorer,
+            Arc::new(NoFilter),
+            &NoOpMetricsCollector,
+        )
+        .await
+        .is_err(),
+        "combined_fields_search must reject idle FtsMappingSnapshot"
     );
 
     let empty_schema = Arc::new(Schema::new(vec![
@@ -1542,46 +1636,51 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
         }
     }
 
-    // 2. Partitioned V1 (non-V2 posting layout): coalesce leader + waiter on Moka.
+    // 2. Partitioned legacy non-`POSTING_COL` layout (triggers
+    // `PHYSICAL_LEGACY_POSTING_SENTINEL` -> `load_direct_partitioned`):
+    // copy the real 0.27.0 legacy `tokens/invert/docs` files into partition 0
+    // with `metadata.lance` (`TokenSetFormat::Arrow`) and coalesce leader +
+    // waiter on Moka.
     {
-        let dir = TempObjDir::default();
+        let legacy_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../test_data/0.27.0/legacy_fts_index/_indices/14e07e1c-324a-4bae-bc3a-753ed66d41fc",
+        );
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let dir_path = std::path::Path::new(dir.as_str());
+        std::fs::copy(legacy_src.join("tokens.lance"), dir_path.join("part_0_tokens.lance"))
+            .unwrap();
+        std::fs::copy(legacy_src.join("invert.lance"), dir_path.join("part_0_invert.lance"))
+            .unwrap();
+        std::fs::copy(legacy_src.join("docs.lance"), dir_path.join("part_0_docs.lance")).unwrap();
+
+        let obj_path = lance_io::storage::Path::from_filesystem_path(dir_path).unwrap();
         let writer_store = Arc::new(LanceIndexStore::new(
             Storage::local().into(),
-            dir.clone(),
+            obj_path.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("doc", DataType::Utf8, false),
-            Field::new(ROW_ADDR, DataType::UInt64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(StringArray::from(vec!["alpha beta", "beta gamma"])),
-                Arc::new(UInt64Array::from(vec![10_u64, 20_u64])),
-            ],
-        )
-        .unwrap();
-        let stream = Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            futures::stream::iter(vec![Ok(batch)]),
-        ));
-        let params = InvertedIndexParams::default()
-            .stem(false)
-            .remove_stop_words(false)
-            .format_version(InvertedListFormatVersion::V1);
-        let mut builder = InvertedIndexBuilder::new(params);
-        let files = builder
-            .update(stream, writer_store.as_ref(), None)
+        let mut meta_writer = writer_store
+            .new_index_file(
+                crate::scalar::inverted::METADATA_FILE,
+                Arc::new(Schema::empty()),
+            )
             .await
             .unwrap();
-        let details = builder
-            .into_created_index(
-                files,
-                crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
-            )
-            .unwrap()
-            .index_details;
+        let metadata = HashMap::from([
+            ("partitions".to_owned(), serde_json::to_string(&vec![0_u64]).unwrap()),
+            (
+                "params".to_owned(),
+                serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+            ),
+            (
+                TOKEN_SET_FORMAT_KEY.to_owned(),
+                TokenSetFormat::Arrow.to_string(),
+            ),
+        ]);
+        meta_writer.finish_with_metadata(metadata).await.unwrap();
+
+        let details =
+            prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails::default()).unwrap();
 
         let leader_entered = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1593,7 +1692,7 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
         let rx_clone = release_rx.clone();
         let calls_clone = invert_calls.clone();
         wrapper.policy.lock().unwrap().set_before_policy(
-            "pause_v1_posting",
+            "pause_legacy_v1_posting",
             Arc::new(move |_, path| {
                 if path.filename() == Some("part_0_invert.lance")
                     && calls_clone.fetch_add(1, Ordering::SeqCst) == 0
@@ -1610,7 +1709,7 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
         storage.apply_wrapper(&wrapper);
         let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
             Arc::new(storage),
-            dir.clone(),
+            obj_path,
             Arc::new(LanceCache::no_cache()),
         ));
         let cache = LanceCache::with_capacity(8 * 1024 * 1024);
@@ -1621,13 +1720,7 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             let cache = cache.clone();
             async move {
                 InvertedIndexPlugin
-                    .load_index(
-                        store,
-                        &details,
-                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
-                        None,
-                        &cache,
-                    )
+                    .load_index(store, &details, 0, None, &cache)
                     .await
             }
         });
@@ -1639,13 +1732,7 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             let cache = cache.clone();
             async move {
                 InvertedIndexPlugin
-                    .load_index(
-                        store,
-                        &details,
-                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
-                        None,
-                        &cache,
-                    )
+                    .load_index(store, &details, 0, None, &cache)
                     .await
             }
         });
@@ -1653,28 +1740,58 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
         assert_eq!(
             invert_calls.load(Ordering::SeqCst),
             1,
-            "second caller must coalesce behind leader on partitioned V1 open"
+            "second caller must coalesce behind leader on partitioned LegacyV1 open"
         );
         release_tx.send(()).unwrap();
 
         let idx1 = t1
             .await
             .unwrap()
-            .expect("leader partitioned V1 open must succeed");
+            .expect("leader partitioned LegacyV1 open must succeed");
         let idx2 = t2
             .await
             .unwrap()
-            .expect("coalesced waiter partitioned V1 open must succeed");
+            .expect("coalesced waiter partitioned LegacyV1 open must succeed");
         for idx in [idx1, idx2] {
             let inv = idx.as_any().downcast_ref::<InvertedIndex>().unwrap();
-            assert_eq!(search_term(inv, "beta").await, vec![10, 20]);
+            assert!(
+                inv.physical_handle_ref().is_none(),
+                "LegacyV1 non-POSTING_COL partition must fall back to load_direct_partitioned"
+            );
+            assert!(
+                inv.partitions[0].inverted_list.is_legacy_layout(),
+                "fixture must exercise the real LegacyV1 (no POSTING_COL) layout"
+            );
+            let tokens = Arc::new(Tokens::new(vec!["happy".to_owned()], DocType::Text));
+            let params = Arc::new(FtsSearchParams::default().with_limit(Some(10)));
+            let hits = inv
+                .bm25_search_documents(
+                    tokens,
+                    params,
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(hits.len(), 1);
         }
     }
 
-    // 3. Transient `metadata.lance` I/O failure with no `tokens.lance`: both
-    // leader and coalesced waiter must preserve concrete `Error::IO`.
+    // 3. One-shot transient `metadata.lance` I/O failure on a real V2 index
+    // (no `tokens.lance`; any retry of `metadata.lance` would succeed): both
+    // leader and coalesced waiter must preserve the exact original `Error::IO`
+    // without retrying `metadata.lance` or returning an internal sentinel.
     {
         let dir = TempObjDir::default();
+        let writer_store = Arc::new(LanceIndexStore::new(
+            Storage::local().into(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let details = write_v2_fts_docs(&writer_store, &[("alpha", 1), ("beta", 2)]).await;
+
         let leader_entered = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let release_rx = Arc::new(Mutex::new(Some(release_rx)));
@@ -1685,16 +1802,16 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
         let rx_clone = release_rx.clone();
         let calls_clone = metadata_calls.clone();
         wrapper.policy.lock().unwrap().set_before_policy(
-            "fail_metadata_io",
+            "fail_metadata_io_once",
             Arc::new(move |_, path| {
-                if path.filename() == Some(crate::scalar::inverted::METADATA_FILE) {
-                    if calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
-                        entered_clone.notify_one();
-                        if let Some(rx) = rx_clone.lock().unwrap().take() {
-                            let _ = rx.recv_timeout(Duration::from_secs(5));
-                        }
+                if path.filename() == Some(crate::scalar::inverted::METADATA_FILE)
+                    && calls_clone.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    entered_clone.notify_one();
+                    if let Some(rx) = rx_clone.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
                     }
-                    return Err(Error::io("simulated metadata.lance I/O failure"));
+                    return Err(Error::io("simulated one-shot metadata.lance I/O failure"));
                 }
                 Ok(())
             }),
@@ -1706,8 +1823,6 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             dir.clone(),
             Arc::new(LanceCache::no_cache()),
         ));
-        let details = prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails::default())
-            .unwrap();
         let cache = LanceCache::with_capacity(8 * 1024 * 1024);
 
         let t1 = tokio::spawn({
@@ -1758,9 +1873,114 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             );
             assert!(
                 err.to_string()
-                    .contains("simulated metadata.lance I/O failure"),
+                    .contains("simulated one-shot metadata.lance I/O failure"),
                 "expected original I/O failure message, got {err}"
             );
         }
+        assert_eq!(
+            metadata_calls.load(Ordering::SeqCst),
+            1,
+            "coalesced waiter must receive leader's original Error::IO without re-opening metadata.lance"
+        );
     }
+}
+
+/// Verified `FtsMappingSnapshot` DeepSizeOf accounting: snapshot entries must
+/// report positive child weight that scales with partition count while staying
+/// strictly lightweight (excluding `PhysicalInvertedIndex` payload weight).
+#[tokio::test]
+async fn test_mapping_snapshot_deep_size_accounting() {
+    let dir_one = TempObjDir::default();
+    let store_one = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_one.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let details_one = write_v2_fts_docs(&store_one, &[("alpha", 1), ("beta", 2)]).await;
+
+    let dir_two = TempObjDir::default();
+    let store_two = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir_two.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let params = InvertedIndexParams::default()
+        .stem(false)
+        .remove_stop_words(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let format_version = params.resolved_format_version();
+    for (part_id, term, row_id) in [(0_u64, "alpha", 10_u64), (1_u64, "beta", 20_u64)] {
+        let mut builder = InnerBuilder::new_with_format_version_and_block_size(
+            part_id,
+            false,
+            TokenSetFormat::default(),
+            format_version,
+            params.posting_block_size(),
+        )
+        .with_identity_column(ROW_ADDR);
+        builder.tokens.get_or_add(term);
+        let mut posting = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            false,
+            format_version.posting_tail_codec(),
+            params.posting_block_size(),
+        );
+        posting.add(0, PositionRecorder::Count(1));
+        builder.posting_lists.push(posting);
+        builder.docs.append(row_id, 3);
+        builder.write(store_two.as_ref()).await.unwrap();
+    }
+    write_test_metadata(&store_two, vec![0, 1], params).await;
+    let details_two = prost_types::Any::from_msg(&crate::pbold::InvertedIndexDetails {
+        document_granularity: crate::pbold::inverted_index_details::DocumentGranularity::Row as i32,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let cache = LanceCache::with_capacity(8 * 1024 * 1024);
+    let idx_one = InvertedIndexPlugin
+        .load_index(
+            store_one,
+            &details_one,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &cache,
+        )
+        .await
+        .unwrap();
+    let inv_one = idx_one.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let snap_one_dyn = InvertedIndexPlugin
+        .cache_snapshot(inv_one)
+        .unwrap()
+        .expect("1-partition verified snapshot");
+    let snap_one = snap_one_dyn.as_any().downcast_ref::<InvertedIndex>().unwrap();
+
+    let idx_two = InvertedIndexPlugin
+        .load_index(
+            store_two,
+            &details_two,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &cache,
+        )
+        .await
+        .unwrap();
+    let inv_two = idx_two.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let snap_two_dyn = InvertedIndexPlugin
+        .cache_snapshot(inv_two)
+        .unwrap()
+        .expect("2-partition verified snapshot");
+    let snap_two = snap_two_dyn.as_any().downcast_ref::<InvertedIndex>().unwrap();
+
+    let mut ctx = lance_core::deepsize::Context::default();
+    let snap_one_children = snap_one.deep_size_of_children(&mut ctx);
+    let mut ctx2 = lance_core::deepsize::Context::default();
+    let snap_two_children = snap_two.deep_size_of_children(&mut ctx2);
+    assert!(
+        snap_one_children > 0,
+        "FtsMappingSnapshot must report non-zero DeepSizeOf child memory"
+    );
+    assert!(
+        snap_two_children > snap_one_children,
+        "FtsMappingSnapshot DeepSizeOf ({snap_two_children}) must scale with partition count (> {snap_one_children})"
+    );
 }
