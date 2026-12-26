@@ -2971,3 +2971,179 @@ def test_dataset_sample_subclass_list_override_and_private_slots(tmp_path):
         8,
         9,
     ]
+
+
+def test_maybe_sample_aggregate_retains_saved_filter(tmp_path):
+    # Gatekeeper repro: saved filter keeps even rows (sum 90, not 210).
+    data = pa.table({"id": range(6), "value": [10, 20, 30, 40, 50, 60]})
+    uri = tmp_path / "gate"
+    lance.write_dataset(data, uri, max_rows_per_file=2)
+    aggregate = _substrait_aggregate(data, "SELECT sum(value) AS value FROM source")
+    view = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": "id % 2 = 0",
+            "columns": {"twice": "value * 2"},
+            "substrait_aggregate": aggregate,
+        },
+    )
+    actual = pa.Table.from_batches(
+        list(maybe_sample(view, len(data), ["value"], filt="value is not null"))
+    )
+    assert actual.to_pylist() == [{"value": 90}]
+
+    # Aliased sum, count(*) with null even row, grouped sum, column forms, and comments.
+    data2 = pa.table(
+        {
+            "id": range(6),
+            "g": [0, 0, 0, 1, 1, 1],
+            "value": [10, 20, None, 40, 50, 60],
+        }
+    )
+    uri2 = tmp_path / "extra"
+    lance.write_dataset(data2, uri2, max_rows_per_file=2)
+    sum_alias = _substrait_aggregate(
+        data2, "SELECT sum(value) AS total, count(*) AS n FROM source"
+    )
+    for saved_cols in (None, ["id"], {"twice": "value * 2"}):
+        opts = {"filter": "id % 2 = 0", "substrait_aggregate": sum_alias}
+        if saved_cols is not None:
+            opts["columns"] = saved_cols
+        v = lance.dataset(uri2, default_scan_options=opts)
+        for req_cols in (
+            ["value"],
+            ("value",),
+            np.array(["value"]),
+            ["value", "value"],
+        ):
+            got = pa.Table.from_batches(
+                list(maybe_sample(v, len(data2), req_cols, filt="value is not null"))
+            )
+            assert got.to_pylist() == [{"total": 60, "n": 2}]
+
+    grouped = _substrait_aggregate(
+        data2, "SELECT g, sum(value) AS total FROM source GROUP BY g"
+    )
+    gv = lance.dataset(
+        uri2,
+        default_scan_options={"filter": "id % 2 = 0", "substrait_aggregate": grouped},
+    )
+    got_g = pa.Table.from_batches(
+        list(maybe_sample(gv, len(data2), ["value"], filt="value is not null"))
+    ).sort_by("g")
+    assert got_g.to_pylist() == [{"g": 0, "total": 10}, {"g": 1, "total": 50}]
+
+    comment_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": "id % 2 = 0 -- evens",
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_c = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                comment_v, len(data2), ["value"], filt="value is not null -- ok"
+            )
+        )
+    )
+    assert got_c.to_pylist() == [{"total": 60, "n": 2}]
+
+    import pyarrow.compute as pc
+
+    pa_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": pc.field("id") >= 2,
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_pa = pa.Table.from_batches(
+        list(
+            maybe_sample(pa_v, len(data2), ["value"], filt=pc.field("value").is_valid())
+        )
+    )
+    assert got_pa.to_pylist() == [{"total": 150, "n": 3}]
+
+    # Saved dictionary filter wrappers and trailing SQL semicolons.
+    dict_expr_v = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": {"expr_filter": "id % 2 = 0"},
+            "substrait_aggregate": aggregate,
+        },
+    )
+    got_dict_expr = pa.Table.from_batches(
+        list(maybe_sample(dict_expr_v, len(data), ("value",), filt="value is not null"))
+    )
+    assert got_dict_expr.to_pylist() == [{"value": 90}]
+
+    dict_filter_v = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": {"filter": "id % 2 = 0;"},
+            "substrait_aggregate": aggregate,
+        },
+    )
+    got_dict_filter = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                dict_filter_v, len(data), ["value"], filt="value is not null; -- ok"
+            )
+        )
+    )
+    assert got_dict_filter.to_pylist() == [{"value": 90}]
+
+    dict_pa_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": {"expr_filter": pc.field("id") >= 2},
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_dict_pa = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                dict_pa_v, len(data2), ["value"], filt=pc.field("value").is_valid()
+            )
+        )
+    )
+    assert got_dict_pa.to_pylist() == [{"total": 150, "n": 3}]
+
+    semi_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": "id % 2 = 0;",
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    got_semi = pa.Table.from_batches(
+        list(
+            maybe_sample(
+                semi_v, len(data2), ["value"], filt="value is not null;; /* ok */"
+            )
+        )
+    )
+    assert got_semi.to_pylist() == [{"total": 60, "n": 2}]
+
+    non_nested_v = lance.dataset(
+        uri,
+        default_scan_options={
+            "filter": "id >= 0 /* /* */ AND id = 2 -- */",
+            "substrait_aggregate": aggregate,
+        },
+    )
+    got_non_nested = pa.Table.from_batches(
+        list(maybe_sample(non_nested_v, len(data), ["value"], filt="id >= 0"))
+    )
+    assert got_non_nested.to_pylist() == [{"value": 30}]
+
+    bad_semi_v = lance.dataset(
+        uri2,
+        default_scan_options={
+            "filter": "id % 2 = 0; LIMIT 1",
+            "substrait_aggregate": sum_alias,
+        },
+    )
+    with pytest.raises(ValueError, match="Error parsing filter"):
+        list(maybe_sample(bad_semi_v, len(data2), ["value"], filt="value is not null"))
