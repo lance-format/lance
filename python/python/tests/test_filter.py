@@ -368,6 +368,39 @@ def test_delete_with_float_dictionary_filter(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
+    "predicate,matches",
+    [
+        ("stars >= 3.5", lambda v: v >= 3.5),
+        ("stars < 3.5", lambda v: v < 3.5),
+        ("stars = 4.0", lambda v: v == 4),
+        ("stars != 4.5", lambda v: True),
+        ("stars IN (0.5, 1, 5.0)", lambda v: v in (1, 5)),
+        ("stars NOT IN (0.5, 3)", lambda v: v != 3),
+        ("stars BETWEEN 0.5 AND 3.5", lambda v: v <= 3),
+        ("stars < 1e30", lambda v: True),
+    ],
+)
+@pytest.mark.parametrize("index", [None, "BTREE", "BITMAP"])
+def test_sql_filter_on_integer_categorical(tmp_path: Path, predicate, matches, index):
+    # pandas stores a categorical as a dictionary, here of int64 values.
+    stars = [1, 3, 5, 4, None, 3]
+    frame = pd.DataFrame({"id": range(6), "stars": pd.Categorical(stars)})
+    dataset = lance.write_dataset(frame, tmp_path)
+    assert pa.types.is_dictionary(dataset.schema.field("stars").type)
+    if index is not None:
+        dataset.create_scalar_index("stars", index)
+
+    expected = [i for i, v in enumerate(stars) if v is not None and matches(v)]
+    rows = dataset.to_table(columns=["id"], filter=predicate)
+    assert sorted(rows["id"].to_pylist()) == expected
+    assert dataset.count_rows(predicate) == len(expected)
+
+    dataset.delete(predicate)
+    remaining = dataset.to_table(columns=["id"])["id"].to_pylist()
+    assert sorted(remaining) == [i for i in range(6) if i not in expected]
+
+
+@pytest.mark.parametrize(
     "predicate,expected",
     [
         ("array_has({c}, 0.0)", [0, 1, 4]),
