@@ -1849,6 +1849,115 @@ def test_metadata_columns(tmp_path, granularity):
         assert torch.cat([batch[name] for batch in batches]).tolist() == values
 
 
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("version", [1, 2])
+def test_blob_column_paths(tmp_path, version, sharded):
+    """Blob columns in a struct, or named by a quoted path, are read as files."""
+    payloads = [None, *(f"blob-{i}".encode() for i in range(1, 6))]
+    if version == 1:
+        blobs = pa.array(payloads, pa.large_binary())
+        metadata = {"lance-encoding:blob": "true"}
+        nested = pa.field("image", pa.large_binary(), metadata=metadata)
+        spaced = pa.field("my image", pa.large_binary(), metadata=metadata)
+    else:
+        blobs = lance.blob_array(payloads)
+        nested, spaced = lance.blob_field("image"), lance.blob_field("my image")
+    ids = pa.array(range(6))
+    meta = pa.StructArray.from_arrays(
+        [ids, blobs], fields=[pa.field("x", "int64"), nested]
+    )
+    table = pa.table(
+        [meta, blobs],
+        schema=pa.schema([pa.field("meta", meta.type), spaced]),
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, data_storage_version="2.1" if version == 1 else "2.2"
+    )
+
+    def read(columns):
+        rows = {}
+        for batch in LanceDataset(
+            ds,
+            batch_size=4,
+            columns=columns,
+            sampler=ShardedBatchSampler(0, 1) if sharded else None,
+            to_tensor_fn=lambda batch, **_: batch,
+        ):
+            for name in columns:
+                rows.setdefault(name, []).extend(batch[name])
+        return {
+            name: [value and value.read() for value in values]
+            for name, values in rows.items()
+            if name != "meta.x"
+        }
+
+    assert read(["meta.x", "meta.image"]) == {"meta.image": payloads}
+    assert read(["`my image`"]) == {"`my image`": payloads}
+    columns = {"a": "meta.image", "b": "`meta`.`image`", "c": "`my image`"}
+    assert read(columns) == dict.fromkeys("abc", payloads)
+
+    # The first value is null, so there is no file in the first place.
+    for column in ["meta.image", "my image"]:
+        with pytest.raises(NotImplementedError, match="to_tensor_fn"):
+            next(iter(LanceDataset(ds, batch_size=4, columns=[column])))
+
+
+def test_nested_blob_column_with_filtered_samples(tmp_path):
+    blobs = lance.blob_array([b"a", b"b", b"c", b"d"])
+    meta = pa.StructArray.from_arrays([blobs], fields=[lance.blob_field("image")])
+    schema = pa.schema([pa.field("id", "int64"), pa.field("meta", meta.type)])
+    table = pa.table([pa.array([None, None, 2, 3]), meta], schema=schema)
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+    dataset = LanceDataset(
+        ds,
+        batch_size=4,
+        columns=["id", "meta.image"],
+        samples=2,
+        filter="id IS NOT NULL",
+        to_tensor_fn=lambda batch, **_: batch,
+    )
+    (batch,) = list(dataset)
+    assert sorted(batch["id"].to_pylist()) == [2, 3]
+    assert sorted(blob.read() for blob in batch["meta.image"]) == [b"c", b"d"]
+
+
+def test_sql_expression_named_like_nested_blob_column(tmp_path):
+    """``meta.score-1`` is a field path, but a subtraction as an SQL expression."""
+    blobs = lance.blob_array([b"a", b"b"])
+    names = ["score-1", "score-1 +"]
+    meta = pa.StructArray.from_arrays(
+        [pa.array([10, 20]), blobs, blobs],
+        fields=[pa.field("score", "int64"), *map(lance.blob_field, names)],
+    )
+    table = pa.table([meta], schema=pa.schema([pa.field("meta", meta.type)]))
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+
+    (batch,) = LanceDataset(ds, batch_size=2, columns={"x": "meta.score-1"})
+    assert batch.tolist() == [9, 19]
+    dataset = LanceDataset(ds, batch_size=2, columns={"x": "meta.score-1 +"})
+    with pytest.raises(ValueError, match="score-1"):
+        list(dataset)
+    for columns in [{"x": "meta.`score-1`"}, ["meta.score-1"]]:
+        (batch,) = LanceDataset(
+            ds, batch_size=2, columns=columns, to_tensor_fn=lambda b, **_: b
+        )
+        (files,) = [batch[name] for name in columns]
+        assert [file.read() for file in files] == [b"a", b"b"]
+
+
+def test_empty_blob_batch_needs_to_tensor_fn(tmp_path):
+    table = pa.table(
+        [lance.blob_array([b"a"])], schema=pa.schema([lance.blob_field("image")])
+    )
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+    empty = pa.record_batch({"_rowid": pa.array([], pa.uint64())})
+    dataset = LanceDataset(
+        ds, batch_size=1, columns=["image"], sampler=lambda *_, **__: iter([empty])
+    )
+    with pytest.raises(NotImplementedError, match="to_tensor_fn"):
+        list(dataset)
+
+
 def test_nested_columns_with_blobs(tmp_path):
     payloads = [f"blob-{i}".encode() for i in range(4)]
     ds = lance.write_dataset(
