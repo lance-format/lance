@@ -436,6 +436,140 @@ def test_add_columns_udf_schema_reads_only_legacy_blobs(tmp_path):
     assert (value["old"], value["span"]) == (row["old"], row["span"])
 
 
+@pytest.mark.parametrize("use_fragments", [False, True])
+@pytest.mark.parametrize("decorated", [False, True])
+@pytest.mark.parametrize(
+    "read_columns",
+    [
+        ["a"],
+        ["`a`"],
+        ["```a```"],
+        ["`a``b`"],
+        ["*"],
+        ["`*`.x"],
+        ["s.x", "_rowid"],
+        ["my col", "a-b", "select", "_rowaddr"],
+    ],
+)
+def test_add_columns_udf_infers_schema_from_quoted_and_special_columns(
+    tmp_path, read_columns, decorated, use_fragments
+):
+    table = pa.table(
+        {
+            "a": [1, 2],
+            "`a`": ["bt1", "bt2"],
+            "a`b": [3, 4],
+            "`a``b`": ["bt3", "bt4"],
+            "*": [{"x": 10, "y": 20}, {"x": 30, "y": 40}],
+            "`*`": ["star_bt1", "star_bt2"],
+            "s": [{"x": 5, "y": 6}, {"x": 7, "y": 8}],
+            "`s`": ["not_struct1", "not_struct2"],
+            "my col": [11, 12],
+            "a-b": [13, 14],
+            "select": [15, 16],
+            "other": ["o1", "o2"],
+        }
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    seen = []
+
+    def mirror(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch(
+            [batch.column(i) for i in range(batch.num_columns)],
+            [f"out_{i}" for i in range(batch.num_columns)],
+        )
+
+    udf = lance.batch_udf()(mirror) if decorated else mirror
+    if use_fragments:
+        dataset.get_fragments()[0].merge_columns(udf, columns=read_columns)
+    else:
+        dataset.add_columns(udf, read_columns=read_columns)
+
+    sample, batch = seen
+    assert sample.equals(batch)
+
+
+@pytest.mark.parametrize("read_columns", [["old", "new"], ["*", "new"], ["s"]])
+def test_add_columns_udf_infers_schema_from_mixed_blobs_with_backtick_siblings(
+    tmp_path, read_columns
+):
+    def legacy_blob(name):
+        metadata = {"lance-encoding:blob": "true"}
+        return pa.field(name, pa.large_binary(), metadata=metadata)
+
+    nested = pa.struct([legacy_blob("old"), legacy_blob("new")])
+    schema = pa.schema(
+        [
+            legacy_blob("old"),
+            pa.field("`old`", pa.string()),
+            legacy_blob("*"),
+            pa.field("`*`", pa.string()),
+            pa.field("s", nested),
+            pa.field("`s`", pa.string()),
+            legacy_blob("new"),
+        ]
+    )
+    rows = [
+        {
+            "old": b"abc",
+            "`old`": "not_blob",
+            "*": b"star",
+            "`*`": "not_star",
+            "s": {"old": b"defg", "new": b"hi"},
+            "`s`": "not_struct",
+            "new": b"jk",
+        }
+    ]
+    lance.write_dataset(
+        pa.Table.from_pylist(rows, schema), tmp_path, data_storage_version="2.1"
+    )
+    append_schema = pa.schema(
+        [
+            pa.field("s", pa.struct([legacy_blob("new")])),
+            legacy_blob("new"),
+        ]
+    )
+    lance.write_dataset(
+        pa.Table.from_pylist([{"s": {"new": b"l"}, "new": b"m"}], append_schema),
+        tmp_path,
+        mode="append",
+        data_storage_version="2.2",
+    )
+    dataset = lance.dataset(tmp_path)
+    seen = []
+
+    def one(batch):
+        seen.append(batch.slice(0, 1))
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    dataset.add_columns(one, read_columns=read_columns)
+
+    sample, first, _ = seen
+    assert sample.equals(first)
+    row = sample.to_pylist()[0]
+    if "old" in row:
+        assert row["old"] == b"abc"
+    if "*" in row:
+        assert row["*"] == b"star"
+    if "s" in row:
+        assert row["s"]["old"] == b"defg"
+        assert row["s"]["new"]["size"] == 2
+
+
+def test_add_columns_udf_rejects_missing_column_matching_backtick_sibling(tmp_path):
+    dataset = lance.write_dataset(pa.table({"`A`": ["bt1", "bt2"]}), tmp_path)
+
+    @lance.batch_udf()
+    def one(batch):
+        return pa.record_batch([pa.array([1] * batch.num_rows)], ["one"])
+
+    with pytest.raises(ValueError, match="No field named a"):
+        dataset.add_columns(one, read_columns=["a"])
+    with pytest.raises(ValueError, match='No field named "my col"'):
+        dataset.add_columns(one, read_columns=["my col"])
+
+
 def test_add_columns_from_rbr(tmp_path):
     tab = pa.table({"a": range(100), "b": range(100)})
     dataset = lance.write_dataset(tab, tmp_path / "dataset", max_rows_per_file=25)
