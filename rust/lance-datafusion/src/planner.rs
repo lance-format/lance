@@ -5851,10 +5851,18 @@ mod tests {
         expected.sort_unstable();
         assert_eq!(columns, expected);
 
-        // A call that names several fields reads all of the first one.
-        let args = vec![Expr::Column(Column::from_name(root)), lit("s1"), lit("s2")];
-        let several = datafusion_functions::core::get_field().call(args);
-        assert_eq!(Planner::column_names_in_expr(&several.field("s3")), [child]);
+        // One call can name several fields. A step that is not a name ends the path.
+        for (last, expected) in [
+            (lit("s2"), format!("{child}.s2.s3")),
+            (lit(1), child.into()),
+        ] {
+            let args = vec![Expr::Column(Column::from_name(root)), lit("s1"), last];
+            let several = datafusion_functions::core::get_field().call(args);
+            assert_eq!(
+                Planner::column_names_in_expr(&several.field("s3")),
+                [expected]
+            );
+        }
     }
 
     #[test]

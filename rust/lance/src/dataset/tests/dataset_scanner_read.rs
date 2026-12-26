@@ -5465,3 +5465,55 @@ async fn test_scan_literal_column_names(#[values(false, true)] filtered: bool) {
     let actual = scanner.try_into_batch().await.unwrap();
     assert_eq!(actual, expected);
 }
+
+/// A path such as `o.m.n` needs that leaf only, not the other children of `o.m`.
+#[tokio::test]
+async fn test_nested_path_does_not_read_siblings() {
+    let nullable = |name: &str, data_type| ArrowField::new(name, data_type, true);
+    let middle = Fields::from(vec![
+        nullable("n", DataType::Int64),
+        nullable("payload", DataType::FixedSizeBinary(4096)),
+    ]);
+    let outer = Fields::from(vec![nullable("m", DataType::Struct(middle))]);
+    let data = gen_batch()
+        .col("o", array::rand_struct(outer))
+        .into_reader_rows(RowCount::from(64), BatchCount::from(4));
+    let params = WriteParams {
+        max_rows_per_file: 64,
+        ..Default::default()
+    };
+    let dataset = Dataset::write(data, "memory://", Some(params))
+        .await
+        .unwrap();
+    let storage = &dataset.table_state.storage;
+
+    // The full read also caches the file metadata.
+    let all = dataset.scan().try_into_batch().await.unwrap();
+    let expected = all["o"].as_struct()["m"].as_struct()["n"].as_primitive::<Int64Type>();
+    let siblings_bytes = 256 * 4096;
+    assert!(storage.io_stats_incremental().read_bytes >= siblings_bytes);
+
+    let mut scan = dataset.scan();
+    let projected = scan.project(&["o.m.n"]).unwrap();
+    let projected = projected.try_into_batch().await.unwrap();
+    assert_eq!(
+        projected["o.m.n"].as_primitive::<Int64Type>().values(),
+        expected.values()
+    );
+    let read_bytes = storage.io_stats_incremental().read_bytes;
+    assert!(
+        read_bytes < siblings_bytes / 10,
+        "the projection read {read_bytes} bytes"
+    );
+
+    let count = dataset
+        .count_rows(Some("o.m.n > 0".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(count, expected.values().iter().filter(|n| **n > 0).count());
+    let read_bytes = storage.io_stats_incremental().read_bytes;
+    assert!(
+        read_bytes < siblings_bytes / 10,
+        "the filter read {read_bytes} bytes"
+    );
+}
