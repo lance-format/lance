@@ -129,6 +129,53 @@ _SHARD_UINT_BITS = array("I").itemsize * 8
 
 # The path of a nested field with every name quoted, such as "`item`.`vector`".
 _QUOTED_PATH = re.compile(r"`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)+")
+# Unquoted SQL keywords that sqlparser-0.62.0 / Lance does not parse as a
+# column identifier before `IS NOT NULL`.
+_SQL_EXPRESSION_KEYWORDS = frozenset(
+    {
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "exists",
+        "false",
+        "interval",
+        "not",
+        "null",
+        "trim",
+        "true",
+    }
+)
+
+
+def _is_unquoted_sql_identifier(
+    name: str, filt: str, dataset: Optional[lance.LanceDataset]
+) -> bool:
+    """Whether *name* parses as an unquoted column identifier in Lance SQL."""
+    if not name or name.lower() in _SQL_EXPRESSION_KEYWORDS:
+        return False
+    first = name[0]
+    if first.isascii():
+        if not (first.isalpha() or first in ("_", "#", "@")):
+            return False
+    elif first.isspace():
+        return False
+    for ch in name[1:]:
+        if ch.isascii():
+            if not (ch.isalnum() or ch in ("_", "$", "#", "@")):
+                return False
+        elif ch.isspace():
+            return False
+    if name.isascii():
+        return True
+    if dataset is not None and hasattr(dataset, "_ds"):
+        try:
+            dataset._ds.scanner(
+                columns=[], filter=filt, use_scalar_index=False
+            ).explain_plan(verbose=False)
+        except (ValueError, OSError):
+            return False
+        return True
+    return True
 
 
 def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
@@ -142,6 +189,92 @@ def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
     return shards
 
 
+def _matches_not_null_filter(identifier: str, filt: str) -> bool:
+    return (
+        filt.startswith(identifier)
+        and filt[len(identifier) :].lower() == " is not null"
+    )
+
+
+def _matches_partial_not_null_filter(
+    column: str, filt: str, dataset: lance.LanceDataset
+) -> bool:
+    if _matches_not_null_filter(_quoted(column), filt) or _matches_not_null_filter(
+        column, filt
+    ):
+        return True
+    if filt.lower() not in (
+        f"{column} is not null".lower(),
+        f"{_quoted(column)} is not null".lower(),
+    ):
+        return False
+    if not isinstance(dataset, lance.LanceDataset):
+        return False
+    plain = lance.LanceDataset.__copy__(dataset)
+    defaults = getattr(plain, "_default_scan_options", None)
+    if defaults:
+        plain._default_scan_options = {
+            k: v
+            for k, v in defaults.items()
+            if k
+            in (
+                "nearest",
+                "minhash_search",
+                "full_text_query",
+                "full_text_search",
+                "prefilter",
+            )
+            and v is not None
+        }
+    canonical_col = column if "." in column else _quoted(column)
+    canonical_filt = f"{canonical_col} is not null"
+    try:
+        plan_user = plain.scanner(
+            columns=[column], filter=filt, use_scalar_index=False
+        ).explain_plan(verbose=False)
+        plan_canon = plain.scanner(
+            columns=[column], filter=canonical_filt, use_scalar_index=False
+        ).explain_plan(verbose=False)
+    except Exception:
+        return False
+    return plan_user == plan_canon
+
+
+def _is_single_column_not_null_filter(
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    filt: Optional[str],
+    dataset: Optional[lance.LanceDataset] = None,
+) -> bool:
+    if not isinstance(filt, str) or columns is None or len(columns) != 1:
+        return False
+    filt = filt.lstrip(" \t\r\n").rstrip("; \t\r\n")
+    if isinstance(columns, dict):
+        source = next(iter(columns.values()))
+        if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
+            return False
+        return _matches_not_null_filter(source, filt)
+    try:
+        column = columns[0]
+    except TypeError:
+        return False
+    if not isinstance(column, str):
+        return False
+    if _matches_not_null_filter(_quoted(column), filt):
+        return True
+    return _is_unquoted_sql_identifier(
+        column, filt, dataset
+    ) and _matches_not_null_filter(column, filt)
+
+
+def _drop_null_batches(
+    batches: Generator[pa.RecordBatch, None, None], column: str
+) -> Generator[pa.RecordBatch, None, None]:
+    for batch in batches:
+        filtered = batch.filter(pc.is_valid(batch.column(column)))
+        if filtered.num_rows > 0:
+            yield filtered
+
+
 def _filtered_efficient_sample(
     dataset: lance.LanceDataset,
     n: int,
@@ -150,6 +283,8 @@ def _filtered_efficient_sample(
     target_takes: int,
     filter: str,
     with_row_id: Optional[bool],
+    *,
+    strip_saved_columns: bool = True,
 ) -> Generator[pa.RecordBatch, None, None]:
     if n == 0:
         return
@@ -161,14 +296,12 @@ def _filtered_efficient_sample(
                 f"Partial filtered sampling requires column names, got {columns!r}"
             )
         # Names that differ only by case are different fields.
-        drop_null = (
-            filter.startswith(source)
-            and filter[len(source) :].lower() == " is not null"
-        )
+        drop_null = _matches_not_null_filter(source, filter)
     else:
-        drop_null = len(columns) == 1 and filter.lower() in (
-            f"{columns[0]} is not null".lower(),
-            f"{_quoted(columns[0])} is not null".lower(),
+        # Accept exact matches directly; for case-only variants, ask Lance's planner
+        # whether the filter resolves to the same column as the projection.
+        drop_null = len(columns) == 1 and _matches_partial_not_null_filter(
+            columns[0], filter, dataset
         )
 
     # Explicit shard offsets and limits replace scanner defaults. Keep the
@@ -192,13 +325,16 @@ def _filtered_efficient_sample(
 
     shards = _shuffled_filtered_shards(num_shards)
 
+    scan_dataset = (
+        _without_saved_columns(dataset, columns) if strip_saved_columns else dataset
+    )
     tables = []
     remaining_rows = n
     buffered_rows = 0
     for shard in shards:
         start = shard * shard_size
         end = min(start + shard_size, total_records)
-        table = dataset.to_table(
+        table = scan_dataset.to_table(
             columns=columns,
             offset=offset + start,
             limit=(end - start),
@@ -346,19 +482,19 @@ def _ordered_binary_sample_columns(
     return names if has_binary else None
 
 
-def _sample_saved_scan(
+def _snapshot_dataset(dataset: lance.LanceDataset) -> lance.LanceDataset:
+    """Shallow-copy a dataset to pin its version while keeping a scanner override."""
+    snapshot = copy.copy(dataset)
+    if "scanner" in vars(dataset):
+        snapshot.scanner = vars(dataset)["scanner"]
+    return snapshot
+
+
+def _without_saved_columns(
     dataset: lance.LanceDataset,
-    n: int,
-    columns: Optional[Union[list[str], dict[str, str]]],
-    shuffle: bool,
-) -> pa.Table:
-    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
-    n = operator.index(n)
-    if n < 0:
-        raise ValueError("Sample larger than population or is negative")
-    if isinstance(columns, tuple):
-        # take accepts a tuple of names, the scanner only a list.
-        columns = list(columns)
+    columns: Optional[Union[list[str], dict[str, str], tuple[str, ...]]],
+) -> lance.LanceDataset:
+    """Return a shallow copy without saved ``columns`` when explicit columns apply."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}
     if (
         columns is not None
@@ -375,6 +511,23 @@ def _sample_saved_scan(
         dataset._default_scan_options = {
             key: value for key, value in defaults.items() if key != "columns"
         }
+    return dataset
+
+
+def _sample_saved_scan(
+    dataset: lance.LanceDataset,
+    n: int,
+    columns: Optional[Union[list[str], dict[str, str]]],
+    shuffle: bool,
+) -> pa.Table:
+    """Sample n rows from the dataset's default scan, in scan order unless shuffled."""
+    n = operator.index(n)
+    if n < 0:
+        raise ValueError("Sample larger than population or is negative")
+    if isinstance(columns, tuple):
+        # take accepts a tuple of names, the scanner only a list.
+        columns = list(columns)
+    dataset = _without_saved_columns(dataset, columns)
     late_columns = (
         _ordered_binary_sample_columns(dataset, columns, shuffle) if n else None
     )
@@ -485,6 +638,47 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     )
 
 
+def _unwrap_expr_filter(filt: Any) -> Any:
+    """Extract the expression filter from saved ScannerBuilder dict wrappers."""
+    seen: set[int] = set()
+    while isinstance(filt, dict):
+        if id(filt) in seen:
+            return None
+        seen.add(id(filt))
+        if "expr_filter" in filt or "search_filter" in filt:
+            filt = filt.get("expr_filter")
+        elif "filter" in filt:
+            filt = filt.get("filter")
+        else:
+            return None
+    return filt
+
+
+def _combine_filters(saved_filter: Any, scan_filter: Any) -> Any:
+    """Combine a saved filter with an explicit scan filter without replacing it."""
+    if scan_filter is None:
+        return None
+    saved_expr = _unwrap_expr_filter(saved_filter)
+    if saved_expr is None:
+        return scan_filter
+    if isinstance(scan_filter, dict) and (
+        "expr_filter" in scan_filter or "search_filter" in scan_filter
+    ):
+        if scan_filter.get("expr_filter") is None:
+            return scan_filter
+        return {
+            **scan_filter,
+            "expr_filter": _combine_filters(saved_expr, scan_filter["expr_filter"]),
+        }
+    if isinstance(scan_filter, str) and isinstance(saved_expr, str):
+        # A trailing ";" is valid SQL on its own, but not inside brackets.
+        lhs, rhs = (sql.rstrip("; \t\r\n") for sql in (saved_expr, scan_filter))
+        return f"({lhs}\n) AND ({rhs}\n)"
+    if isinstance(scan_filter, pc.Expression) and isinstance(saved_expr, pc.Expression):
+        return saved_expr & scan_filter
+    return scan_filter
+
+
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -545,6 +739,10 @@ def maybe_sample(
     if max_takes <= 0:
         raise ValueError(f"max_takes must be positive, got {max_takes}")
 
+    orig_dataset = dataset
+    has_scanner_override = isinstance(
+        dataset, lance.LanceDataset
+    ) and "scanner" in vars(dataset)
     if isinstance(dataset, (str, Path)):
         dataset = lance.dataset(dataset)
     elif type(dataset) is lance.LanceDataset:
@@ -569,12 +767,46 @@ def maybe_sample(
         include_deleted or _has_saved_row_selection(dataset)
     )
     if full_scan or scoped_sample:
-        batches = dataset.to_batches(
+        drop_null_in_memory = _is_single_column_not_null_filter(
+            columns, filt, dataset
+        ) and (include_deleted or _has_saved_row_selection(dataset))
+        if defaults.get("substrait_aggregate") is not None or (
+            defaults.get("prefilter")
+            and any(
+                defaults.get(key) is not None
+                for key in (
+                    "nearest",
+                    "minhash_search",
+                    "full_text_query",
+                    "full_text_search",
+                )
+            )
+        ):
+            # Prefiltered searches and substrait_aggregate need the filter in
+            # the scan so candidates are selected and aliased aggregate schemas
+            # are matched by DataFusion rather than dropped after scanning.
+            drop_null_in_memory = False
+        scan_filter = (
+            None
+            if drop_null_in_memory
+            else _combine_filters(defaults.get("filter"), filt)
+        )
+        scan_source = (
+            orig_dataset
+            if has_scanner_override
+            else _without_saved_columns(dataset, columns)
+        )
+        batches = scan_source.to_batches(
             columns=columns,
             batch_size=batch_size,
-            filter=filt,
+            filter=scan_filter,
             **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
+        if drop_null_in_memory:
+            target_col = (
+                next(iter(columns)) if isinstance(columns, dict) else columns[0]
+            )
+            batches = _drop_null_batches(batches, target_col)
         # A scan including deleted rows can exceed the live row count even
         # when the requested sample covers every live row.
         if full_scan and (
@@ -587,7 +819,14 @@ def maybe_sample(
         return
     if filt is not None:
         yield from _filtered_efficient_sample(
-            dataset, n, columns, batch_size, max_takes, filt, with_row_id
+            dataset,
+            n,
+            columns,
+            batch_size,
+            max_takes,
+            filt,
+            with_row_id,
+            strip_saved_columns=not has_scanner_override,
         )
         return
 
@@ -779,7 +1018,7 @@ class FragmentSampler(Sampler):
                 with_row_id=with_row_id,
             )
             return
-        scanner = dataset.scanner(
+        scanner = _without_saved_columns(dataset, columns).scanner(
             batch_size=batch_size,
             columns=columns,
             filter=filter,
@@ -830,7 +1069,7 @@ def _scan_rows_in_fragments(
     """Yield the rows of the dataset's scan that are stored in *fragment_ids*."""
     # Every rank runs this scan, so all of them must pick the same rows: an
     # unordered scan can apply the window to a different order each time.
-    scanner = dataset.scanner(
+    scanner = _without_saved_columns(dataset, columns).scanner(
         batch_size=batch_size,
         columns=columns,
         filter=filter,
@@ -1052,13 +1291,17 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         rows_accumulated = 0
         rows_to_skip = self._rank
         indices = None
-        for batch in dataset.scanner(
-            columns=columns,
-            batch_readahead=batch_readahead,
-            filter=filter,
-            scan_in_order=True,
-            with_row_id=with_row_id,
-        ).to_batches():
+        for batch in (
+            _without_saved_columns(dataset, columns)
+            .scanner(
+                columns=columns,
+                batch_readahead=batch_readahead,
+                filter=filter,
+                scan_in_order=True,
+                with_row_id=with_row_id,
+            )
+            .to_batches()
+        ):
             if rows_to_skip >= batch.num_rows:
                 # This batch ends before this rank's next row.
                 rows_to_skip -= batch.num_rows
@@ -1149,8 +1392,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     ) -> Generator[pa.RecordBatch, None, None]:
         # Resolve the IDs against the same snapshot even if the caller writes
         # to the dataset between batches.
-        snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
+        snapshot = _snapshot_dataset(dataset)
+        id_source = (
+            _without_saved_columns(snapshot, [])
+            if type(dataset) is lance.LanceDataset
+            else dataset
+        )
+        row_ids = id_source.to_table(
             columns=[],
             filter=filter,
             with_row_id=True,
@@ -1193,8 +1441,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     ) -> Generator[pa.RecordBatch, None, None]:
         # Offsets passed to take and take_scan address the whole dataset, not the
         # saved scan, so resolve the selected rows once and take them by ID.
-        snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
+        snapshot = _snapshot_dataset(dataset)
+        id_source = (
+            _without_saved_columns(snapshot, [])
+            if type(dataset) is lance.LanceDataset
+            else dataset
+        )
+        row_ids = id_source.to_table(
             columns=[],
             with_row_id=True,
             scan_in_order=True,

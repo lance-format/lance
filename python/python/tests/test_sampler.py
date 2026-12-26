@@ -14,6 +14,8 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lance._dataset.scanner import serialize_row_addrs
+from lance.indices import IndexConfig
+from lance.query import MatchQuery
 from lance.sampler import (
     FullScanSampler,
     ShardedBatchSampler,
@@ -1213,6 +1215,457 @@ def test_filtered_sample_respects_saved_window(
     )
     actual = pa.Table.from_batches(list(batches), schema=expected.schema)
     assert actual.sort_by("value").equals(expected)
+
+
+@pytest.mark.parametrize("n", [12, 20], ids=["partial", "full"])
+@pytest.mark.parametrize(
+    "filt", ["value is not null", "`value` is not null"], ids=["plain", "quoted"]
+)
+@pytest.mark.parametrize(
+    "saved",
+    [
+        {"filter": "id % 2 = 0"},
+        {"offset": 3, "limit": 3},
+        {"filter": "id % 2 = 0", "offset": 3, "limit": 3},
+    ],
+    ids=["filter", "window", "filter-and-window"],
+)
+def test_full_scan_maybe_sample_respects_saved_filter_and_window(
+    tmp_path, n, filt, saved, preserve_random_state
+):
+    values = [None if i in (4, 5, 8) else i for i in range(20)]
+    lance.write_dataset(
+        pa.table({"id": range(20), "value": values}), tmp_path, max_rows_per_file=4
+    )
+    ds = lance.dataset(tmp_path, default_scan_options=saved)
+    expected = ds.to_table(columns=["value"], with_row_id=True).drop_null()
+    batches = list(
+        maybe_sample(ds, n, "value", batch_size=2, filt=filt, with_row_id=True)
+    )
+    assert all(batch.num_rows > 0 for batch in batches)
+    actual = pa.Table.from_batches(batches, schema=expected.schema)
+    assert actual.sort_by("value").equals(expected)
+
+
+@pytest.mark.parametrize("filt", ["value is not null;", "\nvalue is not null ;\n"])
+def test_full_scan_maybe_sample_keeps_saved_window_with_terminated_filter(
+    tmp_path, filt
+):
+    lance.write_dataset(
+        pa.table({"id": range(4), "value": [None, 11, 12, 13]}), tmp_path
+    )
+    view = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    actual = pa.Table.from_batches(maybe_sample(view, 4, "value", filt=filt))
+    assert actual["value"].to_pylist() == [11]
+
+
+def test_full_scan_maybe_sample_keeps_deleted_rows_with_null_row_id(
+    tmp_path, preserve_random_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3], "value": [0, 1, None, 3]}), tmp_path
+    )
+    ds.delete("id = 0")
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={"include_deleted_rows": True, "with_row_id": True},
+    )
+    expected = view.to_table(columns=["value"], filter="value is not null")
+    batches = list(maybe_sample(view, 4, "value", filt="value is not null"))
+    actual = pa.Table.from_batches(batches)
+    assert (
+        sorted(actual["value"].to_pylist())
+        == sorted(expected["value"].to_pylist())
+        == [0, 1, 3]
+    )
+
+
+def test_full_scan_maybe_sample_keeps_prefilter_and_aggregate_filters_in_scan(
+    tmp_path,
+):
+    from lance.indices import IndexConfig
+    from lance.query import MinHashQuery
+
+    minhash_base = "the quick brown fox jumps over the lazy dog and runs away very fast"
+    data = pa.table(
+        {
+            "id": range(20),
+            "text": ["hello " + ("a " * (20 - i)) for i in range(20)],
+            "minhash_text": [minhash_base for _ in range(20)],
+            "value": [None if i < 8 else i for i in range(20)],
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(np.repeat(np.arange(20, dtype="float32"), 2)), 2
+            ),
+        }
+    )
+    ds = lance.write_dataset(data, tmp_path, max_rows_per_file=7)
+    ds.create_scalar_index("text", index_type="INVERTED")
+    ds.create_scalar_index(
+        "minhash_text",
+        IndexConfig(
+            index_type="minhashlsh",
+            parameters={"num_hashes": 64, "num_bands": 16, "shingle_size": 2},
+        ),
+    )
+    filt = "value is not null"
+
+    for opts in (
+        {"nearest": {"column": "vec", "q": [0.0, 0.0], "k": 4}, "prefilter": True},
+        {"full_text_query": "hello", "prefilter": True, "limit": 4},
+        {
+            "minhash_search": MinHashQuery(minhash_base, "minhash_text"),
+            "prefilter": True,
+            "limit": 2,
+        },
+    ):
+        view = lance.dataset(tmp_path, default_scan_options=opts)
+        expected = view.to_table(columns=["value"], filter=filt)
+        actual = pa.Table.from_batches(maybe_sample(view, 20, ["value"], filt=filt))
+        assert actual.num_rows == expected.num_rows > 0
+        assert sorted(actual["value"].to_pylist()) == sorted(
+            expected["value"].to_pylist()
+        )
+
+    for n, query_filter in ((20, filt), (100, filt), (20, "id > 3")):
+        expected = ds.to_table(columns=None, filter=query_filter)
+        actual = pa.Table.from_batches(maybe_sample(ds, n, None, filt=query_filter))
+        assert actual.schema.names == expected.schema.names
+        assert actual.sort_by("id").equals(expected.sort_by("id"))
+
+    limited_view = lance.dataset(tmp_path, default_scan_options={"limit": 12})
+    limited_expected = limited_view.to_table(columns=None, filter=filt)
+    limited_actual = pa.Table.from_batches(
+        maybe_sample(limited_view, 20, None, filt=filt)
+    )
+    assert limited_actual.schema.names == limited_expected.schema.names
+    assert limited_actual.sort_by("id").equals(limited_expected.sort_by("id"))
+
+    datafusion = pytest.importorskip("datafusion")
+    import json
+
+    from datafusion.substrait import Plan, Producer
+
+    ctx = datafusion.SessionContext()
+    ctx.register_record_batches(
+        "source", [data.drop_columns(["vec", "minhash_text"]).to_batches()]
+    )
+    q = ctx.sql("SELECT max(value) AS total FROM source")
+    plan = json.loads(
+        Producer.to_substrait_plan(q.logical_plan().inputs()[0], ctx).to_json()
+    )
+    plan["relations"][0]["root"]["names"] = ["total"]
+    agg = Plan.from_json(json.dumps(plan)).encode()
+
+    agg_view = lance.dataset(
+        tmp_path,
+        default_scan_options={
+            "substrait_aggregate": agg,
+            "fragments": lance.dataset(tmp_path).get_fragments()[:2],
+        },
+    )
+    agg_expected = agg_view.to_table(columns=["value"], filter=filt)
+    agg_actual = pa.Table.from_batches(maybe_sample(agg_view, 20, ["value"], filt=filt))
+    assert agg_actual.equals(agg_expected)
+
+    # Saved string filters must be combined with explicit filt across plain,
+    # search (prefilter/postfilter), and aggregate scans.
+    saved_str = "id % 2 = 1"
+    combined_str = f"({saved_str}) AND ({filt})"
+    for search_opts in (
+        {},
+        {"nearest": {"column": "vec", "q": [0.0, 0.0], "k": 4}},
+        {"full_text_query": "hello"},
+        {"minhash_search": MinHashQuery(minhash_base, "minhash_text")},
+    ):
+        for pre in (True, False):
+            if not search_opts and pre:
+                continue
+            opts = {"filter": saved_str, **search_opts}
+            if search_opts:
+                opts["prefilter"] = pre
+            view = lance.dataset(tmp_path, default_scan_options=opts)
+            for cols in (["value"], ["value", "id"]):
+                if not search_opts and len(cols) == 1:
+                    continue
+                exp = view.to_table(columns=cols, filter=combined_str)
+                got = pa.Table.from_batches(
+                    maybe_sample(view, 50, cols, filt=filt), schema=exp.schema
+                )
+                assert got.num_rows == exp.num_rows
+                if pre or "nearest" not in search_opts:
+                    assert got.num_rows > 0
+                assert sorted(got["value"].to_pylist()) == sorted(
+                    exp["value"].to_pylist()
+                )
+                if "id" in cols:
+                    assert all(i % 2 == 1 for i in got["id"].to_pylist())
+                assert all(v is not None for v in got["value"].to_pylist())
+
+    # Trailing SQL line comments in either filter must remain valid SQL.
+    comment_view = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id % 2 = 1 -- odd"}
+    )
+    comment_exp = comment_view.to_table(
+        columns=["value", "id"], filter="(id % 2 = 1) AND (value is not null)"
+    )
+    comment_got = pa.Table.from_batches(
+        maybe_sample(comment_view, 50, ["value", "id"], filt="value is not null -- ok")
+    )
+    assert comment_got.sort_by("id").equals(comment_exp.sort_by("id"))
+
+    # Saved aggregate combines saved and explicit filters.
+    sum_data = pa.table(
+        {"id": range(20), "value": [None if i < 8 else i for i in range(20)]}
+    )
+    sum_uri = tmp_path / "sum_ds"
+    lance.write_dataset(sum_data, sum_uri, max_rows_per_file=7)
+    sum_ctx = datafusion.SessionContext()
+    sum_ctx.register_record_batches("source", [sum_data.to_batches()])
+    sum_q = sum_ctx.sql("SELECT sum(value) AS total FROM source")
+    sum_plan = json.loads(
+        Producer.to_substrait_plan(sum_q.logical_plan().inputs()[0], sum_ctx).to_json()
+    )
+    sum_plan["relations"][0]["root"]["names"] = ["total"]
+    sum_agg = Plan.from_json(json.dumps(sum_plan)).encode()
+    sum_view = lance.dataset(
+        sum_uri,
+        default_scan_options={"filter": "id % 2 = 0", "substrait_aggregate": sum_agg},
+    )
+    expected_even_sum = sum(i for i in range(8, 20) if i % 2 == 0)
+    sum_got = pa.Table.from_batches(maybe_sample(sum_view, 50, ["value"], filt=filt))
+    assert sum_got.to_pylist() == [{"total": expected_even_sum}]
+
+    # PyArrow expressions combine with &, while mixed string/expression raises
+    # only when both filters run in the scan (1-col is not null runs in memory).
+    import pyarrow.compute as pc
+    from lance.query import MatchQuery
+
+    pa_view = lance.dataset(
+        tmp_path, default_scan_options={"filter": pc.field("id") >= 10}
+    )
+    pa_got = pa.Table.from_batches(
+        maybe_sample(pa_view, 50, ["value", "id"], filt=pc.field("value").is_valid())
+    )
+    pa_exp = ds.to_table(
+        columns=["value", "id"],
+        filter=(pc.field("id") >= 10) & pc.field("value").is_valid(),
+    )
+    assert pa_got.sort_by("id").equals(pa_exp.sort_by("id"))
+
+    # 1-column PyArrow expression works with and without a saved filter.
+    one_plain = pa.Table.from_batches(
+        maybe_sample(ds, 50, ["value"], filt=pc.field("value").is_valid())
+    )
+    assert sorted(one_plain["value"].to_pylist()) == list(range(8, 20))
+    one_pa = pa.Table.from_batches(
+        maybe_sample(pa_view, 50, ["value"], filt=pc.field("value").is_valid())
+    )
+    assert sorted(one_pa["value"].to_pylist()) == list(range(10, 20))
+
+    # Saved PyArrow expression + 1-column SQL null check succeeds in memory.
+    one_mixed = pa.Table.from_batches(maybe_sample(pa_view, 50, ["value"], filt=filt))
+    assert sorted(one_mixed["value"].to_pylist()) == list(range(10, 20))
+
+    with pytest.raises(
+        ValueError, match="cannot specify both a string filter and a substrait filter"
+    ):
+        list(maybe_sample(pa_view, 50, ["value", "id"], filt=filt))
+
+    # Saved dictionary filter wrappers preserve expr_filter (and search_filter).
+    for opts in (
+        {"filter": {"expr_filter": "id % 2 = 1"}},
+        {"filter": {"filter": "id % 2 = 1"}},
+        {
+            "nearest": {"column": "vec", "q": [0.0, 0.0], "k": 4},
+            "prefilter": True,
+            "filter": {
+                "expr_filter": "id % 2 = 1",
+                "search_filter": MatchQuery("hello", "text"),
+            },
+        },
+    ):
+        dv = lance.dataset(tmp_path, default_scan_options=opts)
+        d_got = pa.Table.from_batches(maybe_sample(dv, 50, ["value", "id"], filt=filt))
+        assert d_got.num_rows > 0
+        assert all(i % 2 == 1 for i in d_got["id"].to_pylist())
+        assert all(v is not None for v in d_got["value"].to_pylist())
+        d_exp = dv.to_table(columns=["value", "id"], filter=combined_str)
+        assert d_got.sort_by("id").equals(d_exp.sort_by("id"))
+
+    dv_pa = lance.dataset(
+        tmp_path, default_scan_options={"filter": {"expr_filter": pc.field("id") >= 10}}
+    )
+    dv_pa_got = pa.Table.from_batches(
+        maybe_sample(dv_pa, 50, ["value", "id"], filt=pc.field("value").is_valid())
+    )
+    assert dv_pa_got.sort_by("id").equals(pa_exp.sort_by("id"))
+
+    # Trailing SQL semicolons stay valid; mid-filter semicolons still raise.
+    for saved_f, explicit_f, exp_f in (
+        ("id > 0;", "id = 1;", "(id > 0) AND (id = 1)"),
+        ("id % 2 = 1 -- odd;", "value is not null /* ok */;;", combined_str),
+        ("id >= 0", "length($$a--b$$) > 0", "id >= 0"),
+        ("text != ';';", "id % 2 = 1;", "(text != ';') AND (id % 2 = 1)"),
+        ("id >= 0 /* /* */ AND id = 2 -- */", "id >= 0", "id = 2"),
+    ):
+        sv = lance.dataset(tmp_path, default_scan_options={"filter": saved_f})
+        s_got = pa.Table.from_batches(
+            maybe_sample(sv, 50, ["value", "id"], filt=explicit_f),
+            schema=ds.to_table(columns=["value", "id"], filter=exp_f).schema,
+        )
+        s_exp = ds.to_table(columns=["value", "id"], filter=exp_f)
+        assert s_got.sort_by("id").equals(s_exp.sort_by("id"))
+
+    bad_sv = lance.dataset(tmp_path, default_scan_options={"filter": "id > 0; LIMIT 1"})
+    with pytest.raises(ValueError, match="Error parsing filter"):
+        list(maybe_sample(bad_sv, 50, ["value", "id"], filt=filt))
+
+    # Passing a set for columns falls through to the scanner validation error.
+    with pytest.raises((TypeError, ValueError), match="list or dict"):
+        list(maybe_sample(ds, 50, {"value"}, filt=filt))
+
+
+def test_full_scan_maybe_sample_preserves_identifier_case(tmp_path):
+    lance.write_dataset(
+        pa.table({"value": [0, 1, None, 3], "Value": [None, 10, 20, 30]}), tmp_path
+    )
+    view = lance.dataset(tmp_path, default_scan_options={"offset": 0})
+    expected = view.to_table(columns=["value"], filter="`Value` is not null")
+    batches = list(maybe_sample(view, 4, ["value"], filt="`Value` is not null"))
+    actual = pa.Table.from_batches(batches, schema=expected.schema)
+    assert actual["value"].to_pylist() == expected["value"].to_pylist() == [1, None, 3]
+
+
+def test_full_scan_maybe_sample_subclass_accepts_filter_none(tmp_path):
+    class Dataset(lance.LanceDataset):
+        def to_batches(self, columns, batch_size, filter):
+            return super().to_batches(columns, filter=filter, batch_size=batch_size)
+
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    view = Dataset(tmp_path, default_scan_options={"offset": 0})
+    batches = list(
+        maybe_sample(view, 6, ["id"], filt="id is not null", with_row_id=False)
+    )
+    assert sorted(pa.Table.from_batches(batches)["id"].to_pylist()) == list(range(6))
+
+
+def test_full_scan_maybe_sample_keeps_sql_expression_filter(tmp_path):
+    lance.write_dataset(
+        pa.table(
+            {
+                "start": [1, 2, 3],
+                "end": [None, 5, 6],
+                "end-start": [10, None, 30],
+                "true": [None, 1, 2],
+            }
+        ),
+        tmp_path,
+    )
+    view = lance.dataset(tmp_path, default_scan_options={"limit": 3})
+    expr_expected = view.to_table(
+        columns=["end-start"], filter="end-start is not null", with_row_id=True
+    )
+    expr_batches = list(
+        maybe_sample(
+            view, 4, ["end-start"], filt="end-start is not null", with_row_id=True
+        )
+    )
+    expr_actual = pa.Table.from_batches(expr_batches, schema=expr_expected.schema)
+    assert (
+        expr_actual["_rowid"].to_pylist()
+        == expr_expected["_rowid"].to_pylist()
+        == [1, 2]
+    )
+
+    quoted_view = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    quoted_expected = quoted_view.to_table(columns=["end-start"], with_row_id=True)
+    quoted_batches = list(
+        maybe_sample(
+            quoted_view,
+            4,
+            ["end-start"],
+            filt="`end-start` is not null",
+            with_row_id=True,
+        )
+    )
+    quoted_actual = pa.Table.from_batches(quoted_batches, schema=quoted_expected.schema)
+    assert quoted_actual["_rowid"].to_pylist() == [0]
+
+    kw_expected = view.to_table(
+        columns=["true"], filter="true is not null", with_row_id=True
+    )
+    kw_batches = list(
+        maybe_sample(view, 4, ["true"], filt="true is not null", with_row_id=True)
+    )
+    kw_actual = pa.Table.from_batches(kw_batches, schema=kw_expected.schema)
+    assert kw_actual.equals(kw_expected)
+    assert kw_actual["true"].to_pylist() == [None, 1, 2]
+
+    kw_window = lance.dataset(tmp_path, default_scan_options={"offset": 0, "limit": 2})
+    kw_quoted_batches = list(
+        maybe_sample(
+            kw_window, 4, ["true"], filt="`true` is not null", with_row_id=True
+        )
+    )
+    kw_quoted_actual = pa.Table.from_batches(
+        kw_quoted_batches, schema=kw_expected.schema
+    )
+    assert kw_quoted_actual["true"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize(
+    "col", ["user", "café", "cost$usd", "हिंदी", "नाम", "किताब", "Ⅳ"]
+)
+def test_maybe_sample_accepts_valid_unquoted_identifiers(
+    tmp_path, col, preserve_random_state
+):
+    lance.write_dataset(pa.table({col: [1, None, 3]}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    partial = pa.Table.from_batches(
+        list(maybe_sample(ds, 2, [col], filt=f"{col} is not null"))
+    )
+    assert sorted(partial[col].to_pylist()) == [1, 3]
+
+    window = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    full = pa.Table.from_batches(
+        list(maybe_sample(window, 4, [col], filt=f"{col} is not null"))
+    )
+    assert full[col].to_pylist() == [1]
+
+
+def test_full_scan_maybe_sample_rejects_non_identifier_unicode(tmp_path):
+    lance.write_dataset(pa.table({"a÷b": [1, None, 3]}), tmp_path)
+    window = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    with pytest.raises(ValueError, match="Error parsing filter"):
+        list(maybe_sample(window, 4, ["a÷b"], filt="a÷b is not null"))
+
+
+@pytest.mark.parametrize(
+    "col",
+    [
+        "end-start",
+        "a÷b",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "exists",
+        "false",
+        "interval",
+        "not",
+        "null",
+        "trim",
+        "true",
+    ],
+)
+def test_partial_maybe_sample_preserves_existing_unquoted_filters(
+    tmp_path, col, preserve_random_state
+):
+    lance.write_dataset(pa.table({col: [1, None, 3, 4]}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    actual = pa.Table.from_batches(
+        list(maybe_sample(ds, 3, [col], filt=f"{col} is not null"))
+    )
+    assert sorted(actual[col].to_pylist()) == [1, 3, 4]
 
 
 @pytest.mark.parametrize("with_row_id", [False, True])
@@ -2491,3 +2944,1119 @@ def test_dataset_sample_whole_dataset_literal_column_names_with_row_metadata(
     actual = view.sample(len(view), randomize_order=False)
     assert actual.schema.equals(expected.schema)
     assert actual.equals(expected)
+
+
+@pytest.mark.parametrize("kind", _SCANNER_SAMPLERS)
+@pytest.mark.parametrize(
+    "saved_columns,explicit_columns",
+    [
+        (["id"], {"x": "id * 2"}),
+        ({"x": "id * 2"}, ["id"]),
+    ],
+    ids=["saved-list-explicit-dict", "saved-dict-explicit-list"],
+)
+def test_scanner_samplers_override_saved_columns(
+    tmp_path, kind, saved_columns, explicit_columns
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(6), "v": range(10, 16)}), tmp_path, max_rows_per_file=2
+    )
+    ds.delete("id = 1")
+    opts = {"columns": saved_columns}
+    if kind == "fragment-window":
+        opts["limit"] = 4
+    view = lance.dataset(tmp_path, default_scan_options=opts)
+    filt = "id >= 0" if kind == "batch-filter" else None
+    if kind == "full":
+        samplers = [FullScanSampler()]
+    elif kind == "batch-filter":
+        samplers = [ShardedBatchSampler(rank, 2) for rank in range(2)]
+    else:
+        samplers = [ShardedFragmentSampler(rank, 2) for rank in range(2)]
+    batches = [
+        b
+        for s in samplers
+        for b in s(view, filter=filt, columns=explicit_columns, batch_size=2)
+    ]
+    sort_col = next(iter(explicit_columns))
+    actual = pa.Table.from_batches(batches).sort_by(sort_col)
+    expected = (
+        lance.dataset(
+            tmp_path,
+            default_scan_options={k: v for k, v in opts.items() if k != "columns"},
+        )
+        .to_table(filter=filt, columns=explicit_columns)
+        .sort_by(sort_col)
+    )
+    assert actual.equals(expected)
+    assert view._default_scan_options == opts
+
+
+@pytest.mark.parametrize("case", ["full-scan", "saved-filter"])
+@pytest.mark.parametrize(
+    "saved_columns,explicit_columns",
+    [
+        (["id"], {"x": "id * 2"}),
+        ({"x": "id * 2"}, ["id"]),
+    ],
+    ids=["saved-list-explicit-dict", "saved-dict-explicit-list"],
+)
+def test_maybe_sample_override_saved_columns(
+    tmp_path, case, saved_columns, explicit_columns, preserve_numpy_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(10), "v": range(100, 110)}),
+        tmp_path,
+        max_rows_per_file=3,
+    )
+    ds.delete("id = 1")
+    opts = {"columns": saved_columns}
+    n = 10
+    if case == "saved-filter":
+        opts["filter"] = "id >= 2"
+        n = 3
+    view = lance.dataset(tmp_path, default_scan_options=opts)
+    batches = list(maybe_sample(view, n, explicit_columns, batch_size=2))
+    sort_col = next(iter(explicit_columns))
+    actual = pa.Table.from_batches(batches).sort_by(sort_col)
+    expected = (
+        lance.dataset(
+            tmp_path,
+            default_scan_options={k: v for k, v in opts.items() if k != "columns"},
+        )
+        .to_table(columns=explicit_columns)
+        .sort_by(sort_col)
+    )
+    assert actual.column_names == expected.column_names
+    if case == "full-scan":
+        assert actual.equals(expected)
+    else:
+        assert actual.num_rows == n
+        assert set(actual[sort_col].to_pylist()) <= set(expected[sort_col].to_pylist())
+    assert view._default_scan_options == opts
+
+
+def test_maybe_sample_partial_filter_override_saved_columns(
+    tmp_path, preserve_numpy_state
+):
+    st = pa.StructArray.from_arrays(
+        [pa.array([None if i % 3 == 0 else i for i in range(12)])], names=["a"]
+    )
+    lance.write_dataset(
+        pa.table({"id": range(12), "st": st}), tmp_path, max_rows_per_file=4
+    )
+    opts_list = {"columns": ["id"]}
+    view_list = lance.dataset(tmp_path, default_scan_options=opts_list)
+    nested = pa.Table.from_batches(
+        maybe_sample(
+            view_list,
+            4,
+            {"a": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` is not null",
+        )
+    )
+    assert nested.column_names == ["a"]
+    assert nested.num_rows == 4
+    assert set(nested["a"].to_pylist()) <= {i for i in range(12) if i % 3 != 0}
+    assert view_list._default_scan_options == opts_list
+
+    opts_dict = {"columns": {"x": "id * 2"}}
+    view_dict = lance.dataset(tmp_path, default_scan_options=opts_dict)
+    ids = pa.Table.from_batches(
+        maybe_sample(view_dict, 4, ["id"], batch_size=2, filt="id is not null")
+    )
+    assert ids.column_names == ["id"]
+    assert ids.num_rows == 4
+    assert set(ids["id"].to_pylist()) <= set(range(12))
+    assert view_dict._default_scan_options == opts_dict
+
+
+@pytest.mark.parametrize("kind", ["saved-filter", "materialized"])
+@pytest.mark.parametrize(
+    "columns",
+    [["id"], None],
+    ids=["explicit-list", "saved-dict"],
+)
+def test_batch_sampler_saved_dict_columns(tmp_path, kind, columns):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "v": range(100, 112)}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.delete("id IN (1, 7)")
+    saved_columns = {"x": "id * 2"}
+    opts = (
+        {"filter": "id >= 2", "columns": saved_columns}
+        if kind == "saved-filter"
+        else {"columns": saved_columns}
+    )
+    filt = "id >= 2" if kind == "materialized" else None
+    materialize = kind == "materialized"
+    view = lance.dataset(tmp_path, default_scan_options=opts)
+
+    batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2, materialize_row_ids=materialize)(
+            view, filter=filt, columns=columns, batch_size=3
+        )
+    ]
+    expected_columns = saved_columns if columns is None else columns
+    sort_col = next(iter(expected_columns))
+    actual = pa.Table.from_batches(batches).sort_by(sort_col)
+    expected = ds.to_table(filter="id >= 2", columns=expected_columns).sort_by(sort_col)
+    assert actual.equals(expected)
+    assert view._default_scan_options == opts
+
+
+def test_sampler_preserves_overridden_scanner_and_subclass(tmp_path):
+    lance.write_dataset(pa.table({"id": range(6), "v": range(10, 16)}), tmp_path)
+    plain = lance.dataset(tmp_path)
+
+    view = lance.dataset(tmp_path, default_scan_options={"columns": ["id"]})
+    calls = []
+
+    def custom_scanner(*args, **kwargs):
+        calls.append(kwargs.get("columns"))
+        return plain.scanner(*args, **kwargs)
+
+    view.scanner = custom_scanner
+    batches = list(FullScanSampler()(view, columns=["v"]))
+    assert calls == [["v"]]
+    assert pa.Table.from_batches(batches)["v"].to_pylist() == list(range(10, 16))
+
+    class SubDataset(lance.LanceDataset):
+        def scanner(self, *args, **kwargs):
+            calls.append(("sub", kwargs.get("columns")))
+            return super().scanner(*args, **kwargs)
+
+    sub = SubDataset(tmp_path, default_scan_options={"columns": ["id"]})
+    batches = list(FullScanSampler()(sub, columns=["v"]))
+    assert calls[-1] == ("sub", ["v"])
+    assert pa.Table.from_batches(batches)["v"].to_pylist() == list(range(10, 16))
+
+    # Instance scanner overrides restricting rows must not be bypassed by
+    # snapshot copies in maybe_sample or ShardedBatchSampler.
+    limited_plain = lance.dataset(tmp_path, default_scan_options={"filter": "id < 2"})
+    restricted_list = lance.dataset(tmp_path, default_scan_options={"columns": ["id"]})
+    restricted_list.scanner = lambda *args, **kwargs: limited_plain.scanner(
+        *args, **kwargs
+    )
+    limited_rows = pa.Table.from_batches(
+        list(maybe_sample(restricted_list, 6, {"x": "id * 2"}))
+    )
+    assert limited_rows["x"].to_pylist() == [0, 2]
+
+    limited_with_cols = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id < 2", "columns": ["id"]}
+    )
+    restricted_conflict = lance.dataset(
+        tmp_path, default_scan_options={"columns": ["id"]}
+    )
+    restricted_conflict.scanner = lambda *args, **kwargs: limited_with_cols.scanner(
+        *args, **kwargs
+    )
+    with pytest.raises(ValueError, match="columns_with_transform"):
+        list(maybe_sample(restricted_conflict, 6, {"x": "id * 2"}))
+
+    struct_dir = tmp_path / "struct_conflict"
+    struct_table = pa.table({"id": range(6), "st": [{"a": i} for i in range(6)]})
+    lance.write_dataset(struct_table, struct_dir)
+    struct_with_cols = lance.dataset(
+        struct_dir, default_scan_options={"columns": ["id"]}
+    )
+    restricted_partial_conflict = lance.dataset(
+        struct_dir, default_scan_options={"columns": ["id"]}
+    )
+    restricted_partial_conflict.scanner = lambda *args, **kwargs: (
+        struct_with_cols.scanner(*args, **kwargs)
+    )
+    with pytest.raises(ValueError, match="columns_with_transform"):
+        list(
+            maybe_sample(
+                restricted_partial_conflict,
+                3,
+                {"st.a": "`st`.`a`"},
+                filt="`st`.`a` IS NOT NULL",
+            )
+        )
+
+    restricted_dict = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id >= 0", "columns": {"x": "id * 2"}}
+    )
+    restricted_dict.scanner = lambda *args, **kwargs: limited_plain.scanner(
+        *args, **kwargs
+    )
+    dict_rows = pa.Table.from_batches(
+        list(ShardedBatchSampler(0, 1)(restricted_dict, columns=["id"]))
+    )
+    assert dict_rows["id"].to_pylist() == [0, 1]
+
+    restricted_mat = lance.dataset(
+        tmp_path, default_scan_options={"columns": {"x": "id * 2"}}
+    )
+    mat_calls = []
+
+    def restricted_mat_scanner(*args, **kwargs):
+        mat_calls.append(kwargs.get("columns"))
+        return plain.scanner(*args, **{**kwargs, "filter": "id < 2"})
+
+    restricted_mat.scanner = restricted_mat_scanner
+    mat_rows = pa.Table.from_batches(
+        list(
+            ShardedBatchSampler(0, 1, materialize_row_ids=True)(
+                restricted_mat, filter="id >= 0", columns=["id"]
+            )
+        )
+    )
+    assert mat_calls == [[]]
+    assert mat_rows["id"].to_pylist() == [0, 1]
+
+    # When the overridden scanner itself holds a conflicting saved dict, the
+    # override is preserved and still raises instead of stripping columns.
+    limited_dict = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id < 2", "columns": {"x": "id * 2"}}
+    )
+    restricted_dict_conflict = lance.dataset(
+        tmp_path, default_scan_options={"filter": "id >= 0", "columns": {"x": "id * 2"}}
+    )
+    restricted_dict_conflict.scanner = lambda *args, **kwargs: limited_dict.scanner(
+        *args, **kwargs
+    )
+    with pytest.raises(TypeError, match="unexpected keyword argument 'x'"):
+        list(ShardedBatchSampler(0, 1)(restricted_dict_conflict, columns=["id"]))
+
+
+def test_sampler_overridden_scanner_pins_snapshot_version(tmp_path):
+    lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, enable_stable_row_ids=True
+    )
+
+    ds_mat = lance.dataset(tmp_path)
+    ds_mat.scanner = lambda *args, **kwargs: lance.LanceDataset.scanner(
+        ds_mat, *args, **kwargs
+    )
+    it_mat = ShardedBatchSampler(0, 1, materialize_row_ids=True)(
+        ds_mat, filter="id < 6", batch_size=2, columns=["id"]
+    )
+    batches_mat = [next(it_mat)]
+    ds_mat.update({"id": "id + 100"})
+    batches_mat.extend(it_mat)
+    assert sorted(pa.Table.from_batches(batches_mat)["id"].to_pylist()) == list(
+        range(6)
+    )
+
+    view_dir = tmp_path / "saved"
+    lance.write_dataset(
+        pa.table({"id": range(6)}), view_dir, enable_stable_row_ids=True
+    )
+    view = lance.dataset(view_dir, default_scan_options={"filter": "id < 6"})
+    view.scanner = lambda *args, **kwargs: lance.LanceDataset.scanner(
+        view, *args, **kwargs
+    )
+    it_saved = ShardedBatchSampler(0, 1)(view, batch_size=2, columns=["id"])
+    batches_saved = [next(it_saved)]
+    view.update({"id": "id + 100"})
+    batches_saved.extend(it_saved)
+    assert sorted(pa.Table.from_batches(batches_saved)["id"].to_pylist()) == list(
+        range(6)
+    )
+
+    full_dir = tmp_path / "full"
+    lance.write_dataset(
+        pa.table({"id": range(6)}), full_dir, enable_stable_row_ids=True
+    )
+    ds_full = lance.dataset(full_dir)
+    full_calls = 0
+
+    def full_scanner(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        return lance.LanceDataset.scanner(ds_full, *args, **kwargs)
+
+    ds_full.scanner = full_scanner
+    it_full = maybe_sample(ds_full, 6, ["id"], batch_size=2)
+    full_batches = [next(it_full)]
+    assert full_calls == 1
+    ds_full.update({"id": "id + 100"})
+    full_batches.extend(it_full)
+    assert sorted(pa.Table.from_batches(full_batches)["id"].to_pylist()) == list(
+        range(6)
+    )
+
+    filt_dir = tmp_path / "filt"
+    lance.write_dataset(
+        pa.table({"id": range(6)}), filt_dir, enable_stable_row_ids=True
+    )
+    ds_filt = lance.dataset(filt_dir)
+    ds_filt.scanner = lambda *args, **kwargs: lance.LanceDataset.scanner(
+        ds_filt, *args, **kwargs
+    )
+    it_filt = maybe_sample(ds_filt, 4, ["id"], batch_size=2, filt="id IS NOT NULL")
+    first_filt = next(it_filt)
+    assert first_filt.num_rows == 2
+    ds_filt.update({"id": "id + 100"})
+    filt_batches = [first_filt, *it_filt]
+    filt_ids = pa.Table.from_batches(filt_batches)["id"].to_pylist()
+    assert len(filt_ids) == 4
+    assert all(val < 6 for val in filt_ids)
+
+    maybe_dir = tmp_path / "maybe"
+    lance.write_dataset(
+        pa.table({"id": range(6)}), maybe_dir, enable_stable_row_ids=True
+    )
+    ds_maybe = lance.dataset(maybe_dir)
+    ds_maybe.scanner = lambda *args, **kwargs: lance.LanceDataset.scanner(
+        ds_maybe, *args, **kwargs
+    )
+    it_maybe = maybe_sample(ds_maybe, 4, ["id"], batch_size=2)
+    first_maybe = next(it_maybe)
+    assert first_maybe.num_rows == 2
+    ds_maybe.update({"id": "id + 100"})
+    maybe_batches = [first_maybe, *it_maybe]
+    maybe_ids = pa.Table.from_batches(maybe_batches)["id"].to_pylist()
+    assert len(maybe_ids) == 4
+    assert all(val < 6 for val in maybe_ids)
+
+
+def test_full_maybe_sample_override_saved_columns_keeps_saved_filter_and_window(
+    tmp_path,
+):
+    values = pa.array([0, None, 2, 3, None, 5, 6, 7])
+    ds_dir = tmp_path / "interaction"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": range(8),
+                "val": values,
+                "st": pa.StructArray.from_arrays([values], names=["a"]),
+            }
+        ),
+        ds_dir,
+        max_rows_per_file=2,
+    )
+
+    # Gatekeeper reproducer (PR #14063 r5059648523): saved filter + saved list
+    # overridden by quoted nested-field dict with IS NOT NULL filter.
+    view_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={"filter": "id % 2 = 0", "columns": ["id"]},
+    )
+    actual_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL",
+        )
+    )
+    assert actual_dict["value"].to_pylist() == [0, 2, 6]
+
+    # Saved computed-column dict + saved filter overridden by explicit list
+    # with IS NOT NULL filter.
+    view_list = lance.dataset(
+        ds_dir,
+        default_scan_options={"filter": "id % 2 = 0", "columns": {"x": "id * 2"}},
+    )
+    actual_list = pa.Table.from_batches(
+        maybe_sample(view_list, 8, ["val"], batch_size=2, filt="val IS NOT NULL")
+    )
+    assert actual_list["val"].to_pylist() == [0, 2, 6]
+
+    # Saved window alone (dict override and list override) applies before
+    # dropping nulls.
+    view_win_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={"offset": 1, "limit": 5, "columns": ["id"]},
+    )
+    actual_win_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_win_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL",
+        )
+    )
+    assert actual_win_dict["value"].to_pylist() == [2, 3, 5]
+
+    view_win_list = lance.dataset(
+        ds_dir,
+        default_scan_options={
+            "offset": 1,
+            "limit": 5,
+            "columns": {"x": "id * 2"},
+        },
+    )
+    actual_win_list = pa.Table.from_batches(
+        maybe_sample(view_win_list, 8, ["val"], batch_size=2, filt="val IS NOT NULL")
+    )
+    assert actual_win_list["val"].to_pylist() == [2, 3, 5]
+
+    # Saved window combined with saved filter: window selects [2, 4] before
+    # dropping nulls, leaving [2] (not [2, 6]).
+    view_win_filt_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={
+            "filter": "id % 2 = 0",
+            "offset": 1,
+            "limit": 2,
+            "columns": ["id"],
+        },
+    )
+    actual_win_filt_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_win_filt_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL",
+        )
+    )
+    assert actual_win_filt_dict["value"].to_pylist() == [2]
+
+    view_win_filt_list = lance.dataset(
+        ds_dir,
+        default_scan_options={
+            "filter": "id % 2 = 0",
+            "offset": 1,
+            "limit": 2,
+            "columns": {"x": "id * 2"},
+        },
+    )
+    actual_win_filt_list = pa.Table.from_batches(
+        maybe_sample(
+            view_win_filt_list, 8, ["val"], batch_size=2, filt="val IS NOT NULL"
+        )
+    )
+    assert actual_win_filt_list["val"].to_pylist() == [2]
+
+    # Non-null explicit predicate combines with saved filter and evaluates
+    # explicit dict projection.
+    view_combo = lance.dataset(
+        ds_dir,
+        default_scan_options={"filter": "id % 2 = 0", "columns": ["id"]},
+    )
+    actual_combo = pa.Table.from_batches(
+        maybe_sample(
+            view_combo,
+            8,
+            {"value": "id * 10"},
+            batch_size=2,
+            filt="id >= 2",
+        )
+    )
+    assert sorted(actual_combo["value"].to_pylist()) == [20, 40, 60]
+
+
+def test_full_maybe_sample_override_saved_columns_terminated_filter(tmp_path):
+    ds_dir = tmp_path / "ds"
+    table = pa.table(
+        {
+            "id": [0, 1, 2, 3, 4, 5, 6, 7],
+            "val": [0, None, 2, 3, None, 5, 6, 7],
+            "st": [{"a": v} for v in [0, None, 2, 3, None, 5, 6, 7]],
+        }
+    )
+    lance.write_dataset(table, ds_dir)
+
+    view_dict = lance.dataset(
+        ds_dir,
+        default_scan_options={"offset": 1, "limit": 5, "columns": ["id"]},
+    )
+    actual_dict = pa.Table.from_batches(
+        maybe_sample(
+            view_dict,
+            8,
+            {"value": "`st`.`a`"},
+            batch_size=2,
+            filt="`st`.`a` IS NOT NULL;",
+        )
+    )
+    assert actual_dict["value"].to_pylist() == [2, 3, 5]
+
+    view_list = lance.dataset(
+        ds_dir,
+        default_scan_options={"offset": 1, "limit": 5, "columns": {"x": "id * 2"}},
+    )
+    actual_list = pa.Table.from_batches(
+        maybe_sample(
+            view_list,
+            8,
+            ["val"],
+            batch_size=2,
+            filt="val is not null ;\n",
+        )
+    )
+    assert actual_list["val"].to_pylist() == [2, 3, 5]
+
+
+def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns(
+    tmp_path,
+):
+    ds_dir = tmp_path / "ds"
+    table = pa.table(
+        {
+            "id": list(range(40)),
+            "value": [None if i % 2 == 0 else i for i in range(40)],
+            "Value": [None if i % 2 == 1 else i * 10 for i in range(40)],
+        }
+    )
+    lance.write_dataset(table, ds_dir)
+
+    view = lance.dataset(
+        ds_dir,
+        default_scan_options={"columns": {"expr": "id + 1"}},
+    )
+    for bad_filt in ("`Value` IS NOT NULL", "Value IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    view,
+                    4,
+                    ["value"],
+                    batch_size=2,
+                    filt=bad_filt,
+                )
+            )
+
+    for good_filt in ("`value` IS NOT NULL", "VALUE IS NOT NULL"):
+        actual = pa.Table.from_batches(
+            maybe_sample(
+                view,
+                4,
+                ["value"],
+                batch_size=2,
+                filt=good_filt,
+            )
+        )
+        vals = actual["value"].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+
+    reversed_dir = tmp_path / "ds_reversed"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "Value": [None if i % 2 == 1 else i * 10 for i in range(40)],
+                "value": [None if i % 2 == 0 else i for i in range(40)],
+            }
+        ),
+        reversed_dir,
+    )
+    reversed_view = lance.dataset(
+        reversed_dir,
+        default_scan_options={"columns": {"expr": "id + 1"}},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                reversed_view,
+                4,
+                ["value"],
+                batch_size=2,
+                filt="VALUE IS NOT NULL",
+            )
+        )
+
+    lower_dir = tmp_path / "ds_lower"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "value": [None if i % 2 == 0 else i for i in range(40)],
+            }
+        ),
+        lower_dir,
+    )
+    lower_ds = lance.dataset(lower_dir)
+    for ok_filt in ("VALUE is not null", "Value IS NOT NULL"):
+        actual = pa.Table.from_batches(
+            maybe_sample(lower_ds, 4, ["value"], batch_size=2, filt=ok_filt)
+        )
+        vals = actual["value"].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                lower_ds, 4, ["value"], batch_size=2, filt="`Value` IS NOT NULL"
+            )
+        )
+
+    upper_dir = tmp_path / "ds_upper"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "Value": [None if i % 2 == 1 else i * 10 for i in range(40)],
+            }
+        ),
+        upper_dir,
+    )
+    upper_ds = lance.dataset(upper_dir)
+    actual_upper = pa.Table.from_batches(
+        maybe_sample(upper_ds, 4, ["Value"], batch_size=2, filt="value is not null")
+    )
+    upper_vals = actual_upper["Value"].to_pylist()
+    assert len(upper_vals) == 4 and all(
+        v is not None and v % 20 == 0 for v in upper_vals
+    )
+
+    nested_dir = tmp_path / "ds_nested"
+    nested_struct = pa.StructArray.from_arrays(
+        [pa.array([None if i % 2 == 0 else i for i in range(40)], type=pa.int64())],
+        names=["a"],
+    )
+    lance.write_dataset(
+        pa.table({"id": list(range(40)), "st": nested_struct}), nested_dir
+    )
+    nested_view = lance.dataset(
+        nested_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    actual_nested = pa.Table.from_batches(
+        maybe_sample(nested_view, 4, ["st.a"], batch_size=2, filt="ST.a is not null")
+    )
+    nested_vals = actual_nested["st.a"].to_pylist()
+    assert len(nested_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in nested_vals
+    )
+    for bad_nested_filt in ("st.A is not null", "ST.A IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    nested_view,
+                    4,
+                    ["st.a"],
+                    batch_size=2,
+                    filt=bad_nested_filt,
+                )
+            )
+
+    sibling_dir = tmp_path / "ds_nested_sibling"
+    upper_struct = pa.StructArray.from_arrays(
+        [
+            pa.array(
+                [None if i % 2 == 1 else i * 10 for i in range(40)], type=pa.int64()
+            )
+        ],
+        names=["a"],
+    )
+    lance.write_dataset(
+        pa.table({"id": list(range(40)), "st": nested_struct, "ST": upper_struct}),
+        sibling_dir,
+    )
+    sibling_view = lance.dataset(
+        sibling_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                sibling_view, 4, ["st.a"], batch_size=2, filt="ST.a is not null"
+            )
+        )
+    actual_sibling = pa.Table.from_batches(
+        maybe_sample(sibling_view, 4, ["st.a"], batch_size=2, filt="St.a is not null")
+    )
+    sibling_vals = actual_sibling["st.a"].to_pylist()
+    assert len(sibling_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in sibling_vals
+    )
+
+    sibling_rev_dir = tmp_path / "ds_nested_sibling_rev"
+    lance.write_dataset(
+        pa.table({"id": list(range(40)), "ST": upper_struct, "st": nested_struct}),
+        sibling_rev_dir,
+    )
+    sibling_rev_view = lance.dataset(
+        sibling_rev_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                sibling_rev_view, 4, ["st.a"], batch_size=2, filt="St.a is not null"
+            )
+        )
+
+    for col_name, filt_expr in (
+        ("ST.a", "st.a is not null"),
+        ("`st`.`a`", "`ST`.`a` is not null"),
+        ("`ST`.`a`", "`st`.`a` is not null"),
+        ("`st`.a", "`ST`.a is not null"),
+    ):
+        actual = pa.Table.from_batches(
+            maybe_sample(nested_view, 4, [col_name], batch_size=2, filt=filt_expr)
+        )
+        vals = actual[col_name].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+
+    for col_name, filt_expr in (
+        ("St.a", "st.a is not null"),
+        ("`st`.`a`", "`St`.`a` is not null"),
+    ):
+        actual = pa.Table.from_batches(
+            maybe_sample(sibling_view, 4, [col_name], batch_size=2, filt=filt_expr)
+        )
+        vals = actual[col_name].to_pylist()
+        assert len(vals) == 4 and all(v is not None and v % 2 == 1 for v in vals)
+    for col_name, filt_expr in (
+        ("St.a", "ST.a is not null"),
+        ("ST.a", "st.a is not null"),
+        ("`st`.`a`", "`ST`.`a` is not null"),
+    ):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(sibling_view, 4, [col_name], batch_size=2, filt=filt_expr)
+            )
+
+    actual_rev_ok = pa.Table.from_batches(
+        maybe_sample(
+            sibling_rev_view, 4, ["St.a"], batch_size=2, filt="ST.a is not null"
+        )
+    )
+    rev_vals = actual_rev_ok["St.a"].to_pylist()
+    assert len(rev_vals) == 4 and all(v is not None and v % 20 == 0 for v in rev_vals)
+    for col_name, filt_expr in (
+        ("St.a", "st.a is not null"),
+        ("`st`.`a`", "`St`.`a` is not null"),
+    ):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    sibling_rev_view, 4, [col_name], batch_size=2, filt=filt_expr
+                )
+            )
+
+    actual_sys = pa.Table.from_batches(
+        maybe_sample(
+            lower_ds, 4, ["_rowaddr"], batch_size=2, filt="_ROWADDR IS NOT NULL"
+        )
+    )
+    sys_vals = actual_sys["_rowaddr"].to_pylist()
+    assert len(sys_vals) == 4 and all(v is not None for v in sys_vals)
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                lower_ds, 4, ["_rowaddr"], batch_size=2, filt="`_ROWADDR` IS NOT NULL"
+            )
+        )
+
+    sys_collide_dir = tmp_path / "ds_sys_collide"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "_ROWADDR": [None if i % 2 == 0 else i * 10 for i in range(40)],
+            }
+        ),
+        sys_collide_dir,
+    )
+    sys_collide_view = lance.dataset(
+        sys_collide_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    for bad_sys_filt in ("_ROWADDR IS NOT NULL", "_RowAddr IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    sys_collide_view,
+                    4,
+                    ["_rowaddr"],
+                    batch_size=2,
+                    filt=bad_sys_filt,
+                )
+            )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                sys_collide_view,
+                4,
+                ["_ROWADDR"],
+                batch_size=2,
+                filt="_rowaddr IS NOT NULL",
+            )
+        )
+    actual_stored_sys = pa.Table.from_batches(
+        maybe_sample(
+            sys_collide_view,
+            4,
+            ["_ROWADDR"],
+            batch_size=2,
+            filt="_RowAddr IS NOT NULL",
+        )
+    )
+    stored_sys_vals = actual_stored_sys["_ROWADDR"].to_pylist()
+    assert len(stored_sys_vals) == 4 and all(
+        v is not None and v % 20 == 10 for v in stored_sys_vals
+    )
+
+    actual_rowoffset = pa.Table.from_batches(
+        maybe_sample(
+            lower_ds, 4, ["_rowoffset"], batch_size=2, filt="_ROWOFFSET IS NOT NULL"
+        )
+    )
+    rowoffset_vals = actual_rowoffset["_rowoffset"].to_pylist()
+    assert len(rowoffset_vals) == 4 and all(v is not None for v in rowoffset_vals)
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                lower_ds,
+                4,
+                ["_rowoffset"],
+                batch_size=2,
+                filt="`_ROWOFFSET` IS NOT NULL",
+            )
+        )
+
+    rowoffset_collide_dir = tmp_path / "ds_rowoffset_collide"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "_Rowoffset": [None if i % 2 == 0 else i * 10 for i in range(40)],
+            }
+        ),
+        rowoffset_collide_dir,
+    )
+    rowoffset_collide_view = lance.dataset(
+        rowoffset_collide_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                rowoffset_collide_view,
+                4,
+                ["_Rowoffset"],
+                batch_size=2,
+                filt="_rowoffset IS NOT NULL",
+            )
+        )
+    for bad_ro_filt in ("_Rowoffset IS NOT NULL", "_ROWOFFSET IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    rowoffset_collide_view,
+                    4,
+                    ["_rowoffset"],
+                    batch_size=2,
+                    filt=bad_ro_filt,
+                )
+            )
+    actual_stored_ro = pa.Table.from_batches(
+        maybe_sample(
+            rowoffset_collide_view,
+            4,
+            ["_Rowoffset"],
+            batch_size=2,
+            filt="_ROWOFFSET IS NOT NULL",
+        )
+    )
+    stored_ro_vals = actual_stored_ro["_Rowoffset"].to_pylist()
+    assert len(stored_ro_vals) == 4 and all(
+        v is not None and v % 20 == 10 for v in stored_ro_vals
+    )
+
+    search_dir = tmp_path / "ds_search"
+    vecs = pa.array(
+        [[float(i), 0.0] for i in range(10)], type=pa.list_(pa.float32(), 2)
+    )
+    search_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "v": vecs,
+                "txt": [f"hello world {i}" for i in range(10)],
+            }
+        ),
+        search_dir,
+    )
+    search_ds.create_scalar_index("txt", index_type="INVERTED")
+    v_nn = lance.dataset(
+        search_dir,
+        default_scan_options={"nearest": {"column": "v", "q": [0.0, 0.0], "k": 5}},
+    )
+    actual_dist = pa.Table.from_batches(
+        maybe_sample(v_nn, 2, ["_distance"], batch_size=2, filt="_DISTANCE IS NOT NULL")
+    )
+    assert len(actual_dist["_distance"].to_pylist()) == 2
+    v_bnn = lance.dataset(
+        search_dir,
+        default_scan_options={
+            "nearest": {"column": "v", "q": [[0.0, 0.0], [1.0, 0.0]], "k": 3}
+        },
+    )
+    actual_qi = pa.Table.from_batches(
+        maybe_sample(
+            v_bnn, 2, ["query_index"], batch_size=2, filt="QUERY_INDEX IS NOT NULL"
+        )
+    )
+    assert len(actual_qi["query_index"].to_pylist()) == 2
+    v_fts = lance.dataset(search_dir, default_scan_options={"full_text_query": "hello"})
+    actual_score = pa.Table.from_batches(
+        maybe_sample(v_fts, 2, ["_score"], batch_size=2, filt="_SCORE IS NOT NULL")
+    )
+    assert len(actual_score["_score"].to_pylist()) == 2
+
+    dist_collide_dir = tmp_path / "ds_dist_collide"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "v": vecs,
+                "_DISTANCE": [None if i % 2 == 0 else float(i) for i in range(10)],
+            }
+        ),
+        dist_collide_dir,
+    )
+    v_dist_collide = lance.dataset(
+        dist_collide_dir,
+        default_scan_options={"nearest": {"column": "v", "q": [0.0, 0.0], "k": 5}},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                v_dist_collide,
+                2,
+                ["_distance"],
+                batch_size=2,
+                filt="_DISTANCE IS NOT NULL",
+            )
+        )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                v_dist_collide,
+                2,
+                ["_DISTANCE"],
+                batch_size=2,
+                filt="_distance IS NOT NULL",
+            )
+        )
+
+    fts_collide_dir = tmp_path / "ds_fts_collide"
+    fts_collide_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "txt": [f"hello world {i}" for i in range(10)],
+                "tags": [["hello world", f"item {i}"] for i in range(10)],
+                "_DOC_INDEX": [None if i % 2 == 0 else i * 10 for i in range(10)],
+            }
+        ),
+        fts_collide_dir,
+    )
+    fts_collide_ds.create_scalar_index("txt", index_type="INVERTED", name="txt_idx")
+    fts_collide_ds.create_scalar_index(
+        "tags",
+        IndexConfig("INVERTED", {"document_granularity": "list_element"}),
+        name="tags_idx",
+    )
+    v_row_fts = lance.dataset(
+        fts_collide_dir,
+        default_scan_options={"full_text_query": MatchQuery("hello", "txt")},
+    )
+    actual_doc_stored = pa.Table.from_batches(
+        maybe_sample(
+            v_row_fts, 2, ["_DOC_INDEX"], batch_size=2, filt="_doc_index IS NOT NULL"
+        )
+    )
+    doc_stored_vals = actual_doc_stored["_DOC_INDEX"].to_pylist()
+    assert len(doc_stored_vals) == 2 and all(
+        v is not None and v % 20 == 10 for v in doc_stored_vals
+    )
+    v_list_fts = lance.dataset(
+        fts_collide_dir,
+        default_scan_options={"full_text_query": MatchQuery("hello", "tags")},
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                v_list_fts,
+                2,
+                ["_DOC_INDEX"],
+                batch_size=2,
+                filt="_doc_index IS NOT NULL",
+            )
+        )
+    fts_plain_dir = tmp_path / "ds_fts_plain"
+    fts_plain_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(10)),
+                "tags": [["hello world", f"item {i}"] for i in range(10)],
+            }
+        ),
+        fts_plain_dir,
+    )
+    fts_plain_ds.create_scalar_index(
+        "tags",
+        IndexConfig("INVERTED", {"document_granularity": "list_element"}),
+        name="tags_idx",
+    )
+    v_list_fts_plain = lance.dataset(
+        fts_plain_dir,
+        default_scan_options={"full_text_query": MatchQuery("hello", "tags")},
+    )
+    actual_doc_virt = pa.Table.from_batches(
+        maybe_sample(
+            v_list_fts_plain,
+            2,
+            ["_doc_index"],
+            batch_size=2,
+            filt="_DOC_INDEX IS NOT NULL",
+        )
+    )
+    assert len(actual_doc_virt["_doc_index"].to_pylist()) == 2
+
+    idx_dir = tmp_path / "ds_index_policy"
+    idx_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "value": [None if i % 2 == 0 else i for i in range(40)],
+            }
+        ),
+        idx_dir,
+    )
+    idx_ds.create_scalar_index("id", "BTREE")
+    v_req_full = lance.dataset(
+        idx_dir,
+        default_scan_options={
+            "filter": "id >= 0",
+            "scalar_index_policy": "require_full",
+        },
+    )
+    actual_req_full = pa.Table.from_batches(
+        maybe_sample(v_req_full, 4, ["value"], batch_size=2, filt="VALUE IS NOT NULL")
+    )
+    req_full_vals = actual_req_full["value"].to_pylist()
+    assert len(req_full_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in req_full_vals
+    )
+
+    v_ord_req = lance.dataset(
+        idx_dir,
+        default_scan_options={"ordered_index": "required", "order_by": ["id"]},
+    )
+    actual_ord_req = pa.Table.from_batches(
+        maybe_sample(v_ord_req, 4, ["value"], batch_size=2, filt="VALUE IS NOT NULL")
+    )
+    ord_req_vals = actual_ord_req["value"].to_pylist()
+    assert len(ord_req_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in ord_req_vals
+    )
+
+    v_req_unindexed = lance.dataset(
+        idx_dir,
+        default_scan_options={
+            "filter": "value >= 0",
+            "scalar_index_policy": "require_full",
+        },
+    )
+    with pytest.raises(ValueError, match="scalar_index_policy=require_full"):
+        list(
+            maybe_sample(
+                v_req_unindexed, 4, ["value"], batch_size=2, filt="VALUE IS NOT NULL"
+            )
+        )
