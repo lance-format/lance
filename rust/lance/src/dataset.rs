@@ -29,7 +29,7 @@ use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::BackendWrapper;
 use lance_io::storage::{
     LanceNamespaceStorageOptionsProvider, Storage, StorageOptions, StorageOptionsAccessor,
-    StorageOptionsProvider, StorageParams,
+    StorageOptionsProvider, StorageParams, absolute_uri,
 };
 use lance_io::utils::CachedFileSize;
 use lance_namespace::LanceNamespace;
@@ -3835,13 +3835,15 @@ impl Dataset {
         let mut cloned = builder
             .execute_with_initial_history_lock(transaction, None, Some(&source_table))
             .await?;
+        // The clone records its source as an absolute path.
+        let source_base = absolute_uri(source.uri())?;
         cloned.table_state.base_store_params = Some(Arc::new(
             cloned
                 .manifest
                 .base_paths
                 .values()
                 .map(|base| {
-                    let params = if base.path == source.uri() {
+                    let params = if base.path == source_base {
                         source.store_params_for_base(None)
                     } else {
                         source.store_params_for_base(Some(base))

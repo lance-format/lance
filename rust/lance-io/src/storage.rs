@@ -861,17 +861,76 @@ pub fn uri_to_url(uri: &str) -> LanceResult<Url> {
             local_path_to_url(uri)
         }
         Ok(url) => Ok(url),
-        Err(error)
-            if uri
-                .split_once("://")
-                .is_some_and(|(scheme, _)| !scheme.contains('/')) =>
-        {
-            Err(LanceError::invalid_input(format!(
-                "Invalid storage URI: {error}"
-            )))
-        }
+        Err(error) if has_uri_scheme(uri) => Err(invalid_storage_uri(error)),
         Err(_) => local_path_to_url(uri),
     }
+}
+
+/// Whether `uri` starts with a URL scheme such as `s3://`, even when the rest
+/// of it does not parse. Such a string is a malformed URI, not a local path.
+fn has_uri_scheme(uri: &str) -> bool {
+    uri.split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.contains('/'))
+}
+
+fn invalid_storage_uri(error: url::ParseError) -> LanceError {
+    LanceError::invalid_input(format!("Invalid storage URI: {error}"))
+}
+
+/// Resolve a relative or `~` local path to an absolute path.
+///
+/// Use this for a location that outlives the process, such as a base path
+/// recorded in a manifest: a relative path would name another directory for
+/// every reader with a different working directory. URIs and paths that are
+/// already absolute are returned unchanged, so their spelling is preserved.
+///
+/// ```
+/// # use lance_io::storage::absolute_uri;
+/// assert_eq!(absolute_uri("s3://bucket/path").unwrap(), "s3://bucket/path");
+/// # #[cfg(unix)]
+/// assert_eq!(absolute_uri("/tmp/data").unwrap(), "/tmp/data");
+///
+/// let absolute = absolute_uri("data").unwrap();
+/// assert!(std::path::Path::new(absolute.as_ref()).is_absolute());
+/// ```
+pub fn absolute_uri(uri: &str) -> LanceResult<Cow<'_, str>> {
+    // On Windows a drive letter parses as a one-letter URL scheme, as in
+    // `uri_to_url`. Such a path, like `C:base` (relative to the current
+    // directory of drive C) or `\base` (on the current drive), is resolved
+    // unless it has both a drive and a root. A malformed URI is rejected, as
+    // in `uri_to_url`, rather than resolved as a relative path.
+    let is_url = match Url::parse(uri) {
+        Ok(url) => !(cfg!(windows) && url.scheme().len() == 1),
+        Err(error) if has_uri_scheme(uri) => return Err(invalid_storage_uri(error)),
+        Err(_) => false,
+    };
+    let path = std::path::Path::new(uri);
+    if is_url || path.is_absolute() {
+        return Ok(Cow::Borrowed(uri));
+    }
+    // `path_abs` turns these into verbatim (`\\?\`) paths, so resolve them
+    // the way Windows does.
+    let partial_windows_path = cfg!(windows)
+        && (path.has_root()
+            || matches!(
+                path.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ));
+    let absolute = if partial_windows_path {
+        std::path::absolute(path)?
+    } else {
+        expand_path(uri)?
+    };
+    absolute
+        .into_os_string()
+        .into_string()
+        .map(Cow::Owned)
+        .map_err(|path| {
+            LanceError::invalid_input(format!(
+                "Local path '{uri}' resolves to a path that is not valid UTF-8: {}",
+                path.to_string_lossy()
+            ))
+        })
 }
 
 fn expand_path(str_path: impl AsRef<str>) -> LanceResult<std::path::PathBuf> {
@@ -5002,6 +5061,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(contents, "RELATIVE_URL");
+    }
+
+    /// A malformed URI is rejected as `uri_to_url` rejects it, rather than
+    /// resolved as a relative path under the working directory.
+    #[test]
+    fn test_absolute_uri_rejects_malformed_uris() {
+        for uri in ["s3://[invalid", "gs://bucket:port/path"] {
+            assert!(uri_to_url(uri).is_err(), "{uri}");
+            let error = absolute_uri(uri).unwrap_err();
+            assert!(matches!(error, LanceError::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("Invalid storage URI"), "{error}");
+        }
+    }
+
+    /// A drive-relative path (`C:base`) and a rooted path without a drive
+    /// (`\base`) both depend on process state, so they must be resolved.
+    #[cfg(windows)]
+    #[test]
+    fn test_absolute_uri_resolves_partial_windows_paths() {
+        let cwd = std::env::current_dir().unwrap();
+        let drive = cwd.to_str().unwrap().chars().next().unwrap();
+        for uri in [
+            format!("{drive}:base"),
+            "\\base".to_string(),
+            "/base".to_string(),
+        ] {
+            let resolved = absolute_uri(&uri).unwrap();
+            assert_eq!(
+                StdPath::new(resolved.as_ref()),
+                std::path::absolute(&uri).unwrap(),
+                "{uri}"
+            );
+        }
+        let full = format!("{drive}:\\base");
+        assert_eq!(absolute_uri(&full).unwrap(), full);
+        assert_eq!(
+            absolute_uri("s3://bucket/base").unwrap(),
+            "s3://bucket/base"
+        );
     }
 
     #[tokio::test]
