@@ -1222,6 +1222,55 @@ def test_pyarrow_filter_on_millisecond_timestamp_with_datetime(tmp_path: Path):
     assert ds.to_table(filter=pc.field("ts") == _NS_FILTER_TIME).num_rows == 0
 
 
+@pytest.mark.parametrize("unit", ["s", "ms"])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize(
+    "make_expr",
+    [
+        pytest.param(lambda later: pc.if_else(later, False, True), id="if_else"),
+        pytest.param(
+            lambda later: ~later & (pc.field("f32") > pc.field("f32_min")),
+            id="float32_columns",
+        ),
+        pytest.param(
+            lambda later: ~later & (pc.field("f64") > pc.field("f64_min")),
+            id="float64_columns",
+        ),
+        pytest.param(lambda later: ~later & (pc.field("f64") > 1.0), id="float64"),
+    ],
+)
+def test_pyarrow_filter_on_coarse_timestamp_keeps_pyarrow_rows(
+    tmp_path: Path, make_expr, indexed, unit
+):
+    """Lance takes the else branch of ``if_else`` for a null condition and orders
+    NaN above every number, and PyArrow does neither. Such a filter must fail, or
+    ``delete`` would remove rows that PyArrow does not select."""
+    f64 = pa.array([2.0, float("nan"), 2.0])
+    f64_min = pa.array([1.0, 1.0, 1.0])
+    table = pa.table(
+        {
+            "id": [0, 1, 2],
+            "ts": pa.array([None, 0, 1], pa.timestamp(unit)),
+            "f32": f64.cast(pa.float32()),
+            "f32_min": f64_min.cast(pa.float32()),
+            "f64": f64,
+            "f64_min": f64_min,
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    # Between the two values of the column.
+    literal = pa.scalar(500, pa.timestamp("us"))
+    expr = make_expr(pc.field("ts") > literal)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe cast"):
+        ds.to_table(filter=expr)
+    with pytest.raises(pa.ArrowInvalid, match="unsafe cast"):
+        ds.delete(expr)
+    assert ds.count_rows() == 3
+
+
 def test_pyarrow_filter_rejects_sub_microsecond_literal(tmp_path: Path):
     """A literal that microseconds cannot hold must fail, not be rounded."""
     table = pa.table({"ts": pa.array([0, 1, 2], pa.timestamp("ns"))})

@@ -507,8 +507,9 @@ def _widen_for_substrait(
 
     With *decode_dictionaries*, a dictionary of strings, binary values or
     integers is bound as a plain column of those values, so that comparing it
-    with a literal needs no cast. A float column is bound as an empty struct,
-    which only a null check accepts.
+    with a literal needs no cast, and a timestamp in seconds or milliseconds is
+    bound in microseconds. A float column is bound as an empty struct, which only
+    a null check accepts.
     """
     if decode_dictionaries and pa.types.is_dictionary(t):
         values = t.value_type
@@ -528,7 +529,7 @@ def _widen_for_substrait(
         return pa.struct([])
     if pa.types.is_integer(t):
         return pa.int64()
-    if pa.types.is_timestamp(t) and t.unit in ("s", "ms"):
+    if decode_dictionaries and pa.types.is_timestamp(t) and t.unit in ("s", "ms"):
         # Python datetimes have microseconds, which these units cannot hold.
         return pa.timestamp("us", t.tz)
     if pa.types.is_float32(t):
@@ -727,8 +728,10 @@ def _serialize_expression(
                     [expression], ["my_filter"], wide_schema
                 )
             except pa.ArrowException:
-                # PyArrow also casts a dictionary column to compare it. A column
-                # that needs a placeholder can still be checked for nulls.
+                # PyArrow also casts a dictionary column to compare it, and a
+                # timestamp column in seconds or milliseconds to compare it with
+                # a finer value. A column that needs a placeholder can still be
+                # checked for nulls.
                 named_schema = [
                     _substrait_bindable_field(field, i, named=True)
                     for i, field in enumerate(schema)
