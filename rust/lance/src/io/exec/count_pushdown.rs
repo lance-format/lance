@@ -191,7 +191,8 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         return Ok(None);
     }
     let dataset = filtered_read.dataset().clone();
-    let dataset_fragments = dataset.fragment_bitmap().as_ref().clone();
+    let dataset_fragments: RoaringBitmap =
+        dataset.fragments().iter().map(|f| f.id as u32).collect();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
         let fragment_scope = fragments
             .iter()
@@ -761,6 +762,44 @@ mod tests {
             "stale fragments after delete must not fire count pushdown: {}",
             displayable(plan.as_ref()).indent(true)
         );
+    }
+
+    #[tokio::test]
+    async fn count_sees_appended_fragment_after_manifest_replacement() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let mut old_ds = fixture.dataset.as_ref().clone();
+
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(10),
+                lance_datagen::BatchCount::from(1),
+            );
+        let new_ds = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Replacing the pub manifest field directly leaves table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+        let old_ds = Arc::new(old_ds);
+
+        let mut scan = old_ds.scan();
+        scan.filter("ordered < 100").unwrap();
+        let scanned_rows = scan.try_into_batch().await.unwrap().num_rows() as i64;
+        assert_eq!(scanned_rows, 50);
+
+        let mut count_scan = old_ds.scan();
+        count_scan.filter("ordered < 100").unwrap();
+        let (_plan, count) = run_count(&mut count_scan).await;
+        assert_eq!(count, scanned_rows);
     }
 
     #[tokio::test]
