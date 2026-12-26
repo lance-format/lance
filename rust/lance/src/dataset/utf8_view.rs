@@ -9,7 +9,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use arrow_array::{StringViewArray, builder::StringViewBuilder, cast::AsArray};
+use arrow_array::{
+    StringViewArray,
+    builder::{ArrayBuilder, StringViewBuilder},
+    cast::AsArray,
+};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use lance_core::utils::{address::RowAddress, deletion::DeletionVector};
@@ -31,36 +35,64 @@ struct MappedColumn {
     deleted: Option<Arc<DeletionVector>>,
 }
 
-fn mapped_take(
-    columns: &HashMap<u32, Arc<MappedColumn>>,
-    addresses: &[u64],
-) -> Result<Option<StringViewArray>> {
-    let mut builder = StringViewBuilder::with_capacity(addresses.len());
-    for &address in addresses {
-        let address = RowAddress::from(address);
-        let column = &columns[&address.fragment_id()];
-        let offset = address.row_offset();
+impl MappedColumn {
+    /// Return false only for pages that need the ordinary decoder.
+    fn append(&self, offset: u32, builder: &mut StringViewBuilder) -> Result<bool> {
         let row = u64::from(offset);
-        if row >= column.rows {
+        if row >= self.rows {
             return Err(Error::invalid_input(format!(
                 "Row offset {row} out of bounds"
             )));
         }
-        if column
+        if self
             .deleted
             .as_ref()
             .is_some_and(|deleted| deleted.contains(offset))
         {
+            return Ok(true);
+        }
+        let index = self.pages.partition_point(|p| p.start <= row) - 1;
+        let page = &self.pages[index];
+        let Some(values) = &page.values else {
+            return Ok(false);
+        };
+        values.append_utf8((row - page.start) as usize, builder)?;
+        Ok(true)
+    }
+}
+
+enum Part {
+    Mapped(StringViewArray),
+    Ordinary(std::ops::Range<usize>),
+}
+
+// A short final page or a newly appended fragment can have a different
+// encoding. Only send the affected runs through the normal take path.
+fn mapped_take(
+    columns: &HashMap<u32, Option<Arc<MappedColumn>>>,
+    addresses: &[u64],
+) -> Result<Vec<Part>> {
+    let mut parts = Vec::new();
+    let mut builder = StringViewBuilder::with_capacity(addresses.len());
+    for (i, &address) in addresses.iter().enumerate() {
+        let address = RowAddress::from(address);
+        if let Some(column) = &columns[&address.fragment_id()]
+            && column.append(address.row_offset(), &mut builder)?
+        {
             continue;
         }
-        let index = column.pages.partition_point(|p| p.start <= row) - 1;
-        let page = &column.pages[index];
-        let Some(values) = &page.values else {
-            return Ok(None);
-        };
-        values.append_utf8((row - page.start) as usize, &mut builder)?;
+        if !builder.is_empty() {
+            parts.push(Part::Mapped(builder.finish()));
+        }
+        match parts.last_mut() {
+            Some(Part::Ordinary(range)) if range.end == i => range.end += 1,
+            _ => parts.push(Part::Ordinary(i..i + 1)),
+        }
     }
-    Ok(Some(builder.finish()))
+    if !builder.is_empty() || parts.is_empty() {
+        parts.push(Part::Mapped(builder.finish()));
+    }
+    Ok(parts)
 }
 
 type FragmentSlot = Arc<OnceCell<Option<Arc<MappedColumn>>>>;
@@ -228,18 +260,28 @@ impl Utf8ViewReader {
                     .entry(id)
                     .or_default()
                     .clone();
-                let Some(column) = cell.get_or_try_init(|| self.open(id)).await? else {
-                    return self.ordinary_take(addresses).await;
-                };
-                slot.insert(column.clone());
+                slot.insert(cell.get_or_try_init(|| self.open(id)).await?.clone());
             }
+        }
+        if columns.values().all(Option::is_none) {
+            return self.ordinary_take(addresses).await;
         }
         // Touching mapped bytes can fault on disk. Dispatch once per batch,
         // even for alternating fragments, and keep page faults off the CPU pool.
         let rows = addresses.to_vec();
-        match spawn_blocking(move || mapped_take(&columns, &rows)).await?? {
-            Some(views) => Ok(views),
-            None => self.ordinary_take(addresses).await,
+        let parts = spawn_blocking(move || mapped_take(&columns, &rows)).await??;
+        let single = parts.len() == 1;
+        let mut output = StringViewBuilder::new();
+        for part in parts {
+            let views = match part {
+                Part::Mapped(views) => views,
+                Part::Ordinary(range) => self.ordinary_take(&addresses[range]).await?,
+            };
+            if single {
+                return Ok(views);
+            }
+            output.append_array(&views);
         }
+        Ok(output.finish())
     }
 }

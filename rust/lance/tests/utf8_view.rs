@@ -171,3 +171,29 @@ async fn remote_and_compressed_pages_use_ordinary_take() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn single_value_tail_does_not_materialize_other_fragments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let long = "one long file".repeat(4096);
+    let tail = "a constant tail".repeat(2048);
+    let texts = [
+        Some(long.as_str()),
+        Some("other"),
+        None,
+        Some(""),
+        Some(tail.as_str()),
+    ];
+    let ds = write(dir.path().to_str().unwrap(), batch(&texts, "none")).await?;
+    let reader = reader(&ds);
+    let head = reader.take(&[0]).await?;
+    let last = u64::from(RowAddress::new_from_parts(1, 0));
+    let mixed = reader.take(&[0, last, last, 0]).await?;
+    assert_eq!(
+        mixed.iter().collect::<Vec<_>>(),
+        [texts[0], texts[4], texts[4], texts[0]]
+    );
+    assert_eq!(mixed.value(0).as_ptr(), head.value(0).as_ptr());
+    assert_eq!(mixed.value(3).as_ptr(), head.value(0).as_ptr());
+    Ok(())
+}
