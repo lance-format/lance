@@ -1245,6 +1245,18 @@ def test_full_scan_maybe_sample_respects_saved_filter_and_window(
     assert actual.sort_by("value").equals(expected)
 
 
+@pytest.mark.parametrize("filt", ["value is not null;", "\nvalue is not null ;\n"])
+def test_full_scan_maybe_sample_keeps_saved_window_with_terminated_filter(
+    tmp_path, filt
+):
+    lance.write_dataset(
+        pa.table({"id": range(4), "value": [None, 11, 12, 13]}), tmp_path
+    )
+    view = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    actual = pa.Table.from_batches(maybe_sample(view, 4, "value", filt=filt))
+    assert actual["value"].to_pylist() == [11]
+
+
 def test_full_scan_maybe_sample_keeps_deleted_rows_with_null_row_id(
     tmp_path, preserve_random_state
 ):
@@ -1489,7 +1501,8 @@ def test_full_scan_maybe_sample_keeps_prefilter_and_aggregate_filters_in_scan(
     # Trailing SQL semicolons stay valid; mid-filter semicolons still raise.
     for saved_f, explicit_f, exp_f in (
         ("id > 0;", "id = 1;", "(id > 0) AND (id = 1)"),
-        ("id % 2 = 1;; -- odd", "value is not null; /* ok */", combined_str),
+        ("id % 2 = 1 -- odd;", "value is not null /* ok */;;", combined_str),
+        ("id >= 0", "length($$a--b$$) > 0", "id >= 0"),
         ("text != ';';", "id % 2 = 1;", "(text != ';') AND (id % 2 = 1)"),
         ("id >= 0 /* /* */ AND id = 2 -- */", "id >= 0", "id = 2"),
     ):
