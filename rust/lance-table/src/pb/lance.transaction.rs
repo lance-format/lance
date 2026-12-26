@@ -282,7 +282,7 @@ impl ::prost::Name for UserStep {
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 28, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -322,6 +322,8 @@ pub mod action {
         #[prost(message, tag = "11")]
         UpdateCompactedSsTables(super::UpdateCompactedSsTables),
         /// -- Schema (field-level; no wholesale SetSchema) --
+        #[prost(message, tag = "28")]
+        MoveField(super::MoveField),
         #[prost(message, tag = "12")]
         DropField(super::DropField),
         #[prost(message, tag = "13")]
@@ -522,7 +524,8 @@ impl ::prost::Name for AddDataFile {
     }
 }
 ///
-/// Mint a new schema field.
+/// Append a new field to its parent's children or to the top-level fields.
+/// A later MoveField can refer to the new field by its Local token.
 ///
 /// A struct/list column that introduces several fields is expressed as several
 /// ordered AddField actions (parent before children, children referencing the
@@ -551,6 +554,44 @@ impl ::prost::Name for AddField {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.AddField".into()
+    }
+}
+///
+/// Move a live field within the top-level fields or the children of a struct.
+/// For `after`, the anchor must be a different live field with the same parent.
+/// Either reference can name a committed field or one minted earlier in this
+/// operation. Reject moves within fixed-order child lists or inside packed
+/// structs. For the parent and its ancestors, rule out packing in live base
+/// and overlay columns even if the schema lacks a packing key. Remove the
+/// field before locating its destination. A missing position is invalid.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MoveField {
+    /// Required field to move, together with its entire subtree.
+    #[prost(message, optional, tag = "1")]
+    pub field: ::core::option::Option<FieldRef>,
+    #[prost(oneof = "move_field::Position", tags = "2, 3")]
+    pub position: ::core::option::Option<move_field::Position>,
+}
+/// Nested message and enum types in `MoveField`.
+pub mod move_field {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Position {
+        /// Insert first among the field's siblings, including at the top level.
+        #[prost(message, tag = "2")]
+        First(()),
+        /// Insert immediately after this sibling.
+        #[prost(message, tag = "3")]
+        After(super::FieldRef),
+    }
+}
+impl ::prost::Name for MoveField {
+    const NAME: &'static str = "MoveField";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.MoveField".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.MoveField".into()
     }
 }
 ///
@@ -736,7 +777,9 @@ pub struct ConfigUpdate {
     pub schema_metadata: ::core::option::Option<UpdateMap>,
     ///
     /// Per-field metadata updates, keyed by Ref so a field minted in the same
-    /// operation (Local) can receive metadata.
+    /// operation (Local) can receive metadata. For each field id present in both
+    /// the target snapshot and the resulting schema, preserve the metadata keys
+    /// that decide how stored data decodes. The transaction spec lists them.
     #[prost(message, repeated, tag = "4")]
     pub field_metadata: ::prost::alloc::vec::Vec<config_update::FieldMetadata>,
 }

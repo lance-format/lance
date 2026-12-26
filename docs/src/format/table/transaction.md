@@ -707,6 +707,10 @@ an earlier commit reserved. Apply rejects a committed fragment, field, base,
 or clustering id above the mark, since a concurrent commit may have minted it
 for an unrelated object in the meantime.
 
+The *target snapshot* is the committed version to which the writer applies
+the operation on a given attempt. On rebase, the target snapshot advances
+to the latest committed version of the branch. The read version stays fixed.
+
 The full action vocabulary and the reasoning behind its shape are defined in
 `protos/transaction/actions.proto`.
 
@@ -745,6 +749,125 @@ apply cannot verify that the values are unchanged, and those assertions guard
 correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
+
+To validate `ConfigUpdate`, compare the schema of the target snapshot with
+the schema after all actions, before any automatic conversion of legacy
+blobs to [Blob v2](blob.md#schema). For every field ID present in both
+schemas, `ConfigUpdate` must preserve the presence and exact value of
+`packed`, `lance-encoding:packed` and `lance-encoding:blob`. If the field is
+Blob v2 in either schema, the same rule applies to `ARROW:extension:name`.
+These rules apply even if the field has no stored data or is rewritten
+under the same ID. A concurrent writer can still commit a file in the
+original layout.
+
+### Column Order
+
+`AddField` appends a field to its parent's children or to the top-level
+fields. `MoveField` places a new or existing field first or immediately
+after a sibling. The top-level fields form one sibling list. The direct
+children of each struct form a separate list, at any depth.
+
+<details>
+<summary>MoveField protobuf message</summary>
+
+```protobuf
+%%% proto.message.MoveField %%%
+```
+
+</details>
+
+Apply resolves `field` and, for the `after` position, the anchor against
+the schema left by preceding actions. A committed reference must identify
+the same field from the read version through this action. A local reference
+must name a preceding `AddField` in this operation, including an earlier
+step. Reject the entire operation if a required reference or position is
+missing, a reference is reserved or does not resolve to a live field, or
+the anchor is not a distinct sibling of the field being moved.
+
+For a nested move, the immediate parent must be a struct. Neither the
+parent nor any ancestor may be [packed](../file/encoding.md#struct-packing)
+because readers decode packed children by position. Also reject moves
+where the type fixes the order of its children, as it does for a map
+entry's key and value or the fields of a [Blob v2](blob.md#table-schema).
+The map, blob or packed struct can itself move as a unit among its siblings.
+
+Check these restrictions in the target snapshot before applying any pending
+actions, at `MoveField` after the preceding actions, and in the schema
+after all actions. Check each field by ID wherever it exists. Clearing a
+packing key for the duration of a move cannot make the move valid.
+
+Reject the move if any live base or [overlay](data_overlay_file.md) column
+in the resulting manifest may store the parent or an ancestor in packed
+form. Check each file's [field-to-column mapping](index.md#data-files)
+by field ID. Missing packing keys alone do not establish how a file was
+written.
+
+- In **2.1+** files, look up the struct's field ID in `DataFile.fields`.
+  For a struct with children, a nonnegative `column_indices` entry at
+  that position means the struct is packed.
+- In **2.0** files, even an unpacked struct has its own column. The writer
+  must verify that the column's page uses `SimpleStruct` encoding or
+  reject the move.
+
+If the move commits first, a writer replaying `AddDataFile` or `AddOverlays`
+must ensure that any packed values it binds still match the resulting
+schema's layout and child order.
+
+Remove the field with its entire subtree from its sibling list. For
+`first`, insert it at the start of that list. For `after`, locate the
+anchor in the remaining list and insert immediately after it. Preserve
+the relative order of all other fields. Moving an eligible field already
+in position succeeds without changing the schema.
+
+The resulting schema determines the default field order. Explicit
+projections retain the requested order. Readers locate stored columns by
+field ID through the file mappings. The move changes no field IDs,
+parent links, allocation counters, file mappings, index coverage or row
+versions. It emits no row changes. Reading the reordered schema requires
+no new manifest feature. A transaction decoder that does not recognize
+`MoveField` must reject the whole operation.
+
+#### MoveField Compatibility
+
+A move depends on the original order of its sibling list, even when it
+moves a newly added field. There is no original order to check for the
+children of a struct created in this operation or for a move after a
+`ResetTable` in this operation. After a reset, a move can refer only to
+live fields added since the last reset.
+
+Before replaying any actions, compare the ordered field IDs in the target
+snapshot with those at the read version for each list on which a move
+depends. For a top-level move, compare only the top-level IDs. For a
+nested move, compare only the direct child IDs of the same parent.
+A difference anywhere in that list conflicts. The parent, moved field and
+anchor, when committed, must each survive from the read version. Dropping
+one and reusing its ID conflicts even if the lists match.
+
+The full sibling order is a precondition because replaying two moves can
+produce an order neither writer intended, even when all referenced fields
+still exist. This rule deliberately conflicts with adding a sibling.
+Moving a struct and reordering its children affect different lists and
+can both commit.
+
+The table covers only the preconditions of a pending `MoveField`. Other
+actions can conflict independently. In particular, a committed `ResetTable`
+conflicts with any operation that read the table before the reset, even
+if that operation also resets the table before moving a field.
+
+| Committed action | Conflict introduced by the pending move |
+| --- | --- |
+| `ResetTable` | Only if the move depends on the original order. |
+| `AddField`, `DropField` | Only if the sibling order or field identity checks above fail. |
+| `MoveField` | Only if the order check applies and the lists differ. Committed moves that restore the original order are compatible. |
+| `AlterField` | No. Either referenced field can change its name or nullability. |
+| `PromoteField` (when supported) | No. A promotion keeps the field ID and position. |
+| `ConfigUpdate` | No. The rules for preserving decoding keys apply even without a move. |
+| `AddDataFile`, `AddOverlays` | Only if an added file may supply packed values for the parent or an ancestor in the resulting manifest. |
+| `AddFragment`, `RemoveFragment`, `TombstoneFieldData`, `SetDeletionFile`, `RefreshRowVersionMetadata` | No. |
+| `AddIndexSegment`, `RemoveIndexSegment`, `AdjustIndexCoverage`, `DropIndex`, `AppendFragReuseTransition`, `TrimFragReuse`, `UpdateCompactedSsTables` | No. |
+| `add_fragment_with_metadata`, `add_index_segment_with_metadata` | No. |
+| `AddBase`, `AddClustering`, `ReserveFragmentIds`, `ReserveRowIds` | No. |
+| `AssertUniqueKeys`, `AssertCellsUnchanged` | No. |
 
 ### Fragment Reuse History
 
