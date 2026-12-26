@@ -778,8 +778,7 @@ def _serialize_expression(
                     )
                 except pa.ArrowException:
                     # PyArrow casts a date column to compare it with a datetime. Try
-                    # this last: Lance cannot compare a date with a timestamp outside
-                    # the years 1678 to 2261.
+                    # this last, so that filters which already work do not change.
                     dates_schema = _decoded_schema(
                         field.with_type(_bind_dates_as_microseconds(field.type))
                         for field in schema

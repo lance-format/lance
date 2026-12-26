@@ -1259,16 +1259,12 @@ def test_pyarrow_filter_on_date_with_datetime(
 @pytest.mark.parametrize(
     "make_expr",
     [
-        # Lance and PyArrow select different rows for the first three.
+        # Lance and PyArrow select different rows for these.
         pytest.param(lambda late: pc.if_else(late, False, True), id="if_else"),
         pytest.param(
             lambda late: late & (pc.field("score") > pc.field("limit")), id="nan"
         ),
         pytest.param(lambda late: late & pc.field("id").isin([1.0]), id="float_isin"),
-        # Lance compares a date with a timestamp in nanoseconds.
-        pytest.param(
-            lambda late: pc.field("col") > datetime(1600, 1, 1, 12), id="out_of_range"
-        ),
     ],
 )
 def test_pyarrow_filter_on_date_with_datetime_rejects(tmp_path: Path, make_expr, type_):
@@ -1287,6 +1283,57 @@ def test_pyarrow_filter_on_date_with_datetime_rejects(tmp_path: Path, make_expr,
     with pytest.raises((ValueError, OSError)):
         ds.delete(expr)
     assert ds.count_rows() == 3
+
+
+@pytest.mark.parametrize("type_", [pa.date32(), pa.date64()], ids=str)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_filter_on_dates_outside_nanosecond_range(tmp_path: Path, indexed, type_):
+    """Nanosecond timestamps end in 2262. A later date, such as 9999-12-31 for "no
+    end", must not fail a filter that compares the column with a timestamp."""
+    days = [date(1, 1, 1), date(2024, 6, 15), date(9999, 12, 31), None]
+    table = pa.table({"id": range(4), "day": pa.array(days, type_)})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    if indexed:
+        ds.create_scalar_index("day", "BTREE")
+
+    day = pc.field("day")
+    noon = _DATE_FILTER_TIME
+    for sql, expr, expected in [
+        ("day > now()", None, [2]),
+        (f"day > TIMESTAMP '{noon}'", day > noon, [2]),
+        (f"day <= TIMESTAMP '{noon}'", day <= noon, [0, 1]),
+        (
+            "day = TIMESTAMP '9999-12-31 00:00:00'",
+            day == datetime(9999, 12, 31),
+            [2],
+        ),
+        (
+            "day > TIMESTAMP '1600-01-01 12:00:00'",
+            day > datetime(1600, 1, 1, 12),
+            [1, 2],
+        ),
+    ]:
+        assert sorted(ds.to_table(filter=sql)["id"].to_pylist()) == expected, sql
+        assert ds.count_rows(sql) == len(expected), sql
+        if expr is not None:
+            assert table.filter(expr)["id"].to_pylist() == expected, sql
+            assert sorted(ds.to_table(filter=expr)["id"].to_pylist()) == expected, sql
+
+    query = ds.sql("SELECT id FROM dataset WHERE day > now()").build()
+    assert pa.Table.from_batches(query.to_batch_records())["id"].to_pylist() == [2]
+
+    ds.delete("day <= now()")
+    assert sorted(ds.to_table()["id"].to_pylist()) == [2, 3]
+
+
+def test_filter_timestamps_with_late_date(tmp_path: Path):
+    """Both sides are compared in nanoseconds, which cannot hold this literal."""
+    times = pa.array(
+        [datetime(2024, 6, 15), datetime(9999, 12, 31)], pa.timestamp("us")
+    )
+    ds = lance.write_dataset(pa.table({"id": range(2), "ts": times}), tmp_path)
+    assert ds.to_table(filter="ts < DATE '9999-12-31'")["id"].to_pylist() == [0]
+    assert ds.to_table(filter="ts >= DATE '9999-12-31'")["id"].to_pylist() == [1]
 
 
 def test_polars_filter_on_date64(tmp_path: Path):
