@@ -1800,6 +1800,29 @@ impl PartitionDocumentStore {
         }
     }
 
+    /// Estimated `(num_docs, bytes_per_doc_row)` for pre-load budget admission
+    /// without reading `docs.lance`.
+    pub(crate) fn estimated_docset_load_bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Legacy(docs) => (docs.len(), 8 + 4 + 4 * docs.coordinate_rank()),
+            Self::Modern(docs) => (docs.num_docs, 8 + 4 + 4 * docs.coordinate_rank),
+        }
+    }
+
+    /// Stream `docs.lance` in bounded 65,536-row chunks with zero `inv`
+    /// allocation, applying any active FRI remapping in place (tombstoning
+    /// deleted rows) so filtered rewrites never spike peak memory.
+    pub(crate) async fn load_build_docset_for_filter(&self) -> Result<DocSet> {
+        match self {
+            Self::Legacy(docs) => {
+                let mut cloned = (**docs).clone();
+                cloned.clear_reverse_lookup();
+                Ok(cloned)
+            }
+            Self::Modern(docs) => docs.load_build_docset_for_filter().await,
+        }
+    }
+
     /// This partition's documents keyed by row address; see
     /// [`AddressKeyedDocuments`].
     #[cfg(test)]
@@ -2261,6 +2284,12 @@ impl PartitionDocuments {
 
     /// Raw partition files are reusable only if maintenance needs neither
     /// address translation nor removal of any persisted document.
+    ///
+    /// Scans identities in explicit bounded 65,536-row `read_range` windows
+    /// (and slices resident addresses into the same windows) so fallback
+    /// readers inheriting `IndexReader::read_range_stream` never materialize
+    /// the entire identity column before strict-memory admission, stopping on
+    /// the first excluded row.
     pub(crate) async fn can_copy_unchanged(
         &self,
         filter: Option<&OldIndexDataFilter>,
@@ -2271,8 +2300,49 @@ impl PartitionDocuments {
         let Some(filter) = filter else {
             return Ok(true);
         };
-        let row_ids = self.row_ids_column().await?;
-        Ok(filter.filter_row_ids(&row_ids).true_count() == self.num_docs)
+        if self.num_docs == 0 {
+            return Ok(true);
+        }
+        const CAN_COPY_WINDOW_ROWS: usize = 65_536;
+        if let Some(row_ids) = self.shared_addresses.load().upgrade() {
+            for start in (0..row_ids.len()).step_by(CAN_COPY_WINDOW_ROWS) {
+                let len = (row_ids.len() - start).min(CAN_COPY_WINDOW_ROWS);
+                let window = row_ids.slice(start, len);
+                if filter.filter_row_ids(&window).true_count() != len {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        let reader = self.reader().await?;
+        for start in (0..self.num_docs).step_by(CAN_COPY_WINDOW_ROWS) {
+            let end = (start + CAN_COPY_WINDOW_ROWS).min(self.num_docs);
+            let batch = reader
+                .read_range(start..end, Some(&[self.identity_column]))
+                .await?;
+            let row_ids = required_u64_column(&batch, self.identity_column, &self.path)?;
+            if row_ids.null_count() != 0 {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!("{} contains null values", self.identity_column),
+                ));
+            }
+            let expected = end - start;
+            if row_ids.len() != expected {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "{} returned {} rows for range {start}..{end}",
+                        self.identity_column,
+                        row_ids.len()
+                    ),
+                ));
+            }
+            if filter.filter_row_ids(row_ids).true_count() != expected {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(crate) fn coordinate_rank(&self) -> usize {
@@ -2345,10 +2415,6 @@ impl PartitionDocuments {
             }
             None => self.store.open_index_file(&self.path).await,
         }
-    }
-
-    async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        self.row_ids_column_with_io_stats(None).await
     }
 
     async fn row_ids_column_with_io_stats(
@@ -3333,6 +3399,19 @@ impl PartitionDocuments {
             // Legacy synchronous remapping path.
             DocSet::load(self.reader().await?, false, self.remapper.clone()).await
         }
+    }
+
+    /// Stream `docs.lance` in bounded 65,536-row chunks without building `inv`,
+    /// then apply any active FRI remapping in place with tombstoning.
+    pub(crate) async fn load_build_docset_for_filter(&self) -> Result<DocSet> {
+        let mut docs = DocSet::load_for_remap(self.reader().await?).await?;
+        if let Some(remapping) = &self.batch_remapper {
+            docs.remap_row_ids_batch_in_place_tombstoning(remapping.as_ref())
+                .await?;
+        } else if let Some(remapper) = &self.remapper {
+            docs.remap_row_ids_in_place_tombstoning(remapper.as_ref());
+        }
+        Ok(docs)
     }
 
     pub(crate) async fn prewarm(&self) -> Result<()> {

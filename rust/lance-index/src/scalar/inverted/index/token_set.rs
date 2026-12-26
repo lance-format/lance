@@ -171,6 +171,29 @@ impl TokenSet {
         self.token_map().len()
     }
 
+    pub(in crate::scalar::inverted) fn total_token_bytes(&self) -> usize {
+        self.total_length
+    }
+
+    /// Estimate the uncompressed Arrow `RecordBatch` bytes allocated by
+    /// [`Self::to_remapped_batch`] for `format`.
+    ///
+    /// For `TokenSetFormat::Arrow`, an FST-backed dictionary expands to
+    /// `self.total_length` raw UTF-8 bytes plus offsets and token IDs.
+    /// Note: like `TokenSet::to_batch` and `decode_arrow_batch`, this tracks
+    /// data-proportional batch bytes rather than `fst 0.4.7`'s fixed internal
+    /// builder registry constant (which `memory_limit_mb(1)` tests such as
+    /// `filtered_covering` rely on not triggering false `Backpressure`).
+    pub(crate) fn estimated_remapped_batch_bytes(&self, format: TokenSetFormat) -> usize {
+        match format {
+            TokenSetFormat::Fst => self.deep_size_of(),
+            TokenSetFormat::Arrow => self.total_length.saturating_add(
+                self.len()
+                    .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u32>()),
+            ),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -224,10 +247,260 @@ impl TokenSet {
         }
         Ok(builder.into_map())
     }
+}
 
+/// Conservative construction workspace for `fst 0.4.7`'s `fst::MapBuilder`.
+///
+/// `fst::MapBuilder::new` allocates a fixed 20,000-cell `Registry` (`~1 MiB`
+/// base) and retains transition vectors proportional to active dictionary
+/// bytes up to its documented `~20 MiB` upper bound.
+pub(in crate::scalar::inverted) fn fst_builder_workspace_bytes(
+    token_count: usize,
+    estimated_token_bytes: usize,
+) -> usize {
+    if token_count == 0 {
+        return 0;
+    }
+    let base = 1usize << 20;
+    let dynamic = estimated_token_bytes.saturating_mul(48).min(19usize << 20);
+    base.saturating_add(dynamic)
+}
+
+/// Shared dictionary memory budget enforced while opening an `InvertedIndex`
+/// under a cgroup memory limit (or test override) so multi-partition dictionary
+/// decoding cannot OOM before remap/merge admission begins.
+pub(in crate::scalar::inverted) struct DictionaryOpenBudget {
+    limit_bytes: usize,
+    accounted_bytes: std::sync::Mutex<usize>,
+}
+
+pub(super) struct DictionaryOpenReservation {
+    budget: Arc<DictionaryOpenBudget>,
+    reserved: usize,
+}
+
+impl DictionaryOpenBudget {
+    pub(in crate::scalar::inverted) fn new(limit_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit_bytes,
+            accounted_bytes: std::sync::Mutex::new(0),
+        })
+    }
+
+    pub(super) fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    pub(super) fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<DictionaryOpenReservation> {
+        let mut accounted = self
+            .accounted_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = accounted.saturating_add(bytes);
+        if next > self.limit_bytes {
+            return Err(Error::backpressure(format!(
+                "FTS index open dictionary allocation requires ~{next} bytes \
+                 (resident={}, incoming={bytes}), exceeding strict dictionary budget \
+                 of {} bytes",
+                *accounted, self.limit_bytes
+            )));
+        }
+        *accounted = next;
+        Ok(DictionaryOpenReservation {
+            budget: self.clone(),
+            reserved: bytes,
+        })
+    }
+}
+
+impl DictionaryOpenReservation {
+    /// Atomically grow this live reservation to at least `target_bytes` and
+    /// hold the increased total until decode completes or drops, preventing
+    /// concurrent partition decoders from oversubscribing the shared budget.
+    pub(super) fn expand_to(&mut self, target_bytes: usize) -> Result<()> {
+        if target_bytes <= self.reserved {
+            return Ok(());
+        }
+        let delta = target_bytes - self.reserved;
+        let mut accounted = self
+            .budget
+            .accounted_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = accounted.saturating_add(delta);
+        if next > self.budget.limit_bytes {
+            return Err(Error::backpressure(format!(
+                "FTS index open decoded dictionary batch requires ~{next} bytes \
+                 (reserved={}, delta={delta}), exceeding strict dictionary budget \
+                 of {} bytes",
+                *accounted, self.budget.limit_bytes
+            )));
+        }
+        *accounted = next;
+        self.reserved = target_bytes;
+        Ok(())
+    }
+
+    /// Replace the transient decode reservation with the actual resident
+    /// `deep_size_of()` of the decoded dictionary. Fails closed with
+    /// `Error::Backpressure` if actual resident memory exceeds the budget.
+    pub(super) fn commit(mut self, actual_resident_bytes: usize) -> Result<()> {
+        let mut accounted = self
+            .budget
+            .accounted_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = accounted.saturating_sub(self.reserved);
+        let next = base.saturating_add(actual_resident_bytes);
+        if next > self.budget.limit_bytes {
+            *accounted = base;
+            self.reserved = 0;
+            return Err(Error::backpressure(format!(
+                "FTS index open resident dictionaries require {next} bytes \
+                 (prior={base}, current={actual_resident_bytes}), exceeding strict \
+                 dictionary budget of {} bytes",
+                self.budget.limit_bytes
+            )));
+        }
+        *accounted = next;
+        self.reserved = 0;
+        Ok(())
+    }
+}
+
+impl Drop for DictionaryOpenReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let mut accounted = self
+                .budget
+                .accounted_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *accounted = accounted.saturating_sub(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
+/// `std::io::Write` sink for `fst::MapBuilder` that aborts with
+/// `ErrorKind::OutOfMemory` as soon as the serialized FST would exceed
+/// `max_bytes`, capping both logical length and `Vec` growth capacity.
+struct BoundedFstWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedFstWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+}
+
+impl std::io::Write for BoundedFstWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.buf.len().saturating_add(data.len());
+        if next > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::OutOfMemory,
+                format!(
+                    "remapped FST output ({next} bytes) exceeds strict memory budget ({} bytes)",
+                    self.max_bytes
+                ),
+            ));
+        }
+        if next > self.buf.capacity() {
+            let target = next
+                .max(self.buf.capacity().saturating_mul(2))
+                .min(self.max_bytes);
+            self.buf
+                .reserve_exact(target.saturating_sub(self.buf.len()));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn map_fst_build_error(context: &str, err: fst::Error) -> Error {
+    match err {
+        fst::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::OutOfMemory => {
+            Error::backpressure(io_err.to_string())
+        }
+        other => Error::index(format!("{context}: {other}")),
+    }
+}
+
+impl TokenSet {
     pub async fn load(reader: Arc<dyn IndexReader>, format: TokenSetFormat) -> Result<Self> {
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
         Self::decode_batch(batch, format).await
+    }
+
+    pub(in crate::scalar::inverted) async fn load_with_budget(
+        reader: Arc<dyn IndexReader>,
+        format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
+        uncompressed_bound: Option<Option<u64>>,
+    ) -> Result<Self> {
+        let Some(budget) = dict_budget else {
+            return Self::load(reader, format).await;
+        };
+        let file_bytes = reader.file_size_bytes();
+        let exact_fst_bytes = if format == TokenSetFormat::Fst && reader.num_rows() == 1 {
+            match reader
+                .try_prepare_binary_value(TOKEN_FST_BYTES_COL, 0)
+                .await
+            {
+                Ok(Some(value)) => Some(value.len()),
+                Ok(None) | Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let est_uncompressed = if reader.num_rows() == 0 {
+            0
+        } else if let Some(exact) = exact_fst_bytes {
+            match uncompressed_bound {
+                Some(Some(bound)) => exact.max(bound),
+                _ => exact,
+            }
+        } else if let Some(Some(bound)) = uncompressed_bound {
+            file_bytes.map_or(bound, |f| f.max(bound))
+        } else {
+            return Err(Error::backpressure(
+                "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
+            ));
+        };
+        let est_uncompressed_usize = usize::try_from(est_uncompressed).unwrap_or(usize::MAX);
+        let preflight_fst_workspace = if format == TokenSetFormat::Arrow {
+            fst_builder_workspace_bytes(reader.num_rows(), est_uncompressed_usize)
+        } else {
+            0
+        };
+        let transient_peak = est_uncompressed_usize
+            .saturating_mul(2)
+            .saturating_add(preflight_fst_workspace);
+        let mut reservation = budget.try_reserve(transient_peak)?;
+        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        let batch_bytes = batch.get_array_memory_size();
+        let decode_fst_workspace = if format == TokenSetFormat::Arrow {
+            fst_builder_workspace_bytes(batch.num_rows(), batch_bytes)
+        } else {
+            0
+        };
+        let batch_peak = batch_bytes
+            .saturating_mul(2)
+            .saturating_add(decode_fst_workspace);
+        reservation.expand_to(batch_peak)?;
+        let tokens = Self::decode_batch(batch, format).await?;
+        reservation.commit(tokens.deep_size_of())?;
+        Ok(tokens)
     }
 
     pub(in crate::scalar::inverted) async fn decode_batch(
@@ -242,11 +515,26 @@ impl TokenSet {
 
     /// Account for reading and decoding a partition dictionary. The parent
     /// index still owns the returned dictionary and publishes the cache entry.
+    #[cfg(test)]
     pub(super) async fn load_partition_dictionary(
         index_cache: &LanceCache,
         store: &dyn IndexStore,
         token_path: &str,
         format: TokenSetFormat,
+    ) -> Result<Arc<Self>> {
+        Self::load_partition_dictionary_with_budget(index_cache, store, token_path, format, None)
+            .await
+    }
+
+    /// Account for reading and decoding a partition dictionary, optionally
+    /// enforcing a shared `dict_budget` across partitions before and after
+    /// decoding.
+    pub(super) async fn load_partition_dictionary_with_budget(
+        index_cache: &LanceCache,
+        store: &dyn IndexStore,
+        token_path: &str,
+        format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
     ) -> Result<Arc<Self>> {
         let reader = store.open_index_file(token_path).await?;
         if let Some(budget) = index_payload_budget(store) {
@@ -263,9 +551,9 @@ impl TokenSet {
         let file_bytes = reader.file_size_bytes();
         // A one-row FST file can expose its logical value length using bounded
         // metadata reads. Zero-capacity caches (such as maintenance no_cache)
-        // use the available file size without any additional sizing reads.
-        let payload_bytes = if format == TokenSetFormat::Fst
-            && index_cache.capacity_bytes() != Some(0)
+        // skip the sizing read unless a strict dictionary budget is active.
+        let exact_fst_bytes = if format == TokenSetFormat::Fst
+            && (dict_budget.is_some() || index_cache.capacity_bytes() != Some(0))
             && reader.num_rows() == 1
         {
             match reader
@@ -273,29 +561,88 @@ impl TokenSet {
                 .await
             {
                 Ok(Some(value)) => Some(value.len()),
-                Ok(None) | Err(_) => file_bytes,
+                Ok(None) | Err(_) => None,
             }
         } else {
-            file_bytes
+            None
         };
-        // Conversion can keep the decoded Arrow input and resulting FST
-        // live together. Compressed file size is only a fallback estimate.
-        let estimated_bytes = payload_bytes
+        let payload_bytes = exact_fst_bytes.or(file_bytes);
+        // Cache admission keeps the exact 2x payload estimate expected by
+        // `LanceCache` sizing tests; strict dictionary open budgeting
+        // requires a reliable decoded upper bound (exact FST value length or
+        // bounded page-metadata uncompressed size) before calling `read_range`.
+        let cache_estimated_bytes = payload_bytes
             .and_then(|bytes| usize::try_from(bytes).ok())
             .and_then(|bytes| bytes.checked_mul(2));
-        finish_started_dictionary_load(
+        let reservation = match dict_budget {
+            Some(budget) => {
+                let meta_uncompressed =
+                    crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                        store, token_path,
+                    );
+                let preflight_base = if reader.num_rows() == 0 {
+                    0
+                } else if let Some(exact) = exact_fst_bytes {
+                    match meta_uncompressed {
+                        Some(Some(bound)) => exact.max(bound),
+                        _ => exact,
+                    }
+                } else if let Some(Some(bound)) = meta_uncompressed {
+                    file_bytes.map_or(bound, |f| f.max(bound))
+                } else {
+                    return Err(Error::backpressure(
+                        "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
+                    ));
+                };
+                let preflight_usize = usize::try_from(preflight_base).unwrap_or(usize::MAX);
+                let preflight_fst_workspace = if format == TokenSetFormat::Arrow {
+                    fst_builder_workspace_bytes(reader.num_rows(), preflight_usize)
+                } else {
+                    0
+                };
+                let reserve_bytes = preflight_usize
+                    .saturating_mul(2)
+                    .saturating_add(preflight_fst_workspace);
+                Some(Arc::new(std::sync::Mutex::new(Some(
+                    budget.try_reserve(reserve_bytes)?,
+                ))))
+            }
+            None => None,
+        };
+        let reservation_for_decode = reservation.clone();
+        let tokens = finish_started_dictionary_load(
             index_cache.clone(),
             key,
-            estimated_bytes,
+            cache_estimated_bytes,
             async move { reader.read_range(0..reader.num_rows(), None).await },
             move |batch| async move {
+                if let Some(res_slot) = &reservation_for_decode {
+                    let batch_bytes = batch.get_array_memory_size();
+                    let decode_fst_workspace = if format == TokenSetFormat::Arrow {
+                        fst_builder_workspace_bytes(batch.num_rows(), batch_bytes)
+                    } else {
+                        0
+                    };
+                    let batch_peak = batch_bytes
+                        .saturating_mul(2)
+                        .saturating_add(decode_fst_workspace);
+                    if let Some(res) = res_slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        res.expand_to(batch_peak)?;
+                    }
+                }
                 match format {
                     TokenSetFormat::Arrow => Self::decode_arrow_batch(batch).await,
                     TokenSetFormat::Fst => Self::decode_fst_batch(batch),
                 }
             },
         )
-        .await
+        .await?;
+        if let Some(res_slot) = reservation
+            && let Some(res) = res_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            res.commit(tokens.deep_size_of())?;
+        }
+        Ok(tokens)
     }
 
     async fn decode_arrow_batch(batch: RecordBatch) -> Result<Self> {
@@ -560,6 +907,399 @@ impl TokenSet {
     pub fn next_id(&self) -> u32 {
         self.next_id
     }
+
+    /// Build an empty token batch for an all-deleted partition without reading
+    /// or constructing any dictionary structures.
+    pub(crate) fn empty_batch(format: TokenSetFormat) -> Result<RecordBatch> {
+        /// Canonical serialized bytes for an empty `fst` v3 `Map`
+        /// (`version = 3`, `type = 0`, 3-byte empty `StateAnyTrans` root at
+        /// offset 18, `len = 0`, `root_addr = 18`, masked Castagnoli CRC32C).
+        /// Avoids `fst::Map::default()`, which allocates a 20,000-cell
+        /// (~960 KiB) builder registry just to emit an empty transducer.
+        const EMPTY_FST_V3_BYTES: [u8; 39] = [
+            3, 0, 0, 0, 0, 0, 0, 0, // version = 3
+            0, 0, 0, 0, 0, 0, 0, 0, // type = 0
+            0, 0, 0, // empty StateAnyTrans root node at offset 18
+            0, 0, 0, 0, 0, 0, 0, 0, // len = 0
+            18, 0, 0, 0, 0, 0, 0, 0, // root_addr = 18
+            0x54, 0x6b, 0x2d, 0x0f, // masked CRC32C
+        ];
+        match format {
+            TokenSetFormat::Arrow => arrow_token_batch(StringBuilder::new(), UInt32Builder::new()),
+            TokenSetFormat::Fst => {
+                let map = fst::Map::new(EMPTY_FST_V3_BYTES.to_vec())
+                    .unwrap_or_else(|_| fst::Map::default());
+                fst_token_batch(map, 0, 0)
+            }
+        }
+    }
+
+    /// Stream this `TokenSet` directly into a remapped Arrow or FST
+    /// `RecordBatch` without building a `HashMap` or `TokenDictionary` or
+    /// re-sorting already-lexicographical FST keys.
+    ///
+    /// `removed_token_ids` must be strictly increasing (sorted and
+    /// deduplicated).
+    pub(crate) fn remapped_rank_scratch_bytes(removed_len: usize, num_tokens: usize) -> usize {
+        if removed_len <= 64 {
+            0
+        } else {
+            let num_words = num_tokens.div_ceil(64);
+            num_words.saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<u32>())
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn to_remapped_batch(
+        &self,
+        removed_token_ids: &[u32],
+        format: TokenSetFormat,
+    ) -> Result<RecordBatch> {
+        self.to_remapped_batch_with_budget(removed_token_ids, format, None)
+    }
+
+    pub(crate) fn to_remapped_batch_with_budget(
+        &self,
+        removed_token_ids: &[u32],
+        format: TokenSetFormat,
+        max_output_bytes: Option<usize>,
+    ) -> Result<RecordBatch> {
+        let orig_count = self.len();
+        for pair in removed_token_ids.windows(2) {
+            if pair[0] >= pair[1] {
+                return Err(Error::index(format!(
+                    "removed_token_ids must be strictly ascending, got {} followed by {}",
+                    pair[0], pair[1]
+                )));
+            }
+        }
+        if let Some(&last) = removed_token_ids.last()
+            && (last as usize) >= orig_count
+        {
+            return Err(Error::index(format!(
+                "removed token id {last} out of range for token set of size {orig_count}"
+            )));
+        }
+
+        let retained_count = orig_count - removed_token_ids.len();
+        if retained_count == 0 {
+            return Self::empty_batch(format);
+        }
+        if let Some(0) = max_output_bytes {
+            return Err(Error::backpressure(
+                "remapped token batch has zero remaining strict memory budget",
+            ));
+        }
+
+        let rank = RemovedTokenRank::new(removed_token_ids, orig_count);
+
+        match self.token_map() {
+            TokenMap::Fst(map) => match format {
+                TokenSetFormat::Fst => {
+                    if removed_token_ids.is_empty() {
+                        let bytes = map.as_fst().as_bytes();
+                        if let Some(limit) = max_output_bytes
+                            && bytes.len() > limit
+                        {
+                            return Err(Error::backpressure(format!(
+                                "remapped FST output ({} bytes) exceeds strict memory budget ({limit} bytes)",
+                                bytes.len()
+                            )));
+                        }
+                        return fst_bytes_token_batch(bytes, self.next_id, self.total_length);
+                    }
+                    let mut stream = map.stream();
+                    let mut retained = 0usize;
+                    let mut retained_length = 0usize;
+                    let bytes = if let Some(limit) = max_output_bytes {
+                        let mut builder = fst::MapBuilder::new(BoundedFstWriter::new(limit))
+                            .map_err(|e| map_fst_build_error("failed to create FST builder", e))?;
+                        while let Some((token_bytes, token_id)) = stream.next() {
+                            let token_id = u32::try_from(token_id).map_err(|_| {
+                                Error::index(format!("token id {token_id} exceeds u32 range"))
+                            })?;
+                            if (token_id as usize) >= orig_count {
+                                return Err(Error::index(format!(
+                                    "token id {token_id} out of range for token set of size {orig_count}"
+                                )));
+                            }
+                            if let Some(new_id) = rank.remap(token_id) {
+                                let token = std::str::from_utf8(token_bytes).map_err(|err| {
+                                    Error::index(format!(
+                                        "token {token_bytes:?} is not valid UTF-8: {err}"
+                                    ))
+                                })?;
+                                if (new_id as usize) >= retained_count {
+                                    return Err(Error::index(format!(
+                                        "remapped token id {new_id} out of dense range 0..{retained_count}"
+                                    )));
+                                }
+                                builder
+                                    .insert(token.as_bytes(), new_id as u64)
+                                    .map_err(|e| {
+                                        map_fst_build_error(
+                                            &format!("failed to insert token {token}"),
+                                            e,
+                                        )
+                                    })?;
+                                retained += 1;
+                                retained_length += token.len();
+                            }
+                        }
+                        builder
+                            .into_inner()
+                            .map_err(|e| map_fst_build_error("failed to finish remapped FST", e))?
+                            .buf
+                    } else {
+                        let mut builder = fst::MapBuilder::memory();
+                        while let Some((token_bytes, token_id)) = stream.next() {
+                            let token_id = u32::try_from(token_id).map_err(|_| {
+                                Error::index(format!("token id {token_id} exceeds u32 range"))
+                            })?;
+                            if (token_id as usize) >= orig_count {
+                                return Err(Error::index(format!(
+                                    "token id {token_id} out of range for token set of size {orig_count}"
+                                )));
+                            }
+                            if let Some(new_id) = rank.remap(token_id) {
+                                let token = std::str::from_utf8(token_bytes).map_err(|err| {
+                                    Error::index(format!(
+                                        "token {token_bytes:?} is not valid UTF-8: {err}"
+                                    ))
+                                })?;
+                                if (new_id as usize) >= retained_count {
+                                    return Err(Error::index(format!(
+                                        "remapped token id {new_id} out of dense range 0..{retained_count}"
+                                    )));
+                                }
+                                builder
+                                    .insert(token.as_bytes(), new_id as u64)
+                                    .map_err(|e| {
+                                        Error::index(format!("failed to insert token {token}: {e}"))
+                                    })?;
+                                retained += 1;
+                                retained_length += token.len();
+                            }
+                        }
+                        builder.into_map().into_fst().into_inner()
+                    };
+                    if retained != retained_count {
+                        return Err(Error::index(format!(
+                            "remapped FST token count mismatch: expected {retained_count}, got {retained}"
+                        )));
+                    }
+                    fst_owned_bytes_token_batch(bytes, retained_count as u32, retained_length)
+                }
+                TokenSetFormat::Arrow => {
+                    let fixed_overhead = retained_count
+                        .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u32>());
+                    if let Some(limit) = max_output_bytes
+                        && fixed_overhead > limit
+                    {
+                        return Err(Error::backpressure(format!(
+                            "remapped Arrow token batch overhead ({fixed_overhead} bytes) exceeds strict memory budget ({limit} bytes)"
+                        )));
+                    }
+                    let data_cap = match max_output_bytes {
+                        Some(limit) => self.total_length.min(limit.saturating_sub(fixed_overhead)),
+                        None => self.total_length,
+                    };
+                    let mut token_builder = StringBuilder::with_capacity(retained_count, data_cap);
+                    let mut token_id_builder = UInt32Builder::with_capacity(retained_count);
+                    let mut stream = map.stream();
+                    let mut retained = 0usize;
+                    let mut retained_bytes = fixed_overhead;
+                    while let Some((token_bytes, token_id)) = stream.next() {
+                        let token_id = u32::try_from(token_id).map_err(|_| {
+                            Error::index(format!("token id {token_id} exceeds u32 range"))
+                        })?;
+                        if (token_id as usize) >= orig_count {
+                            return Err(Error::index(format!(
+                                "token id {token_id} out of range for token set of size {orig_count}"
+                            )));
+                        }
+                        if let Some(new_id) = rank.remap(token_id) {
+                            let token = std::str::from_utf8(token_bytes).map_err(|err| {
+                                Error::index(format!(
+                                    "token {token_bytes:?} is not valid UTF-8: {err}"
+                                ))
+                            })?;
+                            if (new_id as usize) >= retained_count {
+                                return Err(Error::index(format!(
+                                    "remapped token id {new_id} out of dense range 0..{retained_count}"
+                                )));
+                            }
+                            retained_bytes = retained_bytes.saturating_add(token.len());
+                            if let Some(limit) = max_output_bytes
+                                && retained_bytes > limit
+                            {
+                                return Err(Error::backpressure(format!(
+                                    "remapped Arrow token batch ({retained_bytes} bytes) exceeds strict memory budget ({limit} bytes)"
+                                )));
+                            }
+                            token_builder.append_value(token);
+                            token_id_builder.append_value(new_id);
+                            retained += 1;
+                        }
+                    }
+                    if retained != retained_count {
+                        return Err(Error::index(format!(
+                            "remapped Arrow token count mismatch: expected {retained_count}, got {retained}"
+                        )));
+                    }
+                    arrow_token_batch(token_builder, token_id_builder)
+                }
+            },
+            TokenMap::HashMap(map) => {
+                let mut entries: Vec<(&str, u32)> = Vec::with_capacity(retained_count);
+                let mut retained_length = 0usize;
+                for (token, &token_id) in map {
+                    if (token_id as usize) >= orig_count {
+                        return Err(Error::index(format!(
+                            "token id {token_id} out of range for token set of size {orig_count}"
+                        )));
+                    }
+                    if let Some(new_id) = rank.remap(token_id) {
+                        if (new_id as usize) >= retained_count {
+                            return Err(Error::index(format!(
+                                "remapped token id {new_id} out of dense range 0..{retained_count}"
+                            )));
+                        }
+                        entries.push((token.as_str(), new_id));
+                        retained_length += token.len();
+                    }
+                }
+                if entries.len() != retained_count {
+                    return Err(Error::index(format!(
+                        "remapped HashMap token count mismatch: expected {retained_count}, got {}",
+                        entries.len()
+                    )));
+                }
+                entries.sort_unstable_by_key(|(lhs, _)| *lhs);
+                match format {
+                    TokenSetFormat::Fst => {
+                        let bytes = if let Some(limit) = max_output_bytes {
+                            let mut builder = fst::MapBuilder::new(BoundedFstWriter::new(limit))
+                                .map_err(|e| {
+                                    map_fst_build_error("failed to create FST builder", e)
+                                })?;
+                            for (token, new_id) in entries {
+                                builder
+                                    .insert(token.as_bytes(), new_id as u64)
+                                    .map_err(|e| {
+                                        map_fst_build_error(
+                                            &format!("failed to insert token {token}"),
+                                            e,
+                                        )
+                                    })?;
+                            }
+                            builder
+                                .into_inner()
+                                .map_err(|e| {
+                                    map_fst_build_error("failed to finish remapped FST", e)
+                                })?
+                                .buf
+                        } else {
+                            let mut builder = fst::MapBuilder::memory();
+                            for (token, new_id) in entries {
+                                builder
+                                    .insert(token.as_bytes(), new_id as u64)
+                                    .map_err(|e| {
+                                        Error::index(format!("failed to insert token {token}: {e}"))
+                                    })?;
+                            }
+                            builder.into_map().into_fst().into_inner()
+                        };
+                        fst_owned_bytes_token_batch(bytes, retained_count as u32, retained_length)
+                    }
+                    TokenSetFormat::Arrow => {
+                        let arrow_bytes =
+                            retained_length.saturating_add(retained_count.saturating_mul(
+                                std::mem::size_of::<i32>() + std::mem::size_of::<u32>(),
+                            ));
+                        if let Some(limit) = max_output_bytes
+                            && arrow_bytes > limit
+                        {
+                            return Err(Error::backpressure(format!(
+                                "remapped Arrow token batch ({arrow_bytes} bytes) exceeds strict memory budget ({limit} bytes)"
+                            )));
+                        }
+                        let mut token_builder =
+                            StringBuilder::with_capacity(retained_count, retained_length);
+                        let mut token_id_builder = UInt32Builder::with_capacity(retained_count);
+                        for (token, new_id) in entries {
+                            token_builder.append_value(token);
+                            token_id_builder.append_value(new_id);
+                        }
+                        arrow_token_batch(token_builder, token_id_builder)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// O(1) membership and rank lookup over sorted removed token IDs.
+enum RemovedTokenRank<'a> {
+    Empty,
+    BinarySearch(&'a [u32]),
+    BitRank {
+        words: Vec<u64>,
+        prefix_counts: Vec<u32>,
+    },
+}
+
+impl<'a> RemovedTokenRank<'a> {
+    fn new(removed: &'a [u32], num_tokens: usize) -> Self {
+        if removed.is_empty() {
+            Self::Empty
+        } else if removed.len() <= 64 {
+            Self::BinarySearch(removed)
+        } else {
+            let num_words = num_tokens.div_ceil(64);
+            let mut words = vec![0u64; num_words];
+            for &id in removed {
+                let idx = id as usize;
+                words[idx >> 6] |= 1u64 << (idx & 63);
+            }
+            let mut prefix_counts = Vec::with_capacity(num_words);
+            let mut acc = 0u32;
+            for &word in &words {
+                prefix_counts.push(acc);
+                acc += word.count_ones();
+            }
+            Self::BitRank {
+                words,
+                prefix_counts,
+            }
+        }
+    }
+
+    #[inline]
+    fn remap(&self, token_id: u32) -> Option<u32> {
+        match self {
+            Self::Empty => Some(token_id),
+            Self::BinarySearch(removed) => match removed.binary_search(&token_id) {
+                Ok(_) => None,
+                Err(idx) => Some(token_id - idx as u32),
+            },
+            Self::BitRank {
+                words,
+                prefix_counts,
+            } => {
+                let idx = token_id as usize;
+                let word_idx = idx >> 6;
+                let bit = idx & 63;
+                let word = words[word_idx];
+                if (word & (1u64 << bit)) != 0 {
+                    return None;
+                }
+                let mask = (1u64 << bit) - 1;
+                let removed_before = prefix_counts[word_idx] + (word & mask).count_ones();
+                Some(token_id - removed_before)
+            }
+        }
+    }
 }
 
 fn arrow_token_batch(
@@ -586,10 +1326,30 @@ fn fst_token_batch(
     total_length: usize,
 ) -> Result<RecordBatch> {
     let bytes = fst_map.into_fst().into_inner();
+    fst_owned_bytes_token_batch(bytes, next_id, total_length)
+}
 
-    let mut fst_builder = LargeBinaryBuilder::with_capacity(1, bytes.len());
-    fst_builder.append_value(bytes);
-    let fst_col = fst_builder.finish();
+fn fst_bytes_token_batch(bytes: &[u8], next_id: u32, total_length: usize) -> Result<RecordBatch> {
+    fst_owned_bytes_token_batch(bytes.to_vec(), next_id, total_length)
+}
+
+/// Transfer an owned FST byte vector directly into a single-row Arrow
+/// `LargeBinaryArray` without duplicating the serialized FST buffer.
+fn fst_owned_bytes_token_batch(
+    bytes: Vec<u8>,
+    next_id: u32,
+    total_length: usize,
+) -> Result<RecordBatch> {
+    let len = i64::try_from(bytes.len()).map_err(|_| {
+        Error::index(format!(
+            "FST byte length {} exceeds LargeBinary offset range",
+            bytes.len()
+        ))
+    })?;
+    let offsets =
+        arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0_i64, len]));
+    let values = arrow::buffer::Buffer::from_vec(bytes);
+    let fst_col = arrow_array::LargeBinaryArray::try_new(offsets, values, None)?;
 
     let mut next_id_builder = UInt32Builder::with_capacity(1);
     next_id_builder.append_value(next_id);
@@ -755,7 +1515,19 @@ impl TokenDictionary {
         if removed_token_ids.is_empty() {
             return;
         }
-        let mut remapped = Self::default();
+        let surviving_tokens = self.len().saturating_sub(removed_token_ids.len());
+        let mut surviving_bytes = 0usize;
+        for (token_id, token) in self.iter() {
+            if removed_token_ids.binary_search(&token_id).is_err() {
+                surviving_bytes += token.len();
+            }
+        }
+        let mut remapped = Self {
+            bytes: Vec::with_capacity(surviving_bytes),
+            ends: Vec::with_capacity(surviving_tokens),
+            ids: HashTable::with_capacity(surviving_tokens),
+            hasher: DefaultHashBuilder::default(),
+        };
         for (token_id, token) in self.iter() {
             if removed_token_ids.binary_search(&token_id).is_err() {
                 remapped.get_or_add(token);
@@ -1215,6 +1987,19 @@ mod tests {
         assert_eq!(TokenSet::get_many(&lookups), expected);
         assert!(expected.iter().any(Option::is_some));
         assert!(expected.iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn test_empty_fst_batch_matches_default() {
+        let batch = TokenSet::empty_batch(TokenSetFormat::Fst).unwrap();
+        let bytes = batch
+            .column_by_name(TOKEN_FST_BYTES_COL)
+            .unwrap()
+            .as_binary::<i64>()
+            .value(0);
+        let map = fst::Map::new(bytes.to_vec()).unwrap();
+        map.as_fst().verify().unwrap();
+        assert_eq!(bytes, fst::Map::default().as_fst().as_bytes());
     }
 
     #[test]

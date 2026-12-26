@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::token_set::DictionaryOpenBudget;
 use super::*;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
@@ -438,6 +439,15 @@ impl InvertedIndex {
             .iter()
             .map(|index| index.partitions.len() as u64)
             .sum();
+        let all_segments_resident_bytes: usize = segments
+            .iter()
+            .flat_map(|seg| seg.partitions.iter())
+            .map(|p| {
+                p.tokens
+                    .deep_size_of()
+                    .saturating_add(p.inverted_list.deep_size_of())
+            })
+            .sum();
         let sources = stream::iter(
             segments
                 .iter()
@@ -445,8 +455,15 @@ impl InvertedIndex {
                 .zip(old_data_filters.iter().cloned())
                 .map(Ok),
         );
-        Self::merge_source_stream(sources.boxed(), Some(total), new_data, dest_store, progress)
-            .await
+        Self::merge_source_stream_with_resident_bytes(
+            sources.boxed(),
+            Some(total),
+            new_data,
+            dest_store,
+            progress,
+            all_segments_resident_bytes,
+        )
+        .await
     }
 
     /// Merge lazily opened segments. Each filter belongs to the segment it travels with.
@@ -466,11 +483,30 @@ impl InvertedIndex {
     /// # Ok(()) }
     /// ```
     pub async fn merge_source_stream(
+        sources: stream::BoxStream<'_, Result<(Arc<Self>, Option<OldIndexDataFilter>)>>,
+        total_partitions: Option<u64>,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        Self::merge_source_stream_with_resident_bytes(
+            sources,
+            total_partitions,
+            new_data,
+            dest_store,
+            progress,
+            0,
+        )
+        .await
+    }
+
+    async fn merge_source_stream_with_resident_bytes(
         mut sources: stream::BoxStream<'_, Result<(Arc<Self>, Option<OldIndexDataFilter>)>>,
         total_partitions: Option<u64>,
         new_data: SendableRecordBatchStream,
         dest_store: &dyn IndexStore,
         progress: Arc<dyn IndexBuildProgress>,
+        retained_segments_resident_bytes: usize,
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("inverted segment merge")?;
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
@@ -503,6 +539,19 @@ impl InvertedIndex {
             builder = first.to_builder().with_progress(progress);
             builder.update(new_data, dest_store, None).await?
         } else {
+            let peeked_second_resident_bytes: usize = second
+                .as_ref()
+                .map(|(seg, _)| {
+                    seg.partitions
+                        .iter()
+                        .map(|p| {
+                            p.tokens
+                                .deep_size_of()
+                                .saturating_add(p.inverted_list.deep_size_of())
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
             builder = InvertedIndexBuilder::new(compat.params.clone())
                 .with_progress(progress)
                 .with_token_set_format(compat.token_set_format)
@@ -518,7 +567,14 @@ impl InvertedIndex {
                 });
             let sources = stream::iter([Ok((first, filter))]).chain(following).boxed();
             builder
-                .update_from_source_stream(new_data, dest_store, sources, total_partitions)
+                .update_from_source_stream_with_resident_bytes(
+                    new_data,
+                    dest_store,
+                    sources,
+                    total_partitions,
+                    retained_segments_resident_bytes,
+                    peeked_second_resident_bytes,
+                )
                 .await?
         };
 
@@ -805,8 +861,14 @@ impl InvertedIndex {
         token_reader: Arc<dyn IndexReader>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         index_cache: &LanceCache,
+        dict_budget: Option<Arc<DictionaryOpenBudget>>,
     ) -> Result<Arc<Self>> {
         log::warn!("loading legacy FTS index");
+        let token_uncompressed =
+            crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                store.as_ref(),
+                TOKENS_FILE,
+            );
         let tokens_fut = lance_core::utils::tokio::spawn(async move {
             let tokenizer = token_reader
                 .schema()
@@ -815,7 +877,13 @@ impl InvertedIndex {
                 .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
                 .transpose()?
                 .unwrap_or_default();
-            let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
+            let tokens = TokenSet::load_with_budget(
+                token_reader,
+                TokenSetFormat::Arrow,
+                dict_budget.as_ref(),
+                token_uncompressed,
+            )
+            .await?;
             Result::Ok((tokenizer, tokens))
         });
         let invert_list_fut = lance_core::utils::tokio::spawn({
@@ -882,8 +950,14 @@ impl InvertedIndex {
         token_reader: Arc<dyn IndexReader>,
         remapping: Option<Arc<dyn BatchRowIdRemapper>>,
         index_cache: &LanceCache,
+        dict_budget: Option<Arc<DictionaryOpenBudget>>,
     ) -> Result<Arc<Self>> {
         log::warn!("loading legacy FTS index");
+        let token_uncompressed =
+            crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                store.as_ref(),
+                TOKENS_FILE,
+            );
         let tokens_fut = lance_core::utils::tokio::spawn(async move {
             let tokenizer = token_reader
                 .schema()
@@ -892,7 +966,13 @@ impl InvertedIndex {
                 .map(|s| serde_json::from_str::<InvertedIndexParams>(s))
                 .transpose()?
                 .unwrap_or_default();
-            let tokens = TokenSet::load(token_reader, TokenSetFormat::Arrow).await?;
+            let tokens = TokenSet::load_with_budget(
+                token_reader,
+                TokenSetFormat::Arrow,
+                dict_budget.as_ref(),
+                token_uncompressed,
+            )
+            .await?;
             Result::Ok((tokenizer, tokens))
         });
         let invert_list_fut = lance_core::utils::tokio::spawn({
@@ -1171,6 +1251,87 @@ impl InvertedIndex {
         }
     }
 
+    /// Strict dictionary open budget enforced only on uncached
+    /// (`index_cache.capacity_bytes() == Some(0)`, e.g. maintenance remap)
+    /// non-admitted FTS opens inside a Linux cgroup, leaving normal cached
+    /// foreground queries governed by their existing `LanceCache` / payload
+    /// budget admission.
+    pub(crate) fn open_dictionary_budget_bytes(
+        cgroup_limit: Option<u64>,
+        index_cache: &LanceCache,
+    ) -> Option<usize> {
+        if index_cache.capacity_bytes() != Some(0) {
+            return None;
+        }
+        let limit = cgroup_limit?;
+        let budget = (limit / 2).max(1);
+        Some(usize::try_from(budget).unwrap_or(usize::MAX))
+    }
+
+    async fn preflight_dictionary_open_budget(
+        store: &dyn IndexStore,
+        partitions: &[u64],
+        budget_bytes: usize,
+        constrained_cgroup: bool,
+    ) -> Result<usize> {
+        let mut total_known_token_bytes = 0usize;
+        let mut all_sizes_known = partitions.len() <= 1;
+        if partitions.len() > 1
+            && let Ok(files) = store.list_files_with_sizes().await
+        {
+            let sizes: HashMap<String, u64> =
+                files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+            let mut found = 0usize;
+            for &id in partitions {
+                if let Some(&sz) = sizes.get(&token_file_path(id)) {
+                    total_known_token_bytes = total_known_token_bytes
+                        .saturating_add(usize::try_from(sz).unwrap_or(usize::MAX));
+                    found += 1;
+                }
+            }
+            all_sizes_known = found == partitions.len();
+            if total_known_token_bytes > budget_bytes {
+                return Err(Error::backpressure(format!(
+                    "FTS index open dictionaries require at least {total_known_token_bytes} bytes \
+                     across {} partitions, exceeding strict dictionary budget of \
+                     {budget_bytes} bytes",
+                    partitions.len()
+                )));
+            }
+        }
+        // Load partitions sequentially under constrained cgroups, when any
+        // token file size is unknown, or when concurrent transient decode
+        // spikes could exceed the budget.
+        let concurrency = if constrained_cgroup
+            || !all_sizes_known
+            || (partitions.len() > 1 && total_known_token_bytes.saturating_mul(2) > budget_bytes)
+        {
+            1
+        } else {
+            store.io_parallelism().max(1)
+        };
+        Ok(concurrency)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn load_with_dictionary_budget_for_test(
+        store: Arc<dyn IndexStore>,
+        index_cache: &LanceCache,
+        dict_budget_bytes: usize,
+        constrained_cgroup: bool,
+    ) -> Result<Arc<Self>> {
+        Self::load_in_domain_with_dict_budget(
+            store,
+            None,
+            index_cache,
+            true,
+            false,
+            None,
+            Some((dict_budget_bytes, constrained_cgroup)),
+        )
+        .await
+    }
+
     async fn load_in_domain(
         store: Arc<dyn IndexStore>,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
@@ -1178,6 +1339,38 @@ impl InvertedIndex {
         results_are_row_addresses: bool,
         row_ids_are_addresses: bool,
         requested_partitions: Option<Arc<[u64]>>,
+    ) -> Result<Arc<Self>>
+    where
+        Self: Sized,
+    {
+        let cgroup_limit = lance_core::memory::cgroup_memory_limit_bytes();
+        let dict_budget =
+            Self::open_dictionary_budget_bytes(cgroup_limit, index_cache).map(|budget| {
+                (
+                    budget,
+                    lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit).is_some(),
+                )
+            });
+        Self::load_in_domain_with_dict_budget(
+            store,
+            frag_reuse_index,
+            index_cache,
+            results_are_row_addresses,
+            row_ids_are_addresses,
+            requested_partitions,
+            dict_budget,
+        )
+        .await
+    }
+
+    async fn load_in_domain_with_dict_budget(
+        store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        results_are_row_addresses: bool,
+        row_ids_are_addresses: bool,
+        requested_partitions: Option<Arc<[u64]>>,
+        dict_budget_spec: Option<(usize, bool)>,
     ) -> Result<Arc<Self>>
     where
         Self: Sized,
@@ -1196,6 +1389,12 @@ impl InvertedIndex {
             &no_cache
         } else {
             index_cache
+        };
+        let dict_budget = if admitted {
+            None
+        } else {
+            dict_budget_spec
+                .map(|(limit, constrained)| (DictionaryOpenBudget::new(limit), constrained))
         };
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
@@ -1217,6 +1416,20 @@ impl InvertedIndex {
                 let deleted_fragments =
                     Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
+                let load_concurrency = match &dict_budget {
+                    Some((budget, constrained)) => {
+                        Self::preflight_dictionary_open_budget(
+                            store.as_ref(),
+                            &partitions,
+                            budget.limit_bytes(),
+                            *constrained,
+                        )
+                        .await?
+                    }
+                    None => store.io_parallelism(),
+                };
+                let budget_arc = dict_budget.as_ref().map(|(b, _)| b.clone());
+
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
                     let store = store.with_io_priority(priority as u64);
@@ -1224,21 +1437,23 @@ impl InvertedIndex {
                     let index_cache_for_part =
                         index_cache.with_key_prefix(format!("part-{}", id).as_str());
                     let token_set_format = format;
+                    let budget_clone = budget_arc.clone();
                     async move {
                         Result::Ok(Arc::new(
-                            InvertedPartition::load(
+                            InvertedPartition::load_with_dictionary_budget(
                                 store,
                                 id,
                                 frag_reuse_index_clone,
                                 &index_cache_for_part,
                                 token_set_format,
+                                budget_clone.as_ref(),
                             )
                             .await?,
                         ))
                     }
                 });
                 let mut partitions = stream::iter(partitions)
-                    .buffer_unordered(store.io_parallelism())
+                    .buffer_unordered(load_concurrency)
                     .try_collect::<Vec<_>>()
                     .await?;
                 partitions.sort_by_key(|part| part.id());
@@ -1291,7 +1506,14 @@ impl InvertedIndex {
                 )
                 .await?;
                 // old index format
-                Self::load_legacy_index(store, token_reader, frag_reuse_index, index_cache).await
+                Self::load_legacy_index(
+                    store,
+                    token_reader,
+                    frag_reuse_index,
+                    index_cache,
+                    dict_budget.map(|(b, _)| b),
+                )
+                .await
             }
         }
     }
@@ -1338,6 +1560,17 @@ impl InvertedIndex {
         } else {
             index_cache
         };
+        let cgroup_limit = lance_core::memory::cgroup_memory_limit_bytes();
+        let dict_budget = if admitted {
+            None
+        } else {
+            Self::open_dictionary_budget_bytes(cgroup_limit, index_cache).map(|budget| {
+                (
+                    DictionaryOpenBudget::new(budget),
+                    lance_core::memory::constrained_cgroup_limit_bytes(cgroup_limit).is_some(),
+                )
+            })
+        };
         // for new index format, there is a metadata file and multiple partitions,
         // each partition is a separate index containing tokens, inverted list and docs.
         // for old index format, there is no metadata file, and it's just like a single partition
@@ -1358,6 +1591,20 @@ impl InvertedIndex {
                 let deleted_fragments =
                     Self::read_deleted_fragments(reader.as_ref(), admitted).await?;
 
+                let load_concurrency = match &dict_budget {
+                    Some((budget, constrained)) => {
+                        Self::preflight_dictionary_open_budget(
+                            store.as_ref(),
+                            &partitions,
+                            budget.limit_bytes(),
+                            *constrained,
+                        )
+                        .await?
+                    }
+                    None => store.io_parallelism(),
+                };
+                let budget_arc = dict_budget.as_ref().map(|(b, _)| b.clone());
+
                 let format = token_set_format;
                 let partitions = partitions.into_iter().enumerate().map(|(priority, id)| {
                     let store = store.with_io_priority(priority as u64);
@@ -1365,21 +1612,23 @@ impl InvertedIndex {
                     let index_cache_for_part =
                         index_cache.with_key_prefix(format!("part-{}", id).as_str());
                     let token_set_format = format;
+                    let budget_clone = budget_arc.clone();
                     async move {
                         Result::Ok(Arc::new(
-                            InvertedPartition::load_with_remapping(
+                            InvertedPartition::load_with_remapping_and_dictionary_budget(
                                 store,
                                 id,
                                 remapping_clone,
                                 &index_cache_for_part,
                                 token_set_format,
+                                budget_clone.as_ref(),
                             )
                             .await?,
                         ))
                     }
                 });
                 let mut partitions = stream::iter(partitions)
-                    .buffer_unordered(store.io_parallelism())
+                    .buffer_unordered(load_concurrency)
                     .try_collect::<Vec<_>>()
                     .await?;
                 partitions.sort_by_key(|part| part.id());
@@ -1444,7 +1693,14 @@ impl InvertedIndex {
                          fragment reuse history; rebuild the index to use it there",
                     ));
                 }
-                Self::load_legacy_index_with_remapping(store, token_reader, None, index_cache).await
+                Self::load_legacy_index_with_remapping(
+                    store,
+                    token_reader,
+                    None,
+                    index_cache,
+                    dict_budget.map(|(b, _)| b),
+                )
+                .await
             }
         }
     }
@@ -1816,8 +2072,25 @@ impl InvertedIndex {
     ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
         let mut builder = self.to_builder();
+        let existing_tokens: HashMap<u64, Arc<TokenSet>> = self
+            .partitions
+            .iter()
+            .map(|part| (part.id(), part.tokens.clone()))
+            .collect();
+        let existing_partition_overhead_bytes: usize = self
+            .partitions
+            .iter()
+            .map(|part| part.inverted_list.deep_size_of())
+            .sum();
         let files = builder
-            .remap_with(mapping, self.store.clone(), dest_store, fields)
+            .remap_with_existing_tokens(
+                mapping,
+                self.store.clone(),
+                dest_store,
+                fields,
+                &existing_tokens,
+                existing_partition_overhead_bytes,
+            )
             .await?;
 
         builder.into_created_index(files, self.index_version())
