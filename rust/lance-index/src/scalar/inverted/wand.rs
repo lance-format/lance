@@ -354,6 +354,8 @@ struct AndWindowStats {
     // Follower blocks skipped because no candidate in them can compete.
     wide_blocks_skipped: usize,
     wide_lead_freq_decodes: usize,
+    #[cfg(target_arch = "x86_64")]
+    wide_packed_segments: usize,
 }
 
 impl Eq for TailPosting {}

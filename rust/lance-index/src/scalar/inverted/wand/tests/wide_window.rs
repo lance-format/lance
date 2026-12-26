@@ -22,6 +22,8 @@ struct WideRun {
     fit_windows: usize,
     blocks_skipped: usize,
     lead_freq_decodes: usize,
+    #[cfg(target_arch = "x86_64")]
+    packed_segments: usize,
     pairwise_windows: usize,
 }
 
@@ -59,6 +61,8 @@ fn run_wide_path<S: Scorer>(
         fit_windows: stats.wide_fit_windows,
         blocks_skipped: stats.wide_blocks_skipped,
         lead_freq_decodes: stats.wide_lead_freq_decodes,
+        #[cfg(target_arch = "x86_64")]
+        packed_segments: stats.wide_packed_segments,
         pairwise_windows: stats.pairwise_intersections,
     }
 }
@@ -2732,4 +2736,129 @@ fn wide_window_lazy_lead_freqs_transitions_and_zero_survivor_skip() {
         nine_run.windows >= 2,
         "9-clause test must execute across multiple wide windows: {nine_run:?}"
     );
+}
+
+/// Only doc 10 survives the first follower block. The next block
+/// matches part of a four-document tile, then has just three docs
+/// left. Resume from that tail with the earlier columns compacted.
+/// Vary TF and repeat the lead so incorrect offsets affect the rows.
+#[test]
+fn wide_window_preserves_first_pair_offsets_across_blocks() {
+    let docs = unit_length_docs(1000);
+    for block in [LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE] {
+        let lead = (1..=8)
+            .map(|i| (i * 10, i))
+            .chain((1..=8).map(|i| (400 + i * 10, i)))
+            .collect::<Vec<_>>();
+        let mut copy = lead.clone();
+        copy.push((500, 1));
+        let follower = (0u32..)
+            .filter(|&doc| doc == 10 || !doc.is_multiple_of(10))
+            .take(block)
+            .chain([401, 411, 420, 425, 430, 440, 480])
+            .map(|doc| (doc, 1 + doc % 7))
+            .collect::<Vec<_>>();
+        let dense = (0..900).map(|doc| (doc, 1 + doc % 11)).collect::<Vec<_>>();
+        for columns in [
+            vec![&lead, &follower, &dense],
+            vec![&lead, &copy, &follower],
+            vec![&lead, &copy, &follower, &dense],
+        ] {
+            let build = || {
+                let mut postings = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| wide_clause(i as u32, 1.0, col, block, docs.len()))
+                    .collect::<Vec<_>>();
+                postings.push(shared_clause(
+                    0,
+                    columns.len() as u32,
+                    &postings[0].list,
+                    docs.len(),
+                ));
+                postings
+            };
+            let run = assert_wide_paths_agree(
+                &build,
+                &docs,
+                &|| UnitScorer,
+                &FtsSearchParams::default().with_limit(None),
+            );
+            assert!(run.windows > 0);
+            #[cfg(target_arch = "x86_64")]
+            if super::super::intersection::packed_pair_available() {
+                assert!(run.packed_segments > 0);
+            }
+            assert_eq!(
+                run.rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                [10, 420, 430, 440, 480]
+            );
+            assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &wide_params(1));
+        }
+    }
+}
+
+// A lead block spans several middle blocks. The final follower leaves hits
+// in earlier blocks, the resident block and a partial tail. Give those rows
+// different frequencies so resolving against the wrong block changes scores.
+#[rstest]
+fn wide_late_frequencies_cross_full_blocks_and_tail(
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+    #[values(0, 11)] tail: usize,
+) {
+    let n = block_size * 7 + tail;
+    let docs = unit_length_docs(n);
+    let build = || {
+        [3u32, 1, 1]
+            .into_iter()
+            .enumerate()
+            .map(|(term, stride)| {
+                let rows = (0..n as u32)
+                    .step_by(stride as usize)
+                    .map(|id| (id, 1 + (id + term as u32) % 7))
+                    .collect::<Vec<_>>();
+                wide_clause(term as u32, 1.0, &rows, block_size, n)
+            })
+            .collect::<Vec<_>>()
+    };
+    let forced =
+        assert_wide_paths_agree(&build, &docs, &|| UnitScorer, &FtsSearchParams::default());
+    assert_eq!(forced.rows.len(), n.div_ceil(3));
+    assert!(forced.windows >= 3);
+}
+
+/// Only the first hit survives, although the middle cursor has reached its
+/// tail. Resolving that hit's frequency must not evict the tail's documents.
+#[rstest]
+fn late_frequency_lookup_preserves_the_last_probed_block(
+    #[values(LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
+) {
+    let boundary = block_size as u32;
+    let n = block_size * 3;
+    let docs = unit_length_docs(n);
+    // Force a PFor exception for the only survivor in the 256-entry block.
+    let mut middle = (0..=boundary).map(|id| (id, 3)).collect::<Vec<_>>();
+    middle[0].1 = 8193;
+    let last = (0..n as u32)
+        .filter(|&id| id != boundary)
+        .map(|id| (id, 1))
+        .collect::<Vec<_>>();
+    let build = || {
+        vec![
+            wide_clause(0, 1.0, &[(0, 1), (boundary, 1)], block_size, n),
+            wide_clause(1, 1.0, &middle, block_size, n),
+            wide_clause(2, 1.0, &last, block_size, n),
+        ]
+    };
+    let mut wand = Wand::new(Operator::And, build().into_iter(), &docs, UnitScorer)
+        .with_bulk_and_mode(BulkAndMode::On)
+        .with_bulk_and_wide(WideOverride::Always);
+    let hits = wand
+        .search(&FtsSearchParams::default(), &NoOpMetricsCollector)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].document, 0);
+    assert!(hits[0].freqs.contains(&(1, 8193)));
+    let state = wand.lead[1].compressed.as_mut().unwrap().get_mut();
+    assert_eq!(state.doc_ids, [boundary]);
 }
