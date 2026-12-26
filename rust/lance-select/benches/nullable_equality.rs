@@ -65,6 +65,23 @@ fn fixture(
     (left, right)
 }
 
+fn mixed_sparse_first_dense_later_fixture(
+    fragments: u32,
+) -> (NullableRowAddrSet, NullableRowAddrSet) {
+    let mut selected = RowAddrTreeMap::new();
+    let mut nulls = RowAddrTreeMap::new();
+    // Sparse fragment 0 disables `dense` in `maps_equal_except_nulls`.
+    selected.insert_bitmap(0, (0..1_u32 << 20).step_by(4096).collect());
+    nulls.insert_bitmap(0, [0_u32].into_iter().collect());
+    for fragment in 1..fragments {
+        selected.insert_bitmap(fragment, (0..1_u32 << 20).step_by(2).collect());
+        nulls.insert_bitmap(fragment, [0_u32].into_iter().collect());
+    }
+    let left = NullableRowAddrSet::new(selected.clone(), nulls.clone());
+    let right = NullableRowAddrSet::new(selected, nulls);
+    (left, right)
+}
+
 fn bench_nullable_equality(c: &mut Criterion) {
     let mut group = c.benchmark_group("nullable_equality");
     for fragments in [16, 128] {
@@ -93,6 +110,23 @@ fn bench_nullable_equality(c: &mut Criterion) {
             }
         }
     }
+    // Mixed sparse-first + dense-later fragments with equal cardinality and nulls.
+    let (mixed_left, mixed_right) = mixed_sparse_first_dense_later_fixture(128);
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::Relaxed);
+    let equal = black_box(&mixed_left) == black_box(&mixed_right);
+    COUNTING.store(false, Ordering::Relaxed);
+    assert!(equal);
+    let record = format!(
+        "allocation,mixed_sparse_first_dense_eq,128,{},{}\n",
+        ALLOCATIONS.load(Ordering::Relaxed),
+        ALLOCATED_BYTES.load(Ordering::Relaxed)
+    );
+    std::io::stdout().write_all(record.as_bytes()).unwrap();
+    group.bench_function("mixed_sparse_first_dense_eq/128", |b| {
+        b.iter(|| black_box(black_box(&mixed_left) == black_box(&mixed_right)))
+    });
     // Unequal NULLs should reject without traversing/cloning selected rows.
     let (left, _) = fixture(128, 2, false);
     let right = left.clone().with_nulls(RowAddrTreeMap::from_iter([0]));

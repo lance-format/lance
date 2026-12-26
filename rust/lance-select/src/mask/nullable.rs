@@ -194,11 +194,11 @@ fn selections_equal_except_nulls(
         (Some(Partial(left)), Some(Partial(right))) => {
             if let Some(nulls) = nulls {
                 if nulls.is_empty() {
-                    return bitmap_eq(left, right);
+                    return bitmaps_equal(left, right);
                 }
                 let left_len = left.len();
                 let right_len = right.len();
-                if left_len == right_len && bitmap_eq(left, right) {
+                if left_len == right_len && bitmaps_equal(left, right) {
                     return true;
                 }
                 // Comparing non-null cardinalities uses u64 subtraction that cannot
@@ -1464,12 +1464,34 @@ mod tests {
         assert_eq!(set_a, set_b);
         assert_eq!(set_b, set_a);
 
-        // Dense nulls inequality on a late fragment must return false.
+        // Dense nulls inequality must return false.
         let mut other_nulls = set_a.null_rows().clone();
         other_nulls.remove(16);
         let set_c = set_a.clone().with_nulls(other_nulls);
         assert_ne!(set_a, set_c);
         assert_ne!(set_c, set_a);
+
+        // Mixed sparse fragment 0 + dense later fragments with equal cardinality and nulls.
+        let mut mixed_left = RowAddrTreeMap::new();
+        let mut mixed_nulls = RowAddrTreeMap::new();
+        mixed_left.insert_bitmap(0, bm(&[1, 3, 5]));
+        mixed_nulls.insert_bitmap(0, bm(&[5]));
+        for frag in 1..4_u32 {
+            mixed_left.insert_bitmap(frag, (0..1_u32 << 18).step_by(2).collect());
+            mixed_nulls.insert_bitmap(frag, bm(&[0]));
+        }
+        let mut mixed_right_equal = mixed_left.clone();
+        mixed_right_equal.remove(2_u64 << 32);
+        let mixed_a = NullableRowAddrSet::new(mixed_left.clone(), mixed_nulls.clone());
+        let mixed_b = NullableRowAddrSet::new(mixed_right_equal, mixed_nulls.clone());
+        assert_eq!(mixed_a, mixed_b);
+        assert_eq!(mixed_b, mixed_a);
+
+        let mut mixed_right_unequal = mixed_left;
+        mixed_right_unequal.remove((3_u64 << 32) | 2);
+        let mixed_c = NullableRowAddrSet::new(mixed_right_unequal, mixed_nulls);
+        assert_ne!(mixed_a, mixed_c);
+        assert_ne!(mixed_c, mixed_a);
     }
 
     proptest! {
