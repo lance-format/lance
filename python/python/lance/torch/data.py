@@ -20,6 +20,7 @@ from typing import (
     Literal,
     Optional,
     Protocol,
+    Tuple,
     Union,
 )
 
@@ -31,7 +32,7 @@ from lance._dataset.cache import CachedDataset
 from lance.dependencies import _check_for_numpy, torch
 from lance.dependencies import numpy as np
 
-from ..lance import _parse_field_path
+from ..lance import _format_field_path, _parse_field_path
 from ..sampler import (
     FullScanSampler,
     Sampler,
@@ -68,6 +69,44 @@ def _is_blob_column(field: pa.Field) -> bool:
         and field.metadata is not None
         and field.metadata.get(b"lance-encoding:blob") == b"true"
     )
+
+
+def _field_named(parent: Union[pa.Schema, pa.StructType], name: str):
+    """The field *name*, or else the first one that matches ignoring ASCII case.
+
+    This is the rule of ``resolve_column`` in ``lance-datafusion``."""
+    index = parent.get_field_index(name)
+    if index >= 0:
+        return parent.field(index)
+    lower = name.encode().lower()  # Only bytes.lower() keeps non-ASCII letters.
+    return next((f for f in parent if f.name.encode().lower() == lower), None)
+
+
+def _field_at_path(
+    schema: pa.Schema, path: str
+) -> Tuple[Optional[pa.Field], Optional[str]]:
+    """The field of a column path such as ``a.b`` or ``` `my column` ```, and its path
+    with the stored names. Both are None if *path* is no such path.
+
+    As in a scan, a top-level column with *path* as its name comes first."""
+    field = _field_named(schema, path)
+    if field is not None:
+        return field, _format_field_path([field.name])
+    try:
+        names = _parse_field_path(path)
+    except ValueError:
+        return None, None
+    parent, stored = schema, []
+    for name in names:
+        if field is not None:
+            if not pa.types.is_struct(field.type):
+                return None, None
+            parent = field.type
+        field = _field_named(parent, name)
+        if field is None:
+            return None, None
+        stored.append(field.name)
+    return field, _format_field_path(stored)
 
 
 def _is_bfloat16_type(t: pa.DataType) -> bool:
@@ -185,10 +224,8 @@ def _to_tensor(
         arr: pa.Array = batch[col]
 
         if (
-            use_blob_api
-            and isinstance(arr, list)
-            and arr
-            and isinstance(arr[0], lance.BlobFile)
+            # Blob columns are lists of files, with None for a null value.
+            use_blob_api and isinstance(arr, list)
         ):
             raise NotImplementedError(
                 'Need user-provided "to_tensor_fn" for Blob files'
@@ -349,6 +386,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
         columns : list of str, optional
             The names of the column to read, by default None, which means reading all
             columns. A nested field is named by its path, such as ``"meta.score"``.
+            The values of a blob column are read as :class:`lance.BlobFile` objects,
+            which need a custom ``to_tensor_fn``.
         samples : int, optional
             Target number of sampled rows. Zero or None leaves selection to the
             sampler. A positive value cannot be combined with an explicit sampler.
@@ -703,7 +742,10 @@ class LanceDataset(torch.utils.data.IterableDataset):
         if not self.columns or isinstance(self.columns, dict):
             return self.columns
         names = self.dataset.schema.names
-        if not any("." in col and col not in names for col in self.columns):
+        if not any(
+            "." in col and col not in names and col not in self._blob_columns
+            for col in self.columns
+        ):
             return self.columns
 
         def expression(col: str) -> str:
@@ -736,13 +778,27 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 raise KeyError(f"Cannot select columns {list(cols)}: {e}") from e
         for col, source in cols.items():
             # Dict columns map output names to SQL expressions. Only an
-            # expression that is a bare column name can select a blob column.
-            if source not in schema.names:
+            # expression that is the path of a column can select a blob column.
+            field, stored = _field_at_path(schema, source)
+            if field is None or not _is_blob_column(field):
                 continue
-            if _is_blob_column(schema.field(source)):
-                logging.debug("Column %s is a Blob column", col)
-                blob_cols[col] = source
+            if schema.get_field_index(source) < 0 and not self._selects_blob(source):
+                continue
+            logging.debug("Column %s is a Blob column", col)
+            blob_cols[col] = stored
         return blob_cols
+
+    def _selects_blob(self, path: str) -> bool:
+        """Whether a scan reads the path of a blob column as that column. For example,
+        ``meta.score-1`` is a subtraction in SQL."""
+        columns = {path: path} if isinstance(self.columns, dict) else [path]
+        try:
+            scanner = self.dataset.scanner(columns=columns, with_row_id=True)
+            field = scanner.projected_schema.field(path)
+        except ValueError:
+            # Reading the column reports the error.
+            return False
+        return (field.metadata or {}).get(b"lance-encoding:blob") == b"true"
 
 
 class SafeLanceDataset(torch.utils.data.Dataset):
