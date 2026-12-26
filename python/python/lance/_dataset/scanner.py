@@ -525,17 +525,19 @@ def _bind_for_old_pyarrow(t: pa.DataType) -> pa.DataType:
     return t
 
 
-def _reject_null_large_literal(expression: pa.compute.Expression) -> None:
+def _reject_null_large_literal(expression: pa.compute.Expression) -> bool:
     """Raise if *expression* has a null ``large_string`` or ``large_binary``
     literal. PyArrow crashes the process when it casts one to another type, and
-    Lance cannot decode one that is not cast."""
+    Lance cannot decode one that is not cast.
+
+    Return False if the literals of *expression* cannot be read."""
     # The pickled form is a record batch with a column for each literal. Printing
     # the expression instead can crash before PyArrow 16.
     try:
         pickled = expression.__reduce__()[1][0]
     except pa.ArrowNotImplementedError:
         # Such as a column given by its position
-        return
+        return False
     for literal in pa.ipc.open_file(pickled).get_batch(0).columns:
         if literal.null_count and (
             pa.types.is_large_string(literal.type)
@@ -545,6 +547,7 @@ def _reject_null_large_literal(expression: pa.compute.Expression) -> None:
                 f"Filters do not support a null {literal.type} value. "
                 "Use is_null() to select nulls."
             )
+    return True
 
 
 def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
@@ -727,7 +730,11 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
 
 
 def _substrait_bindable_field(
-    field: pa.Field, index: int, nested: bool = False, named: bool = False
+    field: pa.Field,
+    index: int,
+    nested: bool = False,
+    named: bool = False,
+    retry: bool = False,
 ) -> pa.Field:
     """Return *field*, or a placeholder in its position, for binding a filter.
 
@@ -737,30 +744,31 @@ def _substrait_bindable_field(
 
     A filter cannot refer to a placeholder, unless *named* is True. Then the
     placeholder is an empty struct with the name of the field, which only a null
-    check accepts.
+    check accepts. See ``_needs_substrait_placeholder`` for *retry*.
     """
-    if not _needs_substrait_placeholder(field.type, nested, retry=named):
+    if not _needs_substrait_placeholder(field.type, nested, retry):
         return field
     if pa.types.is_struct(field.type):
         # Field metadata does not affect a filter, and Substrait rejects it.
         children = [
             _substrait_bindable_field(
-                field.type.field(i).remove_metadata(), i, nested=True, named=named
+                field.type.field(i).remove_metadata(), i, True, named, retry
             )
             for i in range(field.type.num_fields)
         ]
         struct_type = pa.struct(children)
-        if not _needs_substrait_placeholder(struct_type, nested, retry=named):
+        if not _needs_substrait_placeholder(struct_type, nested, retry):
             return field.with_type(struct_type)
     if named:
         return pa.field(field.name, pa.struct([]))
     return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
 
 
-def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
+def _decoded_schema(fields: Iterable[pa.Field], replace_types: bool) -> pa.Schema:
     """Return the schema that binds dictionaries as their values, and columns that
-    need a placeholder as one that a null check accepts."""
-    if not _PYARROW_WRITES_ACERO_TYPES:
+    need a placeholder as one that a null check accepts. If *replace_types* is True,
+    this includes the types that PyArrow before 16 cannot write to substrait."""
+    if replace_types:
         fields = [f.with_type(_bind_for_old_pyarrow(f.type)) for f in fields]
     return pa.schema(
         [
@@ -773,6 +781,7 @@ def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
                 ),
                 i,
                 named=True,
+                retry=replace_types,
             )
             for i, field in enumerate(fields)
         ]
@@ -784,7 +793,7 @@ def _serialize_expression(
 ) -> bytes:
     from pyarrow.substrait import serialize_expressions
 
-    _reject_null_large_literal(expression)
+    literals_checked = _reject_null_large_literal(expression)
     # Keep each field's position so Substrait references still resolve against
     # the stored schema when PyArrow cannot serialize an unrelated field's type.
     scalar_schema = pa.schema(
@@ -827,7 +836,10 @@ def _serialize_expression(
             except pa.ArrowException:
                 # PyArrow also casts a dictionary column to compare it. A column
                 # that needs a placeholder can still be checked for nulls.
-                decoded_schema = _decoded_schema(schema)
+                # Without the check for null literals, old PyArrow could crash on
+                # a replaced type.
+                replace_types = literals_checked and not _PYARROW_WRITES_ACERO_TYPES
+                decoded_schema = _decoded_schema(schema, replace_types)
                 try:
                     serialized = serialize_expressions(
                         [expression], ["my_filter"], decoded_schema
@@ -837,8 +849,11 @@ def _serialize_expression(
                     # this last: Lance cannot compare a date with a timestamp outside
                     # the years 1678 to 2261.
                     dates_schema = _decoded_schema(
-                        field.with_type(_bind_dates_as_microseconds(field.type))
-                        for field in schema
+                        (
+                            field.with_type(_bind_dates_as_microseconds(field.type))
+                            for field in schema
+                        ),
+                        replace_types,
                     )
                     if dates_schema == decoded_schema:
                         raise err

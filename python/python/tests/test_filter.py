@@ -1585,10 +1585,15 @@ def test_filter_on_type_old_pyarrow_cannot_write(tmp_path, values, value):
         # Lance takes the second branch for a null condition.
         pytest.param(pc.if_else(pc.field("tag") == "a", False, True), id="if_else"),
         pytest.param(pc.field("score").isin([float("nan")]), id="isin"),
+        # PyArrow would crash. Lance cannot read the literals of this filter.
+        pytest.param(
+            pc.field(1) == pa.scalar(None, pa.large_string()), id="null_by_position"
+        ),
     ],
 )
-def test_old_pyarrow_rejects_filter_with_other_result(tmp_path, predicate):
-    """A column that needs the retry must not let such a filter through."""
+def test_old_pyarrow_keeps_rejecting_unsafe_filter(tmp_path, predicate):
+    """A column that needs the retry must not let a filter through that gives
+    another result than PyArrow, or crashes."""
     table = pa.table(
         {
             "id": [0, 1, 2],
