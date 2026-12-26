@@ -493,7 +493,14 @@ class LanceDataset(pa.dataset.Dataset):
         The table name is inferred from the model class name converted to snake_case.
         Unless you pass an Arrow schema, Lance infers the schema from the model's
         field annotations, so optional fields keep their type even when all values
-        in a batch are None.
+        in a batch are None. Serialized values must fit the annotation-derived
+        types before casting to an explicit schema; fractional values serialized
+        for integer fields raise ``ValueError`` before writing.
+
+        Treat this rejection as invalid input: correct the serializer or field
+        annotations before retrying. To preserve fractions with integer model
+        annotations, build a :class:`pyarrow.Table` from the serialized rows using
+        a floating-point schema and pass it to :func:`write_dataset`.
 
         Parameters
         ----------
@@ -522,12 +529,16 @@ class LanceDataset(pa.dataset.Dataset):
             )
         if uri is None:
             uri = re.sub(r"(?<!^)(?=[A-Z])", "_", model_class.__name__).lower()
-        from .pydantic import _pydantic_table_with_schema, pydantic_to_schema
+        from .pydantic import (
+            _pydantic_table_from_rows,
+            _pydantic_table_with_schema,
+            pydantic_to_schema,
+        )
 
         schema = kwargs.pop("schema", None)
         if schema is None:
             dicts = [model_to_dict(item, use_field_names=True) for item in data]
-            table = pa.Table.from_pylist(dicts, schema=pydantic_to_schema(model_class))
+            table = _pydantic_table_from_rows(dicts, pydantic_to_schema(model_class))
         else:
             table = _pydantic_table_with_schema(model_class, data, schema)
         return write_dataset(table, uri, mode=mode, **kwargs)
@@ -8533,6 +8544,13 @@ def write_dataset(
         - A dict of columns, or a non-empty list of row dicts
         - A non-empty list of instances of the same Pydantic model class
         - Huggingface dataset
+
+        Serialized Pydantic values must fit ``schema`` (or the model's field
+        annotations when no schema is supplied). Fractional values for integer
+        fields raise ``ValueError``. Correct the serializer or annotations before
+        retrying, or supply a compatible floating-point schema or typed Arrow
+        table to preserve fractions. The same validation applies to Pydantic lists
+        passed to merge-insert, fragment writes, and WAL ingestion.
     uri: str, Path, LanceDataset, or None
         Where to write the dataset to (directory). If a LanceDataset is passed,
         the session will be reused.
