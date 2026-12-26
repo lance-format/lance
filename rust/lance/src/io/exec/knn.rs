@@ -106,11 +106,15 @@ use crate::{Error, Result};
 use lance_arrow::*;
 
 use super::utils::{IndexMetrics, PreFilterMasks, PreFilterSource, build_prefilter};
+use candidate_deletions::{CandidateSearch, SegmentProbes};
 
 pub mod adaptive_probe;
 mod batch;
 mod batch_probe;
 mod batch_quantized;
+mod candidate_deletions;
+#[cfg(test)]
+mod candidate_deletions_tests;
 mod direct_take;
 #[cfg(test)]
 mod direct_take_tests;
@@ -1608,6 +1612,18 @@ pub fn translate_hits_to_row_ids(
     Ok(batch.replace_column_by_name(ROW_ID, Arc::new(UInt64Array::from(row_ids)))?)
 }
 
+fn segment_ownership_mask_key<'a>(
+    dataset: &'a Dataset,
+    index: &'a IndexMetadata,
+) -> SegmentOwnershipMaskKey<'a> {
+    SegmentOwnershipMaskKey {
+        uuid: &index.uuid,
+        version: dataset.manifest.version,
+        store_identity: &dataset.table_state.storage.store_prefix,
+        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
+    }
+}
+
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
 pub async fn segment_ownership_mask(
@@ -1618,12 +1634,7 @@ pub async fn segment_ownership_mask(
         return Ok(None);
     };
     let address_domain = index.results_are_row_addrs();
-    let key = SegmentOwnershipMaskKey {
-        uuid: &index.uuid,
-        version: dataset.manifest.version,
-        store_identity: &dataset.table_state.storage.store_prefix,
-        e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
-    };
+    let key = segment_ownership_mask_key(dataset, index);
     let loader_dataset = dataset.clone();
     let mask = dataset
         .index_cache
@@ -1664,38 +1675,9 @@ fn delta_segment_efs(
     if indices.len() < 2 || query.segment_ef.policy == SegmentEfPolicy::Uniform {
         return Ok(HashMap::new());
     }
-    let fragments: HashMap<u64, _> = dataset
-        .manifest
-        .fragments
-        .iter()
-        .map(|fragment| (fragment.id, fragment))
-        .collect();
-    let mut segments = Vec::with_capacity(indices.len());
-    for index in indices {
-        let Some(bitmap) = index.fragment_bitmap.as_ref() else {
-            return Ok(HashMap::new());
-        };
-        let mut segment = SegmentRows {
-            rows: 0,
-            dead_rows: 0,
-        };
-        for fragment_id in bitmap.iter() {
-            // A fragment retired from the dataset holds no live rows.
-            let Some(fragment) = fragments.get(&u64::from(fragment_id)) else {
-                continue;
-            };
-            let deleted = match &fragment.deletion_file {
-                None => Some(0),
-                Some(deletion_file) => deletion_file.num_deleted_rows,
-            };
-            let (Some(rows), Some(deleted)) = (fragment.physical_rows, deleted) else {
-                return Ok(HashMap::new());
-            };
-            segment.rows += rows;
-            segment.dead_rows += deleted.min(rows);
-        }
-        segments.push(segment);
-    }
+    let Some(segments) = covered_segment_rows(dataset, indices) else {
+        return Ok(HashMap::new());
+    };
 
     let ef = HnswQueryParams::from(query).ef;
     let k = query.k * query.refine_factor.unwrap_or(1) as usize;
@@ -1710,6 +1692,42 @@ fn delta_segment_efs(
         .filter(|(_, segment_ef)| *segment_ef != ef)
         .map(|(index, segment_ef)| (index.uuid, segment_ef))
         .collect())
+}
+
+/// The rows of the fragments that each of `indices` covers, or `None` when the
+/// manifest cannot tell how many rows (or deleted rows) some segment covers.
+fn covered_segment_rows(dataset: &Dataset, indices: &[IndexMetadata]) -> Option<Vec<SegmentRows>> {
+    let fragments: HashMap<u64, _> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment))
+        .collect();
+    let mut segments = Vec::with_capacity(indices.len());
+    for index in indices {
+        let bitmap = index.fragment_bitmap.as_ref()?;
+        let mut segment = SegmentRows {
+            rows: 0,
+            dead_rows: 0,
+        };
+        for fragment_id in bitmap.iter() {
+            // A fragment retired from the dataset holds no live rows.
+            let Some(fragment) = fragments.get(&u64::from(fragment_id)) else {
+                continue;
+            };
+            let deleted = match &fragment.deletion_file {
+                None => Some(0),
+                Some(deletion_file) => deletion_file.num_deleted_rows,
+            };
+            let (Some(rows), Some(deleted)) = (fragment.physical_rows, deleted) else {
+                return None;
+            };
+            segment.rows += rows;
+            segment.dead_rows += deleted.min(rows);
+        }
+        segments.push(segment);
+    }
+    Some(segments)
 }
 
 /// The rows of the fragments that `index` covers, deleted or not, or `None` when
@@ -4155,9 +4173,32 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             )));
         }
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            per_index_stream
+        let candidate_search = (matches!(prefilter_source, PreFilterSource::None)
+            && !self.has_masks()
+            && !pre_filter.is_empty()
+            // Rescoring keeps some candidates of a partition, not its nearest rows.
+            && quantized_refine_factor.is_none()
+            && state.distinct_rows.is_none()
+            && (address_domain || !ds.manifest.uses_stable_row_ids()))
+        .then(|| CandidateSearch {
+            dataset: ds.clone(),
+            segments: indices.clone(),
+            address_domain,
+            query: query.clone(),
+            segment_efs: delta_efs.clone(),
+            deferred_upper_bound: state.deferred_upper_bound,
+            opened_indices: opened_indices.clone(),
+            metrics: metrics.clone(),
+            memory: memory.clone(),
+            target_partitions,
+        });
+        let complete_prefilter = pre_filter.clone();
+
+        let search_segments = move |segments: stream::BoxStream<
+            'static,
+            DataFusionResult<SegmentProbes>,
+        >| {
+            segments
                 .and_then(move |(part_ids, q_c_dists, index_uuid)| {
                     let ds = ds.clone();
                     let column = column.clone();
@@ -4277,17 +4318,39 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 // Each delta stream is split into an early and late search.  The late search
                 // will not start until the early search is complete across all deltas.
                 .try_flatten_unordered(None)
-                .finally(move || {
-                    // Publish the exact index-file I/O measured for this query
-                    // (cache misses only) to the iops/requests/bytes_read gauges.
-                    metrics_clone.index_metrics.flush_io();
-                    metrics_clone
-                        .baseline_metrics
-                        .elapsed_compute()
-                        .add_duration(timer.elapsed());
-                    metrics_clone.baseline_metrics.done();
+        };
+        let hits = match candidate_search {
+            Some(candidate_search) => stream::once(async move {
+                let Some(deletions) = candidate_search.candidate_deletions().await? else {
+                    return Ok(search_segments(per_index_stream.boxed()).boxed());
+                };
+                let segments = per_index_stream.try_collect::<Vec<_>>().await?;
+                let nearest = candidate_search
+                    .run(&segments, deletions, &complete_prefilter)
+                    .await?;
+                Ok::<_, DataFusionError>(match nearest {
+                    Some(nearest) => stream::iter([Ok(nearest)]).boxed(),
+                    None => search_segments(stream::iter(segments).map(Ok).boxed()).boxed(),
                 })
-                .boxed(),
+            })
+            .try_flatten()
+            .boxed(),
+            None => search_segments(per_index_stream.boxed()).boxed(),
+        };
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            hits.finally(move || {
+                // Publish the exact index-file I/O measured for this query
+                // (cache misses only) to the iops/requests/bytes_read gauges.
+                metrics_clone.index_metrics.flush_io();
+                metrics_clone
+                    .baseline_metrics
+                    .elapsed_compute()
+                    .add_duration(timer.elapsed());
+                metrics_clone.baseline_metrics.done();
+            })
+            .boxed(),
         )))
     }
 
