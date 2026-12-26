@@ -216,7 +216,15 @@ def _matches_partial_not_null_filter(
         plain._default_scan_options = {
             k: v
             for k, v in defaults.items()
-            if k not in ("columns", "filter", "substrait_filter", "substrait_aggregate")
+            if k
+            in (
+                "nearest",
+                "minhash_search",
+                "full_text_query",
+                "full_text_search",
+                "prefilter",
+            )
+            and v is not None
         }
     canonical_col = column if "." in column else _quoted(column)
     canonical_filt = f"{canonical_col} is not null"

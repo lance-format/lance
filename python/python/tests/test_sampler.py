@@ -14,6 +14,8 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from lance._dataset.scanner import serialize_row_addrs
+from lance.indices import IndexConfig
+from lance.query import MatchQuery
 from lance.sampler import (
     FullScanSampler,
     ShardedBatchSampler,
@@ -3932,9 +3934,6 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
             )
         )
 
-    from lance.indices import IndexConfig
-    from lance.query import MatchQuery
-
     fts_collide_dir = tmp_path / "ds_fts_collide"
     fts_collide_ds = lance.write_dataset(
         pa.table(
@@ -4009,3 +4008,55 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
         )
     )
     assert len(actual_doc_virt["_doc_index"].to_pylist()) == 2
+
+    idx_dir = tmp_path / "ds_index_policy"
+    idx_ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "value": [None if i % 2 == 0 else i for i in range(40)],
+            }
+        ),
+        idx_dir,
+    )
+    idx_ds.create_scalar_index("id", "BTREE")
+    v_req_full = lance.dataset(
+        idx_dir,
+        default_scan_options={
+            "filter": "id >= 0",
+            "scalar_index_policy": "require_full",
+        },
+    )
+    actual_req_full = pa.Table.from_batches(
+        maybe_sample(v_req_full, 4, ["value"], batch_size=2, filt="VALUE IS NOT NULL")
+    )
+    req_full_vals = actual_req_full["value"].to_pylist()
+    assert len(req_full_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in req_full_vals
+    )
+
+    v_ord_req = lance.dataset(
+        idx_dir,
+        default_scan_options={"ordered_index": "required", "order_by": ["id"]},
+    )
+    actual_ord_req = pa.Table.from_batches(
+        maybe_sample(v_ord_req, 4, ["value"], batch_size=2, filt="VALUE IS NOT NULL")
+    )
+    ord_req_vals = actual_ord_req["value"].to_pylist()
+    assert len(ord_req_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in ord_req_vals
+    )
+
+    v_req_unindexed = lance.dataset(
+        idx_dir,
+        default_scan_options={
+            "filter": "value >= 0",
+            "scalar_index_policy": "require_full",
+        },
+    )
+    with pytest.raises(ValueError, match="scalar_index_policy=require_full"):
+        list(
+            maybe_sample(
+                v_req_unindexed, 4, ["value"], batch_size=2, filt="VALUE IS NOT NULL"
+            )
+        )
