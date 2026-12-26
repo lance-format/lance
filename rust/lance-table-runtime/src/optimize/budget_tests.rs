@@ -164,6 +164,67 @@ async fn assert_released_eventually(budget: &ReadMemoryBudget) {
     );
 }
 
+/// Like [`make_wide_binary_batch`], with payloads no file version compresses.
+fn make_random_binary_batch(start_id: i64, rows: usize, payload_bytes: usize) -> RecordBatch {
+    let batch = make_wide_binary_batch(start_id, rows, 0);
+    let payloads: Vec<Vec<u8>> = (start_id..start_id + rows as i64)
+        .map(|id| {
+            let mut state = (id as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut buf = Vec::with_capacity(payload_bytes + 8);
+            while buf.len() < payload_bytes {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                buf.extend_from_slice(&state.to_le_bytes());
+            }
+            buf.truncate(payload_bytes);
+            buf
+        })
+        .collect();
+    let refs: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+    RecordBatch::try_new(
+        batch.schema(),
+        vec![batch.column(0).clone(), Arc::new(BinaryArray::from(refs))],
+    )
+    .unwrap()
+}
+
+async fn rewrite_batch_rows(table: &Table, batch_size: Option<usize>) -> Vec<usize> {
+    let fragments = table.manifest.fragments.as_ref().clone();
+    let reader = prepare_reader(table, &fragments, batch_size, None, false, None).unwrap();
+    let batches: Vec<RecordBatch> = reader.batches.try_collect().await.unwrap();
+    batches.iter().map(RecordBatch::num_rows).collect()
+}
+
+#[rstest]
+#[case::v2_0(LanceFileVersion::V2_0)]
+#[case::v2_1(LanceFileVersion::V2_1)]
+#[tokio::test]
+async fn test_default_rewrite_batch_rows_follow_row_width(#[case] version: LanceFileVersion) {
+    // 256 KiB rows: the 8,192-row default would decode each 24 MiB fragment as
+    // one batch, and a fragment of 8,192 such rows as 2 GiB.
+    let wide_dir = TempStrDir::default();
+    let wide = (0..2)
+        .map(|f| make_random_binary_batch(f * 96, 96, 256 * 1024))
+        .collect();
+    let wide = write_fragments_table(wide_dir.as_str(), wide, version, false).await;
+
+    let rows = rewrite_batch_rows(&wide, None).await;
+    assert_eq!(rows.iter().sum::<usize>(), 192);
+    assert!(
+        rows.iter().all(|&rows| rows <= 64),
+        "default batches should stay near 16 MiB, got rows {rows:?}"
+    );
+    // A batch size the caller chose is kept as it is.
+    assert_eq!(rewrite_batch_rows(&wide, Some(96)).await, vec![96, 96]);
+
+    // Rows narrow enough for a full default batch read exactly as before.
+    let narrow_dir = TempStrDir::default();
+    let narrow = vec![make_random_binary_batch(0, 10_000, 64)];
+    let narrow = write_fragments_table(narrow_dir.as_str(), narrow, version, false).await;
+    assert_eq!(rewrite_batch_rows(&narrow, None).await, vec![8192, 1808]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_read_budget_holds_decoded_batch_through_slow_consumer_and_cancel() {
     let dir = TempStrDir::default();
