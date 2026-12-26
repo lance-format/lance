@@ -147,6 +147,68 @@ impl PQBuildParams {
         }
     }
 
+    /// Validate PQ k-means training parameters used by the default Lloyd trainer.
+    pub fn validate_kmeans_params(&self) -> Result<()> {
+        if self.max_iters == 0 || self.max_iters > u32::MAX as usize {
+            return Err(Error::invalid_input(format!(
+                "PQ max_iters must be in 1..={}, got {}",
+                u32::MAX,
+                self.max_iters
+            )));
+        }
+        if self.kmeans_redos == 0 {
+            return Err(Error::invalid_input(
+                "PQ kmeans_redos must be greater than 0, got 0".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate PQ build parameters against the target vector column dimension.
+    pub fn validate_for_index(&self, dimension: usize) -> Result<()> {
+        self.try_sample_size()?;
+        if matches!(self.kmeans_algorithm, KMeansAlgorithm::Lloyd) {
+            self.validate_kmeans_params()?;
+        }
+        if !matches!(self.num_bits, 4 | 8) {
+            return Err(Error::invalid_input(format!(
+                "ProductQuantization: num_bits {} not supported, expected 4 or 8",
+                self.num_bits
+            )));
+        }
+        if self.num_sub_vectors == 0 {
+            return Err(Error::invalid_input(
+                "num_sub_vectors must be positive, got 0".to_string(),
+            ));
+        }
+        if !dimension.is_multiple_of(self.num_sub_vectors) {
+            return Err(Error::invalid_input(format!(
+                "num_sub_vectors must divide vector dimension {dimension}, but got {}",
+                self.num_sub_vectors
+            )));
+        }
+        if self.num_bits == 4 && !self.num_sub_vectors.is_multiple_of(2) {
+            return Err(Error::invalid_input(format!(
+                "PQ: num_sub_vectors must be divisible by 2 for num_bits=4, but got {}",
+                self.num_sub_vectors
+            )));
+        }
+        if let Some(codebook) = self.codebook.as_ref() {
+            let codebook_len = if let Some(fsl) = codebook.as_fixed_size_list_opt() {
+                fsl.values().len()
+            } else {
+                codebook.len()
+            };
+            validate_supplied_codebook(
+                codebook_len,
+                dimension,
+                self.num_sub_vectors,
+                self.num_bits,
+            )?;
+        }
+        Ok(())
+    }
+
     fn num_centroids(&self) -> Result<usize> {
         u32::try_from(self.num_bits)
             .ok()
