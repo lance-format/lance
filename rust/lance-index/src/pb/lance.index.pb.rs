@@ -324,6 +324,14 @@ pub struct VectorIndexDetails {
     #[prost(map = "string, string", tag = "9")]
     pub runtime_hints:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    /// Optional identity of this segment's IVF coarse quantizer. Readers may
+    /// share partition selection across segments with the same valid fingerprint.
+    /// If the identity is absent or invalid, readers must select partitions
+    /// independently for this segment.
+    /// Field 10 is reserved for v1. See "IVF Coarse Quantizer Fingerprint" in
+    /// docs/src/format/index/vector/index.md for encoding and compatibility rules.
+    #[prost(message, optional, tag = "10")]
+    pub coarse_routing_identity: ::core::option::Option<CoarseRoutingIdentity>,
     #[prost(oneof = "vector_index_details::Compression", tags = "4, 5, 6, 8")]
     pub compression: ::core::option::Option<vector_index_details::Compression>,
 }
@@ -442,6 +450,28 @@ impl ::prost::Name for VectorIndexDetails {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.index.pb.VectorIndexDetails".into()
+    }
+}
+/// Binds an IVF coarse quantizer fingerprint to one physical segment.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CoarseRoutingIdentity {
+    /// The physical segment's 16-byte UUID at write time. Readers must verify
+    /// that it matches the segment's manifest UUID before using the fingerprint.
+    #[prost(bytes = "vec", tag = "1")]
+    pub segment_uuid: ::prost::alloc::vec::Vec<u8>,
+    /// The raw 32-byte BLAKE3 fingerprint of the IVF coarse quantizer.
+    /// The segment UUID is excluded from the hash input.
+    #[prost(bytes = "vec", tag = "2")]
+    pub fingerprint: ::prost::alloc::vec::Vec<u8>,
+}
+impl ::prost::Name for CoarseRoutingIdentity {
+    const NAME: &'static str = "CoarseRoutingIdentity";
+    const PACKAGE: &'static str = "lance.index.pb";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.index.pb.CoarseRoutingIdentity".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.index.pb.CoarseRoutingIdentity".into()
     }
 }
 /// Hierarchical Navigable Small World (HNSW) parameters, used as an optional configuration for IVF indexes.
