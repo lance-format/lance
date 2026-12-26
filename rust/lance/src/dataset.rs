@@ -4062,7 +4062,8 @@ impl Dataset {
         let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
         let mut blob_dirs = HashSet::new();
-        for fragment in self.manifest.fragments.iter() {
+        let fragments = view.load_all_fragments().await?;
+        for fragment in fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
                 let data_dir = view.data_file_dir_for_base(data_file.base_id)?;
                 let store = view.storage(data_file.base_id).await?;

@@ -1083,6 +1083,15 @@ impl<'a> TableView<'a> {
             .collect())
     }
 
+    /// Load all fragments in this snapshot.
+    ///
+    /// Returns a cloned handle to the snapshot's fragment list without cloning
+    /// individual [`Fragment`] entries.
+    #[doc(hidden)]
+    pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        Ok(self.manifest.fragments.clone())
+    }
+
     /// Count live rows in this snapshot.
     pub async fn count_rows(&self) -> Result<usize> {
         let trust_metadata = self.manifest.writer_version.is_some();
