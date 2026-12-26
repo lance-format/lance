@@ -1191,34 +1191,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_index_visibility_filter() {
+    /// Rows lie on a line with the query at its end. Whenever the limit hides
+    /// any, it hides more rows near the query than the beam holds.
+    #[rstest::rstest]
+    #[case::none_visible(0)]
+    #[case::fewer_visible_than_k(3)]
+    #[case::few_visible(10)]
+    #[case::most_visible(350)]
+    #[case::all_visible(u64::MAX)]
+    fn test_index_visibility_filter(
+        #[case] max_row_position: RowPosition,
+        #[values(DataType::Float16, DataType::Float32)] data_type: DataType,
+    ) {
         let dim = 8;
-        let n = 50;
+        let n = 400;
         let index = HnswMemIndex::with_capacity(
             1,
             "vector".to_string(),
             DistanceType::L2,
-            HnswBuildParams::default().num_edges(16).ef_construction(64),
+            HnswBuildParams::default().num_edges(8).ef_construction(32),
             n,
             64,
         );
-        let batch = make_batch(0, n, dim);
-        index.insert(&batch, 0).unwrap();
+        let values = Float32Array::from_iter_values((0..n * dim).map(|value| (value / dim) as f32));
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", data_type.clone(), true)),
+            dim as i32,
+            arrow_cast::cast(&values, &data_type).unwrap(),
+            None,
+        )
+        .unwrap();
+        let query = vectors.slice(n - 1, 1);
+        let batch =
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as arrow_array::ArrayRef)])
+                .unwrap();
+        // The first row has position 1, so that limit 0 hides them all.
+        on_one_thread(|| index.insert(&batch, 1)).unwrap();
 
-        let fsl = batch.column_by_name("vector").unwrap().as_fixed_size_list();
-        let query_inner = Float32Array::from(
-            fsl.value(40)
-                .as_primitive::<Float32Type>()
-                .values()
-                .to_vec(),
-        );
-        let query = FixedSizeListArray::try_new_from_values(query_inner, dim as i32).unwrap();
-
-        let results = index.search(&query, 5, Some(32), 10).unwrap();
-        for (_, pos) in &results {
-            assert!(*pos <= 10);
-        }
+        let results = index.search(&query, 5, Some(32), max_row_position).unwrap();
+        let positions: Vec<_> = results.iter().map(|&(_, position)| position).collect();
+        let nearest_visible: Vec<_> = (1..=max_row_position.min(n as u64)).rev().take(5).collect();
+        assert_eq!(positions, nearest_visible);
     }
 
     #[test]
@@ -1350,6 +1363,10 @@ mod tests {
                 let mut iters = 0u64;
                 while !stop.load(StdOrdering::Relaxed) {
                     let _ = index.search(&query, 5, Some(32), u64::MAX).unwrap();
+                    // Nearer rows keep arriving, but only the first is visible.
+                    let visible = index.search(&query, 5, Some(32), 0).unwrap();
+                    assert_eq!(visible.len(), 1);
+                    assert_eq!(visible[0].1, 0);
                     iters += 1;
                 }
                 iters

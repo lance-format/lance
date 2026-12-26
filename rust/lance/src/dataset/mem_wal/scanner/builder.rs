@@ -2226,14 +2226,22 @@ mod tests {
 
     /// `LsmScanner::nearest(..).create_plan()` must route through the vector
     /// planner (exercising the Scanner-aligned facade, `key_to_fsl`, and
-    /// `vector_dim`) and surface the in-memory match.
+    /// `vector_dim`) and surface the in-memory matches. Rows the plan may not
+    /// read, indexed after it was made or past its watermark, must not hide the
+    /// ones it may.
     #[rstest::rstest]
-    #[case::live(None, 0)]
-    #[case::pinned(Some(FreshTierWatermark { active_generation: 1, active_batch_count: 1 }), 1)]
+    #[case::live(None, false, [0, 1, 2])]
+    #[case::pinned(
+        Some(FreshTierWatermark { active_generation: 1, active_batch_count: 1 }),
+        false,
+        [70, 71, 72]
+    )]
+    #[case::planned_before_append(None, true, [70, 71, 72])]
     #[tokio::test]
     async fn nearest_dispatches_through_facade(
         #[case] watermark: Option<FreshTierWatermark>,
-        #[case] expected: i32,
+        #[case] plan_before_append: bool,
+        #[case] expected: [i32; 3],
     ) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
@@ -2266,7 +2274,8 @@ mod tests {
             .unwrap()
         };
 
-        // Far, unindexed base rows contribute nothing under fast_search.
+        // The base table has no index, so its rows are searched too. They are
+        // farther than every memtable row and only appear if those are missed.
         let tmp = tempfile::tempdir().unwrap();
         let uri = format!("{}/base", tmp.path().to_str().unwrap());
         let reader = RecordBatchIterator::new(vec![Ok(make_batch(&[100, 200]))], schema.clone());
@@ -2284,10 +2293,10 @@ mod tests {
             1,
             "vector".to_string(),
             DistanceType::L2,
-            64,
+            128,
             8,
         );
-        let batch = make_batch(&[1, 2, 3]);
+        let batch = make_batch(&[70, 71, 72]);
         store.append(batch.clone()).unwrap();
         index
             .insert_with_batch_position(&batch, 0, Some(0))
@@ -2319,15 +2328,27 @@ mod tests {
             Some(watermark) => scanner.with_fresh_tier_watermark(shard, watermark),
             None => scanner,
         };
-        let closest = make_batch(&[0]);
+        let planned = if plan_before_append {
+            Some(scanner.create_plan().await.unwrap())
+        } else {
+            None
+        };
+        // One more than the default search beam holds.
+        let closest = make_batch(&(0..65).collect::<Vec<_>>());
         let (batch, offset, _) = store.append(closest.clone()).unwrap();
-        index
-            .insert_with_batch_position(&closest, offset, Some(batch))
+        // One thread, so that every row can be reached in every run.
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| index.insert_with_batch_position(&closest, offset, Some(batch)))
             .unwrap();
 
-        let batches: Vec<RecordBatch> = scanner
-            .try_into_stream()
-            .await
+        let plan = match planned {
+            Some(plan) => plan,
+            None => scanner.create_plan().await.unwrap(),
+        };
+        let batches: Vec<RecordBatch> = LsmScanner::execute_created_plan(plan)
             .unwrap()
             .try_collect()
             .await
@@ -2344,11 +2365,7 @@ mod tests {
                     .to_vec()
             })
             .collect();
-        assert_eq!(
-            ids.first().copied(),
-            Some(expected),
-            "nearest neighbor via the facade should be id={expected}; got {ids:?}"
-        );
+        assert_eq!(ids, expected);
     }
 
     /// Vector pagination: `limit(Some(2), Some(1))` over-fetches `k + offset`
