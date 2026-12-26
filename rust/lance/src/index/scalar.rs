@@ -1373,7 +1373,7 @@ impl ScalarCacheScope {
     }
 
     fn bypasses_container_cache(&self) -> bool {
-        matches!(self, Self::UnverifiedFts)
+        matches!(self, Self::PrivateFts | Self::UnverifiedFts)
     }
 
     fn caches(self, mapped: LanceCache) -> (LanceCache, Option<LanceCache>) {

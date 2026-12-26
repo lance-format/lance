@@ -317,6 +317,9 @@ pub(super) fn reject_admitted_compound_inputs(
     indices: &[Arc<InvertedIndex>],
     prepared_leaves: Option<&[Arc<PreparedBm25Query>]>,
 ) -> Result<()> {
+    for index in indices {
+        index.ensure_live()?;
+    }
     if indices.iter().any(|index| {
         index
             .store_ref()
@@ -843,6 +846,9 @@ pub async fn prepare_bm25_query_with_operator(
         return Err(lance_core::Error::invalid_input(
             "FTS index requires at least one segment",
         ));
+    }
+    for index in indices {
+        index.ensure_live()?;
     }
     let mut shared_budget = None;
     let mut has_unadmitted_segment = false;

@@ -144,9 +144,29 @@ impl PostingListReader {
         &self,
         with_position: bool,
     ) -> (bool, Option<bool>) {
+        // Always verify and rebind the RAM-only V2 bulk posting metadata entry
+        // during active readiness checks, even when passive probes report
+        // residency, so a handle whose old weak pointer died after eviction +
+        // repopulation by another mapping rebinds before reporting ready.
+        let mut metadata_ready = true;
+        if !self.is_empty()
+            && self.use_physical_cache
+            && self.index_cache.is_enabled()
+            && let Some(partition_id) = self.partition_id
+        {
+            let key = PartitionPostingMetadataKey { partition_id };
+            if let Some(actual) = fetch_active_warm_ram_entry(&self.index_cache, &key).await {
+                if let PostingMetadata::V2 { shared, .. } = &self.metadata {
+                    shared.store(Arc::downgrade(&actual));
+                }
+            } else {
+                metadata_ready = false;
+            }
+        }
         let (postings_resident, positions_resident) =
             self.prewarm_residency_status(with_position).await;
-        let postings_ready = postings_resident || self.postings_present_after_prewarm().await;
+        let postings_ready =
+            metadata_ready && (postings_resident || self.postings_present_after_prewarm().await);
         let positions_ready = match positions_resident {
             Some(false) => Some(self.positions_present_after_prewarm().await),
             ready => ready,
@@ -403,17 +423,25 @@ impl PostingListReader {
             return (postings_resident, positions_resident);
         }
 
-        let postings_ready = if postings_resident {
+        // Always fetch and rebind the RAM-only V2 bulk posting metadata entry
+        // during active verification, including when passive probes report all
+        // entries resident, so a dead weak binding is healed before ready.
+        let mut metadata_ready = true;
+        if index_cache.is_enabled() {
+            let mkey = PartitionPostingMetadataKey { partition_id };
+            if let Some(actual) = fetch_active_warm_ram_entry(index_cache, &mkey).await {
+                shared_v2_metadata.store(std::sync::Arc::downgrade(&actual));
+            } else {
+                metadata_ready = false;
+            }
+        }
+
+        let postings_ready = if !metadata_ready {
+            false
+        } else if postings_resident {
             true
         } else {
             'active: {
-                if index_cache.is_enabled() {
-                    let mkey = PartitionPostingMetadataKey { partition_id };
-                    let Some(actual) = fetch_active_warm_ram_entry(index_cache, &mkey).await else {
-                        break 'active false;
-                    };
-                    shared_v2_metadata.store(std::sync::Arc::downgrade(&actual));
-                }
                 let warm_cache = index_cache.with_load_origin(CacheLoadOrigin::Warm);
                 let non_promoting = warm_cache.supports_non_promoting_reads();
                 let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = grouping {

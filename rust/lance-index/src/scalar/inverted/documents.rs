@@ -1666,6 +1666,7 @@ impl ResidentAddressProjection {
         self.materialize_visibility_with_guard(
             mask,
             None,
+            None,
             #[cfg(test)]
             None,
         )
@@ -1676,15 +1677,20 @@ impl ResidentAddressProjection {
         self,
         mask: Arc<RowAddrMask>,
         guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        pinned_lookup: Option<Arc<AddressDocIdLookup>>,
         #[cfg(test)] pause_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<DocVisibility> {
-        let lookup = self
-            .doc_ids_by_address_with_guard(
-                guard.clone(),
-                #[cfg(test)]
-                pause_hook,
-            )
-            .await?;
+        let lookup = match pinned_lookup {
+            Some(lookup) => lookup,
+            None => {
+                self.doc_ids_by_address_with_guard(
+                    guard.clone(),
+                    #[cfg(test)]
+                    pause_hook,
+                )
+                .await?
+            }
+        };
         let projection = self;
         spawn_cpu(move || {
             let _guard = guard;
@@ -2699,11 +2705,23 @@ impl PartitionDocuments {
             .or_else(|| self.shared_projection.load().upgrade())
     }
 
-    fn has_cached_reverse_lookup(&self) -> bool {
-        self.shared_reverse_lookup.load().strong_count() > 0
-            || self
-                .current_projection()
-                .is_some_and(|projection| projection.doc_ids_by_address.initialized())
+    /// Pin an already-resident reverse lookup or report the upper-bound `4N`
+    /// build bytes required when none is currently alive. Callers pass the
+    /// pinned lookup into [`Self::visibility_with_projection`] so cache
+    /// eviction while awaiting projection loading cannot trigger an unreserved
+    /// rebuild of the `Box<[u32]>` permutation.
+    pub(crate) fn pin_or_size_reverse_lookup(&self) -> (Option<Arc<AddressDocIdLookup>>, usize) {
+        let existing = self.shared_reverse_lookup.load().upgrade().or_else(|| {
+            self.current_projection()
+                .and_then(|projection| projection.doc_ids_by_address.get().cloned())
+        });
+        match existing {
+            Some(lookup) => (Some(lookup), 0),
+            None => (
+                None,
+                self.num_docs.saturating_mul(std::mem::size_of::<u32>()),
+            ),
+        }
     }
 
     fn reverse_lookup_cache_binding(&self) -> Option<ReverseLookupCacheBinding> {
@@ -2713,17 +2731,6 @@ impl PartitionDocuments {
             partition_id: self.partition_id,
             shared_reverse_lookup: self.shared_reverse_lookup.clone(),
         })
-    }
-
-    /// Upper-bound bytes allocated if `AddressDocIdLookup` must be built for
-    /// materialized selective visibility (`4N` for the `Box<[u32]>` permutation;
-    /// `0` once already initialized).
-    pub(crate) fn reverse_lookup_build_bytes(&self) -> usize {
-        if self.has_cached_reverse_lookup() {
-            0
-        } else {
-            self.num_docs.saturating_mul(std::mem::size_of::<u32>())
-        }
     }
 
     pub(crate) fn identity_column(&self) -> &'static str {
@@ -3540,6 +3547,7 @@ impl PartitionDocuments {
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
         reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        pinned_lookup: Option<Arc<AddressDocIdLookup>>,
     ) -> Result<DocVisibility> {
         if mask.max_len() == Some(0) {
             return Ok(DocVisibility::Selected(Arc::new(RoaringBitmap::new())));
@@ -3558,6 +3566,7 @@ impl PartitionDocuments {
                 .materialize_visibility_with_guard(
                     mask,
                     reservation,
+                    pinned_lookup,
                     #[cfg(test)]
                     pause_hook,
                 )

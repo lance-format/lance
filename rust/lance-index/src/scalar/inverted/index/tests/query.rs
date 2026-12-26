@@ -4360,11 +4360,17 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .resident_address_projection()
         .expect("remapped projection stays resident");
     let vis1 = docs
-        .visibility_with_projection(proj.clone(), Arc::new(RowAddrMask::all_rows()), false, None)
+        .visibility_with_projection(
+            proj.clone(),
+            Arc::new(RowAddrMask::all_rows()),
+            false,
+            None,
+            None,
+        )
         .await
         .unwrap();
     let vis2 = docs
-        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None)
+        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None, None)
         .await
         .unwrap();
     match (vis1, vis2) {

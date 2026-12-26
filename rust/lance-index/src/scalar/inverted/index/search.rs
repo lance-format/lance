@@ -1915,12 +1915,13 @@ impl InvertedIndex {
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                             .saturating_mul(documents.len() as u128)
                                 });
-                            // Admit the reverse lookup before decoding the address column.
-                            let lookup_bytes = if materialize_selected && !mask.is_select_all() {
-                                documents.reverse_lookup_build_bytes()
-                            } else {
-                                0
-                            };
+                            // Admit or pin the reverse lookup before decoding the address column.
+                            let (pinned_reverse_lookup, lookup_bytes) =
+                                if materialize_selected && !mask.is_select_all() {
+                                    documents.pin_or_size_reverse_lookup()
+                                } else {
+                                    (None, 0)
+                                };
                             let addr_bytes = documents
                                 .address_projection_decode_bytes()
                                 .saturating_add(lookup_bytes);
@@ -1949,6 +1950,7 @@ impl InvertedIndex {
                                     mask.clone(),
                                     materialize_selected,
                                     lookup_reservation.clone(),
+                                    pinned_reverse_lookup,
                                 )
                                 .await?;
                             if !visibility

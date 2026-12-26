@@ -1294,6 +1294,173 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
         "combined_fields_search must reject idle FtsMappingSnapshot"
     );
 
+    // Mixed live + idle snapshot inputs on a non-foldable prepared compound
+    // query must also fail closed instead of silently skipping the snapshot.
+    let live_arc = Arc::new(inv_a.clone());
+    let prep_alpha = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&live_arc),
+            Tokens::new(vec!["alpha".to_owned()], DocType::Text),
+            &FtsSearchParams::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let prep_gamma = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&live_arc),
+            Tokens::new(vec!["gamma".to_owned()], DocType::Text),
+            &FtsSearchParams::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let boost_query = crate::scalar::inverted::query::FtsQuery::Boost(
+        crate::scalar::inverted::query::BoostQuery::new(
+            crate::scalar::inverted::query::FtsQuery::Match(
+                crate::scalar::inverted::query::MatchQuery::new("alpha".to_owned()),
+            ),
+            crate::scalar::inverted::query::FtsQuery::Match(
+                crate::scalar::inverted::query::MatchQuery::new("gamma".to_owned()),
+            ),
+            Some(0.5),
+        ),
+    );
+    assert!(
+        crate::scalar::inverted::compound_search_prepared_leaves(
+            &[live_arc, snapshot.clone()],
+            &boost_query,
+            &FtsSearchParams::new().with_limit(Some(10)),
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            &[prep_alpha, prep_gamma],
+        )
+        .await
+        .is_err(),
+        "compound_search_prepared_leaves must reject mixed live/snapshot inputs"
+    );
+
+    // Active readiness must rebind a dead `PartitionPostingMetadataKey` weak
+    // pointer even when every posting entry is already RAM-resident (all-resident
+    // fast path), preventing subsequent per-token source reads.
+    let isolated_meta_cache = LanceCache::with_capacity(8 * 1024 * 1024);
+    let idx_repop = InvertedIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &isolated_meta_cache,
+        )
+        .await
+        .unwrap();
+    let inv_repop = idx_repop.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    inv_repop.partitions[0]
+        .inverted_list
+        .ensure_metadata_loaded()
+        .await
+        .unwrap();
+    let replacement_v2_meta = inv_repop.partitions[0]
+        .inverted_list
+        .loaded_v2_metadata()
+        .expect("isolated handle loaded replacement v2 metadata");
+    let part0_cache = inv_a.payload_cache_ref().with_key_prefix("part-0");
+    assert!(
+        part0_cache
+            .insert_with_key(
+                &PartitionPostingMetadataKey { partition_id: 0 },
+                replacement_v2_meta.clone(),
+            )
+            .await
+    );
+    // Old Arc was replaced and dropped, so `inv_a`'s weak metadata pointer is dead
+    // even though every cache key (metadata, boundaries, posting groups) is in RAM.
+    assert!(
+        inv_a.partitions[0]
+            .inverted_list
+            .loaded_v2_metadata()
+            .is_none(),
+        "replacing cached PartitionPostingMetadataKey must leave old handle weak pointer dead"
+    );
+    assert!(
+        inv_a.prewarm_residency_result(false).await.fully_resident,
+        "active readiness must succeed when repopulated metadata and postings are resident"
+    );
+    let rebound_v2_meta = inv_a.partitions[0]
+        .inverted_list
+        .loaded_v2_metadata()
+        .expect("active readiness must rebind dead PartitionPostingMetadataKey weak pointer in all-resident case");
+    assert!(Arc::ptr_eq(&rebound_v2_meta, &replacement_v2_meta));
+    reads.store(0, Ordering::Relaxed);
+    assert_eq!(search_term(inv_a, "beta").await, vec![10, 20]);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "query after active readiness rebind must perform 0 source storage reads"
+    );
+    // Snapshot active readiness must likewise independently heal a dead shared
+    // weak metadata binding in the all-resident case.
+    let isolated_meta_cache_2 = LanceCache::with_capacity(8 * 1024 * 1024);
+    let idx_repop_2 = InvertedIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &isolated_meta_cache_2,
+        )
+        .await
+        .unwrap();
+    let inv_repop_2 = idx_repop_2
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .unwrap();
+    inv_repop_2.partitions[0]
+        .inverted_list
+        .ensure_metadata_loaded()
+        .await
+        .unwrap();
+    let replacement_v2_meta_2 = inv_repop_2.partitions[0]
+        .inverted_list
+        .loaded_v2_metadata()
+        .expect("second isolated handle loaded replacement v2 metadata");
+    drop((rebound_v2_meta, replacement_v2_meta, idx_repop));
+    assert!(
+        part0_cache
+            .insert_with_key(
+                &PartitionPostingMetadataKey { partition_id: 0 },
+                replacement_v2_meta_2.clone(),
+            )
+            .await
+    );
+    assert!(
+        inv_a.partitions[0]
+            .inverted_list
+            .loaded_v2_metadata()
+            .is_none(),
+        "second replacement must leave shared weak pointer dead before snapshot active readiness"
+    );
+    assert!(snapshot.prewarm_residency_result(false).await.fully_resident);
+    let rebound_from_snap = InvertedIndexPlugin
+        .rebind_with_remapping(snapshot.as_ref(), store.clone(), None)
+        .unwrap()
+        .expect("snapshot rebinds cleanly");
+    let rebound_from_snap_inv = rebound_from_snap
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &rebound_from_snap_inv.partitions[0]
+            .inverted_list
+            .loaded_v2_metadata()
+            .expect("snapshot active readiness healed shared v2 metadata binding"),
+        &replacement_v2_meta_2
+    ));
+
     let empty_schema = Arc::new(Schema::new(vec![
         Field::new("doc", DataType::Utf8, false),
         Field::new(ROW_ADDR, DataType::UInt64, false),
@@ -1868,8 +2035,8 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
             t2.await.unwrap().unwrap_err(),
         ] {
             assert!(
-                matches!(err, Error::IO { .. }),
-                "expected concrete Error::IO, got {err:?}"
+                matches!(err.find_root(), Error::IO { .. }),
+                "expected concrete Error::IO root, got {err:?}"
             );
             assert!(
                 err.to_string()
