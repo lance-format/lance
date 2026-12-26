@@ -461,10 +461,11 @@ impl MergeInsertJob {
             .await?;
 
         // 4 - Take the mapped row ids (TakeExec stays for legacy storage:
-        //     the v1 reader cannot serve a FilteredReadExec). An `update_if`
+        //     the v1 reader cannot serve a FilteredReadExec). A matched-row
         //     condition may read target columns the source omits, and fields
-        //     of a struct the source supplies in part. A nested path the
-        //     dataset does not have is left for planning to reject.
+        //     of a struct the source supplies in part. Source-only condition
+        //     columns stay on the source side instead of becoming target reads.
+        //     A nested path the dataset does not have is left for planning to reject.
         let (condition_columns, condition_nested_fields) = update_condition
             .map(|condition| {
                 (
@@ -502,7 +503,7 @@ impl MergeInsertJob {
         let projection = self
             .dataset
             .empty_projection()
-            .union_arrow_schema(target_schema, OnMissing::Error)?
+            .union_arrow_schema(target_schema, OnMissing::Ignore)?
             .union_columns(
                 condition_columns
                     .iter()
@@ -1908,11 +1909,17 @@ impl MergeInsertJob {
             .as_ref()
             .map(|condition| condition.target_only_columns.clone())
             .unwrap_or_default();
-        let source_comparison = route::classify_legacy_source(
-            source_schema.as_ref(),
-            full_schema,
-            self.params.write_version(&self.dataset),
-        )?;
+        let source_comparison = if *source_shape == SourceShape::KeysUsable {
+            // Delete-only merges never write source-only condition fields. The
+            // source schema is still checked against the target for real writes.
+            SchemaComparison::Subschema
+        } else {
+            route::classify_legacy_source(
+                source_schema.as_ref(),
+                full_schema,
+                self.params.write_version(&self.dataset),
+            )?
+        };
         route.check_supported()?;
         // Datafusion doesn't allow duplicate column names, so both joins prefix
         // the target's columns with `target_`.
@@ -2485,11 +2492,7 @@ impl MergeInsertJob {
         let indexed = matches!(route.engine, EngineRoute::Legacy(_));
         if let EngineRoute::Legacy(legacy_route) = route.engine {
             // Report an invalid source as such, not as an unsupported configuration.
-            route::classify_legacy_source(
-                provider.schema().as_ref(),
-                job.dataset.schema(),
-                job.params.write_version(&job.dataset),
-            )?;
+            job.validate_source(provider.schema().as_ref())?;
             if job.dataset.manifest.data_storage_format.lance_file_format()
                 == ConcreteFileVersion::V1
                 || legacy_route.join != LegacyJoin::IndexProbe

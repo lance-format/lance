@@ -979,7 +979,7 @@ async fn matched_delete_if_rejects_non_boolean_conditions(#[values(false, true)]
 }
 
 #[tokio::test]
-async fn matched_delete_if_source_only_condition_uses_plan_with_index() {
+async fn matched_delete_if_source_only_condition_with_index() {
     let ds = matched_delete_dataset(true).await;
     let source = record_batch!(
         ("key", Int32, [1, 2, 3]),
@@ -990,14 +990,59 @@ async fn matched_delete_if_source_only_condition_uses_plan_with_index() {
         .when_matched_delete_if("source.incoming_version > 10")
         .try_build()
         .unwrap();
-    let plan = explain(&job, &source).await;
-    assert!(
-        plan.contains("DeleteOnlyMergeInsert: on=[key], when_matched=DeleteIf(MergeCondition)"),
-        "the source-only condition must stay on the plan engine despite the index: {plan}"
-    );
     let (updated, stats) = run(job, &source).await;
     assert_eq!(stats.num_deleted_rows, 2);
     assert_eq!(sorted_keys(&updated, None).await, [2, 4]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn source_only_delete_scan_cost(#[values(4usize, 400)] rows: usize) {
+    let target = record_batch!(
+        ("key", Int32, Int32Array::from_iter_values(0..rows as i32)),
+        (
+            "version",
+            Int32,
+            Int32Array::from_iter_values(0..rows as i32)
+        )
+    )
+    .unwrap();
+    let mut ds = Dataset::write(reader(target), "memory://", None)
+        .await
+        .unwrap();
+    ds.create_index(
+        &["key"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+    let source = record_batch!(("key", Int32, [1]), ("deleted", Boolean, [true])).unwrap();
+    let report = builder(&ds)
+        .when_matched_delete_if("source.deleted")
+        .try_build()
+        .unwrap()
+        .analyze_plan_report_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(report.index_used, Some(true));
+    assert_eq!(report.target_rows_read, Some(1));
+    assert_eq!(report.stats.unwrap().num_deleted_rows, 1);
+
+    let source = matched_delete_source(vec![1], vec![Some(2)]);
+    let report = builder(&ds)
+        .when_matched_delete_if("source.version > target.version")
+        .try_build()
+        .unwrap()
+        .analyze_plan_report_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(report.index_used, Some(true));
+    assert_eq!(report.target_rows_read, Some(1));
+    assert_eq!(report.stats.unwrap().num_deleted_rows, 1);
 }
 
 #[tokio::test]

@@ -208,6 +208,7 @@ impl Merger {
                 ..
             }) => {
                 let target_schema = target_schema_for(&schema, &target_columns, joined_schema)?;
+                let num_target_columns = target_schema.fields.len();
                 let combined_schema = Arc::new(combined_schema(&schema, &target_schema));
                 let planner = Planner::new(combined_schema.clone());
                 let expr = planner.optimize_expr(expr)?;
@@ -226,6 +227,7 @@ impl Merger {
                 Some(MatchFilter {
                     schema: combined_schema,
                     expr: match_expr,
+                    num_target_columns,
                 })
             }
             None => None,
@@ -260,7 +262,9 @@ impl Merger {
         let min_target_columns = if target_needs_only_join_keys {
             params.on.len() + target_struct_checks.len()
         } else {
-            num_source_columns
+            match_filter
+                .as_ref()
+                .map_or(num_source_columns, |filter| filter.num_target_columns)
         };
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
@@ -695,20 +699,16 @@ fn target_schema_for(
     joined: &Schema,
 ) -> Result<Schema> {
     let width = source.fields.len();
+    // Source-only condition metadata stays in the source struct and has no
+    // corresponding target column in the joined batch.
     let mut fields = source
         .fields
         .iter()
-        .map(|f| {
+        .filter_map(|f| {
             target_column_index(joined, f.name(), width)
                 .map(|i| joined.field(i).as_ref().clone().with_name(f.name()))
-                .ok_or_else(|| {
-                    Error::internal(format!(
-                        "merge insert join is missing column 'target_{}'",
-                        f.name()
-                    ))
-                })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     for name in condition_columns {
         if source.column_with_name(name).is_none()
             && let Some(i) = target_column_index(joined, name, width)
@@ -827,4 +827,5 @@ impl MergerCondition {
 struct MatchFilter {
     schema: Arc<Schema>,
     expr: Arc<dyn PhysicalExpr>,
+    num_target_columns: usize,
 }

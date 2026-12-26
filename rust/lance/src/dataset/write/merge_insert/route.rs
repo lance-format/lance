@@ -214,9 +214,6 @@ pub(super) fn resolve_route(
     // partially indexed composite key and would under-match (e.g. a delete
     // silently no-ops), so those take the full path.
     let probes_index = may_probe_index(params)
-        // A source-only tombstone field has no counterpart in the index
-        // probe's target projection. The plan can evaluate it after the join.
-        && !(shape == SourceShape::KeysUsable && params.matched_delete_if.is_some())
         && !is_partial_delete_with_insert
         && !write_mode_needs_plan
         && params
@@ -1318,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn conditional_delete_with_source_only_columns_uses_plan() {
+    fn conditional_delete_with_source_only_columns_uses_index() {
         let source = Schema::new(vec![
             Field::new("key", DataType::UInt32, false),
             Field::new("incoming_version", DataType::Int64, true),
@@ -1328,7 +1325,7 @@ mod tests {
             route,
             MergeRoute {
                 shape: SourceShape::KeysUsable,
-                engine: plan(JoinType::Inner, MergeInsertWriteStrategy::DeleteOnly),
+                engine: legacy(LegacyJoin::IndexProbe, MergeInsertWriteStrategy::DeleteOnly),
             }
         );
     }
