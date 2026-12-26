@@ -7,7 +7,7 @@ import lance
 import numpy as np
 import pyarrow as pa
 import pytest
-from lance._dataset.scanner import _coerce_query_vector
+from lance._dataset.scanner import VectorSearchQuery, _coerce_query_vector
 
 
 class TestCoerceQueryVectorInvalidTypes:
@@ -254,6 +254,52 @@ def test_nearest_casts_single_query_to_column(tmp_path, column_type, query_type,
     order = np.argsort(expected)
     assert result["_rowid"].to_pylist() == order.tolist()
     assert result["_distance"].to_pylist() == expected[order].tolist()
+
+
+@pytest.mark.parametrize("as_filter", [False, True], ids=["nearest", "filter"])
+@pytest.mark.parametrize("kind", ["array", "chunked", "scalar", "series"])
+def test_uint8_column_drops_fraction_of_double_query(tmp_path, kind, as_filter):
+    vectors = np.array([[1, 0], [0, 0], [3, 0], [7, 0]], np.uint8)
+    storage = pa.array(vectors.ravel())
+    dataset = lance.write_dataset(
+        pa.table(
+            {
+                "vector": pa.FixedSizeListArray.from_arrays(storage, 2),
+                "text": ["word"] * 4,
+            }
+        ),
+        tmp_path,
+    )
+    # Just below 1, but 1 as a Float32.
+    values = np.array([1 - 2**-26, 0])
+    assert values.astype(np.float32)[0] == 1
+    query = pa.array(values)
+    if kind == "chunked":
+        query = pa.chunked_array([query.slice(0, 1), query.slice(1)])
+    elif kind == "scalar":
+        query = pa.FixedSizeListArray.from_arrays(query, 2)[0]
+    elif kind == "series":
+        query = pytest.importorskip("pandas").Series(values)
+
+    # NumPy also drops the fraction, so the query is [0, 0].
+    expected = np.unpackbits(vectors ^ values.astype(np.uint8), axis=1).sum(axis=1)
+    options = {"column": "vector", "q": query, "metric": "hamming", "use_index": False}
+    if as_filter:
+        dataset.create_scalar_index("text", "INVERTED")
+        result = dataset.to_table(
+            columns=["text"],
+            full_text_query="word",
+            filter=VectorSearchQuery(**options, k=1),
+            prefilter=True,
+            with_row_id=True,
+        )
+        assert result["_rowid"].to_pylist() == [int(expected.argmin())]
+    else:
+        result = dataset.to_table(
+            columns=["_distance"], nearest={**options, "k": 4}, with_row_id=True
+        )
+        assert result["_rowid"].to_pylist() == expected.argsort().tolist()
+        assert result["_distance"].to_pylist() == np.sort(expected).tolist()
 
 
 @pytest.mark.parametrize(
