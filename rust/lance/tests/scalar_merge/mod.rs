@@ -14,18 +14,19 @@ use lance::{
     Dataset, Error, Result,
     dataset::{
         WriteParams,
-        optimize::{CompactionOptions, compact_files},
+        optimize::{CompactionOptions, compact_files, plan_compaction},
     },
-    index::DatasetIndexExt,
+    index::{DatasetIndexExt, optimize::BTreeMergeOptions},
 };
-use lance_core::ROW_ADDR;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::{
     IndexParams, IndexType,
     optimize::OptimizeOptions,
-    scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
+    scalar::{BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
 };
 use lance_select::{MaskDomain, RowAddrMask};
+use lance_table::format::list_index_files_with_sizes;
 use rstest::rstest;
 
 #[rstest]
@@ -326,5 +327,332 @@ async fn commit_json_segments_checks_ngram_compaction_per_segment() -> Result<()
         .find(|segment| segment.uuid == ngram_uuid)
         .unwrap();
     assert_eq!(ngram.fragment_bitmap, Some([fourth].into_iter().collect()));
+    Ok(())
+}
+
+// The last column already has the desired boundaries. Cutting a segment of
+// either b or c to fit a smaller budget would leave the file plan empty.
+#[tokio::test]
+async fn coordinated_btree_merge_unlocks_compaction() -> Result<()> {
+    let batch = record_batch!(
+        (
+            "a",
+            Int32,
+            [None, None, Some(1), Some(2), None, Some(3), Some(4), None]
+        ),
+        ("b", Int32, [0, 1, 2, 3, 4, 5, 6, 7]),
+        ("c", Int32, [7, 6, 5, 4, 3, 2, 1, 0])
+    )?;
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    for (name, groups) in [
+        ("a", vec![vec![0], vec![1], vec![2], vec![3]]),
+        ("b", vec![vec![0], vec![1, 2], vec![3]]),
+        ("c", vec![vec![0, 1, 2], vec![3]]),
+    ] {
+        create_segments(&mut ds, name, IndexType::BTree, groups).await?;
+    }
+
+    let version = ds.version_id();
+    let untouched = ds.load_indices_by_name("c_idx").await?;
+    let compaction = CompactionOptions {
+        target_rows_per_fragment: 10,
+        ..Default::default()
+    };
+    assert_eq!(
+        plan_compaction(&ds, &compaction)
+            .await?
+            .compaction_tasks()
+            .count(),
+        0
+    );
+    let mut options = BTreeMergeOptions {
+        max_rows: 6,
+        max_bytes: u64::MAX,
+        max_segments: 3,
+    };
+    let plan = options.plan(&ds).await?;
+    assert_eq!(plan.read_version, version);
+    assert!(plan.tasks.is_empty());
+    assert_eq!(plan.merges.len(), 2);
+    assert_eq!(plan.merges[0].old_segments.len(), 3);
+    assert_eq!(plan.merges[1].old_segments.len(), 2);
+    options.max_bytes = plan
+        .merges
+        .iter()
+        .map(|m| {
+            m.old_segments
+                .iter()
+                .map(|s| s.total_size_bytes().unwrap())
+                .sum::<u64>()
+        })
+        .max()
+        .unwrap();
+    for smaller in [
+        BTreeMergeOptions {
+            max_rows: 5,
+            ..options
+        },
+        BTreeMergeOptions {
+            max_bytes: options.max_bytes - 1,
+            ..options
+        },
+        BTreeMergeOptions {
+            max_segments: 2,
+            ..options
+        },
+    ] {
+        assert!(smaller.plan(&ds).await?.merges.is_empty());
+    }
+    assert_eq!(ds.version_id(), version);
+    assert!(options.execute(&mut ds).await?);
+    assert_eq!(ds.version_id(), version + 1);
+    assert_eq!(ds.load_indices_by_name("c_idx").await?, untouched);
+
+    // A local pass can keep build evidence in memory instead of writing
+    // a staged coverage receipt alongside each merged segment.
+    let storage = ds.storage(None).await?;
+    for name in ["a_idx", "b_idx"] {
+        let segments = ds.load_indices_by_name(name).await?;
+        let merged = segments
+            .iter()
+            .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
+            .unwrap();
+        let dir = ds.indices_dir().join(merged.uuid.to_string());
+        let files = list_index_files_with_sizes(&storage, &dir).await?;
+        let bytes = files.iter().map(|f| f.size_bytes).sum::<u64>();
+        assert_eq!(merged.total_size_bytes(), Some(bytes), "{files:?}");
+    }
+
+    let plan = plan_compaction(&ds, &compaction).await?;
+    let mut tasks = plan.compaction_tasks();
+    let first = tasks.next().unwrap();
+    assert!(first.task.fragments.iter().map(|f| f.id).eq([0, 1, 2]));
+    assert!(tasks.next().is_none());
+    compact_files(&mut ds, compaction, None).await?;
+    let tail = record_batch!(
+        ("a", Int32, [None::<i32>]),
+        ("b", Int32, [8]),
+        ("c", Int32, [0])
+    )?;
+    ds.append(
+        RecordBatchIterator::new([Ok(tail.clone())], tail.schema()),
+        None,
+    )
+    .await?;
+    let err = options.plan(&ds).await.unwrap_err();
+    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
+    assert!(err.to_string().contains("full fragment coverage"), "{err}");
+    for (filter, expected) in [
+        ("a IS NULL", vec![0, 1, 4, 7, 8]),
+        ("b >= 4", vec![4, 5, 6, 7, 8]),
+    ] {
+        for indexed in [true, false] {
+            let mut scan = ds.scan();
+            scan.project::<String>(&[])?
+                .with_row_id()
+                .filter(filter)?
+                .use_scalar_index(indexed);
+            let explain = scan.explain_plan(false).await?;
+            assert_eq!(explain.contains("ScalarIndexQuery"), indexed, "{explain}");
+            let mut ids = scan.try_into_batch().await?[ROW_ID]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected);
+        }
+    }
+    Ok(())
+}
+
+async fn create_segments(
+    ds: &mut Dataset,
+    name: &str,
+    kind: IndexType,
+    groups: Vec<Vec<u32>>,
+) -> Result<()> {
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::try_from(kind)?);
+    let index = format!("{name}_idx");
+    let mut segments = Vec::with_capacity(groups.len());
+    for fragments in groups {
+        segments.push(
+            ds.create_index_builder(&[name], kind, &params)
+                .name(index.clone())
+                .fragments(fragments)
+                .execute_uncommitted()
+                .await?,
+        );
+    }
+    ds.commit_existing_index_segments(&index, name, segments)
+        .await?;
+    Ok(())
+}
+
+async fn four_fragments() -> Result<Dataset> {
+    let batch = record_batch!(("a", Int32, [0, 1, 2, 3]), ("b", Int32, [0, 1, 2, 3]))?;
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn btree_merge_stops_at_bitmap_boundary() -> Result<()> {
+    let mut ds = four_fragments().await?;
+    create_segments(
+        &mut ds,
+        "a",
+        IndexType::BTree,
+        vec![vec![0], vec![1], vec![2], vec![3]],
+    )
+    .await?;
+    create_segments(
+        &mut ds,
+        "b",
+        IndexType::Bitmap,
+        vec![vec![0, 1], vec![2, 3]],
+    )
+    .await?;
+    let bitmap = ds.load_indices_by_name("b_idx").await?;
+    let options = BTreeMergeOptions {
+        max_rows: 4,
+        max_bytes: u64::MAX,
+        max_segments: 4,
+    };
+    let plan = options.plan(&ds).await?;
+    assert_eq!(plan.merges.len(), 1);
+    let inputs = &plan.merges[0].old_segments;
+    assert_eq!(inputs.len(), 2);
+    assert!(
+        inputs
+            .iter()
+            .flat_map(|s| s.fragment_bitmap.as_ref().unwrap().iter())
+            .eq([0, 1])
+    );
+
+    // A second writer cannot replace the same sources from an old snapshot.
+    let mut stale = ds.clone();
+    assert!(options.execute(&mut ds).await?);
+    assert_eq!(ds.load_indices_by_name("b_idx").await?, bitmap);
+    let err = options.execute(&mut stale).await.unwrap_err();
+    assert!(
+        matches!(err, Error::RetryableCommitConflict { .. }),
+        "{err}"
+    );
+    assert!(err.to_string().contains("CreateIndex"), "{err}");
+    assert_eq!(ds.latest_version_id().await?, plan.read_version + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn interleaved_btree_segments_need_the_whole_range() -> Result<()> {
+    let mut ds = four_fragments().await?;
+    create_segments(&mut ds, "a", IndexType::BTree, vec![vec![0, 1], vec![2, 3]]).await?;
+    create_segments(&mut ds, "b", IndexType::BTree, vec![vec![0, 2], vec![1, 3]]).await?;
+
+    let options = BTreeMergeOptions {
+        max_rows: 3,
+        max_bytes: u64::MAX,
+        max_segments: 2,
+    };
+    let version = ds.version_id();
+    assert!(!options.execute(&mut ds).await?);
+    assert_eq!(ds.version_id(), version);
+    let options = BTreeMergeOptions {
+        max_rows: 4,
+        ..options
+    };
+    let plan = options.plan(&ds).await?;
+    assert_eq!(plan.merges.len(), 2);
+
+    // Break the second input group after planning. The first output must
+    // never be visible on its own.
+    let segment = &plan.merges[1].old_segments[0];
+    let storage = ds.storage(None).await?;
+    for file in segment.files.as_ref().unwrap() {
+        storage
+            .delete(
+                &ds.indices_dir()
+                    .join(segment.uuid.to_string())
+                    .join(file.path.as_str()),
+            )
+            .await?;
+    }
+    let err = options.execute(&mut ds).await.unwrap_err();
+    assert!(
+        matches!(err, Error::NotFound { .. } | Error::IO { .. }),
+        "{err}"
+    );
+    assert!(err.to_string().contains(&segment.uuid.to_string()), "{err}");
+    assert_eq!(ds.latest_version_id().await?, version);
+    Ok(())
+}
+
+#[rstest]
+#[case::rows(0, 100, 2)]
+#[case::bytes(10, 0, 2)]
+#[case::segments(10, 100, 1)]
+#[tokio::test]
+async fn invalid_btree_merge_budget(
+    #[case] max_rows: u64,
+    #[case] max_bytes: u64,
+    #[case] max_segments: usize,
+) -> Result<()> {
+    let ds = four_fragments().await?;
+    let options = BTreeMergeOptions {
+        max_rows,
+        max_bytes,
+        max_segments,
+    };
+    let err = options.plan(&ds).await.unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert!(
+        err.to_string().contains("at least two input segments"),
+        "{err}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn btree_merge_can_use_a_gap_in_an_untouched_segment() -> Result<()> {
+    let mut ds = four_fragments().await?;
+    create_segments(&mut ds, "a", IndexType::BTree, vec![vec![0, 3], vec![1, 2]]).await?;
+    create_segments(
+        &mut ds,
+        "b",
+        IndexType::BTree,
+        vec![vec![0, 3], vec![2], vec![1]],
+    )
+    .await?;
+    let plan = BTreeMergeOptions {
+        max_rows: 2,
+        max_bytes: u64::MAX,
+        max_segments: 2,
+    }
+    .plan(&ds)
+    .await?;
+    assert_eq!(plan.merges.len(), 1);
+    let inputs = &plan.merges[0].old_segments;
+    assert!(inputs.iter().all(|s| s.name == "b_idx"));
+    assert!(
+        inputs
+            .iter()
+            .flat_map(|s| s.fragment_bitmap.as_ref().unwrap().iter())
+            .eq([1, 2])
+    );
     Ok(())
 }

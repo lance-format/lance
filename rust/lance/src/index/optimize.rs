@@ -50,6 +50,10 @@
 //! incompatible segments stay in one task so the single-process optimize can
 //! rebuild them.
 //!
+//! For B-trees, [`BTreeMergeOptions`] coordinates a single contiguous range
+//! across indices under per-index row, byte and segment limits. Its plan has
+//! only merge units. It leaves already aligned segments in place.
+//!
 //! [`OptimizeOptions::consolidate`] instead selects a suffix of complete vector
 //! segments within a physical-row budget, leaving unindexed fragments alone.
 //! Shared models merge directly; differing models are re-encoded in tasks under
@@ -106,10 +110,12 @@
 //! index refuses instead. Storage failures opening supported segments still
 //! fail the optimization.
 
+mod btree;
 mod consolidate;
 mod size_tiers;
 mod zonemap;
 
+pub use btree::BTreeMergeOptions;
 pub use zonemap::ZoneMapMaintenance;
 
 use std::borrow::Cow;
