@@ -955,6 +955,7 @@ impl Planner {
             DFSchema::try_from(self.schema.as_ref().clone())?
         };
         let mut function = function;
+        set_default_timestamp_precision(&mut function);
         let marked = mark_typed_strings(&mut function);
         let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
@@ -1835,6 +1836,24 @@ fn with_utc_zone_if_offset(value: &str, data_type: ArrowDataType) -> ArrowDataTy
         _ => false,
     };
     ArrowDataType::Timestamp(unit, has_offset.then(|| Arc::from("+00:00")))
+}
+
+/// Writes out the default precision of each `TIMESTAMP` type in `expr`, which is
+/// microseconds, as [`Planner::parse_type`] reads it. DataFusion's default is
+/// nanoseconds, which end in 2262: in `coalesce(ts, TIMESTAMP '2024-01-01')` it casts
+/// the column to them too, and fails on a row such as 9999-12-31.
+fn set_default_timestamp_precision(expr: &mut SQLExpr) {
+    const MICROSECONDS: u64 = 6;
+    let _ = visit_expressions_mut(expr, |expr| {
+        if let SQLExpr::TypedString(TypedString { data_type, .. }) | SQLExpr::Cast { data_type, .. } =
+            expr
+            && let SQLDataType::Timestamp(precision, _) = data_type
+            && precision.is_none()
+        {
+            *precision = Some(MICROSECONDS);
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// Put in front of the text of each typed literal by [`mark_typed_strings`]. A
@@ -5455,6 +5474,10 @@ mod tests {
         assert_eq!(result.as_ref(), &expected, "unexpected result for {filter}");
     }
 
+    /// 2024-01-01 12:00:00 and 9999-12-31 00:00:00 in microseconds.
+    const START: i64 = 1_704_110_400_000_000;
+    const LATE: i64 = 253_402_214_400_000_000;
+
     // 12:00:00 to 12:00:03 UTC, then a null.
     #[rstest]
     #[case::fill_null("coalesce(ts, TIMESTAMP '2024-01-01T12:00:09Z')", [Some(0), Some(1), Some(2), Some(3), Some(9)])]
@@ -5508,6 +5531,49 @@ mod tests {
 
         let expected = TimestampMicrosecondArray::from_iter(expected_seconds.map(to_micros))
             .with_timezone_opt(column_tz);
+        assert_eq!(result.as_ref(), &expected, "unexpected result for {sql}");
+    }
+
+    /// `TIMESTAMP` without a precision means microseconds inside a function call, as
+    /// it does outside. In nanoseconds, neither the column's 9999-12-31 nor the
+    /// literals of that day could be read.
+    #[rstest]
+    #[case::fill_null(
+        "coalesce(ts, TIMESTAMP '9999-12-31 00:00:00')",
+        [Some(START), Some(LATE), Some(LATE)]
+    )]
+    #[case::fill_null_explicit_cast(
+        "coalesce(ts, CAST('9999-12-31' AS TIMESTAMP))",
+        [Some(START), Some(LATE), Some(LATE)]
+    )]
+    #[case::literal_in_nanosecond_range(
+        "coalesce(ts, TIMESTAMP '2024-01-01 12:00:00')",
+        [Some(START), Some(LATE), Some(START)]
+    )]
+    #[case::nullif("nullif(ts, TIMESTAMP '9999-12-31 00:00:00')", [Some(START), None, None])]
+    #[case::nested(
+        "coalesce(nullif(ts, TIMESTAMP '9999-12-31 00:00:00'), TIMESTAMP '2024-01-01 12:00:00')",
+        [Some(START), Some(START), Some(START)]
+    )]
+    fn test_default_timestamp_precision_in_function(
+        #[case] sql: &str,
+        #[case] expected: [Option<i64>; 3],
+    ) {
+        let ts = TimestampMicrosecondArray::from(vec![Some(START), Some(LATE), None]);
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+
+        let expr = planner.parse_expr(sql).unwrap();
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+
+        let expected = TimestampMicrosecondArray::from(expected.to_vec());
         assert_eq!(result.as_ref(), &expected, "unexpected result for {sql}");
     }
 
