@@ -3150,7 +3150,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cosine_zero_query_returns_no_pages() {
+    async fn cosine_pages_leave_out_zero_vectors() {
+        use lance_arrow::FixedSizeListArrayExt;
+
         init_test_clock();
         let batch = make_vector_batch(0, 64, 16, 0, None);
         let schema = batch.schema();
@@ -3167,6 +3169,17 @@ mod tests {
             Default::default(),
         );
         ds.create_index(&["vec"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        // One stored zero vector, outside the index.
+        let row = make_vector_batch(64, 1, 16, 0, None);
+        let schema = row.schema();
+        let mut columns = row.columns().to_vec();
+        columns[2] = Arc::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 16]), 16).unwrap(),
+        );
+        let row = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        ds.append(RecordBatchIterator::new(vec![Ok(row)], schema), None)
             .await
             .unwrap();
         for (value, num_rows) in [(0.0, 0), (1.0, 64)] {
