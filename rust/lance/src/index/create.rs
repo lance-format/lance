@@ -2262,7 +2262,7 @@ mod tests {
     #[rstest]
     #[case("tags", "`tags`")]
     #[case("`tags`", "tags")]
-    #[case("t`ags", "tags")]
+    #[case("tag`s", "tags")]
     #[tokio::test]
     async fn test_fts_index_on_list_next_to_similar_name(
         #[case] indexed: &str,
