@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DFResult};
 use datafusion::physical_plan::ExecutionPlan;
@@ -260,6 +261,23 @@ pub(super) struct WriteInputLayout {
     /// Input positions of the data columns, in output order.
     data_column_indices: Vec<usize>,
     output_schema: SchemaRef,
+}
+
+/// Apply a ledger selection after projecting away unused control columns.
+/// Each action selects a row at most once and selections are in batch order,
+/// so a full selection can reuse the projected arrays, even for mixed upserts.
+fn select_write_rows(projected: RecordBatch, rows: Vec<u32>) -> DFResult<RecordBatch> {
+    if rows.len() == projected.num_rows() {
+        debug_assert!(
+            rows.iter().enumerate().all(|(i, &row)| i == row as usize),
+            "a full ledger selection must be in input order"
+        );
+        return Ok(projected);
+    }
+    Ok(arrow_select::take::take_record_batch(
+        &projected,
+        &UInt32Array::from(rows),
+    )?)
 }
 
 /// Folds in the duplicates the source stream dropped before the join in
