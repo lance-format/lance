@@ -61,7 +61,7 @@ async fn mint_mem_wal_dir_id(
         }
         let prefix = base_path.clone().join(mem_wal_dir_name(&dir_id));
         let first = store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -115,6 +115,7 @@ pub async fn commit_new_dataset(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -139,6 +140,7 @@ pub(super) async fn commit_new_dataset_with_publication(
     hooks: CommitHooks<'_>,
     mut publication: Option<&mut ManifestPublication>,
     source_snapshot: Option<&Table>,
+    copied_indices: Option<&[IndexMetadata]>,
     store_params: Option<&StorageParams>,
     base_store_params: Option<&HashMap<String, StorageParams>>,
 ) -> Result<(Manifest, ManifestLocation)> {
@@ -207,40 +209,50 @@ pub(super) async fn commit_new_dataset_with_publication(
                     Box::pin(commit_handler_from_url_and_store(ref_path, &None, &store)).await?;
                 (store, path, handler)
             };
-        let source_manifest_location = if let Some(source) = source_snapshot {
-            source.state.manifest_location.clone()
-        } else {
-            source_commit_handler
-                .resolve_version_location(&source_base_path, *ref_version, &source_store)
+        let source_manifest_location = source_commit_handler
+            .resolve_version_location(&source_base_path, *ref_version, &source_store)
+            .await?;
+        // A deep clone may have spent hours copying files from this snapshot.
+        // Never publish metadata from a different table under the same URI.
+        let (source_manifest, mut indices) = if let Some(source) = source_snapshot {
+            ensure_can_write_manifest(source.manifest())?;
+            super::transactions::load_checked_snapshot(source, source_manifest_location.clone())
                 .await?
-        };
-        let source_manifest = Table::load_manifest(
-            &source_store,
-            &source_manifest_location,
-            ref_path.as_str(),
-            &session,
-        )
-        .await?;
-        ensure_can_write_manifest(&source_manifest)?;
-
-        // Prepare the cloned index metadata now: an uncloneable tagged FRI
-        // history must be rejected before anything is written to the target.
-        let mut indices = if let Some(index_section_pos) = source_manifest.index_section {
-            let reader = source_store.open(&source_manifest_location.path).await?;
-            let section: pb::IndexSection =
-                lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
-            let contract = CoveringContract::of(&source_manifest);
-            section
-                .indices
-                .into_iter()
-                .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
-                .collect::<Result<Vec<_>>>()?
         } else {
-            vec![]
+            let source_manifest = Table::load_manifest(
+                &source_store,
+                &source_manifest_location,
+                ref_path.as_str(),
+                &session,
+            )
+            .await?;
+
+            ensure_can_write_manifest(&source_manifest)?;
+            // Prepare the cloned index metadata now: an uncloneable tagged FRI
+            // history must be rejected before anything is written to the target.
+            let indices = if let Some(index_section_pos) = source_manifest.index_section {
+                let reader = source_store.open(&source_manifest_location.path).await?;
+                let section: pb::IndexSection =
+                    lance_io::utils::read_message(reader.as_ref(), index_section_pos).await?;
+                let contract = CoveringContract::of(&source_manifest);
+                section
+                    .indices
+                    .into_iter()
+                    .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                vec![]
+            };
+            (source_manifest, indices)
         };
-        if let Some(source) = source_snapshot {
-            // The on-disk index section can share its key with a replacement branch.
-            source.view().ensure_branch_exists().await?;
+        // The manifest only records the offset of the index section. A changed
+        // UUID at the same offset would point at files we never copied.
+        if copied_indices.is_some_and(|copied| copied != indices) {
+            return Err(Error::RefConflict {
+                message: format!(
+                    "Cannot deep clone version {ref_version} of {ref_path}: the source indices changed while copying"
+                ),
+            });
         }
         let new_base_id =
             lance_table::format::BasePath::unused_id(source_manifest.base_paths.keys().copied())?;

@@ -13,6 +13,7 @@
 //! version explicitly in the codec, for example with the generated [`prost::Name`]
 //! type URL; the message types do not negotiate worker capabilities.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::ops::Range;
@@ -434,7 +435,7 @@ async fn fr_options_from_proto(
     // represent an explicit empty selection, so for them only a non-empty
     // list selects fragments.
     if proto.has_fragment_ids == Some(true) || !proto.fragment_ids.is_empty() {
-        let fragments = fragments_from_proto(&proto.fragment_ids, dataset)?;
+        let fragments = fragments_from_proto(&proto.fragment_ids, dataset).await?;
         options = options.with_fragments(Arc::new(fragments));
     }
 
@@ -770,21 +771,37 @@ fn range_from_proto(proto: &pb::U64Range) -> Range<u64> {
     proto.start..proto.end
 }
 
-fn fragments_from_proto(fragment_ids: &[u64], dataset: &Dataset) -> Result<Vec<Fragment>> {
-    let fragments = dataset.manifest.fragments.as_slice();
-    // Duplicate IDs in legacy manifests must resolve to their first stored fragment.
-    let ids_are_unique = dataset.fragment_bitmap().len() == fragments.len() as u64;
+async fn fragments_from_proto(fragment_ids: &[u64], dataset: &Dataset) -> Result<Vec<Fragment>> {
+    // Duplicate IDs in legacy manifests must resolve to their first stored fragment,
+    // and fragment_bitmap only indexes u32 IDs.
+    let ids_are_unique = dataset.fragment_bitmap().len() as usize == dataset.count_fragments();
+    if ids_are_unique && fragment_ids.iter().all(|&id| u32::try_from(id).is_ok()) {
+        let loaded = dataset.table_view().load_fragments(fragment_ids).await?;
+        return fragment_ids
+            .iter()
+            .zip(loaded)
+            .map(|(id, fragment)| {
+                fragment.map(Cow::into_owned).ok_or_else(|| {
+                    Error::invalid_input_source(
+                        format!("Fragment {} not found in dataset", id).into(),
+                    )
+                })
+            })
+            .collect();
+    }
+    let fragments = dataset.table_view().load_all_fragments().await?;
     fragment_ids
         .iter()
         .map(|id| {
-            let fragment = if ids_are_unique && u32::try_from(*id).is_ok() {
-                dataset.find_fragment(*id)
-            } else {
-                fragments.iter().find(|f| f.id == *id)
-            };
-            fragment.cloned().ok_or_else(|| {
-                Error::invalid_input_source(format!("Fragment {} not found in dataset", id).into())
-            })
+            fragments
+                .iter()
+                .find(|f| f.id == *id)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::invalid_input_source(
+                        format!("Fragment {} not found in dataset", id).into(),
+                    )
+                })
         })
         .collect()
 }
@@ -1740,13 +1757,12 @@ mod tests {
             })
             .collect();
         let mut dataset = (*make_test_dataset().await).clone();
-        dataset.table_state.fragment_bitmap = Arc::new(
-            fragments
-                .iter()
-                .map(|fragment| fragment.id as u32)
-                .collect(),
-        );
-        Arc::make_mut(&mut dataset.manifest).fragments = Arc::new(fragments);
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.fragments = Arc::new(fragments);
+        let location = dataset.manifest_location().clone();
+        dataset
+            .table_state
+            .set_manifest(&mut dataset.manifest, Arc::new(manifest), location);
         dataset
     }
 
@@ -1763,7 +1779,9 @@ mod tests {
         let dataset = make_test_dataset_with_stored_ids(stored_ids).await;
         let requested_ids = [8, 2, 5, 0, 2, 1];
 
-        let resolved = fragments_from_proto(&requested_ids, &dataset).unwrap();
+        let resolved = fragments_from_proto(&requested_ids, &dataset)
+            .await
+            .unwrap();
 
         let first_stored = requested_ids
             .iter()
@@ -1784,7 +1802,7 @@ mod tests {
     async fn fragments_from_proto_preserves_wide_fragment_ids() {
         let id = u64::from(u32::MAX) + 1;
         let dataset = make_test_dataset_with_stored_ids(&[id]).await;
-        let resolved = fragments_from_proto(&[id], &dataset).unwrap();
+        let resolved = fragments_from_proto(&[id], &dataset).await.unwrap();
         assert_eq!(resolved, dataset.manifest.fragments.as_ref().clone());
     }
 
@@ -1795,7 +1813,7 @@ mod tests {
     async fn fragments_from_proto_rejects_missing_id(#[case] stored_ids: &[u64]) {
         let dataset = make_test_dataset_with_stored_ids(stored_ids).await;
 
-        let err = fragments_from_proto(&[1, 3], &dataset).unwrap_err();
+        let err = fragments_from_proto(&[1, 3], &dataset).await.unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
 
         assert!(

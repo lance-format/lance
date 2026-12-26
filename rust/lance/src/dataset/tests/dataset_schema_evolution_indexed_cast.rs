@@ -189,7 +189,7 @@ async fn insert_cached_index(
         fields: fields.iter().map(|path| field_id(path)).collect(),
         covering_fields: covering_fields.iter().map(|path| field_id(path)).collect(),
         dataset_version: dataset.manifest.version,
-        fragment_bitmap: Some(dataset.table_state.fragment_bitmap.as_ref().clone()),
+        fragment_bitmap: Some(dataset.fragment_bitmap().as_ref().clone()),
         index_details: None,
         index_version: 0,
         created_at: None,

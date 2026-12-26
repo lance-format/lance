@@ -13,6 +13,7 @@
  */
 package org.lance;
 
+import org.lance.fragment.DataFile;
 import org.lance.index.Index;
 import org.lance.index.IndexFile;
 import org.lance.index.IndexOptions;
@@ -28,14 +29,19 @@ import org.lance.operation.DataOverlay;
 import org.lance.operation.DataReplacement;
 import org.lance.operation.Delete;
 import org.lance.operation.KeyExistenceFilter;
+import org.lance.operation.Merge;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
+import org.lance.operation.Project;
 import org.lance.operation.ReserveFragments;
 import org.lance.operation.Restore;
 import org.lance.operation.Rewrite;
 import org.lance.operation.RewrittenIndex;
+import org.lance.operation.SchemaOperation;
 import org.lance.operation.Update;
 import org.lance.operation.UpdateBases;
+import org.lance.operation.UpdateConfig;
+import org.lance.operation.UpdateMap;
 import org.lance.operation.UpdateMemWalState;
 
 import org.apache.arrow.memory.RootAllocator;
@@ -44,6 +50,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.beans.Introspector;
@@ -51,15 +58,20 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -1318,6 +1330,193 @@ public class TransactionTest {
               operation.rewrittenIndices().get(0).getNewIndexFiles().orElseThrow().get(0);
           assertEquals("index.idx", readFile.getPath());
           assertEquals(123, readFile.getSizeBytes());
+        }
+      }
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"Overwrite", "Merge", "Project"})
+  public void testReuseSchemaOperationAcrossCommits(String opName, @TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("reuse_" + opName).toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      Schema schema = testDataset.getSchema();
+      try (Dataset ignored = testDataset.createEmptyDataset()) {}
+      try (Dataset initial = testDataset.write(1, 5)) {
+        SchemaOperation op;
+        if ("Overwrite".equals(opName)) {
+          op =
+              Overwrite.builder()
+                  .fragments(Collections.singletonList(testDataset.createNewFragment(5)))
+                  .schema(schema)
+                  .build();
+        } else if ("Merge".equals(opName)) {
+          op =
+              Merge.builder()
+                  .fragments(Collections.singletonList(initial.getFragments().get(0).metadata()))
+                  .schema(schema)
+                  .build();
+        } else {
+          Schema reversed =
+              new Schema(Arrays.asList(schema.getFields().get(1), schema.getFields().get(0)));
+          op = Project.builder().schema(reversed).build();
+        }
+
+        // firstTx stays open, as when a caller retries before cleaning up.
+        Transaction firstTx =
+            new Transaction.Builder().readVersion(initial.version()).operation(op).build();
+        try (Dataset v3 = new CommitBuilder(initial).execute(firstTx);
+            Transaction secondTx =
+                new Transaction.Builder().readVersion(v3.version()).operation(op).build();
+            Dataset v4 = new CommitBuilder(v3).execute(secondTx)) {
+          assertEquals(3, v3.version());
+          assertEquals(4, v4.version());
+          assertEquals(5, v4.countRows());
+          assertEquals(op.schema(), v4.getSchema());
+        }
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
+  @Test
+  public void testFailedSchemaOperationCommitAndRetry(@TempDir Path tempDir) {
+    String datasetPath = tempDir.resolve("failed_schema_operation_retry").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      Schema schema = testDataset.getSchema();
+      try (Dataset v1 = testDataset.createEmptyDataset()) {
+        try (Transaction advanceTx =
+                new Transaction.Builder()
+                    .readVersion(v1.version())
+                    .operation(
+                        Overwrite.builder()
+                            .fragments(Collections.singletonList(testDataset.createNewFragment(5)))
+                            .schema(schema)
+                            .build())
+                    .build();
+            Dataset v2 = new CommitBuilder(v1).execute(advanceTx)) {
+          assertEquals(2, v2.version());
+        }
+
+        Overwrite overwrite =
+            Overwrite.builder()
+                .fragments(Collections.singletonList(testDataset.createNewFragment(10)))
+                .schema(schema)
+                .build();
+
+        // Fail before native takes the schema, which the caller has already exported.
+        overwrite.exportSchema(allocator);
+        try (Transaction invalidTx =
+            new Transaction.Builder().readVersion(v1.version()).operation(overwrite).build()) {
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  new CommitBuilder(v1).storageFormat("invalid_format").execute(invalidTx).close());
+        }
+
+        // Fail after native takes the schema (stale readVersion), close tx, then retry on latest.
+        try (Transaction staleTx =
+            new Transaction.Builder().readVersion(v1.version()).operation(overwrite).build()) {
+          RuntimeException conflict =
+              assertThrows(
+                  RuntimeException.class, () -> new CommitBuilder(v1).execute(staleTx).close());
+          assertTrue(
+              conflict.getMessage().contains("Retryable commit conflict"), conflict.getMessage());
+        }
+
+        v1.checkoutLatest();
+        try (Transaction retryTx =
+                new Transaction.Builder().readVersion(v1.version()).operation(overwrite).build();
+            Dataset committed = new CommitBuilder(v1).execute(retryTx)) {
+          assertEquals(3, committed.version());
+          assertEquals(10, committed.countRows());
+          assertEquals(schema, committed.getSchema());
+        }
+      }
+      assertEquals(0, allocator.getAllocatedMemory());
+    }
+  }
+
+  private static Stream<Function<Boolean, Operation>> operationEqualityCases() {
+    UUID u1 = UUID.fromString("00000000-0000-0000-0000-000000000001");
+    Supplier<DataFile> df = () -> new DataFile("a", new int[] {0}, new int[] {0}, 2, 1, 64L, null);
+    Function<Boolean, List<FragmentMetadata>> fl =
+        d -> List.of(new FragmentMetadata(d ? 1 : 0, List.of(df.get()), 5L, null, null));
+    Supplier<Schema> sc = () -> new Schema(List.of(), Map.of("k", "v"));
+    Function<Boolean, List<BasePath>> bp =
+        d -> List.of(new BasePath(d ? 2 : 1, Optional.of("b"), "/b", false));
+    Supplier<List<CompactedSsTable>> sst = () -> List.of(new CompactedSsTable(u1.toString(), 3));
+    Supplier<Index> idx = () -> Index.builder().uuid(u1).fields(List.of(0)).name("i").build();
+    Supplier<DataOverlay.DataOverlayGroup> og =
+        () -> new DataOverlay.DataOverlayGroup(0, List.of());
+    Function<Boolean, UpdateMap> um =
+        d -> UpdateMap.builder().updates(Collections.singletonMap("k", null)).replace(d).build();
+    Function<Boolean, Map<Long, byte[]>> off = d -> Collections.singletonMap(d ? 2L : 1L, null);
+    return Stream.of(
+        d -> Append.builder().fragments(fl.apply(d)).build(),
+        d -> Clone.builder().shallow(!d).refVersion(1).refPath("/p").build(),
+        d -> CreateIndex.builder().withNewIndices(d ? List.of() : List.of(idx.get())).build(),
+        d -> DataOverlay.builder().groups(d ? List.of() : List.of(og.get())).build(),
+        d -> DataReplacement.builder().replacements(List.of()).dataChange(!d).build(),
+        d -> Delete.builder().updatedFragments(fl.apply(false)).predicate(d ? "b" : "a").build(),
+        d -> Merge.builder().fragments(fl.apply(d)).schema(sc.get()).build(),
+        d -> Overwrite.builder().schema(sc.get()).initialBases(bp.apply(d)).build(),
+        d -> Project.builder().schema(sc.get()).preservesNullability(!d).build(),
+        d -> ReserveFragments.builder().numFragments(d ? 4 : 3).build(),
+        d -> Restore.builder().version(d ? 3 : 2).build(),
+        d -> Rewrite.builder().fragReuseIndex(d ? null : idx.get()).build(),
+        d -> Update.builder().fieldsModified(new long[] {d ? 2 : 1}).build(),
+        d -> Update.builder().updatedFragmentOffsets(off.apply(d)).build(),
+        d -> UpdateBases.builder().newBases(bp.apply(d)).build(),
+        d -> UpdateConfig.builder().configUpdates(um.apply(d)).build(),
+        d -> UpdateMemWalState.builder().compactedSstables(sst.get()).dirId(d ? "b" : "a").build());
+  }
+
+  private static void assertEqHash(Object a, Object b, Object diff) {
+    assertEquals(a, b);
+    assertEquals(a.hashCode(), b.hashCode());
+    assertTrue(new HashSet<>(List.of(a)).contains(b));
+    assertNotEquals(a, diff);
+  }
+
+  @ParameterizedTest
+  @MethodSource("operationEqualityCases")
+  public void testOperationEqualsAndHashCode(Function<Boolean, Operation> build) {
+    Operation a = build.apply(false), b = build.apply(false), diff = build.apply(true);
+    assertEqHash(a, b, diff);
+    Function<Operation, Transaction> tx =
+        o -> new Transaction.Builder().uuid("u").operation(o).build();
+    assertEqHash(tx.apply(a), tx.apply(b), tx.apply(diff));
+  }
+
+  @Test
+  public void testReadTransactionEqualsAndHashCode(@TempDir Path tempDir) {
+    String path = tempDir.resolve("read_tx_eq").toString();
+    var bases = List.of(new BasePath(0, Optional.of("b"), tempDir.resolve("b").toString(), false));
+    try (RootAllocator alloc = new RootAllocator(Long.MAX_VALUE)) {
+      var td = new TestUtils.SimpleTestDataset(alloc, path);
+      var cfg = new HashMap<>(Map.of("k1", "v1"));
+      cfg.put("k2", null);
+      var um = UpdateMap.builder().updates(cfg).build();
+      var s = td.getSchema();
+      var ov = Overwrite.builder().fragments(List.of()).schema(s).initialBases(bases).build();
+      var uc = UpdateConfig.builder().configUpdates(um).fieldMetadataUpdates(Map.of(0, um)).build();
+      var ap = Append.builder().fragments(List.of(td.createNewFragment(2))).build();
+      try (var tOv = new Transaction(0, ov);
+          Dataset v1 = new CommitBuilder(path, alloc).execute(tOv);
+          var tUc = new Transaction(1, uc);
+          Dataset v2 = new CommitBuilder(v1).execute(tUc);
+          var tAp = new Transaction(2, ap);
+          Dataset v3 = new CommitBuilder(v2).execute(tAp)) {
+        for (Dataset ds : List.of(v1, v2, v3)) {
+          try (var t1 = ds.readTransaction().orElseThrow();
+              var t2 = ds.readTransaction().orElseThrow()) {
+            assertEqHash(t1, t2, null);
+          }
         }
       }
     }

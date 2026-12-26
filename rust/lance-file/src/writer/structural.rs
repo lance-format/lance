@@ -10,8 +10,11 @@ use std::{
     },
 };
 
-use arrow_array::{Array, ArrayRef, FixedSizeListArray, RecordBatch, StructArray, make_array};
-use arrow_buffer::{BooleanBuffer, NullBuffer};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, OffsetSizeTrait,
+    RecordBatch, StructArray, make_array,
+};
+use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, NullBuffer};
 use bytes::{Buf, Bytes, BytesMut};
 use futures::{
     FutureExt, Stream, StreamExt,
@@ -20,7 +23,10 @@ use futures::{
 use lance_core::{
     Error, Result,
     datatypes::{Field, Schema},
-    utils::{bit::pad_bytes, tokio::get_num_compute_intensive_cpus},
+    utils::{
+        bit::pad_bytes,
+        tokio::{cpu_work_owner, get_num_compute_intensive_cpus, with_cpu_work_owner},
+    },
 };
 use lance_encoding::{
     decoder::PageEncoding,
@@ -32,8 +38,12 @@ use lance_encoding::{
     repdef::RepDefBuilder,
 };
 use lance_io::storage::Path;
-use lance_io::{storage::Storage, traits::Writer as ObjectWriter};
-use log::{debug, warn};
+use lance_io::{
+    spill::{SpillResources, SpillStore},
+    storage::Storage,
+    traits::Writer as ObjectWriter,
+};
+use log::debug;
 use prost::Message;
 use prost_types::Any;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -42,10 +52,12 @@ use tracing::instrument;
 use crate::{
     datatypes::FieldsWithMeta,
     format::{pb, pbfile},
-    writer::{
-        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriterOptions,
-        PAGE_BUFFER_ALIGNMENT,
-    },
+    writer::{ExpectedTypes, FileWriterOptions, PAGE_BUFFER_ALIGNMENT, read_env_max_page_bytes},
+};
+
+use super::{
+    page_metadata::{MetadataSpill, ResourceMetadata, resident_page_bytes},
+    resources::DEFERRED_BATCH_RESERVATION,
 };
 
 mod page_buffer_tail;
@@ -53,10 +65,6 @@ mod page_buffer_tail;
 use page_buffer_tail::{DEFERRED_BUFFER_OFFSET, PageBufferTail};
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
-
-// V2.1+ splits large pages on read instead of write. This write-time limit is
-// retained as a best-effort memory bound and is not a grammar decision.
-const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
 // Pages encoded ahead of the writer, about 512 MiB at the default page size. Large
 // pages also split their compression across the CPU pool, so more slots add memory
@@ -339,6 +347,7 @@ pub struct StructuralFileSink {
     active_gbo_stream: Option<ActiveGboStream>,
     page_spill: Option<PageSpillState>,
     page_buffer_tail: Option<PageBufferTail>,
+    resource_metadata: Option<ResourceMetadata>,
 }
 
 impl StructuralFileSink {
@@ -353,7 +362,33 @@ impl StructuralFileSink {
             active_gbo_stream: None,
             page_spill: None,
             page_buffer_tail: None,
+            resource_metadata: None,
         }
+    }
+
+    pub fn set_resources(
+        &mut self,
+        resources: Arc<dyn SpillResources>,
+        scratch: Option<Arc<dyn SpillStore>>,
+    ) {
+        self.page_buffer_tail = None;
+        self.resource_metadata = Some(ResourceMetadata {
+            resources,
+            leases: Vec::new(),
+            spill: scratch.map(MetadataSpill::new),
+        });
+    }
+
+    pub fn has_resources(&self) -> bool {
+        self.resource_metadata.is_some()
+    }
+
+    fn reserve_global_buffer_entry(&mut self) -> Result<()> {
+        if let Some(metadata) = &mut self.resource_metadata {
+            // Placement, Vec capacity growth and both final offset tables.
+            metadata.retain("global buffer metadata", 256)?;
+        }
+        Ok(())
     }
 
     pub fn check_no_active_gbo_stream(&self) -> Result<()> {
@@ -420,6 +455,13 @@ impl StructuralFileSink {
     pub fn initialize_columns(&mut self, num_columns: u32) {
         self.num_columns = num_columns;
         self.column_metadata = vec![initial_column_metadata(); num_columns as usize];
+        if let Some(spill) = self
+            .resource_metadata
+            .as_mut()
+            .and_then(|m| m.spill.as_mut())
+        {
+            spill.initialize(num_columns as usize);
+        }
     }
 
     pub fn initialize_with_external_metadata(
@@ -536,6 +578,19 @@ impl StructuralFileSink {
             priority: encoded_page.row_number,
         };
         let column_index = encoded_page.column_idx as usize;
+        if let Some(metadata) = &mut self.resource_metadata {
+            if let Some(spill) = &mut metadata.spill {
+                return spill
+                    .append(
+                        column_index,
+                        &page,
+                        &metadata.resources,
+                        &mut metadata.leases,
+                    )
+                    .await;
+            }
+            metadata.retain("resident page metadata", resident_page_bytes(&page)?)?;
+        }
         if matches!(&self.page_spill, Some(PageSpillState::Pending(..))) {
             let Some(PageSpillState::Pending(store, path)) = self.page_spill.take() else {
                 unreachable!()
@@ -608,6 +663,7 @@ impl StructuralFileSink {
 
     pub async fn add_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         let position = self.align_to_64().await?;
         let len = buffer.len() as u64;
         self.write_aligned_buffer(&buffer).await?;
@@ -619,6 +675,7 @@ impl StructuralFileSink {
     pub fn add_tail_global_buffer(&mut self, buffer: Bytes) -> Result<u32> {
         self.check_not_poisoned()?;
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         self.global_buffers
             .push(GlobalBufferPlacement::TailPending(buffer));
         Ok(self.global_buffers.len() as u32)
@@ -627,6 +684,7 @@ impl StructuralFileSink {
     pub async fn begin_global_buffer_stream(&mut self) -> Result<u64> {
         self.check_not_poisoned()?;
         self.check_no_active_gbo_stream()?;
+        self.reserve_global_buffer_entry()?;
         let start = self.align_to_64().await?;
         self.active_gbo_stream = Some(ActiveGboStream { start, len: 0 });
         Ok(start)
@@ -722,6 +780,9 @@ impl StructuralFileSink {
     }
 
     pub async fn write_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        if self.has_resources() {
+            return self.write_charged_column_metadatas().await;
+        }
         const METADATA_FLUSH_THRESHOLD: usize = 256 * 1024;
         let guard = self.arm_poison_guard()?;
         let metadatas = std::mem::take(&mut self.column_metadata);
@@ -772,6 +833,35 @@ impl StructuralFileSink {
         Ok(metadata_positions)
     }
 
+    async fn write_charged_column_metadatas(&mut self) -> Result<Vec<(u64, u64)>> {
+        let guard = self.arm_poison_guard()?;
+        let mut position = self.current_position().await?;
+        let pages = match self
+            .resource_metadata
+            .as_mut()
+            .and_then(|metadata| metadata.spill.as_mut())
+        {
+            Some(spill) => spill.seal().await?,
+            None => None,
+        };
+        let columns = std::mem::take(&mut self.column_metadata);
+        let mut offsets = Vec::with_capacity(columns.len());
+        for (index, column) in columns.into_iter().enumerate() {
+            let header = column.encode_to_vec();
+            self.writer.write_all(&header).await?;
+            let mut len = header.len() as u64;
+            drop(header);
+            if let Some(pages) = &pages {
+                len += pages.copy_column(index, self.writer.as_mut()).await?;
+            }
+            offsets.push((position, len));
+            position += len;
+        }
+        self.position = Some(position);
+        guard.disarm();
+        Ok(offsets)
+    }
+
     pub async fn write_offset_table(&mut self, offsets: &[(u64, u64)]) -> Result<u64> {
         let start = self.current_position().await?;
         if offsets.is_empty() {
@@ -815,19 +905,7 @@ fn field_has_non_nullable(field: &Field) -> bool {
 
 fn default_max_page_bytes() -> u64 {
     static MAX_PAGE: OnceLock<u64> = OnceLock::new();
-    *MAX_PAGE.get_or_init(|| {
-        std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
-            .map(|value| {
-                value.parse::<u64>().unwrap_or_else(|error| {
-                    warn!(
-                        "Failed to parse {}: {}, using default",
-                        ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, error
-                    );
-                    MAX_PAGE_BYTES as u64
-                })
-            })
-            .unwrap_or(MAX_PAGE_BYTES as u64)
-    })
+    *MAX_PAGE.get_or_init(read_env_max_page_bytes)
 }
 
 /// Runs field encoders and row accounting without selecting a file grammar.
@@ -927,14 +1005,14 @@ impl EncodingPipeline {
     /// `reachable` marks the slots a valid parent can actually see, or `None`
     /// at the top level where every slot is reachable.
     ///
-    /// A null struct or fixed-size-list slot leaves its children undefined, so
-    /// a child null there
-    /// says nothing about whether the child is nullable. Arrow draws the line
+    /// A null struct, fixed-size-list, variable-size-list, or map slot leaves
+    /// its children undefined, and slicing a variable-size list or map leaves
+    /// unreferenced entries in the backing child array. Arrow draws the line
     /// the same way -- `StructArray::try_new` rejects only nulls in a
     /// non-nullable child that the parent's null mask does not cover -- and a
     /// reader is free to hand back nulls under a null parent for a column this
-    /// writer produced with values there. Judging those would make a column
-    /// unwritable after a round trip.
+    /// writer produced with values there. Judging unreachable children would
+    /// make a column unwritable after slicing or a round trip.
     ///
     /// Nulls are read through `logical_nulls`, which is what Arrow validates
     /// against. A dictionary key pointing at a null value is a null the
@@ -972,8 +1050,33 @@ impl EncodingPipeline {
                 child_nulls.as_ref().map(NullBuffer::inner),
             );
         }
-        // Variable-size list children are addressed through offsets, so the
-        // parent's validity does not map directly onto their slots.
+        if let Some(parent) = array.as_any().downcast_ref::<ListArray>() {
+            return Self::verify_offset_list_nullability(
+                parent.offsets(),
+                parent.values().as_ref(),
+                &field.children[0],
+                nulls.as_ref(),
+                reachable,
+            );
+        }
+        if let Some(parent) = array.as_any().downcast_ref::<LargeListArray>() {
+            return Self::verify_offset_list_nullability(
+                parent.offsets(),
+                parent.values().as_ref(),
+                &field.children[0],
+                nulls.as_ref(),
+                reachable,
+            );
+        }
+        if let Some(parent) = array.as_any().downcast_ref::<MapArray>() {
+            return Self::verify_offset_list_nullability(
+                parent.offsets(),
+                parent.entries(),
+                &field.children[0],
+                nulls.as_ref(),
+                reachable,
+            );
+        }
         let Some(parent) = array.as_any().downcast_ref::<StructArray>() else {
             for (child_field, child_array) in
                 field.children.iter().zip(array.to_data().child_data())
@@ -1004,6 +1107,51 @@ impl EncodingPipeline {
             )?;
         }
         Ok(())
+    }
+
+    fn verify_offset_list_nullability<O: OffsetSizeTrait>(
+        offsets: &[O],
+        values: &dyn Array,
+        child_field: &Field,
+        nulls: Option<&NullBuffer>,
+        reachable: Option<&BooleanBuffer>,
+    ) -> Result<()> {
+        if offsets.len() <= 1 {
+            return Ok(());
+        }
+        let start = offsets[0].as_usize();
+        let end = offsets[offsets.len() - 1].as_usize();
+        if start == end {
+            return Ok(());
+        }
+        let trimmed = values.slice(start, end - start);
+        if nulls.is_none_or(|n| n.null_count() == 0) && reachable.is_none() {
+            return Self::verify_field_nullability_where_reachable(
+                trimmed.as_ref(),
+                child_field,
+                None,
+            );
+        }
+        let mut child_reachable = BooleanBufferBuilder::new(end - start);
+        let mut any_reachable = false;
+        for (i, window) in offsets.windows(2).enumerate() {
+            let slot_len = window[1].as_usize() - window[0].as_usize();
+            if slot_len > 0 {
+                let slot_valid =
+                    nulls.is_none_or(|n| n.is_valid(i)) && reachable.is_none_or(|r| r.value(i));
+                any_reachable |= slot_valid;
+                child_reachable.append_n(slot_len, slot_valid);
+            }
+        }
+        if !any_reachable {
+            return Ok(());
+        }
+        let child_reachable = child_reachable.finish();
+        Self::verify_field_nullability_where_reachable(
+            trimmed.as_ref(),
+            child_field,
+            Some(&child_reachable),
+        )
     }
 
     /// Resolve each schema field's array from `batch` using the column indices
@@ -1150,6 +1298,11 @@ impl EncodingPipeline {
             .check_and_resolve_batch(batch)?;
         let num_rows = batch.num_rows() as u64;
         if num_rows == 0 {
+            if sink.has_resources()
+                && let Some(expected_types) = &mut self.expected_types
+            {
+                expected_types.clear_batch();
+            }
             return Ok(None);
         }
         if num_rows > u32::MAX as u64 {
@@ -1164,6 +1317,12 @@ impl EncodingPipeline {
         // exactly what the encoder writes.
         let field_arrays = Self::field_arrays_from_indices(schema, batch, resolved_indices)?;
         self.verify_nullability(&field_arrays)?;
+        if sink.has_resources() {
+            if let Some(expected_types) = &mut self.expected_types {
+                expected_types.clear_batch();
+            }
+            self.prepare_for_flush();
+        }
 
         if flush_tail_before_write {
             sink.flush_page_buffer_tail().await?;
@@ -1186,11 +1345,26 @@ impl EncodingPipeline {
             sink.write_aligned_buffer(&external_buffer).await?;
         }
         let encoded_pages = if eager {
-            encoding_tasks
+            let owner = cpu_work_owner();
+            let tasks = encoding_tasks
                 .into_iter()
                 .flatten()
-                .map(spawn_eagerly)
-                .collect::<FuturesOrdered<_>>()
+                .map(|task| {
+                    let task = match &owner {
+                        Some(owner) => with_cpu_work_owner(owner.clone(), task).boxed(),
+                        None => task,
+                    };
+                    spawn_eagerly(task)
+                })
+                .collect::<FuturesOrdered<_>>();
+            // Keep the reservation with queued output after encoding. The
+            // invocation waits only for active work and can return before the
+            // caller drains or drops the writer.
+            let workspace = DEFERRED_BATCH_RESERVATION.try_with(Arc::clone).ok();
+            tasks
+                .inspect(move |_| {
+                    let _workspace = &workspace;
+                })
                 .boxed()
         } else {
             encode_in_order(encoding_tasks)
@@ -1731,6 +1905,286 @@ mod tests {
                     .contains("field `item` contained null values")
             );
         }
+    }
+
+    #[test]
+    fn list_and_large_list_child_nulls_follow_slice_and_reachability() {
+        use arrow_array::{Int32Array, LargeListArray, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        let nullable_item = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        let non_null_item = Arc::new(ArrowField::new("item", DataType::Int32, false));
+
+        // 1. Sliced ListArray: row 0 is [1, 2], row 1 (outside slice) is [None].
+        let list = ListArray::new(
+            nullable_item.clone(),
+            OffsetBuffer::new(vec![0i32, 2, 3].into()),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None])),
+            None,
+        );
+        let list_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "xs",
+            DataType::List(non_null_item.clone()),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&list.slice(0, 1), &list_schema.fields[0])
+            .unwrap();
+        // Empty slice of a list whose backing values contain nulls is valid.
+        EncodingPipeline::verify_field_nullability(&list.slice(0, 0), &list_schema.fields[0])
+            .unwrap();
+        // Slicing onto the row containing None must still fail.
+        let err =
+            EncodingPipeline::verify_field_nullability(&list.slice(1, 1), &list_schema.fields[0])
+                .unwrap_err();
+        assert!(err.to_string().contains("`item`"), "{err}");
+
+        // 2. NULL list slot masking underlying [None] element; valid slot is [1, 2].
+        let list_with_null_slot = ListArray::new(
+            nullable_item.clone(),
+            OffsetBuffer::new(vec![0i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        EncodingPipeline::verify_field_nullability(&list_with_null_slot, &list_schema.fields[0])
+            .unwrap();
+        // Visible null in the non-null slot must still be rejected.
+        let list_with_visible_null = ListArray::new(
+            nullable_item.clone(),
+            OffsetBuffer::new(vec![0i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), None])),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let err = EncodingPipeline::verify_field_nullability(
+            &list_with_visible_null,
+            &list_schema.fields[0],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`item`"), "{err}");
+
+        // 3. NULL parent struct masking a non-null list slot containing [None].
+        let struct_with_list = StructArray::new(
+            Fields::from(vec![ArrowField::new(
+                "xs",
+                DataType::List(nullable_item.clone()),
+                true,
+            )]),
+            vec![Arc::new(ListArray::new(
+                nullable_item.clone(),
+                OffsetBuffer::new(vec![0i32, 1, 3].into()),
+                Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+                None,
+            ))],
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let struct_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "s",
+            DataType::Struct(Fields::from(vec![ArrowField::new(
+                "xs",
+                DataType::List(non_null_item.clone()),
+                true,
+            )])),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&struct_with_list, &struct_schema.fields[0])
+            .unwrap();
+
+        // 4. LargeListArray: sliced and NULL-masked cases.
+        let large_list = LargeListArray::new(
+            nullable_item,
+            OffsetBuffer::new(vec![0i64, 1, 3, 4].into()),
+            Arc::new(Int32Array::from(vec![None, Some(10), Some(20), None])),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let large_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "xs",
+            DataType::LargeList(non_null_item),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(
+            &large_list.slice(0, 2),
+            &large_schema.fields[0],
+        )
+        .unwrap();
+        let err = EncodingPipeline::verify_field_nullability(
+            &large_list.slice(1, 2),
+            &large_schema.fields[0],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`item`"), "{err}");
+    }
+
+    #[test]
+    fn map_and_nested_list_child_nulls_follow_slice_and_reachability() {
+        use arrow_array::{Int32Array, ListArray, MapArray, StringArray};
+        use arrow_buffer::OffsetBuffer;
+
+        // 1. MapArray: row 0 is NULL map masking a null value; row 1 is {"a": 1};
+        //    row 2 (outside slice) has a null value.
+        let entry_fields_nullable = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", DataType::Int32, true),
+        ]);
+        let entries = StructArray::new(
+            entry_fields_nullable.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["k0", "a", "k2"])) as ArrayRef,
+                Arc::new(Int32Array::from(vec![None, Some(1), None])) as ArrayRef,
+            ],
+            None,
+        );
+        let map = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                DataType::Struct(entry_fields_nullable),
+                false,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2, 3].into()),
+            entries,
+            Some(NullBuffer::from(vec![false, true, true])),
+            false,
+        );
+        let map_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "m",
+            DataType::Map(
+                Arc::new(ArrowField::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        ArrowField::new("key", DataType::Utf8, false),
+                        ArrowField::new("value", DataType::Int32, false),
+                    ])),
+                    false,
+                )),
+                false,
+            ),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&map.slice(0, 2), &map_schema.fields[0])
+            .unwrap();
+        let err =
+            EncodingPipeline::verify_field_nullability(&map.slice(1, 2), &map_schema.fields[0])
+                .unwrap_err();
+        assert!(err.to_string().contains("`value`"), "{err}");
+
+        // 2. Nested List<List<Int32 NOT NULL>> where outer row 0 is NULL masking an
+        //    inner list [None], and outer row 1 is [[1, 2]].
+        let inner_nullable = Arc::new(ArrowField::new("item", DataType::Int32, true));
+        let inner = ListArray::new(
+            inner_nullable.clone(),
+            OffsetBuffer::new(vec![0i32, 1, 3].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), Some(2)])),
+            None,
+        );
+        let outer = ListArray::new(
+            Arc::new(ArrowField::new(
+                "item",
+                DataType::List(inner_nullable),
+                true,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2].into()),
+            Arc::new(inner),
+            Some(NullBuffer::from(vec![false, true])),
+        );
+        let nested_schema = Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+            "nested",
+            DataType::List(Arc::new(ArrowField::new(
+                "item",
+                DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, false))),
+                false,
+            ))),
+            true,
+        )]))
+        .unwrap();
+        EncodingPipeline::verify_field_nullability(&outer, &nested_schema.fields[0]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_2_writer_accepts_sliced_and_null_masked_non_null_lists_and_maps() {
+        use arrow_array::{Array, Int32Array, ListArray, MapArray, RecordBatch, StringArray};
+        use arrow_buffer::OffsetBuffer;
+        use lance_io::storage::{Path, Storage};
+
+        let storage = Storage::memory();
+        let target_arrow = ArrowSchema::new(vec![
+            ArrowField::new(
+                "xs",
+                DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, false))),
+                true,
+            ),
+            ArrowField::new(
+                "m",
+                DataType::Map(
+                    Arc::new(ArrowField::new(
+                        "entries",
+                        DataType::Struct(Fields::from(vec![
+                            ArrowField::new("key", DataType::Utf8, false),
+                            ArrowField::new("value", DataType::Int32, false),
+                        ])),
+                        false,
+                    )),
+                    false,
+                ),
+                true,
+            ),
+        ]);
+        let lance_schema = Schema::try_from(&target_arrow).unwrap();
+
+        let list = ListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, true)),
+            OffsetBuffer::new(vec![0i32, 1, 3, 4].into()),
+            Arc::new(Int32Array::from(vec![None, Some(1), Some(2), None])),
+            Some(NullBuffer::from(vec![false, true, true])),
+        );
+        let entry_fields = Fields::from(vec![
+            ArrowField::new("key", DataType::Utf8, false),
+            ArrowField::new("value", DataType::Int32, true),
+        ]);
+        let map = MapArray::new(
+            Arc::new(ArrowField::new(
+                "entries",
+                DataType::Struct(entry_fields.clone()),
+                false,
+            )),
+            OffsetBuffer::new(vec![0i32, 1, 2, 3].into()),
+            StructArray::new(
+                entry_fields,
+                vec![
+                    Arc::new(StringArray::from(vec!["k0", "k1", "k2"])) as ArrayRef,
+                    Arc::new(Int32Array::from(vec![None, Some(42), None])) as ArrayRef,
+                ],
+                None,
+            ),
+            Some(NullBuffer::from(vec![false, true, true])),
+            false,
+        );
+        let full_batch = RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![
+                ArrowField::new("xs", list.data_type().clone(), true),
+                ArrowField::new("m", map.data_type().clone(), true),
+            ])),
+            vec![Arc::new(list) as ArrayRef, Arc::new(map) as ArrayRef],
+        )
+        .unwrap();
+
+        // Slice to rows [0, 1]: row 0 has NULL list & NULL map masking underlying nulls;
+        // row 1 has valid [1, 2] & {"k1": 42}; row 2 (containing visible nulls) is outside the slice.
+        let valid_slice = full_batch.slice(0, 2);
+        let obj_writer = storage
+            .create(&Path::from("sliced_non_null_lists.lance"))
+            .await
+            .unwrap();
+        let mut writer = crate::versions::v2_2::Writer::try_new(
+            obj_writer,
+            lance_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&valid_slice).await.unwrap();
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(summary.num_rows, 2);
     }
 }
 

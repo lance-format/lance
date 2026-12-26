@@ -13,15 +13,15 @@
  */
 package org.lance.schema;
 
+import org.lance.Utils;
+
 import org.apache.arrow.c.ArrowArray;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.CDataDictionaryProvider;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.util.Preconditions;
-import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
-import org.apache.arrow.vector.util.VectorSchemaRootAppender;
 
 /** Called from native code to run a {@link BatchUdf} over Arrow C Data batches. */
 public final class BatchUdfBridge {
@@ -47,7 +47,7 @@ public final class BatchUdfBridge {
             "UDF returned %s rows for %s input rows",
             output.getRowCount(),
             input.getRowCount());
-        VectorSchemaRoot exportable = inAllocatorTree(output);
+        VectorSchemaRoot exportable = Utils.inAllocatorTree(output, allocator);
         try {
           Data.exportVectorSchemaRoot(
               allocator, exportable, null, ArrowArray.wrap(outArray), ArrowSchema.wrap(outSchema));
@@ -58,27 +58,5 @@ public final class BatchUdfBridge {
         }
       }
     }
-  }
-
-  /**
-   * Export retains buffers in this allocator, which fails for a UDF output built with an allocator
-   * from another root, so such output is copied.
-   *
-   * @return {@code output} itself, or a copy that the caller must close
-   */
-  private VectorSchemaRoot inAllocatorTree(VectorSchemaRoot output) {
-    for (FieldVector vector : output.getFieldVectors()) {
-      if (vector.getAllocator().getRoot() != allocator.getRoot()) {
-        VectorSchemaRoot copy = VectorSchemaRoot.create(output.getSchema(), allocator);
-        try {
-          VectorSchemaRootAppender.append(copy, output);
-        } catch (RuntimeException e) {
-          copy.close();
-          throw e;
-        }
-        return copy;
-      }
-    }
-    return output;
   }
 }

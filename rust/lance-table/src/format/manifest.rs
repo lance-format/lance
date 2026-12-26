@@ -137,6 +137,14 @@ impl Projectable for Manifest {
     fn schema(&self) -> &Schema {
         &self.schema
     }
+
+    fn supports_list_element_pruning(&self) -> bool {
+        // Overlays splice list values atomically. An automatically narrowed
+        // base list would not match the overlay's full element type.
+        self.fragments
+            .iter()
+            .all(|fragment| fragment.overlays.is_empty())
+    }
 }
 
 // We use the most significant bit to indicate that a transaction is detached
@@ -286,7 +294,12 @@ impl Manifest {
             tag: None,
             reader_feature_flags: previous.reader_feature_flags & STICKY_READER_FLAGS,
             writer_feature_flags: previous.writer_feature_flags & STICKY_WRITER_FLAGS,
-            max_fragment_id: previous.max_fragment_id,
+            // Legacy manifests written before 0.31.0 omit `max_fragment_id`
+            // when it is 0. Infer it from `previous` so deleting fragments
+            // cannot reset the high-water mark and reuse an already-allocated ID.
+            max_fragment_id: previous
+                .max_fragment_id()
+                .and_then(|id| u32::try_from(id).ok()),
             max_allocated_field_id: previous.max_allocated_field_id,
             transaction_file: None,
             transaction_section: None,
@@ -2744,5 +2757,27 @@ mod tests {
 
         manifest.reader_feature_flags = FLAG_FRAGMENT_TREE;
         assert!(manifest.uses_fragment_tree());
+    }
+
+    #[test]
+    fn new_from_previous_preserves_inferred_and_stored_max_fragment_id() {
+        for (prev_ids, stored_max, next_ids, expected) in [
+            (&[0u64][..], None, &[][..], Some(0)),
+            (&[0, 1, 2], None, &[0, 1], Some(2)),
+            (&[], None, &[], None),
+            (&[0, 1], Some(5), &[0], Some(5)),
+            (&[0, 1], Some(5), &[], Some(5)),
+        ] {
+            let mut prev =
+                manifest_with_fragments(prev_ids.iter().copied().map(Fragment::new).collect());
+            prev.max_fragment_id = stored_max;
+            let next = Manifest::new_from_previous(
+                &prev,
+                prev.schema.clone(),
+                Arc::new(next_ids.iter().copied().map(Fragment::new).collect()),
+            );
+            assert_eq!(next.max_fragment_id, expected);
+            assert_eq!(next.max_fragment_id(), expected.map(u64::from));
+        }
     }
 }

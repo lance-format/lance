@@ -294,7 +294,7 @@ impl BranchDatasetFixture {
         // Count files in a directory, filtering by optional extension(s).
         async fn count_dir(os: &Storage, dir: &Path, exts: Option<&[&str]>) -> Result<usize> {
             let mut count = 0usize;
-            let mut s = os.read_dir_all(dir, None);
+            let mut s = os.list(Some(dir));
             while let Some(meta) = s.try_next().await? {
                 match exts {
                     Some(exts) => {

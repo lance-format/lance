@@ -307,6 +307,22 @@ pub fn index_details_type_name(type_url: &str) -> Option<&str> {
     (!name.is_empty() && !name.starts_with('.')).then_some(name)
 }
 
+fn is_same_details_type(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    if let Some(kind) = IndexDetailsType::from_url(left) {
+        return IndexDetailsType::from_url(right) == Some(kind);
+    }
+    match (
+        index_details_type_name(left),
+        index_details_type_name(right),
+    ) {
+        (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
+        _ => false,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum RowIdDomain {
     StableIds,
@@ -510,6 +526,24 @@ impl IndexMetadata {
             })
     }
 
+    /// Whether a stable-row-ID reader must verify this ZoneMap (v0, legacy) or
+    /// BloomFilter (v0, current) segment's bitmap against its index file. Lance
+    /// releases before 11.0.0 could extend or rewrite `fragment_bitmap` on updates
+    /// and eager compactions without writing matching zones.
+    pub fn zone_coverage_requires_verification(&self) -> bool {
+        self.index_version == 0
+            && self
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| !bitmap.is_empty())
+            && self.index_details.as_ref().is_some_and(|details| {
+                matches!(
+                    IndexDetailsType::from_url(&details.type_url),
+                    Some(IndexDetailsType::ZoneMap | IndexDetailsType::BloomFilter)
+                )
+            })
+    }
+
     /// True when this index both stores row addresses ([`Self::results_are_row_addrs`])
     /// and its type actively supports being remapped in place onto a rewrite's new
     /// fragments, rather than just losing coverage of them until rebuilt.
@@ -626,6 +660,22 @@ impl IndexMetadata {
     /// ```
     pub fn declares_same_fields(&self, other: &Self) -> bool {
         self.keyed_fields() == other.keyed_fields() && self.covering_fields == other.covering_fields
+    }
+
+    /// Whether `other` holds the same type of index as `self`.
+    ///
+    /// Compare types with this and not by type URL. Some releases wrote the
+    /// details of one built-in type under another protobuf package: 0.36 wrote
+    /// `lance.index.pb.BTreeIndexDetails` where others write
+    /// `lance.table.BTreeIndexDetails`. An index can have segments of both.
+    ///
+    /// Segments without details only match each other.
+    pub fn declares_same_type(&self, other: &Self) -> bool {
+        match (&self.index_details, &other.index_details) {
+            (Some(left), Some(right)) => is_same_details_type(&left.type_url, &right.type_url),
+            (None, None) => true,
+            _ => false,
+        }
     }
 
     /// Every field whose change can leave this index stale: [`Self::fields`],
@@ -1214,7 +1264,7 @@ pub async fn list_index_files_with_sizes(
     index_dir: &Path,
 ) -> Result<Vec<IndexFile>> {
     let mut files = Vec::new();
-    let mut stream = storage.read_dir_all(index_dir, None);
+    let mut stream = storage.list(Some(index_dir));
     while let Some(meta) = stream.next().await {
         let meta = meta?;
         // Get relative path by stripping the index_dir prefix
@@ -1766,6 +1816,59 @@ mod tests {
         assert_eq!(right.declares_same_fields(&left), same);
     }
 
+    #[rstest]
+    #[case::same(
+        Some("/lance.table.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::v036_scalar(
+        Some("/lance.index.pb.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::older_vector(
+        Some("/lance.table.VectorIndexDetails"),
+        Some("/lance.index.pb.VectorIndexDetails"),
+        true
+    )]
+    #[case::authority(
+        Some("type.googleapis.com/lance.table.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        true
+    )]
+    #[case::plugin(Some("/acme.MyIndexDetails"), Some("/acme.myindexdetails"), true)]
+    #[case::other_type(
+        Some("/lance.table.BTreeIndexDetails"),
+        Some("/lance.table.BitmapIndexDetails"),
+        false
+    )]
+    #[case::other_plugin_package(
+        Some("/acme.BTreeIndexDetails"),
+        Some("/lance.table.BTreeIndexDetails"),
+        false
+    )]
+    #[case::one_without_details(Some("/lance.table.BTreeIndexDetails"), None, false)]
+    #[case::both_without_details(None, None, true)]
+    fn test_declares_same_type(
+        #[case] left: Option<&str>,
+        #[case] right: Option<&str>,
+        #[case] same: bool,
+    ) {
+        let [left, right] = [left, right].map(|type_url| IndexMetadata {
+            index_details: type_url.map(|type_url| {
+                Arc::new(prost_types::Any {
+                    type_url: type_url.to_string(),
+                    value: vec![],
+                })
+            }),
+            ..index_metadata_with(vec![7], vec![])
+        });
+
+        assert_eq!(left.declares_same_type(&right), same);
+        assert_eq!(right.declares_same_type(&left), same);
+    }
+
     /// The dependency set is the same whether or not `fields` repeats the
     /// carried columns, and borrows `fields` when it does.
     #[rstest]
@@ -2027,6 +2130,32 @@ mod tests {
             address_domain != Some(false)
         );
         assert!(!metadata.supports_eager_remap());
+    }
+
+    #[rstest]
+    #[case::zonemap_v0_table("/lance.table.ZoneMapIndexDetails", 0, Some(vec![0]), true)]
+    #[case::zonemap_v0_pb("/lance.index.pb.ZoneMapIndexDetails", 0, Some(vec![0]), true)]
+    #[case::zonemap_v1("/lance.table.ZoneMapIndexDetails", 1, Some(vec![0]), false)]
+    #[case::zonemap_v0_empty("/lance.table.ZoneMapIndexDetails", 0, Some(vec![]), false)]
+    #[case::zonemap_v0_none("/lance.table.ZoneMapIndexDetails", 0, None, false)]
+    #[case::bloom_v0("/lance.index.pb.BloomFilterIndexDetails", 0, Some(vec![0]), true)]
+    #[case::bloom_v1("/lance.index.pb.BloomFilterIndexDetails", 1, Some(vec![0]), false)]
+    #[case::bloom_v0_empty("/lance.index.pb.BloomFilterIndexDetails", 0, Some(vec![]), false)]
+    #[case::btree_v0("/lance.table.BTreeIndexDetails", 0, Some(vec![0]), false)]
+    fn test_zone_coverage_requires_verification(
+        #[case] type_url: &str,
+        #[case] index_version: i32,
+        #[case] fragments: Option<Vec<u32>>,
+        #[case] expected: bool,
+    ) {
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.index_version = index_version;
+        metadata.fragment_bitmap = fragments.map(|frags| frags.into_iter().collect());
+        metadata.index_details = Some(Arc::new(prost_types::Any {
+            type_url: type_url.into(),
+            value: Vec::new(),
+        }));
+        assert_eq!(metadata.zone_coverage_requires_verification(), expected);
     }
 
     #[rstest]

@@ -646,7 +646,10 @@ async fn test_cmo_alignment_padding_and_truncated_cmo_rejection() {
     .unwrap();
     let expected_meta = orig_raw.read_file_metadata().await.unwrap();
     let expected_index = orig_raw.read_metadata_index().await.unwrap();
-    let orig_bytes = store.read_range(&orig_path, 0..orig_size).await.unwrap();
+    let orig_bytes = store
+        .read_range_raw(&orig_path, 0..orig_size)
+        .await
+        .unwrap();
     let orig_footer = orig_raw.footer;
     assert_eq!(orig_footer.num_columns, 2);
 
@@ -853,7 +856,7 @@ async fn test_zero_column_metadata_bridge_across_versions_and_padding() {
     let v22_path = Path::from("zero_col_v2_2.lance");
     let v22_size = store.size(&v22_path).await.unwrap();
     let mut padded_zero = store
-        .read_range(&v22_path, 0..v22_size)
+        .read_range_raw(&v22_path, 0..v22_size)
         .await
         .unwrap()
         .to_vec();

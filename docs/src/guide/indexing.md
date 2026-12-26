@@ -44,7 +44,7 @@ If you already computed IVF partition assignments and packed PQ codes outside La
 
 Each batch needs three columns by name: `_rowid` (`UInt64`, from a scan of the same dataset snapshot and vector column), `__ivf_part_id` (`UInt32`, in `[0, num_partitions)`), and `__pq_code` (`FixedSizeList<UInt8, pq_code_width>`, no nulls, row-major before Lance transposition). For 4-bit PQ, pack two codeword IDs per byte with the even sub-vector in the low nibble and the odd sub-vector in the high nibble. Skip deleted, null, and non-finite vectors, and repeat `_rowid` for each eligible child of a multivector row.
 
-Pin the same Lance version, dataset snapshot, column, metric, centroids, and codebook across encoding and finalization. `grouped_partitions=True` groups adjacent partition IDs inside temporary bucket files without changing the manifest or index format. Callers own deleting the scratch directory after index creation finishes or after abandoning an attempt.
+Pin the same Lance version, dataset snapshot, column, metric, centroids, and codebook across encoding and finalization. `grouped_partitions=True` groups adjacent partition IDs inside temporary bucket files without changing the manifest or index format. `bucket_buffer_rows` sets the rows staged per bucket before flushing. The default is 32,768, or a smaller value that keeps total staging near 128 MiB when `grouped_partitions=True`; an explicit value overrides either default. Larger values write larger contiguous ranges, so the merge reads fewer, larger ranges, at a staging cost of about `bucket_buffer_rows * min(num_partitions, 256) * (12 + pq_code_width)` bytes. Callers own deleting the scratch directory after index creation finishes or after abandoning an attempt.
 
 In Python, pass `batches` (an iterable of `pyarrow.RecordBatch`), NumPy `centroids` (`[P, D]`) and `codebook` (`[M, 2**bits, D/M]`), and optional `opts` storage options for the artifact store:
 
@@ -115,10 +115,10 @@ print(stats["num_indexed_rows"], stats["num_unindexed_rows"])
 | Key                                                | Meaning                                                                                                                                                                                                                                                                                                                                 |
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `uuid`                                             | The UUID of the segment.                                                                                                                                                                                                                                                                                                                |
-| `results_are_row_addrs`                            | `True` if the segment stores row addresses (`(fragment_id << 32) \| offset`) rather than stable row IDs. It is only meaningful on a dataset with stable row IDs. Without stable row IDs a row ID is a row address, yet the value is `False` for every segment, so do not read `False` there as "stores stable row IDs".                 |
+| `results_are_row_addrs`                            | On datasets with stable row IDs, `True` means the segment stores row addresses (`(fragment_id << 32) \| offset`). This flag does not indicate FRI support. Without stable row IDs, row IDs and addresses coincide, so ignore this flag.                                                                                                 |
 | `minor_version`, `current_minor_version`, `behind` | The minor version of the layout the segment was written in, the minor version its index type writes now, and whether the segment is behind. Only a dataset that tracks minor versions (see `start_tracking_index_minor_versions()`) has segments behind; `optimize_indices(max_rows_to_upgrade=...)` rebuilds them within a row budget. |
 
-On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses. Before running `compact_files(defer_index_remap=True)`, check that every segment of every index does:
+On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses and apply the fragment reuse index (FRI). This check covers the first requirement:
 
 ```python
 for index in dataset.describe_indices():
@@ -126,6 +126,8 @@ for index in dataset.describe_indices():
     if not all(s["results_are_row_addrs"] for s in stats["segment_formats"]):
         print(f"{index.name} does not store row addresses")
 ```
+
+Even if every segment passes, JSON, FM and MinHash LSH indices still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
 
 To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as `ScalarIndexQuery` or `MaterializeIndex`:
 
@@ -144,7 +146,15 @@ dataset.insert(new_rows)
 dataset.optimize.optimize_indices(index_names=["text_idx", "vector_idx"])
 ```
 
-Omit `index_names` to optimize all indexes. For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
+Omit `index_names` to optimize all indexes.
+
+By default, a scalar or full-text index writes its newest segment again to add the new rows, and a vector index adds one more segment. If you append and optimize often, set `segment_size_ratio` to merge only the small segments. Large segments are then rarely written again, and the number of segments stays small:
+
+```python
+dataset.optimize.optimize_indices(segment_size_ratio=1.5)
+```
+
+For vector indexes, use `retrain=True` when the data distribution has changed enough that existing IVF centroids or quantizer models no longer provide good recall:
 
 ```python
 dataset.optimize.optimize_indices(index_names=["vector_idx"], retrain=True)

@@ -122,7 +122,7 @@ pub use residual_text::{
     AdmittedFtsDocument, AdmittedFtsVocabulary, AdmittedResidualDocView, AdmittedResidualScanner,
 };
 mod scan_statistics;
-mod scheduling;
+pub(super) mod scheduling;
 mod search;
 pub use search::FtsRankedDocumentHeap;
 mod search_candidates;

@@ -43,6 +43,9 @@ impl ProjectedFileReader {
         }
         // Leave room for other files. Keep even a fully coalesced fill below
         // the split thresholds so reassembly cannot pin both chunks and copies.
+        // This intentionally uses the raw read_chunk_size option rather than the
+        // whole-page effective chunk: admitted/budgeted reads manage their own
+        // reservation and must not grow a unit fill past the caller's setting.
         let file_limit = (budget.unit_bytes() / 8)
             .min(max_iop_size)
             .min(self.core.options.read_chunk_size);
@@ -211,6 +214,14 @@ struct PageIo {
 impl EncodingsIo for PageIo {
     fn has_payload_read_budget(&self) -> bool {
         self.inner.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.inner.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.inner.max_iop_size()
     }
 
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
@@ -401,6 +412,14 @@ mod tests {
                 true
             }
 
+            fn supports_whole_page_reads(&self) -> bool {
+                true
+            }
+
+            fn max_iop_size(&self) -> Option<u64> {
+                Some(64 * 1024 * 1024)
+            }
+
             fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
                 Some(self.0.clone())
             }
@@ -431,12 +450,16 @@ mod tests {
             }),
         });
         assert!(page_io.has_payload_read_budget());
+        assert!(page_io.supports_whole_page_reads());
+        assert_eq!(page_io.max_iop_size(), Some(64 * 1024 * 1024));
         let held = page_io.decode_reservation().expect("decode reservation");
         let scoped = page_io
             .with_decode_budget(512)
             .unwrap()
             .expect("scoped page io");
         assert!(scoped.has_payload_read_budget());
+        assert!(scoped.supports_whole_page_reads());
+        assert_eq!(scoped.max_iop_size(), Some(64 * 1024 * 1024));
         assert!(scoped.decode_reservation().is_some());
         drop(page_io);
         assert!(weak_initial.upgrade().is_some());

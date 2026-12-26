@@ -1553,23 +1553,39 @@ impl BucketScan {
     fn pop_linear_candidate(&mut self) -> Option<(u32, u32)> {
         let mut doc_id = u32::MAX;
         let mut shared = 0;
-        for cursor in &self.cursors {
+        let mut first_idx = 0;
+        let mut last_idx = 0;
+        for (idx, cursor) in self.cursors.iter().enumerate() {
             if let Some(&head) = cursor.window.as_slice().first() {
-                if head < doc_id {
+                if shared == 0 || head < doc_id {
                     doc_id = head;
                     shared = 1;
+                    first_idx = idx;
+                    last_idx = idx;
                 } else if head == doc_id {
                     shared += 1;
+                    last_idx = idx;
                 }
             }
         }
         if shared == 0 {
             return None;
         }
-        for cursor in &mut self.cursors {
+        if shared == 1 {
+            let cursor = &mut self.cursors[first_idx];
+            cursor.window.next();
+            cursor.next += 1;
+            return Some((doc_id, 1));
+        }
+        let mut remaining = shared;
+        for cursor in &mut self.cursors[first_idx..=last_idx] {
             if cursor.window.as_slice().first() == Some(&doc_id) {
                 cursor.window.next();
                 cursor.next += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         Some((doc_id, shared))
@@ -2536,5 +2552,76 @@ mod selection_tests {
         assert!(heap_admitted);
         assert!(refilled, "the scan never consumed a refilled window");
         assert_eq!(actual, expected);
+    }
+
+    fn scan_with_windows(windows: Vec<Vec<u32>>) -> BucketScan {
+        let cursors = windows
+            .into_iter()
+            .map(|w| BucketCursor {
+                next: 0,
+                end: w.len(),
+                window: w.into_iter(),
+            })
+            .collect();
+        BucketScan::new(cursors)
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_empty_and_single() {
+        let mut empty = scan_with_windows(vec![]);
+        assert_eq!(empty.pop_linear_candidate(), None);
+
+        let mut all_empty = scan_with_windows(vec![vec![], vec![]]);
+        assert_eq!(all_empty.pop_linear_candidate(), None);
+
+        let mut single = scan_with_windows(vec![vec![7, 9]]);
+        assert_eq!(single.pop_linear_candidate(), Some((7, 1)));
+        assert_eq!(single.cursors[0].next, 1);
+        assert_eq!(single.pop_linear_candidate(), Some((9, 1)));
+        assert_eq!(single.cursors[0].next, 2);
+        assert_eq!(single.pop_linear_candidate(), None);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_sparse_positions() {
+        // Unique minimum at start, middle, and end.
+        let mut at_start = scan_with_windows(vec![vec![1, 10], vec![5], vec![9]]);
+        assert_eq!(at_start.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_start.positions(), vec![1, 0, 0]);
+
+        let mut at_middle = scan_with_windows(vec![vec![5], vec![1, 10], vec![9]]);
+        assert_eq!(at_middle.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_middle.positions(), vec![0, 1, 0]);
+
+        let mut at_end = scan_with_windows(vec![vec![5], vec![9], vec![1, 10]]);
+        assert_eq!(at_end.pop_linear_candidate(), Some((1, 1)));
+        assert_eq!(at_end.positions(), vec![0, 0, 1]);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_dense_with_gaps_and_all_match() {
+        // Matching cursors at indices 1 and 3 with non-matching cursors before,
+        // between, and after.
+        let mut gapped =
+            scan_with_windows(vec![vec![10], vec![2, 20], vec![5], vec![2, 30], vec![8]]);
+        assert_eq!(gapped.pop_linear_candidate(), Some((2, 2)));
+        assert_eq!(gapped.positions(), vec![0, 1, 0, 1, 0]);
+        assert_eq!(gapped.cursors[1].window.as_slice(), &[20]);
+        assert_eq!(gapped.cursors[3].window.as_slice(), &[30]);
+
+        // All cursors matching the same minimum doc id.
+        let mut all_match = scan_with_windows(vec![vec![4, 5], vec![4, 6], vec![4, 7]]);
+        assert_eq!(all_match.pop_linear_candidate(), Some((4, 3)));
+        assert_eq!(all_match.positions(), vec![1, 1, 1]);
+        assert_eq!(all_match.pop_linear_candidate(), Some((5, 1)));
+        assert_eq!(all_match.positions(), vec![2, 1, 1]);
+    }
+
+    #[test]
+    fn test_pop_linear_candidate_u32_max_head() {
+        let mut scan = scan_with_windows(vec![vec![], vec![u32::MAX], vec![u32::MAX]]);
+        assert_eq!(scan.pop_linear_candidate(), Some((u32::MAX, 2)));
+        assert_eq!(scan.positions(), vec![0, 1, 1]);
+        assert_eq!(scan.pop_linear_candidate(), None);
     }
 }

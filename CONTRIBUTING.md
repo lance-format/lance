@@ -8,7 +8,7 @@ For experienced developers, the issues you can work on run the gamut from warm-u
 If you have any questions, please join our [Discord](https://discord.gg/zMM32dvNtd) for real-time support. Your feedback is always welcome!
 
 For a map of the repository's domains, dependency direction, and test
-locations, start with [ARCHITECTURE.md](ARCHITECTURE.md).
+locations, start with [ARCHITECTURE.md](https://github.com/lance-format/lance/blob/main/ARCHITECTURE.md).
 
 ## Getting Started
 
@@ -99,7 +99,7 @@ There are two important labels to apply to relevant issues and PRs:
 
 1. `breaking-change`: Label breaking changes before merging so the release process
    can select the correct version bump. CI checks that the PR updates the
-   [migration guide](docs/src/guide/migration.md). Under **Unreleased**, describe
+   [migration guide](https://lance.org/guide/migration/). Under **Unreleased**, describe
    what changed, who is affected, and what they need to do. Include a before and
    after example when it helps. If users need no action, explain why in the PR
    and ask a maintainer to add `no-migration-needed`. Keep `breaking-change` on

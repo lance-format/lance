@@ -41,6 +41,7 @@ use crate::{metrics::MetricsCollector, prefilter::PreFilter};
 #[cfg(test)]
 tokio::task_local! {
     static FOLDED_WAND_DISPATCHED: Cell<bool>;
+    static FOLDED_AFTER_SEARCH_EXECUTED: Cell<bool>;
 }
 
 #[cfg(test)]
@@ -60,6 +61,25 @@ where
             (output, dispatched)
         })
         .await
+}
+
+#[cfg(test)]
+fn track_folded_after_search<F, T>(future: F) -> impl std::future::Future<Output = (T, bool)>
+where
+    F: std::future::Future<Output = T>,
+{
+    let future = Box::pin(future);
+    async move {
+        FOLDED_AFTER_SEARCH_EXECUTED
+            .scope(Cell::new(false), async move {
+                let output = future.await;
+                let rerun = FOLDED_AFTER_SEARCH_EXECUTED
+                    .try_with(Cell::get)
+                    .unwrap_or(false);
+                (output, rerun)
+            })
+            .await
+    }
 }
 
 pub(super) struct FoldableMatchGroup<'a> {
@@ -639,10 +659,18 @@ pub(super) async fn execute_folded_match_search(
     //   the bounded top-`probe_limit` merge, no segment's exclusive threshold
     //   could have reached the `limit`-th score without emitting at least
     //   `limit + 1` rows >= that score.
+    // - For an exact unit-boost folded AND without an external floor over a
+    //   single modern unremapped row partition whose resident address
+    //   projection is already certified strictly ascending by local DocId, the
+    //   first pass's ascending DocId traversal and exclusive `(score DESC,
+    //   doc_id ASC)` collector retain the exact smallest `row_id`s at the
+    //   cutoff score, so truncating `rows` to `limit` is already exact.
     let is_certified_exact = all_segments_exhaustive
         || rows.len() < probe_limit
         || rows[limit - 1].score().total_cmp(&rows[limit].score()) == Ordering::Greater;
-    if is_certified_exact {
+    if is_certified_exact
+        || can_reuse_ordered_single_partition_and_tie(indices, &folded, score_floor)
+    {
         rows.truncate(limit);
         return Ok(unzip_ranked_rows(rows));
     }
@@ -652,6 +680,29 @@ pub(super) async fn execute_folded_match_search(
     // the exact global top-`limit` by `score >= floor` preserves the exact prefix
     // of candidates above `floor`.
     search_folded_segments_after(indices, folded, prefilter, metrics, limit, score_floor).await
+}
+
+fn can_reuse_ordered_single_partition_and_tie(
+    indices: &[Arc<InvertedIndex>],
+    folded: &FoldedMatch,
+    score_floor: Option<f32>,
+) -> bool {
+    if folded.operator != Operator::And
+        || folded.boost.to_bits() != 1.0_f32.to_bits()
+        || score_floor.is_some()
+        || !can_dispatch_to_wand(indices, folded.params.as_ref())
+    {
+        return false;
+    }
+    let [index] = indices else {
+        return false;
+    };
+    let [partition] = index.partitions.as_slice() else {
+        return false;
+    };
+    partition.docs.modern().is_some_and(|docs| {
+        docs.coordinate_rank() == 0 && docs.has_resident_ordered_unremapped_addresses()
+    })
 }
 
 fn finalize_boosted_score(raw_score: f32, boost: f32) -> Result<f32> {
@@ -769,6 +820,9 @@ async fn search_folded_segments_after(
     limit: usize,
     score_floor: Option<f32>,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    #[cfg(test)]
+    let _ = FOLDED_AFTER_SEARCH_EXECUTED.try_with(|flag| flag.set(true));
+
     let params = Arc::new(folded.params.as_ref().clone().with_limit(Some(limit)));
     if let [index] = indices {
         let mut rows = index
@@ -2766,5 +2820,365 @@ mod tests {
         .await;
         assert!(!dispatched);
         assert_eq!(to_bit_pairs(actual.unwrap()), to_bit_pairs(unfolded));
+    }
+
+    async fn assert_tie_rerun(
+        indices: &[Arc<InvertedIndex>],
+        query: &FtsQuery,
+        limit: usize,
+        expect_rerun: bool,
+        label: &str,
+    ) -> (Vec<u64>, Vec<f32>) {
+        let params = FtsSearchParams::new().with_limit(Some(limit));
+        let (res, rerun) = track_folded_after_search(assert_exact_parity(
+            indices,
+            query,
+            &params,
+            Arc::new(NoFilter),
+            true,
+            label,
+        ))
+        .await;
+        assert_eq!(rerun, expect_rerun, "{label}: unexpected tie rerun");
+        res
+    }
+
+    #[rstest]
+    #[case::block128(128)]
+    #[case::block256(256)]
+    #[tokio::test]
+    async fn folded_and_ordered_single_partition_skips_tie_rerun(#[case] block_size: usize) {
+        let docs: Vec<&str> = (0..300)
+            .map(|i| match i {
+                5 | 145 | 275 => "alpha alpha beta common",
+                _ if i % 20 == 0 => "rare alpha beta common",
+                _ if i % 20 == 19 => "alpha common pad0 pad1",
+                _ => "alpha beta common pad0",
+            })
+            .collect();
+        let row_ids: Vec<u64> = (0..300u64).map(|i| 100 + i * 2).collect();
+        let idx_params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false)
+            .block_size(block_size)
+            .unwrap()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_dir, index) = build_segment(&docs, &row_ids, idx_params).await;
+        let indices = std::slice::from_ref(&index);
+        let pair = make_boolean(
+            true,
+            [
+                match_leaf("alpha", Operator::Or, 1.0),
+                match_leaf("beta", Operator::Or, 1.0),
+            ],
+        );
+
+        // Cold: reruns on cutoff tie without triggering ordered validation.
+        let params10 = FtsSearchParams::new().with_limit(Some(10));
+        let ((cold, cold_dispatched), cold_rerun) =
+            track_folded_after_search(track_folded_wand_dispatch(compound_search(
+                indices,
+                &pair,
+                &params10,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )))
+            .await;
+        let cold = cold.unwrap();
+        assert!(cold_dispatched && cold_rerun);
+        let part_docs = index.partitions[0].docs.modern().unwrap();
+        assert!(!part_docs.prewarm_status().ascending_addresses_ready);
+        assert!(
+            part_docs
+                .resident_address_projection()
+                .is_none_or(|p| p.ordered_validation_visited_docs() == 0)
+        );
+
+        // Warm ordered single partition: skips rerun across narrow, wide, and prefilter.
+        index.prewarm().await.unwrap();
+        let warm = assert_tie_rerun(indices, &pair, 10, false, "warm narrow").await;
+        assert_eq!(to_bit_pairs(warm.clone()), to_bit_pairs(cold));
+        assert_eq!(warm.0[..3], [110, 390, 650]);
+        assert_eq!(warm.1[8].to_bits(), warm.1[9].to_bits());
+
+        let wide_q = make_boolean(
+            true,
+            [
+                match_leaf("rare", Operator::Or, 1.0),
+                match_leaf("alpha", Operator::Or, 1.0),
+                match_leaf("common", Operator::Or, 1.0),
+            ],
+        );
+        let wide = assert_tie_rerun(indices, &wide_q, 10, false, "warm wide").await;
+        assert_eq!(wide.1[0].to_bits(), wide.1[9].to_bits());
+
+        let allow = Arc::new(MaskPreFilter(Arc::new(RowAddrMask::from_allowed(
+            RowAddrTreeMap::from_iter(row_ids.iter().step_by(3).copied()),
+        ))));
+        let (_, pf_rerun) = track_folded_after_search(assert_exact_parity(
+            indices,
+            &pair,
+            &params10,
+            allow,
+            true,
+            "warm prefilter",
+        ))
+        .await;
+        assert!(!pf_rerun);
+    }
+
+    #[tokio::test]
+    async fn folded_and_tie_falls_back_on_unordered_and_excluded_boundaries() {
+        let idx_params = InvertedIndexParams::default()
+            .stem(false)
+            .remove_stop_words(false)
+            .num_workers(1);
+        let pair = make_boolean(
+            true,
+            [
+                match_leaf("alpha", Operator::Or, 1.0),
+                match_leaf("beta", Operator::Or, 1.0),
+            ],
+        );
+
+        // Unordered [30, 20, 10], K=1: Pass 1 retains {30, 20}; rerun recovers 10.
+        let (_uo_dir, unordered) = build_segment(
+            &["alpha beta", "alpha beta", "alpha beta", "gamma"],
+            &[30, 20, 10, 40],
+            idx_params.clone(),
+        )
+        .await;
+        unordered.prewarm().await.unwrap();
+        let uo = assert_tie_rerun(&[unordered], &pair, 1, true, "unordered").await;
+        assert_eq!(uo.0, [10]);
+
+        // Multi-partition (internally Ordered) and multi-segment both rerun.
+        let tied = ["alpha beta"; 10];
+        let high: Vec<u64> = (100..110).collect();
+        let low: Vec<u64> = (10..20).collect();
+        let (_mp_dir, multi_part) =
+            build_multi_partition_segment(&[(&tied, &high), (&tied, &low)], idx_params.clone())
+                .await;
+        assert_eq!(multi_part.partition_count(), 2);
+        multi_part.prewarm().await.unwrap();
+        let mp = assert_tie_rerun(&[multi_part], &pair, 5, true, "multi-partition").await;
+        assert_eq!(mp.0, [10, 11, 12, 13, 14]);
+
+        let (_s0_dir, seg0) = build_segment(&tied, &high, idx_params.clone()).await;
+        let (_s1_dir, seg1) = build_segment(&tied, &low, idx_params.clone()).await;
+        seg0.prewarm().await.unwrap();
+        seg1.prewarm().await.unwrap();
+        let ms = assert_tie_rerun(&[seg0.clone(), seg1], &pair, 5, true, "multi-segment").await;
+        assert_eq!(ms.0, [10, 11, 12, 13, 14]);
+
+        // Non-unit boost collapse: r1 < r2 collapse to f32::from_bits(1), so rerun recovers 10.
+        let (_b_dir, boost_idx) = build_segment(
+            &["alpha beta pad", "alpha beta", "alpha beta", "gamma"],
+            &[10, 20, 30, 40],
+            idx_params,
+        )
+        .await;
+        boost_idx.prewarm().await.unwrap();
+        let boost = f32::from_bits(1);
+        let boost_q = make_boolean(true, [match_leaf("alpha beta", Operator::And, boost)]);
+        let b_res = assert_tie_rerun(&[boost_idx], &boost_q, 1, true, "non-unit boost").await;
+        assert_eq!(b_res.0, [10]);
+        assert_eq!(b_res.1[0].to_bits(), boost.to_bits());
+
+        // External score_floor reruns on the same prewarmed single partition that skips without a floor.
+        let base = assert_tie_rerun(std::slice::from_ref(&seg0), &pair, 5, false, "no-floor").await;
+        let params5 = FtsSearchParams::new().with_limit(Some(5));
+        let stats =
+            prepare_fts_global_statistics(std::slice::from_ref(&seg0), &pair, &params5, None)
+                .await
+                .unwrap();
+        let ((floor_res, floor_dispatched), floor_rerun) = track_folded_after_search(
+            track_folded_wand_dispatch(compound_search_with_base_scorer_and_score_floor(
+                std::slice::from_ref(&seg0),
+                &pair,
+                &params5,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                stats.scorer().clone(),
+                base.1[0],
+            )),
+        )
+        .await;
+        assert!(floor_dispatched && floor_rerun);
+        assert_eq!(to_bit_pairs(floor_res.unwrap()), to_bit_pairs(base));
+    }
+
+    #[tokio::test]
+    async fn multi_partition_compound_concurrent_matches_serial() {
+        let part0 = vec![
+            "alpha beta gamma delta",
+            "alpha beta epsilon",
+            "alpha zeta",
+            "beta gamma",
+        ];
+        let part1 = vec![
+            "alpha beta gamma",
+            "alpha beta gamma gamma",
+            "delta epsilon",
+            "alpha delta",
+        ];
+        let part2 = vec![
+            "alpha beta theta",
+            "alpha beta gamma delta epsilon",
+            "gamma delta",
+            "beta theta",
+        ];
+        let part3 = vec![
+            "alpha beta",
+            "alpha beta gamma",
+            "alpha beta delta",
+            "epsilon theta",
+        ];
+        let ids0: Vec<u64> = (0..4).collect();
+        let ids1: Vec<u64> = (4..8).collect();
+        let ids2: Vec<u64> = (8..12).collect();
+        let ids3: Vec<u64> = (12..16).collect();
+        let config = InvertedIndexParams::default()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_dir, index) = build_multi_partition_segment(
+            &[
+                (&part0, &ids0),
+                (&part1, &ids1),
+                (&part2, &ids2),
+                (&part3, &ids3),
+            ],
+            config,
+        )
+        .await;
+        assert_eq!(index.partition_count(), 4);
+
+        // 2 MUST + 1 SHOULD stays unfolded and exercises multi-partition
+        // `compound_search_with_scorer_plan` across `lance-cpu` chunks.
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Must, match_leaf("beta", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("gamma", Operator::Or, 1.0)),
+        ]));
+        for limit in [6usize, 7usize] {
+            let params = FtsSearchParams::new().with_limit(Some(limit));
+            let (baseline_res, dispatched) = track_folded_wand_dispatch(compound_search(
+                std::slice::from_ref(&index),
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            ))
+            .await;
+            assert!(!dispatched);
+            let baseline = to_bit_pairs(baseline_res.unwrap());
+            assert_eq!(baseline.len(), limit);
+
+            // Deterministically exercise both the single-`spawn_cpu` fast path
+            // (`workers = 1` -> `chunk_size = 4 >= 4`) and the multi-chunk
+            // `buffer_unordered` path (`workers = 2` -> `chunk_size = 2 < 4`).
+            for workers in [1usize, 2usize] {
+                let res = lance_core::utils::tokio::with_compute_concurrency(
+                    std::num::NonZeroUsize::new(workers).unwrap(),
+                    compound_search(
+                        std::slice::from_ref(&index),
+                        &query,
+                        &params,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                    ),
+                )
+                .await
+                .unwrap();
+                assert_eq!(to_bit_pairs(res), baseline);
+            }
+
+            // Also run 32 concurrent searches simultaneously and assert
+            // bit-exact determinism under shared `MODERN_SEARCHES` pressure.
+            let tasks = (0..32).map(|_| {
+                let index = index.clone();
+                let query = query.clone();
+                let params = params.clone();
+                tokio::spawn(async move {
+                    compound_search(
+                        &[index],
+                        &query,
+                        &params,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                    )
+                    .await
+                })
+            });
+            for result in futures::future::try_join_all(tasks).await.unwrap() {
+                assert_eq!(to_bit_pairs(result.unwrap()), baseline);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_partition_compound_over_16_partitions_matches_with_compute_concurrency() {
+        let num_partitions = 20usize;
+        let part_docs: Vec<Vec<&str>> = (0..num_partitions)
+            .map(|p| {
+                if p % 2 == 0 {
+                    vec!["alpha beta gamma", "alpha beta delta"]
+                } else {
+                    vec!["alpha beta", "alpha beta gamma gamma"]
+                }
+            })
+            .collect();
+        let part_ids: Vec<Vec<u64>> = (0..num_partitions)
+            .map(|p| vec![(p * 2) as u64, (p * 2 + 1) as u64])
+            .collect();
+        let specs: Vec<(&[&str], &[u64])> = part_docs
+            .iter()
+            .zip(part_ids.iter())
+            .map(|(d, ids)| (d.as_slice(), ids.as_slice()))
+            .collect();
+        let config = InvertedIndexParams::default()
+            .format_version(InvertedListFormatVersion::V3)
+            .num_workers(1);
+        let (_dir, index) = build_multi_partition_segment(&specs, config).await;
+        assert_eq!(index.partition_count(), num_partitions);
+
+        let query = FtsQuery::Boolean(BooleanQuery::new([
+            (Occur::Must, match_leaf("alpha", Operator::Or, 1.0)),
+            (Occur::Must, match_leaf("beta", Operator::Or, 1.0)),
+            (Occur::Should, match_leaf("gamma", Operator::Or, 1.0)),
+        ]));
+        let params = FtsSearchParams::new().with_limit(Some(10));
+        let baseline = to_bit_pairs(
+            compound_search(
+                std::slice::from_ref(&index),
+                &query,
+                &params,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(baseline.len(), 10);
+
+        // With `num_partitions = 20 > DEFAULT_FTS_SEARCH_CHUNK (16)` and
+        // `workers = 1`, `compound_scheduling` returns `(16, 1)` and executes
+        // two chunks sequentially via `buffer_unordered(1)`.
+        let constrained = to_bit_pairs(
+            lance_core::utils::tokio::with_compute_concurrency(
+                std::num::NonZeroUsize::new(1).unwrap(),
+                compound_search(
+                    std::slice::from_ref(&index),
+                    &query,
+                    &params,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(constrained, baseline);
     }
 }

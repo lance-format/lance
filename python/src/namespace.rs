@@ -37,6 +37,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::error::PythonErrorExt;
+use crate::executor::attach_callback;
 use crate::session::Session;
 
 /// Python-implemented dynamic context provider.
@@ -71,7 +72,7 @@ impl std::fmt::Debug for PyDynamicContextProvider {
 
 impl DynamicContextProvider for PyDynamicContextProvider {
     fn provide_context(&self, info: &OperationInfo) -> HashMap<String, String> {
-        Python::attach(|py| {
+        attach_callback(|py| {
             // Create Python dict for operation info
             let py_info = PyDict::new(py);
             if py_info.set_item("operation", &info.operation).is_err() {

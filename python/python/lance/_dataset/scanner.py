@@ -39,6 +39,7 @@ from ..lance import (
     _AggregateSplitPlan,
     _format_field_path,
     _parse_field_path,
+    _scan_partial_state,
     _Scanner,
     _serialize_row_addrs,
 )
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
 
     from ..blob import BlobFile
     from ..dataset import LanceDataset
+    from ..lance import _Session as Session
 
     QueryVectorLike = Union[
         pd.Series,
@@ -82,9 +84,15 @@ def _field_metadata_value(field: pa.Field, key: str) -> Optional[bytes]:
 
 
 def _is_blob_field(field: pa.Field) -> bool:
+    # PyArrow moves the name of a registered extension type, such as the Blob v2
+    # type of a dataset schema, from the field metadata onto the type.
     return (
         _field_metadata_value(field, "lance-encoding:blob") == b"true"
         or _field_metadata_value(field, "ARROW:extension:name") == b"lance.blob.v2"
+        or (
+            isinstance(field.type, pa.ExtensionType)
+            and field.type.extension_name == "lance.blob.v2"
+        )
     )
 
 
@@ -100,6 +108,18 @@ def _field_blob_paths(field: pa.Field, parent: str = "") -> Iterator[str]:
 
 def _blob_paths_in_schema(schema: pa.Schema) -> list[str]:
     return [path for field in schema for path in _field_blob_paths(field)]
+
+
+def _contains_blob_field(field: pa.Field) -> bool:
+    if _is_blob_field(field):
+        return True
+    data_type = field.type
+    if isinstance(data_type, pa.ExtensionType):
+        return data_type.extension_name == "lance.blob.v2"
+    # A struct, list or map. PyArrow 14 cannot iterate over a type.
+    return any(
+        _contains_blob_field(data_type.field(i)) for i in range(data_type.num_fields)
+    )
 
 
 def _normalize_blob_pandas_mode(
@@ -487,6 +507,19 @@ def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
     return t
 
 
+def _bind_dates_as_microseconds(t: pa.DataType) -> pa.DataType:
+    """Replace ``date32`` and ``date64`` in *t* with ``timestamp("us")``, also
+    inside structs."""
+    if pa.types.is_date(t):
+        return pa.timestamp("us")
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct(
+            [f.with_type(_bind_dates_as_microseconds(f.type)) for f in fields]
+        )
+    return t
+
+
 def _widen_for_substrait(
     t: pa.DataType, decode_dictionaries: bool = False
 ) -> pa.DataType:
@@ -641,13 +674,17 @@ def _protobuf_bytes_fields(message: bytes) -> Iterator[tuple[int, bytes]]:
 
 
 def _substrait_bindable_field(
-    field: pa.Field, index: int, nested: bool = False
+    field: pa.Field, index: int, nested: bool = False, named: bool = False
 ) -> pa.Field:
     """Return *field*, or a placeholder in its position, for binding a filter.
 
     Inside a struct, only the fields that need a placeholder are replaced, so
     filters can still name the other fields of the struct. *nested* is True
     for a field inside a struct.
+
+    A filter cannot refer to a placeholder, unless *named* is True. Then the
+    placeholder is an empty struct with the name of the field, which only a null
+    check accepts.
     """
     if not _needs_substrait_placeholder(field.type, nested):
         return field
@@ -655,14 +692,36 @@ def _substrait_bindable_field(
         # Field metadata does not affect a filter, and Substrait rejects it.
         children = [
             _substrait_bindable_field(
-                field.type.field(i).remove_metadata(), i, nested=True
+                field.type.field(i).remove_metadata(), i, nested=True, named=named
             )
             for i in range(field.type.num_fields)
         ]
         struct_type = pa.struct(children)
         if not _needs_substrait_placeholder(struct_type, nested):
             return field.with_type(struct_type)
+    if named:
+        return pa.field(field.name, pa.struct([]))
     return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
+
+
+def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
+    """Return the schema that binds dictionaries as their values, and columns that
+    need a placeholder as one that a null check accepts."""
+    named = [
+        _substrait_bindable_field(field, i, named=True)
+        for i, field in enumerate(fields)
+    ]
+    return pa.schema(
+        [
+            field.with_type(
+                _widen_for_substrait(
+                    _bind_nanoseconds_as_microseconds(field.type),
+                    decode_dictionaries=True,
+                )
+            )
+            for field in named
+        ]
+    )
 
 
 def _serialize_expression(
@@ -710,21 +769,29 @@ def _serialize_expression(
                     [expression], ["my_filter"], wide_schema
                 )
             except pa.ArrowException:
-                # PyArrow also casts a dictionary column to compare it.
-                decoded_schema = pa.schema(
-                    [
-                        field.with_type(
-                            _widen_for_substrait(field.type, decode_dictionaries=True)
-                        )
-                        for field in us_schema
-                    ]
-                )
+                # PyArrow also casts a dictionary column to compare it. A column
+                # that needs a placeholder can still be checked for nulls.
+                decoded_schema = _decoded_schema(schema)
                 try:
                     serialized = serialize_expressions(
                         [expression], ["my_filter"], decoded_schema
                     )
                 except pa.ArrowException:
-                    raise err
+                    # PyArrow casts a date column to compare it with a datetime. Try
+                    # this last: Lance cannot compare a date with a timestamp outside
+                    # the years 1678 to 2261.
+                    dates_schema = _decoded_schema(
+                        field.with_type(_bind_dates_as_microseconds(field.type))
+                        for field in schema
+                    )
+                    if dates_schema == decoded_schema:
+                        raise err
+                    try:
+                        serialized = serialize_expressions(
+                            [expression], ["my_filter"], dates_schema
+                        )
+                    except pa.ArrowException:
+                        raise err
                 # Lance and PyArrow differ on `isin` with a float list and large
                 # integers, on `if_else` with a null condition, and on NaN. Keep
                 # rejecting them here, so that a filter does not select, or
@@ -764,6 +831,143 @@ def serialize_row_addrs(addrs: Iterable[int]) -> bytes:
     [10, 30]
     """
     return _serialize_row_addrs(list(addrs))
+
+
+def scan_partial_state(
+    uri: str,
+    state: bytes,
+    columns: List[str],
+    filter: Optional[str] = None,
+    *,
+    storage_options: Optional[Dict[str, str]] = None,
+    base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
+    session: Optional[Session] = None,
+    batch_size: Optional[int] = None,
+    batch_readahead: Optional[int] = None,
+    fragment_readahead: Optional[int] = None,
+    io_buffer_size: Optional[int] = None,
+    late_materialization: Optional[bool | List[str]] = None,
+    scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
+) -> pa.RecordBatchReader:
+    """Read a split encoded by :meth:`LanceDataset.serialize_partial_state`.
+
+    Experimental. The worker reads the encoded snapshot without downloading
+    the full manifest and returns the rows that ``fragment_slices=split``
+    would return from a scanner with the same columns and filter.
+
+    Known limits:
+
+    - The split does not carry a row ID mask.
+    - Filters do not use scalar indices.
+    - Tasks that share a ``session`` cache the metadata of data files, as
+      full opens of the table do. Deletion files, row ID sequences and the
+      partial manifest are not cached.
+    - The state is valid only for the same Lance version and is not a stable
+      format. The caller must send it to the table it came from.
+    - ``_rowoffset`` counts rows in fragments outside the state, so it is
+      rejected in ``columns`` and ``filter``.
+
+    Parameters
+    ----------
+    uri : str
+        URI of the table the state came from.
+    state : bytes
+        Bytes from :meth:`LanceDataset.serialize_partial_state`.
+    columns : list of str
+        The planning scanner's columns.
+    filter : str, optional
+        The planning scanner's SQL filter.
+    storage_options : dict, optional
+        Options for the object store, as in :func:`lance.dataset`.
+    base_store_params : dict of str to dict, optional
+        Object store parameters for registered bases, as in :func:`lance.dataset`.
+    session : lance.Session, optional
+        Supplies the object store registry and the data file metadata cache
+        shared with other tasks and full opens. Without it, nothing is cached.
+    batch_size, batch_readahead, fragment_readahead, io_buffer_size : int, optional
+        As in :meth:`LanceDataset.scanner`.
+    late_materialization : bool or list of str, optional
+        As in :meth:`LanceDataset.scanner`. Column names are resolved against
+        the encoded snapshot.
+    scan_stats_callback : callable, optional
+        Called with the :class:`ScanStatistics` of this scan when it completes.
+
+    Returns
+    -------
+    reader : pa.RecordBatchReader
+
+    Raises
+    ------
+    ValueError
+        If ``state`` cannot be decoded or comes from another Lance version.
+    NotImplementedError
+        If ``columns`` or ``filter`` refers to ``_rowoffset``.
+
+    Examples
+    --------
+    >>> import lance
+    >>> import pyarrow as pa
+    >>> from tempfile import TemporaryDirectory
+    >>> with TemporaryDirectory() as uri:
+    ...     data = pa.table({"id": range(6), "label": [0, 1, 2] * 2})
+    ...     ds = lance.write_dataset(data, uri)
+    ...     [split] = ds.scanner(columns=["id"], filter="label = 2").plan_splits()
+    ...     state = ds.serialize_partial_state(split)
+    ...     # On a worker, without opening the dataset:
+    ...     reader = lance.scan_partial_state(
+    ...         uri, state, ["id"], "label = 2", batch_size=1024
+    ...     )
+    ...     reader.read_all()["id"].to_pylist()
+    [2, 5]
+    """
+    return _scan_partial_state(
+        uri,
+        state,
+        columns,
+        filter,
+        storage_options=storage_options,
+        base_store_params=base_store_params,
+        session=session,
+        batch_size=batch_size,
+        batch_readahead=batch_readahead,
+        fragment_readahead=fragment_readahead,
+        io_buffer_size=io_buffer_size,
+        late_materialization=late_materialization,
+        scan_stats_callback=scan_stats_callback,
+    )
+
+
+def _cast_query_array(query: pa.Array, target: pa.DataType) -> pa.Array:
+    try:
+        return query.cast(target)
+    except pa.ArrowNotImplementedError:
+        # Older Arrow versions lack Float16 widening kernels. Keep all
+        # other casts in Arrow, including its checks for integer queries.
+        if isinstance(query, (pa.ListArray, pa.LargeListArray)):
+            if (
+                query.type.value_type != pa.float16()
+                or target.value_type != pa.float32()
+            ):
+                raise
+            offsets = query.offsets
+            start = offsets[0].as_py()
+            values = query.values.slice(start, offsets[-1].as_py() - start)
+            return type(query).from_arrays(
+                pc.subtract(offsets, offsets[0]),
+                _cast_query_array(values, target.value_type),
+                type=target,
+                mask=query.is_null() if query.null_count else None,
+            )
+        if query.type != pa.float16() or target not in (pa.float32(), pa.float64()):
+            raise
+
+    # NumPy represents null Float16 values as NaNs. Restore the Arrow mask
+    # rather than treating a valid NaN as a missing coordinate.
+    mask = query.is_null().to_numpy(zero_copy_only=False) if query.null_count else None
+    with np.errstate(invalid="ignore"):
+        dtype = np.float64 if target == pa.float64() else np.float32
+        values = query.to_numpy(zero_copy_only=False).astype(dtype)
+    return pa.array(values, mask=mask)
 
 
 def _coerce_query_vector(
@@ -807,7 +1011,7 @@ def _coerce_query_vector(
                 return query, dim
             # The child array includes values outside the query slice.
             values = query.values.slice(query.offset * dim, len(query) * dim)
-            values = values.cast(value_field.type)
+            values = _cast_query_array(values, value_field.type)
             null_count = query.null_count
             validity = query.is_valid().buffers()[1] if null_count else None
             result = pa.Array.from_buffers(
@@ -824,7 +1028,7 @@ def _coerce_query_vector(
             if isinstance(query, pa.LargeListArray)
             else pa.list_(value_field)
         )
-        return query.cast(query_type), dim
+        return _cast_query_array(query, query_type), dim
 
     # Convert nested Python inputs to a ListArray.
     first = None
@@ -927,6 +1131,14 @@ def _coerce_query_vector(
             )
         if not is_int8_target:
             query = query.cast(query_float_type)
+    elif (
+        target_element_type is not None
+        and not is_int8_target
+        and query.type != target_element_type
+    ):
+        # Arrow arrays and Series keep their own precision up to here, and the
+        # scanner only converts Float32 queries to the column's element type.
+        query = _cast_query_array(query, query_float_type)
 
     if is_int8_target:
         query = query.cast(target_element_type)
@@ -940,7 +1152,7 @@ def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> p
     ``ScannerBuilder.nearest`` queries get this cast in Rust. Vector search filters
     reach the distance kernels as they are, and those reject any other type.
     """
-    if query.type == element_type or pa.types.is_nested(query.type):
+    if query.type == element_type:
         return query
     if pa.types.is_float16(element_type):
         # Older PyArrow versions cannot cast to float16.
@@ -950,7 +1162,7 @@ def _cast_query_to_element_type(query: pa.Array, element_type: pa.DataType) -> p
         # ``nearest`` drops the fraction of a query on a UInt8 column.
         return pc.trunc(query).cast(element_type)
     if pa.types.is_floating(element_type):
-        return query.cast(element_type)
+        return _cast_query_array(query, element_type)
     return query
 
 
@@ -988,7 +1200,7 @@ def _build_vector_search_query(
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
         vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
-        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        accepted. Arrow inputs may be chunked. Arrow and pandas inputs keep their
         element type when it matches the search column and use Float32 otherwise.
         Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a
@@ -1062,6 +1274,14 @@ def _build_vector_search_query(
         Both bounds are optional. The lower bound is inclusive and the upper
         bound is exclusive, so (0.0, 1.0) keeps distances d where
         0.0 <= d < 1.0, (None, 0.5) keeps d < 0.5, and (0.5, None) keeps d >= 0.5.
+        In a cosine multivector query, remove all-zero vectors first. Depending on
+        the index, each one adds 1 to the distance or the search returns no rows.
+
+        Without ``refine_factor``, an RQ index (such as IVF_RQ) compares and
+        returns estimated distances, which can be negative even for L2 and
+        cosine, with or without a range. For these metrics a lower bound of zero
+        or less excludes no row of an RQ index, not even one whose estimate is
+        below it, because no exact distance is.
     refine_column, refine_q, refine_metric: optional
         Supply all three to rerank ``k * refine_factor`` coarse candidates
         using another Float32 fixed-size vector column. ``refine_q`` must
@@ -2816,6 +3036,9 @@ class LanceScanner(pa.dataset.Scanner):
 class VectorSearchQuery:
     """Vector search parameters, including continuous ``search_effort`` in [0, 1].
 
+    For a multivector column, ``q`` holds one or more vectors, as a 2-D input or
+    joined into a flat one. For any other column it holds a single vector.
+
     If metric is omitted and use_index is True, use the column's index metric
     when an index exists. Otherwise, use the default for the vector's element type.
 
@@ -2883,32 +3106,81 @@ class VectorSearchQuery:
             and pa.types.is_list(vector_type)
             and pa.types.is_fixed_size_list(vector_type.value_type)
         )
-        # A flat multivector query may hold several vectors, so the single-vector
-        # width check that comes with the dataset only applies to single-vector columns.
-        inner = _build_vector_search_query(
-            dataset=None if is_multivector else dataset, **self._params
-        )
+        params = dict(self._params)
+        q = params["q"]
+        # `is_nested` does not know fixed-size lists in PyArrow 14.
+        is_nested = pa.types.is_nested(q.type) or pa.types.is_fixed_size_list(q.type)
+        # Like `nearest`, refuse nulls. Joining the vectors would drop a null one.
+        if q.null_count or (is_nested and q.flatten().null_count):
+            raise ValueError("Query vector values must be non-null")
         if is_multivector:
             vector_type = vector_type.value_type
             dim = vector_type.list_size
-            q = inner["q"]
-            if not pa.types.is_nested(q.type) and (len(q) == 0 or len(q) % dim != 0):
+            if is_nested:
+                for size in pc.list_value_length(q).to_pylist():
+                    if size != dim:
+                        raise ValueError(
+                            f"Query vector size {size} does not match the "
+                            f"multivector column size {dim}"
+                        )
+                # The search takes the vectors joined into a flat array. Join the
+                # exact values: without a dataset a nested query becomes Float32.
+                q = params["q"] = q.flatten()
+            if len(q) == 0 or len(q) % dim != 0:
                 raise ValueError(
                     f"Query vector size {len(q)} is not a positive multiple of "
                     f"the multivector column size {dim}"
                 )
+        # A flat multivector query may hold several vectors, so the single-vector
+        # width check that comes with the dataset only applies to single-vector columns.
+        inner = _build_vector_search_query(
+            dataset=None if is_multivector else dataset, **params
+        )
+        if is_nested and not is_multivector:
+            raise ValueError(
+                f"Column '{column}' holds one vector per row, so a VectorSearchQuery "
+                f"on it takes a single query vector, got {q.type}"
+            )
         inner["q"] = _cast_query_to_element_type(inner["q"], vector_type.value_type)
         return inner
 
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
-    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+    return _cast_source(_lance_scanner_source_uncast(data_obj, schema), schema)
 
 
-def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
+def _writes_blob_values(data_obj: LanceScanner, requested: Optional[pa.Schema]) -> bool:
+    """Whether a write has to read the values of the blobs in this scan.
+
+    By default a scan returns descriptors, which say where the scanned dataset
+    stores each blob. They mean nothing in another dataset. A scan that sets
+    ``blob_handling``, or a request for the descriptor type, is left alone.
+    """
+    if data_obj._snapshot is None or data_obj._snapshot["_blob_handling"] is not None:
+        return False
+    blobs = [
+        field for field in data_obj.projected_schema if _contains_blob_field(field)
+    ]
+    return bool(blobs) and not (
+        requested is not None
+        and any(
+            field.name in requested.names
+            and requested.field(field.name).type == field.type
+            for field in blobs
+        )
+    )
+
+
+def _lance_scanner_source_uncast(
+    data_obj: LanceScanner, requested: Optional[pa.Schema]
+) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
+    blob_values = _writes_blob_values(data_obj, requested)
+    open_reader = (
+        data_obj._scanner.to_logical_blobs if blob_values else data_obj.to_reader
+    )
     snapshot = data_obj._snapshot
     replayable = False
     if snapshot is not None:
@@ -2941,6 +3213,8 @@ def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
             key in stable_options or value == defaults[key]
             for key, value in snapshot.items()
         )
-    if replayable:
-        return _WriteSource(data_obj.projected_schema, data_obj.to_reader)
-    return _WriteSource.from_reader(data_obj.to_reader())
+    if not replayable:
+        return _WriteSource.from_reader(open_reader())
+    if blob_values:
+        return _WriteSource(data_obj._scanner.logical_blob_schema(), open_reader)
+    return _WriteSource(data_obj.projected_schema, open_reader)

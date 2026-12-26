@@ -410,6 +410,14 @@ pub trait IndexReader: Send + Sync {
             .buffered(batch_readahead.max(1) as usize);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
+    /// A copy of this reader whose streams end a batch before its decoded rows
+    /// exceed `bytes`, so batches can be shorter than requested. A single row
+    /// above the limit is a batch of its own.
+    ///
+    /// Returns `None` if this reader cannot limit its batches by size.
+    fn with_batch_size_bytes(&self, _bytes: u64) -> Option<Arc<dyn IndexReader>> {
+        None
+    }
     /// Whether the decoder behind this reader splits batches before their i32
     /// offsets overflow.
     ///
@@ -775,16 +783,10 @@ pub struct UpdateCriteria {
 
 /// Filter used when merging existing scalar-index rows during update.
 ///
-/// When we are doing an update we have an opportunity (not a requirement) to
-/// prune fragments from the index.  This can happen because the fragment was
-/// deleted or because it was invalidated (the indexed column was modified).
-/// Pruning these rows can lead to a smaller, more efficient index.  However,
-/// we will always subtract these fragments from the result either way so this
-/// is only an optimization opportunity and not a correctness requirement.
-///
-/// Legacy indexes that store row IDs needed to use a less efficient RowAddrTreeMap
-/// for this approach.  As these indexes fade from support we can hopefully remove
-/// this branch.
+/// Pruning entries outside the output coverage saves space. Within retained
+/// fragments, a merge must exclude entries replaced by the training stream.
+/// Once the merged index advances its dataset version, queries no longer mask
+/// the old entries for overlays incorporated by the merge.
 #[derive(Debug, Clone)]
 pub enum OldIndexDataFilter {
     /// Keeps track of which fragments are still valid and which are no longer valid.
@@ -792,8 +794,8 @@ pub enum OldIndexDataFilter {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
     },
-    /// Keep addresses in retained fragments except for deletion-marked positions.
-    /// The exclusion set stores only deleted offsets, not a mapping for every live row.
+    /// Keep addresses in retained fragments except for offsets in `deleted_rows`,
+    /// which include both deletions and rows replaced by overlays.
     RowAddresses {
         to_keep: RoaringBitmap,
         to_remove: RoaringBitmap,
@@ -805,6 +807,23 @@ pub enum OldIndexDataFilter {
 }
 
 impl OldIndexDataFilter {
+    /// Whether the allow-list is empty, so the entire source index can be skipped.
+    ///
+    /// ```
+    /// use lance_index_core::scalar::OldIndexDataFilter;
+    ///
+    /// let filter = OldIndexDataFilter::RowIds(Default::default());
+    /// assert!(filter.has_empty_allowlist());
+    /// ```
+    pub fn has_empty_allowlist(&self) -> bool {
+        match self {
+            Self::Fragments { to_keep, .. } | Self::RowAddresses { to_keep, .. } => {
+                to_keep.is_empty()
+            }
+            Self::RowIds(ids) => ids.is_empty(),
+        }
+    }
+
     /// Build a boolean mask that keeps only row IDs selected by this filter.
     pub fn filter_row_ids(&self, row_ids: &UInt64Array) -> BooleanArray {
         match self {
@@ -941,6 +960,23 @@ pub fn lookup_batch(
             Arc::new(UInt64Array::from(rows)),
         ],
     )?)
+}
+
+/// Downcast an [`Arc<dyn ScalarIndex>`] to a concrete [`Arc<T>`] without cloning
+/// `T`, preserving the original `Arc` allocation and any weak references to it.
+///
+/// Returns `Err(index)` with the original handle if the concrete type is not `T`.
+pub fn downcast_scalar_index<T: ScalarIndex + 'static>(
+    index: Arc<dyn ScalarIndex>,
+) -> std::result::Result<Arc<T>, Arc<dyn ScalarIndex>> {
+    if index.as_any().is::<T>() {
+        let any: Arc<dyn std::any::Any + Send + Sync> = index;
+        Ok(any
+            .downcast::<T>()
+            .expect("ScalarIndex concrete type verified via is::<T>()"))
+    } else {
+        Err(index)
+    }
 }
 
 /// A trait for a scalar index, a structure that can determine row ids that satisfy scalar queries

@@ -16,6 +16,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::index::segment_merge::{IndexMergePlan, IndexMergeResult};
 use crate::{Error, Result};
 
 /// Statistics for one physical index segment, collected at a dataset read version.
@@ -705,6 +706,69 @@ pub trait DatasetIndexExt {
         Err(Error::not_supported(
             "segment statistics aggregation is not supported by this dataset implementation"
                 .to_owned(),
+        ))
+    }
+
+    /// Plan a distributed merge of an index's segments.
+    ///
+    /// Groups the segments of `index_name` into tasks of `segments_per_task`
+    /// (at least 2). Workers run tasks with [`Self::execute_index_merge_task`]
+    /// and the coordinator publishes the results with
+    /// [`Self::commit_index_merge_results`]. Tasks cover disjoint fragments,
+    /// so workers never contend.
+    ///
+    /// The returned [`IndexMergePlan`] pins the read version, the exact source
+    /// segment UUIDs, each source's base-aware location and claimed coverage,
+    /// and a fingerprint of the index model. Workers revalidate against that
+    /// snapshot, and the commit compare-and-swaps the exact source set, which
+    /// is what makes a plan built at version V safe to publish at V+n.
+    ///
+    /// Only vector indexes can be planned. Planning any other index family
+    /// fails with a not supported error.
+    ///
+    /// `max_segments_to_merge` bounds the plan to the newest qualifying
+    /// segments, and `None` plans every segment.
+    async fn plan_index_segment_merge(
+        &self,
+        _index_name: &str,
+        _segments_per_task: usize,
+        _max_segments_to_merge: Option<usize>,
+    ) -> Result<IndexMergePlan> {
+        Err(Error::not_supported(
+            "index segment merge planning is not supported by this dataset implementation"
+                .to_owned(),
+        ))
+    }
+
+    /// Run one task of an [`IndexMergePlan`] and report what it produced.
+    ///
+    /// Reopens the dataset at the plan's pinned read version, then validates
+    /// the task against that snapshot before writing. Safe to retry: each
+    /// attempt writes its own output and reports a distinct attempt id.
+    async fn execute_index_merge_task(
+        &self,
+        _plan: &IndexMergePlan,
+        _task_id: u32,
+    ) -> Result<IndexMergeResult> {
+        Err(Error::not_supported(
+            "index segment merge execution is not supported by this dataset implementation"
+                .to_owned(),
+        ))
+    }
+
+    /// Publish the merged segments of one fan-out round.
+    ///
+    /// Compare-and-swaps the exact source segments named by `results` and
+    /// treats worker reports as untrusted: output files are checked against
+    /// the store, the segment is opened through the production vector index
+    /// reader, and its durable model and row identity are fenced to the task.
+    async fn commit_index_merge_results(
+        &mut self,
+        _plan: &IndexMergePlan,
+        _results: Vec<IndexMergeResult>,
+    ) -> Result<()> {
+        Err(Error::not_supported(
+            "index segment merge commit is not supported by this dataset implementation".to_owned(),
         ))
     }
 

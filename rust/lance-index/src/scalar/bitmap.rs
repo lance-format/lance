@@ -997,15 +997,10 @@ impl BitmapIndex {
         row_offset: usize,
         metrics: &dyn MetricsCollector,
         reserve: bool,
-    ) -> Result<NullableRowAddrSet> {
+    ) -> Result<Held<RowAddrTreeMap>> {
         metrics.record_comparisons(1);
-        let bitmap = self
-            .load_bitmap_at(row_offset, Some(metrics), reserve)
-            .await?;
-        Ok(NullableRowAddrSet::new(
-            (*bitmap).clone(),
-            RowAddrTreeMap::default(),
-        ))
+        self.load_bitmap_at(row_offset, Some(metrics), reserve)
+            .await
     }
 
     /// The concurrency, windows and conservative memory charge for distinct
@@ -1525,17 +1520,8 @@ impl BitmapIndex {
         let mut merged: BTreeMap<OrderableScalarValue, RowAddrTreeMap> = BTreeMap::new();
         let total_rows = reader.num_rows();
         if total_rows > 0 {
-            // A 4,096-row batch of postings can overflow BinaryArray i32
-            // offsets even when each posting fits. `bitmap_batch_rows` keeps
-            // multi-row batches only when the reader splits by bytes.
-            let mut stream = reader
-                .read_range_stream(
-                    0..total_rows,
-                    Some(&["keys", "bitmaps"]),
-                    bitmap_batch_rows(reader, 4096),
-                    2,
-                )
-                .await?;
+            let mut stream =
+                stream_lookup_rows(reader, 0..total_rows, &["keys", "bitmaps"], 4096, 2).await?;
             while let Some(batch) = stream.try_next().await? {
                 let keys = batch.column_by_name("keys").ok_or_else(|| {
                     Error::corrupt_file_named(
@@ -3347,14 +3333,37 @@ enum MergeBitmapReader<'a> {
     },
 }
 
-// A single posting can approach the i32 offset limit of a BinaryArray.
-// Keep the full sequential I/O range even when decoding one row at a time.
-fn bitmap_batch_rows(reader: &dyn IndexReader, requested: u64) -> u64 {
-    if reader.guarantees_byte_splitting() {
-        requested
+/// Decoded bytes per batch when streaming the bitmaps column. A merge holds a
+/// few batches of every source, so this stays small; it still fits thousands of
+/// the short postings of a column with many values.
+const BITMAP_BATCH_BYTES: u64 = 1024 * 1024;
+
+/// Stream a range of the lookup file in batches of up to `batch_rows` rows.
+///
+/// A single posting can approach the i32 offset limit of a BinaryArray, so the
+/// batches also end at [`BITMAP_BATCH_BYTES`]. A reader that cannot limit them
+/// by size decodes one row at a time. The I/O covers the full range either way.
+async fn stream_lookup_rows(
+    reader: &dyn IndexReader,
+    range: std::ops::Range<usize>,
+    columns: &[&str],
+    batch_rows: u64,
+    readahead: u32,
+) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+    let limited = if reader.guarantees_byte_splitting() {
+        None
+    } else {
+        reader.with_batch_size_bytes(BITMAP_BATCH_BYTES)
+    };
+    let reader = limited.as_deref().unwrap_or(reader);
+    let batch_rows = if reader.guarantees_byte_splitting() {
+        batch_rows
     } else {
         1
-    }
+    };
+    reader
+        .read_range_stream(range, Some(columns), batch_rows, readahead)
+        .await
 }
 
 // Binary offsets are relative to one Arrow array. Keep the decoded batches
@@ -3367,10 +3376,9 @@ struct BitmapWindow {
 
 impl BitmapWindow {
     async fn load(reader: &dyn IndexReader, range: std::ops::Range<usize>) -> Result<Self> {
-        let batch_rows = bitmap_batch_rows(reader, range.len() as u64);
-        let mut stream = reader
-            .read_range_stream(range.clone(), Some(&["bitmaps"]), batch_rows, 1)
-            .await?;
+        let batch_rows = range.len() as u64;
+        let mut stream =
+            stream_lookup_rows(reader, range.clone(), &["bitmaps"], batch_rows, 1).await?;
         let mut batches = Vec::new();
         let mut next = range.start;
         while let Some(batch) = stream.try_next().await? {
@@ -3456,14 +3464,14 @@ impl<'a> SequentialBitmapReader<'a> {
 
         let page_lookup_file = index.lazy_reader.get().await?;
         let num_rows = page_lookup_file.num_rows();
-        let batches = page_lookup_file
-            .read_range_stream(
-                0..num_rows,
-                Some(&["bitmaps"]),
-                bitmap_batch_rows(page_lookup_file.as_ref(), MERGE_BITMAP_BATCH_ROWS),
-                MERGE_BITMAP_READAHEAD,
-            )
-            .await?;
+        let batches = stream_lookup_rows(
+            page_lookup_file.as_ref(),
+            0..num_rows,
+            &["bitmaps"],
+            MERGE_BITMAP_BATCH_ROWS,
+            MERGE_BITMAP_READAHEAD,
+        )
+        .await?;
         Ok(Some(Self {
             index,
             batches,
@@ -7694,18 +7702,14 @@ mod tests {
             .collect();
         assert_eq!(expected, read_bitmap_contents(remap_store.as_ref()).await);
 
-        // Check the decoder batch boundary without allocating 2 GiB of postings.
+        // Small postings share a batch, whatever ends one before its offsets overflow.
         {
             let mut reader = SequentialBitmapReader::open_if_sorted(&left)
                 .await
                 .unwrap()
                 .unwrap();
             reader.read(0).await.unwrap();
-            if version == ConcreteFileVersion::V2_2 {
-                assert_eq!(reader.batch_end, 1);
-            } else {
-                assert!(reader.batch_end > 1);
-            }
+            assert!(reader.batch_end > 1);
         }
 
         let (_dest_dir, dest_store) = test_util::index_store();
@@ -7840,8 +7844,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_value_bitmaps_uses_byte_aware_batch_rows() {
-        // V2.1+ lookup files split by row count alone, so a 4,096-row batch
-        // must fall back to one posting at a time.
+        // V2.1+ lookup files split by row count alone. The reader takes a byte
+        // limit for them, and falls back to one posting at a time without it.
         let tmpdir = TempObjDir::default();
         let store = Arc::new(LanceIndexStore::with_format_version(
             Arc::new(Storage::local()),
@@ -7860,7 +7864,13 @@ mod tests {
             !reader.guarantees_byte_splitting(),
             "current BITMAP lookup files split by row count alone"
         );
-        assert_eq!(bitmap_batch_rows(reader.as_ref(), 4096), 1);
+        let batches = stream_lookup_rows(reader.as_ref(), 0..4, &["bitmaps"], 4096, 1)
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1, "small postings share a batch");
 
         struct RecordingReader {
             inner: Arc<dyn IndexReader>,

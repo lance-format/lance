@@ -36,6 +36,7 @@ mod total_order;
 mod vector;
 
 pub(crate) use filter_schema::TableFilterSchema;
+pub(crate) use sort_view::bound_sort_input;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use aggregate_split::AggregateSplitPlan;
@@ -53,7 +54,9 @@ pub use pagination::{
     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
     encode_page_token,
 };
-pub use partial_state::scan_partial_state;
+pub use partial_state::{
+    LateMaterialization, PartialScanOptions, scan_partial_state, scan_partial_state_with_options,
+};
 pub use source::TakeOperation;
 pub use split::{IndexSplitPolicy, SplitOptions};
 
@@ -79,11 +82,11 @@ use lance_datafusion::projection::{
     ProjectionPlan, inline_derived_columns, parse_schema_with_derived_columns,
 };
 use lance_file::reader::FileReaderOptions;
-use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::query::{FtsQuery, FtsQueryNode, fill_fts_query_column};
 use lance_index::scalar::minhash_lsh::MinHashQuery;
+use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
 use lance_index::vector::{ProbeParams, Query};
 use lance_io::stream::RecordBatchStream;
 // Re-exported so callers of `Scanner::with_row_id_prefilter` can name the mask
@@ -627,6 +630,9 @@ pub struct Scanner {
 
     /// Logical FTS binding, cached independently of the segments searched by a plan.
     fts_index_selection: Option<Arc<fts_selection::FtsIndexSelection>>,
+    /// Columns where FTS bypasses any on-disk inverted index and scans flat
+    /// with the supplied tokenizer settings, keyed by resolved final field ID.
+    flat_fts_params: Option<Arc<HashMap<i32, InvertedIndexParams>>>,
 
     /// MinHash similarity search. The scan source is the index lookup and the
     /// output gains a `_distance` column.
@@ -828,7 +834,7 @@ impl Dataset {
                         "fragment_ids contains duplicate fragment IDs: {fragment_ids:?}"
                     )));
                 }
-                let unknown = &fragment_set - self.table_state.fragment_bitmap.as_ref();
+                let unknown = &fragment_set - self.fragment_bitmap().as_ref();
                 if !unknown.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "fragment_ids contains unknown fragment IDs: {:?}",
@@ -918,7 +924,7 @@ impl Dataset {
                             "Scalar index '{index_name}' segment {segment_uuid} is missing fragment coverage"
                         ))
                     })?;
-                let current_coverage = coverage & self.table_state.fragment_bitmap.as_ref();
+                let current_coverage = coverage & self.fragment_bitmap().as_ref();
                 if current_coverage.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "Scalar index '{index_name}' segment {segment_uuid} does not cover any current dataset fragments"

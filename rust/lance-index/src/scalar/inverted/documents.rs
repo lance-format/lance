@@ -10,7 +10,7 @@
 use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_ids_async};
 use std::borrow::Cow;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::search_memory::{FtsSearchMemory, PostingAllocations, reserve_bytes};
@@ -508,20 +508,24 @@ enum ResidentAddressValues {
     Owned(Arc<Vec<u64>>),
 }
 
-/// Pool-keyed active query memory reservations for the current shared
-/// `UInt64Array` address buffer.
+#[derive(Debug)]
+struct SharedAddressReservationEntry {
+    array: Weak<UInt64Array>,
+    pool_ptr: usize,
+    reservation: Weak<datafusion_execution::memory_pool::MemoryReservation>,
+}
+
+/// Pool-keyed active query memory reservations for live shared `UInt64Array`
+/// address buffers.
 ///
 /// Serialized by a short-lived mutex so concurrent readers on the SAME
-/// `MemoryPool` atomically reuse one `8N` reservation without double-charging,
-/// while readers on DIFFERENT `MemoryPool`s validate and charge their own pool
-/// independently.
+/// `(UInt64Array, MemoryPool)` atomically reuse one `8N` reservation without
+/// double-charging, while readers on DIFFERENT `MemoryPool`s validate and
+/// charge their own pool independently and concurrent array rotations remain
+/// isolated from stale readers.
 #[derive(Debug, Default)]
 struct SharedAddressReservations {
-    array_ptr: usize,
-    by_pool: Vec<(
-        usize,
-        Weak<datafusion_execution::memory_pool::MemoryReservation>,
-    )>,
+    entries: Vec<SharedAddressReservationEntry>,
 }
 
 impl SharedAddressReservations {
@@ -529,17 +533,9 @@ impl SharedAddressReservations {
         Arc::as_ptr(pool) as *const () as usize
     }
 
-    fn array_key(values: &Arc<UInt64Array>) -> usize {
-        Arc::as_ptr(values) as usize
-    }
-
-    fn reset_or_prune(&mut self, array_ptr: usize) {
-        if self.array_ptr != array_ptr {
-            self.array_ptr = array_ptr;
-            self.by_pool.clear();
-        } else {
-            self.by_pool.retain(|(_, weak)| weak.strong_count() > 0);
-        }
+    fn prune_dead(&mut self) {
+        self.entries
+            .retain(|entry| entry.array.strong_count() > 0 && entry.reservation.strong_count() > 0);
     }
 
     /// Attach an already-acquired `reservation` for `(values, pool)` if no live
@@ -551,15 +547,21 @@ impl SharedAddressReservations {
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
         reservation: Arc<datafusion_execution::memory_pool::MemoryReservation>,
     ) -> Arc<datafusion_execution::memory_pool::MemoryReservation> {
-        let array_ptr = Self::array_key(values);
+        let array_ptr = Arc::as_ptr(values);
         let pool_ptr = Self::pool_key(pool);
-        self.reset_or_prune(array_ptr);
-        if let Some((_, weak)) = self.by_pool.iter().find(|(k, _)| *k == pool_ptr)
-            && let Some(existing) = weak.upgrade()
-        {
+        self.prune_dead();
+        if let Some(existing) = self.entries.iter().find_map(|entry| {
+            (entry.array.as_ptr() == array_ptr && entry.pool_ptr == pool_ptr)
+                .then(|| entry.reservation.upgrade())
+                .flatten()
+        }) {
             return existing;
         }
-        self.by_pool.push((pool_ptr, Arc::downgrade(&reservation)));
+        self.entries.push(SharedAddressReservationEntry {
+            array: Arc::downgrade(values),
+            pool_ptr,
+            reservation: Arc::downgrade(&reservation),
+        });
         reservation
     }
 
@@ -569,12 +571,14 @@ impl SharedAddressReservations {
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
         bytes: usize,
     ) -> Result<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
-        let array_ptr = Self::array_key(values);
+        let array_ptr = Arc::as_ptr(values);
         let pool_ptr = Self::pool_key(pool);
-        self.reset_or_prune(array_ptr);
-        if let Some((_, weak)) = self.by_pool.iter().find(|(k, _)| *k == pool_ptr)
-            && let Some(existing) = weak.upgrade()
-        {
+        self.prune_dead();
+        if let Some(existing) = self.entries.iter().find_map(|entry| {
+            (entry.array.as_ptr() == array_ptr && entry.pool_ptr == pool_ptr)
+                .then(|| entry.reservation.upgrade())
+                .flatten()
+        }) {
             return Ok(existing);
         }
         let reservation = datafusion_execution::memory_pool::MemoryConsumer::new(
@@ -585,7 +589,11 @@ impl SharedAddressReservations {
             reserve_bytes(Some(&reservation), bytes)?;
         }
         let reservation = Arc::new(reservation);
-        self.by_pool.push((pool_ptr, Arc::downgrade(&reservation)));
+        self.entries.push(SharedAddressReservationEntry {
+            array: Arc::downgrade(values),
+            pool_ptr,
+            reservation: Arc::downgrade(&reservation),
+        });
         Ok(reservation)
     }
 
@@ -593,9 +601,81 @@ impl SharedAddressReservations {
         &mut self,
         values: &Arc<UInt64Array>,
     ) -> Option<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
-        let array_ptr = Self::array_key(values);
-        self.reset_or_prune(array_ptr);
-        self.by_pool.iter().find_map(|(_, weak)| weak.upgrade())
+        let array_ptr = Arc::as_ptr(values);
+        self.prune_dead();
+        let live = self.entries.iter().find_map(|entry| {
+            (entry.array.as_ptr() == array_ptr)
+                .then(|| entry.reservation.upgrade())
+                .flatten()
+        });
+        if live.is_none() {
+            // Every matching entry for `values` irreversibly failed `upgrade()`;
+            // leave live entries belonging to other arrays untouched.
+            self.entries
+                .retain(|entry| entry.array.as_ptr() != array_ptr);
+        }
+        live
+    }
+}
+
+/// Concurrent wrapper around [`SharedAddressReservations`] with a lock-free
+/// empty fast path for unpooled readers (`memory_pool == None`).
+#[derive(Debug, Default)]
+struct SharedAddressReservationTable {
+    has_entries: AtomicBool,
+    inner: std::sync::Mutex<SharedAddressReservations>,
+}
+
+impl SharedAddressReservationTable {
+    fn reuse_or_register(
+        &self,
+        values: &Arc<UInt64Array>,
+        pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
+        reservation: Arc<datafusion_execution::memory_pool::MemoryReservation>,
+    ) -> Arc<datafusion_execution::memory_pool::MemoryReservation> {
+        let mut guard = self.inner.lock().unwrap();
+        let chosen = guard.reuse_or_register(values, pool, reservation);
+        self.has_entries.store(true, AtomicOrdering::Release);
+        chosen
+    }
+
+    fn get_or_reserve(
+        &self,
+        values: &Arc<UInt64Array>,
+        pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
+        bytes: usize,
+    ) -> Result<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
+        let mut guard = self.inner.lock().unwrap();
+        match guard.get_or_reserve(values, pool, bytes) {
+            Ok(reservation) => {
+                self.has_entries.store(true, AtomicOrdering::Release);
+                Ok(reservation)
+            }
+            Err(err) => {
+                self.has_entries
+                    .store(!guard.entries.is_empty(), AtomicOrdering::Release);
+                Err(err)
+            }
+        }
+    }
+
+    fn any_live(
+        &self,
+        values: &Arc<UInt64Array>,
+    ) -> Option<Arc<datafusion_execution::memory_pool::MemoryReservation>> {
+        if !self.has_entries.load(AtomicOrdering::Acquire) {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let live = guard.any_live(values);
+        self.has_entries
+            .store(!guard.entries.is_empty(), AtomicOrdering::Release);
+        live
+    }
+
+    #[cfg(test)]
+    fn has_entries_flag(&self) -> bool {
+        self.has_entries.load(AtomicOrdering::Acquire)
     }
 }
 
@@ -1586,7 +1666,7 @@ pub(super) struct PartitionDocuments {
     lengths: Arc<OnceCell<Arc<DocLengths>>>,
     projection: Arc<OnceCell<Arc<VersionAddressProjection>>>,
     shared_addresses: Arc<ArcSwapWeak<UInt64Array>>,
-    shared_address_reservations: Arc<std::sync::Mutex<SharedAddressReservations>>,
+    shared_address_reservations: Arc<SharedAddressReservationTable>,
     prewarm_complete: Arc<OnceCell<()>>,
     #[cfg(test)]
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
@@ -2017,9 +2097,7 @@ impl PartitionDocuments {
             lengths: Arc::new(OnceCell::new()),
             projection: Arc::new(OnceCell::new()),
             shared_addresses: Arc::new(ArcSwapWeak::from(Weak::new())),
-            shared_address_reservations: Arc::new(std::sync::Mutex::new(
-                SharedAddressReservations::default(),
-            )),
+            shared_address_reservations: Arc::new(SharedAddressReservationTable::default()),
             prewarm_complete: Arc::new(OnceCell::new()),
             #[cfg(test)]
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
@@ -2240,7 +2318,13 @@ impl PartitionDocuments {
     }
 
     pub(crate) fn projection_resident(&self) -> bool {
-        self.resident_address_projection().is_some()
+        let Some(projection) = self.projection.get() else {
+            return false;
+        };
+        match &projection.addresses {
+            AddressValues::Owned(_) => true,
+            AddressValues::Shared { .. } => self.shared_addresses.load().strong_count() > 0,
+        }
     }
 
     #[cfg(test)]
@@ -2356,12 +2440,11 @@ impl PartitionDocuments {
             Some((pool, reservation))
                 if self.remapper.is_none() && self.batch_remapper.is_none() =>
             {
-                Some(
-                    self.shared_address_reservations
-                        .lock()
-                        .unwrap()
-                        .reuse_or_register(&row_ids, pool, reservation),
-                )
+                Some(self.shared_address_reservations.reuse_or_register(
+                    &row_ids,
+                    pool,
+                    reservation,
+                ))
             }
             Some((_, reservation)) => Some(reservation),
             None => None,
@@ -2452,20 +2535,39 @@ impl PartitionDocuments {
     }
 
     pub(super) fn resident_address_projection(&self) -> Option<ResidentAddressProjection> {
-        let projection = self.projection.get()?.clone();
+        let projection = self.projection.get()?;
         let (shared_addresses, shared_reservation) = match &projection.addresses {
             AddressValues::Shared { .. } => {
                 let values = self.shared_addresses.load().upgrade()?;
-                let reservation = self
-                    .shared_address_reservations
-                    .lock()
-                    .unwrap()
-                    .any_live(&values);
+                let reservation = self.shared_address_reservations.any_live(&values);
                 (Some(values), reservation)
             }
             AddressValues::Owned(_) => (None, None),
         };
         projection.resident_with_reservation(shared_addresses, shared_reservation)
+    }
+
+    /// Return whether this partition has an already-resident, unremapped, dense
+    /// row-address projection whose cached validation proved strictly ascending
+    /// addresses in local DocId order.
+    ///
+    /// This check is read-only and non-triggering: it never reads `docs.lance`,
+    /// starts validation, or traverses documents, and it rejects any remapper,
+    /// owned/remapped projection, deleted-slot bitmap (`live_docs`), evicted
+    /// shared buffer, or non-`Ordered` validation state.
+    pub(crate) fn has_resident_ordered_unremapped_addresses(&self) -> bool {
+        if self.remapper.is_some() || self.batch_remapper.is_some() {
+            return false;
+        }
+        let Some(projection) = self.projection.get() else {
+            return false;
+        };
+        matches!(projection.addresses, AddressValues::Shared { .. })
+            && projection.live_docs.is_none()
+            && self.shared_addresses.load().strong_count() > 0
+            && CachedRowAddressOrder::from_raw(
+                projection.ordered_validation.load(AtomicOrdering::Acquire),
+            ) == CachedRowAddressOrder::Ordered
     }
 
     /// Atomically pin a resident address projection and acquire (or reuse) a
@@ -2483,7 +2585,7 @@ impl PartitionDocuments {
             Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
         )>,
     > {
-        let Some(projection) = self.projection.get().cloned() else {
+        let Some(projection) = self.projection.get() else {
             return Ok(None);
         };
         match &projection.addresses {
@@ -2495,17 +2597,12 @@ impl PartitionDocuments {
                     return Ok(None);
                 };
                 let reservation = match memory_pool {
-                    Some(pool) => Some(
-                        self.shared_address_reservations
-                            .lock()
-                            .unwrap()
-                            .get_or_reserve(&values, pool, self.retained_address_bytes())?,
-                    ),
-                    None => self
-                        .shared_address_reservations
-                        .lock()
-                        .unwrap()
-                        .any_live(&values),
+                    Some(pool) => Some(self.shared_address_reservations.get_or_reserve(
+                        &values,
+                        pool,
+                        self.retained_address_bytes(),
+                    )?),
+                    None => self.shared_address_reservations.any_live(&values),
                 };
                 Ok(projection
                     .resident_with_reservation(Some(values), reservation.clone())
@@ -2598,7 +2695,7 @@ impl PartitionDocuments {
         // cold-to-warm race never calls `try_grow` a second time on the same pool:
         // if another pool warmed the array, bind our existing reservation; if the
         // same pool warmed it, reuse its live reservation and drop our redundant one.
-        if let Some(projection) = self.projection.get().cloned() {
+        if let Some(projection) = self.projection.get() {
             match &projection.addresses {
                 AddressValues::Owned(_) => {
                     if let Some(proj) = projection.resident_with_reservation(None, None) {
@@ -2610,15 +2707,9 @@ impl PartitionDocuments {
                         let chosen = match pool_reservation {
                             Some((pool, res)) => Some(
                                 self.shared_address_reservations
-                                    .lock()
-                                    .unwrap()
                                     .reuse_or_register(&values, pool, res),
                             ),
-                            None => self
-                                .shared_address_reservations
-                                .lock()
-                                .unwrap()
-                                .any_live(&values),
+                            None => self.shared_address_reservations.any_live(&values),
                         };
                         if let Some(proj) =
                             projection.resident_with_reservation(Some(values), chosen.clone())
@@ -2763,12 +2854,12 @@ impl PartitionDocuments {
             return Some(DocVisibility::All);
         }
 
+        if !mask.is_select_all() && materialize_selected {
+            return None;
+        }
         let projection = self.resident_address_projection()?;
         if mask.is_select_all() {
-            return Some(DocVisibility::Selected(projection.live_doc_ids()));
-        }
-        if materialize_selected {
-            None
+            Some(DocVisibility::Selected(projection.live_doc_ids()))
         } else {
             Some(DocVisibility::Filtered { projection, mask })
         }
@@ -2806,7 +2897,7 @@ impl PartitionDocuments {
         // so subsequent warm queries resolve addresses in O(1) memory with 0 I/O.
         const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
         if self.len() > SPARSE_ADDRESS_MIN_PARTITION_DOCS
-            && self.shared_addresses.load().upgrade().is_none()
+            && self.shared_addresses.load().strong_count() == 0
             && self.prefer_sparse_document_read(doc_ids.len())
             && self
                 .index_cache
@@ -2949,13 +3040,13 @@ impl PartitionDocuments {
         }
         self.validate_doc_ids(doc_ids)?;
 
-        let addresses_need_sparse_read = self.resident_address_projection().is_none()
+        let addresses_need_sparse_read = !self.projection_resident()
             && self.remapper.is_none()
             && self.batch_remapper.is_none()
-            && self.shared_addresses.load().upgrade().is_none()
+            && self.shared_addresses.load().strong_count() == 0
             && self.prefer_sparse_document_read(doc_ids.len());
         let lengths_need_sparse_read =
-            self.cached_lengths().is_none() && self.prefer_sparse_document_read(doc_ids.len());
+            self.lengths.get().is_none() && self.prefer_sparse_document_read(doc_ids.len());
         if addresses_need_sparse_read && lengths_need_sparse_read {
             let ranges = doc_ids
                 .iter()
@@ -3769,6 +3860,13 @@ mod tests {
 
         fn remap_row_ids_record_batch(&self, _: RecordBatch, _: usize) -> Result<RecordBatch> {
             unreachable!("not used by document projection tests")
+        }
+    }
+
+    #[async_trait]
+    impl BatchRowIdRemapper for TestRemapper {
+        async fn remap_row_ids(&self, row_ids: &[u64]) -> Result<Vec<Option<u64>>> {
+            Ok(row_ids.iter().map(|&id| self.remap_row_id(id)).collect())
         }
     }
 
@@ -5235,5 +5333,403 @@ mod tests {
         );
         assert!(!documents.lengths_loaded());
         assert!(!documents.projection_loaded());
+    }
+
+    #[tokio::test]
+    async fn resident_ordered_unremapped_address_gate_enforces_all_guards() {
+        let (_directory, store, cache) = test_store();
+        for (path, addrs) in [
+            ("ordered.lance", [10, 20, 30]),
+            ("unordered.lance", [30, 20, 10]),
+            ("duplicate.lance", [10, 10, 20]),
+        ] {
+            write_documents(
+                store.as_ref(),
+                path,
+                UInt64Array::from_iter_values(addrs),
+                UInt32Array::from_iter_values([2, 3, 5]),
+                Some("10"),
+            )
+            .await;
+        }
+
+        // Cold and loaded-but-unvalidated projections fail closed without I/O or scanning.
+        let ordered = open_documents(store.clone(), "ordered.lance", cache.as_ref(), None)
+            .await
+            .unwrap();
+        assert!(!ordered.has_resident_ordered_unremapped_addresses());
+        assert!(!ordered.projection_loaded());
+        let loaded = ordered.address_projection().await.unwrap();
+        assert!(!ordered.has_resident_ordered_unremapped_addresses());
+        assert_eq!(loaded.ordered_validation_visited_docs(), 0);
+        ordered.prewarm().await.unwrap();
+        assert!(ordered.has_resident_ordered_unremapped_addresses());
+
+        // Evicted shared buffer fails closed even while `Ordered` stays cached.
+        let no_cache = LanceCache::no_cache();
+        let evicted = open_documents(store.clone(), "ordered.lance", &no_cache, None)
+            .await
+            .unwrap();
+        {
+            let resident = evicted.address_projection().await.unwrap();
+            resident.try_ordered_row_addresses().unwrap();
+            assert!(evicted.has_resident_ordered_unremapped_addresses());
+        }
+        assert!(evicted.prewarm_status().ascending_addresses_ready);
+        assert!(!evicted.projection_resident());
+        assert!(!evicted.has_resident_ordered_unremapped_addresses());
+
+        // OutOfOrder and Duplicate projections are rejected.
+        for path in ["unordered.lance", "duplicate.lance"] {
+            let docs = open_documents(store.clone(), path, cache.as_ref(), None)
+                .await
+                .unwrap();
+            docs.prewarm().await.unwrap();
+            assert!(!docs.has_resident_ordered_unremapped_addresses(), "{path}");
+        }
+
+        // Sync/batch remappers and Owned/live_docs projections (even rebound without remapper) are rejected.
+        let remapper = Arc::new(TestRemapper {
+            mapping: HashMap::new(),
+        });
+        let sync: Arc<dyn RowIdRemapper> = remapper.clone();
+        let batch: Arc<dyn BatchRowIdRemapper> = remapper;
+        for remapping in [
+            DocumentRemapping::Sync(sync.clone()),
+            DocumentRemapping::Batch(batch),
+        ] {
+            assert!(
+                !ordered
+                    .with_store(store.clone(), Some(remapping))
+                    .has_resident_ordered_unremapped_addresses()
+            );
+        }
+        let remapped = open_documents(store.clone(), "ordered.lance", cache.as_ref(), Some(sync))
+            .await
+            .unwrap();
+        remapped.prewarm().await.unwrap();
+        assert!(
+            !remapped
+                .with_store(store, None)
+                .has_resident_ordered_unremapped_addresses()
+        );
+    }
+
+    #[test]
+    fn shared_address_reservation_table_transitions_and_stale_array_isolation() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+
+        let table = SharedAddressReservationTable::default();
+        let v1 = Arc::new(UInt64Array::from_iter_values([1, 2, 3, 4]));
+        let v2 = Arc::new(UInt64Array::from_iter_values([5, 6, 7, 8]));
+        let pool1: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let pool2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16));
+
+        // Fresh table stays lock-free empty.
+        assert!(!table.has_entries_flag());
+        assert!(table.any_live(&v1).is_none());
+        assert!(!table.has_entries_flag());
+
+        // Register reservation for v1 on pool1, then verify reuse_or_register
+        // deduplicates a redundant reservation on the same (array, pool).
+        let r1_raw = MemoryConsumer::new("test_r1").register(&pool1);
+        reserve_bytes(Some(&r1_raw), 256).unwrap();
+        let res1 = table.reuse_or_register(&v1, &pool1, Arc::new(r1_raw));
+        assert!(table.has_entries_flag());
+        assert_eq!(pool1.reserved(), 256);
+        assert!(table.any_live(&v1).is_some());
+
+        let r1_dup_raw = MemoryConsumer::new("test_r1_dup").register(&pool1);
+        reserve_bytes(Some(&r1_dup_raw), 256).unwrap();
+        let res1_reused = table.reuse_or_register(&v1, &pool1, Arc::new(r1_dup_raw));
+        assert!(Arc::ptr_eq(&res1, &res1_reused));
+        assert_eq!(pool1.reserved(), 256);
+        drop(res1_reused);
+
+        // Register reservation for v2 on pool2 concurrently with v1.
+        let res2 = table.get_or_reserve(&v2, &pool2, 512).unwrap();
+        assert!(table.has_entries_flag());
+        assert_eq!(pool2.reserved(), 512);
+
+        // Drop v1's reservation (v1 still held by a preempted reader).
+        drop(res1);
+        assert_eq!(pool1.reserved(), 0);
+
+        // Stale any_live(&v1) and failing get_or_reserve(&v1, tiny_pool) must NOT
+        // clobber v2's live reservation or clear has_entries.
+        assert!(table.any_live(&v1).is_none());
+        assert!(table.has_entries_flag());
+        assert!(table.get_or_reserve(&v1, &tiny_pool, 512).is_err());
+        assert!(table.has_entries_flag());
+        assert!(table.any_live(&v2).is_some());
+
+        // Second pooled caller on (v2, pool2) reuses res2 without double-charging.
+        let res2_again = table.get_or_reserve(&v2, &pool2, 512).unwrap();
+        assert!(Arc::ptr_eq(&res2, &res2_again));
+        assert_eq!(pool2.reserved(), 512);
+        drop(res2_again);
+
+        // Once v2's last reservation drops, any_live prunes dead entries and resets has_entries.
+        drop(res2);
+        assert_eq!(pool2.reserved(), 0);
+        assert!(table.any_live(&v2).is_none());
+        assert!(!table.has_entries_flag());
+
+        // Failed get_or_reserve on empty table leaves has_entries == false.
+        assert!(table.get_or_reserve(&v2, &tiny_pool, 512).is_err());
+        assert!(!table.has_entries_flag());
+
+        // Dropping the array itself while a reservation survives lets prune_dead
+        // reclaim the dead entry and clear has_entries on both any_live and a
+        // failing get_or_reserve (true -> false error transition).
+        let v3 = Arc::new(UInt64Array::from_iter_values([9, 10]));
+        let res3 = table.get_or_reserve(&v3, &pool1, 128).unwrap();
+        assert!(table.has_entries_flag());
+        drop(v3);
+        assert!(table.get_or_reserve(&v2, &tiny_pool, 512).is_err());
+        assert!(!table.has_entries_flag());
+        drop(res3);
+        assert_eq!(pool1.reserved(), 0);
+
+        let v4 = Arc::new(UInt64Array::from_iter_values([11, 12]));
+        let res4 = table.get_or_reserve(&v4, &pool1, 128).unwrap();
+        assert!(table.has_entries_flag());
+        drop(v4);
+        assert!(table.any_live(&v2).is_none());
+        assert!(!table.has_entries_flag());
+        drop(res4);
+        assert_eq!(pool1.reserved(), 0);
+    }
+
+    #[test]
+    fn shared_address_reservation_table_concurrent_pooled_and_unpooled_stress() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
+        use std::sync::Barrier;
+
+        let table = Arc::new(SharedAddressReservationTable::default());
+        let shared_addresses = Arc::new(ArcSwapWeak::from(Weak::new()));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024));
+
+        // Phase 1: Barrier-synchronized concurrent get_or_reserve charges the pool once.
+        let v1 = Arc::new(UInt64Array::from_iter_values([1, 2, 3, 4]));
+        shared_addresses.store(Arc::downgrade(&v1));
+        let workers = 8usize;
+        let start = Barrier::new(workers);
+        let check = Barrier::new(workers);
+        let reservations: Vec<Arc<MemoryReservation>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let table = table.clone();
+                    let pool = pool.clone();
+                    let v1 = v1.clone();
+                    let start = &start;
+                    let check = &check;
+                    s.spawn(move || {
+                        start.wait();
+                        let res = table.get_or_reserve(&v1, &pool, 4096).unwrap();
+                        check.wait();
+                        assert_eq!(pool.reserved(), 4096);
+                        res
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for res in &reservations[1..] {
+            assert!(Arc::ptr_eq(&reservations[0], res));
+        }
+        drop(reservations);
+        assert_eq!(pool.reserved(), 0);
+        // Reset table to the lock-free empty state before Phase 2.
+        assert!(table.any_live(&v1).is_none());
+        assert!(!table.has_entries_flag());
+
+        // Phase 2: Un-barriered concurrent array rotation + raw Release-Acquire
+        // visibility + stale-reader isolation. The start barrier fires BEFORE
+        // the writer registers and publishes `v_next`, so fresh readers spin on
+        // `shared_addresses` and immediately probe `any_live` without any
+        // post-publish barrier.
+        for _ in 0..64 {
+            shared_addresses.store(Arc::downgrade(&v1));
+            let v_next = Arc::new(UInt64Array::from_iter_values([10, 20, 30, 40]));
+            let r_raw = MemoryConsumer::new("test_rotate").register(&pool);
+            reserve_bytes(Some(&r_raw), 2048).unwrap();
+            let start_phase2 = Barrier::new(9);
+            let hold_done = Barrier::new(9);
+            std::thread::scope(|s| {
+                let table_w = table.clone();
+                let shared_w = shared_addresses.clone();
+                let pool_w = pool.clone();
+                let v_next_w = v_next.clone();
+                let start_ref = &start_phase2;
+                let hold_done_ref = &hold_done;
+                s.spawn(move || {
+                    start_ref.wait();
+                    let chosen = table_w.reuse_or_register(&v_next_w, &pool_w, Arc::new(r_raw));
+                    shared_w.store(Arc::downgrade(&v_next_w));
+                    hold_done_ref.wait();
+                    drop(chosen);
+                });
+
+                // 4 stale readers concurrently hammer any_live(&v1) during rotation.
+                for _ in 0..4 {
+                    let table_r = table.clone();
+                    let v1_r = v1.clone();
+                    let start_ref = &start_phase2;
+                    let hold_done_ref = &hold_done;
+                    s.spawn(move || {
+                        start_ref.wait();
+                        for _ in 0..64 {
+                            assert!(table_r.any_live(&v1_r).is_none());
+                        }
+                        hold_done_ref.wait();
+                    });
+                }
+
+                // 4 fresh readers race against publication: once `shared_addresses`
+                // yields `v_next`, Release-Acquire ordering guarantees `any_live` sees
+                // `v_next`'s live reservation despite concurrent stale `any_live(&v1)`.
+                for _ in 0..4 {
+                    let table_r = table.clone();
+                    let shared_r = shared_addresses.clone();
+                    let v_next_r = v_next.clone();
+                    let start_ref = &start_phase2;
+                    let hold_done_ref = &hold_done;
+                    s.spawn(move || {
+                        start_ref.wait();
+                        let observed = loop {
+                            if let Some(upgraded) = shared_r.load().upgrade()
+                                && Arc::ptr_eq(&upgraded, &v_next_r)
+                            {
+                                break upgraded;
+                            }
+                            std::hint::spin_loop();
+                        };
+                        assert!(table_r.any_live(&observed).is_some());
+                        for _ in 0..32 {
+                            assert!(table_r.any_live(&observed).is_some());
+                        }
+                        hold_done_ref.wait();
+                    });
+                }
+            });
+            assert_eq!(pool.reserved(), 0);
+            assert!(table.any_live(&v_next).is_none());
+            assert!(!table.has_entries_flag());
+        }
+    }
+
+    #[tokio::test]
+    async fn projection_resident_and_shared_reservation_table_lifecycle() {
+        use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let (_directory, store, cache) = eviction_test_store();
+        let store: Arc<dyn IndexStore> = store;
+        write_documents(
+            store.as_ref(),
+            "lifecycle.lance",
+            UInt64Array::from_iter_values([10, 20, 30]),
+            UInt32Array::from_iter_values([2, 3, 5]),
+            Some("10"),
+        )
+        .await;
+
+        let docs = open_documents(store.clone(), "lifecycle.lance", cache.as_ref(), None)
+            .await
+            .unwrap();
+        let rebound = docs.with_store_and_cache(store.clone(), None, Some(cache.as_ref()));
+
+        // 1. Uninitialized state.
+        assert!(!docs.projection_resident());
+        assert!(!rebound.projection_resident());
+        assert!(!docs.shared_address_reservations.has_entries_flag());
+
+        // 2. Unpooled warm load leaves reservation table on the lock-free empty path.
+        docs.prewarm().await.unwrap();
+        assert!(docs.projection_resident());
+        assert!(rebound.projection_resident());
+        assert!(docs.has_resident_ordered_unremapped_addresses());
+        assert!(!docs.shared_address_reservations.has_entries_flag());
+        let unpooled = docs.resident_address_projection().unwrap();
+        assert!(!unpooled.has_query_reservation());
+        drop(unpooled);
+
+        // 3. Pooled reservation registered on `docs` is visible to `with_store_and_cache` clone.
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let (pooled_proj, pooled_res) = docs
+            .acquire_resident_address_projection(Some(&pool))
+            .unwrap()
+            .unwrap();
+        assert!(pooled_res.is_some());
+        assert!(docs.shared_address_reservations.has_entries_flag());
+        assert!(rebound.shared_address_reservations.has_entries_flag());
+        let via_rebound = rebound.resident_address_projection().unwrap();
+        assert!(via_rebound.has_query_reservation());
+
+        // 4. Held ResidentAddressProjection keeps projection_resident() true after cache.clear()
+        //    until all handles drop.
+        cache.clear().await;
+        assert!(docs.projection_resident());
+        assert!(docs.has_resident_ordered_unremapped_addresses());
+        drop(via_rebound);
+        drop(pooled_proj);
+        drop(pooled_res);
+        assert_eq!(pool.reserved(), 0);
+        assert!(!docs.projection_resident());
+        assert!(!docs.has_resident_ordered_unremapped_addresses());
+
+        // 5. Reloading unpooled leaves dead entries flagged until probed.
+        //    Verify immediate_visibility early-returns on (!select_all && materialize_selected)
+        //    without probing resident_address_projection()/any_live(), then verify probing resets
+        //    has_entries_flag to false on both handles.
+        let reloaded = docs.address_projection().await.unwrap();
+        assert!(docs.projection_resident());
+        assert!(!reloaded.has_query_reservation());
+        assert!(docs.shared_address_reservations.has_entries_flag());
+
+        let selective_mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            10_u64, 30_u64,
+        ])));
+        let empty_mask = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::new()));
+        assert!(
+            docs.immediate_visibility(selective_mask.clone(), true)
+                .is_none()
+        );
+        // Still true: early return bypassed resident_address_projection() / any_live().
+        assert!(docs.shared_address_reservations.has_entries_flag());
+        assert!(matches!(
+            docs.immediate_visibility(empty_mask, true),
+            Some(DocVisibility::Selected(_))
+        ));
+        assert!(matches!(
+            docs.immediate_visibility(selective_mask, false),
+            Some(DocVisibility::Filtered { .. })
+        ));
+        assert!(!docs.shared_address_reservations.has_entries_flag());
+        assert!(!rebound.shared_address_reservations.has_entries_flag());
+        drop(reloaded);
+
+        // 6. Owned (remapped) projection stays projection_resident() == true even without cache,
+        //    and immediate_visibility(all_rows, true) still returns Selected(live_doc_ids).
+        let remapper = Arc::new(TestRemapper {
+            mapping: HashMap::from([(10, Some(100)), (20, Some(200)), (30, Some(300))]),
+        });
+        let owned = open_documents(
+            store,
+            "lifecycle.lance",
+            &LanceCache::no_cache(),
+            Some(remapper),
+        )
+        .await
+        .unwrap();
+        assert!(!owned.projection_resident());
+        let _ = owned.address_projection().await.unwrap();
+        assert!(owned.projection_resident());
+        assert!(!owned.has_resident_ordered_unremapped_addresses());
+        assert!(matches!(
+            owned.immediate_visibility(Arc::new(RowAddrMask::all_rows()), true),
+            Some(DocVisibility::Selected(_))
+        ));
     }
 }

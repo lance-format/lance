@@ -914,4 +914,54 @@ class AggregateSplitPlanTest {
       }
     }
   }
+
+  @Test
+  void mergeAcceptsWorkersOnDifferentRoots() throws Exception {
+    try (BufferAllocator setup = new RootAllocator();
+        Dataset ignored = createDataset(setup)) {}
+    String uri = path.toString();
+    // The states of this scan include VarChar and LargeList vectors.
+    ScanOptions scan = aggregateScan("ordered").filter("id < 11").build();
+    // Each dataset has its own root allocator.
+    try (Dataset coordinator = Dataset.open().uri(uri).build();
+        Dataset dataset1 = Dataset.open().uri(uri).build();
+        Dataset dataset2 = Dataset.open().uri(uri).build();
+        LanceScanner scanner = coordinator.newScan(scan);
+        LanceScanner scanner1 = dataset1.newScan(new ScanOptions.Builder(scan).build());
+        LanceScanner scanner2 = dataset2.newScan(new ScanOptions.Builder(scan).build());
+        AggregateSplitPlan plan =
+            scanner.planAggregateSplits(SplitOptions.builder().maxRows(8).build());
+        ArrowReader ordinary = scanner.scanBatches()) {
+      assertEquals(2, plan.getSplits().size());
+      ArrowReader worker1 = scanner1.executeAggregateSplit(plan.getSplits().get(0));
+      ArrowReader worker2 = scanner2.executeAggregateSplit(plan.getSplits().get(1));
+      ArrowReader partials =
+          new EmptyReader(dataset1.allocator(), null) {
+            private ArrowReader current = worker1;
+
+            @Override
+            public VectorSchemaRoot getVectorSchemaRoot() throws IOException {
+              return current.getVectorSchemaRoot();
+            }
+
+            @Override
+            public boolean loadNextBatch() throws IOException {
+              if (current.loadNextBatch()) {
+                return true;
+              }
+              current = worker2;
+              return current.loadNextBatch();
+            }
+
+            @Override
+            protected void closeReadSource() throws IOException {
+              worker1.close();
+              worker2.close();
+            }
+          };
+      try (ArrowReader merged = plan.merge(partials)) {
+        assertEquals(rows(ordinary), rows(merged));
+      }
+    }
+  }
 }

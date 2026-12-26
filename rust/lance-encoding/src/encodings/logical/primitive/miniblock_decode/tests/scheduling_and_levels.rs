@@ -3,6 +3,50 @@
 
 use super::*;
 
+#[rstest]
+#[case::no_levels_with_def(vec![], Some(vec![]), 0, PreambleAction::Absent, 0..1)]
+#[case::no_levels_without_def(vec![], None, 0, PreambleAction::Absent, 1..2)]
+#[case::skip_without_row_start(vec![0, 0], Some(vec![0, 0]), 2, PreambleAction::Skip, 0..1)]
+#[case::take_without_row_start(vec![0, 0], Some(vec![0, 0]), 2, PreambleAction::Take, 0..1)]
+#[case::unexpected_preamble(vec![0, 1], None, 2, PreambleAction::Absent, 0..1)]
+#[case::reversed_range(vec![1, 0, 1], None, 3, PreambleAction::Absent, std::ops::Range { start: 2, end: 1 })]
+#[case::start_past_last_row(vec![1, 0], Some(vec![0, 0]), 2, PreambleAction::Absent, 1..2)]
+#[case::start_past_last_row_without_def(vec![1, 0], None, 2, PreambleAction::Absent, 1..2)]
+#[case::end_past_last_row(vec![1, 0], Some(vec![0, 0]), 2, PreambleAction::Absent, 0..2)]
+#[case::end_past_last_row_without_def(vec![1, 0], None, 2, PreambleAction::Absent, 0..2)]
+#[case::end_past_last_row_after_preamble(vec![0, 1, 0], Some(vec![0, 0, 0]), 3, PreambleAction::Skip, 0..2)]
+#[case::start_past_last_invisible_row(vec![1, 1], Some(vec![1, 1]), 0, PreambleAction::Absent, 2..3)]
+fn test_map_range_rejects_inconsistent_levels(
+    #[case] rep: Vec<u16>,
+    #[case] def: Option<Vec<u16>>,
+    #[case] total_items: u64,
+    #[case] preamble_action: PreambleAction,
+    #[case] range: std::ops::Range<u64>,
+) {
+    let direct = DecodeMiniBlockTask::map_range(
+        range.clone(),
+        Some(&rep),
+        def.as_ref(),
+        1,
+        0,
+        total_items,
+        preamble_action,
+    );
+    let streamed = ChunkRepDefCursor::new(1, 0, total_items).map_range(
+        range,
+        Some(&rep),
+        def.as_deref(),
+        preamble_action,
+    );
+    for result in [direct, streamed] {
+        let error = result.expect_err("levels that cannot hold the requested rows must fail");
+        assert!(
+            matches!(error, lance_core::Error::CorruptFile { .. }),
+            "unexpected error: {error:?}"
+        );
+    }
+}
+
 #[test]
 fn test_map_range() {
     // Null in the middle
@@ -22,7 +66,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -55,7 +100,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -83,7 +129,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -111,7 +158,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -139,7 +187,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -169,7 +218,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -187,7 +237,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -215,7 +266,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -233,7 +285,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -259,7 +312,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -277,7 +331,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -304,7 +359,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Absent,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -330,7 +386,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Take,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -356,7 +413,8 @@ fn test_map_range() {
             max_visible_def,
             total_items,
             PreambleAction::Skip,
-        );
+        )
+        .unwrap();
         assert_eq!(item_range, expected_item_range);
         assert_eq!(level_range, expected_level_range);
     };
@@ -1193,7 +1251,7 @@ fn miniblock_levels_reject_non_wrapped_count_mismatch() {
     let error =
         DecodeMiniBlockTask::resolve_num_levels(Some(&decompressor), Some(&frame), None, None, 7)
             .unwrap_err();
-    assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
     assert!(error.to_string().contains("not congruent modulo 65536"));
 }
 
@@ -1213,11 +1271,97 @@ fn miniblock_levels_reject_cross_stream_count_disagreement() {
         7,
     )
     .unwrap_err();
-    assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
     assert!(
         error
             .to_string()
             .contains("structural streams disagree on the level count")
+    );
+}
+
+#[rstest]
+#[case::rep_codec_without_payload(true, false, false, false, "repetition")]
+#[case::rep_payload_without_codec(false, true, false, false, "repetition")]
+#[case::def_codec_without_payload(false, false, true, false, "definition")]
+#[case::def_payload_without_codec(false, false, false, true, "definition")]
+fn miniblock_levels_reject_codec_payload_presence_disagreement(
+    #[case] has_rep_codec: bool,
+    #[case] has_rep_payload: bool,
+    #[case] has_def_codec: bool,
+    #[case] has_def_payload: bool,
+    #[case] stream: &str,
+) {
+    let decompressor = ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 16 });
+    let frame = LanceBuffer::reinterpret_vec(vec![0_u16; 4]);
+    let codec = |present: bool| present.then_some(&decompressor as &dyn BlockDecompressor);
+    let payload = |present: bool| present.then_some(&frame);
+
+    let error = DecodeMiniBlockTask::resolve_num_levels(
+        codec(has_rep_codec),
+        payload(has_rep_payload),
+        codec(has_def_codec),
+        payload(has_def_payload),
+        4,
+    )
+    .expect_err("a codec and its payload must be present together");
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
+    assert!(
+        error.to_string().contains(stream),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("page layout and the chunk disagree"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn miniblock_levels_reject_a_decoded_count_that_does_not_match() {
+    /// Answers every request with one value fewer than asked, as a codec whose
+    /// payload is shorter than the page claims would.
+    #[derive(Debug)]
+    struct ShortDecompressor;
+
+    impl BlockDecompressor for ShortDecompressor {
+        fn decompress(
+            &self,
+            _data: Option<LanceBuffer>,
+            num_values: u64,
+        ) -> crate::Result<DataBlock> {
+            let num_values = num_values - 1;
+            Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+                num_values,
+                data: LanceBuffer::reinterpret_vec(vec![0_u16; num_values as usize]),
+                bits_per_value: 16,
+                block_info: BlockInfo::new(),
+            }))
+        }
+    }
+
+    let error =
+        DecodeMiniBlockTask::decode_levels(&ShortDecompressor, LanceBuffer::from(vec![0_u8; 8]), 4)
+            .unwrap_err();
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
+    assert!(
+        error.to_string().contains("decoded 3 values, expected 4"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn miniblock_levels_reject_a_width_other_than_16_bits() {
+    let decompressor = ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 });
+    let frame = LanceBuffer::reinterpret_vec(vec![0_u32; 4]);
+
+    let error = DecodeMiniBlockTask::decode_levels(&decompressor, frame, 4).unwrap_err();
+    assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
+    assert!(
+        error
+            .to_string()
+            .contains("decoded 32 bits per value, expected 16"),
+        "unexpected error: {error}"
     );
 }
 
@@ -1297,6 +1441,7 @@ mod wrapped_bitpacked_levels {
             chunks: Vec::new(),
             instructions: Vec::new(),
             has_large_chunk: false,
+            variable_plan: Default::default(),
         };
         (task, LanceBuffer::from(bytes))
     }
@@ -1367,7 +1512,7 @@ mod wrapped_bitpacked_levels {
             6520,
         )
         .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(matches!(error, Error::CorruptFile { .. }));
         assert!(error.to_string().contains("structural streams disagree"));
     }
 
@@ -1452,7 +1597,8 @@ fn test_chunk_repdef_cursor_edge_cases() {
                     *action,
                 );
                 assert_eq!(
-                    actual, expected,
+                    actual.unwrap(),
+                    expected.unwrap(),
                     "mismatch at query {idx} ({range:?}, {action:?})"
                 );
             }
@@ -1542,10 +1688,11 @@ fn test_chunk_repdef_cursor_edge_cases() {
         1,
         0,
         2,
-        &[(0..0, PreambleAction::Take), (0..1, PreambleAction::Take)],
+        &[(0..0, PreambleAction::Take)],
     );
 
-    // No definition levels (`def == None`), including preamble Skip/Take and `end == total_items`.
+    // No definition levels (`def == None`), including preamble Skip/Take and a range ending at
+    // the last row.
     assert_sequence(
         Some(&[0, 1, 0, 1, 1]),
         None,
@@ -1557,7 +1704,7 @@ fn test_chunk_repdef_cursor_edge_cases() {
             (0..0, PreambleAction::Skip),
             (0..1, PreambleAction::Skip),
             (1..2, PreambleAction::Skip),
-            (2..5, PreambleAction::Skip),
+            (2..3, PreambleAction::Skip),
             (0..3, PreambleAction::Skip),
         ],
     );
@@ -1694,7 +1841,11 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 total_items,
                 PreambleAction::Take,
             );
-            assert_eq!(actual, expected, "case {case} leading Take mismatch");
+            assert_eq!(
+                actual.unwrap(),
+                expected.unwrap(),
+                "case {case} leading Take mismatch"
+            );
         }
 
         let mut row = 0usize;
@@ -1711,7 +1862,11 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                     total_items,
                     base_action,
                 );
-                assert_eq!(actual, expected, "case {case} empty range mismatch");
+                assert_eq!(
+                    actual.unwrap(),
+                    expected.unwrap(),
+                    "case {case} empty range mismatch"
+                );
             }
             let gap = next_usize(&mut rng, 4);
             row = row.saturating_add(gap);
@@ -1731,7 +1886,11 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 total_items,
                 base_action,
             );
-            assert_eq!(actual, expected, "case {case} monotonic range mismatch");
+            assert_eq!(
+                actual.unwrap(),
+                expected.unwrap(),
+                "case {case} monotonic range mismatch"
+            );
             row = end;
         }
 
@@ -1756,8 +1915,15 @@ fn test_chunk_repdef_cursor_randomized_equivalence_sweep() {
                 total_items,
                 action,
             );
+            // Overshooting ranges are rejected; anything else must map.
             assert_eq!(
-                actual, expected,
+                actual.is_ok(),
+                range.end <= num_rows as u64,
+                "case {case} step {step} {range:?} of {num_rows} rows: {actual:?}"
+            );
+            assert_eq!(
+                actual.ok(),
+                expected.ok(),
                 "case {case} step {step} mixed range {range:?} ({action:?}) mismatch"
             );
         }
@@ -1891,6 +2057,7 @@ fn test_miniblock_decode_and_structural_projection_multi_selection_cursor() {
                 })
                 .collect(),
             has_large_chunk: true,
+            variable_plan: Default::default(),
         };
         Box::new(task).decode().unwrap()
     };
@@ -2123,7 +2290,8 @@ fn test_miniblock_decoded_bytes_reuses_chunk_levels_across_selections() {
                     0,
                     chunk.items_in_chunk,
                     drain_inst.preamble_action,
-                );
+                )
+                .unwrap();
                 let item_count = item_range.end - item_range.start;
                 let chunk_bytes = value_decompressor
                     .decoded_bytes_from_range(

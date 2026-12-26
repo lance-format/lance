@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::base::{BaseStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
-use crate::manifest::TaggedManifest;
+use crate::manifest::{TaggedManifest, etags_match, normalized_etag};
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
 
@@ -54,6 +54,10 @@ pub struct Table {
 impl Projectable for Table {
     fn schema(&self) -> &Schema {
         self.schema()
+    }
+
+    fn supports_list_element_pruning(&self) -> bool {
+        self.manifest.supports_list_element_pruning()
     }
 }
 
@@ -99,6 +103,22 @@ pub enum ManifestSource {
     View,
 }
 
+// Share the backend that issued the generation with the snapshot's cache scope.
+// Keep this off the inline TableState carried by dataset futures.
+struct SnapshotIdentity {
+    backend: lance_io::storage::BackendIdentity,
+    cache_scope: OnceLock<String>,
+}
+
+impl SnapshotIdentity {
+    fn new(storage: &Storage) -> Self {
+        Self {
+            backend: storage.backend_identity(),
+            cache_scope: OnceLock::new(),
+        }
+    }
+}
+
 /// Runtime state of a checked-out table snapshot, shared between embedders.
 #[doc(hidden)]
 #[derive(Clone)]
@@ -109,13 +129,12 @@ pub struct TableState {
     pub base: Path,
     pub manifest_location: ManifestLocation,
     snapshot_manifest: Option<Weak<Manifest>>,
+    snapshot: Arc<SnapshotIdentity>,
     /// A cold cursor snapshot's manifest and table binding share one lease.
     pub(crate) _admitted_snapshot: Option<Arc<dyn Send + Sync>>,
     pub(crate) tagged_manifest: Option<Arc<TaggedManifest>>,
     pub(crate) catch_up_snapshot: Option<Arc<CatchUpSnapshot>>,
     pub(crate) loaded_index_metadata: Arc<Mutex<Option<SnapshotIndexMetadata>>>,
-    // Clones share the bound manifest's visibility fingerprint or private supplied scope.
-    cache_scope: Arc<OnceLock<String>>,
     pub(crate) manifest_source: ManifestSource,
     pub(crate) session: Arc<TableSession>,
     pub(crate) index_cache: LanceCache,
@@ -164,6 +183,7 @@ impl TableState {
     ) -> Self {
         let index_cache = session.index_cache().with_key_prefix(&uri);
         Self {
+            snapshot: Arc::new(SnapshotIdentity::new(&storage)),
             storage,
             base,
             uri,
@@ -173,7 +193,6 @@ impl TableState {
             tagged_manifest: None,
             catch_up_snapshot: None,
             loaded_index_metadata: Default::default(),
-            cache_scope: Default::default(),
             manifest_source: ManifestSource::Storage,
             session,
             index_cache,
@@ -206,6 +225,7 @@ impl TableState {
 
     /// Replace the session associated with the runtime bindings.
     pub fn set_session(&mut self, session: Arc<TableSession>) {
+        let session = self.session.preserve_storage_scope(session);
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
@@ -252,7 +272,8 @@ impl TableState {
 
     pub(crate) fn supplied_cache_scope(&self) -> Option<&str> {
         (self.manifest_source == ManifestSource::Supplied).then(|| {
-            self.cache_scope
+            self.snapshot
+                .cache_scope
                 .get_or_init(|| format!("supplied:{}", Uuid::new_v4()))
                 .as_str()
         })
@@ -262,8 +283,14 @@ impl TableState {
         self.manifest_source == ManifestSource::View
     }
 
-    pub(crate) fn is_stored_manifest(&self, manifest: &Manifest) -> bool {
-        self.manifest_source == ManifestSource::Storage && self.is_same_manifest(manifest)
+    /// Whether the manifest came from storage together with this snapshot's location.
+    pub fn is_stored_manifest(&self, manifest: &Manifest) -> bool {
+        self.manifest_source == ManifestSource::Storage
+            && self.is_same_manifest(manifest)
+            && self
+                .snapshot
+                .backend
+                .ptr_eq(&self.storage.backend_identity())
     }
 
     /// Replace the manifest and location together and refresh derived metadata.
@@ -287,8 +314,14 @@ impl TableState {
         self.snapshot_manifest = Some(Arc::downgrade(new));
         self.tagged_manifest = None;
         self.catch_up_snapshot = None;
-        self.clear_loaded_index_metadata();
-        self.cache_scope = Default::default();
+        let snapshot = SnapshotIdentity::new(&self.storage);
+        if !self.snapshot.backend.ptr_eq(&snapshot.backend) {
+            // Adopt the checkout scope when advancing a rebound handle in place.
+            self.set_session(self.session.clone());
+        } else {
+            self.clear_loaded_index_metadata();
+        }
+        self.snapshot = Arc::new(snapshot);
     }
 
     pub(crate) fn selected_manifest(&self, manifest: &Arc<Manifest>) -> Option<&TaggedManifest> {
@@ -364,12 +397,27 @@ impl TableState {
             format!("row-visibility:{}", hash.finalize().to_hex())
         };
         let fingerprint = if self.is_same_manifest(manifest) {
-            Cow::Borrowed(self.cache_scope.get_or_init(compute_fingerprint).as_str())
+            Cow::Borrowed(
+                self.snapshot
+                    .cache_scope
+                    .get_or_init(compute_fingerprint)
+                    .as_str(),
+            )
         } else {
             Cow::Owned(compute_fingerprint())
         };
         (Cow::Owned(cache.with_key_prefix(&fingerprint)), None)
     }
+}
+
+#[derive(Clone, Copy)]
+enum ManifestFragmentLookup {
+    /// `state.fragment_bitmap` matches `manifest` and every fragment has a unique ID.
+    IndexedUnique,
+    /// `state.fragment_bitmap` matches `manifest`, which contains duplicate fragment IDs.
+    IndexedDuplicate,
+    /// `manifest` was replaced independently of `state.fragment_bitmap`.
+    Detached,
 }
 
 /// A borrowed snapshot for embedders that expose their own manifest and refs.
@@ -385,6 +433,12 @@ impl<'a> From<&'a Table> for TableView<'a> {
     fn from(table: &'a Table) -> Self {
         table.view()
     }
+}
+
+enum Checkout {
+    Read,
+    Tag(BranchIdentifier),
+    Cleanup(fn()),
 }
 
 impl<'a> TableView<'a> {
@@ -410,6 +464,18 @@ impl<'a> TableView<'a> {
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
+    /// Return the stable comparison key when this stored snapshot matches the object.
+    /// Supplied manifests and derived views cannot inherit a location's ETag.
+    pub fn manifest_generation(&self, location: &ManifestLocation) -> Option<&'a str> {
+        let etag = normalized_etag(
+            self.state.storage.scheme(),
+            self.state.manifest_location.e_tag.as_deref()?,
+        );
+        (lance_io::storage::strong_etag(etag)
+            && self.already_checked_out(location, self.manifest.branch.as_deref()))
+        .then_some(etag)
+    }
+
     fn already_checked_out(&self, location: &ManifestLocation, branch_name: Option<&str>) -> bool {
         // The ETag is an opaque object-generation token, not a content hash.
         // Comparing the token still prevents reusing this Dataset's manifest
@@ -425,7 +491,9 @@ impl<'a> TableView<'a> {
                     .manifest_location
                     .e_tag
                     .as_ref()
-                    .is_some_and(|current_e_tag| e_tag == current_e_tag)
+                    .is_some_and(|current_e_tag| {
+                        etags_match(self.state.storage.scheme(), e_tag, current_e_tag)
+                    })
             })
     }
 
@@ -433,8 +501,7 @@ impl<'a> TableView<'a> {
         &self,
         version_number: Option<u64>,
         branch: Option<&str>,
-        pinned_branch: Option<BranchIdentifier>,
-        on_manifest_open: fn(),
+        checkout: Checkout,
     ) -> Result<Option<Table>> {
         let standardized_branch = branch.and_then(refs::standardize_branch);
         // Reject malformed names at the boundary (mirroring the branch CRUD
@@ -445,6 +512,11 @@ impl<'a> TableView<'a> {
         {
             refs::check_valid_branch(branch_name)?;
         }
+        let (pinned_branch, cleanup_observer) = match checkout {
+            Checkout::Read => (None, None),
+            Checkout::Tag(identifier) => (Some(identifier), None),
+            Checkout::Cleanup(observer) => (None, Some(observer)),
+        };
         let tagged = pinned_branch.is_some();
         let tagged_branch = tagged && standardized_branch.is_some();
         let branch_identifier = match pinned_branch {
@@ -470,7 +542,12 @@ impl<'a> TableView<'a> {
             .branch_location()
             .find_branch(standardized_branch.as_deref())?;
 
-        let mut manifest_location = if let Some(version_number) = version_number {
+        let mut manifest_location = if cleanup_observer.is_some() {
+            self.state
+                .commit_handler
+                .resolve_cleanup_location(&new_location.path, version_number, &self.state.storage)
+                .await?
+        } else if let Some(version_number) = version_number {
             self.state
                 .commit_handler
                 .resolve_version_location(&new_location.path, version_number, &self.state.storage)
@@ -512,11 +589,11 @@ impl<'a> TableView<'a> {
         } else {
             let (manifest, _) = Table::get_manifest_with_tail(
                 &self.state.storage,
-                &mut manifest_location.clone(),
+                &mut manifest_location,
                 &new_location.uri,
                 &self.state.session,
                 None,
-                on_manifest_open,
+                cleanup_observer.unwrap_or(|| {}),
             )
             .await?;
             (manifest, None)
@@ -585,7 +662,8 @@ impl<'a> TableView<'a> {
         .await
     }
 
-    /// Check out a branch tip, notifying the caller before an uncached manifest read.
+    /// Check out a branch tip for cleanup without repairing staged commits.
+    /// Notify the caller before an uncached manifest read.
     #[doc(hidden)]
     pub async fn checkout_branch_with_manifest_observer(
         &self,
@@ -593,9 +671,49 @@ impl<'a> TableView<'a> {
         on_manifest_open: fn(),
     ) -> Result<Table> {
         Ok(self
-            .checkout_by_ref(None, Some(branch), None, on_manifest_open)
+            .checkout_by_ref(None, Some(branch), Checkout::Cleanup(on_manifest_open))
             .await?
             .unwrap_or_else(|| self.to_table()))
+    }
+
+    /// Check that a clone stays within the table opened by the caller.
+    #[doc(hidden)]
+    pub async fn validate_clone_source(&self, source: TableView<'_>) -> Result<()> {
+        let held = self.manifest;
+        let selected = source.manifest;
+        let changed = || Error::RefConflict {
+            message: format!(
+                "Cannot clone version {} of {}: the source table or snapshot has changed",
+                selected.version, source.state.uri
+            ),
+        };
+        if held.table_uuid != selected.table_uuid {
+            return Err(changed());
+        }
+
+        let identity = &self.state.manifest_location.identity;
+        let matches = |manifest: &Manifest, location: &ManifestLocation| {
+            (identity.is_none() || *identity == location.identity)
+                && (std::ptr::eq(held.as_ref(), manifest)
+                    || crate::commit::same_read_snapshot(held, manifest))
+        };
+        if held.branch == selected.branch && held.version == selected.version {
+            if !matches(selected, source.manifest_location()) {
+                return Err(changed());
+            }
+        } else if held.table_uuid.is_none() {
+            // A different version cannot be compared directly. Re-read the
+            // opened version without trusting the session's cached manifest.
+            let (manifest, location) =
+                crate::commit::read_rebase_parent_manifest(&self.to_table(), held.version)
+                    .await
+                    .map_err(|err| if err.is_not_found() { changed() } else { err })?;
+            if !matches(&manifest, &location) {
+                return Err(changed());
+            }
+            self.ensure_branch_exists().await?;
+        }
+        Ok(())
     }
 
     /// Resolve the requested snapshot. A matching manifest needs no replacement.
@@ -603,15 +721,14 @@ impl<'a> TableView<'a> {
         let reference: refs::Ref = version.into();
         match reference {
             refs::Ref::Version(branch, version_number) => {
-                self.checkout_by_ref(version_number, branch.as_deref(), None, || {})
+                self.checkout_by_ref(version_number, branch.as_deref(), Checkout::Read)
                     .await
             }
             refs::Ref::VersionNumber(version_number) => {
                 self.checkout_by_ref(
                     Some(version_number),
                     self.manifest.branch.as_deref(),
-                    None,
-                    || {},
+                    Checkout::Read,
                 )
                 .await
             }
@@ -639,8 +756,7 @@ impl<'a> TableView<'a> {
             .checkout_by_ref(
                 Some(target.version),
                 target.branch.as_deref(),
-                Some(identifier),
-                || {},
+                Checkout::Tag(identifier),
             )
             .await?;
         if target.branch.is_some() {
@@ -687,8 +803,17 @@ impl<'a> TableView<'a> {
     }
 
     pub async fn ensure_branch_exists(&self) -> Result<()> {
+        self.check_branch(false).await
+    }
+
+    async fn check_branch(&self, allow_missing: bool) -> Result<()> {
         if let Some(branch) = self.manifest.branch.as_deref() {
-            let current = self.branches().get(branch).await?;
+            let current = match self.branches().get(branch).await {
+                // An empty listing of a deleted branch is valid. An empty page
+                // after skipping entries in a replacement branch is not.
+                Err(Error::RefNotFound { .. }) if allow_missing => return Ok(()),
+                result => result?,
+            };
             if &current.identifier != self.state.branch_identifier.as_ref() {
                 return Err(Error::RefNotFound {
                     message: format!("branch {branch} was deleted and recreated"),
@@ -696,6 +821,49 @@ impl<'a> TableView<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Read a page as in [`Table::versions_with_options`] on the opened branch.
+    ///
+    /// ```
+    /// # async fn history(table: lance_table_runtime::TableView<'_>) -> lance_core::Result<()> {
+    /// let newest = table.versions_with_options(0, Some(1), true).await?;
+    /// let count = table.count_versions().await?;
+    /// let refs = table.version_refs().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn versions_with_options(
+        &self,
+        offset: usize,
+        limit: Option<usize>,
+        descending: bool,
+    ) -> Result<Vec<Version>> {
+        let page = self
+            .state
+            .versions_with_options(offset, limit, descending)
+            .await?;
+        // Check after the last read in case the branch changed during enumeration.
+        if limit != Some(0) {
+            self.check_branch(page.is_empty()).await?;
+        }
+        Ok(page)
+    }
+
+    /// Count versions as in [`Table::count_versions`] on the opened branch.
+    /// See [`Self::versions_with_options`] for an example.
+    pub async fn count_versions(&self) -> Result<u64> {
+        let count = self.state.count_versions().await?;
+        self.check_branch(count == 0).await?;
+        Ok(count)
+    }
+
+    /// List references as in [`Table::version_refs`] on the opened branch.
+    /// See [`Self::versions_with_options`] for an example.
+    pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
+        let refs = self.state.version_refs().await?;
+        self.check_branch(refs.is_empty()).await?;
+        Ok(refs)
     }
 
     /// Read one descending page on the branch opened by this handle.
@@ -830,12 +998,50 @@ impl<'a> TableView<'a> {
         Ok(exists)
     }
 
-    /// Look up the fragment with `id` in the manifest.
-    pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
-        if !u32::try_from(id).is_ok_and(|id| self.state.fragment_bitmap.contains(id)) {
-            return None;
+    fn manifest_fragment_lookup(&self) -> ManifestFragmentLookup {
+        if !self.state.is_same_manifest(self.manifest) {
+            ManifestFragmentLookup::Detached
+        } else if self.manifest.fragments.len() == self.state.fragment_bitmap.len() as usize {
+            ManifestFragmentLookup::IndexedUnique
+        } else {
+            ManifestFragmentLookup::IndexedDuplicate
+        }
+    }
+
+    fn lookup_manifest_fragment(
+        &self,
+        id: u64,
+        mode: ManifestFragmentLookup,
+    ) -> Option<&'a Fragment> {
+        let id_u32 = u32::try_from(id).ok()?;
+        match mode {
+            ManifestFragmentLookup::IndexedUnique => {
+                if !self.state.fragment_bitmap.contains(id_u32) {
+                    return None;
+                }
+                let index = self.state.fragment_bitmap.rank(id_u32) as usize - 1;
+                if let Some(fragment) = self
+                    .manifest
+                    .fragments
+                    .get(index)
+                    .filter(|fragment| fragment.id == id)
+                {
+                    return Some(fragment);
+                }
+            }
+            ManifestFragmentLookup::IndexedDuplicate => {
+                if !self.state.fragment_bitmap.contains(id_u32) {
+                    return None;
+                }
+            }
+            ManifestFragmentLookup::Detached => {}
         }
         self.manifest.find_present_fragment(id)
+    }
+
+    /// Look up the fragment with `id` in the manifest.
+    pub fn find_fragment(&self, id: u64) -> Option<&'a Fragment> {
+        self.lookup_manifest_fragment(id, self.manifest_fragment_lookup())
     }
 
     /// Look up fragments for the given ids.
@@ -845,17 +1051,45 @@ impl<'a> TableView<'a> {
         &'b self,
         ids: &'b [u32],
     ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
-        ids.iter().map(|&id| {
-            if !self.state.fragment_bitmap.contains(id) {
-                return None;
-            }
-            let index = self.state.fragment_bitmap.rank(id) as usize - 1;
-            self.manifest
-                .fragments
-                .get(index)
-                .filter(|fragment| fragment.id == u64::from(id))
-                .or_else(|| self.manifest.find_present_fragment(u64::from(id)))
-        })
+        let mode = self.manifest_fragment_lookup();
+        ids.iter()
+            .map(move |&id| self.lookup_manifest_fragment(u64::from(id), mode))
+    }
+
+    /// Load fragment metadata for `id` in this snapshot.
+    ///
+    /// Returns `Ok(None)` when `id` is absent. Borrows directly from the loaded
+    /// manifest without cloning; legacy manifests with out-of-order or duplicate
+    /// fragment IDs follow [`Manifest::find_present_fragment`].
+    pub(crate) async fn load_fragment(&self, id: u64) -> Result<Option<Cow<'a, Fragment>>> {
+        Ok(self.find_fragment(id).map(Cow::Borrowed))
+    }
+
+    /// Load fragment metadata for each requested ID in order, preserving
+    /// duplicates and returning `None` for IDs absent from this snapshot.
+    ///
+    /// Borrows directly from the loaded manifest without cloning; legacy
+    /// manifests with out-of-order or duplicate fragment IDs follow
+    /// [`Manifest::find_present_fragment`].
+    #[doc(hidden)]
+    pub async fn load_fragments(&self, ids: &[u64]) -> Result<Vec<Option<Cow<'a, Fragment>>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mode = self.manifest_fragment_lookup();
+        Ok(ids
+            .iter()
+            .map(|&id| self.lookup_manifest_fragment(id, mode).map(Cow::Borrowed))
+            .collect())
+    }
+
+    /// Load all fragments in this snapshot.
+    ///
+    /// Returns a cloned handle to the snapshot's fragment list without cloning
+    /// individual [`Fragment`] entries.
+    #[doc(hidden)]
+    pub async fn load_all_fragments(&self) -> Result<Arc<Vec<Fragment>>> {
+        Ok(self.manifest.fragments.clone())
     }
 
     /// Count live rows in this snapshot.
@@ -936,17 +1170,27 @@ impl<'a> TableView<'a> {
         version: impl Into<refs::Ref>,
         metadata: HashMap<String, String>,
     ) -> Result<BranchReservation> {
+        self.reserve_branch_from_ref(branch, Some(version.into()), metadata)
+            .await
+    }
+
+    /// Pin the source through completion for an implicit reservation.
+    pub async fn reserve_branch_from_ref(
+        &self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        metadata: HashMap<String, String>,
+    ) -> Result<BranchReservation> {
         refs::check_new_branch(branch)?;
+        let source = refs::Selector::new(*self, version);
+        let implicit = matches!(source, refs::Selector::Checkout(_));
 
         let contents = self
             .branches()
-            .create_with_metadata(
-                branch,
-                version.into(),
-                refs::BranchCreation::Reserve(metadata),
-            )
+            .create_with_metadata(branch, source, refs::BranchCreation::Reserve(metadata))
             .await?;
         Ok(BranchReservation {
+            checkout: implicit.then(|| Box::new(self.to_table())),
             branch: branch.to_string(),
             source_branch: contents.parent_branch,
             source_version: contents.parent_version,
@@ -1445,7 +1689,7 @@ enum HistoryEntry<'a> {
     Registered(lance_table::io::commit::RegisteredManifest<'a>),
 }
 
-fn validate_history_manifest(
+pub fn validate_history_manifest(
     expected: &Manifest,
     location: &ManifestLocation,
     manifest: &Manifest,
@@ -1872,8 +2116,8 @@ impl Table {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// On the main branch, the held version uses the in-memory manifest without
-    /// looking up its location. On a named branch, even the held version is
+    /// On the main branch, a stored manifest with a strong ETag can serve
+    /// the held version directly. On a named branch, even the held version is
     /// resolved again. A manifest cached with that location's ETag can be reused.
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Table`, decodes no `IndexSection`, and writes no session cache entries.
@@ -1882,7 +2126,8 @@ impl Table {
     /// transaction cache.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up) or the handle's branch has been deleted and recreated.
+    /// been cleaned up), its table UUID differs, or the branch was recreated.
+    /// Without table UUIDs, earlier versions lack this replacement check.
     ///
     /// # Example
     ///
@@ -1974,7 +2219,7 @@ impl Table {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Get one page of versions in the current version history.
@@ -2002,7 +2247,7 @@ impl Table {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.state
+        self.view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -2044,7 +2289,7 @@ impl Table {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.state.count_versions().await
+        self.view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -2055,7 +2300,7 @@ impl Table {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.state.version_refs().await
+        self.view().version_refs().await
     }
 
     /// List all detached manifest locations.

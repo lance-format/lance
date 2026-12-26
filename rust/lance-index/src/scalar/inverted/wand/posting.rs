@@ -1544,6 +1544,20 @@ impl PostingIterator {
         self.index >= self.list.len()
     }
 
+    /// Current document frequency without copying the 24-byte `DocInfo` enum
+    /// onto the stack on the common non-grouped, non-zero path.
+    #[inline(always)]
+    pub(super) fn doc_frequency(&self) -> Option<u32> {
+        let current_doc = self.current_doc.as_ref()?;
+        if self.members.is_none() {
+            let freq = current_doc.frequency();
+            if freq != 0 || matches!(self.list, PostingList::Plain(_)) {
+                return Some(freq);
+            }
+        }
+        self.doc().map(|doc| doc.frequency())
+    }
+
     // Read for every scored document in the search loops; with its group test
     // it is no longer small enough for `#[inline]` to inline it there.
     #[inline(always)]
@@ -2373,7 +2387,11 @@ impl PostingIterator {
                 }
                 Some(list.block_least_doc_id(self.block_idx + 1) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).copied(),
+            // The one score bound of a plain list covers all of it, so the
+            // whole list is one block. The next entry is no boundary: indexes
+            // from 0.26 and 0.27 repeat a row ID when two elements of a list
+            // hold the same token.
+            PostingList::Plain(_) => None,
         }
     }
 

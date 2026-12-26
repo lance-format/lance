@@ -79,7 +79,7 @@ impl ComputeConfig {
             Some(value) => Some(value),
             None => std::env::var("LANCE_CPU_THREADS")
                 .ok()
-                .map(|raw| parse_env_usize("LANCE_CPU_THREADS", &raw, 1))
+                .map(|raw| crate::utils::parse::parse_env_int("LANCE_CPU_THREADS", &raw, 1))
                 .transpose()
                 .map_err(Error::invalid_input)?,
         };
@@ -94,7 +94,7 @@ impl ComputeConfig {
                 value
             }
             None => match std::env::var("LANCE_IO_CORE_RESERVATION") {
-                Ok(raw) => parse_env_usize("LANCE_IO_CORE_RESERVATION", &raw, 0)
+                Ok(raw) => crate::utils::parse::parse_env_int("LANCE_IO_CORE_RESERVATION", &raw, 0)
                     .map_err(Error::invalid_input)?,
                 Err(_) => default_io_core_reservation(cpus),
             },
@@ -215,24 +215,6 @@ pub fn capture_compute_concurrency<T>(future: impl Future<Output = T>) -> impl F
         COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten(),
         future,
     )
-}
-
-/// Parse an integer environment variable, rejecting values below `min`.
-///
-/// The error names the variable, so a bad value is diagnosable instead of
-/// surfacing as a bare `ParseIntError` or, for `LANCE_CPU_THREADS=0`, a panic
-/// deep inside tokio's `max_blocking_threads`.
-fn parse_env_usize(name: &str, raw: &str, min: usize) -> Result<usize, String> {
-    let value: usize = raw
-        .trim()
-        .parse()
-        .map_err(|e| format!("environment variable {name} must be an integer, got {raw:?}: {e}"))?;
-    if value < min {
-        return Err(format!(
-            "environment variable {name} must be at least {min}, got {value}"
-        ));
-    }
-    Ok(value)
 }
 
 /// Number of CPU cores held back for I/O and control tasks.
@@ -520,6 +502,22 @@ impl Drop for ErasedTask {
     }
 }
 
+tokio::task_local! {
+    static CPU_WORK_OWNER: Arc<dyn Send + Sync>;
+}
+
+/// Capture the current allocation owner before scheduling an async encode.
+#[doc(hidden)]
+pub fn cpu_work_owner() -> Option<Arc<dyn Send + Sync>> {
+    CPU_WORK_OWNER.try_with(Arc::clone).ok()
+}
+
+/// Retain an allocation owner in CPU jobs dispatched while polling this future.
+#[doc(hidden)]
+pub async fn with_cpu_work_owner<F: Future>(owner: Arc<dyn Send + Sync>, future: F) -> F::Output {
+    CPU_WORK_OWNER.scope(owner, future).await
+}
+
 /// Immediately dispatch a CPU-intensive task.
 ///
 /// A dedicated thread pool keeps Tokio's worker threads available for I/O
@@ -578,6 +576,7 @@ pub fn spawn_cpu<
     // per closure type in every calling crate.
     let task = Arc::new(CpuTask {
         func: UnsafeCell::new(Some(func)),
+        _owner: cpu_work_owner(),
         output: UnsafeCell::new(None),
     });
     spawn_erased(task.clone()).map(move |res| match res {
@@ -605,6 +604,7 @@ pub fn spawn_cpu<
 struct CpuTask<F, T> {
     func: UnsafeCell<Option<F>>,
     output: UnsafeCell<Option<T>>,
+    _owner: Option<Arc<dyn Send + Sync>>,
 }
 
 // SAFETY: the fields are never accessed concurrently (see `CpuTask`), so
@@ -1090,31 +1090,6 @@ mod tests {
         drop(handle);
     }
 
-    // The env vars feed process-global `LazyLock`s that read once and are read
-    // in parallel by other tests, so the pure parser is tested directly rather
-    // than by mutating the environment.
-
-    #[test]
-    fn parses_valid_value_and_trims_surrounding_whitespace() {
-        assert_eq!(parse_env_usize("VAR", "8", 1).unwrap(), 8);
-        assert_eq!(parse_env_usize("VAR", " 8 ", 1).unwrap(), 8);
-    }
-
-    #[test]
-    fn rejects_non_integer_naming_the_variable() {
-        let err = parse_env_usize("LANCE_CPU_THREADS", "abc", 1).unwrap_err();
-        assert!(err.contains("LANCE_CPU_THREADS"), "{err}");
-        assert!(err.contains("must be an integer"), "{err}");
-    }
-
-    #[test]
-    fn rejects_value_below_minimum() {
-        // LANCE_CPU_THREADS=0 parses fine but would panic in tokio's
-        // max_blocking_threads(0); the minimum stops it at the boundary.
-        let err = parse_env_usize("LANCE_CPU_THREADS", "0", 1).unwrap_err();
-        assert!(err.contains("at least 1"), "{err}");
-    }
-
     #[rstest::rstest]
     #[case::one_cpu(1, 0)]
     #[case::two_cpus(2, 0)]
@@ -1128,11 +1103,5 @@ mod tests {
         #[case] expected: usize,
     ) {
         assert_eq!(default_io_core_reservation(cpus), expected);
-    }
-
-    #[test]
-    fn allows_zero_when_minimum_is_zero() {
-        // LANCE_IO_CORE_RESERVATION=0 is valid: no cores reserved for IO.
-        assert_eq!(parse_env_usize("VAR", "0", 0).unwrap(), 0);
     }
 }

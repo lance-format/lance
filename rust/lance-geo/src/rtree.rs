@@ -855,7 +855,10 @@ impl RTreeIndex {
         let mut null_map = RowAddrTreeMap::new();
 
         for (source, filter) in source_indices.iter().zip(old_data_filters) {
-            if filter_keeps_nothing(filter) {
+            if filter
+                .as_ref()
+                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
+            {
                 continue;
             }
             let (data, source_nulls) = source.retained_data(filter.as_ref()).await?;
@@ -871,7 +874,7 @@ impl RTreeIndex {
             BBOX_ROWADDR_SCHEMA.clone(),
             stream::select_all(data_streams),
         ));
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -981,7 +984,7 @@ impl RTreeIndex {
 
         // The translator is borrowed, so the remapped entries are spilled and
         // read back as the owned stream the tree builder consumes.
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -1089,17 +1092,6 @@ async fn remap_null_map(
         for row_addr in mapping.remap_row_addrs(&slice).await?.into_iter().flatten() {
             remapped.insert(row_addr);
         }
-    }
-}
-
-fn filter_keeps_nothing(filter: &Option<OldIndexDataFilter>) -> bool {
-    match filter {
-        Some(
-            OldIndexDataFilter::Fragments { to_keep, .. }
-            | OldIndexDataFilter::RowAddresses { to_keep, .. },
-        ) => to_keep.is_empty(),
-        Some(OldIndexDataFilter::RowIds(valid)) => valid.is_empty(),
-        None => false,
     }
 }
 
@@ -1692,7 +1684,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         validate_page_size(page_size)?;
 
         let bbox_data = Self::convert_bbox_stream(data)?;
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -1728,6 +1720,10 @@ impl ScalarIndexPlugin for RTreeIndexPlugin {
 
     fn name(&self) -> &str {
         "RTree"
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {

@@ -20,7 +20,7 @@ use lance_encoding::repdef::RepDefBuilder;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_io::traits::Writer as ObjectWriter;
-use log::{debug, warn};
+use log::debug;
 use prost::Message;
 use prost_types::Any;
 use tokio::io::AsyncWrite;
@@ -34,15 +34,11 @@ use crate::format::pbfile;
 use crate::format::pbfile::DirectEncoding;
 use crate::writer::structural::{drain_pending_encodes, unusable_writer_error};
 use crate::writer::{
-    ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, ExpectedTypes, FileWriteResult, FileWriteSummary,
-    FileWriterOptions, PAGE_BUFFER_ALIGNMENT,
+    ExpectedTypes, FileWriteResult, FileWriteSummary, FileWriterOptions, PAGE_BUFFER_ALIGNMENT,
+    read_env_max_page_bytes,
 };
 
 const PAD_BUFFER: [u8; PAGE_BUFFER_ALIGNMENT] = [72; PAGE_BUFFER_ALIGNMENT];
-// Keep the 32 MiB write-time limit for compatibility with 2.0 readers.
-// In 2.1+, the write-time limit applies only to eligible wide variable-width
-// values. Other large pages are split on read.
-const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 // Total in-memory budget for buffering serialized page metadata before flushing
 // to the spill file. Divided evenly across columns (with a floor of 64 bytes).
 const DEFAULT_SPILL_BUFFER_LIMIT: usize = 256 * 1024;
@@ -353,19 +349,10 @@ impl Writer {
             8 * 1024 * 1024
         };
 
-        let max_page_bytes = self.options.max_page_bytes.unwrap_or_else(|| {
-            std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
-                .map(|s| {
-                    s.parse::<u64>().unwrap_or_else(|e| {
-                        warn!(
-                            "Failed to parse {}: {}, using default",
-                            ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, e
-                        );
-                        MAX_PAGE_BYTES as u64
-                    })
-                })
-                .unwrap_or(MAX_PAGE_BYTES as u64)
-        });
+        let max_page_bytes = self
+            .options
+            .max_page_bytes
+            .unwrap_or_else(read_env_max_page_bytes);
 
         schema.validate()?;
 

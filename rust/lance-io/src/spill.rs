@@ -293,6 +293,12 @@ pub trait SpillStore: Send + Sync + 'static {
     /// last backing owner is dropped.
     async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)>;
 
+    /// Whether this scope uses the given operation's allocation and job owner.
+    #[doc(hidden)]
+    fn uses_resources(&self, _resources: &Arc<dyn SpillResources>) -> bool {
+        false
+    }
+
     /// Create an operation scope that charges native scratch buffers and file
     /// ownership to the caller. Backends must opt in to bounded spilling.
     #[doc(hidden)]
@@ -557,10 +563,21 @@ fn create_temp_dir(parent_dir: Option<&std::path::Path>) -> Result<tempfile::Tem
         )
     };
     // object_store rejects `..` segments in spill file paths.
-    let resolved_parent_dir = parent_dir
-        .map(|dir| create_private_dir(dir).and_then(|()| std::fs::canonicalize(dir)))
-        .transpose()
-        .map_err(with_context)?;
+    let resolved_parent_dir = match parent_dir {
+        Some(dir) => Some(
+            create_private_dir(dir)
+                .and_then(|()| std::fs::canonicalize(dir))
+                .map_err(with_context)?,
+        ),
+        // `TMPDIR` is set by the user and may hold them too.
+        None => {
+            let dir = std::env::temp_dir();
+            match Path::from_absolute_path(&dir) {
+                Ok(_) => None,
+                Err(_) => std::fs::canonicalize(dir).ok(),
+            }
+        }
+    };
     #[cfg(unix)]
     let builder = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -777,17 +794,12 @@ impl LocalSpillStore {
                     ),
                 )
             })?;
-            let inner = LocalSpillWriter {
-                file: Arc::new(SpillWriteFile {
-                    file,
-                    _backing: backing.clone(),
-                }),
-                buffer: SpillWriteBuffer::default(),
-                spare_buffer: SpillWriteBuffer::default(),
-                pending: None,
-                position: 0,
-                prepared_write: None,
-            };
+            let inner = LocalSpillWriter::new(
+                file,
+                backing.clone(),
+                backing.resources.clone(),
+                Some(backing.metrics.clone()),
+            );
             Ok::<_, Error>((inner, backing, os_path))
         })
         .await??;
@@ -801,6 +813,12 @@ impl LocalSpillStore {
 
 #[async_trait]
 impl SpillStore for LocalSpillStore {
+    fn uses_resources(&self, resources: &Arc<dyn SpillResources>) -> bool {
+        self.resources
+            .as_ref()
+            .is_some_and(|scope| Arc::ptr_eq(&scope.resources, resources))
+    }
+
     async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
         let (writer, spill) = self.new_spill_inner().await?;
         Ok((writer, Box::new(spill)))
@@ -832,7 +850,8 @@ impl SpillStore for LocalSpillStore {
 
 struct SpillWriteFile {
     file: File,
-    _backing: Arc<SpillBacking>,
+    _owner: Arc<dyn Send + Sync>,
+    metrics: Option<Arc<SpillMetrics>>,
 }
 
 /// Buffer capacity for [`LocalSpillWriter`] to coalesce small writes into
@@ -848,7 +867,8 @@ const LOCAL_SPILL_BUFFER_CAPACITY: usize = 256 * 1024;
 /// Dropping the writer without shutting down discards any undispatched
 /// `buffer` without starting I/O for a file the spilled handle will unlink;
 /// an in-flight `pending` task keeps the backing charged until it finishes.
-struct LocalSpillWriter {
+pub(crate) struct LocalSpillWriter {
+    resources: Option<Arc<dyn SpillResources>>,
     file: Arc<SpillWriteFile>,
     /// Foreground buffer, grown lazily up to [`LOCAL_SPILL_BUFFER_CAPACITY`]
     /// so empty or tiny spills do not allocate the full capacity. Bytes here
@@ -874,6 +894,38 @@ struct SpillWriteBuffer {
 
 // Dispatch is prepaid on the foreground buffer before it accepts any bytes.
 impl LocalSpillWriter {
+    pub(crate) fn new(
+        file: File,
+        owner: Arc<dyn Send + Sync>,
+        resources: Option<Arc<dyn SpillResources>>,
+        metrics: Option<Arc<SpillMetrics>>,
+    ) -> Self {
+        Self {
+            resources,
+            file: Arc::new(SpillWriteFile {
+                file,
+                _owner: owner,
+                metrics,
+            }),
+            buffer: SpillWriteBuffer::default(),
+            spare_buffer: SpillWriteBuffer::default(),
+            pending: None,
+            position: 0,
+            prepared_write: None,
+        }
+    }
+
+    pub(crate) fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Take the file after shutdown has joined all outstanding writes.
+    pub(crate) fn into_file(self) -> Result<File> {
+        Arc::try_unwrap(self.file)
+            .map(|writer| writer.file)
+            .map_err(|_| Error::internal("native write still owns file during close"))
+    }
+
     fn spawn_write(&mut self, buffer: SpillWriteBuffer, job: Option<Box<dyn Send + Sync>>) {
         debug_assert!(
             self.pending.is_none(),
@@ -891,20 +943,23 @@ impl LocalSpillWriter {
             let start = Instant::now();
             let result = handle.write_all(bytes);
             let elapsed = start.elapsed();
-            file._backing
-                .metrics
-                .write_time_ns
-                .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
-            #[cfg(feature = "metrics")]
-            metrics::histogram!("lance_spill_io_duration_seconds", "operation" => "write")
-                .record(elapsed.as_secs_f64());
+            if let Some(metrics) = &file.metrics {
+                metrics
+                    .write_time_ns
+                    .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+                #[cfg(feature = "metrics")]
+                metrics::histogram!("lance_spill_io_duration_seconds", "operation" => "write")
+                    .record(elapsed.as_secs_f64());
+                if result.is_ok() {
+                    metrics
+                        .bytes_written
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    #[cfg(feature = "metrics")]
+                    metrics::counter!("lance_spill_write_bytes_total")
+                        .increment(bytes.len() as u64);
+                }
+            }
             result?;
-            file._backing
-                .metrics
-                .bytes_written
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            #[cfg(feature = "metrics")]
-            metrics::counter!("lance_spill_write_bytes_total").increment(bytes.len() as u64);
             Ok(buffer)
         }));
     }
@@ -942,7 +997,7 @@ impl LocalSpillWriter {
             self.pending.is_none(),
             "spill writer must wait for the previous write before dispatching"
         );
-        let job = if self.file._backing.resources.is_some() {
+        let job = if self.resources.is_some() {
             let permit = self.prepared_write.take().ok_or_else(|| {
                 io::Error::other("bounded spill write requires a dispatch reservation")
             })?;
@@ -960,8 +1015,13 @@ impl LocalSpillWriter {
         resources: &dyn SpillResources,
         input_len: usize,
     ) -> Result<usize> {
+        let (write_stage, buffer_stage) = if self.file.metrics.is_some() {
+            ("write spill", "spill write buffer")
+        } else {
+            ("write staged file", "staged file write buffer")
+        };
         if self.prepared_write.is_none() {
-            self.prepared_write = Some(resources.prepare_io("write spill")?);
+            self.prepared_write = Some(resources.prepare_io(write_stage)?);
         }
         let filled = self.buffer.bytes.len();
         let capacity = self.buffer.bytes.capacity();
@@ -979,12 +1039,12 @@ impl LocalSpillWriter {
             .next_power_of_two()
             .min(LOCAL_SPILL_BUFFER_CAPACITY);
         loop {
-            match resources.reserve("spill write buffer", target) {
+            match resources.reserve(buffer_stage, target) {
                 Ok(owner) => {
                     let mut bytes = Vec::new();
                     bytes.try_reserve_exact(target).map_err(|error| {
                         Error::execution(format!(
-                            "allocate spill write buffer of {target} bytes: {error}"
+                            "allocate {buffer_stage} of {target} bytes: {error}"
                         ))
                     })?;
                     bytes.extend_from_slice(&self.buffer.bytes);
@@ -1032,7 +1092,7 @@ impl AsyncWrite for LocalSpillWriter {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let resources = this.file._backing.resources.clone();
+        let resources = this.resources.clone();
         loop {
             if this.buffer.bytes.len() == LOCAL_SPILL_BUFFER_CAPACITY {
                 std::task::ready!(this.poll_reap_pending(cx))?;
@@ -1124,7 +1184,7 @@ impl AsyncWrite for LocalSpillWriter {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         std::task::ready!(self.as_mut().poll_flush(cx))?;
-        if self.file._backing.resources.is_some() {
+        if self.resources.is_some() {
             self.buffer = SpillWriteBuffer::default();
             self.spare_buffer = SpillWriteBuffer::default();
             self.prepared_write = None;
@@ -2882,17 +2942,12 @@ mod tests {
         });
         store.metrics.allocated();
         let file = std::fs::File::create(&backing.fs_path).unwrap();
-        let writer = LocalSpillWriter {
-            file: Arc::new(SpillWriteFile {
-                file,
-                _backing: backing.clone(),
-            }),
-            buffer: SpillWriteBuffer::default(),
-            spare_buffer: SpillWriteBuffer::default(),
-            pending: None,
-            position: 0,
-            prepared_write: None,
-        };
+        let writer = LocalSpillWriter::new(
+            file,
+            backing.clone(),
+            backing.resources.clone(),
+            Some(backing.metrics.clone()),
+        );
         (writer, LocalSpill { os_path, backing })
     }
 
