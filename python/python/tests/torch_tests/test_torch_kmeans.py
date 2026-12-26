@@ -730,7 +730,8 @@ def test_accelerated_ivf_pq_uses_training_options(tmp_path: Path, monkeypatch):
     values = pa.array(np.random.default_rng(0).standard_normal(4000), pa.float32())
     table = pa.table({"vector": pa.FixedSizeListArray.from_arrays(values, 4)})
     options = dict(num_partitions=2, num_sub_vectors=2, accelerator=torch.device("cpu"))
-    options.update(num_bits=4, sample_rate=20, max_iters=3)
+    # The size of the training sample does not fit in a uint8.
+    options.update(num_bits=np.uint8(4), sample_rate=np.uint8(20), max_iters=3)
 
     # Neither an empty dataset nor train=False has anything to train.
     empty = lance.write_dataset(table.slice(0, 0), tmp_path / "empty")

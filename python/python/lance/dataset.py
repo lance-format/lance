@@ -5973,6 +5973,10 @@ class LanceDataset(pa.dataset.Dataset):
                 one_pass_train_ivf_pq_on_accelerator,
             )
 
+            # A narrow NumPy integer would overflow in the training.
+            for option in ("num_bits", "sample_rate", "max_iters"):
+                if option in kwargs:
+                    kwargs[option] = operator.index(kwargs[option])
             num_bits = kwargs.get("num_bits", 8)
             LOGGER.info("Doing one-pass ivfpq accelerated computations")
             timers["ivf+pq_train:start"] = time.time()
