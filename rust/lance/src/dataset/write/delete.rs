@@ -14,7 +14,7 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{Error, ROW_ID, Result};
 use lance_select::RowAddrTreeMap;
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, is_detached_version};
 use lance_table_runtime::write::{
     AppliedDeletions, DeletionArtifacts, DeletionWriteOptions, write_deletions,
 };
@@ -148,7 +148,11 @@ impl DeleteBuilder {
         }
     }
 
-    /// Execute the delete operation
+    /// Execute the delete operation.
+    ///
+    /// A scan that matches no rows returns the checked snapshot without publishing
+    /// a version. Constant predicates (including `false` for migrations) and
+    /// deletes with explicit transaction properties still commit.
     pub async fn execute(self) -> Result<DeleteResult> {
         let scope = OperationScope::start(ObservedOperation::Delete, || None)?;
         let dataset = self.dataset.clone();
@@ -199,6 +203,7 @@ impl DeleteBuilder {
             deletions,
             affected_rows,
             num_deleted_rows,
+            ..
         } = data;
         let AppliedDeletions {
             updated_fragments,
@@ -241,6 +246,7 @@ struct DeleteJob {
 
 /// Data returned by delete operation
 struct DeleteData {
+    empty_scan: bool,
     deletions: DeletionArtifacts,
     affected_rows: Option<RowAddrTreeMap>,
     num_deleted_rows: u64,
@@ -291,6 +297,7 @@ impl RetryExecutor<Dataset> for DeleteJob {
             }
         }
 
+        let mut empty_scan = false;
         // Check if the filter optimized to true (delete everything) or false (delete nothing)
         let (deletions, affected_rows, num_deleted_rows) = if let Some(filter_expr) =
             scanner.get_expr_filter()?
@@ -365,6 +372,7 @@ impl RetryExecutor<Dataset> for DeleteJob {
                 )
                 .await?;
                 let num_deleted_rows = removed_row_addrs.len();
+                empty_scan = num_deleted_rows == 0;
                 let affected_rows = RowAddrTreeMap::from(removed_row_addrs.as_ref().clone());
                 (deletions, Some(affected_rows), num_deleted_rows)
             }
@@ -374,6 +382,7 @@ impl RetryExecutor<Dataset> for DeleteJob {
         };
 
         Ok(DeleteData {
+            empty_scan,
             deletions,
             affected_rows,
             num_deleted_rows,
@@ -385,7 +394,30 @@ impl RetryExecutor<Dataset> for DeleteJob {
             deletions,
             affected_rows,
             num_deleted_rows,
+            empty_scan,
         } = data;
+        if empty_scan
+            && deletions.is_empty()
+            && self.transaction_properties.is_none()
+            && !is_detached_version(dataset.version_id())
+        {
+            // A compatible append can advance the snapshot, while an overwrite
+            // must still conflict. Use the same history check as a rebased delete.
+            dataset.commit_handler().check_can_commit()?;
+            dataset.table_view().ensure_branch_exists().await?;
+            let transaction = self.build_transaction(&dataset, Vec::new(), Vec::new());
+            let checked = Box::pin(crate::io::commit::check_versions_since_read(
+                &dataset,
+                &transaction,
+                &Default::default(),
+            ))
+            .await?;
+            checked.table_view().ensure_branch_exists().await?;
+            return Ok(DeleteResult {
+                new_dataset: Arc::new(checked),
+                num_deleted_rows: 0,
+            });
+        }
         let deletion_files = deletions.external_relative_paths();
         let AppliedDeletions {
             updated_fragments,
@@ -1769,7 +1801,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_delete_conflicts_with_concurrent_update_on_predicate_rows() {
+    async fn test_empty_delete_checks_concurrent_versions() {
+        let dir = TempStrDir::default();
+        let v1 = InsertBuilder::new(dir.as_str())
+            .execute(vec![make_id_val_batch(&[(0, 10)])])
+            .await
+            .unwrap();
+        let stale = DeleteBuilder::new(Arc::new(v1.clone()), "id = 1");
+        let v2 = append_pairs(v1, &WriteParams::default(), &[(1, 20)]).await;
+
+        // Append is compatible. Do not reapply the predicate to newly appended rows.
+        let result = stale.clone().execute().await.unwrap();
+        assert_eq!(result.num_deleted_rows, 0);
+        assert_eq!(result.new_dataset.version_id(), v2.version_id());
+        assert_eq!(
+            sorted_id_val_pairs(&result.new_dataset).await,
+            vec![(0, 10), (1, 20)]
+        );
+
+        InsertBuilder::new(Arc::new(v2))
+            .with_params(&WriteParams {
+                mode: WriteMode::Overwrite,
+                ..Default::default()
+            })
+            .execute(vec![make_id_val_batch(&[(1, 30)])])
+            .await
+            .unwrap();
+        let error = stale.execute().await.unwrap_err();
+        assert!(
+            matches!(error, Error::IncompatibleTransaction { .. }),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_empty_delete_rejects_recreated_branch() {
+        let dir = TempStrDir::default();
+        let mut main = InsertBuilder::new(dir.as_str())
+            .execute(vec![make_id_val_batch(&[(0, 10)])])
+            .await
+            .unwrap();
+        let old = main.create_branch("exp", 1, None).await.unwrap();
+        let job = DeleteBuilder::new(Arc::new(old), "id = 1").into_job();
+        let data = job.execute_impl().await.unwrap();
+        main.delete_branch("exp").await.unwrap();
+        main.create_branch("exp", 1, None).await.unwrap();
+        let error = job.commit(job.dataset.clone(), data).await.unwrap_err();
+        assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    }
+
+    #[tokio::test]
+    async fn test_empty_delete_explicit_transactions() {
+        let dir = TempStrDir::default();
+        let ds = Arc::new(
+            InsertBuilder::new(dir.as_str())
+                .execute(vec![make_id_val_batch(&[(0, 10)])])
+                .await
+                .unwrap(),
+        );
+        let properties = HashMap::from([("reason".into(), "retention".into())]);
+        let result = DeleteBuilder::new(ds, "id = 1")
+            .with_transaction_properties(properties.clone())
+            .execute()
+            .await
+            .unwrap();
+        let ds = result.new_dataset;
+        assert_eq!(ds.version_id(), 2);
+        let tx = ds.read_transaction().await.unwrap().unwrap();
+        assert_eq!(tx.transaction_properties.as_deref(), Some(&properties));
+
+        let staged = DeleteBuilder::new(ds.clone(), "id = 1")
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let committed = CommitBuilder::new(ds)
+            .execute(staged.transaction)
+            .await
+            .unwrap();
+        assert_eq!(committed.version_id(), 3);
+    }
+
+    #[rstest]
+    #[case::remaining_match("val = 10", 1, 3, vec![(1, 99), (2, 20), (3, 30)])]
+    #[case::empty_retry("id = 1 AND val = 10", 0, 2, vec![(0, 10), (1, 99), (2, 20), (3, 30)])]
+    #[tokio::test]
+    async fn test_delete_conflicts_with_concurrent_update_on_predicate_rows(
+        #[case] predicate: &str,
+        #[case] deleted: u64,
+        #[case] version: u64,
+        #[case] expected: Vec<(i32, i32)>,
+    ) {
         let dir = TempStrDir::default();
         let v1 = InsertBuilder::new(dir.as_str())
             .execute(vec![make_id_val_batch(&[
@@ -1783,7 +1904,7 @@ mod tests {
 
         let stale_job = DeleteJob {
             dataset: Arc::new(v1.clone()),
-            filter: ExprFilter::Sql("val = 10".into()),
+            filter: ExprFilter::Sql(predicate.into()),
             deletion_options: DeletionWriteOptions::default(),
             transaction_properties: None,
         };
@@ -1808,19 +1929,16 @@ mod tests {
             "{conflict:?}"
         );
 
-        let res = DeleteBuilder::new(Arc::new(v1), "val = 10")
+        let res = DeleteBuilder::new(Arc::new(v1), predicate)
             .execute()
             .await
             .unwrap();
         assert_eq!(
             (res.num_deleted_rows, res.new_dataset.manifest.version),
-            (1, 3)
+            (deleted, version)
         );
         let reopened = Dataset::open(dir.as_str()).await.unwrap();
-        assert_eq!(
-            sorted_id_val_pairs(&reopened).await,
-            vec![(1, 99), (2, 20), (3, 30)]
-        );
+        assert_eq!(sorted_id_val_pairs(&reopened).await, expected);
     }
 
     #[rstest]
@@ -1870,9 +1988,18 @@ mod tests {
         let (pre_max, pre_nri) = (ds.manifest.max_fragment_id, ds.manifest.next_row_id);
         assert!(!enable_stable_row_ids || pre_nri > initial_nri);
 
-        // 1. Empty deletes.
+        // 1. Only the explicit migration advances the version.
+        let before = ds.version_id();
         assert_eq!(ds.delete("false").await.unwrap().num_deleted_rows, 0);
-        assert_eq!(ds.delete("id = 999").await.unwrap().num_deleted_rows, 0);
+        assert_eq!(ds.version_id(), before + 1);
+        for _ in 0..2 {
+            assert_eq!(ds.delete("id = 999").await.unwrap().num_deleted_rows, 0);
+            assert_eq!(ds.version_id(), before + 1);
+        }
+        assert_eq!(
+            Dataset::open(dir.as_str()).await.unwrap().version_id(),
+            before + 1
+        );
 
         // 2. Partial deletion across fragments 0 and 2.
         assert_eq!(
