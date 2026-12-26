@@ -4450,11 +4450,11 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
     // unknown-width covering uploads, while local direct-I/O `LocalWriter`
     // stays bounded at 256 KiB BufWriter + 2 MiB Tokio copy buffer.
     assert_eq!(
-        index_file_write_unknown_covering_upload_bound_bytes(opaque.as_ref(), 1024),
+        index_file_write_unknown_size_upload_bound_bytes(opaque.as_ref()),
         usize::MAX
     );
     assert_eq!(
-        index_file_write_unknown_covering_upload_bound_bytes(store.as_ref(), 1024),
+        index_file_write_unknown_size_upload_bound_bytes(store.as_ref()),
         usize::MAX
     );
     let local_dir = TempDir::default();
@@ -4464,7 +4464,7 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
         Arc::new(LanceCache::no_cache()),
     );
     assert_eq!(
-        index_file_write_unknown_covering_upload_bound_bytes(&local_store, 1024),
+        index_file_write_unknown_size_upload_bound_bytes(&local_store),
         (256 << 10) + (2 << 20)
     );
 
@@ -4591,6 +4591,1165 @@ async fn test_remap_rejects_destination_attached_variable_width_covering_under_s
         append_calls.load(Ordering::SeqCst),
         0,
         "must reject before calling FtsDocumentColumns::append"
+    );
+
+    Ok(())
+}
+
+/// Regression test for real-world V2.2 FTS files on cloud object stores (`s3://`)
+/// and local expanding rewrites:
+/// - `docs.lance` (`num_tokens`, variable-length documents so `ConstantLayout` is
+///   impossible) compressed with `MiniBlockLayout` LZ4 dictionary over `Flat(32)`
+///   yields an exact uncompressed bound (finite even on `memory://`).
+/// - `invert.lance` (`compressed_positions`) compressed with `MiniBlockLayout` LZ4
+///   dictionary over `Variable` binary blobs has no exact page metadata bound
+///   (`opened_index_file_uncompressed_bound_bytes == Some(None)`):
+///   - on `memory://`, same-version (`format_may_expand = false`) rewrite fails
+///     closed with `usize::MAX`;
+///   - on a default unbounded `s3://` store (`use_constant_size_upload_parts == false`,
+///     where `ObjectWriter::next_part_buffer` grows part sizes every 100 parts),
+///     unknown-size rewrite also fails closed with `usize::MAX`;
+///   - wrapping the cloud store via `index_store_with_upload_memory_cap`
+///     enforces a hard runtime `ObjectWriter` buffer ceiling via
+///     `BoundedCloudUploadWriter` without forcing `use_constant_size_upload_parts`
+///     (preserving native growing multipart parts up to 2.5 TB and
+///     `same_backend == true`);
+///   - on `LocalWriter`, an expanding rewrite of a tiny compressed file reserves
+///     the full `256 KiB + 2 MiB` buffer rather than `256 KiB + compressed_size`;
+///   - end-to-end partial-delete `remap` on a default unbounded `s3://` store
+///     automatically enforces runtime-capped growing upload parts, succeeding
+///     under 128 MiB and failing closed under 4 MiB;
+///   - fixed-width covering estimates include Lance V2 framing overhead so
+///     outputs just below `initial_upload_size()` reserve multipart startup;
+///   - `BoundedCloudUploadWriter` returns `Error::Backpressure` at runtime
+///     before `ObjectWriter` can exceed its cap.
+#[tokio::test]
+async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
+    use crate::scalar::lance_format::{
+        effective_object_writer_upload_parallelism_for,
+        index_file_copy_memory_bound_bytes_with_policy, opened_index_file_metadata,
+        opened_index_file_uncompressed_bound_bytes,
+    };
+    use lance_encoding::decoder::PageEncoding;
+    use lance_encoding::format::metadata::compressive_encoding::Compression;
+    use lance_encoding::format::metadata::page_layout::Layout;
+    use lance_io::storage::providers::BackendConfig;
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+
+    #[derive(Debug)]
+    struct CloudMemoryProvider;
+
+    #[async_trait]
+    impl StorageProvider for CloudMemoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: url::Url,
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
+            let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+            config.scheme = "s3".to_string();
+            config.is_local = false;
+            config.is_remote = true;
+            config.io_parallelism = 64;
+            Ok(config)
+        }
+    }
+
+    let registry = Arc::new(StorageRegistry::default());
+    registry.insert("s3", Arc::new(CloudMemoryProvider));
+    let (cloud_storage, _) = Storage::from_uri_and_params(
+        registry,
+        "s3://fts-v22-lz4-dict-test/",
+        &StorageParams::default(),
+    )
+    .await?;
+    assert!(
+        !cloud_storage.use_constant_size_upload_parts,
+        "default s3:// store starts with growing multipart parts"
+    );
+    let mem_storage = Arc::new(Storage::memory());
+    let local_dir = TempDir::default();
+    let local_dest = LanceIndexStore::with_format_version(
+        Arc::new(Storage::local()),
+        local_dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    );
+
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage.clone(),
+        lance_io::storage::Path::from("src_v22"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let cloud_dest_unbounded = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage.clone(),
+        lance_io::storage::Path::from("dest_v22_unbounded"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    // Independently compute the tier-0 growing-part multipart ceiling:
+    // `initial_upload_size() * (effective_parallelism + 1)`.
+    let initial_part = lance_io::object_writer::initial_upload_size();
+    let effective_parallelism = effective_object_writer_upload_parallelism_for(
+        lance_io::object_writer::max_upload_parallelism(),
+        std::env::var_os("LANCE_UPLOAD_CONCURRENCY").is_some(),
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        initial_part,
+    );
+    let independent_cloud_ceiling =
+        usize::try_from((initial_part as u64).saturating_mul(effective_parallelism + 1))
+            .expect("independent cloud ceiling fits usize");
+
+    let cloud_dest_bounded = index_store_with_upload_memory_cap(
+        cloud_dest_unbounded.as_ref(),
+        independent_cloud_ceiling,
+    );
+    // Runtime upload-cap wrapper must preserve `same_backend` (same `Arc<Storage>`)
+    // so same-client S3 server-side copy still charges 0 streaming bytes.
+    assert_eq!(
+        index_file_copy_memory_bound_bytes_with_policy(
+            src_store.as_ref(),
+            cloud_dest_bounded.as_ref(),
+            Some(60 << 20),
+            2,
+            true,
+        ),
+        0
+    );
+
+    let mem_dest = Arc::new(LanceIndexStore::with_format_version(
+        mem_storage,
+        lance_io::storage::Path::from("mem_dest_v22"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+
+    // Build a V2.2 positional FTS index with variable-length documents (2..=11
+    // tokens per doc so `num_tokens` cannot use `ConstantLayout`) and repeated
+    // shared/tail tokens so `num_tokens` and `compressed_positions` both use
+    // MiniBlockLayout with LZ4 `Compression::General` dictionaries.
+    let num_docs = 12_000u32;
+    let params = InvertedIndexParams::default()
+        .with_position(true)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let mut builder = InvertedIndexBuilder::new(params.clone());
+    let rows: Vec<(u64, String)> = (0..num_docs)
+        .map(|d| {
+            // Variable-length docs (4..=11 tokens) with a ~3K-token Zipfian-like
+            // tail so `docs.lance` `num_tokens` uses General(Flat(32)) dictionary
+            // and `invert.lance` `compressed_positions` uses General(Variable)
+            // dictionary (thousands of repeated position blobs across posting rows).
+            let mut text = format!("alpha shared_{} mid_{} tail_{}", d % 17, d % 311, d % 2_503);
+            let extra = (d % 8) as usize;
+            for k in 0..extra {
+                text.push_str(&format!(" pad_{}", (d as usize * 7 + k) % 1_009));
+            }
+            (u64::from(RowAddress::new_from_parts(0, d)), text)
+        })
+        .collect();
+    builder
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    let src_index = InvertedIndex::load(src_store.clone(), None, &LanceCache::no_cache()).await?;
+    assert_eq!(src_index.partition_count(), 1);
+    let part_id = src_index.partition_ids()[0];
+    let sizes: HashMap<String, u64> = src_store
+        .list_files_with_sizes()
+        .await?
+        .into_iter()
+        .map(|f| (f.path, f.size_bytes))
+        .collect();
+    let doc_path = doc_file_path(part_id);
+    let posting_path = posting_file_path(part_id);
+    let doc_size = *sizes.get(&doc_path).expect("docs.lance size");
+    let posting_size = *sizes.get(&posting_path).expect("invert.lance size");
+
+    let doc_reader = src_store.open_index_file(&doc_path).await?;
+    let posting_reader = src_store.open_index_file(&posting_path).await?;
+
+    // Directly verify the actual V2.2 page encodings produced in both files:
+    // 1. `docs.lance` `num_tokens` (col 1) uses MiniBlockLayout + General
+    //    compression (NOT ConstantLayout) and resolves to a finite bound.
+    let doc_meta = opened_index_file_metadata(src_store.as_ref(), &doc_path)
+        .and_then(|w| w.upgrade())
+        .expect("opened docs.lance metadata");
+    let num_tokens_pages = &doc_meta.column_infos[1].page_infos;
+    assert!(
+        num_tokens_pages.iter().any(|p| match &p.encoding {
+            PageEncoding::Structural(layout) => match layout.layout.as_ref() {
+                Some(Layout::MiniBlockLayout(mb)) =>
+                    matches!(
+                        mb.dictionary.as_ref().and_then(|e| e.compression.as_ref()),
+                        Some(Compression::General(_))
+                    ) || matches!(
+                        mb.value_compression
+                            .as_ref()
+                            .and_then(|e| e.compression.as_ref()),
+                        Some(Compression::General(_))
+                    ),
+                _ => false,
+            },
+            _ => false,
+        }),
+        "expected V2.2 docs.lance num_tokens to use MiniBlockLayout with Compression::General, got {:?}",
+        num_tokens_pages
+            .iter()
+            .map(|p| &p.encoding)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(
+            opened_index_file_uncompressed_bound_bytes(src_store.as_ref(), &doc_path),
+            Some(Some(b)) if b > 0 && b < (16 << 20)
+        ),
+        "V2.2 docs.lance with General fixed-width pages must resolve to a finite uncompressed bound"
+    );
+
+    // 2. `invert.lance` `compressed_positions` uses MiniBlockLayout with
+    //    unbounded General/Variable compression so its metadata bound is `None`.
+    let posting_meta = opened_index_file_metadata(src_store.as_ref(), &posting_path)
+        .and_then(|w| w.upgrade())
+        .expect("opened invert.lance metadata");
+    assert!(
+        posting_meta
+            .column_infos
+            .iter()
+            .flat_map(|c| c.page_infos.iter())
+            .any(|p| match &p.encoding {
+                PageEncoding::Structural(layout) => match layout.layout.as_ref() {
+                    Some(Layout::MiniBlockLayout(mb)) => matches!(
+                        mb.dictionary.as_ref().and_then(|e| e.compression.as_ref()),
+                        Some(Compression::General(g))
+                            if matches!(
+                                g.values.as_deref().and_then(|v| v.compression.as_ref()),
+                                Some(Compression::Variable(_))
+                            )
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            }),
+        "expected V2.2 invert.lance compressed_positions to use MiniBlockLayout General(Variable) dictionary, got {:?}",
+        posting_meta
+            .column_infos
+            .iter()
+            .map(|c| c.page_infos.iter().map(|p| &p.encoding).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        opened_index_file_uncompressed_bound_bytes(src_store.as_ref(), &posting_path),
+        Some(None),
+        "V2.2 invert.lance with General(Variable) dictionary must report unbounded metadata (None)"
+    );
+
+    // `docs.lance` must produce a finite uncompressed bound even on `memory://`.
+    let mem_doc_bound = index_file_rewrite_upload_bound_bytes(
+        src_store.as_ref(),
+        &doc_path,
+        Some(doc_reader.as_ref()),
+        mem_dest.as_ref(),
+        Some(doc_size),
+        false,
+    );
+    assert!(
+        mem_doc_bound < (16 << 20),
+        "V2.2 docs.lance with General fixed-width pages must have exact finite bound on memory://, got {mem_doc_bound}"
+    );
+
+    // Same-version (`format_may_expand = false`) unbounded `invert.lance`
+    // rewrite MUST fail closed (`usize::MAX`) on BOTH `memory://` AND an
+    // unbounded `s3://` store whose multipart parts grow every 100 parts.
+    assert_eq!(
+        index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &posting_path,
+            Some(posting_reader.as_ref()),
+            mem_dest.as_ref(),
+            Some(posting_size),
+            false,
+        ),
+        usize::MAX,
+        "same-version unbounded invert.lance rewrite on memory:// must fail closed"
+    );
+    assert_eq!(
+        index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &posting_path,
+            Some(posting_reader.as_ref()),
+            cloud_dest_unbounded.as_ref(),
+            Some(posting_size),
+            false,
+        ),
+        usize::MAX,
+        "unbounded cloud store with growing multipart parts must fail closed"
+    );
+
+    assert_eq!(
+        index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &posting_path,
+            Some(posting_reader.as_ref()),
+            cloud_dest_bounded.as_ref(),
+            Some(posting_size),
+            false,
+        ),
+        independent_cloud_ceiling,
+        "capped cloud store must report its exact enforced upload ceiling"
+    );
+    assert_eq!(
+        index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &posting_path,
+            Some(posting_reader.as_ref()),
+            cloud_dest_bounded.as_ref(),
+            Some(posting_size),
+            true,
+        ),
+        independent_cloud_ceiling
+    );
+
+    // Local expanding / unbounded rewrites of a tiny compressed file MUST
+    // reserve the full `LocalWriter` ceiling (`256 KiB + 2 MiB`), never
+    // `256 KiB + compressed_size`.
+    let full_local_bound = (256 << 10) + (2 << 20);
+    assert_eq!(
+        index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &posting_path,
+            Some(posting_reader.as_ref()),
+            &local_dest,
+            Some(1024),
+            false,
+        ),
+        full_local_bound,
+        "local unbounded rewrite must reserve full 256 KiB + 2 MiB LocalWriter ceiling"
+    );
+    assert_eq!(
+        index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &doc_path,
+            Some(doc_reader.as_ref()),
+            &local_dest,
+            Some(1024),
+            true,
+        ),
+        full_local_bound,
+        "local format-expanding rewrite must reserve full 256 KiB + 2 MiB LocalWriter ceiling"
+    );
+
+    // Doc-rewrite helper with `doc_format_may_expand = true`:
+    // fail-closed on `memory://` and unbounded cloud, exact ceiling on bounded
+    // cloud and local.
+    assert_eq!(
+        remap::estimate_doc_write_upload_bound_for_rows(
+            mem_dest.as_ref(),
+            ROW_ID,
+            0,
+            num_docs as usize,
+            None,
+            16,
+            &[],
+            Some(doc_size),
+            true,
+        ),
+        usize::MAX
+    );
+    assert_eq!(
+        remap::estimate_doc_write_upload_bound_for_rows(
+            cloud_dest_unbounded.as_ref(),
+            ROW_ID,
+            0,
+            num_docs as usize,
+            None,
+            16,
+            &[],
+            Some(doc_size),
+            true,
+        ),
+        usize::MAX
+    );
+    assert_eq!(
+        remap::estimate_doc_write_upload_bound_for_rows(
+            cloud_dest_bounded.as_ref(),
+            ROW_ID,
+            0,
+            num_docs as usize,
+            None,
+            16,
+            &[],
+            Some(doc_size),
+            true,
+        ),
+        independent_cloud_ceiling
+    );
+    assert_eq!(
+        remap::estimate_doc_write_upload_bound_for_rows(
+            &local_dest,
+            ROW_ID,
+            0,
+            num_docs as usize,
+            None,
+            16,
+            &[],
+            Some(1024),
+            true,
+        ),
+        full_local_bound
+    );
+
+    drop(doc_reader);
+    drop(posting_reader);
+
+    // End-to-end partial-delete remap targeting the DEFAULT unbounded `s3://`
+    // store automatically wraps it with constant-size upload parts, succeeding
+    // above the multipart ceiling (128 MiB) and failing closed below it (4 MiB).
+    let mapping: HashMap<u64, Option<u64>> = (0..num_docs)
+        .map(|d| {
+            let old = u64::from(RowAddress::new_from_parts(0, d));
+            if d % 10 == 0 {
+                (old, None)
+            } else {
+                (old, Some(u64::from(RowAddress::new_from_parts(1, d))))
+            }
+        })
+        .collect();
+    let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    let mut strict_ok_remapper = InvertedIndexBuilder::from_existing_index(
+        params.clone().memory_limit_mb(128),
+        Some(src_store.clone()),
+        vec![part_id],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    strict_ok_remapper
+        .remap(
+            &partial_map,
+            src_store.clone(),
+            cloud_dest_unbounded.as_ref(),
+        )
+        .await
+        .expect("V2.2 cloud FTS partial-delete remap must succeed under 128 MiB strict budget");
+    assert!(
+        !cloud_dest_unbounded
+            .list_files_with_sizes()
+            .await?
+            .is_empty(),
+        "successful cloud remap must emit partition files"
+    );
+
+    let (cloud_tight_storage, _) = Storage::from_uri_and_params(
+        {
+            let reg = Arc::new(StorageRegistry::default());
+            reg.insert("s3", Arc::new(CloudMemoryProvider));
+            reg
+        },
+        "s3://fts-v22-lz4-dict-tight/",
+        &StorageParams::default(),
+    )
+    .await?;
+    let cloud_dest_tight = Arc::new(LanceIndexStore::with_format_version(
+        cloud_tight_storage,
+        lance_io::storage::Path::from("dest_tight"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let mut strict_tight_remapper = InvertedIndexBuilder::from_existing_index(
+        params.memory_limit_mb(4),
+        Some(src_store.clone()),
+        vec![part_id],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = strict_tight_remapper
+        .remap(&partial_map, src_store.clone(), cloud_dest_tight.as_ref())
+        .await
+        .expect_err("cloud remap must still fail closed when strict budget < upload ceiling");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+
+    // Growing-part + runtime upload-cap checks (supporting >50 GiB expansion
+    // up to 2.5 TB without S3's 10,000-part constant-part limit, and accounting
+    // for Lance V2 framing overhead):
+    // 1. Known large fixed-width covering `docs.lance` (e.g. > 10,000 * initial_part,
+    //    computed dynamically so this passes for any LANCE_INITIAL_UPLOAD_SIZE
+    //    including 5 MiB and 8 MiB) keeps growing parts and charges the full
+    //    growing-part bound including physical framing overhead.
+    let wide_rows = ((initial_part as u64) * 10_500 / 65_536 + 1) as usize;
+    let wide_covering_schema =
+        lance_core::datatypes::Schema::try_from(&Schema::new_with_metadata(
+            vec![
+                Field::new(ROW_ID, DataType::UInt64, false),
+                Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+                Field::new("wide_bin", DataType::FixedSizeBinary(65_536), false),
+            ],
+            HashMap::from([("covering_field_ids".to_string(), "1".to_string())]),
+        ))?;
+    let (wide_doc_store, wide_doc_bound) = remap::select_doc_write_store_and_upload_bound_for_rows(
+        cloud_dest_unbounded.as_ref(),
+        ROW_ID,
+        0,
+        wide_rows,
+        Some(&wide_covering_schema),
+        16,
+        &[1],
+        Some(1024),
+        false,
+    );
+    let wide_payload = (wide_rows as u64) * (16 + 65_536);
+    let expected_wide_output =
+        wide_payload + lance_file_framing_overhead_bytes(wide_payload, wide_rows as u64, 3);
+    let expected_growing_bound = index_file_write_upload_bound_bytes(
+        cloud_dest_unbounded.as_ref(),
+        Some(expected_wide_output),
+    );
+    assert_eq!(wide_doc_bound, expected_growing_bound);
+    assert_eq!(
+        index_file_write_unknown_size_upload_bound_bytes(wide_doc_store.as_ref()),
+        wide_doc_bound,
+        "selected cloud store enforces runtime cap equal to its reserved growing-part bound"
+    );
+    assert!(
+        wide_doc_bound > independent_cloud_ceiling,
+        "large growing-part upload bound ({wide_doc_bound}) must exceed tier-0 ceiling ({independent_cloud_ceiling})"
+    );
+
+    // 2. Unknown/expanding variable-width covering rewrite (e.g. 18,000 x 3 MiB
+    //    compressed 27 GiB -> 54 GiB output) keeps native growing parts (never
+    //    enforcing constant parts) and reserves the growing-part bound for its
+    //    known minimum size with a runtime `BoundedCloudUploadWriter` cap; on
+    //    `memory://` it still fails closed (`usize::MAX`).
+    let var_bin_schema = lance_core::datatypes::Schema::try_from(&Schema::new_with_metadata(
+        vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+            Field::new("var_bin", DataType::Binary, false),
+        ],
+        HashMap::from([("covering_field_ids".to_string(), "1".to_string())]),
+    ))?;
+    let src_27gib = 27_000u64 << 20;
+    let (var_cloud_store, var_cloud_bound) =
+        remap::select_doc_write_store_and_upload_bound_for_rows(
+            cloud_dest_unbounded.as_ref(),
+            ROW_ID,
+            0,
+            18_000,
+            Some(&var_bin_schema),
+            16,
+            &[1],
+            Some(src_27gib),
+            false,
+        );
+    let expected_27gib_bound = index_file_write_upload_bound_bytes(
+        cloud_dest_unbounded.as_ref(),
+        Some(src_27gib.max((initial_part as u64) * 100)),
+    );
+    assert_eq!(var_cloud_bound, expected_27gib_bound);
+    assert_eq!(
+        index_file_write_unknown_size_upload_bound_bytes(var_cloud_store.as_ref()),
+        expected_27gib_bound
+    );
+    let (_, var_mem_bound) = remap::select_doc_write_store_and_upload_bound_for_rows(
+        mem_dest.as_ref(),
+        ROW_ID,
+        0,
+        18_000,
+        Some(&var_bin_schema),
+        16,
+        &[1],
+        Some(src_27gib),
+        false,
+    );
+    assert_eq!(var_mem_bound, usize::MAX);
+
+    // 3. Physical Lance V2 framing overhead check: two fixed-width covering
+    //    rows whose raw payload is `initial_part - 2` bytes MUST account for
+    //    alignment/footer metadata and reserve full multipart startup
+    //    (`>= 2 * initial_part`), never single-PUT `initial_part`.
+    let near_boundary_width = ((initial_part / 2) - 12 - 1) as i32;
+    let near_boundary_schema =
+        lance_core::datatypes::Schema::try_from(&Schema::new_with_metadata(
+            vec![
+                Field::new(ROW_ID, DataType::UInt64, false),
+                Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+                Field::new(
+                    "near_bin",
+                    DataType::FixedSizeBinary(near_boundary_width),
+                    false,
+                ),
+            ],
+            HashMap::from([("covering_field_ids".to_string(), "1".to_string())]),
+        ))?;
+    let (_, near_boundary_bound) = remap::select_doc_write_store_and_upload_bound_for_rows(
+        cloud_dest_unbounded.as_ref(),
+        ROW_ID,
+        0,
+        2,
+        Some(&near_boundary_schema),
+        12,
+        &[1],
+        Some((initial_part as u64) - 2),
+        false,
+    );
+    assert!(
+        near_boundary_bound >= initial_part.saturating_mul(2),
+        "near-boundary fixed-width docs.lance ({near_boundary_bound}) must reserve at least 2 * initial_part ({}) for multipart startup",
+        initial_part.saturating_mul(2)
+    );
+
+    // 3b. R45 regression test: ordinary 400,000-row fixed-width `docs.lance`
+    //     (12 bytes/row = 4.8 MB logical payload, no covering columns) must use
+    //     page-based framing overhead rather than per-row inflation so its
+    //     estimated upload bound stays single-PUT (<= initial_part when
+    //     initial_part >= 5 MiB) and fits comfortably under a 32 MiB budget.
+    let (_, ordinary_400k_bound) = remap::select_doc_write_store_and_upload_bound_for_rows(
+        cloud_dest_unbounded.as_ref(),
+        ROW_ID,
+        0,
+        400_000,
+        None,
+        12,
+        &[],
+        Some(4_800_000),
+        false,
+    );
+    let expected_400k_max = index_file_write_upload_bound_bytes(
+        cloud_dest_unbounded.as_ref(),
+        Some(4_800_000 + (512 << 10)),
+    );
+    assert!(
+        ordinary_400k_bound <= expected_400k_max,
+        "400k-row fixed-width docs.lance upload bound ({ordinary_400k_bound}) must not over-inflate per row (expected <= {expected_400k_max})"
+    );
+    if initial_part >= (5 << 20) {
+        assert!(
+            ordinary_400k_bound <= initial_part,
+            "400k-row 4.8 MB fixed-width docs.lance upload bound ({ordinary_400k_bound}) must stay single-PUT (<= initial_part = {initial_part})"
+        );
+    }
+
+    // 4. Live runtime enforcement of `BoundedCloudUploadWriter`: writing bytes
+    //    that would push `ObjectWriter` peak past `upload_memory_cap_bytes`
+    //    MUST abort with `Error::Backpressure` before allocating past the cap.
+    let tight_cap = 256 << 10; // 256 KiB cap
+    let capped_store = index_store_with_upload_memory_cap(cloud_dest_unbounded.as_ref(), tight_cap);
+    let cap_schema = Arc::new(Schema::new(vec![Field::new(
+        "payload",
+        DataType::Binary,
+        false,
+    )]));
+    let mut cap_writer = capped_store
+        .new_index_file("cap_enforcement_probe.lance", cap_schema.clone())
+        .await?;
+    // Deterministic incompressible 512 KiB blob (exceeds 256 KiB single-PUT cap).
+    let mut rng_blob = vec![0u8; 512 << 10];
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in rng_blob.chunks_exact_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes());
+    }
+    let big_batch = RecordBatch::try_new(
+        cap_schema,
+        vec![Arc::new(BinaryArray::from_vec(vec![rng_blob.as_slice()]))],
+    )?;
+    let write_res = match cap_writer.write_record_batch(big_batch).await {
+        Ok(_) => cap_writer.finish().await.map(|_| ()),
+        Err(err) => Err(err),
+    };
+    let cap_err = write_res.expect_err("BoundedCloudUploadWriter must reject writes past cap");
+    assert!(
+        matches!(cap_err, Error::Backpressure { .. }),
+        "expected Error::Backpressure from BoundedCloudUploadWriter, got {cap_err:?}"
+    );
+    assert!(
+        is_upload_cap_backpressure(&cap_err),
+        "BoundedCloudUploadWriter error must be recognized by is_upload_cap_backpressure: {cap_err:?}"
+    );
+
+    // 5. Growing-cloud upload tier stepping must advance strictly across
+    //    multipart startup / 100-part boundaries and return `None` when
+    //    `max_cap` cannot reach the next tier (avoiding wasted retries).
+    let tier0_cap = index_file_write_upload_bound_bytes(
+        cloud_dest_unbounded.as_ref(),
+        Some((initial_part as u64).saturating_mul(100)),
+    );
+    let tier1_cap = index_file_write_upload_bound_bytes(
+        cloud_dest_unbounded.as_ref(),
+        Some((initial_part as u64).saturating_mul(100).saturating_add(1)),
+    );
+    assert!(tier1_cap > tier0_cap);
+    assert_eq!(
+        next_growing_cloud_upload_cap(
+            cloud_dest_unbounded.as_ref(),
+            tier0_cap,
+            tier1_cap.saturating_sub(1),
+        ),
+        None,
+        "must not return a sub-tier cap that cannot reach the next multipart tier"
+    );
+    assert_eq!(
+        next_growing_cloud_upload_cap(
+            cloud_dest_unbounded.as_ref(),
+            tier0_cap,
+            tier1_cap.saturating_add(8 << 20),
+        ),
+        Some(tier1_cap),
+        "must step cleanly from tier 0 to tier 1 when headroom permits"
+    );
+    if initial_part >= (4 << 20) {
+        let sub_single_put = initial_part.saturating_sub(1 << 20);
+        assert_eq!(
+            next_growing_cloud_upload_cap(
+                cloud_dest_unbounded.as_ref(),
+                sub_single_put,
+                initial_part.saturating_add(1 << 20),
+            ),
+            Some(initial_part),
+            "sub-single-PUT cap must step up to initial_part before jumping to 2 * initial_part"
+        );
+    }
+
+    // 6. R44 Finding 3 regression test: in exclusive mode on a growing-part
+    //    cloud store, a large carried Binary covering value that fits within
+    //    `budget - (fixed + doc_upload_bound)` must NOT be rejected by a naive
+    //    `headroom / 2` split. Validate actual covering demand first, then
+    //    allocate only leftover disjoint headroom to the upload cap.
+    let cov_doc_path = "r44_large_covering_docs.lance";
+    let cov_doc_schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new(ROW_ID, DataType::UInt64, false),
+            Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+            Field::new("1", DataType::Binary, false),
+        ],
+        HashMap::from([
+            ("covering_field_ids".to_string(), "1".to_string()),
+            (
+                crate::scalar::inverted::documents::TOTAL_TOKENS_KEY.to_string(),
+                "1".to_string(),
+            ),
+        ]),
+    ));
+    let mut cov_writer = cloud_dest_unbounded
+        .new_index_file(cov_doc_path, cov_doc_schema.clone())
+        .await?;
+    let payload_28mib = vec![0xABu8; 28 << 20];
+    let cov_batch = RecordBatch::try_new(
+        cov_doc_schema,
+        vec![
+            Arc::new(arrow_array::UInt64Array::from(vec![1u64])),
+            Arc::new(arrow_array::UInt32Array::from(vec![1u32])),
+            Arc::new(BinaryArray::from_vec(vec![payload_28mib.as_slice()])),
+        ],
+    )?;
+    cov_writer.write_record_batch(cov_batch).await?;
+    cov_writer.finish().await?;
+
+    let cov_reader = cloud_dest_unbounded.open_index_file(cov_doc_path).await?;
+    let mut docs_single = DocSet::default();
+    docs_single.append(1u64, 1u32);
+    let writer_retained = 8 << 20;
+    let fixed_bytes = docs_single.deep_size_of().saturating_add(writer_retained);
+    // Budget leaves `33 MiB` above `fixed + tier0_cap`: `28 MiB` fits cleanly,
+    // whereas a fixed `headroom / 2` split would leave only `16.5 MiB` and fail.
+    let tight_budget = fixed_bytes
+        .saturating_add(tier0_cap)
+        .saturating_add(33 << 20);
+    let probe = remap::RemappedColumns::new_for_test(
+        cov_reader,
+        cloud_dest_unbounded.as_ref(),
+        cov_doc_path,
+        &[1],
+        &[],
+        Some(1 << 20),
+    );
+    let (planned_upload_cap, planned_covering_budget) =
+        remap::plan_strict_doc_upload_and_covering_budget(
+            cloud_dest_unbounded.as_ref(),
+            &docs_single,
+            ROW_ID,
+            tight_budget,
+            fixed_bytes,
+            fixed_bytes,
+            tier0_cap,
+            true,
+            true,
+            Some(probe),
+        )
+        .await?;
+    let covering_budget = planned_covering_budget.expect("strict covering budget must be set");
+    assert!(
+        covering_budget >= (28 << 20),
+        "covering budget ({covering_budget}) must preserve actual 28 MiB covering read demand"
+    );
+    assert!(
+        planned_upload_cap >= tier0_cap,
+        "upload cap ({planned_upload_cap}) must be at least doc_upload_bound ({tier0_cap})"
+    );
+    assert!(
+        fixed_bytes
+            .saturating_add(planned_upload_cap)
+            .saturating_add(covering_budget)
+            <= tight_budget,
+        "fixed + upload_cap + covering_budget must remain strictly disjoint within tight_budget"
+    );
+
+    Ok(())
+}
+
+/// R46 end-to-end regression test: 420,000 ordinary V2.2 documents with
+/// identical token counts, contiguous row addresses, no covering columns, and a
+/// zero-delete address remap under a strict 16 MiB budget on a non-local
+/// `ObjectWriter` store (`Storage::memory()`).
+///
+/// Conservative physical Lance V2 framing adds ~278 KiB to the 5,040,000-byte
+/// logical payload, pushing the up-front estimate above the 5 MiB single-PUT
+/// threshold (`>= 10 MiB` upload reservation), whereas V2.2 constant encoding
+/// keeps the actual physical `docs.lance` well below 5 MiB. Exclusive admission
+/// must attempt the rewrite using the remaining upload headroom while retaining
+/// hard `BoundedCloudUploadWriter` runtime enforcement.
+#[tokio::test]
+async fn test_remap_v22_420k_docs_exclusive_runtime_upload_cap_strict_16mib() -> Result<()> {
+    use lance_file::version::ConcreteFileVersion;
+    use lance_io::storage::providers::BackendConfig;
+    use lance_io::storage::providers::memory::MemoryStoreProvider;
+    use lance_io::storage::{StorageParams, StorageProvider, StorageRegistry};
+
+    #[derive(Debug)]
+    struct CloudMemoryProvider;
+
+    #[async_trait]
+    impl StorageProvider for CloudMemoryProvider {
+        async fn new_backend(
+            &self,
+            base_path: url::Url,
+            params: &StorageParams,
+        ) -> Result<BackendConfig> {
+            let mut config = MemoryStoreProvider.new_backend(base_path, params).await?;
+            config.scheme = "s3".to_string();
+            config.is_local = false;
+            config.is_remote = true;
+            config.io_parallelism = 64;
+            Ok(config)
+        }
+    }
+
+    let mem_obj = Arc::new(Storage::memory());
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("r46_420k_src"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let dest_store = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("r46_420k_dest"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+
+    let num_docs = 420_000u32;
+    let initial_part = lance_io::object_writer::initial_upload_size();
+    let (_, est_420k_bound) = remap::select_doc_write_store_and_upload_bound_for_rows(
+        dest_store.as_ref(),
+        ROW_ID,
+        0,
+        num_docs as usize,
+        None,
+        12,
+        &[],
+        Some((num_docs as u64) * 12),
+        false,
+    );
+    if initial_part == (5 << 20) {
+        assert!(
+            est_420k_bound >= initial_part.saturating_mul(2),
+            "420k-row framed estimate ({est_420k_bound}) must cross into multipart reservation (>= 10 MiB) to exercise exclusive runtime-capped admission"
+        );
+    }
+
+    // Write a valid V2.2 partition with 420,000 contiguous documents, identical
+    // token count (`1`), no covering columns, and a tiny posting/token set.
+    let mut partition = InnerBuilder::new_with_format_version(
+        0,
+        false,
+        TokenSetFormat::Fst,
+        InvertedListFormatVersion::V2,
+    );
+    partition.tokens.get_or_add("anchor");
+    let mut posting_builder = PostingListBuilder::new(false);
+    posting_builder.add(0, PositionRecorder::Count(1));
+    partition.posting_lists.push(posting_builder);
+    let mut mapping = HashMap::with_capacity(num_docs as usize);
+    for d in 0..num_docs {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        let new_addr = u64::from(RowAddress::new_from_parts(2, d));
+        partition.docs.append(old_addr, 1);
+        mapping.insert(old_addr, Some(new_addr));
+    }
+    partition.write(src_store.as_ref()).await?;
+    let metadata_writer = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    metadata_writer
+        .write_metadata(src_store.as_ref(), &[0])
+        .await?;
+
+    let src_files = src_store.list_files_with_sizes().await?;
+    let src_doc_bytes = src_files
+        .iter()
+        .find(|f| f.path == doc_file_path(0))
+        .map(|f| f.size_bytes)
+        .expect("part_0_docs.lance must exist");
+    assert!(
+        src_doc_bytes < (initial_part as u64),
+        "V2.2 constant-encoded 420k docs.lance ({src_doc_bytes} bytes) must fit below initial_part ({initial_part})"
+    );
+
+    let remap_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(16)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper
+        .remap_with(
+            (&remap_map).into(),
+            src_store.clone(),
+            dest_store.as_ref(),
+            &[],
+        )
+        .await?;
+
+    let remapped = InvertedIndex::load(dest_store.clone(), None, &LanceCache::no_cache()).await?;
+    let hits = run_fts_query(&remapped, &["anchor"], Operator::Or, false).await;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, u64::from(RowAddress::new_from_parts(2, 0)));
+
+    // Also verify live runtime enforcement under the exact same 16 MiB budget
+    // when documents do NOT compress below `initial_part` (440k random
+    // incompressible `row_id` and `num_tokens` -> physical output ~5.28 MB > 5 MiB):
+    // exclusive admission permits the attempt with >= 5 MiB headroom, and
+    // `BoundedCloudUploadWriter` must live-abort with `is_upload_cap_backpressure`
+    // before allocating multipart buffers past the cap or committing `docs.lance`.
+    let incomp_num_docs = 440_000u32;
+    let incomp_src = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("r46_440k_incomp_src"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let incomp_dest = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("r46_440k_incomp_dest"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let mut incomp_part = InnerBuilder::new_with_format_version(
+        0,
+        false,
+        TokenSetFormat::Fst,
+        InvertedListFormatVersion::V2,
+    );
+    incomp_part.tokens.get_or_add("anchor");
+    let mut incomp_pb = PostingListBuilder::new(false);
+    incomp_pb.add(0, PositionRecorder::Count(1));
+    incomp_part.posting_lists.push(incomp_pb);
+    let mut incomp_mapping = HashMap::with_capacity(incomp_num_docs as usize);
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    for d in 0..incomp_num_docs {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        let new_addr = (rng | (1u64 << 63)) ^ u64::from(d);
+        let rand_tokens = ((rng >> 32) as u32) | (1u32 << 31);
+        incomp_part.docs.append(old_addr, rand_tokens);
+        incomp_mapping.insert(old_addr, Some(new_addr));
+    }
+    incomp_part.write(incomp_src.as_ref()).await?;
+    let incomp_meta_writer = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(incomp_src.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    incomp_meta_writer
+        .write_metadata(incomp_src.as_ref(), &[0])
+        .await?;
+    let incomp_remap = lance_core::utils::row_addr_remap::RowAddrRemap::direct(incomp_mapping);
+    let mut incomp_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(16)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(incomp_src.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let incomp_err = incomp_remapper
+        .remap_with(
+            (&incomp_remap).into(),
+            incomp_src,
+            incomp_dest.as_ref(),
+            &[],
+        )
+        .await
+        .expect_err("incompressible 420k docs (> 5 MiB) must live-abort under strict 16 MiB cap");
+    assert!(
+        is_upload_cap_backpressure(&incomp_err),
+        "expected live BoundedCloudUploadWriter backpressure, got {incomp_err:?}"
+    );
+    let incomp_dest_files = incomp_dest.list_files_with_sizes().await?;
+    assert!(
+        !incomp_dest_files.iter().any(|f| f.path == doc_file_path(0)),
+        "live-aborted rewrite must not commit part_0_docs.lance"
+    );
+
+    // Under a budget too small for even a single-PUT upload floor (11 MiB),
+    // admission must reject up front with `Error::Backpressure` and never
+    // commit `part_0_docs.lance`.
+    let tight_dest = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj,
+        lance_io::storage::Path::from("r46_420k_tight_dest"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let mut tight_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(11)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let tight_err = tight_remapper
+        .remap_with(
+            (&remap_map).into(),
+            src_store,
+            tight_dest.as_ref(),
+            &[],
+        )
+        .await
+        .expect_err("runtime upload cap must reject 420k docs when actual upload exceeds remaining headroom");
+    assert!(
+        matches!(tight_err, Error::Backpressure { .. }),
+        "expected Error::Backpressure from runtime enforcement, got {tight_err:?}"
+    );
+    let tight_files = tight_dest.list_files_with_sizes().await?;
+    assert!(
+        !tight_files.iter().any(|f| f.path == doc_file_path(0)),
+        "rejected rewrite must not commit part_0_docs.lance"
+    );
+
+    // R47 regression test: small partition doing a cross-version (V2.0 -> V2.2)
+    // partial-delete remap on a growing-part cloud store (`s3://`), where
+    // unknown-size `tier0` upload estimates are 55 MiB per file, must succeed
+    // end-to-end across both Stage 1 (postings) and Stage 2 (token load/rebuild
+    // + doc write) under a strict 16 MiB budget when actual output stays < 5 MiB.
+    let registry = Arc::new(StorageRegistry::default());
+    registry.insert("s3", Arc::new(CloudMemoryProvider));
+    let (cloud_storage, _) = Storage::from_uri_and_params(
+        registry,
+        "s3://r47-cross-version-small-remap/",
+        &StorageParams::default(),
+    )
+    .await?;
+    let cv_src = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage.clone(),
+        lance_io::storage::Path::from("src_v20"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_0,
+    ));
+    let cv_dest = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage,
+        lance_io::storage::Path::from("dest_v22"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let mut cv_rows = Vec::with_capacity(200);
+    let mut cv_mapping = HashMap::with_capacity(200);
+    for d in 0..200u32 {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        cv_rows.push((old_addr, format!("alpha term_{d} shared")));
+        if d < 50 {
+            cv_mapping.insert(old_addr, None);
+        } else {
+            cv_mapping.insert(old_addr, Some(u64::from(RowAddress::new_from_parts(3, d))));
+        }
+    }
+    let mut cv_builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    cv_builder
+        .update(
+            batch_stream(make_text_batch(&cv_rows)),
+            cv_src.as_ref(),
+            None,
+        )
+        .await?;
+    let cv_remap = lance_core::utils::row_addr_remap::RowAddrRemap::direct(cv_mapping);
+    let mut cv_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(16)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(cv_src.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    cv_remapper
+        .remap_with((&cv_remap).into(), cv_src, cv_dest.as_ref(), &[])
+        .await?;
+    let cv_remapped = InvertedIndex::load(cv_dest, None, &LanceCache::no_cache()).await?;
+    let cv_hits = run_fts_query(&cv_remapped, &["shared"], Operator::Or, false).await;
+    assert_eq!(cv_hits.len(), 150);
+    assert!(
+        cv_hits
+            .iter()
+            .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 3)
     );
 
     Ok(())

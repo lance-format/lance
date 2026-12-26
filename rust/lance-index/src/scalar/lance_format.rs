@@ -136,6 +136,7 @@ fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64
         }
         Compression::ByteStreamSplit(bss) if bss.bits_per_value > 0 => Some(bss.bits_per_value),
         Compression::Rle(rle) => fixed_width_compression_bits(rle.values.as_deref()),
+        Compression::General(general) => fixed_width_compression_bits(general.values.as_deref()),
         _ => None,
     }
 }
@@ -421,6 +422,10 @@ pub struct LanceIndexStore {
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
+    /// Optional runtime upper bound (in bytes) on destination `ObjectWriter`
+    /// multipart upload buffers enforced by `BoundedCloudUploadWriter` on
+    /// non-local writes without lowering S3's 2.5 TiB growing-part upload limit.
+    upload_memory_cap_bytes: Option<usize>,
 }
 
 pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn PayloadReadBudget> {
@@ -601,9 +606,9 @@ pub(crate) async fn check_index_file_variable_read_budget(
     max_bytes: usize,
     needs_filter_copy: bool,
     cached_meta_override: Option<&Weak<CachedFileMetadata>>,
-) -> Result<()> {
+) -> Result<usize> {
     if columns.is_empty() || range.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     let effective_max = if needs_filter_copy {
         max_bytes / 2
@@ -853,7 +858,11 @@ pub(crate) async fn check_index_file_variable_read_budget(
         }
         total_bytes = total_bytes.saturating_add(col_bytes);
     }
-    Ok(())
+    Ok(if needs_filter_copy {
+        total_bytes.saturating_mul(2)
+    } else {
+        total_bytes
+    })
 }
 
 /// Returns `true` when rewriting `src_name` from `src_store` into `dest_store`
@@ -887,10 +896,287 @@ pub(crate) fn index_file_rewrite_may_expand_encoding(
     }
 }
 
+/// Conservative physical Lance V2 file framing overhead (file footer, schema &
+/// column metadata, per-page / miniblock chunk metadata, and buffer alignment)
+/// added to logical payload estimates so fixed-width files just below
+/// `initial_upload_size()` cannot silently cross into multipart startup while
+/// ordinary high-row-count fixed-width files are not inflated per row.
+pub(crate) fn lance_file_framing_overhead_bytes(
+    payload_bytes: u64,
+    num_rows: u64,
+    num_columns: usize,
+) -> u64 {
+    let cols = (num_columns as u64).max(1);
+    let est_pages = payload_bytes.div_ceil(1 << 20).max(1);
+    let est_chunks = num_rows.div_ceil(4_096);
+    65_536u64
+        .saturating_add(cols.saturating_mul(4_096))
+        .saturating_add(est_pages.saturating_mul(cols).saturating_mul(4_096))
+        .saturating_add(est_chunks.saturating_mul(cols).saturating_mul(32))
+        .saturating_add(payload_bytes / 32)
+}
+
+/// Maximum single-object upload size supported by `ObjectWriter`'s native
+/// growing-part schedule (2.5 TB).
+pub(crate) const MAX_GROWING_MULTIPART_OBJECT_BYTES: u64 = 2_500_000_000_000;
+
+const UPLOAD_CAP_EXCEEDED_PREFIX: &str = "index file upload memory cap exceeded: ";
+
+/// Returns `true` when `err` is a runtime `Error::Backpressure` triggered by
+/// `BoundedCloudUploadWriter` exceeding its configured upload memory ceiling.
+pub(crate) fn is_upload_cap_backpressure(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Backpressure { message, .. } if message.starts_with(UPLOAD_CAP_EXCEEDED_PREFIX)
+    )
+}
+
+/// Returns the next higher `ObjectWriter` multipart upload memory ceiling
+/// strictly above `current_cap` and at most `max_cap` for a growing-part cloud
+/// store, or `None` when no higher tier fits within `max_cap`.
+pub(crate) fn next_growing_cloud_upload_cap(
+    dest_store: &dyn IndexStore,
+    current_cap: usize,
+    max_cap: usize,
+) -> Option<usize> {
+    if current_cap >= max_cap || !index_file_write_uses_growing_cloud_parts(dest_store) {
+        return None;
+    }
+    let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+    let initial_part_usize = usize::try_from(initial_part).unwrap_or(usize::MAX);
+    if current_cap < initial_part_usize {
+        return Some(initial_part_usize.min(max_cap));
+    }
+    let effective_slots = effective_object_writer_upload_parallelism().saturating_add(1);
+    for parts in 1u64..=effective_slots {
+        let probe = initial_part.saturating_mul(parts);
+        let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe));
+        if bound > current_cap {
+            return (bound <= max_cap).then_some(bound);
+        }
+    }
+    let step = 5u64 * 1024 * 1024;
+    let mut covered = 0u64;
+    for tier in 0u64..=100 {
+        let part_size = initial_part.max((tier + 1).saturating_mul(step));
+        covered = covered.saturating_add(part_size.saturating_mul(100));
+        let probe = covered
+            .saturating_add(1)
+            .min(MAX_GROWING_MULTIPART_OBJECT_BYTES);
+        let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe));
+        if bound > current_cap {
+            return (bound <= max_cap).then_some(bound);
+        }
+        if covered >= MAX_GROWING_MULTIPART_OBJECT_BYTES {
+            break;
+        }
+    }
+    None
+}
+
+/// Returns `true` when `dest_store` is a non-local [`LanceIndexStore`] whose
+/// writers enforce a runtime upload-memory ceiling via
+/// `BoundedCloudUploadWriter`.
+pub(crate) fn index_store_enforces_runtime_upload_cap(dest_store: &dyn IndexStore) -> bool {
+    dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .is_some_and(|s| !storage_uses_local_writer(s.storage.as_ref()))
+}
+
+/// Computes the runtime upload memory cap for an exclusive single-file write
+/// under a strict byte budget:
+/// - Fail-closed unknown bounds (`estimated_upload_bound == usize::MAX`) always
+///   return `None`.
+/// - Stores without runtime enforcement (`LocalWriter` or opaque custom
+///   `IndexStore`s) require `available_upload_headroom >= estimated_upload_bound`.
+/// - Non-local `LanceIndexStore`s with runtime `BoundedCloudUploadWriter`
+///   enforcement allow an exclusive attempt whenever `available_upload_headroom > 0`,
+///   capping upload buffers at `available_upload_headroom` so conservative
+///   framing estimates do not falsely reject compressed outputs that fit within
+///   the budget while preserving hard runtime enforcement.
+pub(crate) fn exclusive_runtime_upload_cap(
+    dest_store: &dyn IndexStore,
+    estimated_upload_bound: usize,
+    available_upload_headroom: usize,
+) -> Option<usize> {
+    if estimated_upload_bound == usize::MAX {
+        return None;
+    }
+    if !index_store_enforces_runtime_upload_cap(dest_store) {
+        return (available_upload_headroom >= estimated_upload_bound)
+            .then_some(estimated_upload_bound);
+    }
+    let min_attempt_cap =
+        estimated_upload_bound.min(lance_io::object_writer::initial_upload_size().max(1));
+    if available_upload_headroom < min_attempt_cap {
+        return None;
+    }
+    if index_file_write_uses_growing_cloud_parts(dest_store) {
+        let max_cloud_cap = index_file_write_upload_bound_bytes(
+            dest_store,
+            Some(MAX_GROWING_MULTIPART_OBJECT_BYTES),
+        )
+        .max(estimated_upload_bound);
+        Some(available_upload_headroom.min(max_cloud_cap))
+    } else {
+        Some(available_upload_headroom.min(estimated_upload_bound))
+    }
+}
+
+/// Upload-memory reservation charged during exclusive admission planning when
+/// checking whether a single-file write is irreducibly over budget.
+pub(crate) fn exclusive_effective_upload_reservation(
+    dest_store: &dyn IndexStore,
+    estimated_upload_bound: usize,
+    budget_bytes: usize,
+    non_upload_bytes: usize,
+) -> usize {
+    let headroom = budget_bytes.saturating_sub(non_upload_bytes);
+    match exclusive_runtime_upload_cap(dest_store, estimated_upload_bound, headroom) {
+        Some(cap) => estimated_upload_bound.min(cap),
+        None => estimated_upload_bound,
+    }
+}
+
+/// Returns a cloned [`IndexStore`] whose non-local [`LanceIndexStore`] writers
+/// enforce a runtime `ObjectWriter` upload memory ceiling of `cap_bytes` via
+/// `BoundedCloudUploadWriter`, keeping native growing multipart part sizes
+/// (up to 2.5 TB) and preserving `same_backend` without cloning [`Storage`].
+pub(crate) fn index_store_with_upload_memory_cap(
+    store: &dyn IndexStore,
+    cap_bytes: usize,
+) -> Arc<dyn IndexStore> {
+    if let Some(lance_store) = store.as_any().downcast_ref::<LanceIndexStore>()
+        && !storage_uses_local_writer(lance_store.storage.as_ref())
+    {
+        let merged = lance_store
+            .upload_memory_cap_bytes
+            .map_or(cap_bytes, |prev| prev.min(cap_bytes));
+        return Arc::new(LanceIndexStore {
+            upload_memory_cap_bytes: Some(merged),
+            ..lance_store.clone()
+        });
+    }
+    store.clone_arc()
+}
+
+/// Selects the destination store and upload memory bound for an unknown-size or
+/// expanding index file rewrite:
+/// - `LocalWriter`: returns `256 KiB + 2 MiB` (`local_writer_memory_bound_bytes(None)`).
+/// - Positively identified cloud stores (`Storage::is_cloud()`): keeps native
+///   growing multipart parts (no 50 GiB / 10,000-part constant-part limit),
+///   charges `index_file_write_upload_bound_bytes(dest_store, Some(min_known.max(100 * initial_upload_size())))`,
+///   and wraps `dest_store` with `index_store_with_upload_memory_cap` so
+///   `ObjectWriter` can never silently grow past its reserved upload budget
+///   (returning `Error::Backpressure` before allocating a larger part buffer,
+///   allowing callers to retry in exclusive mode with a larger budget).
+/// - In-memory (`memory://`, `shared-memory://`) and opaque custom `IndexStore`
+///   wrappers: fail closed (`usize::MAX`).
+pub(crate) fn select_unknown_size_upload_store_and_bound(
+    dest_store: &dyn IndexStore,
+    min_known_bytes: u64,
+) -> (Arc<dyn IndexStore>, usize) {
+    let Some(lance_store) = dest_store.as_any().downcast_ref::<LanceIndexStore>() else {
+        return (dest_store.clone_arc(), usize::MAX);
+    };
+    if storage_uses_local_writer(lance_store.storage.as_ref()) {
+        return (
+            dest_store.clone_arc(),
+            usize::try_from(local_writer_memory_bound_bytes(None)).unwrap_or(usize::MAX),
+        );
+    }
+    if !lance_store.storage.is_cloud() {
+        return (dest_store.clone_arc(), usize::MAX);
+    }
+    let tier0_bytes = (lance_io::object_writer::initial_upload_size() as u64).saturating_mul(100);
+    let probe_bytes = min_known_bytes.max(tier0_bytes);
+    let bound = index_file_write_upload_bound_bytes(dest_store, Some(probe_bytes));
+    let bounded = index_store_with_upload_memory_cap(dest_store, bound);
+    (bounded, bound)
+}
+
+/// Selects the destination store and exact upload memory bound for rewriting
+/// `src_name` from `src_store` into `dest_store`:
+/// - When the output size is bounded (known `effective` bytes plus physical
+///   Lance framing overhead): charges `index_file_write_upload_bound_bytes`
+///   and wraps non-local `LanceIndexStore`s with `index_store_with_upload_memory_cap`
+///   as a runtime guard against unexpected boundary crossings.
+/// - When the output size is unbounded (`format_may_expand` or `None` page
+///   metadata bound, such as V2.2 LZ4 `Variable` dictionaries): delegates to
+///   `select_unknown_size_upload_store_and_bound` (growing parts + runtime cap
+///   on cloud stores, `256 KiB + 2 MiB` on local, fail-closed `usize::MAX` on
+///   in-memory/opaque stores).
+pub(crate) fn select_rewrite_upload_store_and_bound(
+    src_store: &dyn IndexStore,
+    src_name: &str,
+    src_reader: Option<&dyn IndexReader>,
+    dest_store: &dyn IndexStore,
+    known_file_bytes: Option<u64>,
+    format_may_expand: bool,
+) -> (Arc<dyn IndexStore>, usize) {
+    let summary = src_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .and_then(|s| {
+            s.opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(src_name)
+                .cloned()
+        });
+    if format_may_expand
+        || index_file_rewrite_may_expand_encoding(src_store, src_name, src_reader, dest_store)
+    {
+        let min_known = known_file_bytes.unwrap_or(0).max(
+            summary
+                .and_then(|s| s.rewrite_output_bound_bytes)
+                .unwrap_or(0),
+        );
+        return select_unknown_size_upload_store_and_bound(dest_store, min_known);
+    }
+    if let Some(summary) = summary {
+        return match summary.rewrite_output_bound_bytes {
+            Some(meta_bound) => {
+                let framed_meta = meta_bound.saturating_add(lance_file_framing_overhead_bytes(
+                    meta_bound,
+                    src_reader.map_or(0, |r| r.num_rows() as u64),
+                    src_reader.map_or(4, |r| r.schema().fields.len()),
+                ));
+                let effective = known_file_bytes
+                    .map(|k| k.max(framed_meta))
+                    .unwrap_or(framed_meta);
+                let bound = index_file_write_upload_bound_bytes(dest_store, Some(effective));
+                (index_store_with_upload_memory_cap(dest_store, bound), bound)
+            }
+            None => select_unknown_size_upload_store_and_bound(
+                dest_store,
+                known_file_bytes.unwrap_or(0),
+            ),
+        };
+    }
+    let framed_known = known_file_bytes.map(|k| {
+        k.saturating_add(lance_file_framing_overhead_bytes(
+            k,
+            src_reader.map_or(0, |r| r.num_rows() as u64),
+            src_reader.map_or(4, |r| r.schema().fields.len()),
+        ))
+    });
+    let bound = index_file_write_upload_bound_bytes(dest_store, framed_known);
+    let store = if bound < usize::MAX {
+        index_store_with_upload_memory_cap(dest_store, bound)
+    } else {
+        dest_store.clone_arc()
+    };
+    (store, bound)
+}
+
 /// Upper bound on destination upload buffer memory when rewriting `src_name`
 /// from `src_store` into `dest_store`, accounting for both cross-version format
 /// changes and same-version page expansion (e.g. V2.2 `ConstantLayout` pages
-/// expanding across smaller destination writer caches).
+/// expanding across smaller destination writer caches, or LZ4/Zstd variable-width
+/// dictionary pages whose exact re-encoded output size is not known up front).
+#[cfg(test)]
 pub(crate) fn index_file_rewrite_upload_bound_bytes(
     src_store: &dyn IndexStore,
     src_name: &str,
@@ -899,13 +1185,10 @@ pub(crate) fn index_file_rewrite_upload_bound_bytes(
     known_file_bytes: Option<u64>,
     format_may_expand: bool,
 ) -> usize {
-    if index_file_write_uses_local_writer(dest_store) {
-        return index_file_write_upload_bound_bytes(dest_store, known_file_bytes);
-    }
     if format_may_expand
         || index_file_rewrite_may_expand_encoding(src_store, src_name, src_reader, dest_store)
     {
-        return index_file_write_upload_bound_bytes(dest_store, None);
+        return index_file_write_unknown_size_upload_bound_bytes(dest_store);
     }
     if let Some(summary) = src_store
         .as_any()
@@ -925,7 +1208,7 @@ pub(crate) fn index_file_rewrite_upload_bound_bytes(
                     .unwrap_or(meta_bound);
                 index_file_write_upload_bound_bytes(dest_store, Some(effective))
             }
-            None => index_file_write_upload_bound_bytes(dest_store, None),
+            None => index_file_write_unknown_size_upload_bound_bytes(dest_store),
         };
     }
     index_file_write_upload_bound_bytes(dest_store, known_file_bytes)
@@ -939,6 +1222,15 @@ pub(crate) fn index_file_write_uses_local_writer(dest_store: &dyn IndexStore) ->
         .as_any()
         .downcast_ref::<LanceIndexStore>()
         .is_some_and(|s| storage_uses_local_writer(s.storage.as_ref()))
+}
+
+/// Returns `true` when writing an index file to `dest_store` uses a cloud
+/// `ObjectWriter` with growing multipart upload parts (S3/GCS/Azure default).
+pub(crate) fn index_file_write_uses_growing_cloud_parts(dest_store: &dyn IndexStore) -> bool {
+    dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .is_some_and(|s| s.storage.is_cloud() && !s.storage.use_constant_size_upload_parts)
 }
 
 /// Returns `true` when `copy_index_file_to` from `src_store` to `dest_store`
@@ -1064,46 +1356,45 @@ pub(crate) fn index_file_write_upload_bound_bytes(
     usize::try_from(write_peak.max(complete_peak)).unwrap_or(usize::MAX)
 }
 
-/// Upper bound on destination writer / upload buffer memory when writing a
-/// `docs.lance` file with appended variable-width covering columns whose total
-/// byte size is unknown up front.
+/// Upper bound on destination writer / upload buffer memory when writing an
+/// index file whose exact output byte size is unknown up front (for example,
+/// `docs.lance` with variable-width covering columns, cross-version rewrites,
+/// or LZ4/Zstd variable-width dictionary pages in V2.2 `invert.lance`).
 ///
 /// - Local stores (`LocalWriter`) stay bounded to `256 KiB + 2 MiB`.
-/// - Positively identified cloud stores (`Storage::is_cloud()`) charge their
-///   effective concurrent multipart upload bound.
-/// - All other stores (in-memory `memory://` / `shared-memory://` or opaque
-///   custom `IndexStore` wrappers) fail closed (`usize::MAX`).
-pub(crate) fn index_file_write_unknown_covering_upload_bound_bytes(
+/// - Positively identified cloud stores (`Storage::is_cloud()`) with either
+///   constant multipart part sizes (`use_constant_size_upload_parts == true`)
+///   or an explicit runtime `upload_memory_cap_bytes` enforced by
+///   `BoundedCloudUploadWriter` return their exact enforced ceiling.
+/// - All other stores (unbounded growing-part cloud stores without a runtime
+///   cap, in-memory `memory://` / `shared-memory://`, or opaque custom
+///   `IndexStore` wrappers) fail closed (`usize::MAX`).
+#[cfg(test)]
+pub(crate) fn index_file_write_unknown_size_upload_bound_bytes(
     dest_store: &dyn IndexStore,
-    min_known_bytes: u64,
 ) -> usize {
-    let Some(dest_obj) = dest_store
-        .as_any()
-        .downcast_ref::<LanceIndexStore>()
-        .map(|s| s.storage.as_ref())
-    else {
+    let Some(lance_store) = dest_store.as_any().downcast_ref::<LanceIndexStore>() else {
         return usize::MAX;
     };
+    let dest_obj = lance_store.storage.as_ref();
     if storage_uses_local_writer(dest_obj) {
         return usize::try_from(local_writer_memory_bound_bytes(None)).unwrap_or(usize::MAX);
     }
     if !dest_obj.is_cloud() {
         return usize::MAX;
     }
-    let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
-    let configured_slots = (lance_io::object_writer::max_upload_parallelism() as u64)
-        .saturating_add(1)
-        .max(1);
-    let effective_slots = effective_object_writer_upload_parallelism()
-        .saturating_add(1)
-        .max(1);
-    let probe_size = initial_part
-        .saturating_mul(effective_slots)
-        .max(min_known_bytes);
-    let full_bound = dest_obj.upload_memory_bound_bytes(probe_size);
-    let part_size_upper = full_bound.div_ceil(configured_slots);
-    let bound = part_size_upper.saturating_mul(effective_slots);
-    usize::try_from(bound).unwrap_or(usize::MAX)
+    if dest_obj.use_constant_size_upload_parts {
+        let initial_part = (lance_io::object_writer::initial_upload_size() as u64).max(1);
+        let effective_slots = effective_object_writer_upload_parallelism()
+            .saturating_add(1)
+            .max(1);
+        let const_bound =
+            usize::try_from(initial_part.saturating_mul(effective_slots)).unwrap_or(usize::MAX);
+        return lance_store
+            .upload_memory_cap_bytes
+            .map_or(const_bound, |cap| cap.min(const_bound));
+    }
+    lance_store.upload_memory_cap_bytes.unwrap_or(usize::MAX)
 }
 
 /// Upper bound on user-space memory held during a single `copy_index_file_to`
@@ -1321,6 +1612,7 @@ impl LanceIndexStore {
             read_batch_size_bytes: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
+            upload_memory_cap_bytes: None,
         }
     }
 
@@ -1338,6 +1630,7 @@ impl LanceIndexStore {
             && !self.has_custom_io_budget
             && self.io_priority == 0
             && self.admitted_file_roster.is_none()
+            && self.upload_memory_cap_bytes.is_none()
             && Arc::ptr_eq(&self.storage, storage)
             && self.index_dir == *index_dir
             && self.format_version == format_version
@@ -1662,26 +1955,158 @@ impl LanceIndexStore {
     }
 }
 
+/// Wraps a non-local `lance_io::traits::Writer` (`ObjectWriter`) and enforces a
+/// hard runtime ceiling on its worst-case multipart upload buffer footprint
+/// before forwarding bytes, preserving native growing part sizes (up to 2.5 TB)
+/// while guaranteeing `ObjectWriter` can never allocate past `cap_bytes`.
+struct BoundedCloudUploadWriter {
+    path: String,
+    inner: Box<dyn lance_io::traits::Writer>,
+    storage: Arc<Storage>,
+    bytes_written: u64,
+    cap_bytes: usize,
+    effective_parallelism: u64,
+    exceeded: Arc<Mutex<Option<String>>>,
+}
+
+impl BoundedCloudUploadWriter {
+    fn exceeded_message(&self) -> Option<String> {
+        self.exceeded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_exceeded(&self, msg: String) -> std::io::Error {
+        let mut slot = self.exceeded.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(msg.clone());
+        }
+        std::io::Error::other(msg)
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedCloudUploadWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if let Some(msg) = self.exceeded_message() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(msg)));
+        }
+        let next_total = self.bytes_written.saturating_add(buf.len() as u64);
+        let (write_peak, complete_peak) = object_writer_upload_peaks(
+            Some(self.storage.as_ref()),
+            next_total,
+            None,
+            self.effective_parallelism,
+        );
+        let next_peak = usize::try_from(write_peak.max(complete_peak)).unwrap_or(usize::MAX);
+        if next_peak > self.cap_bytes {
+            let msg = format!(
+                "{UPLOAD_CAP_EXCEEDED_PREFIX}upload to {} requires {} upload buffer bytes at {} bytes written, \
+                 exceeding strict upload memory cap {} bytes",
+                self.path, next_peak, next_total, self.cap_bytes
+            );
+            return std::task::Poll::Ready(Err(self.record_exceeded(msg)));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(written)) => {
+                self.bytes_written = self.bytes_written.saturating_add(written as u64);
+                std::task::Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(msg) = self.exceeded_message() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(msg)));
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if let Some(msg) = self.exceeded_message() {
+            return std::task::Poll::Ready(Err(std::io::Error::other(msg)));
+        }
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[async_trait]
+impl lance_io::traits::Writer for BoundedCloudUploadWriter {
+    async fn tell(&mut self) -> Result<usize> {
+        self.inner.tell().await
+    }
+
+    async fn shutdown(&mut self) -> Result<lance_io::object_writer::WriteResult> {
+        if let Some(msg) = self.exceeded_message() {
+            return Err(Error::backpressure(msg));
+        }
+        self.inner.shutdown().await
+    }
+
+    fn needs_batch_flush(&self) -> bool {
+        self.inner.needs_batch_flush()
+    }
+}
+
 struct LanceIndexWriter {
     path: String,
     inner: current_writer::FileWriter,
     written_metadata_sizes: WrittenMetadataSizes,
+    upload_cap_exceeded: Option<Arc<Mutex<Option<String>>>>,
+}
+
+impl LanceIndexWriter {
+    fn map_upload_cap_error(&self, err: Error) -> Error {
+        if let Some(msg) = self
+            .upload_cap_exceeded
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        {
+            return Error::backpressure(msg);
+        }
+        err
+    }
 }
 
 #[async_trait]
 impl IndexWriter for LanceIndexWriter {
     async fn write_record_batch(&mut self, batch: RecordBatch) -> Result<u64> {
-        let offset = self.inner.tell().await?;
-        self.inner.write_batch(&batch).await?;
+        let offset = self
+            .inner
+            .tell()
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
+        self.inner
+            .write_batch(&batch)
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
         Ok(offset)
     }
 
     async fn add_global_buffer(&mut self, data: Bytes) -> Result<u32> {
-        self.inner.add_global_buffer(data).await
+        self.inner
+            .add_global_buffer(data)
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))
     }
 
     async fn finish(&mut self) -> Result<IndexFile> {
-        let result = self.inner.finish_with_metadata_size().await?;
+        let result = self
+            .inner
+            .finish_with_metadata_size()
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
         let size_bytes = result.summary().size_bytes;
         self.written_metadata_sizes
             .lock()
@@ -1703,7 +2128,11 @@ impl IndexWriter for LanceIndexWriter {
         metadata.into_iter().for_each(|(k, v)| {
             self.inner.add_schema_metadata(k, v);
         });
-        let result = self.inner.finish_with_metadata_size().await?;
+        let result = self
+            .inner
+            .finish_with_metadata_size()
+            .await
+            .map_err(|err| self.map_upload_cap_error(err))?;
         let size_bytes = result.summary().size_bytes;
         self.written_metadata_sizes
             .lock()
@@ -3065,7 +3494,29 @@ impl IndexStore for LanceIndexStore {
     ) -> Result<Box<dyn IndexWriter>> {
         let path = self.index_file_path(name)?;
         let schema = schema.as_ref().try_into()?;
-        let writer = self.storage.create(&path).await?;
+        let raw_writer = self.storage.create(&path).await?;
+        let (writer, upload_cap_exceeded): (
+            Box<dyn lance_io::traits::Writer>,
+            Option<Arc<Mutex<Option<String>>>>,
+        ) = if let Some(cap_bytes) = self.upload_memory_cap_bytes
+            && !storage_uses_local_writer(self.storage.as_ref())
+        {
+            let exceeded = Arc::new(Mutex::new(None));
+            (
+                Box::new(BoundedCloudUploadWriter {
+                    path: name.to_string(),
+                    inner: raw_writer,
+                    storage: self.storage.clone(),
+                    bytes_written: 0,
+                    cap_bytes,
+                    effective_parallelism: effective_object_writer_upload_parallelism(),
+                    exceeded: exceeded.clone(),
+                }),
+                Some(exceeded),
+            )
+        } else {
+            (raw_writer, None)
+        };
         let writer = versions::create_writer(
             self.format_version,
             writer,
@@ -3083,6 +3534,7 @@ impl IndexStore for LanceIndexStore {
             path: name.to_string(),
             inner: writer,
             written_metadata_sizes: self.written_metadata_sizes.clone(),
+            upload_cap_exceeded,
         }))
     }
 

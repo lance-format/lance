@@ -14,11 +14,18 @@ use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use crate::scalar::lance_format::{
-    FtsDocumentColumns, LanceIndexStore, index_file_copy_memory_bound_bytes,
+    FtsDocumentColumns, LanceIndexStore, exclusive_effective_upload_reservation,
+    exclusive_runtime_upload_cap, index_file_copy_memory_bound_bytes,
     index_file_copy_uses_native_local_copy, index_file_rewrite_may_expand_encoding,
-    index_file_rewrite_upload_bound_bytes, index_file_write_unknown_covering_upload_bound_bytes,
-    index_file_write_upload_bound_bytes, index_file_write_uses_local_writer,
-    opened_index_file_version,
+    index_file_write_upload_bound_bytes, index_file_write_uses_growing_cloud_parts,
+    index_file_write_uses_local_writer, index_store_enforces_runtime_upload_cap,
+    index_store_with_upload_memory_cap, is_upload_cap_backpressure,
+    lance_file_framing_overhead_bytes, next_growing_cloud_upload_cap, opened_index_file_version,
+    select_rewrite_upload_store_and_bound, select_unknown_size_upload_store_and_bound,
+};
+#[cfg(test)]
+use crate::scalar::lance_format::{
+    index_file_rewrite_upload_bound_bytes, index_file_write_unknown_size_upload_bound_bytes,
 };
 use crate::scalar::{CreatedIndex, IndexFile, IndexReader, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
@@ -59,7 +66,7 @@ use remap::{
     remap_concurrency,
 };
 pub(super) use remap::{
-    RemappedColumns, estimate_doc_write_batch_bytes, estimate_doc_write_upload_bound,
+    RemappedColumns, estimate_doc_write_batch_bytes, select_doc_write_store_and_upload_bound,
 };
 use remap::{
     document_columns, fixed_data_type_width, refresh_covering_documents,
@@ -688,6 +695,7 @@ impl InvertedIndexBuilder {
                         let old_id = partition.id();
                         let source_store = partition.store_arc();
                         let refresh_covering = document_columns(dest_store.as_ref()).is_some();
+                        let mut refresh_doc_store = stream_dest_store.clone();
                         if stream_strict_limit {
                             let budget_usize =
                                 usize::try_from(base_stream_budget_bytes).unwrap_or(usize::MAX);
@@ -763,22 +771,35 @@ impl InvertedIndexBuilder {
                                         file_sizes.get(&src_path).copied().unwrap_or(0).max(
                                             surviving_docs.saturating_mul(doc_row_bytes as u64),
                                         );
+                                    let payload_bytes = base_doc_bytes.saturating_add(
+                                        surviving_docs.saturating_mul(extra as u64),
+                                    );
+                                    let est_output_bytes = payload_bytes.saturating_add(
+                                        lance_file_framing_overhead_bytes(
+                                            payload_bytes,
+                                            surviving_docs,
+                                            full_schema.fields.len(),
+                                        ),
+                                    );
                                     let doc_upload = index_file_write_upload_bound_bytes(
                                         stream_dest_store.as_ref(),
-                                        Some(base_doc_bytes.saturating_add(
-                                            surviving_docs.saturating_mul(extra as u64),
-                                        )),
+                                        Some(est_output_bytes),
                                     );
                                     let doc_writer_retained = applied_stream_write_buffer
                                         .and_then(|b| usize::try_from(b).ok())
                                         .unwrap_or_else(|| {
                                             full_schema.fields.len().saturating_mul(8 << 20)
                                         });
-                                    let refresh_peak = copy_live_resident
+                                    let refresh_non_upload = copy_live_resident
                                         .saturating_add(refresh_batch_bytes)
-                                        .saturating_add(doc_writer_retained)
-                                        .saturating_add(doc_upload);
-                                    if refresh_peak > budget_usize {
+                                        .saturating_add(doc_writer_retained);
+                                    let refresh_peak =
+                                        refresh_non_upload.saturating_add(doc_upload);
+                                    let Some(refresh_upload_cap) = exclusive_runtime_upload_cap(
+                                        stream_dest_store.as_ref(),
+                                        doc_upload,
+                                        budget_usize.saturating_sub(refresh_non_upload),
+                                    ) else {
                                         return Err(Error::backpressure(format!(
                                             "FTS unchanged partition {old_id} covering refresh \
                                              requires {refresh_peak} bytes \
@@ -786,7 +807,11 @@ impl InvertedIndexBuilder {
                                              writer={doc_writer_retained}, upload={doc_upload}), \
                                              exceeding strict memory budget of {budget_usize} bytes"
                                         )));
-                                    }
+                                    };
+                                    refresh_doc_store = index_store_with_upload_memory_cap(
+                                        stream_dest_store.as_ref(),
+                                        refresh_upload_cap,
+                                    );
                                     continue;
                                 }
                                 let file_size = file_sizes.get(&src_path).copied().or_else(|| {
@@ -828,7 +853,7 @@ impl InvertedIndexBuilder {
                                         reader.as_ref(),
                                         partition.docs.identity_column(),
                                         columns,
-                                        stream_dest_store.as_ref(),
+                                        refresh_doc_store.as_ref(),
                                         &doc_file_path(new_id),
                                     )
                                     .await?,
@@ -2092,6 +2117,29 @@ impl InnerBuilder {
         carried: Option<RemappedColumns<'_>>,
         max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<Vec<IndexFile>> {
+        self.write_with_schema_and_stores(
+            store,
+            store,
+            store,
+            schema,
+            write_options,
+            carried,
+            max_covering_row_bytes,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_with_schema_and_stores(
+        &mut self,
+        posting_store: &dyn IndexStore,
+        token_store: &dyn IndexStore,
+        doc_store: &dyn IndexStore,
+        schema: SchemaRef,
+        write_options: PartitionWriteOptions,
+        carried: Option<RemappedColumns<'_>>,
+        max_covering_row_bytes: Option<&mut u64>,
+    ) -> Result<Vec<IndexFile>> {
         let id = self.id;
         let with_position = self.with_position;
         let format_version = self.format_version;
@@ -2120,7 +2168,7 @@ impl InnerBuilder {
                 with_position,
                 format_version,
                 posting_lists,
-                store,
+                posting_store,
                 docs.clone(),
                 &posting_path,
                 schema,
@@ -2128,11 +2176,12 @@ impl InnerBuilder {
             )
             .await?;
             let token_file =
-                Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path).await?;
+                Self::write_tokens_inner(id, token_set_format, tokens, token_store, &token_path)
+                    .await?;
             let doc_file = Self::write_docs_inner(
                 id,
                 identity_column,
-                store,
+                doc_store,
                 &docs,
                 &doc_path,
                 carried,
@@ -2146,17 +2195,18 @@ impl InnerBuilder {
             with_position,
             format_version,
             posting_lists,
-            store,
+            posting_store,
             docs.clone(),
             &posting_path,
             schema,
             write_options,
         );
-        let tokens = Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path);
+        let tokens =
+            Self::write_tokens_inner(id, token_set_format, tokens, token_store, &token_path);
         let documents = Self::write_docs_inner(
             id,
             identity_column,
-            store,
+            doc_store,
             &docs,
             &doc_path,
             carried,
