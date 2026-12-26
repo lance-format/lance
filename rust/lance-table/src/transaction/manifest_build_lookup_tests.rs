@@ -12,7 +12,9 @@ use crate::format::{
     DataFile, Fragment, Manifest, RowDatasetVersionMeta, RowDatasetVersionSequence, RowIdMeta,
 };
 use crate::rowids::{RowIdSequence, write_row_ids};
-use crate::transaction::test_support::{default_build_config, make_stable_row_id_manifest};
+use crate::transaction::test_support::{
+    default_build_config, make_stable_row_id_manifest, sample_manifest,
+};
 use crate::transaction::{
     DataReplacementGroup as Group, Operation, Transaction, UpdateMode, UpdatedFragmentOffsets,
 };
@@ -136,4 +138,44 @@ fn test_update_rewrite_columns_distinct_committed_lineage() {
         })
         .collect();
     assert_eq!(stamps, [[99; 3], [2; 3], [3, v, 3], [4; 3], [v, 5, v]]);
+}
+
+#[test]
+fn test_delete_highest_fragment_keeps_inferred_max_fragment_id_on_next_append() {
+    let mut base = sample_manifest();
+    base.fragments =
+        std::sync::Arc::new(vec![Fragment::new(0), Fragment::new(1), Fragment::new(2)]);
+    base.max_fragment_id = None;
+    let cfg = default_build_config();
+
+    let (after_delete, _) = Transaction::new(
+        base.version,
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![2],
+            predicate: "id >= 2".into(),
+        },
+        None,
+    )
+    .build_manifest(Some(&base), vec![], "del2.txn", &cfg)
+    .unwrap();
+    let (after_append, _) = Transaction::new(
+        after_delete.version,
+        Operation::Append {
+            fragments: vec![Fragment::new(0)],
+        },
+        None,
+    )
+    .build_manifest(Some(&after_delete), vec![], "app3.txn", &cfg)
+    .unwrap();
+    assert_eq!(after_delete.max_fragment_id, Some(2));
+    assert_eq!(
+        after_append
+            .fragments
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 3]
+    );
+    assert_eq!(after_append.max_fragment_id, Some(3));
 }

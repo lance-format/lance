@@ -10,6 +10,7 @@
 //! `dataset/tests/dataset_scanner_knn.rs` and
 //! `dataset/tests/dataset_scanner_segments.rs`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -52,9 +53,9 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar_logical::scalar_index_fragment_bitmap;
-use crate::index::vector::details::vector_index_distance_scales;
+use crate::index::vector::details::{rq_ignores_lower_bound, vector_index_distance_scales};
 use crate::index::vector::utils::{
-    default_distance_type_for, get_vector_dim, get_vector_type, infer_vector_dim,
+    default_distance_type_for, get_vector_dim, get_vector_type, has_zero_norm, infer_vector_dim,
     validate_distance_type_for,
 };
 use crate::index::vector::vector_segments_are_address_domain;
@@ -484,6 +485,18 @@ impl Scanner {
                     self.is_batch_nearest,
                 ))));
             }
+            // A flat search returns no rows for a zero vector, whose cosine distances are
+            // all NaN. An index would rank made-up distances, so its rows are dropped.
+            let zero_queries = if index_metric == MetricType::Cosine
+                && matches!(vector_type, DataType::FixedSizeList(_, _))
+            {
+                let dim = q.key.len() / self.nearest_query_count;
+                (0..self.nearest_query_count)
+                    .filter(|i| has_zero_norm(&q.key.slice(i * dim, dim)))
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             // Coverage determines whether to scan appended vectors. That scan
             // can be shared even when the index must search each key separately.
             let fallback_fragments = if self.fast_search {
@@ -510,7 +523,7 @@ impl Scanner {
                     )
                     .await?
                 {
-                    return self
+                    let plan = self
                         .batch_indexed_vector_search(
                             filter_plan,
                             &q,
@@ -518,7 +531,8 @@ impl Scanner {
                             fallback_fragments,
                             &stale_rows,
                         )
-                        .await;
+                        .await?;
+                    return self.drop_zero_queries(plan, &zero_queries);
                 }
                 if !mixed {
                     return self.batch_per_query_vector_search(filter_plan, &q).await;
@@ -590,14 +604,17 @@ impl Scanner {
                     // lists, except for the upper bound of a refined search,
                     // which the ANN node leaves to refinement. An exact
                     // re-score later uses the original bounds.
-                    let ann_query = if rescored_exactly || ann_score_scale != 1.0 {
-                        Query {
-                            lower_bound: q.lower_bound.map(|lower| lower * native_distance_scale),
-                            upper_bound: q.upper_bound.map(|upper| upper * native_distance_scale),
-                            ..ann_query
-                        }
+                    let bound_scale = if rescored_exactly || ann_score_scale != 1.0 {
+                        native_distance_scale
                     } else {
-                        ann_query
+                        1.0
+                    };
+                    let ann_query = Query {
+                        lower_bound: self
+                            .ann_lower_bound(&q, &index_segments, bound_scale)
+                            .await?,
+                        upper_bound: q.upper_bound.map(|upper| upper * bound_scale),
+                        ..ann_query
                     };
                     self.ann(
                         &ann_query,
@@ -612,6 +629,7 @@ impl Scanner {
                     // WARP and XTR scores are approximate too, so a refined
                     // search leaves the upper bound to refinement here as well.
                     let ann_query = Query {
+                        lower_bound: self.ann_lower_bound(&q, &index_segments, 1.0).await?,
                         upper_bound: q.upper_bound.filter(|_| q.refine_factor.is_none()),
                         ..ann_query
                     };
@@ -653,7 +671,7 @@ impl Scanner {
                     .await?;
             }
 
-            Ok(knn_node)
+            self.drop_zero_queries(knn_node, &zero_queries)
         } else {
             if let Some(factor) = self.quantized_refine_factor {
                 // The chosen index answers by flat search when it is still awaiting
@@ -970,6 +988,37 @@ impl Scanner {
         Ok(vector_index_distance_scales(metric, types, segments))
     }
 
+    /// The lower bound of the ANN node, whose scores are exact distances times
+    /// `scale`.
+    ///
+    /// A bound that [`rq_ignores_lower_bound`] becomes `f32::MIN`, not `None`:
+    /// a search without a range can return rows it did not score, at an
+    /// infinite distance.
+    async fn ann_lower_bound(
+        &self,
+        query: &Query,
+        segments: &[IndexMetadata],
+        scale: f32,
+    ) -> Result<Option<f32>> {
+        let scaled = query.lower_bound.map(|lower| lower * scale);
+        let Some(metric) = query.metric_type else {
+            return Ok(scaled);
+        };
+        // Look up the index types only for a bound that RQ would ignore.
+        if !rq_ignores_lower_bound(metric, query.lower_bound, [IndexType::IvfRq]) {
+            return Ok(scaled);
+        }
+        let types = self
+            .dataset
+            .vector_index_types_for_segments(&query.column, segments)
+            .await?;
+        if rq_ignores_lower_bound(metric, query.lower_bound, types) {
+            Ok(Some(f32::MIN))
+        } else {
+            Ok(scaled)
+        }
+    }
+
     // The batch ANN node cuts each query at its own k. Expand only its
     // candidate budget, keeping the original k for the exact scoring stage.
     fn batch_ann_query(q: &Query) -> Result<Query> {
@@ -999,12 +1048,18 @@ impl Scanner {
         let (native_distance_scale, ann_score_scale) =
             self.indexed_distance_scales(q, index_segments).await?;
         let mut batch_query = Self::batch_ann_query(q)?;
-        if !fallback_fragments.is_empty() || q.refine_factor.is_some() || ann_score_scale != 1.0 {
-            // The ANN scan uses native bounds. BatchRefineExec receives
-            // the original query for exact rescoring.
-            batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
-            batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
-        }
+        // The ANN scan uses native bounds. BatchRefineExec receives
+        // the original query for exact rescoring.
+        let bound_scale = if !fallback_fragments.is_empty()
+            || q.refine_factor.is_some()
+            || ann_score_scale != 1.0
+        {
+            native_distance_scale
+        } else {
+            1.0
+        };
+        batch_query.lower_bound = self.ann_lower_bound(q, index_segments, bound_scale).await?;
+        batch_query.upper_bound = q.upper_bound.map(|bound| bound * bound_scale);
         if q.refine_factor.is_some()
             && self.quantized_refine_factor.is_none()
             && q.maximum_nprobes == Some(q.minimum_nprobes)
@@ -1527,7 +1582,7 @@ impl Scanner {
     ) -> Result<(Vec<Fragment>, Vec<Fragment>, IndexVisibility)> {
         let covered_frags = self.fragments_covered_by_index_query(index_expr).await?;
         let stale_rows = self
-            .overlay_stale_index_rows(index_expr, &fragments)
+            .overlay_stale_index_rows(index_expr, fragments.as_slice())
             .await?;
         let mut relevant_frags = Vec::with_capacity(fragments.len());
         let mut missing_frags = Vec::with_capacity(fragments.len());
@@ -1730,7 +1785,7 @@ impl Scanner {
         if let Some(fragments) = &self.fragments {
             RoaringBitmap::from_iter(fragments.iter().map(|f| f.id as u32))
         } else {
-            self.dataset.table_state.fragment_bitmap.as_ref().clone()
+            self.dataset.fragment_bitmap().as_ref().clone()
         }
     }
 
@@ -1873,7 +1928,7 @@ impl Scanner {
         let filter_plan = filter_plan.expr;
         if filter_plan.is_empty() && !indices.is_empty() {
             let excluded_fragments =
-                self.dataset.table_state.fragment_bitmap.as_ref() - &self.get_fragments_as_bitmap();
+                self.dataset.fragment_bitmap().as_ref() - &self.get_fragments_as_bitmap();
             let has_full_index_coverage = indices.iter().all(|index| {
                 index
                     .fragment_bitmap
@@ -1909,7 +1964,7 @@ impl Scanner {
                     && self.fragments.is_none()
                     && self.index_segments.is_none()
                     && self.physical_row_addr_prefilter.is_none()
-                    && self.get_indexed_frags(index) == *self.dataset.table_state.fragment_bitmap
+                    && self.get_indexed_frags(index) == **self.dataset.fragment_bitmap()
             })
             .map(|query| QuantizedRefinementOptions {
                 result_count: query.k,
@@ -1996,6 +2051,24 @@ impl Scanner {
         )))
     }
 
+    /// Drop the rows of `zero_queries` from a finished search plan. The schema stays that
+    /// of `plan`, so it can be combined with the plans of other queries.
+    fn drop_zero_queries(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        zero_queries: &[usize],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if zero_queries.is_empty() {
+            return Ok(plan);
+        }
+        if zero_queries.len() == self.nearest_query_count {
+            return Ok(Arc::new(EmptyExec::new(plan.schema())));
+        }
+        let zero_queries = zero_queries.iter().map(|i| lit(*i as i32)).collect();
+        let keep = col(QUERY_INDEX_COL).in_list(zero_queries, true);
+        Ok(Arc::new(LanceFilterExec::try_new(keep, plan)?))
+    }
+
     // Create an Execution plan to do ANN over multivectors
     async fn multivec_ann(
         &self,
@@ -2015,6 +2088,11 @@ impl Scanner {
         let dim = get_vector_dim(self.dataset.schema(), &q.column)?;
 
         let num_queries = q.key.len() / dim;
+        if q.metric_type == Some(MetricType::Cosine)
+            && (0..num_queries).any(|i| has_zero_norm(&q.key.slice(i * dim, dim)))
+        {
+            return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(false))));
+        }
         let new_queries = (0..num_queries)
             .map(|i| q.key.slice(i * dim, dim))
             .map(|query_vec| {
@@ -2112,12 +2190,10 @@ impl Scanner {
     ) -> Result<PreFilterSource> {
         if filter_plan.is_empty() {
             let has_full_fragment_coverage = self.fragments.as_ref().is_none_or(|fragments| {
+                let all_fragments = self.dataset.fragments();
                 let selected: HashSet<_> = fragments.iter().map(|fragment| fragment.id).collect();
-                selected.len() == self.dataset.manifest.fragments.len()
-                    && self
-                        .dataset
-                        .manifest
-                        .fragments
+                selected.len() == all_fragments.len()
+                    && all_fragments
                         .iter()
                         .all(|fragment| selected.contains(&fragment.id))
             });
@@ -2130,18 +2206,21 @@ impl Scanner {
             }
         }
 
-        // get fragments covered by index
-        let fragments: Vec<Fragment> = self
+        // Load only fragments covered by the index (and in `.with_fragments()`, if set).
+        let target_ids: Vec<u64> = if let Some(target) = &self.fragments {
+            let target_bitmap: RoaringBitmap = target.iter().map(|f| f.id as u32).collect();
+            (required_frags & target_bitmap)
+                .iter()
+                .map(u64::from)
+                .collect()
+        } else {
+            required_frags.iter().map(u64::from).collect()
+        };
+        let loaded = self
             .dataset
-            .manifest
-            .fragments
-            .iter()
-            .filter(|f| required_frags.contains(f.id as u32))
-            .cloned()
-            .collect();
-
-        // If explicitly specified fragments with .with_fragments(), intersect with those
-        let fragments = Arc::new(self.retain_target_fragments(fragments));
+            .table_view()
+            .load_fragments(&target_ids)
+            .await?;
 
         let is_legacy = self
             .dataset
@@ -2163,10 +2242,15 @@ impl Scanner {
         // Keep the legacy storage planner's existing direct-mask eligibility.
         if is_legacy && filter_plan.is_exact_index_search() && self.fragments.is_none() {
             let index_query = filter_plan.index_query.as_ref().expect_ok()?;
-            let (relevant, missing, stale_rows) = self
-                .partition_frags_by_coverage(index_query, fragments.clone())
+            let covered_frags = self.fragments_covered_by_index_query(index_query).await?;
+            let stale_rows = self
+                .overlay_stale_index_rows(index_query, loaded.iter().filter_map(Option::as_deref))
                 .await?;
-            if stale_rows.is_empty() && (missing.is_empty() || self.fast_search) {
+            let has_missing = loaded
+                .iter()
+                .filter_map(Option::as_deref)
+                .any(|fragment| !covered_frags.contains(fragment.id as u32));
+            if stale_rows.is_empty() && (!has_missing || self.fast_search) {
                 let mut exec = ScalarIndexExec::new(
                     self.dataset.clone(),
                     index_query.clone(),
@@ -2179,33 +2263,46 @@ impl Scanner {
                 {
                     exec = exec.with_segment_uuids(segment_uuids);
                 }
-                if missing.is_empty() && !relevant.is_empty() {
-                    exec = exec.with_fragment_scope(
-                        relevant.iter().map(|fragment| fragment.id as u32).collect(),
-                    );
+                let scope: RoaringBitmap = loaded
+                    .iter()
+                    .filter_map(Option::as_deref)
+                    .map(|fragment| fragment.id as u32)
+                    .collect();
+                if !has_missing && !scope.is_empty() {
+                    exec = exec.with_fragment_scope(scope);
                 }
                 return Ok(PreFilterSource::ScalarIndexQuery(Arc::new(exec)));
             }
         }
         if filter_plan.is_exact_index_search() && !is_legacy {
             let index_query = filter_plan.index_query.as_ref().expect_ok()?;
-            let (relevant_frags, missing_frags, stale_rows) = self
-                .partition_frags_by_coverage(index_query, fragments.clone())
+            let covered_frags = self.fragments_covered_by_index_query(index_query).await?;
+            let stale_rows = self
+                .overlay_stale_index_rows(index_query, loaded.iter().filter_map(Option::as_deref))
                 .await?;
 
             // Stale index values require the existing re-evaluation path. Missing physical
             // counts cannot be recovered from column data on an index-only prefilter path.
             if stale_rows.is_empty()
-                && relevant_frags
-                    .iter()
-                    .all(|fragment| fragment.physical_rows.is_some())
+                && loaded.iter().filter_map(Option::as_deref).all(|fragment| {
+                    !covered_frags.contains(fragment.id as u32) || fragment.physical_rows.is_some()
+                })
             {
-                let scope: RoaringBitmap = relevant_frags
-                    .iter()
-                    .map(|fragment| fragment.id as u32)
-                    .collect();
+                let mut scope = RoaringBitmap::new();
+                let mut missing_frags = Vec::new();
+                let mut has_missing_fragments = false;
+                for fragment in loaded.into_iter().flatten() {
+                    let id = fragment.id as u32;
+                    if covered_frags.contains(id) {
+                        scope.insert(id);
+                    } else {
+                        has_missing_fragments = true;
+                        if !self.fast_search {
+                            missing_frags.push(fragment.into_owned());
+                        }
+                    }
+                }
                 let mut coverage = scope.clone();
-                let has_missing_fragments = !missing_frags.is_empty();
                 let missing = if !self.fast_search && !missing_frags.is_empty() {
                     if filter_plan.full_expr.is_none() {
                         return Err(Error::internal(format!(
@@ -2274,6 +2371,7 @@ impl Scanner {
         }
 
         // If one of our criteria is not met, we need to do a filtered read of just the identity column
+        let fragments: Vec<Fragment> = loaded.into_iter().flatten().map(Cow::into_owned).collect();
         log::trace!(
             "prefilter is a filtered read of {} fragments",
             fragments.len()
@@ -2283,7 +2381,7 @@ impl Scanner {
                 filter_plan,
                 identity_projection,
                 false,
-                Some(fragments),
+                Some(Arc::new(fragments)),
                 None,
                 /*is_prefilter= */ true,
                 None,
@@ -2298,6 +2396,7 @@ mod tests {
     use super::*;
 
     use datafusion::logical_expr::{col, lit};
+    use futures::TryStreamExt;
     use lance_file::version::LanceFileVersion;
     use rstest::rstest;
 
@@ -2376,5 +2475,164 @@ mod tests {
         assert_eq!(matches!(source, PreFilterSource::None), no_prefilter);
         // Planning must preserve the explicit scope used by unindexed-fragment fallback.
         assert_eq!(scanner.fragments.as_ref().unwrap().len(), selected.len());
+    }
+
+    #[tokio::test]
+    async fn test_prefilter_source_detached_view() {
+        let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+            .await
+            .unwrap();
+        let mut base = test_ds.dataset.clone();
+        base.create_index(
+            &["i"],
+            lance_index::IndexType::BTree,
+            None,
+            &lance_index::scalar::ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        test_ds.dataset = base;
+        let frags = test_ds.dataset.fragments().clone();
+        assert_eq!(frags.len(), 2);
+
+        // Detached view restricting the manifest to fragment 0: prefilter planning
+        // must resolve through TableView without consulting a stale bitmap.
+        let mut restricted = (*test_ds.dataset.manifest).clone();
+        restricted.fragments = Arc::new(vec![frags[0].clone()]);
+        let restricted_ds = test_ds.dataset.with_manifest_view(Arc::new(restricted));
+        let mut scanner = restricted_ds.scan();
+        scanner.filter("i >= 0").unwrap();
+        let filter = scanner.create_filter_plan(true, None, None).await.unwrap();
+        let source = scanner
+            .prefilter_source(
+                &filter.expr_filter_plan,
+                [0, 1].into_iter().collect(),
+                MaskDomain::RowAddress,
+            )
+            .await
+            .unwrap();
+        let PreFilterSource::ScalarIndexQuery(plan) = source else {
+            panic!("expected ScalarIndexQuery on exact scalar prefilter");
+        };
+        assert_eq!(
+            plan.execute(0, Arc::new(datafusion::execution::TaskContext::default()))
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_search_with_old_fragments_excludes_appended_fragment_after_manifest_replacement()
+     {
+        use arrow_array::{
+            ArrayRef, FixedSizeListArray, Float32Array, Int32Array, RecordBatch,
+            RecordBatchIterator,
+        };
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::vector::ivf::IvfBuildParams;
+        use lance_linalg::distance::MetricType;
+
+        use crate::Dataset;
+        use crate::dataset::{WriteMode, WriteParams};
+        use crate::index::vector::VectorIndexParams;
+
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+            .await
+            .unwrap();
+        let mut old_ds = test_ds.dataset.clone();
+        let old_frags = old_ds.fragments().as_ref().clone();
+        assert_eq!(old_frags.len(), 2);
+
+        // Append a new fragment whose vectors are an exact match for the query
+        // vector (all -10_000.0, far from existing positive vectors) and whose `i`
+        // IDs are >= 10_000 so any leaked row is immediately distinguishable.
+        let dim = 32usize;
+        let appended_rows = 20usize;
+        let query_values = vec![-10_000.0_f32; dim];
+        let vec_values = Float32Array::from(vec![-10_000.0_f32; appended_rows * dim]);
+        let vec_col: ArrayRef =
+            Arc::new(FixedSizeListArray::try_new_from_values(vec_values, dim as i32).unwrap());
+        let i_col: ArrayRef = Arc::new(Int32Array::from_iter_values(
+            10_000..(10_000 + appended_rows as i32),
+        ));
+        let s_col: ArrayRef = Arc::new(arrow_array::StringArray::from_iter_values(
+            (0..appended_rows).map(|n| format!("appended-{n}")),
+        ));
+        let batch =
+            RecordBatch::try_new(test_ds.schema.clone(), vec![i_col, s_col, vec_col]).unwrap();
+        let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
+        let mut new_ds = Dataset::write(
+            reader,
+            old_ds.uri(),
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(new_ds.fragments().len(), 3);
+
+        let params =
+            VectorIndexParams::with_ivf_flat_params(MetricType::L2, IvfBuildParams::new(2));
+        new_ds
+            .create_index(
+                &["vec"],
+                lance_index::IndexType::Vector,
+                None,
+                &params,
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Replacing the pub manifest field directly leaves old_ds.table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let query = Float32Array::from(query_values);
+        let mut scanner = old_ds.scan();
+        scanner
+            .with_fragments(old_frags.clone())
+            .project(&["i"])
+            .unwrap()
+            .nearest("vec", &query, 10)
+            .unwrap();
+        let result = scanner.try_into_batch().await.unwrap();
+        let returned_ids = result
+            .column_by_name("i")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .unwrap();
+        assert_eq!(returned_ids.len(), 10);
+        for idx in 0..returned_ids.len() {
+            assert!(
+                returned_ids.value(idx) < 10_000,
+                "row {} from appended fragment leaked despite with_fragments(old_frags)",
+                returned_ids.value(idx)
+            );
+        }
+
+        // Also check prefilter_source directly: with_fragments(old_frags) is a strict
+        // subset of old_ds.manifest.fragments, so it must not return PreFilterSource::None.
+        let mut prefilter_scanner = old_ds.scan();
+        prefilter_scanner.with_fragments(old_frags);
+        let source = prefilter_scanner
+            .prefilter_source(
+                &ExprFilterPlan::default(),
+                [0, 1, 2].into_iter().collect(),
+                MaskDomain::RowId,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !matches!(source, PreFilterSource::None),
+            "prefilter_source must not treat stale fragment_bitmap as full coverage"
+        );
     }
 }

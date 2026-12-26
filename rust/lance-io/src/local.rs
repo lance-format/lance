@@ -410,12 +410,38 @@ impl LocalObjectReader {
         io_parallelism: usize,
         expected_etag: Option<&str>,
     ) -> Result<Box<dyn Reader>> {
-        let path = path.clone();
-        let local_path = to_local_path(&path);
+        let local_path = to_local_path(path);
+        Self::open_at_local_path_with_tracker(
+            path,
+            std::path::Path::new(local_path.as_str()),
+            block_size,
+            known_size,
+            io_tracker,
+            io_parallelism,
+            expected_etag,
+        )
+        .await
+    }
+
+    /// Open a local object reader from an explicit physical path while keeping
+    /// `storage_path` as the logical path exposed by the returned reader.
+    #[allow(clippy::too_many_arguments)]
+    #[instrument(level = "debug", skip(local_fs_path, io_tracker))]
+    pub(crate) async fn open_at_local_path_with_tracker(
+        storage_path: &Path,
+        local_fs_path: &std::path::Path,
+        block_size: usize,
+        known_size: Option<u64>,
+        io_tracker: Arc<IOTracker>,
+        io_parallelism: usize,
+        expected_etag: Option<&str>,
+    ) -> Result<Box<dyn Reader>> {
+        let storage_path = storage_path.clone();
+        let local_fs_path = local_fs_path.to_path_buf();
         let expected_etag = expected_etag.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            let file = File::open(&local_path).map_err(|e| match e.kind() {
-                ErrorKind::NotFound => Error::not_found(path.to_string()),
+            let file = File::open(&local_fs_path).map_err(|e| match e.kind() {
+                ErrorKind::NotFound => Error::not_found(storage_path.to_string()),
                 _ => e.into(),
             })?;
             if let Some(expected_etag) = expected_etag {
@@ -430,7 +456,7 @@ impl LocalObjectReader {
                     || (etag != expected_etag && bare_etag != expected_etag)
                 {
                     return Err(StorageError::Precondition {
-                        path: path.to_string(),
+                        path: storage_path.to_string(),
                         source: "local object generation changed before read".into(),
                     }
                     .into());
@@ -444,11 +470,16 @@ impl LocalObjectReader {
                 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                 nowait_unsupported: Arc::default(),
                 size,
-                path,
+                path: storage_path,
                 io_tracker,
             }) as Box<dyn Reader>)
         })
         .await?
+    }
+
+    fn stream_chunk_size(&self) -> usize {
+        // Each chunk schedules a blocking read. Amortize that cost for small block hints.
+        self.block_size.max(64 * 1024)
     }
 
     fn get_range_u64_inner(
@@ -625,7 +656,7 @@ impl Reader for LocalObjectReader {
                 self.path.clone(),
                 self.io_tracker.clone(),
                 0..size,
-                self.block_size.max(8 * 1024),
+                self.stream_chunk_size(),
             ))
         })
     }
@@ -638,7 +669,7 @@ impl Reader for LocalObjectReader {
         let file = self.file.clone();
         let path = self.path.clone();
         let io_tracker = self.io_tracker.clone();
-        let chunk_size = self.block_size.max(8 * 1024);
+        let chunk_size = self.stream_chunk_size();
         Box::pin(async move {
             range_length(&range)?;
             Ok(stream_local_range(
@@ -697,6 +728,40 @@ impl Writer for tokio::fs::File {
 mod tests {
     use super::*;
     use crate::storage::Storage;
+    use futures::TryStreamExt;
+    use rstest::rstest;
+
+    #[rstest]
+    #[case::default(Storage::local(), 64 * 1024)]
+    #[case::above_floor(Storage::local().with_block_size(128 * 1024), 128 * 1024)]
+    #[tokio::test]
+    async fn test_stream_chunk_size(#[case] store: Storage, #[case] chunk_size: usize) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let data: Vec<_> = (0..chunk_size + 3).map(|i| (i % 251) as u8).collect();
+        std::fs::write(file.path(), &data).unwrap();
+        let path = Path::from_filesystem_path(file.path()).unwrap();
+        let reader = store.open(&path).await.unwrap();
+        assert_eq!(reader.block_size(), store.block_size());
+
+        // Leave a three-byte tail for the whole file and a one-byte tail for the range.
+        let whole = reader.get_stream().await.unwrap();
+        let range = reader
+            .get_range_stream_u64(1..(data.len() - 1) as u64)
+            .await
+            .unwrap();
+        assert_eq!(store.io_stats_snapshot().read_iops, 0);
+
+        for (mut stream, bytes) in [(whole, &data[..]), (range, &data[1..data.len() - 1])] {
+            for expected in bytes.chunks(chunk_size) {
+                let before = store.io_stats_snapshot().read_iops;
+                let chunk = stream.try_next().await.unwrap().unwrap();
+                assert_eq!(chunk.len(), expected.len());
+                assert_eq!(chunk.as_ref(), expected);
+                assert_eq!(store.io_stats_snapshot().read_iops, before + 1);
+            }
+            assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn test_get_range_cached_and_eof() {

@@ -12,7 +12,7 @@ import re
 import time
 import warnings
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import timedelta
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -60,6 +60,7 @@ from ._dataset.scanner import (
     VectorSearchQuery,
     _check_non_negative,
     _check_positive,
+    _contains_blob_field,
     _serialize_expression,
     _slice_tuples,
     _without_pagination_and_ordering,
@@ -291,6 +292,84 @@ def _explicit_scan_options(**options: Optional[bytes]) -> dict[str, bytes]:
     # Existing scanner overrides may supply their own masks or aggregate when
     # these keywords are absent. An empty byte string still needs validation.
     return {key: value for key, value in options.items() if value is not None}
+
+
+class IndexMergePlan:
+    """A coordinator's plan for merging one logical index's segments.
+
+    Produced by :meth:`LanceDataset.plan_index_segment_merge`. The wire form
+    is JSON owned by the Rust core, so the plan pickles and ships to an
+    executor without a shared object graph.
+    """
+
+    def __init__(self, payload: str):
+        self._payload = payload
+        self._fields: Dict[str, Any] = json.loads(payload)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "IndexMergePlan":
+        return cls(payload)
+
+    def to_json(self) -> str:
+        return self._payload
+
+    @property
+    def index_name(self) -> str:
+        return self._fields["index_name"]
+
+    @property
+    def read_version(self) -> int:
+        return self._fields["read_version"]
+
+    @property
+    def tasks(self) -> List[Dict[str, Any]]:
+        return self._fields["tasks"]
+
+    @property
+    def task_ids(self) -> List[int]:
+        return [task["task_id"] for task in self._fields["tasks"]]
+
+    def __len__(self) -> int:
+        return len(self._fields["tasks"])
+
+    def __repr__(self) -> str:
+        return (
+            f"IndexMergePlan(index_name={self.index_name!r}, "
+            f"read_version={self.read_version}, tasks={len(self)})"
+        )
+
+
+class IndexMergeResult:
+    """One worker attempt's report for a merge task."""
+
+    def __init__(self, payload: str):
+        self._payload = payload
+        self._fields: Dict[str, Any] = json.loads(payload)
+
+    @classmethod
+    def from_json(cls, payload: str) -> "IndexMergeResult":
+        return cls(payload)
+
+    def to_json(self) -> str:
+        return self._payload
+
+    @property
+    def task_id(self) -> int:
+        return self._fields["task_id"]
+
+    @property
+    def attempt_id(self) -> str:
+        return self._fields["attempt_id"]
+
+    @property
+    def output_id(self) -> str:
+        return self._fields["output"]["uuid"]
+
+    def __repr__(self) -> str:
+        return (
+            f"IndexMergeResult(task_id={self.task_id}, "
+            f"attempt_id={self.attempt_id!r}, output_id={self.output_id!r})"
+        )
 
 
 class LanceDataset(pa.dataset.Dataset):
@@ -598,6 +677,8 @@ class LanceDataset(pa.dataset.Dataset):
             path encoded twice; longer names that already exist remain
             available for lookup, checkout, metadata updates, and deletion.
         reference: Optional[int | str | Tuple[Optional[str], Optional[int]]
+            Omitting the reference uses the checked-out snapshot and fails if
+            that version has been removed or replaced.
             An integer specifies a version number in the current branch; a string
             specifies a tag name; a Tuple[Optional[str], Optional[int]] specifies
             a version number in a specified branch. (None, None) means the latest
@@ -724,8 +805,9 @@ class LanceDataset(pa.dataset.Dataset):
         The default reads only the pinned manifest. Unknown measurements are
         returned as ``None``. An empty ``covered_fragment_ids`` bitmap means
         the segment covers zero fragments. Set ``include_segment_stats=True``
-        to resolve fragment-reuse coverage, verify legacy JSON and legacy
-        vector address coverage, and inspect IVF models. This may read index
+        to resolve fragment-reuse coverage, verify legacy JSON, v0 ZoneMap and
+        BloomFilter coverage on stable-row-ID tables, and legacy vector address
+        coverage, and inspect IVF models. This may read index
         files, including partitions when verifying legacy vector coverage.
         For overlapping legacy vector segments that store stable row IDs,
         coverage remains unknown even in detailed mode. Detailed statistics
@@ -2553,8 +2635,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         - The split does not carry a row ID mask.
         - The worker's filters do not use scalar indices.
-        - Nothing is cached between tasks: the worker's session caches are
-          neither read nor filled.
+        - Workers that share a session cache the metadata of data files
+          between tasks, but not deletion files, row ID sequences or the
+          partial manifest.
         - The bytes are opaque, valid only for the same Lance version and
           this table, and not a stable format.
         - ``_rowoffset`` counts rows in fragments outside the state, so the
@@ -2807,7 +2890,8 @@ class LanceDataset(pa.dataset.Dataset):
         then read only the selected rows. The result has the schema of the
         saved scan, so options such as ``columns`` or ``with_row_id`` change the
         columns returned. Sampling the whole dataset uses the ``random`` module
-        and :meth:`take`.
+        and :meth:`take`, and still applies saved ``columns``, ``with_row_id``,
+        and ``with_row_address`` options.
 
         Parameters
         ----------
@@ -2817,7 +2901,8 @@ class LanceDataset(pa.dataset.Dataset):
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
-            All columns are fetched if None or unspecified.
+            Uses the dataset's saved ``columns`` if set, or all columns
+            otherwise, when None or unspecified.
         randomize_order: bool, default True
             If False, return the sampled rows in dataset order, or in scan
             order when sampling a saved scan.
@@ -2829,7 +2914,11 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         table : Table
         """
-        from .sampler import _has_saved_row_selection, _sample_saved_scan
+        from .sampler import (
+            _has_saved_row_selection,
+            _sample_saved_scan,
+            _take_columns,
+        )
 
         defaults = self._default_scan_options or {}
         if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
@@ -2845,6 +2934,7 @@ class LanceDataset(pa.dataset.Dataset):
             # Sort the indices in order to increase the locality and thus reduce
             # the number of random reads.
             indices = sorted(indices)
+        columns = _take_columns(self, columns, None)
         return self.take(indices, columns, **kwargs)
 
     def take(
@@ -3481,10 +3571,12 @@ class LanceDataset(pa.dataset.Dataset):
                 (for example a coordinate of a GeoArrow point) cannot be renamed.
             - "nullable": bool, optional
                 Whether the column should be nullable. If not specified, the column
-                nullability is not changed. A non-nullable column can always be made
-                nullable. A nullable column can be made non-nullable only if it
-                contains no NULL values; otherwise an error is raised. A NULL
-                enclosing struct does not count as a NULL in a nested field.
+                nullability is not changed. A non-nullable column can be made
+                nullable, except for primary-key columns and a map column's
+                entries and key fields (which raise ``OSError``). A nullable column
+                can be made non-nullable only if it contains no NULL values;
+                otherwise an error is raised. A NULL enclosing struct does not
+                count as a NULL in a nested field.
             - "data_type": pyarrow.DataType, optional
                 The new data type to cast the column to. If not specified, the column
                 data type is not changed.
@@ -3604,10 +3696,20 @@ class LanceDataset(pa.dataset.Dataset):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_merge_reader(data_obj, schema)
         if ignore_overlapping_columns:
             # Not `self.schema`, which holds only the columns of the default scan.
             left_names = {*self._ds.schema.names, *_ROW_METADATA_COLUMNS}
+            if isinstance(data_obj, LanceDataset):
+                data_obj = data_obj.scanner()
+            if type(data_obj) is LanceScanner and not any(
+                _contains_blob_field(field)
+                for field in data_obj.projected_schema
+                if field.name not in left_names
+            ):
+                # Do not read the values of blobs that are ignored.
+                data_obj = data_obj.to_reader()
+        reader = _coerce_merge_reader(data_obj, schema)
+        if ignore_overlapping_columns:
             right_schema = reader.schema
             keep = [
                 i
@@ -3662,6 +3764,13 @@ class LanceDataset(pa.dataset.Dataset):
         fragment are null, the others can have items only if the null side has no
         required (non-nullable) field in them.
 
+        A child can be added to a stored struct as well. In a row where the stored
+        struct is null and the new one is not, a required field of the stored struct
+        would have no value, so the new struct has to be null there too. The same
+        holds the other way round for a required new field, and for a struct in a
+        list. Making the required field nullable with :meth:`alter_columns` before
+        the child is added lifts the limit.
+
         Parameters
         ----------
         transforms : dict or AddColumnsUDF or ReaderLike
@@ -3676,6 +3785,8 @@ class LanceDataset(pa.dataset.Dataset):
             The names of the columns that the UDF will read. If None, then the
             UDF will read all columns. This is only used when transforms is a
             UDF. Otherwise, the read columns are inferred from the SQL expressions.
+            For a nested path such as ``s.x`` the UDF gets the struct ``s`` with
+            only the field ``x``.
 
             This can include _rowid or _rowaddr to read the row id or row address
             from the dataset.
@@ -3693,7 +3804,8 @@ class LanceDataset(pa.dataset.Dataset):
         ------
         OSError
             If a child added to a stored ``list<struct>`` column has lists of
-            other lengths than the stored column. Nothing is committed.
+            other lengths than the stored column, or if a row of a struct would
+            have no value for a required field. Nothing is committed.
 
         Examples
         --------
@@ -3762,7 +3874,9 @@ class LanceDataset(pa.dataset.Dataset):
         A field under a column with an Arrow extension type (for example a
         coordinate of a GeoArrow point) cannot be dropped while the column
         stays, and the call raises ``ValueError``. Drop the whole column
-        instead.
+        instead. Dropping a map column's key, value, or the only field of a
+        key or value struct also raises ``ValueError`` while the map stays;
+        drop the whole map or its entries field instead.
 
         Parameters
         ----------
@@ -5770,7 +5884,82 @@ class LanceDataset(pa.dataset.Dataset):
                     )
                 index_uuid = None
 
-        if accelerator is not None and num_partitions is None:
+        if index_type.startswith("IVF"):
+            if (ivf_centroids is not None) and (ivf_centroids_file is not None):
+                raise ValueError(
+                    "ivf_centroids and ivf_centroids_file"
+                    " cannot be provided at the same time"
+                )
+            if ivf_centroids_file is not None:
+                from pyarrow.fs import FileSystem
+
+                fs, path = FileSystem.from_uri(ivf_centroids_file)
+                with fs.open_input_file(path) as f:
+                    ivf_centroids = np.load(f)
+
+            if isinstance(num_partitions, float):
+                warnings.warn("num_partitions is float, converting to int")
+                num_partitions = int(num_partitions)
+            elif num_partitions is not None and not isinstance(num_partitions, int):
+                raise TypeError(
+                    f"num_partitions must be int, got {type(num_partitions)}"
+                )
+
+            if (
+                ivf_centroids is not None
+                and _check_for_numpy(ivf_centroids)
+                and isinstance(ivf_centroids, np.ndarray)
+            ):
+                if len(ivf_centroids.shape) != 2:
+                    raise ValueError(
+                        f"Ivf centroids must be 2D array: (clusters, dim), "
+                        f"got {ivf_centroids.shape}"
+                    )
+                if ivf_centroids.shape[0] == 0:
+                    # Zero partitions panics in the Rust residual step.
+                    raise ValueError(
+                        "Ivf centroids must have at least one cluster, "
+                        f"got {ivf_centroids.shape}"
+                    )
+                if (
+                    num_partitions is not None
+                    and ivf_centroids.shape[0] != num_partitions
+                ):
+                    raise ValueError(
+                        f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
+                        f"but num_partitions={num_partitions}"
+                    )
+                is_hamming = metric.lower() == "hamming"
+                allowed_dtypes = (
+                    (np.float16, np.float32, np.float64, np.uint8)
+                    if is_hamming
+                    else (np.float16, np.float32, np.float64)
+                )
+                if ivf_centroids.dtype not in allowed_dtypes:
+                    expected = "floating or uint8" if is_hamming else "floating"
+                    raise TypeError(
+                        f"IVF centroids must be {expected} number, "
+                        f"got {ivf_centroids.dtype}"
+                    )
+
+        if "PQ" in index_type and num_sub_vectors is None:
+            raise ValueError(
+                "num_partitions and num_sub_vectors are required for IVF_PQ"
+            )
+
+        if (
+            accelerator is not None
+            and not use_cuvs
+            and ivf_centroids is not None
+            and pq_codebook is not None
+        ):
+            LOGGER.info(
+                "IVF centroids and PQ codebook are provided; "
+                "skipping accelerated training."
+            )
+            accelerator = None
+
+        if accelerator is not None and num_partitions is None and ivf_centroids is None:
             num_partitions = _target_partition_size_to_num_partitions(
                 self.count_rows(), target_partition_size
             )
@@ -5796,52 +5985,36 @@ class LanceDataset(pa.dataset.Dataset):
                 num_sub_vectors=num_sub_vectors,
                 batch_size=20480,
                 filter_nan=filter_nan,
+                ivf_centroids=ivf_centroids,
             )
             timers["ivf+pq_train:end"] = time.time()
             ivfpq_train_time = timers["ivf+pq_train:end"] - timers["ivf+pq_train:start"]
             LOGGER.info("ivf+pq training time: %ss", ivfpq_train_time)
-            timers["ivf+pq_assign:start"] = time.time()
-            shuffle_output_dir, shuffle_buffers = one_pass_assign_ivf_pq_on_accelerator(
-                self,
-                column[0],
-                metric,
-                accelerator,
-                ivf_kmeans,
-                pq_kmeans_list,
-                batch_size=20480,
-                filter_nan=filter_nan,
-            )
-            timers["ivf+pq_assign:end"] = time.time()
-            ivfpq_assign_time = (
-                timers["ivf+pq_assign:end"] - timers["ivf+pq_assign:start"]
-            )
-            LOGGER.info("ivf+pq transform time: %ss", ivfpq_assign_time)
+            if fragment_ids is None:
+                timers["ivf+pq_assign:start"] = time.time()
+                shuffle_output_dir, shuffle_buffers = (
+                    one_pass_assign_ivf_pq_on_accelerator(
+                        self,
+                        column[0],
+                        metric,
+                        accelerator,
+                        ivf_kmeans,
+                        pq_kmeans_list,
+                        batch_size=20480,
+                        filter_nan=filter_nan,
+                    )
+                )
+                timers["ivf+pq_assign:end"] = time.time()
+                ivfpq_assign_time = (
+                    timers["ivf+pq_assign:end"] - timers["ivf+pq_assign:start"]
+                )
+                LOGGER.info("ivf+pq transform time: %ss", ivfpq_assign_time)
 
-            kwargs["precomputed_shuffle_buffers"] = shuffle_buffers
-            kwargs["precomputed_shuffle_buffers_path"] = os.path.join(
-                shuffle_output_dir, "data"
-            )
+                kwargs["precomputed_shuffle_buffers"] = shuffle_buffers
+                kwargs["precomputed_shuffle_buffers_path"] = os.path.join(
+                    shuffle_output_dir, "data"
+                )
         if index_type.startswith("IVF"):
-            if (ivf_centroids is not None) and (ivf_centroids_file is not None):
-                raise ValueError(
-                    "ivf_centroids and ivf_centroids_file"
-                    " cannot be provided at the same time"
-                )
-
-            if ivf_centroids_file is not None:
-                from pyarrow.fs import FileSystem
-
-                fs, path = FileSystem.from_uri(ivf_centroids_file)
-                with fs.open_input_file(path) as f:
-                    ivf_centroids = np.load(f)
-
-            if isinstance(num_partitions, float):
-                warnings.warn("num_partitions is float, converting to int")
-                num_partitions = int(num_partitions)
-            elif num_partitions is not None and not isinstance(num_partitions, int):
-                raise TypeError(
-                    f"num_partitions must be int, got {type(num_partitions)}"
-                )
             if num_partitions is not None:
                 kwargs["num_partitions"] = num_partitions
             if target_partition_size is not None:
@@ -5895,30 +6068,6 @@ class LanceDataset(pa.dataset.Dataset):
                 if _check_for_numpy(ivf_centroids) and isinstance(
                     ivf_centroids, np.ndarray
                 ):
-                    if len(ivf_centroids.shape) != 2:
-                        raise ValueError(
-                            f"Ivf centroids must be 2D array: (clusters, dim), "
-                            f"got {ivf_centroids.shape}"
-                        )
-                    if ivf_centroids.shape[0] == 0:
-                        # Zero partitions panics in the Rust residual step.
-                        raise ValueError(
-                            "Ivf centroids must have at least one cluster, "
-                            f"got {ivf_centroids.shape}"
-                        )
-                    if (
-                        num_partitions is not None
-                        and ivf_centroids.shape[0] != num_partitions
-                    ):
-                        raise ValueError(
-                            f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
-                            f"but num_partitions={num_partitions}"
-                        )
-                    if ivf_centroids.dtype not in [np.float16, np.float32, np.float64]:
-                        raise TypeError(
-                            "IVF centroids must be floating number"
-                            + f"got {ivf_centroids.dtype}"
-                        )
                     dim = ivf_centroids.shape[1]
                     values = pa.array(ivf_centroids.reshape(-1))
                     ivf_centroids = pa.FixedSizeListArray.from_arrays(values, dim)
@@ -5927,10 +6076,6 @@ class LanceDataset(pa.dataset.Dataset):
                 )
 
         if "PQ" in index_type:
-            if num_sub_vectors is None:
-                raise ValueError(
-                    "num_partitions and num_sub_vectors are required for IVF_PQ"
-                )
             kwargs["num_sub_vectors"] = num_sub_vectors
 
             # Always attach PQ codebook if provided (global training invariant)
@@ -6652,6 +6797,41 @@ class LanceDataset(pa.dataset.Dataset):
             f"{index_type} distributed indexing no longer supports "
             f"merge_index_metadata. {migration}"
         )
+
+    def plan_index_segment_merge(
+        self,
+        index_name: str,
+        segments_per_task: int,
+        max_segments_to_merge: Optional[int] = None,
+    ) -> IndexMergePlan:
+        """Plan a distributed merge of ``index_name``'s segments.
+
+        Each task merges up to ``segments_per_task`` disjoint segments. Run
+        tasks with :meth:`execute_index_merge_task` and publish the results
+        with :meth:`commit_index_merge_results`.
+        """
+        return IndexMergePlan(
+            self._ds.plan_index_segment_merge(
+                index_name, segments_per_task, max_segments_to_merge
+            )
+        )
+
+    def execute_index_merge_task(
+        self, plan: IndexMergePlan, task_id: int
+    ) -> IndexMergeResult:
+        """Run one task of ``plan``, reopening at the plan's pinned version."""
+        return IndexMergeResult(
+            self._ds.execute_index_merge_task(plan.to_json(), task_id)
+        )
+
+    def commit_index_merge_results(
+        self, plan: IndexMergePlan, results: List[IndexMergeResult]
+    ) -> "LanceDataset":
+        """Publish the merged segments of one fan-out round atomically."""
+        self._ds.commit_index_merge_results(
+            plan.to_json(), [result.to_json() for result in results]
+        )
+        return self
 
     def merge_existing_index_segments(self, segments: List[Index]) -> Index:
         """
@@ -7730,8 +7910,10 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         begin_version: Optional[int] = None,
         end_version: Optional[int] = None,
-        begin_date: Optional[datetime] = None,
-        end_date: Optional[datetime] = None,
+        begin_date: Optional[ts_types] = None,
+        end_date: Optional[ts_types] = None,
+        expected_begin_version: Optional[int] = None,
+        expected_end_version: Optional[int] = None,
     ) -> "DatasetDelta":
         """
         Compare changes between two versions of this dataset.
@@ -7758,8 +7940,9 @@ class LanceDataset(pa.dataset.Dataset):
         end_version : int, optional
             The end version (inclusive) for the comparison range.
             Must be used together with ``begin_version``.
-        begin_date : datetime, optional
-            Exclusive start of a time window. A naive datetime, or one whose
+        begin_date : datetime or str, optional
+            Exclusive start of a time window. Accepts the same values as
+            ``asof``, including a pandas ``Timestamp``. A naive datetime, or one whose
             ``utcoffset()`` is ``None``, is a local wall time, matching
             :meth:`versions` and ``asof``. An aware datetime converts as an
             instant. Must not be combined with a version range.
@@ -7770,13 +7953,22 @@ class LanceDataset(pa.dataset.Dataset):
             commit. The latest commit at or before this microsecond is
             excluded. Commits that share a microsecond are one boundary, the
             later commit, so this start skips every commit in that microsecond.
-        end_date : datetime, optional
+        end_date : datetime or str, optional
             Inclusive end of a time window, interpreted the same way as
             ``begin_date``. The latest commit at or before this microsecond is
             included, which keeps every commit that shares it. Requires
             ``begin_date``. When omitted, the latest committed version is the
             end, including commits from another writer, and row reads use that
             same snapshot.
+        expected_begin_version : int, optional
+            Require the excluded baseline for ``begin_date`` to match this
+            saved version. Date windows search retained history, so expiry
+            can otherwise move the start back and replay earlier changes.
+        expected_end_version : int, optional
+            Require the inclusive boundary for ``end_date`` to match this
+            version. Each expectation requires its date. Accessors raise
+            ``ValueError`` on a mismatch. Zero denotes an empty snapshot.
+            These checks compare version numbers only.
 
         Returns
         -------
@@ -7814,6 +8006,11 @@ class LanceDataset(pa.dataset.Dataset):
 
             # Or using explicit version range
             delta = ds.delta(begin_version=1, end_version=2)
+
+            # Check a date checkpoint against the previously seen version.
+            delta = ds.delta(
+                begin_date=ds.versions()[0]["timestamp"], expected_begin_version=1
+            )
         """
         builder = _DatasetDeltaBuilder(self._ds.delta())
 
@@ -7829,6 +8026,10 @@ class LanceDataset(pa.dataset.Dataset):
             builder = builder.with_begin_date(begin_date)
         if end_date is not None:
             builder = builder.with_end_date(end_date)
+        if expected_begin_version is not None:
+            builder = builder.with_expected_begin_version(expected_begin_version)
+        if expected_end_version is not None:
+            builder = builder.with_expected_end_version(expected_end_version)
 
         return builder.build()
 
@@ -8217,7 +8418,10 @@ class LanceDataset(pa.dataset.Dataset):
               ``data file``, ``deletion file``, ``transaction file``,
               ``index file``, ``blob file``
 
-            Output order is non-deterministic.
+            Output order is non-deterministic. Read to completion before using
+            the inventory. A named branch can be deleted or recreated during
+            the scan, even after some batches arrive. Discard all rows on
+            error. Progress alone does not signal success.
         """
         return self._ds.tracked_files(min_version=min_version, progress=progress)
 
@@ -8321,6 +8525,8 @@ def write_dataset(
         The data to be written. Acceptable types are:
         - Pandas DataFrame, Polars DataFrame
         - Pyarrow Table, RecordBatch, Dataset, Scanner, or RecordBatchReader
+        - LanceDataset or LanceScanner. Blobs are copied. The write fails if a
+          row to copy has an external Blob v2 value.
         - An object exposing the Arrow PyCapsule stream protocol (requires
           PyArrow 15.0 or later)
         - An iterable of Pyarrow RecordBatch (requires ``schema``)

@@ -1417,11 +1417,14 @@ pub struct SchedulerConfig {
 
 impl SchedulerConfig {
     pub fn new(io_buffer_size_bytes: u64) -> Self {
+        static USE_LITE_SCHEDULER: LazyLock<Option<bool>> = LazyLock::new(|| {
+            std::env::var("LANCE_USE_LITE_SCHEDULER")
+                .ok()
+                .map(|v| str_is_truthy(v.trim()))
+        });
         Self {
             io_buffer_size_bytes,
-            use_lite_scheduler: std::env::var("LANCE_USE_LITE_SCHEDULER")
-                .ok()
-                .map(|v| str_is_truthy(v.trim())),
+            use_lite_scheduler: *USE_LITE_SCHEDULER,
         }
     }
 
@@ -2003,6 +2006,17 @@ impl ScanScheduler {
         self.stats.snapshot()
     }
 
+    /// Whether the underlying storage supports whole-page reads without the
+    /// default chunk split.
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.storage.supports_whole_page_reads()
+    }
+
+    /// Maximum single range read size configured for the underlying storage.
+    pub fn max_iop_size(&self) -> u64 {
+        self.storage.max_iop_size()
+    }
+
     /// Whether this scheduler uses the lite queue, which cannot admit payload
     /// reads against a [`PayloadReadBudget`].
     ///
@@ -2520,7 +2534,7 @@ impl FileScheduler {
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
-        let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
         let merged_requests = match &self.request_planner {
             Some(planner) => planned_requests(planner, request, self.block_size),
             None => {
@@ -3037,7 +3051,7 @@ impl FileScheduler {
                 );
             }
             let len = range.end - range.start;
-            let max_iop = self.max_iop_size.min(isize::MAX as u64);
+            let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
             if len <= max_iop {
                 let mut skip_sync_probe_idx = None;
                 if len <= MAX_SYNC_IOP_BYTES
@@ -3283,6 +3297,12 @@ impl FileScheduler {
     /// [`Storage::is_direct_io`].
     pub fn is_direct_io(&self) -> bool {
         self.root.storage.is_direct_io()
+    }
+
+    /// Whether the underlying store supports whole-page reads.
+    /// See [`Storage::supports_whole_page_reads`].
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.root.storage.supports_whole_page_reads()
     }
 }
 

@@ -2387,7 +2387,11 @@ impl PostingIterator {
                 }
                 Some(list.block_least_doc_id(self.block_idx + 1) as u64)
             }
-            PostingList::Plain(ref plain) => plain.row_ids.get(self.index + 1).copied(),
+            // The one score bound of a plain list covers all of it, so the
+            // whole list is one block. The next entry is no boundary: indexes
+            // from 0.26 and 0.27 repeat a row ID when two elements of a list
+            // hold the same token.
+            PostingList::Plain(_) => None,
         }
     }
 

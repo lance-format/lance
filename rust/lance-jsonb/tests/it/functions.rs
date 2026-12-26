@@ -1607,3 +1607,104 @@ fn test_deserialize_nested_containers_reject_non_container_jentries() {
         ]
     );
 }
+
+/// Out-of-range Date / TimestampTz offsets in raw JSONB must be rejected as
+/// malformed extensions instead of panicking during Display, and Interval
+/// Display must not overflow on i32::MIN / i64::MIN.
+#[test]
+fn test_extension_bounds_and_display_do_not_panic() {
+    // Helper to wrap a raw extension payload as a scalar JSONB value.
+    let wrap_ext = |payload: &[u8]| -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(8 + payload.len());
+        bytes.extend_from_slice(&0x2000_0000_u32.to_be_bytes()); // SCALAR_CONTAINER_TAG
+        bytes.extend_from_slice(&(0x6000_0000_u32 | payload.len() as u32).to_be_bytes()); // EXTENSION_TAG
+        bytes.extend_from_slice(payload);
+        bytes
+    };
+
+    // Out-of-range Date payloads (4_000_000 and i32::MIN).
+    for days in [4_000_000_i32, i32::MIN] {
+        let mut payload = vec![0x10_u8]; // EXTENSION_DATE
+        payload.extend_from_slice(&days.to_be_bytes());
+        let bytes = wrap_ext(&payload);
+        let raw = RawJsonb::new(&bytes);
+        assert_eq!(
+            raw.try_to_string().unwrap_err().to_string(),
+            Error::InvalidJsonbExtension.to_string()
+        );
+        assert!(matches!(
+            from_raw_jsonb::<String>(&raw),
+            Err(Error::InvalidJsonbExtension)
+        ));
+        assert!(serde_json::to_string(&raw).is_err());
+        let _ = raw.to_string();
+    }
+
+    // Legacy 9-byte TimestampTz payloads with out-of-range hour offsets (26 and -26).
+    for hours in [26_i8, -26_i8] {
+        let mut payload = vec![0x30_u8]; // EXTENSION_TIMESTAMP_TZ
+        payload.extend_from_slice(&0_i64.to_be_bytes());
+        payload.push(hours as u8);
+        let bytes = wrap_ext(&payload);
+        let raw = RawJsonb::new(&bytes);
+        assert_eq!(
+            raw.try_to_string().unwrap_err().to_string(),
+            Error::InvalidJsonbExtension.to_string()
+        );
+        assert!(matches!(
+            from_raw_jsonb::<String>(&raw),
+            Err(Error::InvalidJsonbExtension)
+        ));
+        assert!(serde_json::to_string(&raw).is_err());
+        let _ = raw.to_string();
+    }
+
+    // 12-byte TimestampTz payloads with out-of-range second offsets (i32::MAX and i32::MIN).
+    for offset in [i32::MAX, i32::MIN] {
+        let mut payload = vec![0x30_u8]; // EXTENSION_TIMESTAMP_TZ
+        payload.extend_from_slice(&0_i64.to_be_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+        let bytes = wrap_ext(&payload);
+        let raw = RawJsonb::new(&bytes);
+        assert_eq!(
+            raw.try_to_string().unwrap_err().to_string(),
+            Error::InvalidJsonbExtension.to_string()
+        );
+        assert!(matches!(
+            from_raw_jsonb::<String>(&raw),
+            Err(Error::InvalidJsonbExtension)
+        ));
+        assert!(serde_json::to_string(&raw).is_err());
+        let _ = raw.to_string();
+    }
+
+    // Direct Display on Date / TimestampTz with extreme public field values clamps instead of panicking.
+    assert_eq!(Date { value: -4_371_587 }.to_string(), "-009999-01-01");
+    assert_eq!(Date { value: 2_932_896 }.to_string(), "9999-12-31");
+    assert_eq!(Date { value: i32::MIN }.to_string(), "-009999-01-01");
+    assert_eq!(Date { value: i32::MAX }.to_string(), "9999-12-31");
+    let _ = TimestampTz {
+        offset: i32::MAX,
+        value: i64::MAX,
+    }
+    .to_string();
+    let _ = TimestampTz {
+        offset: i32::MIN,
+        value: i64::MIN,
+    }
+    .to_string();
+
+    // Interval Display must not overflow on i32::MIN / i64::MIN.
+    let min_interval = Interval {
+        months: i32::MIN,
+        days: i32::MIN,
+        micros: i64::MIN,
+    };
+    let expected = "-178956970 years -8 months -2147483648 days -2562047788:00:54.775808";
+    assert_eq!(min_interval.to_string(), expected);
+    let interval_bytes = Value::Interval(min_interval).to_vec();
+    assert_eq!(
+        RawJsonb::new(&interval_bytes).try_to_string().unwrap(),
+        format!("\"{expected}\"")
+    );
+}

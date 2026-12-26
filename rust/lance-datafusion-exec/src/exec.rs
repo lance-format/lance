@@ -620,12 +620,24 @@ fn pool_reserved_bytes(pool: &(dyn MemoryPool + 'static)) -> u64 {
     pool.reserved() as u64
 }
 
-/// Gives the execution that `task_context` runs a memory pool of its own, a
-/// [`PeakRecordingPool`] over the pool that the context has, when `options`
-/// asks for the summary of the execution: as a `lance::execution` event or
-/// through `options.execution_stats_callback`. A pool tells only how much is
-/// reserved now, and the pool of a session serves every plan that the session
-/// runs, so the summary takes the peak of the execution from the wrapper, see
+/// Return whether an execution needs summary metrics collected and reported
+/// (either via an explicit stats callback or an enabled `TRACE_EXECUTION` INFO
+/// event subscriber).
+fn should_report_summary(options: &LanceExecutionOptions) -> bool {
+    options.execution_stats_callback.is_some()
+        || (!options.skip_logging
+            && tracing::event_enabled!(target: TRACE_EXECUTION, tracing::Level::INFO))
+}
+
+/// Prepare `task_context` to record its execution's peak memory reservation.
+///
+/// The wrapper is installed when the caller or an active `lance::execution`
+/// tracing subscriber asks for the summary of the execution (as a
+/// `lance::execution` event or through `options.execution_stats_callback`), or
+/// when `options.use_spilling()` is enabled so spilling operators and tests can
+/// always inspect peak reservations. A pool tells only how much is reserved now,
+/// and the pool of a session serves every plan that the session runs, so the
+/// summary takes the peak of the execution from the wrapper, see
 /// [`ExecutionSummaryCounts::peak_reserved_bytes`].
 ///
 /// The wrapper only records: it passes every reservation on to the pool it
@@ -634,7 +646,7 @@ pub fn track_execution_memory(
     task_context: TaskContext,
     options: &LanceExecutionOptions,
 ) -> TaskContext {
-    if options.skip_logging && options.execution_stats_callback.is_none() {
+    if !should_report_summary(options) && !options.use_spilling() {
         return task_context;
     }
     // A clone keeps the session's caches untouched, while
@@ -886,7 +898,9 @@ fn report_plan_summary_metrics(
             .all_counts
             .insert(PEAK_RESERVED_BYTES_METRIC.to_string(), peak_reserved_bytes);
     }
-    if !options.skip_logging {
+    if !options.skip_logging
+        && tracing::event_enabled!(target: TRACE_EXECUTION, tracing::Level::INFO)
+    {
         tracing::info!(
             target: TRACE_EXECUTION,
             r#type = EXECUTION_PLAN_RUN,
@@ -981,19 +995,19 @@ fn prepare_plan_for_execution(
     options: &LanceExecutionOptions,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let plan = into_single_partition(plan);
-    let pool_bytes = options.mem_pool_size();
-    if options.use_spilling()
-        && (crate::byte_bounded_sort::MIN_CONSTRAINED_SORT_POOL_BYTES
+    if options.use_spilling() {
+        let pool_bytes = options.mem_pool_size();
+        if (crate::byte_bounded_sort::MIN_CONSTRAINED_SORT_POOL_BYTES
             ..crate::byte_bounded_sort::CONSTRAINED_SORT_POOL_THRESHOLD_BYTES)
             .contains(&pool_bytes)
-    {
-        Ok(crate::byte_bounded_sort::rewrite_constrained_sorts(
-            plan,
-            pool_bytes as usize,
-        )?)
-    } else {
-        Ok(plan)
+        {
+            return Ok(crate::byte_bounded_sort::rewrite_constrained_sorts(
+                plan,
+                pool_bytes as usize,
+            )?);
+        }
     }
+    Ok(plan)
 }
 
 fn execute_prepared_plan_with_context(
@@ -1008,16 +1022,18 @@ fn execute_prepared_plan_with_context(
         );
     }
 
+    if !should_report_summary(&options) {
+        return Ok(plan.execute(0, task_context)?);
+    }
+
     let memory_pool = Arc::clone(task_context.memory_pool());
     let stream = plan.execute(0, task_context)?;
 
     let schema = stream.schema();
     let stream = stream.finally(move || {
-        if !options.skip_logging || options.execution_stats_callback.is_some() {
-            let peak_reserved_bytes = PeakRecordingPool::from_pool(memory_pool.as_ref())
-                .map(PeakRecordingPool::peak_reserved);
-            report_plan_summary_metrics(plan.as_ref(), &options, peak_reserved_bytes);
-        }
+        let peak_reserved_bytes = PeakRecordingPool::from_pool(memory_pool.as_ref())
+            .map(PeakRecordingPool::peak_reserved);
+        report_plan_summary_metrics(plan.as_ref(), &options, peak_reserved_bytes);
     });
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
 }
@@ -1741,8 +1757,10 @@ mod tests {
             .collect();
         assert_eq!(reservations.len(), 3);
 
-        // Only an execution whose summary is reported, as an event or to a
-        // callback, tracks the peak of its reservations.
+        // Non-spilling executions only wrap `PeakRecordingPool` when their
+        // summary is reported (via callback or an enabled `TRACE_EXECUTION`
+        // event subscriber), while spilling executions always record peak
+        // reservations.
         let tracked = |options: &LanceExecutionOptions| {
             let task_ctx = new_task_context(options).unwrap();
             PeakRecordingPool::from_pool(task_ctx.memory_pool().as_ref()).is_some()
@@ -1750,7 +1768,7 @@ mod tests {
         assert!(tracked(&options));
         let unreported = LanceExecutionOptions {
             skip_logging: true,
-            ..options
+            ..Default::default()
         };
         assert!(!tracked(&unreported));
         let callback: ExecutionStatsCallback = Arc::new(|_: &ExecutionSummaryCounts| {});
@@ -2095,6 +2113,75 @@ mod tests {
             has_intermediate,
             "ByteBoundedSortExec diagnostics must report positive intermediate_merge_runs_written: {:?}",
             sort_op.metrics
+        );
+    }
+
+    #[tokio::test]
+    async fn test_event_only_tracing_subscriber_receives_plan_run_summary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EventOnlySubscriber {
+            events: Arc<AtomicUsize>,
+        }
+
+        impl tracing::Subscriber for EventOnlySubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                // Intentionally reject `Kind::HINT` probes (which `tracing::enabled!`
+                // emits) and accept only real `Kind::EVENT` callsites on `TRACE_EXECUTION`.
+                metadata.is_event() && metadata.target() == TRACE_EXECUTION
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == TRACE_EXECUTION {
+                    self.events.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let events = Arc::new(AtomicUsize::new(0));
+        let subscriber = EventOnlySubscriber {
+            events: Arc::clone(&events),
+        };
+        // Keep a second live dispatcher for the duration of this test so
+        // `tracing-core` disables its `has_just_one` fast path, preventing
+        // parallel test threads without a subscriber from caching
+        // `Interest::never()` on newly registered callsites.
+        let _multi_dispatch_guard =
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let batch = record_batch!(("x", Int32, [1, 2, 3])).unwrap();
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::from_batch(batch));
+        let options = LanceExecutionOptions::default();
+
+        let stream = tracing::dispatcher::with_default(&dispatch, || {
+            let ctx = new_task_context(&options).unwrap();
+            assert!(
+                PeakRecordingPool::from_pool(ctx.memory_pool().as_ref()).is_some(),
+                "event-only TRACE_EXECUTION subscriber must enable PeakRecordingPool"
+            );
+            execute_plan_with_context(plan, options, ctx).unwrap()
+        });
+        let batches: Vec<RecordBatch> = tracing::dispatcher::with_default(&dispatch, || {
+            futures::executor::block_on(stream.try_collect())
+        })
+        .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            events.load(Ordering::SeqCst),
+            1,
+            "event-only TRACE_EXECUTION subscriber must receive plan_run summary event"
         );
     }
 }

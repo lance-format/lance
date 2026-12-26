@@ -12,9 +12,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, DictionaryArray,
-    FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeListArray, LargeStringArray, ListArray, NullArray,
-    RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt64Array,
+    FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array, Float64Array, Int8Array,
+    Int32Array, Int64Array, LargeBinaryArray, LargeListArray, LargeStringArray, ListArray,
+    NullArray, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt64Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -2034,6 +2034,82 @@ async fn writes_read_a_dictionary_with_more_entries_than_its_keys_address(
         })
         .collect::<Vec<_>>();
     assert_eq!(actual, expected);
+}
+
+/// A null list, map or struct can still have rows below it, which the writer filters out.
+/// Arrow cannot filter a list around a dictionary with more entries than its keys address.
+#[rstest]
+#[tokio::test]
+async fn write_filters_a_dictionary_with_more_entries_than_its_keys_address(
+    #[values("list", "large_list", "map", "struct", "fixed_size_list")] shape: &str,
+) {
+    fn lists(values: ArrayRef) -> ArrayRef {
+        let item = Arc::new(ArrowField::new("item", values.data_type().clone(), true));
+        let one_each = OffsetBuffer::from_lengths(vec![1; values.len()]);
+        Arc::new(ListArray::new(item, one_each, values, None))
+    }
+    fn structs(values: ArrayRef, nulls: Option<NullBuffer>) -> StructArray {
+        let field = ArrowField::new("lists", values.data_type().clone(), true);
+        StructArray::new(vec![field].into(), vec![values], nulls)
+    }
+
+    // The null row has a tag below it, like the other two.
+    let nulls = Some(NullBuffer::from(vec![true, false, true]));
+    let one_each = || OffsetBuffer::from_lengths([1; 3]);
+    let entries = StringArray::from_iter_values((0..130).map(|i| format!("tag-{i}")));
+    let tags = DictionaryArray::new(Int8Array::from(vec![0, 1, 2]), Arc::new(entries));
+    let tags = lists(Arc::new(tags));
+    let item = Arc::new(ArrowField::new("item", tags.data_type().clone(), true));
+    let value: ArrayRef = match shape {
+        "list" => Arc::new(ListArray::new(item, one_each(), tags, nulls)),
+        "large_list" => {
+            let one_each = OffsetBuffer::from_lengths([1; 3]);
+            Arc::new(LargeListArray::new(item, one_each, tags, nulls))
+        }
+        "map" => {
+            let entries = StructArray::from(vec![
+                (
+                    Arc::new(ArrowField::new("key", DataType::Utf8, false)),
+                    Arc::new(StringArray::from(vec!["a", "b", "c"])) as ArrayRef,
+                ),
+                (
+                    Arc::new(ArrowField::new("value", tags.data_type().clone(), true)),
+                    tags,
+                ),
+            ]);
+            let field = ArrowField::new("entries", entries.data_type().clone(), false);
+            Arc::new(arrow_array::MapArray::new(
+                Arc::new(field),
+                one_each(),
+                entries,
+                nulls,
+                false,
+            ))
+        }
+        "struct" => Arc::new(structs(lists(tags), nulls)),
+        "fixed_size_list" => {
+            let values = structs(lists(tags), None);
+            let item = Arc::new(ArrowField::new("item", values.data_type().clone(), true));
+            Arc::new(FixedSizeListArray::new(item, 1, Arc::new(values), nulls))
+        }
+        other => panic!("unknown shape {other}"),
+    };
+
+    let batch = RecordBatch::try_from_iter_with_nullable([("value", value, true)]).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], schema),
+        "memory://",
+        Some(WriteParams {
+            // Maps and fixed-size lists of structs need 2.2.
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let read = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(read["value"].as_ref(), batch["value"].as_ref());
 }
 
 /// Building a scalar index reads the whole column in batches of its own size.

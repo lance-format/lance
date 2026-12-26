@@ -16,13 +16,17 @@ package org.lance.memwal;
 import org.lance.Dataset;
 import org.lance.LanceConstants;
 import org.lance.index.DistanceType;
+import org.lance.index.IndexBuildProgress;
+import org.lance.index.IndexOptions;
 import org.lance.index.IndexParams;
 import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.index.vector.VectorIndexParams;
 import org.lance.ipc.LanceScanner;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
 import org.lance.schema.LanceSchema;
+import org.lance.util.JsonFields;
 
 import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
@@ -30,8 +34,10 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.DecimalVector;
+import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.SmallIntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
@@ -51,6 +57,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
@@ -59,6 +66,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -72,6 +80,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -369,6 +378,19 @@ public class MemWalTest {
         assertEquals(0, buckets.get(1));
         assertEquals(20, ((IntVector) result.getVector("region")).get(1));
       }
+
+      try (RootAllocator other = new RootAllocator();
+          VectorSchemaRoot foreign = VectorSchemaRoot.create(input, other)) {
+        foreign.allocateNew();
+        foreign.setRowCount(1);
+        long base = allocator.getAllocatedMemory();
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> ShardingEvaluator.evaluate(allocator, foreign, spec));
+        assertThrows(
+            RuntimeException.class, () -> ShardingEvaluator.evaluate(allocator, root, spec));
+        assertEquals(base, allocator.getAllocatedMemory());
+      }
     }
   }
 
@@ -467,7 +489,7 @@ public class MemWalTest {
     }
   }
 
-  private static final class CountingReader extends ArrowReader {
+  private static class CountingReader extends ArrowReader {
     private final String[] names;
     private int batchesRead;
     private boolean closed;
@@ -978,9 +1000,20 @@ public class MemWalTest {
       key.setSafe(0, 1L);
       key.setValueCount(1);
       try (LsmPointLookupPlanner planner = new LsmPointLookupPlanner(dataset, List.of());
-          ExecutionPlan plan = planner.planLookup(key)) {
+          ExecutionPlan plan = planner.planLookup(key);
+          StructVector badPk = StructVector.empty("pk", allocator);
+          BigIntVector emptyPk = new BigIntVector("id", allocator)) {
         assertEquals(name, plan.datasetSchema().findField("name"));
         assertEquals(name, plan.schema().findField("name"));
+        badPk.addOrGet("a", FieldType.nullable(new ArrowType.Int(32, true)), IntVector.class);
+        badPk.addOrGet(
+            "b", new FieldType(true, new ArrowType.Int(16, true), encoding), SmallIntVector.class);
+        badPk.allocateNew();
+        badPk.setValueCount(1);
+        long base = allocator.getAllocatedMemory();
+        assertThrows(NullPointerException.class, () -> planner.planLookup(badPk));
+        assertThrows(IllegalArgumentException.class, () -> planner.planLookup(emptyPk));
+        assertEquals(base, allocator.getAllocatedMemory());
       }
     }
   }
@@ -1025,6 +1058,174 @@ public class MemWalTest {
         return byId.get(id);
       }
     }
+  }
+
+  /**
+   * Point lookup and vector search plans return a JSON column as Arrow JSON text, the same as a
+   * dataset scan, not as Lance's stored JSONB bytes.
+   */
+  @Test
+  void testPlansReturnJsonColumnsAsArrowJson(@TempDir Path tempDir) throws Exception {
+    Field vec =
+        new Field(
+            "vec",
+            FieldType.nullable(new ArrowType.FixedSizeList(2)),
+            Collections.singletonList(
+                new Field(
+                    "item",
+                    FieldType.nullable(new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE)),
+                    null)));
+    Schema schema =
+        new Schema(
+            Arrays.asList(LOOKUP_SCHEMA.findField("id"), JsonFields.jsonUtf8("doc", true), vec));
+    String[] docs = {"{\"a\":1}", "{\"b\":2}"};
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset dataset;
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+        BigIntVector ids = (BigIntVector) root.getVector("id");
+        VarCharVector docVector = (VarCharVector) root.getVector("doc");
+        FixedSizeListVector vecVector = (FixedSizeListVector) root.getVector("vec");
+        Float4Vector items = (Float4Vector) vecVector.getDataVector();
+        ids.allocateNew(2);
+        docVector.allocateNew();
+        vecVector.allocateNew();
+        for (int i = 0; i < 2; i++) {
+          ids.set(i, i + 1);
+          docVector.setSafe(i, docs[i].getBytes(StandardCharsets.UTF_8));
+          vecVector.setNotNull(i);
+          items.setSafe(2 * i, (float) i);
+          items.setSafe(2 * i + 1, (float) i);
+        }
+        root.setRowCount(2);
+        try (ArrowReader reader = toReader(allocator, root)) {
+          dataset =
+              Dataset.write()
+                  .allocator(allocator)
+                  .reader(reader)
+                  .uri(tempDir.resolve("base").toString())
+                  .execute();
+        }
+      }
+      try {
+        dataset.initializeMemWal(new InitializeMemWalParams());
+        Field scanDoc;
+        Map<Long, String> expected;
+        try (LanceScanner scanner = dataset.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          scanDoc = reader.getVectorSchemaRoot().getSchema().findField("doc");
+          expected = readDocs(reader);
+        }
+        assertEquals(Map.of(1L, docs[0], 2L, docs[1]), expected);
+
+        try (LsmPointLookupPlanner planner =
+                new LsmPointLookupPlanner(dataset, Collections.emptyList());
+            BigIntVector key = new BigIntVector("id", allocator)) {
+          key.allocateNew(1);
+          key.set(0, 1L);
+          key.setValueCount(1);
+          try (ExecutionPlan plan = planner.planLookup(key)) {
+            assertEquals(scanDoc, plan.schema().findField("doc"));
+            try (ArrowReader reader = plan.toReader()) {
+              assertEquals(scanDoc, reader.getVectorSchemaRoot().getSchema().findField("doc"));
+              assertEquals(Map.of(1L, docs[0]), readDocs(reader));
+            }
+          }
+        }
+
+        try (LsmVectorSearchPlanner planner =
+                new LsmVectorSearchPlanner(dataset, Collections.emptyList(), "vec");
+            Float4Vector query = new Float4Vector("q", allocator)) {
+          query.allocateNew(2);
+          query.set(0, 1.0f);
+          query.set(1, 1.0f);
+          query.setValueCount(2);
+          try (ExecutionPlan plan = planner.planSearch(query, 2)) {
+            assertEquals(scanDoc, plan.schema().findField("doc"));
+            try (ArrowReader reader = plan.toReader()) {
+              assertEquals(scanDoc, reader.getVectorSchemaRoot().getSchema().findField("doc"));
+              assertEquals(expected, readDocs(reader));
+            }
+          }
+        }
+      } finally {
+        dataset.close();
+      }
+    }
+  }
+
+  /** A plan result can be read inside an index progress callback, which runs on the runtime. */
+  @Test
+  void testReadPlanResultInIndexProgressCallback(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {1, 2}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      try (LsmPointLookupPlanner planner =
+              new LsmPointLookupPlanner(dataset, Collections.emptyList());
+          BigIntVector key = new BigIntVector("id", allocator)) {
+        key.allocateNew(1);
+        key.set(0, 1L);
+        key.setValueCount(1);
+        try (ExecutionPlan plan = planner.planLookup(key);
+            ArrowReader reader = plan.toReader()) {
+          AtomicBoolean started = new AtomicBoolean();
+          List<Long> idsRead = Collections.synchronizedList(new ArrayList<>());
+          IndexBuildProgress progress =
+              new IndexBuildProgress() {
+                @Override
+                public void stageStart(String stage, Optional<Long> total, String unit) {
+                  if (!started.compareAndSet(false, true)) {
+                    return;
+                  }
+                  try {
+                    while (reader.loadNextBatch()) {
+                      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                      BigIntVector ids = (BigIntVector) root.getVector("id");
+                      for (int i = 0; i < root.getRowCount(); i++) {
+                        idsRead.add(ids.get(i));
+                      }
+                    }
+                  } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                  }
+                }
+
+                @Override
+                public void stageProgress(String stage, long completed) {}
+
+                @Override
+                public void stageComplete(String stage) {}
+              };
+          IndexParams params =
+              IndexParams.builder()
+                  .setScalarIndexParams(ScalarIndexParams.create("btree", "{}"))
+                  .build();
+          dataset.createIndex(
+              IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, params)
+                  .withIndexName("id_btree")
+                  .build(),
+              progress);
+          assertEquals(Collections.singletonList(1L), idsRead);
+        }
+      }
+    }
+  }
+
+  /** Read a stream into an {@code id -> doc} map, with each JSON value as text. */
+  private static Map<Long, String> readDocs(ArrowReader reader) throws Exception {
+    Map<Long, String> byId = new HashMap<>();
+    while (reader.loadNextBatch()) {
+      VectorSchemaRoot root = reader.getVectorSchemaRoot();
+      BigIntVector idVector = (BigIntVector) root.getVector("id");
+      FieldVector docVector = root.getVector("doc");
+      for (int i = 0; i < root.getRowCount(); i++) {
+        Object value = docVector.getObject(i);
+        byId.put(
+            idVector.get(i),
+            value instanceof byte[] ? "<binary>" : value == null ? null : value.toString());
+      }
+    }
+    return byId;
   }
 
   @Test
@@ -1197,9 +1398,83 @@ public class MemWalTest {
           assertTrue(filteredRows > 0, "filtered vector search should return rows");
           assertTrue(
               foundFilteredNearest, "filtered vector search recall missed id " + filteredQueryId);
+          try (Float4Vector wrongDim = new Float4Vector("q", allocator)) {
+            wrongDim.allocateNew(1);
+            wrongDim.setValueCount(1);
+            long base = allocator.getAllocatedMemory();
+            assertThrows(IllegalArgumentException.class, () -> planner.planSearch(wrongDim, 5));
+            assertEquals(base, allocator.getAllocatedMemory());
+          }
         }
       } finally {
         dataset.close();
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterPutAndDeleteWithForeignRoot(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator setup = new RootAllocator();
+        Dataset ds = writeLookupDataset(setup, path, new long[] {1, 2}, "base")) {
+      ds.initializeMemWal(new InitializeMemWalParams());
+    }
+
+    try (Dataset dataset = Dataset.open().uri(path).build();
+        ShardWriter writer = dataset.memWalWriter(UUID.randomUUID().toString(), durableConfig())) {
+      try (BufferAllocator callerAlloc = new RootAllocator()) {
+        try (VectorSchemaRoot putBatch = lookupRoot(callerAlloc, new long[] {3}, "writer");
+            ArrowReader reader = toReader(callerAlloc, putBatch)) {
+          writer.put(reader);
+        }
+        try (VectorSchemaRoot delBatch = keysRoot(callerAlloc, new long[] {2});
+            ArrowReader reader = toReader(callerAlloc, delBatch)) {
+          writer.delete(reader);
+        }
+
+        // Schema-init failure before export must still close the reader.
+        CountingReader broken =
+            new CountingReader(callerAlloc, "unused") {
+              @Override
+              protected Schema readSchema() {
+                throw new IllegalStateException("schema failed");
+              }
+            };
+        assertThrows(IllegalStateException.class, () -> writer.put(broken));
+        assertTrue(broken.closed);
+      }
+
+      // The rows are readable after the caller's allocator is closed.
+      writer.flush();
+      try (LsmScanner scanner = writer.lsmScanner();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(Map.of(1L, "base_1", 3L, "writer_3"), readByName(reader));
+      }
+    }
+  }
+
+  @Test
+  void testShardingEvaluatorWithForeignRoot() throws Exception {
+    ShardingField field =
+        new ShardingField(
+            "name",
+            Collections.emptyList(),
+            "identity",
+            null,
+            "utf8",
+            Collections.singletonMap("column", "name"));
+    ShardingSpec spec = new ShardingSpec(1, Collections.singletonList(field));
+    try (BufferAllocator output = new RootAllocator()) {
+      ArrowReader reader;
+      try (BufferAllocator input = new RootAllocator();
+          VectorSchemaRoot root = appendOnlyRoot(input, new long[] {1, 2}, "eval")) {
+        reader = ShardingEvaluator.evaluate(output, root, spec);
+      }
+      // The result stays readable after the input and its allocator are closed.
+      try (ArrowReader result = reader) {
+        assertTrue(result.loadNextBatch());
+        assertEquals(
+            "eval_2", result.getVectorSchemaRoot().getVector("name").getObject(1).toString());
       }
     }
   }

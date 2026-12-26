@@ -59,7 +59,7 @@ pub(in crate::index) async fn try_reuse_or_rebuild(
 ) -> Result<Option<IndexMetadata>> {
     lance_index::resources::admission::check_unscoped_index_build("FM index segment merge")?;
     let segments = merge.segments();
-    let live_fragments = &dataset.table_state.fragment_bitmap;
+    let live_fragments = dataset.fragment_bitmap();
     // Returning the staged UUID is safe only if the lifecycle never touched
     // its provenance and every covered fragment still exists.
     if let &[segment] = segments

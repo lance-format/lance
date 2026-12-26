@@ -119,6 +119,16 @@ public class LsmScanner implements Closeable {
   /**
    * Set a SQL filter expression, for example {@code "value > 0.5"}.
    *
+   * <p>An unquoted column name reads the column with exactly that name, or else the first one in
+   * schema order that matches ignoring case. A dataset scan does the same, except that it only
+   * matches SQL keywords such as {@code USER} exactly. Quote a name with double quotes or backticks
+   * to only match it exactly here.
+   *
+   * <p>With columns {@code UserId} and {@code userid}, in that order, {@code UserId = 1} and {@code
+   * USERID = 1} read {@code UserId}. Both used to read {@code userid}.
+   *
+   * <p>Unquoted struct children are still lowercased: {@code info.Score} reads {@code score}.
+   *
    * <p>If {@code expr} fails to parse, an {@link IllegalArgumentException} is thrown and this
    * scanner becomes unusable — build a new scanner rather than retrying on this instance.
    *

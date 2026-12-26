@@ -146,11 +146,6 @@ pub struct LanceIndexStore {
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
     /// Target per covering read, independent of the file writer's buffer.
     pub(crate) fts_document_batch_bytes: Option<u64>,
-    /// Bounds speculative metadata prefetches to at most one in-flight physical
-    /// request per shared backend (identified by [`Storage::backend_identity`])
-    /// so independent cold opens (including `open_index_store(..., None)`) cannot
-    /// stack stalled speculative GETs and exhaust lower-layer concurrency limits.
-    prefetch_permits: Arc<Semaphore>,
 }
 
 pub(crate) fn index_payload_budget(store: &dyn IndexStore) -> Option<&dyn PayloadReadBudget> {
@@ -317,7 +312,6 @@ impl LanceIndexStore {
     ) -> Self {
         let scheduler =
             ScanScheduler::new(storage.clone(), SchedulerConfig::max_bandwidth(&storage));
-        let prefetch_permits = prefetch_permits_for(&storage);
         Self {
             storage,
             index_dir,
@@ -335,8 +329,29 @@ impl LanceIndexStore {
             read_batch_size_bytes: None,
             fts_document_columns: None,
             fts_document_batch_bytes: None,
-            prefetch_permits,
         }
+    }
+
+    /// Return whether this store has the default request-free binding for
+    /// `(storage, index_dir, metadata_cache, format_version)` so a warm cached
+    /// index can be reused before constructing a new [`LanceIndexStore`].
+    pub(crate) fn matches_warm_cache_binding(
+        &self,
+        storage: &Arc<Storage>,
+        index_dir: &Path,
+        metadata_cache: &LanceCache,
+        format_version: ConcreteFileVersion,
+    ) -> bool {
+        self.payload_read_budget.is_none()
+            && !self.has_custom_io_budget
+            && self.io_priority == 0
+            && self.admitted_file_roster.is_none()
+            && Arc::ptr_eq(&self.storage, storage)
+            && self.index_dir == *index_dir
+            && self.format_version == format_version
+            && self
+                .metadata_cache
+                .matches_child_handle(metadata_cache, index_dir.as_ref())
     }
 
     /// Open another index directory on the same backend and read scheduler.
@@ -389,6 +404,15 @@ impl LanceIndexStore {
     /// so cold opens can expand their initial tail read to fetch metadata in one request.
     pub fn with_file_metadata_sizes(mut self, file_metadata_sizes: HashMap<String, u64>) -> Self {
         self.file_metadata_sizes = Arc::new(file_metadata_sizes);
+        self
+    }
+
+    /// Bind this index store's file reads to a caller-supplied [`ScanScheduler`]
+    /// so index reads share the caller's request concurrency and read-ahead budgets.
+    #[doc(hidden)]
+    pub fn with_scheduler(mut self, scheduler: Arc<ScanScheduler>) -> Self {
+        self.scheduler = scheduler;
+        self.has_custom_io_budget = true;
         self
     }
 
@@ -1761,9 +1785,9 @@ impl LanceIndexStore {
     }
 
     /// Speculatively open a current-format index file's metadata on an isolated
-    /// single-slot `ScanScheduler` bounded by `self.prefetch_permits`, so
-    /// speculative I/O consumes zero slots of `self.scheduler` and holds at most
-    /// one in-flight physical request per store. Legacy V1 files return `Ok(None)`
+    /// single-slot `ScanScheduler` bounded by `prefetch_permits_for(&self.storage)`,
+    /// so speculative I/O consumes zero slots of `self.scheduler` and holds at most
+    /// one in-flight physical request per backend. Legacy V1 files return `Ok(None)`
     /// immediately to preserve existing lazy opening.
     pub(crate) async fn prefetch_index_file(
         &self,
@@ -1789,9 +1813,9 @@ impl LanceIndexStore {
             return Ok(Some(reader));
         }
 
-        // Non-blocking permit: skip speculation if another prefetch (including an
-        // in-flight stalled request from a cancelled load) is already active.
-        let Ok(permit) = self.prefetch_permits.clone().try_acquire_owned() else {
+        // Non-blocking permit: resolve lazily only on cold metadata cache miss
+        // so normal store construction avoids touching the global registry mutex.
+        let Ok(permit) = prefetch_permits_for(&self.storage).try_acquire_owned() else {
             return Ok(None);
         };
 
@@ -2345,14 +2369,16 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::budget(false)]
-    #[case::budget_then_io_buffer_size(true)]
+    #[case::budget(false, false)]
+    #[case::budget_then_io_buffer_size(true, false)]
+    #[case::whole_page_budget(false, true)]
     #[tokio::test]
     async fn admitted_index_reader_keeps_decode_reservation_with_the_result(
         #[case] resize_io_buffer: bool,
+        #[case] whole_page_reads: bool,
     ) {
         let store = LanceIndexStore::with_format_version(
-            Arc::new(Storage::memory()),
+            Arc::new(Storage::memory().with_whole_page_reads_for_test(whole_page_reads)),
             Path::from("reserved-decode"),
             Arc::new(LanceCache::no_cache()),
             ConcreteFileVersion::V2_2,

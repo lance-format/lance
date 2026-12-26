@@ -211,6 +211,163 @@ def test_pydantic_enum_fields_store_enum_values(tmp_path: Path, entry_point):
     ]
 
 
+def test_pydantic_enum_values_in_mixed_collections_and_dict_keys(tmp_path: Path):
+    from typing import Any, Dict, Tuple, Union
+
+    from lance.dependencies import _enum_values
+
+    class _StrColor(str, Enum):
+        RED = "red"
+
+    class _MixedListRow(BaseModel):
+        items: List[Union[str, _Color]]
+
+    class _MixedTupleRow(BaseModel):
+        items: Tuple[str, _Color]
+
+    class _MixedAnyRow(BaseModel):
+        items: List[Any]
+
+    class _EnumKeyDictRow(BaseModel):
+        counts: Dict[_Color, int]
+
+    list_schema = pa.schema([("items", pa.list_(pa.string()))])
+
+    ds_list = lance.write_dataset(
+        [_MixedListRow(items=["plain", _Color.RED])],
+        tmp_path / "mixed_list",
+        schema=list_schema,
+    )
+    assert ds_list.to_table().to_pylist() == [{"items": ["plain", "red"]}]
+
+    ds_tuple = lance.write_dataset(
+        [_MixedTupleRow(items=("plain", _Color.RED))],
+        tmp_path / "mixed_tuple",
+        schema=list_schema,
+    )
+    assert ds_tuple.to_table().to_pylist() == [{"items": ["plain", "red"]}]
+
+    ds_str_enum = lance.write_dataset(
+        [_MixedAnyRow(items=[_StrColor.RED, _Color.BLUE])],
+        tmp_path / "mixed_str_enum",
+        schema=list_schema,
+    )
+    assert ds_str_enum.to_table().to_pylist() == [{"items": ["red", "blue"]}]
+
+    ds_map = lance.write_dataset(
+        [_EnumKeyDictRow(counts={_Color.RED: 1, _Color.BLUE: 2})],
+        tmp_path / "enum_map",
+        schema=pa.schema([("counts", pa.map_(pa.string(), pa.int64()))]),
+    )
+    assert ds_map.to_table().to_pylist() == [{"counts": [("red", 1), ("blue", 2)]}]
+
+    ds_struct = lance.write_dataset(
+        [_EnumKeyDictRow(counts={_Color.RED: 1})],
+        tmp_path / "enum_struct",
+        schema=pa.schema([("counts", pa.struct([("red", pa.int64())]))]),
+    )
+    assert ds_struct.to_table().to_pylist() == [{"counts": {"red": 1}}]
+
+    # Nested containers behind plain scalars, tuple dict keys, and fast-path identity.
+    assert _enum_values([1, {"color": _Color.RED}, [2, _Color.BLUE]]) == [
+        1,
+        {"color": "red"},
+        [2, "blue"],
+    ]
+    assert _enum_values({(0, _Color.RED): _Color.BLUE}) == {(0, "red"): "blue"}
+    assert _enum_values(("plain", _Color.RED)) == ("plain", "red")
+    assert _enum_values((("count", _Priority.HIGH), ("color", _Color.RED))) == [
+        ("count", 2),
+        ("color", "red"),
+    ]
+    assert _enum_values(
+        (("count", _Priority.HIGH), ("color", _Color.RED)), preserve_tuples=True
+    ) == (("count", 2), ("color", "red"))
+    plain_vec = [0.5, 1.5, 2.5]
+    assert _enum_values(plain_vec) is plain_vec
+    plain_nested_tuple = (1, [2])
+    assert _enum_values(plain_nested_tuple) is plain_nested_tuple
+
+
+def test_pydantic_enum_dict_key_collision_raises(tmp_path: Path):
+    from typing import Any, Dict
+
+    from lance.dependencies import _enum_values
+
+    class _AltColor(Enum):
+        RED = "red"
+
+    class _BoolFlag(Enum):
+        YES = True
+
+    class _Row(BaseModel):
+        counts: Dict[Any, int]
+
+    schema = pa.schema([("counts", pa.map_(pa.string(), pa.int64()))])
+    for name, payload in [
+        ("enum_str", {_Color.RED: 1, "red": 2}),
+        ("cross_enum", {_Color.RED: 1, _AltColor.RED: 2}),
+    ]:
+        row = _Row(counts=payload)
+        assert len(row.counts) == 2
+        with pytest.raises(ValueError, match="Conflicting dictionary keys"):
+            lance.write_dataset([row], tmp_path / name, schema=schema)
+
+    with pytest.raises(ValueError, match="Conflicting dictionary keys"):
+        _enum_values({_BoolFlag.YES: 1, 1: 2})
+    with pytest.raises(ValueError, match="Conflicting dictionary keys"):
+        _enum_values({(0, _Color.RED): 1, (0, "red"): 2})
+
+
+def test_pydantic_tuple_preserved_for_positional_struct_and_map_pairs(tmp_path: Path):
+    from typing import Any, List, Tuple
+
+    class _PositionalRow(BaseModel):
+        pair: Tuple[Any, List[int]]
+
+    class _MapPairsRow(BaseModel):
+        pairs: List[Tuple[_Color, int]]
+
+    non_enum_schema = pa.schema(
+        [("pair", pa.struct([("n", pa.int64()), ("xs", pa.list_(pa.int64()))]))]
+    )
+    ds_plain = lance.write_dataset(
+        [_PositionalRow(pair=(1, [2]))],
+        tmp_path / "positional_plain",
+        schema=non_enum_schema,
+    )
+    assert ds_plain.to_table().to_pylist() == [{"pair": {"n": 1, "xs": [2]}}]
+
+    enum_schema = pa.schema(
+        [("pair", pa.struct([("c", pa.string()), ("xs", pa.list_(pa.int64()))]))]
+    )
+    ds_enum = lance.write_dataset(
+        [_PositionalRow(pair=(_Color.RED, [2]))],
+        tmp_path / "positional_enum",
+        schema=enum_schema,
+    )
+    assert ds_enum.to_table().to_pylist() == [{"pair": {"c": "red", "xs": [2]}}]
+
+    ds_pairs = lance.write_dataset(
+        [_MapPairsRow(pairs=[(_Color.RED, 1), (_Color.BLUE, 2)])],
+        tmp_path / "map_pairs",
+        schema=pa.schema([("pairs", pa.map_(pa.string(), pa.int64()))]),
+    )
+    assert ds_pairs.to_table().to_pylist() == [{"pairs": [("red", 1), ("blue", 2)]}]
+
+    class _NamedPairsRow(BaseModel):
+        pair: Tuple[Tuple[str, _Color], Tuple[str, _Priority]]
+
+    ds_named = lance.write_dataset(
+        [_NamedPairsRow(pair=(("c", _Color.RED), ("n", _Priority.HIGH)))],
+        tmp_path / "named_pairs",
+        schema=pa.schema(
+            [("pair", pa.struct([("c", pa.string()), ("n", pa.int64())]))]
+        ),
+    )
+    assert ds_named.to_table().to_pylist() == [{"pair": {"c": "red", "n": 2}}]
+
+
 @pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
 def test_pydantic_inferred_schema_uses_field_names(tmp_path: Path, entry_point):
     from pydantic import ConfigDict, Field
@@ -814,6 +971,27 @@ def test_write_conflict_after_overwrite(tmp_path: Path, operation):
         else:
             stale.insert(data)
     assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize("operation", ["delete", "update"])
+def test_write_contention_raises_commit_conflict(tmp_path: Path, operation):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path)
+    stale = lance.dataset(tmp_path)
+    ds.update({"v": "v + 100"}, where="id < 4")
+
+    def write(dataset, retries):
+        if operation == "delete":
+            dataset.delete("id < 4", conflict_retries=retries)
+        else:
+            dataset.update({"v": "v + 1"}, where="id < 4", conflict_retries=retries)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        write(stale, 0)
+    assert exc_info.value.retryable is True
+
+    write(stale, 10)
+    assert stale.version == ds.version + 1
 
 
 def test_write_dataset_conflict_after_overwrite(tmp_path: Path):
@@ -2051,6 +2229,57 @@ def test_write_dataset_enable_non_reusable_field_ids(
     assert field_ids == {"a": 0, "c": 2 if enable else 1}
 
 
+@pytest.mark.parametrize("enable_table_uuid", [False, True])
+def test_implicit_ref_rejects_replaced_checkout(tmp_path: Path, enable_table_uuid):
+    path = tmp_path / "table"
+
+    def write(start):
+        return lance.write_dataset(
+            pa.table({"id": [start, start + 1]}),
+            path,
+            max_rows_per_file=1,
+            enable_table_uuid=enable_table_uuid,
+        )
+
+    stale = write(10)
+    path.rename(tmp_path / "old")
+    current = write(90)
+    current.tags.create("release", 1, metadata={"owner": "qa"})
+    before = current.tags.get("release")
+
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.create("candidate")
+    with pytest.raises(ValueError, match="snapshot"):
+        stale.tags.update("release")
+    with pytest.raises(OSError, match="snapshot"):
+        stale.create_branch("child")
+    assert current.tags.list() == {"release": before}
+    assert "child" not in current.branches.list()
+
+    # Explicit selectors still resolve at the URI.
+    stale.tags.create("candidate", 1)
+    stale.tags.update("candidate", (None, None))
+    child = stale.create_branch("child", "candidate")
+    assert child.to_table().equals(current.to_table())
+
+
+def test_implicit_ref_keeps_checked_out_version(tmp_path: Path):
+    uri = str(tmp_path / "table") + "/"
+    data = pa.table({"id": [10, 11]})
+    held = lance.write_dataset(
+        data, uri, max_rows_per_file=1, disable_transaction_file=True
+    )
+    latest = lance.write_dataset(pa.table({"id": [12]}), uri, mode="append")
+    latest.tags.create("release", 2, metadata={"owner": "qa"})
+    held.tags.create("candidate", metadata={"checked": "yes"})
+    held.tags.update("release")
+    assert latest.tags.get_version("candidate") == 1
+    assert latest.tags.get("candidate")["metadata"] == {"checked": "yes"}
+    assert latest.tags.get_version("release") == 1
+    assert latest.tags.get("release")["metadata"] == {"owner": "qa"}
+    assert held.create_branch("child").to_table().equals(data)
+
+
 def test_observed_tag_promotion():
     uri = f"shared-memory://promotion-{uuid.uuid4()}/table"
     ds = lance.write_dataset(pa.table({"value": [1]}), uri)
@@ -2069,6 +2298,44 @@ def test_observed_tag_promotion():
     fresh.close()
     with pytest.raises(ValueError, match="closed"):
         fresh.update(1)
+
+    retirement = ds.tags.observe("release")
+    with pytest.raises(NotImplementedError, match="release"):
+        retirement.delete()
+    with pytest.raises(ValueError, match="closed"):
+        retirement.delete()
+    assert peer.tags.get_version("release") == 2
+
+
+def test_observed_tag_deletion_preserves_new_pin(tmp_path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    ds.tags.create("release", 1)
+    try:
+        old = ds.tags.observe("release")
+    except NotImplementedError:
+        # The local mount does not support inode coordination.
+        assert ds.tags.get_version("release") == 1
+        return
+
+    peer = lance.dataset(tmp_path)
+    peer.insert(pa.table({"id": [3]}))
+    peer.tags.update("release", 2)
+    peer.insert(pa.table({"id": [4]}))
+    with pytest.raises(ValueError, match="release changed"):
+        old.delete()
+    with pytest.raises(ValueError, match="closed"):
+        old.delete()
+
+    peer.expire_versions(before_version=3, error_if_tagged_old_versions=False)
+    assert [v["version"] for v in peer.versions()] == [2, 3]
+    assert lance.dataset(tmp_path, version="release").count_rows() == 3
+    current = peer.tags.observe("release")
+    current.delete()
+    with pytest.raises(ValueError, match="closed"):
+        current.update(3)
+    current.close()
+    peer.expire_versions(before_version=3)
+    assert [v["version"] for v in peer.versions()] == [3]
 
 
 def test_observed_tag_publication():
@@ -11030,13 +11297,12 @@ def test_native_dataset_falls_back_for_blob_v2(tmp_path, monkeypatch):
         return scanner(*args, **kwargs)
 
     monkeypatch.setattr(source, "scanner", track_scanner)
-    with pytest.raises(
-        OSError, match="descriptor layout; expected logical or prepared layout"
-    ):
-        target.merge_insert(
-            "id"
-        ).when_matched_update_all().when_not_matched_insert_all().execute(source)
+    target.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(source)
     assert calls == [True]
+    rows = target.to_table(blob_handling="all_binary").sort_by("id")
+    assert rows["blob"].to_pylist() == [b"keep", b"new", b"insert"]
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -18670,6 +18936,37 @@ def test_branch_deletion_blockers(tmp_path: Path):
         ds.branches.deletion_blockers("main")
 
 
+def test_delete_branch_if_matches(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"id": [1, 2]}), tmp_path, max_rows_per_file=1)
+    old = ds.create_branch("dev")
+    old.insert(pa.table({"id": [3]}))
+    plan = ds.branches.inspect_deletion("dev")
+    assert plan == {
+        "branch_identifier": ds.branches.get("dev")["branch_identifier"],
+        "tags": [],
+        "branches": [],
+    }
+
+    peer = lance.dataset(tmp_path)
+    peer.branches.delete("dev")
+    current = peer.create_branch("dev")
+    current.insert(pa.table({"id": [4]}))
+    assert old.version == current.version
+    with pytest.raises(ValueError, match="dev no longer matches"):
+        ds.branches.delete_if_matches("dev", plan["branch_identifier"])
+    reopened = ds.checkout_version(("dev", None))
+    assert sorted(reopened.to_table()["id"].to_pylist()) == [1, 2, 4]
+
+    fresh = ds.branches.inspect_deletion("dev")
+    peer.tags.create("release", ("dev", 2))
+    with pytest.raises(ValueError, match="release"):
+        ds.branches.delete_if_matches("dev", fresh["branch_identifier"])
+    peer.tags.delete("release")
+    current.insert(pa.table({"id": [5]}))
+    ds.branches.delete_if_matches("dev", fresh["branch_identifier"])
+    assert "dev" not in peer.branches.list()
+
+
 def test_branch_get_reads_only_requested_ref(tmp_path: Path):
     ds = lance.write_dataset(pa.table({"id": [1]}), tmp_path)
     ds.create_branch("feature/dev")
@@ -18822,6 +19119,31 @@ def test_tracked_files(tmp_path):
     assert "manifest" in types
     assert "data file" in types
     assert "deletion file" in types
+
+
+def test_tracked_files_rejects_recreated_branch(tmp_path):
+    table = pa.table({"id": [1, 2]})
+    root = lance.write_dataset(table, tmp_path, max_rows_per_file=1)
+    old = root.create_branch("exp")
+
+    def data_paths(ds):
+        files = ds.tracked_files().read_all().to_pylist()
+        return {f["path"] for f in files if f["type"] == "data file"}
+
+    initial = data_paths(old)
+    root.checkout_version(("exp", None)).insert(table)
+    original = data_paths(old)
+    assert initial < original
+    root.branches.delete("exp")
+    current = root.create_branch("exp")
+    current.insert(table)
+    replacement = data_paths(current)
+    assert replacement - original
+    updates = []
+    reader = old.tracked_files(progress=lambda *args: updates.append(args))
+    with pytest.raises(pa.ArrowInvalid, match="branch exp was deleted and recreated"):
+        reader.read_next_batch()
+    assert updates == []
 
 
 def test_all_files(tmp_path):
@@ -19797,3 +20119,131 @@ def test_index_commit_message(tmp_path: Path):
     assert reopened.read_transaction(reopened.version).transaction_properties == {
         LANCE_COMMIT_MESSAGE_KEY: "Commit index segments"
     }
+
+
+def _read_dataset_in_callback(other):
+    """Read `other` in each way that a Python callback of another call could."""
+    assert other.count_rows() == 10
+    assert other.take([1, 3]).num_rows == 2
+    assert other.to_table().num_rows == 10
+    assert sum(batch.num_rows for batch in other.to_batches()) == 10
+    reader = other.scanner().to_reader()
+    token = lance.CancelToken()
+    token.cancel()
+    with token, pytest.raises(Exception, match="lance query cancelled"):
+        reader.read_all()
+
+    def broken_slices():
+        yield (0, 2)
+        raise ValueError("bad slice")
+
+    with pytest.raises(Exception, match="ValueError: bad slice"):
+        other._ds.take_scan(broken_slices(), ["b"], 1).read_all()
+
+
+def test_index_progress_callback_can_read_dataset(tmp_path):
+    # PyArrow releases the GIL while it reads a Lance stream. Inside a callback, Lance
+    # then used the interpreter without the GIL and crashed the process.
+    ds = lance.write_dataset(pa.table({"a": range(4)}), tmp_path / "ds")
+    other = lance.write_dataset(pa.table({"b": range(10)}), tmp_path / "other")
+    events = []
+
+    def progress(event):
+        _read_dataset_in_callback(other)
+        events.append(event)
+
+    ds.create_scalar_index("a", "BTREE", progress_callback=progress)
+    assert events
+
+
+def _run_with_udf(ds, path, read):
+    def udf(batch):
+        read("udf")
+        return batch.rename_columns(["copy"])
+
+    ds.add_columns(
+        lance.batch_udf(output_schema=pa.schema([("copy", pa.int64())]))(udf)
+    )
+
+
+def _run_with_udf_checkpoint(ds, path, read):
+    udf = lance.batch_udf(
+        output_schema=pa.schema([("copy", pa.int64())]), checkpoint_file=path / "cache"
+    )(lambda batch: batch.rename_columns(["copy"]))
+    for name in ["get_batch", "get_fragment", "insert_batch", "insert_fragment"]:
+        original = getattr(udf.cache, name)
+        setattr(
+            udf.cache, name, lambda *args, n=name, f=original: (read(n), f(*args))[1]
+        )
+    ds.add_columns(udf)
+
+
+def _run_with_write_progress(ds, path, read):
+    class Progress(NoopFragmentWriteProgress):
+        def begin(self, fragment, **kwargs):
+            read("begin")
+
+        def complete(self, fragment, **kwargs):
+            read("complete")
+
+    lance.write_dataset(ds.to_table(), path / "out", progress=Progress())
+
+
+def _run_with_commit_lock(ds, path, read):
+    @contextlib.contextmanager
+    def lock(version):
+        read("lock")
+        yield
+        read("release")
+
+    lance.write_dataset(ds.to_table(), ds.uri, mode="append", commit_lock=lock)
+    # This commit runs on a worker thread of the Lance runtime.
+    lance.dataset(ds.uri, commit_lock=lock).add_columns({"copy": "a"})
+
+
+def _run_with_row_slices(ds, path, read):
+    def slices():
+        read("slices")
+        yield (0, 2)
+
+    assert ds._ds.take_scan(slices(), ["a"], 1).read_all().num_rows == 2
+
+
+def _run_with_scan_stats(ds, path, read):
+    ds.scanner(scan_stats_callback=lambda _: read("stats")).to_table()
+
+
+def _run_with_tracked_files(ds, path, read):
+    ds.tracked_files(progress=lambda *args: read("progress")).read_all()
+
+
+@pytest.mark.parametrize(
+    ("run", "calls"),
+    [
+        (_run_with_udf, {"udf"}),
+        (
+            _run_with_udf_checkpoint,
+            {"get_batch", "get_fragment", "insert_batch", "insert_fragment"},
+        ),
+        (_run_with_write_progress, {"begin", "complete"}),
+        (_run_with_commit_lock, {"lock", "release"}),
+        (_run_with_row_slices, {"slices"}),
+        (_run_with_scan_stats, {"stats"}),
+        (_run_with_tracked_files, {"progress"}),
+    ],
+)
+def test_callback_can_read_dataset(tmp_path, run, calls):
+    # Lance runs these callbacks on a thread that also drives its tasks. A blocking
+    # call inside one used to panic or hang.
+    ds = lance.write_dataset(
+        pa.table({"a": range(4)}), tmp_path / "ds", max_rows_per_file=2
+    )
+    other = lance.write_dataset(pa.table({"b": range(10)}), tmp_path / "other")
+    seen = set()
+
+    def read(call):
+        _read_dataset_in_callback(other)
+        seen.add(call)
+
+    run(ds, tmp_path, read)
+    assert seen == calls
