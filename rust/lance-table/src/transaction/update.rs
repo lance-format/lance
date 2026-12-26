@@ -111,12 +111,21 @@ impl Transaction {
                 continue;
             };
             let mut merged = updated.clone();
-            // Carry forward the committed fragment's overlays, clustering
-            // reference, and generic metadata; prune files dropped by a
-            // concurrent Project while retaining spilled row-lineage carriers.
+            // Carry forward the fragment's current overlays (which
+            // may include ones added by a concurrent commit). An
+            // in-place column rewrite then tombstones the overlaid
+            // fields it rewrote, since the fresh base values
+            // supersede them.
             merged.overlays = current.overlays.clone();
+            // The post-image describes the same fragment, so its
+            // clustering reference and generic metadata are the
+            // current fragment's, whatever the staged copy carried.
             merged.clustering_id = current.clustering_id;
             merged.metadata = current.metadata.clone();
+            // A concurrent Project may have pruned files from the
+            // current fragment after this post-image was staged.
+            // Spilled lineage fields are absent from the schema,
+            // but their carriers must survive just as in Project.
             let spilled = merged.spilled_row_lineage_field_ids();
             merged.files.retain(|file| {
                 file.fields
@@ -136,6 +145,10 @@ impl Transaction {
             // Sort by fragment ID before offset validation so error selection
             // matches scanning parent fragments in ascending ID order.
             replaced.sort_by_key(|fragment| fragment.id);
+            // Defense-in-depth: only stamp fragments that were actually
+            // rewritten (`replaced` contains only surviving `updated_fragments`).
+            // validate_operation enforces this invariant before build_manifest is
+            // called; this guard catches any path that bypasses validation.
             for fragment in &mut replaced {
                 let Some(bitmap) = off_map.get(&fragment.id) else {
                     continue;
@@ -144,6 +157,7 @@ impl Transaction {
                     continue;
                 }
                 let current = touched_parents.get(&fragment.id).copied();
+                // Use committed lineage instead of the staged version stamps.
                 if let Some(committed) = current {
                     fragment.last_updated_at_version_meta =
                         committed.last_updated_at_version_meta.clone();
@@ -176,6 +190,9 @@ impl Transaction {
             }
         }
 
+        // The fragments whose indexed fields were rewritten were
+        // withdrawn from their indices by `prepare_indices`.
+
         let mut next_fragment_id = parent.max_fragment_id.map(|id| id + 1).unwrap_or(0);
         let mut added = Vec::with_capacity(new_fragments.len());
         let mut was_auto_ids = Vec::with_capacity(new_fragments.len());
@@ -183,6 +200,7 @@ impl Transaction {
             let mut fragment = fragment.clone();
             let was_auto_id = fragment.id == 0;
             Self::assign_fragment_id(&mut fragment, &mut next_fragment_id)?;
+            // New fragments were staged against the same pre-Project schema.
             let spilled = fragment.spilled_row_lineage_field_ids();
             fragment.files.retain(|file| {
                 file.fields
@@ -193,8 +211,7 @@ impl Transaction {
             was_auto_ids.push(was_auto_id);
         }
 
-        // Pure update fragments carry row IDs on every row before new row IDs
-        // are assigned to inserted rows.
+        // Pure update fragments only have row ids on every row before new row ids are assigned.
         let pure_updated_frag_ids =
             if config.use_stable_row_ids() && *update_mode == Some(RewriteRows) {
                 Self::collect_pure_rewrite_row_update_frags_ids(&added)?
@@ -212,11 +229,14 @@ impl Transaction {
         }
 
         if !pure_updated_frag_ids.is_empty() {
+            // collect all the original frag ids that contains the updated rows
             let original_fragment_ids: Vec<u64> = removed_fragment_ids
                 .iter()
                 .chain(updated_fragments.iter().map(|f| &f.id))
                 .copied()
                 .collect();
+            // The original fragments that carried an overlay: their moved rows may have a
+            // stale index entry (see `register_pure_rewrite_rows_update_frags_in_indices`).
             let original_overlaid_frags: HashMap<u32, &Fragment> = original_fragment_ids
                 .iter()
                 .filter_map(|id| {
@@ -251,6 +271,8 @@ impl Transaction {
                 || has_live_parent_coverage(index)
         });
 
+        // Checked even without progress: only a compaction's last chunk
+        // records any, and earlier chunks must be refused too.
         if let Some(dir_id) = mem_wal_dir_id {
             check_mem_wal_dir_id(&final_indices, dir_id)?;
         }

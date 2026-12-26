@@ -234,110 +234,23 @@ fn stamp_created_at_from_row_ids(
     fragment: &mut Fragment,
     row_ids: &RowIdSequence,
     new_version: u64,
-    lookup: &CreatedAtLookup<'_>,
-) -> Result<()> {
-    let physical_rows = fragment.physical_rows.unwrap_or(0);
-    let created_at_versions: Vec<u64> = row_ids
-        .iter()
-        .map(|rid| {
-            if lookup.row_id_to_source.contains_key(&rid) {
-                // UPDATE branch: stable row ID resolves to a source row in an
-                // existing fragment.  Copy created_at from the original row so
-                // the row's first-appearance version is preserved across rewrites.
-                resolve_created_at_version(rid, &lookup.row_id_to_source, &lookup.version_cache)
-            } else {
-                // INSERT branch: stable row ID has no source in existing fragments
-                // (e.g. NOT MATCHED arm of MERGE INTO).  The row first appears in
-                // this commit, so created_at equals the new commit version.
-                new_version
-            }
-        })
-        .collect();
-    debug_assert_eq!(created_at_versions.len(), physical_rows);
-
-    let created_at_seq = RowDatasetVersionSequence::from_versions(&created_at_versions);
-    fragment.created_at_version_meta = Some(
-        RowDatasetVersionMeta::from_sequence(&created_at_seq).map_err(|e| {
-            Error::internal(format!(
-                "Failed to create created_at version metadata: {}",
-                e
-            ))
-        })?,
-    );
-    Ok(())
-}
-
-/// Stamp `created_at_version_meta` on rewritten fragments carrying inline row ids,
-/// preserving each existing row's original creation version and leaving
-/// `last_updated_at_version_meta` unset so commit/rebase assigns the commit version.
-pub(super) fn resolve_rewritten_created_at_versions(
-    existing_fragments: &[Fragment],
-    new_fragments: &mut [Fragment],
-    new_version: u64,
-    spilled: &SpilledRowLineage,
-) -> Result<()> {
-    let needed_row_ids = collect_needed_row_ids(new_fragments)?;
-    if needed_row_ids.is_empty() {
-        return Ok(());
-    }
-    let lookup = build_created_at_lookup(existing_fragments, &needed_row_ids, spilled)?;
-
-    for fragment in new_fragments.iter_mut() {
-        if has_writer_placed_lineage(fragment) {
-            continue;
-        }
-        let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
-            continue;
-        };
-        let row_ids = read_row_ids(data)?;
-        if row_ids.is_empty() {
-            continue;
-        }
-        let physical_rows = fragment.physical_rows.ok_or_else(|| {
-            Error::invalid_input(format!(
-                "fragment {} carries {} supplied row ids without recording physical_rows",
-                fragment.id,
-                row_ids.len()
-            ))
-        })?;
-        if row_ids.len() != physical_rows as u64 {
-            return Err(Error::invalid_input(format!(
-                "fragment {} mixes {} supplied row ids with {} physical rows; rewritten \
-                 fragments must either supply all row ids or omit them",
-                fragment.id,
-                row_ids.len(),
-                physical_rows
-            )));
-        }
-        stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &lookup)?;
-    }
-    Ok(())
-}
-
-/// For each new fragment produced by an update, set `created_at_version_meta`
-/// (preserved from the original rows) and `last_updated_at_version_meta`.
-///
-/// A fragment with writer-placed lineage (see [`has_writer_placed_lineage`])
-/// keeps its created-at versions and only has its last-updated-at versions
-/// stamped.
-///
-/// `spilled` supplies the row ids and created-at versions of existing
-/// fragments that keep them outside the manifest; see
-/// [`SpilledRowLineage`].
-fn stamp_created_at_from_versions(
-    fragment: &mut Fragment,
-    row_ids: &RowIdSequence,
-    new_version: u64,
     created_at_by_row_id: &HashMap<u64, u64>,
 ) -> Result<()> {
     let physical_rows = fragment.physical_rows.unwrap_or(0);
     let created_at_versions: Vec<u64> = row_ids
         .iter()
         .map(|rid| {
-            created_at_by_row_id
-                .get(&rid)
-                .copied()
-                .unwrap_or(new_version)
+            if let Some(&created_at) = created_at_by_row_id.get(&rid) {
+                // UPDATE branch: stable row ID resolves to a source row in an
+                // existing fragment.  Copy created_at from the original row so
+                // the row's first-appearance version is preserved across rewrites.
+                created_at
+            } else {
+                // INSERT branch: stable row ID has no source in existing fragments
+                // (e.g. NOT MATCHED arm of MERGE INTO).  The row first appears in
+                // this commit, so created_at equals the new commit version.
+                new_version
+            }
         })
         .collect();
     debug_assert_eq!(created_at_versions.len(), physical_rows);
@@ -377,11 +290,64 @@ pub(super) fn resolve_created_at_versions_from_fragments(
         .collect())
 }
 
+/// Stamp `created_at_version_meta` on rewritten fragments carrying inline row ids,
+/// preserving each existing row's original creation version and leaving
+/// `last_updated_at_version_meta` unset so commit/rebase assigns the commit version.
+pub(super) fn resolve_rewritten_created_at_versions(
+    existing_fragments: &[Fragment],
+    new_fragments: &mut [Fragment],
+    new_version: u64,
+    spilled: &SpilledRowLineage,
+) -> Result<()> {
+    let needed_row_ids = collect_needed_row_ids(new_fragments)?;
+    if needed_row_ids.is_empty() {
+        return Ok(());
+    }
+    let created_at_by_row_id =
+        resolve_created_at_versions_from_fragments(existing_fragments, &needed_row_ids, spilled)?;
+
+    for fragment in new_fragments.iter_mut() {
+        if has_writer_placed_lineage(fragment) {
+            continue;
+        }
+        let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
+            continue;
+        };
+        let row_ids = read_row_ids(data)?;
+        if row_ids.is_empty() {
+            continue;
+        }
+        let physical_rows = fragment.physical_rows.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "fragment {} carries {} supplied row ids without recording physical_rows",
+                fragment.id,
+                row_ids.len()
+            ))
+        })?;
+        if row_ids.len() != physical_rows as u64 {
+            return Err(Error::invalid_input(format!(
+                "fragment {} mixes {} supplied row ids with {} physical rows; rewritten \
+                 fragments must either supply all row ids or omit them",
+                fragment.id,
+                row_ids.len(),
+                physical_rows
+            )));
+        }
+        stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &created_at_by_row_id)?;
+    }
+    Ok(())
+}
+
 /// For each new fragment produced by an update, set `created_at_version_meta`
 /// (preserved from the original rows) and `last_updated_at_version_meta`.
 ///
-/// `resolve_created_at` is invoked ONLY when at least one new fragment carries
-/// inline row IDs without writer-placed lineage (`has_writer_placed_lineage`).
+/// A fragment with writer-placed lineage (see [`has_writer_placed_lineage`])
+/// keeps its created-at versions and only has its last-updated-at versions
+/// stamped.
+///
+/// `resolve_created_at` supplies the original created-at versions for carried
+/// inline row ids (including any backed by [`SpilledRowLineage`]) and is
+/// invoked only when at least one new fragment needs resolution.
 pub(super) fn resolve_update_version_metadata_with(
     new_fragments: &mut [Fragment],
     new_version: u64,
@@ -457,7 +423,7 @@ pub(super) fn resolve_update_version_metadata_with(
         };
 
         if let Some(row_ids) = row_ids {
-            stamp_created_at_from_versions(fragment, &row_ids, new_version, &created_at_by_row_id)?;
+            stamp_created_at_from_row_ids(fragment, &row_ids, new_version, &created_at_by_row_id)?;
             fragment.last_updated_at_version_meta = build_version_meta(fragment, new_version);
         } else {
             let version_meta = build_version_meta(fragment, new_version);
