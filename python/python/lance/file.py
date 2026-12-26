@@ -634,6 +634,7 @@ class LanceFileWriter:
                 **kwargs,
             )
         self.closed = False
+        self._aborted = False
         self.size_bytes: Optional[int] = None
         # A writer opened without a schema takes it from the first batch.
         self._schema_known = schema is not None
@@ -647,6 +648,10 @@ class LanceFileWriter:
         batch: Union[pa.RecordBatch, pa.Table]
             The data to write to the file
         """
+        # Also checked for a table without batches. Do not keep the native writer
+        # in a local variable: the traceback of a failed write would hold it, and
+        # `_abort` could not drop it.
+        self._native_writer()
         if isinstance(batch, pa.Table):
             batches = batch.to_batches()
             if not batches and not self._schema_known:
@@ -670,14 +675,16 @@ class LanceFileWriter:
         is reported by the writer itself, so it is available for object stores
         without issuing a separate metadata request.
         """
-        if self.closed:
+        if self.closed or self._writer is None:
             return
+        # Set this first: another thread can run while the native writer finishes.
         self.closed = True
         try:
-            summary = self._native_writer().finish()
+            summary = self._writer.finish()
         except BaseException:
             self._abort()
             raise
+        self._writer = None
         self.size_bytes = summary.size_bytes
         return summary.num_rows
 
@@ -724,12 +731,15 @@ class LanceFileWriter:
 
     def _abort(self) -> None:
         self.closed = True
+        self._aborted = True
         # Dropping the native writer aborts the write.
         self._writer = None
 
     def _native_writer(self) -> _LanceFileWriter:
-        if self._writer is None:
+        if self._aborted:
             raise ValueError("Cannot use a LanceFileWriter after its write was aborted")
+        if self.closed or self._writer is None:
+            raise ValueError("Cannot use a LanceFileWriter after it was closed")
         return self._writer
 
 
