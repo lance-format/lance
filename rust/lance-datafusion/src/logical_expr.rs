@@ -180,13 +180,13 @@ fn is_constant_expr(expr: &Expr, allow_casts: bool) -> bool {
 }
 
 /// Folds a constant expression to a literal, or returns `None` when it does not fold.
-pub(crate) fn simplify_constant(expr: Expr) -> Option<ScalarValue> {
+fn simplify_constant(expr: Expr) -> Option<ScalarValue> {
     let schema = Arc::new(DFSchema::empty());
     let context = SimplifyContext::builder().with_schema(schema.clone());
     let simplifier = ExprSimplifier::new(context.build());
     let folded = simplifier
         .coerce(expr, &schema)
-        .and_then(fold_decimal_casts)
+        .and_then(|expr| fold_decimal_casts(expr, &schema, &|part| simplifier.simplify(part)))
         .and_then(|expr| simplifier.simplify(expr))
         .ok()?;
     match folded {

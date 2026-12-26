@@ -23,7 +23,7 @@ use datafusion::scalar::ScalarValue;
 use lance_core::Result;
 
 use crate::expr::safe_coerce_scalar;
-use crate::logical_expr::{ColumnTypes, coerce_expr, resolve_column_type, simplify_constant};
+use crate::logical_expr::{ColumnTypes, coerce_expr, resolve_column_type};
 use crate::planner::{Planner, parse_decimal};
 
 /// Inclusive lower and exclusive upper bounds, exactly representable as f64.
@@ -86,19 +86,30 @@ fn double_as_decimal(double: f64, data_type: &DataType) -> Option<ScalarValue> {
     ScalarValue::Utf8(Some(text)).cast_to(data_type).ok()
 }
 
-/// The double that a constant expression such as `round(8.05, 2)` gives.
-fn constant_double(expr: &Expr) -> Option<ScalarValue> {
-    if expr.any_column_refs() || expr.is_volatile() {
-        return None;
-    }
-    simplify_constant(expr.clone()).filter(|value| value.data_type() == DataType::Float64)
-}
-
 /// Folds the casts of constants to a decimal with `cast_literal`. Coercion adds
-/// one to the default in `coalesce(price, 8.05)`.
-pub fn fold_decimal_casts(expr: Expr) -> DFResult<Expr> {
+/// one to the default in `coalesce(price, 8.05)`. `simplify` evaluates a constant
+/// that is not a literal yet, such as `round(8.05, 2)`.
+///
+/// Works from the inside out, so that the input of each cast is evaluated once.
+pub fn fold_decimal_casts(
+    expr: Expr,
+    schema: &DFSchema,
+    simplify: &impl Fn(Expr) -> DFResult<Expr>,
+) -> DFResult<Expr> {
+    let constant_double = |expr: &Expr| {
+        if expr.any_column_refs()
+            || expr.is_volatile()
+            || expr.get_type(schema).ok()? != DataType::Float64
+        {
+            return None;
+        }
+        match simplify(expr.clone()).ok()? {
+            Expr::Literal(value, _) => Some(value),
+            _ => None,
+        }
+    };
     Ok(expr
-        .transform_down(|expr| {
+        .transform_up(|expr| {
             let (input, data_type) = match &expr {
                 Expr::Cast(cast) => (&cast.expr, cast.field.data_type()),
                 Expr::TryCast(cast) => (&cast.expr, cast.field.data_type()),
@@ -819,9 +830,11 @@ mod tests {
         Float32Array, Int64Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
     };
     use arrow_cast::display::array_value_to_string;
+    use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
     use datafusion::prelude::col;
     use datafusion_common::tree_node::TreeNodeRecursion;
     use rstest::rstest;
+    use std::cell::Cell;
     use std::sync::Arc;
 
     #[rstest]
@@ -1279,6 +1292,26 @@ mod tests {
         let result = result.evaluate(&batch).unwrap().into_array(2).unwrap();
         let matches = result.as_boolean().iter().map(|value| value == Some(true));
         assert_eq!(matches.collect::<Vec<_>>(), expected, "{sql}");
+    }
+
+    #[test]
+    fn nested_decimal_casts_evaluate_each_constant_once() {
+        let mut sql = "8.05".to_string();
+        for _ in 0..5 {
+            sql = format!("CAST(abs(CAST({sql} AS DOUBLE)) AS DECIMAL(30, 15))");
+        }
+        let planner = Planner::new(Arc::new(arrow_schema::Schema::empty()));
+        let expr = planner.parse_expr(&sql).unwrap();
+        let schema = DFSchema::empty();
+        let simplifier = ExprSimplifier::new(SimplifyContext::default());
+        let evaluated = Cell::new(0);
+        let simplify = |part| {
+            evaluated.set(evaluated.get() + 1);
+            simplifier.simplify(part)
+        };
+        let folded = fold_decimal_casts(expr, &schema, &simplify).unwrap();
+        assert!(matches!(folded, Expr::Literal(..)), "{folded}");
+        assert_eq!(evaluated.get(), 5);
     }
 
     /// A filter compares with the value that a projection of the same cast

@@ -1648,7 +1648,7 @@ impl Planner {
 
         // After coercion, which casts the default in `coalesce(price, 8.05)`, and
         // before `simplify`, which folds the cast.
-        let expr = fold_decimal_casts(expr)?;
+        let expr = fold_decimal_casts(expr, &df_schema, &|part| simplifier.simplify(part))?;
 
         // After coercion, which is what casts a `Float32` column compared with a
         // `Float64` literal, and before the float comparison rewrite, which would
