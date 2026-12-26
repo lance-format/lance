@@ -46,6 +46,7 @@ from ..lance import (
 from ..query import FullTextQuery, MinHashQuery, TotalHits
 from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
+from .expression import balance_and_or
 
 if TYPE_CHECKING:
     import uuid
@@ -696,6 +697,7 @@ def _serialize_expression(
 ) -> bytes:
     from pyarrow.substrait import serialize_expressions
 
+    expression = balance_and_or(expression)
     # Keep each field's position so Substrait references still resolve against
     # the stored schema when PyArrow cannot serialize an unrelated field's type.
     scalar_schema = pa.schema(

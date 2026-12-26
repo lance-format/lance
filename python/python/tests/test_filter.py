@@ -7,6 +7,7 @@
 import random
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import reduce
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,8 @@ import pandas.testing as tm
 import pyarrow as pa
 import pyarrow.compute as pc
 import pytest
+from lance._dataset.expression import balance_and_or
+from lance._dataset.scanner import _serialize_expression
 from lance.vector import vec_to_table
 
 # PyArrow 16 and later write unsigned integers, large_string, large_binary,
@@ -1421,3 +1424,69 @@ def test_row_offset_filter_applies_limit_after_filter(
     ds = lance.write_dataset(pa.table({"x": [10, 20, 30, 40, 50]}), tmp_path)
     result = ds.to_table(filter=predicate, limit=limit, offset=offset)
     assert result["x"].to_pylist() == expected
+
+
+def _long_filter_dataset(path):
+    rows = [{"a": i, "b": i % 3 == 0, "s": {"x": i}} for i in range(60)]
+    rows += [{"a": None, "b": None, "s": None}, {"a": 1, "b": None, "s": {"x": None}}]
+    return lance.write_dataset(pa.Table.from_pylist(rows), path)
+
+
+@pytest.mark.parametrize("length", [18, 200])
+@pytest.mark.parametrize(
+    ("combine", "compare"),
+    [
+        pytest.param(lambda x, y: x | y, "__eq__", id="or"),
+        pytest.param(lambda x, y: y | x, "__eq__", id="or_right"),
+        pytest.param(lambda x, y: x & y, "__ne__", id="and"),
+    ],
+)
+def test_long_and_or_filter(tmp_path, combine, compare, length):
+    """PyArrow writes twice as many bytes for every level of nested calls."""
+    ds = _long_filter_dataset(tmp_path)
+    column = pc.field("a")
+    # Pad the filter with values that no row has.
+    values = [*range(0, 30, 2), *range(1000, 1000 + length - 15)]
+    expr = reduce(combine, [getattr(column, compare)(value) for value in values])
+    assert len(_serialize_expression(expr, ds.schema)) < 10_000_000
+
+    expected = ds.to_table().filter(expr)
+    assert ds.to_table(filter=expr) == expected
+    ds.delete(expr)
+    assert ds.count_rows() == 62 - expected.num_rows
+
+
+def test_long_filter_with_mixed_operators(tmp_path):
+    ds = _long_filter_dataset(tmp_path)
+    a, b, x = pc.field("a"), pc.field("b"), pc.field("s", "x")
+    pairs = reduce(lambda p, q: p | q, [(a == i) & (x < i + i % 2) for i in range(30)])
+    differs = reduce(lambda p, q: p & q, [x != i for i in range(0, 60, 7)])
+    for expr in [
+        pairs,
+        pairs & b,
+        ~pairs,
+        differs | ~b,
+        (pairs | a.isin([50, 51])) & differs & b.is_valid(),
+        pairs | pa.scalar(None, pa.bool_()),
+    ]:
+        assert ds.to_table(filter=expr) == ds.to_table().filter(expr), expr
+
+
+def test_balance_and_or_keeps_other_filters():
+    a = pc.field("a")
+    chain = [a == i for i in range(8)]
+    for expr in [
+        a.is_null(),
+        reduce(lambda x, y: x | y, chain),
+        # Such a filter cannot be pickled.
+        reduce(lambda x, y: x | y, [pc.field(0) == i for i in range(12)]),
+        # The `|` operator gives neither of these calls.
+        pc.Expression._call("or_kleene", chain + chain),
+        pc.Expression._call("or_kleene", chain[:2], pc.NullOptions())
+        & reduce(lambda x, y: x | y, chain + chain),
+        pc.Expression._call("and_kleene", []),
+    ]:
+        assert balance_and_or(expr) is expr
+    long_chain = reduce(lambda x, y: x | y, [*chain, a == 8])
+    assert str(balance_and_or(long_chain)).count("(") == str(long_chain).count("(")
+    assert not balance_and_or(long_chain).equals(long_chain)
