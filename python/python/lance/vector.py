@@ -405,7 +405,12 @@ def compute_pq_codes(
         dataset,
         batch_size=batch_size,
         with_row_id=False,
-        columns=["row_id", "partition"] + field_names,
+        columns={
+            "row_id": "row_id",
+            # PyTorch before 2.3 has no uint32.
+            "partition": "CAST(partition AS BIGINT)",
+            **{name: name for name in field_names},
+        },
         # Every row needs a code, even when torch.distributed is initialized.
         auto_detect_rank=False,
     )
