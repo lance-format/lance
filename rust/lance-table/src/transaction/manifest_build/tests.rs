@@ -7,7 +7,10 @@ mod rewrite;
 mod update;
 
 use super::*;
-use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS};
+use crate::feature_flags::{
+    FLAG_OBJECT_METADATA, FLAG_ROW_ADDR_INDICES, FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES,
+    FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS,
+};
 use crate::format::overlay::{OverlayCoverage, TOMBSTONE_FIELD_ID};
 use crate::format::pb;
 use crate::format::{
@@ -1679,6 +1682,14 @@ fn test_assign_fragment_id_deletion_path() {
 #[case::label_list("LabelListIndexDetails", 2, true, true)]
 #[case::legacy_label_list("LabelListIndexDetails", 1, true, false)]
 #[case::row_id_index("InvertedIndexDetails", 0, true, false)]
+#[case::legacy_inverted("InvertedIndexDetails", 3, true, false)]
+#[case::inverted("InvertedIndexDetails", 4, true, true)]
+#[case::newer_inverted("InvertedIndexDetails", 5, true, true)]
+#[case::inverted_without_stable_ids("InvertedIndexDetails", 4, false, false)]
+#[case::legacy_vector("VectorIndexDetails", 3, true, false)]
+#[case::vector("VectorIndexDetails", 4, true, true)]
+#[case::newer_vector("VectorIndexDetails", 5, true, true)]
+#[case::vector_without_stable_ids("VectorIndexDetails", 4, false, false)]
 fn row_addr_index_writer_fence_follows_final_indices(
     #[case] details_type: &str,
     #[case] index_version: i32,
@@ -1716,18 +1727,28 @@ fn row_addr_index_writer_fence_follows_final_indices(
         },
         None,
     );
-    let (manifest, indices) = transaction
+    let (mut manifest, indices) = transaction
         .build_manifest(Some(&manifest), vec![], "txn", &default_build_config())
         .unwrap();
-    let flag = crate::feature_flags::FLAG_ROW_ADDR_INDICES;
+    let flag = FLAG_ROW_ADDR_INDICES;
+    let new_flag = FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES;
+    let needs_new_fence =
+        needs_fence && matches!(details_type, "InvertedIndexDetails" | "VectorIndexDetails");
     assert_eq!(manifest.reader_feature_flags & flag, 0);
     assert_eq!(manifest.writer_feature_flags & flag != 0, needs_fence);
+    assert_eq!(manifest.reader_feature_flags & new_flag, 0);
+    assert_eq!(
+        manifest.writer_feature_flags & new_flag != 0,
+        needs_new_fence
+    );
     assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
     assert_eq!(
         manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
         has_object_metadata
     );
 
+    // A commit over a snapshot from before this fence must derive it too.
+    manifest.writer_feature_flags &= !new_flag;
     let transaction = Transaction::new(
         manifest.version,
         Operation::Append { fragments: vec![] },
@@ -1739,6 +1760,11 @@ fn row_addr_index_writer_fence_follows_final_indices(
     // The final manifest write applies flags a second time.
     apply_feature_flags(&mut manifest, stable_row_ids, false).unwrap();
     assert_eq!(manifest.writer_feature_flags & flag != 0, needs_fence);
+    assert_eq!(manifest.reader_feature_flags & new_flag, 0);
+    assert_eq!(
+        manifest.writer_feature_flags & new_flag != 0,
+        needs_new_fence
+    );
     assert_eq!(manifest.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
     assert_eq!(
         manifest.writer_feature_flags & FLAG_OBJECT_METADATA != 0,
@@ -1758,6 +1784,7 @@ fn row_addr_index_writer_fence_follows_final_indices(
         .unwrap();
     assert!(indices.is_empty());
     assert_eq!(manifest.writer_feature_flags & flag, 0);
+    assert_eq!(manifest.writer_feature_flags & new_flag, 0);
     assert_eq!(manifest.writer_feature_flags & FLAG_OBJECT_METADATA, 0);
 }
 

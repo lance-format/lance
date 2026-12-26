@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
-use crate::format::{IndexMetadata, Manifest};
+use crate::format::{IndexDetailsType, IndexMetadata, Manifest};
 use lance_core::{
     Error, Result,
     datatypes::{Schema, first_decimal32_or_decimal64_field},
@@ -201,8 +201,14 @@ pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
 pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The manifest has a persistent table UUID. Older writers would discard it.
 pub const FLAG_TABLE_UUID: u64 = 1 << 26;
+/// A stable-row-ID table retains an inverted or vector index in the physical
+/// row-address domain (version 4 or later). Writers such as Lance 15.0.0 know
+/// [`FLAG_ROW_ADDR_INDICES`] but still treat these index types as stable row IDs
+/// at any version, corrupting coverage during updates and compaction.
+/// Writer-only, set alongside that flag, and cleared when no such segment remains.
+pub const FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES: u64 = 1 << 27;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 27;
+pub const FLAG_UNKNOWN: u64 = 1 << 28;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -240,6 +246,9 @@ const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
+// Lance 15.0.0 rejects bit 23 and above; never reuse a bit it understands.
+const _: () = assert!(FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES >= 1 << 23);
+const _: () = assert!(FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -616,7 +625,8 @@ pub fn apply_feature_flags(
     // write_manifest_file preserves the flags already derived from the index list.
     let covering_flags =
         (manifest.reader_feature_flags | manifest.writer_feature_flags) & COVERING_FLAGS;
-    let row_addr_indices = manifest.writer_feature_flags & FLAG_ROW_ADDR_INDICES;
+    let row_addr_indices = manifest.writer_feature_flags
+        & (FLAG_ROW_ADDR_INDICES | FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES);
     // Same carry for the index section's clustering references and generic
     // metadata, which `build_manifest` derives from the index list.
     let object_metadata = manifest.writer_feature_flags & FLAG_OBJECT_METADATA;
@@ -797,9 +807,23 @@ pub fn apply_local_fragment_alias_flag(manifest: &mut Manifest, indices: &[Index
 /// # }
 /// ```
 pub fn apply_row_addr_index_feature_flag(manifest: &mut Manifest, indices: &[IndexMetadata]) {
-    manifest.writer_feature_flags &= !FLAG_ROW_ADDR_INDICES;
-    if manifest.uses_stable_row_ids() && indices.iter().any(IndexMetadata::results_are_row_addrs) {
+    manifest.writer_feature_flags &=
+        !(FLAG_ROW_ADDR_INDICES | FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES);
+    if !manifest.uses_stable_row_ids() {
+        return;
+    }
+    for index in indices.iter().filter(|index| index.results_are_row_addrs()) {
         manifest.writer_feature_flags |= FLAG_ROW_ADDR_INDICES;
+        if index
+            .index_details
+            .as_ref()
+            .and_then(|details| IndexDetailsType::from_url(&details.type_url))
+            .is_some_and(|kind| {
+                matches!(kind, IndexDetailsType::Inverted | IndexDetailsType::Vector)
+            })
+        {
+            manifest.writer_feature_flags |= FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES;
+        }
     }
 }
 
@@ -1581,7 +1605,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1649,14 +1673,20 @@ mod tests {
     #[test]
     fn test_row_addr_index_writer_fence_is_supported() {
         assert_eq!(FLAG_ROW_ADDR_INDICES, 1 << 18);
-        assert!(can_write_dataset(FLAG_ROW_ADDR_INDICES));
+        assert_eq!(FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES, 1 << 27);
+        let flags = FLAG_ROW_ADDR_INDICES | FLAG_ROW_ADDR_INVERTED_VECTOR_INDICES;
+        assert!(can_write_dataset(flags));
         let mut manifest = empty_manifest();
-        manifest.writer_feature_flags = FLAG_ROW_ADDR_INDICES;
+        manifest.writer_feature_flags = flags;
         ensure_can_read_manifest(&manifest).unwrap();
         ensure_can_write_manifest(&manifest).unwrap();
         apply_feature_flags(&mut manifest, false, false).unwrap();
-        assert_eq!(manifest.reader_feature_flags & FLAG_ROW_ADDR_INDICES, 0);
-        assert_ne!(manifest.writer_feature_flags & FLAG_ROW_ADDR_INDICES, 0);
+        assert_eq!(manifest.reader_feature_flags & flags, 0);
+        assert_eq!(manifest.writer_feature_flags & flags, flags);
+        // The shipped v15.0.0 writer accepts bit 18 but rejects bit 23 and up.
+        let v15_unknown_flags = !((1 << 23) - 1);
+        assert_eq!(FLAG_ROW_ADDR_INDICES & v15_unknown_flags, 0);
+        assert_ne!(manifest.writer_feature_flags & v15_unknown_flags, 0);
     }
 
     #[test]
@@ -1815,7 +1845,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2722,7 +2752,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 27);
+        assert_eq!(FLAG_UNKNOWN, 1 << 28);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }
