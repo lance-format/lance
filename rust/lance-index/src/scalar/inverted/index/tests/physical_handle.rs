@@ -1487,8 +1487,22 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
             )
             .await
     );
+    async fn wait_v2_meta_retired(cache: &LanceCache, inv: &InvertedIndex) {
+        for _ in 0..50 {
+            let _ = cache.size_bytes().await;
+            if inv.partitions[0]
+                .inverted_list
+                .loaded_v2_metadata()
+                .is_none()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     // Drain Moka's pending read/write logs so the replaced entry is retired.
-    let _ = cache.size_bytes().await;
+    wait_v2_meta_retired(&cache, inv_a).await;
     // Old Arc was replaced and dropped, so `inv_a`'s weak metadata pointer is dead
     // even though every cache key (metadata, boundaries, posting groups) is in RAM.
     assert!(
@@ -1540,6 +1554,7 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
         .inverted_list
         .loaded_v2_metadata()
         .expect("second isolated handle loaded replacement v2 metadata");
+    isolated_meta_cache.clear().await;
     drop((
         rebound_v2_meta,
         replacement_v2_meta,
@@ -1554,7 +1569,7 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
             )
             .await
     );
-    let _ = cache.size_bytes().await;
+    wait_v2_meta_retired(&cache, inv_a).await;
     assert!(
         inv_a.partitions[0]
             .inverted_list
