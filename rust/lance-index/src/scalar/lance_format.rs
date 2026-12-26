@@ -131,6 +131,9 @@ pub struct LanceIndexStore {
     /// Exact `(size_bytes, file_metadata_size_bytes)` recorded for files written, copied,
     /// or renamed through this store (shared across priority/buffer-size clones for the same dir).
     written_metadata_sizes: WrittenMetadataSizes,
+    /// Observed Lance file format versions for files opened through this store
+    /// (shared across priority/buffer-size clones for the same dir).
+    opened_file_versions: Arc<Mutex<HashMap<String, ConcreteFileVersion>>>,
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
@@ -257,6 +260,53 @@ fn storage_uses_local_writer(dest: &Storage) -> bool {
         && !dest.is_direct_io()
         && !dest.prefers_lite_scheduler()
         && dest.scheme() != "file-object-store"
+}
+
+/// Returns the observed Lance [`ConcreteFileVersion`] for an index file
+/// previously opened through `store`, when `store` is a [`LanceIndexStore`].
+pub(crate) fn opened_index_file_version(
+    store: &dyn IndexStore,
+    name: &str,
+) -> Option<ConcreteFileVersion> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .opened_file_versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .copied()
+}
+
+/// Returns `true` when rewriting `src_name` from `src_store` into `dest_store`
+/// crosses Lance physical file format versions (for example `V2_2`
+/// constant-encoded columns rewritten into `V2_0`), where compressed source
+/// bytes no longer upper-bound the destination file size.
+pub(crate) fn index_file_rewrite_may_expand_encoding(
+    src_store: &dyn IndexStore,
+    src_name: &str,
+    src_reader: Option<&dyn IndexReader>,
+    dest_store: &dyn IndexStore,
+) -> bool {
+    let Some(dest_version) = dest_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .map(|s| s.format_version)
+    else {
+        return false;
+    };
+    match opened_index_file_version(src_store, src_name) {
+        Some(src_version) => src_version != dest_version,
+        None => {
+            // Custom wrapper stores cannot be downcast to `LanceIndexStore`.
+            // On `CurrentIndexReader`, `guarantees_byte_splitting()` is `true`
+            // for V2.0 (and V1) and `false` for V2.1+ readers without an
+            // explicit `read_batch_size_bytes` cap, so `!guarantees_byte_splitting()`
+            // targeting a V2.0 destination crosses physical format versions.
+            dest_version == ConcreteFileVersion::V2_0
+                && src_reader.is_some_and(|r| !r.guarantees_byte_splitting())
+        }
+    }
 }
 
 /// Returns `true` when writing an index file to `dest_store` uses
@@ -638,6 +688,7 @@ impl LanceIndexStore {
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             written_metadata_sizes: Arc::default(),
+            opened_file_versions: Arc::default(),
             format_version,
             io_priority: 0,
             has_custom_io_budget: false,
@@ -705,6 +756,7 @@ impl LanceIndexStore {
             file_metadata_sizes: Arc::default(),
             admitted_file_roster: None,
             written_metadata_sizes: Arc::default(),
+            opened_file_versions: Arc::default(),
             ..self.clone()
         }
     }
@@ -2102,6 +2154,13 @@ impl LanceIndexStore {
         )))
     }
 
+    fn record_opened_file_version(&self, name: &str, version: ConcreteFileVersion) {
+        self.opened_file_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string(), version);
+    }
+
     /// Speculatively open a current-format index file's metadata on an isolated
     /// single-slot `ScanScheduler` bounded by `prefetch_permits_for(&self.storage)`,
     /// so speculative I/O consumes zero slots of `self.scheduler` and holds at most
@@ -2120,6 +2179,7 @@ impl LanceIndexStore {
 
         // Fast path: metadata already cached -> zero I/O, no extra scheduler.
         if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+            self.record_opened_file_version(name, metadata.version());
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
                 .scheduler
@@ -2182,6 +2242,7 @@ impl LanceIndexStore {
             OpenedFileReader::V1 { .. } => Ok(None),
             OpenedFileReader::Current(reader) => {
                 let metadata = reader.metadata().clone();
+                self.record_opened_file_version(name, metadata.version());
                 self.metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
@@ -2249,6 +2310,7 @@ impl LanceIndexStore {
         if self.payload_read_budget.is_none()
             && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
         {
+            self.record_opened_file_version(name, metadata.version());
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler
             } else {
@@ -2287,6 +2349,7 @@ impl LanceIndexStore {
                         "legacy index files cannot use admitted payload reads",
                     ));
                 }
+                self.record_opened_file_version(name, ConcreteFileVersion::V1);
                 // Legacy files are not cached; they are opened through the v1
                 // reader which has its own (manifest-based) metadata handling.
                 let reader = V1FileReader::try_new_self_described(
@@ -2298,6 +2361,7 @@ impl LanceIndexStore {
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
+                self.record_opened_file_version(name, reader.metadata().version());
                 if self.payload_read_budget.is_some() {
                     return Ok(OpenedIndexFile::Current(Arc::new(
                         CurrentIndexReader::from_reader(reader, &self.storage),
@@ -2381,6 +2445,10 @@ impl IndexStore for LanceIndexStore {
                 ..Default::default()
             },
         )?;
+        self.opened_file_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
         Ok(Box::new(LanceIndexWriter {
             path: name.to_string(),
             inner: writer,
@@ -2493,6 +2561,26 @@ impl IndexStore for LanceIndexStore {
                         copied_hint.map(|meta_size| (actual_size, meta_size)),
                     );
                 }
+                let copied_version = self
+                    .opened_file_versions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(name)
+                    .copied();
+                {
+                    let mut dest_versions = dest_store
+                        .opened_file_versions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match copied_version {
+                        Some(version) => {
+                            dest_versions.insert(new_name.to_string(), version);
+                        }
+                        None => {
+                            dest_versions.remove(new_name);
+                        }
+                    }
+                }
                 Ok(IndexFile {
                     path: new_name.to_string(),
                     size_bytes: actual_size,
@@ -2537,6 +2625,17 @@ impl IndexStore for LanceIndexStore {
                 renamed_hint.map(|meta_size| (actual_size, meta_size)),
             );
         }
+        {
+            let mut versions = self
+                .opened_file_versions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(version) = versions.remove(name) {
+                versions.insert(new_name.to_string(), version);
+            } else if name != new_name {
+                versions.remove(new_name);
+            }
+        }
         Ok(IndexFile {
             path: new_name.to_string(),
             size_bytes: actual_size,
@@ -2550,6 +2649,10 @@ impl IndexStore for LanceIndexStore {
             .lock()
             .expect("written_metadata_sizes lock poisoned")
             .insert(name.to_string(), None);
+        self.opened_file_versions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(name);
         Ok(())
     }
 

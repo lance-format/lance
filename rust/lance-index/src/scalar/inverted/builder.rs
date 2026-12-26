@@ -14,8 +14,9 @@ use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use crate::scalar::lance_format::{
     FtsDocumentColumns, LanceIndexStore, index_file_copy_memory_bound_bytes,
-    index_file_copy_uses_native_local_copy, index_file_write_unknown_covering_upload_bound_bytes,
-    index_file_write_upload_bound_bytes, index_file_write_uses_local_writer,
+    index_file_copy_uses_native_local_copy, index_file_rewrite_may_expand_encoding,
+    index_file_write_unknown_covering_upload_bound_bytes, index_file_write_upload_bound_bytes,
+    index_file_write_uses_local_writer, opened_index_file_version,
 };
 use crate::scalar::{CreatedIndex, IndexFile, IndexReader, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
@@ -1643,11 +1644,34 @@ impl InvertedIndexBuilder {
                 } else {
                     (segment_format, segment_block_size)
                 };
-                // Re-encoding positions across format versions (e.g. V2.2
-                // constant-stride positions into V2.0) can expand the
-                // destination posting file beyond the compressed source size.
-                let posting_format_may_expand =
-                    part_with_position && src_format_version != Some(part_format_version);
+                // Re-encoding postings across FTS format versions or Lance
+                // physical file format versions (e.g. V2.2 constant-encoded
+                // columns rewritten into V2.0) can expand destination files
+                // beyond their compressed source sizes.
+                let posting_file_may_expand = index_file_rewrite_may_expand_encoding(
+                    src_store.as_ref(),
+                    &posting_src,
+                    Some(posting_reader_raw.as_ref()),
+                    write_store,
+                );
+                let posting_format_may_expand = (part_with_position
+                    && src_format_version != Some(part_format_version))
+                    || posting_file_may_expand;
+                let doc_format_may_expand = index_file_rewrite_may_expand_encoding(
+                    src_store.as_ref(),
+                    &doc_src,
+                    Some(doc_reader.as_ref()),
+                    write_store,
+                );
+                let token_format_may_expand = |token_reader: Option<&dyn IndexReader>| {
+                    index_file_rewrite_may_expand_encoding(
+                        src_store.as_ref(),
+                        &token_src,
+                        token_reader,
+                        write_store,
+                    ) || (opened_index_file_version(src_store.as_ref(), &token_src).is_none()
+                        && posting_file_may_expand)
+                };
 
                 let can_stream = can_copy
                     && is_modern_posting
@@ -1835,13 +1859,17 @@ impl InvertedIndexBuilder {
                     );
                     let t_up = index_file_write_upload_bound_bytes(
                         write_store,
-                        t_sz.or_else(|| {
-                            existing_token_set
-                                .as_ref()
-                                .map(|_| tokens_file_bytes as u64)
-                        }),
+                        (!token_format_may_expand(preopened_token_reader.as_deref()))
+                            .then_some(t_sz.or_else(|| {
+                                existing_token_set
+                                    .as_ref()
+                                    .map(|_| tokens_file_bytes as u64)
+                            }))
+                            .flatten(),
                     );
-                    let d_up = if let Some(sz) = d_sz {
+                    let d_up = if doc_format_may_expand {
+                        index_file_write_upload_bound_bytes(write_store, None)
+                    } else if let Some(sz) = d_sz {
                         index_file_write_upload_bound_bytes(write_store, Some(sz))
                     } else if covered.is_empty() {
                         index_file_write_upload_bound_bytes(
@@ -2177,6 +2205,7 @@ impl InvertedIndexBuilder {
                                         doc_row_bytes,
                                         covered,
                                         d_sz,
+                                        doc_format_may_expand,
                                     );
                                     let doc_rewrite_with_upload_bytes = doc_load_peak_bytes
                                         .max(
@@ -2480,11 +2509,15 @@ impl InvertedIndexBuilder {
                                 );
                                 let t_up = index_file_write_upload_bound_bytes(
                                     write_store,
-                                    refined_tokens_opt.map(|b| b as u64).or_else(|| {
-                                        existing_token_set
-                                            .as_ref()
-                                            .map(|_| refined_tokens_bytes as u64)
-                                    }),
+                                    (!token_format_may_expand(preopened_token_reader.as_deref()))
+                                        .then_some(refined_tokens_opt.map(|b| b as u64).or_else(
+                                            || {
+                                                existing_token_set
+                                                    .as_ref()
+                                                    .map(|_| refined_tokens_bytes as u64)
+                                            },
+                                        ))
+                                        .flatten(),
                                 );
                                 let d_up = estimate_doc_write_upload_bound(
                                     write_store,
@@ -2492,6 +2525,7 @@ impl InvertedIndexBuilder {
                                     doc_row_bytes,
                                     covered,
                                     refined_doc_bytes.map(|b| b as u64),
+                                    doc_format_may_expand,
                                 );
                                 (p_up, t_up, d_up)
                             } else {
@@ -2642,13 +2676,20 @@ impl InvertedIndexBuilder {
                             .then_some(posting_size_known)
                             .flatten(),
                     );
-                    let est_token_output = token_size_known
-                        .or_else(|| {
-                            existing_token_set
-                                .as_ref()
-                                .map(|_| tokens_file_bytes as u64)
-                        })
-                        .or_else(|| (!need_upload_sizes).then_some(tokens_file_bytes as u64));
+                    let est_token_output =
+                        (!token_format_may_expand(preopened_token_reader.as_deref()))
+                            .then_some(
+                                token_size_known
+                                    .or_else(|| {
+                                        existing_token_set
+                                            .as_ref()
+                                            .map(|_| tokens_file_bytes as u64)
+                                    })
+                                    .or_else(|| {
+                                        (!need_upload_sizes).then_some(tokens_file_bytes as u64)
+                                    }),
+                            )
+                            .flatten();
                     token_upload_bound =
                         index_file_write_upload_bound_bytes(write_store, est_token_output);
                     let doc_upload_bound = estimate_doc_write_upload_bound(
@@ -2657,6 +2698,7 @@ impl InvertedIndexBuilder {
                         doc_row_bytes,
                         covered,
                         doc_size_known,
+                        doc_format_may_expand,
                     );
 
                     let token_phase_with_upload =
@@ -4068,7 +4110,11 @@ pub(super) fn estimate_doc_write_upload_bound(
     doc_row_bytes: usize,
     covered: &[i32],
     src_doc_file_bytes: Option<u64>,
+    doc_format_may_expand: bool,
 ) -> usize {
+    if doc_format_may_expand {
+        return index_file_write_upload_bound_bytes(write_store, None);
+    }
     let surviving_docs = docs.len() as u64;
     let surviving_resident = docs.len().saturating_mul(doc_row_bytes) as u64;
     if covered.is_empty()

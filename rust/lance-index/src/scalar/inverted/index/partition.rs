@@ -2146,6 +2146,43 @@ impl InvertedPartition {
                 token_size = sizes.get(&token_file_path(self.id)).copied();
             }
             let (token_upload_bound, doc_upload_bound) = if need_remote_upload_sizes {
+                let posting_src = posting_file_path(self.id);
+                let token_src = token_file_path(self.id);
+                let doc_src = doc_file_path(self.id);
+                let posting_reader_raw = self.inverted_list.reader.get().await?;
+                let posting_file_may_expand =
+                    crate::scalar::lance_format::index_file_rewrite_may_expand_encoding(
+                        self.store.as_ref(),
+                        &posting_src,
+                        Some(posting_reader_raw.as_ref()),
+                        dest_store,
+                    );
+                let posting_format_may_expand =
+                    posting_format_may_expand || posting_file_may_expand;
+                let token_format_may_expand =
+                    crate::scalar::lance_format::index_file_rewrite_may_expand_encoding(
+                        self.store.as_ref(),
+                        &token_src,
+                        None,
+                        dest_store,
+                    ) || (crate::scalar::lance_format::opened_index_file_version(
+                        self.store.as_ref(),
+                        &token_src,
+                    )
+                    .is_none()
+                        && posting_file_may_expand);
+                let doc_format_may_expand =
+                    crate::scalar::lance_format::index_file_rewrite_may_expand_encoding(
+                        self.store.as_ref(),
+                        &doc_src,
+                        None,
+                        dest_store,
+                    ) || (crate::scalar::lance_format::opened_index_file_version(
+                        self.store.as_ref(),
+                        &doc_src,
+                    )
+                    .is_none()
+                        && posting_file_may_expand);
                 posting_upload_bound =
                     crate::scalar::lance_format::index_file_write_upload_bound_bytes(
                         dest_store,
@@ -2155,7 +2192,9 @@ impl InvertedPartition {
                     );
                 let token_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
                     dest_store,
-                    token_size.or(Some(tokens_resident_bytes as u64)),
+                    (!token_format_may_expand)
+                        .then_some(token_size.or(Some(tokens_resident_bytes as u64)))
+                        .flatten(),
                 );
                 let doc_upload = crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
                     dest_store,
@@ -2163,6 +2202,7 @@ impl InvertedPartition {
                     doc_row_bytes,
                     &[],
                     None,
+                    doc_format_may_expand,
                 );
                 (token_upload, doc_upload)
             } else {

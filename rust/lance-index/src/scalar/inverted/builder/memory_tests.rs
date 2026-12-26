@@ -3660,3 +3660,154 @@ async fn test_remap_strict_copy_uses_reader_sizes_and_propagates_list_error() ->
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_strict_budget_rejects_cross_file_version_positional_expansion_on_remote_dest()
+-> Result<()> {
+    let mem_obj = Arc::new(Storage::memory());
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("cross_ver_v22_src"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+
+    // Build a V2.2 positional FTS partition with constant-encoded positions
+    // (identical single-token docs) so the compressed V2.2 source file is tiny
+    // while a V2.0 rewrite without constant encoding can expand substantially.
+    let rows: Vec<(u64, String)> = (0..128u32)
+        .map(|d| {
+            (
+                u64::from(RowAddress::new_from_parts(0, d)),
+                "alpha".to_owned(),
+            )
+        })
+        .collect();
+    let mut build = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    build
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    // Delete 1 doc so both remap and filtered rewrite must rewrite invert.lance.
+    let mut mapping: HashMap<u64, Option<u64>> =
+        rows.iter().map(|(addr, _)| (*addr, Some(*addr))).collect();
+    mapping.insert(rows[0].0, None);
+    let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    // Cross-version V2.2 -> V2.0 remap into a non-local destination under a
+    // strict 4 MiB budget must fail closed with Backpressure before writing.
+    let dest_v20 = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("cross_ver_v20_dest"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_0,
+    ));
+    let mut remapper_v20 = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = remapper_v20
+        .remap(&partial_map, src_store.clone(), dest_v20.as_ref())
+        .await
+        .expect_err("V2.2 -> V2.0 non-local remap must fail closed under strict 4 MiB budget");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        dest_v20.list_files_with_sizes().await?.is_empty(),
+        "rejected cross-version remap must not write any destination files"
+    );
+
+    // Cross-version V2.2 -> V2.0 filtered rewrite must also fail closed.
+    let filter_part = InvertedPartition::load(
+        src_store.clone(),
+        0,
+        None,
+        &LanceCache::no_cache(),
+        TokenSetFormat::Fst,
+    )
+    .await?;
+    let mut deleted_rows = lance_select::RowAddrTreeMap::new();
+    deleted_rows.insert(rows[0].0);
+    let mut to_keep = RoaringBitmap::new();
+    to_keep.insert(0);
+    let filter = OldIndexDataFilter::RowAddresses {
+        to_keep,
+        to_remove: RoaringBitmap::new(),
+        deleted_rows,
+    };
+    let filter_dest_v20 = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("cross_ver_v20_filter_dest"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_0,
+    ));
+    let err = filter_part
+        .stream_filter_rewrite_to_with_budget(
+            filter_dest_v20.as_ref(),
+            0,
+            &posting_file_path(0),
+            &token_file_path(0),
+            &doc_file_path(0),
+            InvertedListFormatVersion::V2,
+            Some(&filter),
+            256 << 10,
+            256,
+            64 << 10,
+            Some(4 << 20),
+            Some(512 << 10),
+            true,
+        )
+        .await
+        .expect_err(
+            "V2.2 -> V2.0 non-local filtered rewrite must fail closed under strict 4 MiB budget",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        filter_dest_v20.list_files_with_sizes().await?.is_empty(),
+        "rejected cross-version filtered rewrite must not write any destination files"
+    );
+
+    // Same-version V2.2 -> V2.2 remap under the exact same strict 4 MiB budget
+    // continues to succeed cleanly.
+    let dest_v22 = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj,
+        lance_io::storage::Path::from("cross_ver_v22_dest"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let mut remapper_v22 = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    remapper_v22
+        .remap(&partial_map, src_store, dest_v22.as_ref())
+        .await?;
+    assert!(!dest_v22.list_files_with_sizes().await?.is_empty());
+
+    Ok(())
+}
