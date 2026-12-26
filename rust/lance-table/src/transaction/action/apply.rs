@@ -1169,6 +1169,16 @@ impl WorkingManifest {
         Ok(())
     }
 
+    /// Reject if any segment of the index `name` exists.
+    pub(super) fn assert_index_absent(&self, name: &str) -> ApplyResult<()> {
+        if self.indices.iter().any(|index| index.name == name) {
+            return Err(ApplyError::rejected(format!(
+                "index '{name}' already exists"
+            )));
+        }
+        Ok(())
+    }
+
     /// Record MemWAL SSTable compaction progress against the table's existing
     /// MemWAL index, which has to already be there -- progress against an index
     /// no one built is rejected rather than inventing the metadata.
@@ -2559,10 +2569,10 @@ mod tests {
     use crate::transaction::action::{
         Action, AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
         AddIndexSegment, AddIndexSegmentParts, AdjustIndexCoverage, AdjustIndexCoverageParts,
-        AlterField, AssertCellsUnchanged, CompositeOperation, ConfigUpdate, DropField, DropIndex,
-        RemoveFragment, RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable,
-        RowSelection, SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateCompactedSsTables,
-        UserStep,
+        AlterField, AssertCellsUnchanged, AssertIndexAbsent, CompositeOperation, ConfigUpdate,
+        DropField, DropIndex, RemoveFragment, RemoveIndexSegment, ReserveFragmentIds,
+        ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile, TombstoneFieldData,
+        UpdateCompactedSsTables, UserStep,
     };
     use crate::transaction::test_support::{
         default_build_config, make_stable_row_id_manifest, sample_index_metadata, sample_manifest,
@@ -4143,6 +4153,7 @@ mod tests {
         .unwrap(),
     ))]
     #[case::drop_index(|_| Action::DropIndex(DropIndex::try_new(FRAG_REUSE_INDEX_NAME).unwrap()))]
+    #[case::assert_index_absent(|_| Action::AssertIndexAbsent(AssertIndexAbsent::try_new(FRAG_REUSE_INDEX_NAME).unwrap()))]
     fn test_an_index_action_may_not_name_the_fragment_reuse_history(
         #[case] action: fn(Uuid) -> Action,
     ) {
