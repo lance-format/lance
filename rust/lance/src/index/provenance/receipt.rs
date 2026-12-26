@@ -115,16 +115,14 @@ impl StagedCoverageRecord {
 
 /// Bind the evidence to the snapshot the worker actually read. Explicit V1
 /// checkouts may lack an ETag even when the underlying object has one.
-fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
+async fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
     let manifest = &dataset.manifest;
-    let fragments = ids
-        .iter()
-        .map(|id| {
-            let i = manifest
-                .fragments
-                .binary_search_by_key(&u64::from(*id), |fragment| fragment.id)
-                .ok()?;
-            let mut fragment = manifest.fragments.get(i)?.clone();
+    let id_u64s: Vec<u64> = ids.iter().map(|&id| u64::from(id)).collect();
+    let loaded = dataset.table_view().load_fragments(&id_u64s).await?;
+    let fragments = loaded
+        .into_iter()
+        .map(|fragment| {
+            let mut fragment = fragment?.into_owned();
             // Sizing a file mutates this cache on one handle. It is not
             // part of the snapshot identity shared with another process.
             for file in fragment.files.iter_mut().chain(
@@ -360,7 +358,7 @@ async fn record_built_coverage_parts(
     let snapshot_digest = if local_only {
         None
     } else {
-        staged_snapshot_digest(dataset, &fragments)?
+        staged_snapshot_digest(dataset, &fragments).await?
     };
     let record = StagedCoverageRecord {
         uuid,
@@ -511,7 +509,7 @@ pub(super) async fn validate_staged_coverage_record(
                 (Some(actual), Some(expected)) => actual == expected,
                 _ => {
                     record.snapshot_digest.is_some()
-                        && staged_snapshot_digest(&built, &record.fragments)?
+                        && staged_snapshot_digest(&built, &record.fragments).await?
                             == record.snapshot_digest
                 }
             };

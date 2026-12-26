@@ -392,6 +392,7 @@ impl LsmPointLookupPlanner {
     /// version is a delete); `None` still means the key is absent from every
     /// source. Partial-update merge uses this to treat a fresh-deleted PK as
     /// absent, so it never resurrects stale, not-yet-compacted base columns.
+    /// The other columns of a tombstone carry no meaning and need not be null.
     /// Always plans (no in-memory fast path) — used off the hot read path, on
     /// small partial-update batches.
     pub async fn lookup_keep_tombstone(
@@ -768,7 +769,7 @@ impl LsmPointLookupPlanner {
         keys: Vec<ScalarValue>,
         projection: Option<&[String]>,
     ) -> Result<Vec<RecordBatch>> {
-        use datafusion::prelude::{col, lit};
+        use datafusion::prelude::{ident, lit};
 
         let pk = &self.pk_columns[0];
         let mut sources: Vec<LsmDataSource> = self
@@ -856,7 +857,7 @@ impl LsmPointLookupPlanner {
                             async move {
                                 let candidates: Vec<Expr> =
                                     candidate_keys.iter().cloned().map(lit).collect();
-                                let filter = col(pk.as_str()).in_list(candidates, false);
+                                let filter = ident(pk.as_str()).in_list(candidates, false);
                                 let (scan, budgeted) = self
                                     .build_source_scan(
                                         source,
@@ -975,12 +976,13 @@ impl LsmPointLookupPlanner {
 
     /// Build the filter expression for primary key equality.
     fn build_pk_filter_expr(&self, pk_values: &[ScalarValue]) -> Result<Expr> {
-        use datafusion::prelude::{col, lit};
+        use datafusion::prelude::{ident, lit};
 
         let mut expr: Option<Expr> = None;
 
         for (col_name, value) in self.pk_columns.iter().zip(pk_values.iter()) {
-            let eq_expr = col(col_name.as_str()).eq(lit(value.clone()));
+            // `ident` keeps the name as it is: `col` would lowercase it.
+            let eq_expr = ident(col_name.as_str()).eq(lit(value.clone()));
 
             expr = Some(match expr {
                 Some(e) => e.and(eq_expr),
@@ -4241,16 +4243,22 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::lowercase("a", "b")]
+    #[case::mixed_case("RegionId", "UserId")]
     #[tokio::test]
-    async fn test_lookup_many_keep_tombstone_composite_key_matches_whole_key() {
+    async fn test_lookup_many_keep_tombstone_composite_key_matches_whole_key(
+        #[case] first: &str,
+        #[case] second: &str,
+    ) {
         let mut pk = HashMap::new();
         pk.insert(
             "lance-schema:unenforced-primary-key".to_string(),
             "true".to_string(),
         );
         let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("a", DataType::Int32, false).with_metadata(pk.clone()),
-            Field::new("b", DataType::Int32, false).with_metadata(pk),
+            Field::new(first, DataType::Int32, false).with_metadata(pk.clone()),
+            Field::new(second, DataType::Int32, false).with_metadata(pk),
             Field::new("name", DataType::Utf8, true),
         ]));
         let batch = RecordBatch::try_new(
@@ -4267,7 +4275,7 @@ mod tests {
         let base = Arc::new(create_dataset(&base_uri, vec![batch]).await);
         let planner = LsmPointLookupPlanner::new(
             LsmDataSourceCollector::new(base, vec![]),
-            vec!["a".to_string(), "b".to_string()],
+            vec![first.to_string(), second.to_string()],
             schema,
         )
         .unwrap();
@@ -4284,6 +4292,63 @@ mod tests {
         let mut got: Vec<&str> = (0..out.num_rows()).map(|r| names.value(r)).collect();
         got.sort_unstable();
         assert_eq!(got, vec!["11", "22"]);
+    }
+
+    /// `userid` holds other rows' keys, so a lookup that lowercases the key
+    /// name `UserId` returns another row.
+    #[rstest]
+    #[case::key_of_first_row(1, &[1])]
+    #[case::key_of_second_row(2, &[2])]
+    #[case::key_not_in_other_column(3, &[3])]
+    #[case::only_in_other_column(9, &[])]
+    #[tokio::test]
+    async fn test_plan_lookup_with_column_named_like_the_key(
+        #[case] key: i32,
+        #[case] expected: &[i32],
+    ) {
+        let pk = HashMap::from([(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        )]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("UserId", DataType::Int32, false).with_metadata(pk),
+            Field::new("userid", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(Int32Array::from(vec![2, 1, 9])),
+            ],
+        )
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", temp.path().to_str().unwrap());
+        let base = Arc::new(create_dataset(&base_uri, vec![batch]).await);
+        let planner = LsmPointLookupPlanner::new(
+            LsmDataSourceCollector::new(base, vec![]),
+            vec!["UserId".to_string()],
+            schema,
+        )
+        .unwrap();
+        let plan = planner
+            .plan_lookup(&[ScalarValue::Int32(Some(key))], None)
+            .await
+            .unwrap();
+        let ctx = datafusion::prelude::SessionContext::new();
+        let batches = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+            .await
+            .unwrap();
+        let found: Vec<i32> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch["UserId"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(found, expected);
     }
 
     fn assert_future_send<F: std::future::Future + Send>(_: &F) {}

@@ -1235,6 +1235,56 @@ def test_filtered_sample_preserves_implicit_row_ids(
     assert all(row["value"] is not None and row["_rowid"] is not None for row in rows)
 
 
+@pytest.mark.parametrize(
+    "n,saved,filt",
+    [
+        (4, {}, None),
+        (6, {}, None),
+        (3, {"filter": "id >= 2"}, None),
+        (4, {}, "id is not null"),
+    ],
+    ids=["take", "every-row", "saved-filter", "filtered"],
+)
+def test_samples_without_row_id_ignore_saved_row_id(tmp_path, n, saved, filt):
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    view = lance.dataset(tmp_path, default_scan_options={"with_row_id": True, **saved})
+
+    def names(**kwargs):
+        batches = maybe_sample(view, n, ["id"], filt=filt, **kwargs)
+        return pa.Table.from_batches(batches).column_names
+
+    assert names() == names(with_row_id=True) == ["id", "_rowid"]
+    assert names(with_row_id=False) == ["id"]
+    # Any truthy or falsy value works.
+    assert names(with_row_id=1) == ["id", "_rowid"]
+    assert names(with_row_id=0) == ["id"]
+
+    # The loader's own with_row_id is False by default.
+    torch = pytest.importorskip("torch")
+    from lance.torch.data import LanceDataset as TorchDataset
+
+    loader = TorchDataset(view, batch_size=8, columns=["id"], samples=n, filter=filt)
+    batches = list(loader)
+    assert all(isinstance(batch, torch.Tensor) for batch in batches)
+    assert sum(map(len, batches)) == n
+
+
+@pytest.mark.parametrize("n,filt", [(6, None), (4, "id is not null")])
+def test_samples_of_dataset_subclass_without_row_id_option(tmp_path, n, filt):
+    class Dataset(lance.LanceDataset):
+        def to_table(self, columns, offset, limit, batch_size):
+            return super().to_table(
+                columns, offset=offset, limit=limit, batch_size=batch_size
+            )
+
+        def to_batches(self, columns, batch_size, filter):
+            return super().to_batches(columns, filter=filter, batch_size=batch_size)
+
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    batches = maybe_sample(Dataset(tmp_path), n, ["id"], filt=filt, with_row_id=False)
+    assert pa.Table.from_batches(batches).num_rows == n
+
+
 def test_filtered_sample_with_expression_projection(tmp_path):
     ds = lance.write_dataset(
         pa.table({"id": [None, None, 7]}), tmp_path, max_rows_per_file=2
@@ -2329,3 +2379,115 @@ def test_maybe_sample_take_paths_keep_saved_options(
         list(maybe_sample(view, 6, {"x": "id * 2"}, batch_size=3, max_takes=max_takes))
     )
     assert computed.column_names == ["x", "_rowid", "_rowaddr"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param(
+            {"columns": ["id"], "with_row_id": True, "with_row_address": True},
+            id="list-and-row-metadata",
+        ),
+        pytest.param({"columns": ["id"]}, id="list-only"),
+        pytest.param({"with_row_id": True}, id="row-id-only"),
+        pytest.param({"with_row_address": True}, id="row-address-only"),
+        pytest.param({"columns": {"twice": "id * 2"}}, id="dict-only"),
+        pytest.param(
+            {
+                "columns": {"twice": "id * 2"},
+                "with_row_id": True,
+                "with_row_address": True,
+            },
+            id="dict-and-row-metadata",
+        ),
+    ],
+)
+def test_dataset_sample_whole_dataset_saved_options(
+    tmp_path, options, preserve_random_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "v": range(100, 112)}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=True,
+    )
+    ds.delete("id IN (1, 7)")
+    total = len(ds)
+    saved_cols = options.get("columns")
+    saved_opts = {
+        k: dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v
+        for k, v in options.items()
+    }
+    view = lance.dataset(tmp_path, default_scan_options=saved_opts)
+
+    def expected_table(columns=None):
+        if isinstance(saved_cols, dict) or (
+            isinstance(saved_cols, list) and isinstance(columns, dict)
+        ):
+            return ds.to_table(
+                columns=saved_cols if columns is None else columns,
+                with_row_id=bool(options.get("with_row_id")),
+                with_row_address=bool(options.get("with_row_address")),
+            )
+        return view.to_table() if columns is None else view.to_table(columns=columns)
+
+    full_ref = expected_table()
+    assert view.sample(total, randomize_order=False).equals(full_ref)
+
+    empty = view.sample(0)
+    assert empty.num_rows == 0 and empty.schema.equals(full_ref.schema)
+
+    for randomize_order in (False, True):
+        random.seed(42)
+        indices = random.sample(range(total), 4)
+        if not randomize_order:
+            indices = sorted(indices)
+        random.seed(42)
+        sampled = view.sample(4, randomize_order=randomize_order)
+        assert sampled.equals(full_ref.take(indices))
+
+    # Explicit columns override saved columns while keeping saved row metadata.
+    for override, ref_cols in (
+        (["v"], ["v"]),
+        (("v",), ["v"]),
+        ([], []),
+        ({"x": "id * 2"}, {"x": "id * 2"}),
+    ):
+        override_ref = expected_table(ref_cols)
+        assert view.sample(total, columns=override, randomize_order=False).equals(
+            override_ref
+        )
+        override_empty = view.sample(0, columns=override)
+        assert override_empty.num_rows == 0 and override_empty.schema.equals(
+            override_ref.schema
+        )
+
+    assert view._default_scan_options == options
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"with_row_id": True},
+        {"with_row_address": True},
+        {"with_row_id": True, "with_row_address": True},
+    ],
+    ids=["with_row_id", "with_row_address", "both"],
+)
+def test_dataset_sample_whole_dataset_literal_column_names_with_row_metadata(
+    tmp_path, options
+):
+    table = pa.table(
+        {
+            "a": pa.array([1, 2], type=pa.int64()),
+            "`a`": pa.array([10, 20], type=pa.int32()),
+            "a`b": pa.array(["x", "y"], type=pa.string()),
+            "`_rowaddr`": pa.array([100, 200], type=pa.int32()),
+        }
+    )
+    lance.write_dataset(table, tmp_path, max_rows_per_file=1, max_rows_per_group=1)
+    view = lance.dataset(tmp_path, default_scan_options=options)
+    expected = view.to_table()
+    actual = view.sample(len(view), randomize_order=False)
+    assert actual.schema.equals(expected.schema)
+    assert actual.equals(expected)

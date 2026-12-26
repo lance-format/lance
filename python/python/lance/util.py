@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import operator
 import uuid
 from datetime import datetime, timedelta
@@ -27,11 +28,26 @@ from .lance import _Hnsw, _KMeans, _parse_field_path
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
 
+    from . import LanceDataset
+
     # ``pd.Timestamp`` is a ``datetime``, but pandas types its constructor as
     # ``Timestamp | NaTType``; ``sanitize_ts`` rejects ``NaT`` at runtime.
     ts_types = Union[datetime, NaTType, str]
 
 MetricType = Literal["l2", "euclidean", "dot", "cosine"]
+
+
+def _whole_dataset(dataset: LanceDataset) -> LanceDataset:
+    """The dataset without its default scan options.
+
+    An index or a transform covers every row, so it must not read through a
+    saved filter, limit or fragment selection. An index would leave the other
+    rows out while it still reports them as indexed.
+    """
+    if getattr(dataset, "_default_scan_options", None):
+        dataset = copy.copy(dataset)
+        dataset._default_scan_options = None
+    return dataset
 
 
 def _check_take_indices(indices, name: str = "indices") -> None:
@@ -297,6 +313,7 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
+    dataset = _whole_dataset(dataset)
     data = (
         dataset.to_table(columns=[column])
         if sample_size is None

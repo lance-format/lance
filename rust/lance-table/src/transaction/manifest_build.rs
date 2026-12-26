@@ -56,7 +56,6 @@ use crate::system_index::mem_wal::{
     check_mem_wal_dir_id, check_schema_change, load_mem_wal_for_dir, load_mem_wal_index_details,
     new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
 };
-use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
 use crate::transaction::logical::{
     FragmentChanges, ParentHeader, PreparedFragmentChanges, check_build_preconditions,
@@ -65,7 +64,7 @@ use crate::transaction::logical::{
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::rewrite::rewrite_source_fragment_ids;
 use crate::transaction::row_version::{
-    init_fresh_fragment_row_metadata, resolve_update_version_metadata,
+    init_fresh_fragment_row_metadata, resolve_created_at_versions_from_fragments,
 };
 use crate::transaction::update_map::apply_update_map;
 use crate::transaction::validate::{
@@ -73,7 +72,7 @@ use crate::transaction::validate::{
 };
 use crate::transaction::{
     CoverageIdentity, DataReplacementGroup, LogicalIndexSegments, Operation, ReadVersionState,
-    RewriteGroup, Transaction, UpdatedFragmentOffsets,
+    RewriteGroup, Transaction,
 };
 use lance_core::datatypes::{
     LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, LANCE_UNENFORCED_PRIMARY_KEY,
@@ -425,19 +424,6 @@ impl Transaction {
             *next_fragment_id += 1;
         }
         Ok(())
-    }
-
-    pub(super) fn fragments_with_ids<'a, T>(
-        new_fragments: T,
-        fragment_id: &'a mut u64,
-    ) -> impl Iterator<Item = Result<Fragment>> + 'a
-    where
-        T: IntoIterator<Item = Fragment> + 'a,
-    {
-        new_fragments.into_iter().map(move |mut f| {
-            Self::assign_fragment_id(&mut f, fragment_id)?;
-            Ok(f)
-        })
     }
 
     fn data_storage_format_from_files(
@@ -1130,14 +1116,17 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
-        // Append, Delete, and Rewrite against an existing manifest run pure
-        // logical preparation once (preconditions, write gate, claim checks,
-        // added fragment normalization/carriers/blobs/range-segments, and
+        // Append, Delete, Rewrite, and Update against an existing manifest run
+        // pure logical preparation once (preconditions, write gate, claim
+        // checks, fragment normalization/carriers/blobs/range-segments, and
         // clustering validation) and then enter the shared manifest
         // finalization pipeline.
         if matches!(
             self.operation,
-            Operation::Append { .. } | Operation::Delete { .. } | Operation::Rewrite { .. }
+            Operation::Append { .. }
+                | Operation::Delete { .. }
+                | Operation::Rewrite { .. }
+                | Operation::Update { .. }
         ) && let Some(current_manifest) = current_manifest
         {
             let prepared_manifest =
@@ -1290,7 +1279,10 @@ impl Transaction {
                     self.uuid
                 )));
             }
-            Operation::Append { .. } | Operation::Delete { .. } | Operation::Rewrite { .. } => {
+            Operation::Append { .. }
+            | Operation::Delete { .. }
+            | Operation::Rewrite { .. }
+            | Operation::Update { .. } => {
                 // Handled before the operation match by
                 // `prepare_fragment_changes_for_manifest` + `finalize_manifest`
                 // whenever `current_manifest` is `Some`; `current_manifest == None`
@@ -1299,231 +1291,6 @@ impl Transaction {
                     "No current manifest was provided while building manifest for operation {}",
                     self.operation.name()
                 )));
-            }
-            Operation::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                new_fragments,
-                fields_modified,
-                compacted_sstables,
-                mem_wal_dir_id,
-                fields_for_preserving_frag_bitmap,
-                update_mode,
-                updated_fragment_offsets,
-                ..
-            } => {
-                // Extract existing fragments once for reuse
-                let existing_fragments = maybe_existing_fragments?;
-
-                // Apply updates to existing fragments
-                // Hash lookups keep this linear on tables with many fragments.
-                let removed_ids: HashSet<u64> = removed_fragment_ids.iter().copied().collect();
-                let mut updated_by_id: HashMap<u64, &Fragment> =
-                    HashMap::with_capacity(updated_fragments.len());
-                for fragment in updated_fragments {
-                    updated_by_id.entry(fragment.id).or_insert(fragment);
-                }
-                let live_field_ids = schema
-                    .fields_pre_order()
-                    .map(|field| field.id)
-                    .collect::<HashSet<_>>();
-                let off_map = updated_fragment_offsets
-                    .as_ref()
-                    .filter(|m| {
-                        next_row_id.is_some()
-                            && matches!(update_mode, Some(RewriteColumns))
-                            && !m.0.is_empty()
-                    })
-                    .map(|m| &m.0);
-                let mut existing_by_id =
-                    HashMap::with_capacity(off_map.map_or(0, |m| m.len().min(updated_by_id.len())));
-                let updated_frags: Vec<Fragment> = existing_fragments
-                    .iter()
-                    .filter_map(|f| {
-                        if removed_ids.contains(&f.id) {
-                            return None;
-                        }
-                        if let Some(&updated) = updated_by_id.get(&f.id) {
-                            if off_map.is_some_and(|m| m.contains_key(&f.id)) {
-                                existing_by_id.entry(f.id).or_insert(f);
-                            }
-                            let mut updated = updated.clone();
-                            // Carry forward the fragment's current overlays (which
-                            // may include ones added by a concurrent commit). An
-                            // in-place column rewrite then tombstones the overlaid
-                            // fields it rewrote, since the fresh base values
-                            // supersede them.
-                            updated.overlays = f.overlays.clone();
-                            // The post-image describes the same fragment, so its
-                            // clustering reference and generic metadata are the
-                            // current fragment's, whatever the staged copy carried.
-                            updated.clustering_id = f.clustering_id;
-                            updated.metadata = f.metadata.clone();
-                            // A concurrent Project may have pruned files from the
-                            // current fragment after this post-image was staged.
-                            // Spilled lineage fields are absent from the schema,
-                            // but their carriers must survive just as in Project.
-                            let spilled = updated.spilled_row_lineage_field_ids();
-                            updated.files.retain(|file| {
-                                file.fields.iter().any(|field_id| {
-                                    live_field_ids.contains(field_id) || spilled.contains(field_id)
-                                })
-                            });
-                            if matches!(update_mode, Some(RewriteColumns)) {
-                                crate::format::overlay::tombstone_overlay_fields(
-                                    &mut updated.overlays,
-                                    fields_modified,
-                                );
-                            }
-                            Some(updated)
-                        } else {
-                            Some(f.clone())
-                        }
-                    })
-                    .collect();
-
-                final_fragments.extend(updated_frags);
-
-                if let Some(off_map) = off_map {
-                    for fragment in final_fragments.iter_mut() {
-                        let Some(bitmap) = off_map.get(&fragment.id) else {
-                            continue;
-                        };
-                        // Defense-in-depth: only stamp fragments that were actually
-                        // rewritten. validate_operation enforces this invariant before
-                        // build_manifest is called; this guard catches any path that
-                        // bypasses validation.
-                        if !updated_by_id.contains_key(&fragment.id) {
-                            continue;
-                        }
-                        if bitmap.is_empty() {
-                            continue;
-                        }
-                        let current = existing_by_id.get(&fragment.id).copied();
-                        // Use committed lineage instead of the staged version stamps.
-                        if let Some(committed) = current {
-                            fragment.last_updated_at_version_meta =
-                                committed.last_updated_at_version_meta.clone();
-                        }
-                        let max_allowed = current.and_then(|f| f.physical_rows).unwrap_or(1 << 24);
-                        if bitmap.len() as usize > max_allowed {
-                            return Err(Error::invalid_input(format!(
-                                "updatedFragmentOffsets cardinality {} exceeds fragment {} limit {}",
-                                bitmap.len(),
-                                fragment.id,
-                                max_allowed
-                            )));
-                        }
-                        if let Some(max_off) = bitmap.max()
-                            && max_off as usize >= max_allowed
-                        {
-                            return Err(Error::invalid_input(format!(
-                                "updatedFragmentOffsets max offset {} exceeds fragment {} limit {}",
-                                max_off, fragment.id, max_allowed
-                            )));
-                        }
-                        let offsets: Vec<usize> = bitmap.iter().map(|o| o as usize).collect();
-                        crate::rowids::version::refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
-                            fragment,
-                            &offsets,
-                            new_version,
-                            crate::rowids::version::DEFAULT_ROW_VERSION,
-                            config.spilled_row_lineage(),
-                        )?;
-                    }
-                }
-
-                // The fragments whose indexed fields were rewritten were
-                // withdrawn from their indices by `prepare_indices`.
-
-                let mut new_fragments =
-                    Self::fragments_with_ids(new_fragments.clone(), &mut fragment_id)
-                        .collect::<Result<Vec<_>>>()?;
-                // New fragments were staged against the same pre-Project schema.
-                for fragment in &mut new_fragments {
-                    let spilled = fragment.spilled_row_lineage_field_ids();
-                    fragment.files.retain(|file| {
-                        file.fields.iter().any(|field_id| {
-                            live_field_ids.contains(field_id) || spilled.contains(field_id)
-                        })
-                    });
-                }
-
-                // Pure update fragments only have row ids on every row before new row ids are assigned.
-                let pure_updated_frag_ids =
-                    if config.use_stable_row_ids() && *update_mode == Some(RewriteRows) {
-                        Self::collect_pure_rewrite_row_update_frags_ids(&new_fragments)?
-                    } else {
-                        Vec::new()
-                    };
-
-                if let Some(next_row_id) = &mut next_row_id {
-                    resolve_update_version_metadata(
-                        existing_fragments,
-                        new_fragments.as_mut_slice(),
-                        new_version,
-                        config.spilled_row_lineage(),
-                        next_row_id,
-                    )?;
-                }
-
-                if !pure_updated_frag_ids.is_empty() {
-                    // collect all the original frag ids that contains the updated rows
-                    let original_fragment_ids: Vec<u64> = removed_fragment_ids
-                        .iter()
-                        .chain(updated_fragments.iter().map(|f| &f.id))
-                        .copied()
-                        .collect();
-
-                    // The original fragments that carried an overlay: their moved rows may have a
-                    // stale index entry (see `register_pure_rewrite_rows_update_frags_in_indices`).
-                    // Reuse the hash lookups built above instead of scanning
-                    // `original_fragment_ids` per fragment.
-                    let original_overlaid_frags: HashMap<u32, &Fragment> = existing_fragments
-                        .iter()
-                        .filter(|f| {
-                            (removed_ids.contains(&f.id) || updated_by_id.contains_key(&f.id))
-                                && !f.overlays.is_empty()
-                        })
-                        .map(|f| (f.id as u32, f))
-                        .collect();
-
-                    Self::register_pure_rewrite_rows_update_frags_in_indices(
-                        &mut final_indices,
-                        &pure_updated_frag_ids,
-                        &original_fragment_ids,
-                        fields_for_preserving_frag_bitmap,
-                        &original_overlaid_frags,
-                        &schema,
-                    )?;
-                }
-                // Identify fragments that were updated or newly created in this update
-                let mut target_ids: HashSet<u64> = HashSet::new();
-                target_ids.extend(new_fragments.iter().map(|f| f.id));
-                for fragment in &new_fragments {
-                    changed_clustering_references.fragment(fragment);
-                }
-                final_fragments.extend(new_fragments);
-                Self::retain_relevant_indices(&mut final_indices, &schema, &final_fragments);
-
-                // Checked even without progress: only a compaction's last chunk
-                // records any, and earlier chunks must be refused too.
-                if let Some(dir_id) = mem_wal_dir_id {
-                    check_mem_wal_dir_id(&final_indices, dir_id)?;
-                }
-                if !compacted_sstables.is_empty() {
-                    if mem_wal_dir_id.is_none() {
-                        return Err(Error::invalid_input(
-                            "an Update recording MemWAL compaction progress must name \
-                             the MemWAL it belongs to (mem_wal_dir_id)",
-                        ));
-                    }
-                    update_mem_wal_index_compacted_sstables(
-                        &mut final_indices,
-                        new_version,
-                        compacted_sstables.clone(),
-                    )?;
-                }
             }
             Operation::Overwrite { fragments, .. } => {
                 // Every fragment in an overwrite is newly written, so all of them
@@ -2062,6 +1829,65 @@ impl Transaction {
                     config,
                 )?
             }
+            Operation::Update {
+                removed_fragment_ids,
+                updated_fragments,
+                new_fragments,
+                ..
+            } => {
+                let mut touched_ids: HashSet<u64> = removed_fragment_ids
+                    .iter()
+                    .copied()
+                    .chain(updated_fragments.iter().map(|f| f.id))
+                    .collect();
+                touched_ids.extend(contested_claimed_fragment_ids(
+                    new_fragments,
+                    prepared.original(),
+                ));
+                let mut touched_parents: HashMap<u64, &Fragment> =
+                    HashMap::with_capacity(touched_ids.len());
+                if !touched_ids.is_empty() {
+                    for fragment in current_manifest.fragments.iter() {
+                        if touched_ids.contains(&fragment.id) {
+                            touched_parents.entry(fragment.id).or_insert(fragment);
+                        }
+                    }
+                }
+                let parent = parent_header_from_manifest(
+                    current_manifest,
+                    updated_fragments.iter().chain(new_fragments.iter()),
+                );
+                let mut surviving_fragments: Option<RoaringBitmap> = None;
+                self.prepare_update(
+                    &parent,
+                    prepared,
+                    &touched_parents,
+                    |needed| {
+                        resolve_created_at_versions_from_fragments(
+                            &current_manifest.fragments,
+                            needed,
+                            config.spilled_row_lineage(),
+                        )
+                    },
+                    |index| {
+                        let surviving = surviving_fragments.get_or_insert_with(|| {
+                            let removed: HashSet<u64> =
+                                removed_fragment_ids.iter().copied().collect();
+                            current_manifest
+                                .fragments
+                                .iter()
+                                .filter(|fragment| !removed.contains(&fragment.id))
+                                .filter_map(|fragment| u32::try_from(fragment.id).ok())
+                                .collect()
+                        });
+                        index
+                            .effective_fragment_bitmap(surviving)
+                            .as_ref()
+                            .is_some_and(|bitmap| !bitmap.is_empty())
+                    },
+                    config,
+                )?
+            }
             other => {
                 return Err(Error::internal(format!(
                     "prepare_fragment_changes_for_manifest called for unsupported operation {}",
@@ -2091,6 +1917,7 @@ impl Transaction {
                 FragmentChanges {
                     removed,
                     deletion_updates,
+                    replaced,
                     added,
                 },
             final_indices,
@@ -2100,48 +1927,55 @@ impl Transaction {
         let mut schema = promoted_schema.unwrap_or_else(|| current_manifest.schema.clone());
 
         // Collect, normalize, and carrier-check ONLY surviving carried-over
-        // parent fragments; `added` was already normalized, sorted, and
-        // checked during logical preparation. Skip set/map lookups on the
-        // Append fast path.
-        let mut final_fragments = if removed.is_empty() && deletion_updates.is_empty() {
-            let mut frags = Vec::with_capacity(current_manifest.fragments.len() + added.len());
-            frags.extend(current_manifest.fragments.iter().cloned());
-            frags
-        } else {
-            let removed_set: HashSet<u64> = removed.iter().copied().collect();
-            let updates_by_id: Option<HashMap<u64, &Option<DeletionFile>>> =
-                (!deletion_updates.is_empty()).then(|| {
-                    deletion_updates
-                        .iter()
-                        .map(|update| (update.fragment_id, &update.deletion_file))
-                        .collect()
-                });
-            let mut frags = Vec::with_capacity(
-                current_manifest
-                    .fragments
-                    .len()
-                    .saturating_sub(removed_set.len())
-                    + added.len(),
-            );
-            for fragment in current_manifest.fragments.iter() {
-                if !removed_set.is_empty() && removed_set.contains(&fragment.id) {
-                    continue;
+        // parent fragments; `replaced` and `added` were already normalized,
+        // sorted, and checked during logical preparation. Skip set/map lookups
+        // on the Append fast path.
+        let mut final_fragments =
+            if removed.is_empty() && deletion_updates.is_empty() && replaced.is_empty() {
+                let mut frags = Vec::with_capacity(current_manifest.fragments.len() + added.len());
+                frags.extend(current_manifest.fragments.iter().cloned());
+                frags
+            } else {
+                let removed_set: HashSet<u64> = removed.iter().copied().collect();
+                let replaced_ids: Option<HashSet<u64>> = (!replaced.is_empty())
+                    .then(|| replaced.iter().map(|fragment| fragment.id).collect());
+                let updates_by_id: Option<HashMap<u64, &Option<DeletionFile>>> =
+                    (!deletion_updates.is_empty()).then(|| {
+                        deletion_updates
+                            .iter()
+                            .map(|update| (update.fragment_id, &update.deletion_file))
+                            .collect()
+                    });
+                let mut frags = Vec::with_capacity(
+                    current_manifest
+                        .fragments
+                        .len()
+                        .saturating_sub(removed_set.len())
+                        + added.len(),
+                );
+                for fragment in current_manifest.fragments.iter() {
+                    if (!removed_set.is_empty() && removed_set.contains(&fragment.id))
+                        || replaced_ids
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(&fragment.id))
+                    {
+                        continue;
+                    }
+                    let mut fragment = fragment.clone();
+                    if let Some(&deletion_file) =
+                        updates_by_id.as_ref().and_then(|map| map.get(&fragment.id))
+                    {
+                        // Apply only the replacement deletion file onto the current
+                        // fragment, preserving data files, projected fields,
+                        // overlays, stable row IDs & lineage, row version metadata,
+                        // physical row counts, clustering, metadata, and storage
+                        // references.
+                        fragment.deletion_file = deletion_file.clone();
+                    }
+                    frags.push(fragment);
                 }
-                let mut fragment = fragment.clone();
-                if let Some(&deletion_file) =
-                    updates_by_id.as_ref().and_then(|map| map.get(&fragment.id))
-                {
-                    // Apply only the replacement deletion file onto the current
-                    // fragment, preserving data files, projected fields,
-                    // overlays, stable row IDs & lineage, row version metadata,
-                    // physical row counts, clustering, metadata, and storage
-                    // references.
-                    fragment.deletion_file = deletion_file.clone();
-                }
-                frags.push(fragment);
-            }
-            frags
-        };
+                frags
+            };
         let parent_len = final_fragments.len();
         let cleaned_parent_ids = Self::normalize_fragments(&mut final_fragments)?;
         Self::check_row_lineage_carriers(&final_fragments).map_err(|(_, error)| error)?;
@@ -2159,8 +1993,12 @@ impl Transaction {
             )?;
         }
 
-        let needs_merge_sort =
-            parent_len > 0 && !added.is_empty() && final_fragments[parent_len - 1].id > added[0].id;
+        let has_replaced = !replaced.is_empty();
+        final_fragments.extend(replaced);
+        let needs_merge_sort = has_replaced
+            || (parent_len > 0
+                && !added.is_empty()
+                && final_fragments[parent_len - 1].id > added[0].id);
         final_fragments.extend(added);
         if needs_merge_sort {
             final_fragments.sort_by_key(|frag| frag.id);
@@ -2889,29 +2727,7 @@ impl Transaction {
     /// `None` for operations that may rewrite any fragment; those re-encode
     /// every fragment.
     fn changed_fragment_ids(&self) -> Option<Vec<u64>> {
-        let ids = |fragments: &[Fragment]| {
-            fragments
-                .iter()
-                .map(|f| f.id)
-                .filter(|&id| id != 0)
-                .collect::<Vec<_>>()
-        };
         match &self.operation {
-            Operation::Update {
-                removed_fragment_ids,
-                updated_fragments,
-                new_fragments,
-                updated_fragment_offsets,
-                ..
-            } => {
-                let mut changed: Vec<u64> = updated_fragments.iter().map(|f| f.id).collect();
-                changed.extend(removed_fragment_ids);
-                changed.extend(ids(new_fragments));
-                if let Some(UpdatedFragmentOffsets(offsets)) = updated_fragment_offsets {
-                    changed.extend(offsets.keys());
-                }
-                Some(changed)
-            }
             Operation::DataReplacement { replacements, .. } => Some(
                 replacements
                     .iter()
@@ -2929,6 +2745,7 @@ impl Transaction {
             Operation::Append { .. }
             | Operation::Delete { .. }
             | Operation::Rewrite { .. }
+            | Operation::Update { .. }
             | Operation::Overwrite { .. }
             | Operation::Merge { .. }
             | Operation::Project { .. }

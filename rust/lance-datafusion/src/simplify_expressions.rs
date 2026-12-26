@@ -16,11 +16,12 @@ use datafusion::optimizer::{ApplyOrder, OptimizerConfig, OptimizerRule};
 
 use crate::cast_preservation::CastPreservingSimplifier;
 use crate::membership::protect_memberships;
+use crate::numeric_coercion::fold_decimal_casts;
 use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
 
 /// Replaces DataFusion's [`SimplifyExpressions`] with Lance's
-/// `unwrap_timestamp_widening_casts`, `protect_memberships`, and
-/// [`CastPreservingSimplifier`].
+/// `fold_decimal_casts`, `unwrap_timestamp_widening_casts`,
+/// `protect_memberships`, and [`CastPreservingSimplifier`].
 ///
 /// Safe [`LogicalPlan::Aggregate`] nodes (whose grouping and aggregate
 /// expressions contain no casts, `IN`-lists, `BETWEEN`, comparisons, scalar
@@ -145,6 +146,7 @@ impl OptimizerRule for LanceSimplifyExpressions {
         let mut rewrite_expr = |expr: Expr| {
             let name = name_preserver.save(&expr);
             let orig = expr.clone();
+            let expr = fold_decimal_casts(expr, &schema, &|part| simplifier.simplify(part))?;
             let expr = unwrap_timestamp_widening_casts(expr, &simplify_operand, &schema)
                 .map_err(DataFusionError::from)?;
             let expr = protect_memberships(expr, &schema, &simplify_part)?;
@@ -164,7 +166,7 @@ mod tests {
     use super::*;
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
-    use arrow_array::{Decimal128Array, Int64Array, RecordBatch};
+    use arrow_array::{Array, Decimal128Array, Int64Array, RecordBatch};
     use arrow_cast::display::{ArrayFormatter, FormatOptions};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::datasource::MemTable;
@@ -172,6 +174,7 @@ mod tests {
     use datafusion::execution::runtime_env::RuntimeEnv;
     use datafusion::optimizer::Optimizer;
     use datafusion::prelude::{SessionConfig, SessionContext};
+    use rstest::rstest;
 
     fn test_ctx(batch: RecordBatch) -> SessionContext {
         let schema = batch.schema();
@@ -279,5 +282,47 @@ mod tests {
         let out = ctx.sql(sql).await.unwrap().collect().await.unwrap();
         let row = out.iter().find(|r| r.num_rows() > 0).unwrap();
         assert_eq!(row.column(0).as_primitive::<Int64Type>().value(0), 93);
+    }
+
+    /// SQL reads `8.05` as a double, which still equals the decimal `8.05`.
+    #[rstest]
+    #[case::equal("SELECT count(*) FROM t WHERE d = 8.05", 1)]
+    #[case::not_equal("SELECT count(*) FROM t WHERE d <> 8.05", 1)]
+    #[case::list("SELECT count(*) FROM t WHERE d IN (8.05, 1.5)", 1)]
+    #[case::default("SELECT count(*) FROM t WHERE coalesce(d, 8.05) = 8.05", 2)]
+    #[case::computed("SELECT count(*) FROM t WHERE d = abs(-8.05)", 1)]
+    #[case::subquery("SELECT count(*) FROM t WHERE d = (SELECT 8.05)", 1)]
+    #[case::join("SELECT count(*) FROM t a JOIN t b ON a.d = b.d AND a.d = 8.05", 1)]
+    #[case::aggregate_filter("SELECT count(*) FILTER (WHERE d = 8.05) FROM t", 1)]
+    #[tokio::test]
+    async fn test_double_literal_equals_decimal(#[case] sql: &str, #[case] expected: i64) {
+        let schema = Schema::new(vec![Field::new("d", DataType::Decimal128(10, 2), true)]);
+        let d = Decimal128Array::from(vec![Some(805), Some(806), None])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(d)]).unwrap();
+        let ctx = test_ctx(batch);
+        let out = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(
+            out[0].column(0).as_primitive::<Int64Type>().value(0),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn test_constant_cast_to_decimal_uses_session_time_zone() {
+        let d = Decimal128Array::from(vec![0])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let schema = Schema::new(vec![Field::new("d", d.data_type().clone(), true)]);
+        let batch = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(d)]).unwrap();
+        let ctx = test_ctx(batch);
+        ctx.sql("SET datafusion.execution.time_zone = '+02:00'")
+            .await
+            .unwrap();
+        let sql = "SELECT count(*) FROM t \
+                   WHERE d = CAST(to_unixtime('1970-01-01T02:00:00') AS DOUBLE)";
+        let out = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        assert_eq!(out[0].column(0).as_primitive::<Int64Type>().value(0), 1);
     }
 }

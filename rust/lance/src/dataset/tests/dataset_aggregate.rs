@@ -30,7 +30,9 @@ use datafusion_substrait::substrait::proto::{
         simple_extension_declaration::{ExtensionFunction, MappingType},
     },
     function_argument::ArgType,
+    plan_rel,
     rel::RelType,
+    rel_common::{Emit, EmitKind},
     sort_field::{SortDirection, SortKind},
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -252,6 +254,121 @@ async fn create_numeric_dataset(uri: &str, num_fragments: u32, rows_per_fragment
         )
         .await
         .unwrap()
+}
+
+#[rstest]
+#[case::direct(false, None, false)]
+#[case::identity(false, Some(&[0, 1][..]), false)]
+#[case::swapped(false, Some(&[1, 0][..]), false)]
+#[case::projected(false, Some(&[1][..]), false)]
+#[case::group_key_order(true, Some(&[1, 0, 2][..]), false)]
+#[case::group_measure_order(true, Some(&[0, 1, 3, 2][..]), false)]
+#[case::hidden_group_key(true, Some(&[0, 2][..]), true)]
+#[case::interleaved_group_key(true, Some(&[0, 2, 1, 3][..]), true)]
+#[case::repeated_measure(false, Some(&[1, 1][..]), true)]
+#[case::no_outputs(false, Some(&[][..]), true)]
+#[tokio::test]
+async fn substrait_aggregate_emit(
+    #[case] grouped: bool,
+    #[case] mapping: Option<&[i32]>,
+    #[case] unsupported: bool,
+) -> crate::Result<()> {
+    let ds = create_numeric_dataset("memory://", 2, 3).await;
+    let (keys, groups, names) = if grouped {
+        (
+            vec![field_ref(2), field_ref(0)],
+            vec![Grouping {
+                expression_references: vec![0, 1],
+                ..Default::default()
+            }],
+            vec!["category", "id", "rows", "total"],
+        )
+    } else {
+        (vec![], vec![], vec!["rows", "total"])
+    };
+    let bytes = create_aggregate_rel(
+        vec![count_star_measure(1), simple_agg_measure(2, 0)],
+        keys,
+        groups,
+        vec![agg_extension(1, "count"), agg_extension(2, "sum")],
+        names.iter().map(|&s| s.into()).collect(),
+    );
+    let mut direct = ds.scan();
+    direct.aggregate(AggregateExpr::substrait(bytes.clone()))?;
+    let direct = direct.try_into_batch().await?;
+    let mut plan = Plan::decode(bytes.as_slice())?;
+    let indices = if let Some(mapping) = mapping {
+        let Some(plan_rel::RelType::Root(root)) = &mut plan.relations[0].rel_type else {
+            unreachable!()
+        };
+        let Some(RelType::Aggregate(agg)) = &mut root.input.as_mut().unwrap().rel_type else {
+            unreachable!()
+        };
+        agg.common.get_or_insert_default().emit_kind = Some(EmitKind::Emit(Emit {
+            output_mapping: mapping.to_vec(),
+        }));
+        let indices: Vec<_> = mapping.iter().map(|&i| i as usize).collect();
+        root.names = if mapping == [1, 1] {
+            vec!["total".into(), "same_total".into()]
+        } else {
+            indices.iter().map(|&i| names[i].into()).collect()
+        };
+        indices
+    } else {
+        (0..names.len()).collect()
+    };
+
+    let mut scan = ds.scan();
+    let parsed = scan.aggregate(AggregateExpr::substrait(plan.encode_to_vec()));
+    if unsupported {
+        let Err(error) = parsed else {
+            panic!("unexpectedly accepted {mapping:?}");
+        };
+        assert!(
+            matches!(error, crate::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("output mapping"), "{error}");
+        return Ok(());
+    }
+    parsed?;
+    let canonical = |batch: RecordBatch| -> crate::Result<_> {
+        if grouped {
+            let order = arrow::compute::sort_to_indices(&batch["id"], None, None)?;
+            Ok(arrow::compute::take_record_batch(&batch, &order)?)
+        } else {
+            Ok(batch)
+        }
+    };
+    assert_eq!(direct.num_rows(), if grouped { 6 } else { 1 });
+    if !grouped {
+        assert_eq!(direct["rows"].as_primitive::<Int64Type>().value(0), 6);
+        assert_eq!(direct["total"].as_primitive::<Int64Type>().value(0), 15);
+    }
+    let expected = canonical(direct.project(&indices)?)?;
+    assert_eq!(canonical(scan.try_into_batch().await?)?, expected);
+    let plan = scan
+        .plan_aggregate_splits(&SplitOptions {
+            max_rows: Some(3),
+            max_bytes: None,
+        })
+        .await?;
+    assert_eq!(plan.splits().len(), 2);
+    let workers = stream::iter(plan.splits().to_vec())
+        .then(move |split| {
+            let scan = scan.clone();
+            async move { scan.execute_aggregate_split(&split).await }
+        })
+        .try_flatten();
+    let merged = plan.merge(workers)?.try_collect::<Vec<_>>().await?;
+    assert_eq!(
+        canonical(arrow::compute::concat_batches(
+            &merged[0].schema(),
+            &merged
+        )?)?,
+        expected
+    );
+    Ok(())
 }
 
 #[tokio::test]

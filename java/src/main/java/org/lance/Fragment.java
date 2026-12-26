@@ -559,26 +559,32 @@ public class Fragment {
       if (schema != null) {
         Preconditions.checkNotNull(allocator, "allocator is required with schema");
         try (ArrowSchema lanceSchema = Utils.toFfi(schema.asArrowSchemaWithFieldIds(), allocator)) {
-          return createWithFfiStream(
-              datasetUri,
-              stream.memoryAddress(),
-              params.getMaxRowsPerFile(),
-              params.getMaxRowsPerGroup(),
-              params.getMaxBytesPerFile(),
-              params.getMode(),
-              params.getEnableStableRowIds(),
-              params.getDataStorageVersion(),
-              params.getStorageOptions(),
-              params.getBaseStoreParams(),
-              params.getInitialBases(),
-              params.getTargetBases(),
-              namespaceClient,
-              tableId,
-              params.getAllowExternalBlobOutsideBases(),
-              params.getBlobPackFileSizeThreshold(),
-              params.getFileWriteOptions(),
-              lanceSchema.memoryAddress(),
-              sessionHandle);
+          try {
+            return createWithFfiStream(
+                datasetUri,
+                stream.memoryAddress(),
+                params.getMaxRowsPerFile(),
+                params.getMaxRowsPerGroup(),
+                params.getMaxBytesPerFile(),
+                params.getMode(),
+                params.getEnableStableRowIds(),
+                params.getDataStorageVersion(),
+                params.getStorageOptions(),
+                params.getBaseStoreParams(),
+                params.getInitialBases(),
+                params.getTargetBases(),
+                namespaceClient,
+                tableId,
+                params.getAllowExternalBlobOutsideBases(),
+                params.getBlobPackFileSizeThreshold(),
+                params.getFileWriteOptions(),
+                lanceSchema.memoryAddress(),
+                sessionHandle);
+          } finally {
+            if (lanceSchema.snapshot().release != 0) {
+              lanceSchema.release();
+            }
+          }
         }
       }
       return createWithFfiStream(

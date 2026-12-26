@@ -19,10 +19,14 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, RecordBatchIterator,
     RecordBatchReader, StructArray, make_array,
 };
-use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use datafusion::common::ScalarValue;
-use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    ExecutionPlan, SendableRecordBatchStream, displayable, execute_stream,
+};
 use datafusion::prelude::SessionContext;
+use futures::TryStreamExt;
 use jni::JNIEnv;
 use jni::objects::{JClass, JMap, JObject, JString, JValueGen};
 use jni::sys::{jdouble, jint, jlong};
@@ -39,6 +43,7 @@ use lance::dataset::mem_wal::{
     arrow_schema_with_field_ids, evaluate_sharding_spec_with_source_paths,
 };
 use lance::dataset::scanner::DatasetRecordBatchStream;
+use lance::io::RecordBatchStream;
 use lance_index::mem_wal::{MemWalIndexDetails, ShardManifest, ShardingField, ShardingSpec};
 use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_io::ffi::to_ffi_arrow_array_stream;
@@ -705,8 +710,8 @@ fn inner_plan_import_schema(env: &mut JNIEnv, this: JObject, schema_addr: jlong)
         }?;
         guard.plan.schema()
     };
-    // Describes the stream from `toReader`, so it carries the same widening.
-    let schema = widened_schema(&schema).unwrap_or(schema);
+    // Describes the stream from `toReader`, so it carries the same conversions.
+    let schema = plan_output_schema(schema);
     let ffi_schema = FFI_ArrowSchema::try_from(schema.as_ref())?;
     unsafe { std::ptr::write_unaligned(schema_addr as *mut FFI_ArrowSchema, ffi_schema) }
     Ok(())
@@ -777,10 +782,14 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
         }?;
         guard.plan.clone()
     };
-    let schema = plan.schema();
-    let batches = block_on(async move {
+    // Convert while collecting, so that reading the result needs no runtime. Java may read it from
+    // a progress callback, which already runs inside the runtime.
+    let (schema, batches) = block_on(async move {
         let ctx = SessionContext::new();
-        collect(plan, ctx.task_ctx()).await
+        let stream = DatasetRecordBatchStream::new(execute_stream(plan, ctx.task_ctx())?);
+        let schema = stream.schema();
+        let batches = stream.try_collect::<Vec<_>>().await?;
+        Ok::<_, lance::Error>((schema, batches))
     })
     .map_err(|e| Error::io_error(format!("Plan execution failed: {}", e)))?;
 
@@ -791,6 +800,18 @@ fn inner_plan_open_stream(env: &mut JNIEnv, this: JObject, stream_addr: jlong) -
     let ffi_stream = FFI_ArrowArrayStream::new(widen_reader_for_java(reader));
     unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) }
     Ok(())
+}
+
+/// Schema of the stream `toReader` returns. Like dataset scans and `LsmScanner`, it gives
+/// Lance JSON columns as Arrow JSON text (`DatasetRecordBatchStream` converts them), and
+/// widens decimals for Java.
+fn plan_output_schema(schema: SchemaRef) -> SchemaRef {
+    let empty: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::empty(),
+    ));
+    let logical = DatasetRecordBatchStream::new(empty).schema();
+    widened_schema(&logical).unwrap_or(logical)
 }
 
 //////////////////////////

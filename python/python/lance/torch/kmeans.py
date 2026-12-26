@@ -17,7 +17,7 @@ from lance.log import LOGGER
 from lance.util import MetricType, _normalize_metric_type
 
 from . import _to_device, preferred_device
-from .data import TensorDataset, _from_numpy
+from .data import TensorDataset, _bf16_to_tensor, _from_numpy, _is_bfloat16_type
 from .distance import dot_distance, l2_distance
 
 __all__ = ["KMeans"]
@@ -126,10 +126,20 @@ class KMeans:
         if self.init != "random":
             raise ValueError(f"Unsupported init={self.init!r}, expected 'random'")
 
-        # Use the seed when given; otherwise keep the global NumPy generator.
-        rng = np.random if self.seed is None else np.random.default_rng(self.seed)
-        indices = rng.choice(data.shape[0], self.k)
-        self.centroids = data[indices]
+        if data.shape[0] > 0:
+            # Use the seed when given; otherwise keep the global NumPy generator.
+            rng = np.random if self.seed is None else np.random.default_rng(self.seed)
+            centroids = data[rng.choice(data.shape[0], self.k)]
+            if torch.isfinite(centroids).all():
+                self.centroids = centroids
+                return
+            # Avoid scanning all rows unless the initial draw hit a non-finite one.
+            finite = torch.isfinite(data).reshape(data.shape[0], -1).all(dim=1)
+            valid = finite.nonzero(as_tuple=True)[0]
+            if valid.numel() > 0:
+                self.centroids = data[valid[rng.choice(valid.numel(), self.k)]]
+                return
+        raise ValueError("Cannot initialize centroids: input has no finite vectors")
 
     def fit(
         self,
@@ -138,6 +148,7 @@ class KMeans:
             np.ndarray,
             torch.Tensor,
             pa.FixedSizeListArray,
+            pa.FixedShapeTensorArray,
         ],
         column: Optional[str] = None,
     ) -> None:
@@ -146,19 +157,33 @@ class KMeans:
         Parameters
         ----------
         data : pa.FixedSizeListArray, np.ndarray, or torch.Tensor
-            2-D vectors to train kmeans.
+            2-D vectors to train kmeans. Null rows of an Arrow array and rows
+            with a NaN or infinite value are skipped.
+
+        Raises
+        ------
+        ValueError
+            If the starting centroids are drawn from ``data`` and it has no
+            row with only finite values.
         """
         start = time.time()
+        if isinstance(data, pa.FixedShapeTensorArray) and len(data.type.shape) == 1:
+            data = data.storage
         if isinstance(data, pa.FixedSizeListArray):
-            # Copy a dense slice in bulk instead of stacking one array per row.
-            # Flattening a null list would drop a training row.
-            if (
-                len(data)
-                and not data.null_count
-                and pa.types.is_floating(data.type.value_type)
-            ):
+            # Flatten respects slices and skips null lists, including masked ones
+            # whose child buffer still holds values.
+            dim = data.type.list_size
+            value_type = data.type.value_type
+            valid_rows = len(data) - data.null_count
+            if _is_bfloat16_type(value_type):
+                data = (
+                    _bf16_to_tensor(data.flatten()).reshape(valid_rows, dim)
+                    if valid_rows
+                    else torch.empty((0, dim), dtype=torch.bfloat16)
+                )
+            elif pa.types.is_floating(value_type) or pa.types.is_integer(value_type):
                 values = data.flatten().to_numpy(zero_copy_only=False, writable=True)
-                data = values.reshape(len(data), data.type.list_size)
+                data = values.reshape(valid_rows, dim)
             else:
                 data = np.stack(data.to_numpy(zero_copy_only=False))
         elif isinstance(data, pa.FixedShapeTensorArray):
@@ -271,11 +296,14 @@ class KMeans:
             dtype = chunk.dtype
             ids, dists = self._transform(chunk, y2=self.y2)
 
-            # Training is significantly faster w/o these checks
-            valid_mask = ids >= 0
-            if torch.any(~valid_mask):
+            # Training is significantly faster w/o these checks. A row with an
+            # infinite value has an infinite distance, but so can a finite row
+            # that overflows, so look at the values before dropping a row.
+            if torch.any((ids < 0) | dists.isinf()):
+                valid_mask = (ids >= 0) & chunk.isfinite().all(dim=1)
                 chunk = chunk[valid_mask]
                 ids = ids[valid_mask]
+                dists = dists[valid_mask]
 
             # A float16 batch sum can overflow before reaching total_dist.
             sum_dtype = torch.float32 if dists.dtype == torch.float16 else None

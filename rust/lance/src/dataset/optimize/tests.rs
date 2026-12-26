@@ -599,20 +599,34 @@ impl CommitHandler for RaceBeforeRewrite {
                     *self.built.lock().unwrap() = Some((handle, index));
                 }
                 Race::CompactElsewhere { excluded } => {
-                    let mut elsewhere = Dataset::open(handle.uri()).await.unwrap();
-                    compact_files(
-                        &mut elsewhere,
-                        deferred_compaction_excluding(excluded),
-                        None,
-                    )
+                    // Run the nested compaction on its own task so its commit
+                    // chain does not extend the commit handler's poll stack.
+                    // libtest threads have a 2 MiB stack, and nesting two full
+                    // commit chains overflows it on arm64.
+                    let uri = handle.uri().to_owned();
+                    tokio::spawn(async move {
+                        let mut elsewhere = Dataset::open(uri.as_str()).await.unwrap();
+                        compact_files(
+                            &mut elsewhere,
+                            deferred_compaction_excluding(excluded),
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    })
                     .await
                     .unwrap();
                 }
                 Race::CompactEagerlyElsewhere { excluded } => {
-                    let mut elsewhere = Dataset::open(handle.uri()).await.unwrap();
-                    compact_files(&mut elsewhere, eager_compaction_excluding(excluded), None)
-                        .await
-                        .unwrap();
+                    let uri = handle.uri().to_owned();
+                    tokio::spawn(async move {
+                        let mut elsewhere = Dataset::open(uri.as_str()).await.unwrap();
+                        compact_files(&mut elsewhere, eager_compaction_excluding(excluded), None)
+                            .await
+                            .unwrap();
+                    })
+                    .await
+                    .unwrap();
                 }
                 Race::ConflictWithoutWrite => return Err(CommitError::CommitConflict),
                 Race::DeleteThenError => {

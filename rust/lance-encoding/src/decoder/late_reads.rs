@@ -132,6 +132,14 @@ impl EncodingsIo for LateReadGuard {
         self.batch.has_payload_read_budget()
     }
 
+    fn supports_whole_page_reads(&self) -> bool {
+        self.batch.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.batch.max_iop_size()
+    }
+
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
         self.batch.decode_reservation()
     }
@@ -374,6 +382,14 @@ struct NestedSteps(RequestBatch);
 impl EncodingsIo for NestedSteps {
     fn has_payload_read_budget(&self) -> bool {
         self.0.has_payload_read_budget()
+    }
+
+    fn supports_whole_page_reads(&self) -> bool {
+        self.0.supports_whole_page_reads()
+    }
+
+    fn max_iop_size(&self) -> Option<u64> {
+        self.0.max_iop_size()
     }
 
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {

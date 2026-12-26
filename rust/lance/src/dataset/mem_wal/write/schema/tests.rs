@@ -5,12 +5,16 @@
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, Int32Array, RecordBatch, StringArray, StringViewArray, StructArray,
+};
 use arrow_schema::{DataType, Field, Field as ArrowField};
 use lance_core::datatypes::LANCE_FIELD_ID_KEY;
 use uuid::Uuid;
 
 use super::*;
+use crate::blob::blob_field;
 use crate::dataset::mem_wal::index::MemIndexSpec;
 use crate::dataset::mem_wal::write::test_support::*;
 use crate::dataset::mem_wal::write::{ShardWriter, ShardWriterConfig};
@@ -270,6 +274,47 @@ fn test_pressure_freeze_validates_blob_using_writer_metadata() {
         .validate_before_freeze(&schema)
         .unwrap_err();
     assert!(err.to_string().contains("not a valid absolute URI"));
+}
+
+#[test]
+fn test_pressure_freeze_materializes_only_blob_views() {
+    let blob = blob_field("image", true);
+    let target = ArrowSchema::new(vec![Field::new_struct(
+        "payload",
+        vec![blob.clone(), Field::new("label", DataType::Utf8, true)],
+        true,
+    )]);
+    let image = StructArray::new(
+        vec![
+            Field::new("data", DataType::LargeBinary, true),
+            Field::new("uri", DataType::Utf8View, true),
+        ]
+        .into(),
+        vec![
+            new_null_array(&DataType::LargeBinary, 1),
+            Arc::new(StringViewArray::from(vec!["file:///image"])),
+        ],
+        None,
+    );
+    let label: ArrayRef = Arc::new(StringViewArray::from(vec!["a shared label"]));
+    let payload = StructArray::new(
+        vec![
+            blob.with_data_type(image.data_type().clone()),
+            Field::new("label", DataType::Utf8View, true),
+        ]
+        .into(),
+        vec![Arc::new(image), label.clone()],
+        None,
+    );
+    let mut batch =
+        RecordBatch::try_from_iter([("payload", Arc::new(payload) as ArrayRef)]).unwrap();
+
+    views::materialize(&mut batch, &target, 0, true).unwrap();
+    BlobPreprocessor::validate_mem_wal_batch(&batch).unwrap();
+    let payload = batch["payload"].as_struct();
+    assert!(Arc::ptr_eq(payload.column(1), &label));
+    let uri = payload.column(0).as_struct().column(1);
+    assert_eq!(uri.as_string::<i32>().value(0), "file:///image");
 }
 
 #[test]

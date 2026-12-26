@@ -462,3 +462,22 @@ impl FileReader {
         reader.retain_decode_reservation(batch)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_encoding::BufferScheduler;
+
+    #[test]
+    fn admitted_page_io_keeps_whole_page_defaults() {
+        let inner = Arc::new(BufferScheduler::new(Bytes::new()));
+        let io: Arc<dyn EncodingsIo> = Arc::new(AdmittedPageIo {
+            buffers: Vec::new(),
+            decode: inner.clone(),
+            _input_workspace: inner,
+        });
+        assert!(io.has_payload_read_budget());
+        assert!(!io.supports_whole_page_reads());
+        assert_eq!(io.max_iop_size(), None);
+    }
+}

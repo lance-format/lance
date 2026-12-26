@@ -12,7 +12,7 @@ import re
 import time
 import warnings
 from contextlib import nullcontext
-from datetime import datetime, timedelta
+from datetime import timedelta
 from numbers import Integral
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -2890,7 +2890,8 @@ class LanceDataset(pa.dataset.Dataset):
         then read only the selected rows. The result has the schema of the
         saved scan, so options such as ``columns`` or ``with_row_id`` change the
         columns returned. Sampling the whole dataset uses the ``random`` module
-        and :meth:`take`.
+        and :meth:`take`, and still applies saved ``columns``, ``with_row_id``,
+        and ``with_row_address`` options.
 
         Parameters
         ----------
@@ -2900,7 +2901,8 @@ class LanceDataset(pa.dataset.Dataset):
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
-            All columns are fetched if None or unspecified.
+            Uses the dataset's saved ``columns`` if set, or all columns
+            otherwise, when None or unspecified.
         randomize_order: bool, default True
             If False, return the sampled rows in dataset order, or in scan
             order when sampling a saved scan.
@@ -2912,7 +2914,11 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         table : Table
         """
-        from .sampler import _has_saved_row_selection, _sample_saved_scan
+        from .sampler import (
+            _has_saved_row_selection,
+            _sample_saved_scan,
+            _take_columns,
+        )
 
         defaults = self._default_scan_options or {}
         if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
@@ -2928,6 +2934,7 @@ class LanceDataset(pa.dataset.Dataset):
             # Sort the indices in order to increase the locality and thus reduce
             # the number of random reads.
             indices = sorted(indices)
+        columns = _take_columns(self, columns, None)
         return self.take(indices, columns, **kwargs)
 
     def take(
@@ -3778,6 +3785,8 @@ class LanceDataset(pa.dataset.Dataset):
             The names of the columns that the UDF will read. If None, then the
             UDF will read all columns. This is only used when transforms is a
             UDF. Otherwise, the read columns are inferred from the SQL expressions.
+            For a nested path such as ``s.x`` the UDF gets the struct ``s`` with
+            only the field ``x``.
 
             This can include _rowid or _rowaddr to read the row id or row address
             from the dataset.
@@ -5875,7 +5884,82 @@ class LanceDataset(pa.dataset.Dataset):
                     )
                 index_uuid = None
 
-        if accelerator is not None and num_partitions is None:
+        if index_type.startswith("IVF"):
+            if (ivf_centroids is not None) and (ivf_centroids_file is not None):
+                raise ValueError(
+                    "ivf_centroids and ivf_centroids_file"
+                    " cannot be provided at the same time"
+                )
+            if ivf_centroids_file is not None:
+                from pyarrow.fs import FileSystem
+
+                fs, path = FileSystem.from_uri(ivf_centroids_file)
+                with fs.open_input_file(path) as f:
+                    ivf_centroids = np.load(f)
+
+            if isinstance(num_partitions, float):
+                warnings.warn("num_partitions is float, converting to int")
+                num_partitions = int(num_partitions)
+            elif num_partitions is not None and not isinstance(num_partitions, int):
+                raise TypeError(
+                    f"num_partitions must be int, got {type(num_partitions)}"
+                )
+
+            if (
+                ivf_centroids is not None
+                and _check_for_numpy(ivf_centroids)
+                and isinstance(ivf_centroids, np.ndarray)
+            ):
+                if len(ivf_centroids.shape) != 2:
+                    raise ValueError(
+                        f"Ivf centroids must be 2D array: (clusters, dim), "
+                        f"got {ivf_centroids.shape}"
+                    )
+                if ivf_centroids.shape[0] == 0:
+                    # Zero partitions panics in the Rust residual step.
+                    raise ValueError(
+                        "Ivf centroids must have at least one cluster, "
+                        f"got {ivf_centroids.shape}"
+                    )
+                if (
+                    num_partitions is not None
+                    and ivf_centroids.shape[0] != num_partitions
+                ):
+                    raise ValueError(
+                        f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
+                        f"but num_partitions={num_partitions}"
+                    )
+                is_hamming = metric.lower() == "hamming"
+                allowed_dtypes = (
+                    (np.float16, np.float32, np.float64, np.uint8)
+                    if is_hamming
+                    else (np.float16, np.float32, np.float64)
+                )
+                if ivf_centroids.dtype not in allowed_dtypes:
+                    expected = "floating or uint8" if is_hamming else "floating"
+                    raise TypeError(
+                        f"IVF centroids must be {expected} number, "
+                        f"got {ivf_centroids.dtype}"
+                    )
+
+        if "PQ" in index_type and num_sub_vectors is None:
+            raise ValueError(
+                "num_partitions and num_sub_vectors are required for IVF_PQ"
+            )
+
+        if (
+            accelerator is not None
+            and not use_cuvs
+            and ivf_centroids is not None
+            and pq_codebook is not None
+        ):
+            LOGGER.info(
+                "IVF centroids and PQ codebook are provided; "
+                "skipping accelerated training."
+            )
+            accelerator = None
+
+        if accelerator is not None and num_partitions is None and ivf_centroids is None:
             num_partitions = _target_partition_size_to_num_partitions(
                 self.count_rows(), target_partition_size
             )
@@ -5901,52 +5985,36 @@ class LanceDataset(pa.dataset.Dataset):
                 num_sub_vectors=num_sub_vectors,
                 batch_size=20480,
                 filter_nan=filter_nan,
+                ivf_centroids=ivf_centroids,
             )
             timers["ivf+pq_train:end"] = time.time()
             ivfpq_train_time = timers["ivf+pq_train:end"] - timers["ivf+pq_train:start"]
             LOGGER.info("ivf+pq training time: %ss", ivfpq_train_time)
-            timers["ivf+pq_assign:start"] = time.time()
-            shuffle_output_dir, shuffle_buffers = one_pass_assign_ivf_pq_on_accelerator(
-                self,
-                column[0],
-                metric,
-                accelerator,
-                ivf_kmeans,
-                pq_kmeans_list,
-                batch_size=20480,
-                filter_nan=filter_nan,
-            )
-            timers["ivf+pq_assign:end"] = time.time()
-            ivfpq_assign_time = (
-                timers["ivf+pq_assign:end"] - timers["ivf+pq_assign:start"]
-            )
-            LOGGER.info("ivf+pq transform time: %ss", ivfpq_assign_time)
+            if fragment_ids is None:
+                timers["ivf+pq_assign:start"] = time.time()
+                shuffle_output_dir, shuffle_buffers = (
+                    one_pass_assign_ivf_pq_on_accelerator(
+                        self,
+                        column[0],
+                        metric,
+                        accelerator,
+                        ivf_kmeans,
+                        pq_kmeans_list,
+                        batch_size=20480,
+                        filter_nan=filter_nan,
+                    )
+                )
+                timers["ivf+pq_assign:end"] = time.time()
+                ivfpq_assign_time = (
+                    timers["ivf+pq_assign:end"] - timers["ivf+pq_assign:start"]
+                )
+                LOGGER.info("ivf+pq transform time: %ss", ivfpq_assign_time)
 
-            kwargs["precomputed_shuffle_buffers"] = shuffle_buffers
-            kwargs["precomputed_shuffle_buffers_path"] = os.path.join(
-                shuffle_output_dir, "data"
-            )
+                kwargs["precomputed_shuffle_buffers"] = shuffle_buffers
+                kwargs["precomputed_shuffle_buffers_path"] = os.path.join(
+                    shuffle_output_dir, "data"
+                )
         if index_type.startswith("IVF"):
-            if (ivf_centroids is not None) and (ivf_centroids_file is not None):
-                raise ValueError(
-                    "ivf_centroids and ivf_centroids_file"
-                    " cannot be provided at the same time"
-                )
-
-            if ivf_centroids_file is not None:
-                from pyarrow.fs import FileSystem
-
-                fs, path = FileSystem.from_uri(ivf_centroids_file)
-                with fs.open_input_file(path) as f:
-                    ivf_centroids = np.load(f)
-
-            if isinstance(num_partitions, float):
-                warnings.warn("num_partitions is float, converting to int")
-                num_partitions = int(num_partitions)
-            elif num_partitions is not None and not isinstance(num_partitions, int):
-                raise TypeError(
-                    f"num_partitions must be int, got {type(num_partitions)}"
-                )
             if num_partitions is not None:
                 kwargs["num_partitions"] = num_partitions
             if target_partition_size is not None:
@@ -6000,37 +6068,6 @@ class LanceDataset(pa.dataset.Dataset):
                 if _check_for_numpy(ivf_centroids) and isinstance(
                     ivf_centroids, np.ndarray
                 ):
-                    if len(ivf_centroids.shape) != 2:
-                        raise ValueError(
-                            f"Ivf centroids must be 2D array: (clusters, dim), "
-                            f"got {ivf_centroids.shape}"
-                        )
-                    if ivf_centroids.shape[0] == 0:
-                        # Zero partitions panics in the Rust residual step.
-                        raise ValueError(
-                            "Ivf centroids must have at least one cluster, "
-                            f"got {ivf_centroids.shape}"
-                        )
-                    if (
-                        num_partitions is not None
-                        and ivf_centroids.shape[0] != num_partitions
-                    ):
-                        raise ValueError(
-                            f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
-                            f"but num_partitions={num_partitions}"
-                        )
-                    is_hamming = metric.lower() == "hamming"
-                    allowed_dtypes = (
-                        (np.float16, np.float32, np.float64, np.uint8)
-                        if is_hamming
-                        else (np.float16, np.float32, np.float64)
-                    )
-                    if ivf_centroids.dtype not in allowed_dtypes:
-                        expected = "floating or uint8" if is_hamming else "floating"
-                        raise TypeError(
-                            f"IVF centroids must be {expected} number, "
-                            f"got {ivf_centroids.dtype}"
-                        )
                     dim = ivf_centroids.shape[1]
                     values = pa.array(ivf_centroids.reshape(-1))
                     ivf_centroids = pa.FixedSizeListArray.from_arrays(values, dim)
@@ -6039,10 +6076,6 @@ class LanceDataset(pa.dataset.Dataset):
                 )
 
         if "PQ" in index_type:
-            if num_sub_vectors is None:
-                raise ValueError(
-                    "num_partitions and num_sub_vectors are required for IVF_PQ"
-                )
             kwargs["num_sub_vectors"] = num_sub_vectors
 
             # Always attach PQ codebook if provided (global training invariant)
@@ -7877,8 +7910,8 @@ class LanceDataset(pa.dataset.Dataset):
         *,
         begin_version: Optional[int] = None,
         end_version: Optional[int] = None,
-        begin_date: Optional[datetime] = None,
-        end_date: Optional[datetime] = None,
+        begin_date: Optional[ts_types] = None,
+        end_date: Optional[ts_types] = None,
         expected_begin_version: Optional[int] = None,
         expected_end_version: Optional[int] = None,
     ) -> "DatasetDelta":
@@ -7907,8 +7940,9 @@ class LanceDataset(pa.dataset.Dataset):
         end_version : int, optional
             The end version (inclusive) for the comparison range.
             Must be used together with ``begin_version``.
-        begin_date : datetime, optional
-            Exclusive start of a time window. A naive datetime, or one whose
+        begin_date : datetime or str, optional
+            Exclusive start of a time window. Accepts the same values as
+            ``asof``, including a pandas ``Timestamp``. A naive datetime, or one whose
             ``utcoffset()`` is ``None``, is a local wall time, matching
             :meth:`versions` and ``asof``. An aware datetime converts as an
             instant. Must not be combined with a version range.
@@ -7919,7 +7953,7 @@ class LanceDataset(pa.dataset.Dataset):
             commit. The latest commit at or before this microsecond is
             excluded. Commits that share a microsecond are one boundary, the
             later commit, so this start skips every commit in that microsecond.
-        end_date : datetime, optional
+        end_date : datetime or str, optional
             Inclusive end of a time window, interpreted the same way as
             ``begin_date``. The latest commit at or before this microsecond is
             included, which keeps every commit that shares it. Requires

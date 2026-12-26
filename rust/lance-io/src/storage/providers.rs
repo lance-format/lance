@@ -9,9 +9,12 @@ use std::{
     },
 };
 
+use crate::local::LocalObjectReader;
 use crate::scheduler::SchedulerErrorMode;
-use crate::storage::Path;
 use crate::storage::uri_to_url;
+use crate::storage::{Path, Result as StorageResult};
+use crate::traits::Reader;
+use crate::utils::tracking_store::IOTracker;
 
 use super::{
     LocalDirOperations, MutationBackend, Storage, StorageOptions, StorageParams,
@@ -53,6 +56,10 @@ pub struct BackendConfig {
     pub block_size: usize,
     pub(crate) has_explicit_block_size: bool,
     pub(crate) max_iop_size: u64,
+    /// Optional custom range-reader factory for this backend.
+    pub(crate) range_reader_factory: Option<Arc<dyn RangeReaderFactory>>,
+    /// Whether reads should use whole-page, unchunked range reads.
+    pub(crate) whole_page_reads: bool,
     /// URI scheme identifying this backend (e.g., `"s3"`, `"file"`, `"memory"`).
     pub scheme: String,
     /// Default concurrent IO limit for this backend.
@@ -94,6 +101,8 @@ impl BackendConfig {
             block_size: 64 * 1024,
             has_explicit_block_size: false,
             max_iop_size: *super::DEFAULT_MAX_IOP_SIZE,
+            range_reader_factory: None,
+            whole_page_reads: false,
             scheme: scheme.into(),
             io_parallelism: super::DEFAULT_CLOUD_IO_PARALLELISM,
             use_constant_size_upload_parts: false,
@@ -120,6 +129,40 @@ impl BackendConfig {
         self.has_explicit_block_size = true;
         self
     }
+
+    /// Install a custom range-reader factory for this backend.
+    pub fn with_range_reader_factory(mut self, factory: Arc<dyn RangeReaderFactory>) -> Self {
+        self.range_reader_factory = Some(factory);
+        self
+    }
+
+    /// Set whether this backend uses remote/cloud I/O policies.
+    ///
+    /// This only controls `is_remote`; local directory semantics (`is_local`) are
+    /// independent and must be configured by the provider.
+    pub fn with_is_remote(mut self, is_remote: bool) -> Self {
+        self.is_remote = is_remote;
+        self
+    }
+
+    /// Set the largest single range read issued by this backend.
+    pub fn with_max_iop_size(mut self, max_iop_size: u64) -> Self {
+        self.max_iop_size = max_iop_size;
+        self
+    }
+
+    /// Set whether this backend supports whole-page reads without the default
+    /// 8 MiB chunk split and tail parallel-read split.
+    pub fn with_whole_page_reads(mut self, whole_page_reads: bool) -> Self {
+        self.whole_page_reads = whole_page_reads;
+        self
+    }
+
+    /// Set whether this backend prefers the lite scheduler.
+    pub fn with_prefers_lite_scheduler(mut self, prefers_lite: bool) -> Self {
+        self.prefers_lite_scheduler = prefers_lite;
+        self
+    }
 }
 
 impl std::fmt::Debug for BackendConfig {
@@ -127,8 +170,173 @@ impl std::fmt::Debug for BackendConfig {
         f.debug_struct("BackendConfig")
             .field("backend", &self.backend)
             .field("scheme", &self.scheme)
+            .field(
+                "has_range_reader_factory",
+                &self.range_reader_factory.is_some(),
+            )
+            .field("whole_page_reads", &self.whole_page_reads)
             .finish_non_exhaustive()
     }
+}
+
+/// Read-only runtime context passed to a [`RangeReaderFactory`].
+///
+/// The context deliberately does not expose a `&Storage` reference, which
+/// makes recursive calls back into `Storage::open_range_reader` impossible at
+/// compile time.
+#[derive(Debug, Clone)]
+pub struct ReaderOpenContext<'a> {
+    scheme: &'a str,
+    store_prefix: &'a str,
+    path: &'a Path,
+    known_size: Option<u64>,
+    expected_etag: Option<&'a str>,
+    block_size: usize,
+    effective_io_parallelism: usize,
+    io_parallelism_override: Option<usize>,
+    io_tracker: Arc<IOTracker>,
+}
+
+impl<'a> ReaderOpenContext<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        scheme: &'a str,
+        store_prefix: &'a str,
+        path: &'a Path,
+        known_size: Option<u64>,
+        expected_etag: Option<&'a str>,
+        block_size: usize,
+        effective_io_parallelism: usize,
+        io_parallelism_override: Option<usize>,
+        io_tracker: Arc<IOTracker>,
+    ) -> Self {
+        Self {
+            scheme,
+            store_prefix,
+            path,
+            known_size,
+            expected_etag,
+            block_size,
+            effective_io_parallelism,
+            io_parallelism_override,
+            io_tracker,
+        }
+    }
+
+    pub fn scheme(&self) -> &'a str {
+        self.scheme
+    }
+
+    pub fn store_prefix(&self) -> &'a str {
+        self.store_prefix
+    }
+
+    pub fn path(&self) -> &'a Path {
+        self.path
+    }
+
+    pub fn known_size(&self) -> Option<u64> {
+        self.known_size
+    }
+
+    /// Expected generation tag supplied by
+    /// [`Storage::open_with_expected_generation`](super::Storage::open_with_expected_generation).
+    ///
+    /// When this is `Some(etag)`, a [`RangeReaderFactory`] that returns
+    /// `Ok(Some(reader))` MUST verify that the opened object still matches both
+    /// this etag and [`Self::known_size`] (for example by delegating to
+    /// [`Self::open_local_fallback`] or by validating backend metadata). On a
+    /// mismatch it must return [`Error::Precondition`](super::Error::Precondition).
+    /// If the backend cannot validate generations, it MUST return `Ok(None)` so
+    /// that `Storage` falls back to its built-in generation-checked reader.
+    /// Factories must never silently ignore `expected_etag`.
+    pub fn expected_etag(&self) -> Option<&'a str> {
+        self.expected_etag
+    }
+
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Effective I/O parallelism after applying `StorageParams` and
+    /// environment overrides (always at least 1).
+    pub fn io_parallelism(&self) -> usize {
+        self.effective_io_parallelism
+    }
+
+    /// Explicit I/O parallelism override, or `None` when the provider default
+    /// should be used.
+    pub fn io_parallelism_override(&self) -> Option<usize> {
+        self.io_parallelism_override
+    }
+
+    pub fn io_tracker(&self) -> &Arc<IOTracker> {
+        &self.io_tracker
+    }
+
+    /// Open a local `LocalObjectReader` with IOTracker accounting, generation
+    /// checking and `RWF_NOWAIT` probing, using `local_fs_path` for the physical
+    /// file and `self.path` as the logical path exposed by the reader.
+    pub async fn open_local_fallback(
+        &self,
+        local_fs_path: &std::path::Path,
+    ) -> StorageResult<Box<dyn Reader>> {
+        if !local_fs_path.is_absolute() {
+            return Err(crate::storage::Error::InvalidInput {
+                source: Box::new(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "local_fs_path must be absolute",
+                )),
+            });
+        }
+        LocalObjectReader::open_at_local_path_with_tracker(
+            self.path,
+            local_fs_path,
+            self.block_size,
+            self.known_size,
+            Arc::clone(&self.io_tracker),
+            self.effective_io_parallelism,
+            self.expected_etag,
+        )
+        .await
+        .map_err(super::local_storage_error)
+    }
+}
+
+/// Factory that can provide a custom [`Reader`] for a storage backend.
+///
+/// Returning `Ok(None)` falls back to the storage backend's built-in reader.
+///
+/// # Generation consistency
+///
+/// When [`ReaderOpenContext::expected_etag`] is `Some(etag)` (passed by
+/// [`Storage::open_with_expected_generation`](super::Storage::open_with_expected_generation)),
+/// a factory that returns `Ok(Some(reader))` MUST ensure the opened object
+/// still matches both `etag` and [`ReaderOpenContext::known_size`] (for example
+/// via [`ReaderOpenContext::open_local_fallback`] or equivalent backend
+/// metadata validation), returning
+/// [`Error::Precondition`](super::Error::Precondition) on mismatch. A backend
+/// that cannot validate generations MUST return `Ok(None)` so that `Storage`
+/// falls back to its built-in generation-checked reader; it must never silently
+/// ignore `expected_etag`.
+///
+/// # I/O accounting
+///
+/// Custom readers bypass the `StorageBackend` wrapper. To keep
+/// [`Storage::io_stats_incremental`](super::Storage::io_stats_incremental)
+/// accurate, readers MUST report successful reads with actual transferred byte
+/// counts through [`ReaderOpenContext::io_tracker`]'s
+/// [`IOTracker::record_read`](crate::utils::tracking_store::IOTracker::record_read).
+/// Calling `io_tracker.begin_io("get")` and `IoMetricsGuard::record` is optional
+/// and only publishes transport metrics when the `metrics` feature is enabled;
+/// it does not update `io_stats_incremental()`. Failed or short reads must not
+/// report successful bytes.
+#[lance_derive::async_trait]
+pub trait RangeReaderFactory: std::fmt::Debug + Send + Sync {
+    async fn open_range_reader(
+        &self,
+        ctx: ReaderOpenContext<'_>,
+    ) -> StorageResult<Option<Box<dyn Reader>>>;
 }
 
 #[cfg(feature = "aws")]
@@ -591,6 +799,9 @@ impl StorageRegistry {
             config.native_s3_lister_backend = false;
             config.builtin_physical_store = None;
             config.opendal_path_encoding = false;
+            // A replacement backend may enforce its own read policy. A factory
+            // installed for the delegated backend must not bypass it.
+            config.range_reader_factory = None;
         }
         let builtin_physical_store = provider
             .builtin_physical_provider_token()
@@ -642,6 +853,9 @@ impl StorageRegistry {
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Result<Storage> {
         super::validate_io_parallelism(config.io_parallelism)?;
+        if config.max_iop_size == 0 {
+            return Err(Error::invalid_input("max_iop_size must be greater than 0"));
+        }
         let io_parallelism = params.resolved_io_parallelism(config.io_parallelism)?;
         let download_retry_count =
             StorageOptions::new(params.storage_options().cloned().unwrap_or_default())
@@ -668,6 +882,9 @@ impl StorageRegistry {
             block_size: config.block_size,
             has_explicit_block_size: config.has_explicit_block_size,
             max_iop_size: config.max_iop_size,
+            range_reader_factory: config.range_reader_factory,
+            whole_page_reads: config.whole_page_reads,
+            has_backend_wrapper: false,
             use_constant_size_upload_parts: config.use_constant_size_upload_parts,
             list_is_lexically_ordered: config.list_is_lexically_ordered,
             io_parallelism,

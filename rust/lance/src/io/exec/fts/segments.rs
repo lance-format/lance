@@ -421,17 +421,18 @@ pub fn cutoff_tie_unresolved(
 /// exceed instead. Read from the manifest, with no per-fragment I/O; a legacy
 /// fragment that does not record its row count falls back to no bound at all
 /// rather than to an undercount that would silently truncate the tie again.
-pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
+pub(super) async fn exhaustive_limit(dataset: &Dataset) -> Result<usize> {
+    let fragments = dataset.table_view().load_all_fragments().await?;
     let mut total: usize = 0;
-    for fragment in dataset.manifest.fragments.iter() {
+    for fragment in fragments.iter() {
         let Some(physical_rows) = fragment.physical_rows else {
-            return usize::MAX;
+            return Ok(usize::MAX);
         };
         total = total.saturating_add(physical_rows);
     }
     // A zero limit means "no results"; a dataset with no rows has none to
     // return anyway, and the collectors reject 0.
-    total.max(1)
+    Ok(total.max(1))
 }
 
 /// Whether a query's results are re-ranked onto the plan's sort key before
@@ -1497,6 +1498,41 @@ mod tests {
         assert!(super::cutoff_tie_unresolved(&ranked, Some(2), Some(4)));
         let unordered = [1.0, 1.0, 1.0, 2.0];
         assert!(!super::cutoff_tie_unresolved(&unordered, Some(2), Some(4)));
+    }
+
+    #[tokio::test]
+    async fn test_exhaustive_limit_reads_via_table_view() {
+        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "i",
+                lance_datagen::array::step::<arrow_array::types::Int32Type>(),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(5))
+            .await
+            .unwrap();
+        assert_eq!(super::exhaustive_limit(&dataset).await.unwrap(), 10);
+
+        let mut restricted = (*dataset.manifest).clone();
+        restricted.fragments = Arc::new(vec![dataset.fragments()[0].clone()]);
+        let detached = dataset.with_manifest_view(Arc::new(restricted));
+        assert_eq!(super::exhaustive_limit(&detached).await.unwrap(), 5);
+
+        let mut missing_rows = (*dataset.manifest).clone();
+        let mut frag = dataset.fragments()[0].clone();
+        frag.physical_rows = None;
+        missing_rows.fragments = Arc::new(vec![frag]);
+        let missing_ds = dataset.with_manifest_view(Arc::new(missing_rows));
+        assert_eq!(
+            super::exhaustive_limit(&missing_ds).await.unwrap(),
+            usize::MAX
+        );
+
+        let mut empty = (*dataset.manifest).clone();
+        empty.fragments = Arc::new(Vec::new());
+        let empty_ds = dataset.with_manifest_view(Arc::new(empty));
+        assert_eq!(super::exhaustive_limit(&empty_ds).await.unwrap(), 1);
     }
 
     fn segment(name: &str, index_version: i32) -> IndexMetadata {

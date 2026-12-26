@@ -1124,6 +1124,8 @@ mod tests {
     /// Lends 4096-aligned blocks of a fixed size, or of the requested length rounded up to
     /// 4096 when `block` is `None`, and reports the block size as the loan's capacity.
     struct SizedPoolAllocator {
+        // The pool is global, but only this thread's synchronous read should borrow from it.
+        test_thread: std::thread::ThreadId,
         block: Option<usize>,
         /// Whether to report the capacity (`with_capacity`) or not (`new`).
         report: bool,
@@ -1134,6 +1136,9 @@ mod tests {
     // capacity, which covers every `len` the test asks for, and stays valid until `release`.
     unsafe impl crate::buffer_pool::DirectBufAllocator for SizedPoolAllocator {
         fn alloc(&self, len: usize) -> Option<crate::buffer_pool::PoolBuf> {
+            if std::thread::current().id() != self.test_thread {
+                return None;
+            }
             let capacity = self.block.unwrap_or(len.next_multiple_of(4096));
             if len > capacity {
                 return None;
@@ -1177,6 +1182,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         crate::buffer_pool::set_direct_buf_allocator(Some(Arc::new(SizedPoolAllocator {
+            test_thread: std::thread::current().id(),
             block,
             report,
             releases: releases.clone(),

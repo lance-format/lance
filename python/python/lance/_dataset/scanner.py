@@ -507,6 +507,19 @@ def _bind_nanoseconds_as_microseconds(t: pa.DataType) -> pa.DataType:
     return t
 
 
+def _bind_dates_as_microseconds(t: pa.DataType) -> pa.DataType:
+    """Replace ``date32`` and ``date64`` in *t* with ``timestamp("us")``, also
+    inside structs."""
+    if pa.types.is_date(t):
+        return pa.timestamp("us")
+    if pa.types.is_struct(t):
+        fields = [t.field(i) for i in range(t.num_fields)]
+        return pa.struct(
+            [f.with_type(_bind_dates_as_microseconds(f.type)) for f in fields]
+        )
+    return t
+
+
 def _widen_for_substrait(
     t: pa.DataType, decode_dictionaries: bool = False
 ) -> pa.DataType:
@@ -691,6 +704,26 @@ def _substrait_bindable_field(
     return pa.field(f"__unlikely_name_placeholder_{index}", pa.int8())
 
 
+def _decoded_schema(fields: Iterable[pa.Field]) -> pa.Schema:
+    """Return the schema that binds dictionaries as their values, and columns that
+    need a placeholder as one that a null check accepts."""
+    named = [
+        _substrait_bindable_field(field, i, named=True)
+        for i, field in enumerate(fields)
+    ]
+    return pa.schema(
+        [
+            field.with_type(
+                _widen_for_substrait(
+                    _bind_nanoseconds_as_microseconds(field.type),
+                    decode_dictionaries=True,
+                )
+            )
+            for field in named
+        ]
+    )
+
+
 def _serialize_expression(
     expression: pa.compute.Expression, schema: pa.Schema
 ) -> bytes:
@@ -738,27 +771,27 @@ def _serialize_expression(
             except pa.ArrowException:
                 # PyArrow also casts a dictionary column to compare it. A column
                 # that needs a placeholder can still be checked for nulls.
-                named_schema = [
-                    _substrait_bindable_field(field, i, named=True)
-                    for i, field in enumerate(schema)
-                ]
-                decoded_schema = pa.schema(
-                    [
-                        field.with_type(
-                            _widen_for_substrait(
-                                _bind_nanoseconds_as_microseconds(field.type),
-                                decode_dictionaries=True,
-                            )
-                        )
-                        for field in named_schema
-                    ]
-                )
+                decoded_schema = _decoded_schema(schema)
                 try:
                     serialized = serialize_expressions(
                         [expression], ["my_filter"], decoded_schema
                     )
                 except pa.ArrowException:
-                    raise err
+                    # PyArrow casts a date column to compare it with a datetime. Try
+                    # this last: Lance cannot compare a date with a timestamp outside
+                    # the years 1678 to 2261.
+                    dates_schema = _decoded_schema(
+                        field.with_type(_bind_dates_as_microseconds(field.type))
+                        for field in schema
+                    )
+                    if dates_schema == decoded_schema:
+                        raise err
+                    try:
+                        serialized = serialize_expressions(
+                            [expression], ["my_filter"], dates_schema
+                        )
+                    except pa.ArrowException:
+                        raise err
                 # Lance and PyArrow differ on `isin` with a float list and large
                 # integers, on `if_else` with a null condition, and on NaN. Keep
                 # rejecting them here, so that a filter does not select, or
@@ -1098,6 +1131,14 @@ def _coerce_query_vector(
             )
         if not is_int8_target:
             query = query.cast(query_float_type)
+    elif (
+        target_element_type is not None
+        and not is_int8_target
+        and query.type != target_element_type
+    ):
+        # Arrow arrays and Series keep their own precision up to here, and the
+        # scanner only converts Float32 queries to the column's element type.
+        query = _cast_query_array(query, query_float_type)
 
     if is_int8_target:
         query = query.cast(target_element_type)
@@ -1159,7 +1200,7 @@ def _build_vector_search_query(
         The query vector. For fixed-size vector columns, this may be a 2-D
         array-like or an Arrow list, large-list, or fixed-size-list array of query
         vectors. Arrow arrays of one-dimensional fixed-shape tensors are also
-        accepted. Arrow inputs may be chunked. Nested Arrow inputs keep their
+        accepted. Arrow inputs may be chunked. Arrow and pandas inputs keep their
         element type when it matches the search column and use Float32 otherwise.
         Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a

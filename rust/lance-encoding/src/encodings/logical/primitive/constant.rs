@@ -3,8 +3,14 @@
 
 use std::{any::Any, collections::VecDeque, ops::Range, sync::Arc};
 
-use arrow_array::{Array, ArrayRef, cast::AsArray, make_array, new_empty_array, new_null_array};
-use arrow_buffer::{ArrowNativeType, ScalarBuffer};
+use arrow_array::{
+    Array, ArrayRef, ArrowPrimitiveType, BooleanArray, FixedSizeBinaryArray, GenericByteArray,
+    OffsetSizeTrait, PrimitiveArray,
+    cast::AsArray,
+    downcast_primitive, make_array, new_empty_array, new_null_array,
+    types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type},
+};
+use arrow_buffer::{ArrowNativeType, BooleanBuffer, Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use bytes::Bytes;
 use futures::FutureExt;
@@ -774,6 +780,125 @@ impl DecodeConstantTask {
         })
     }
 
+    fn repeat_bytes(value: &[u8], num_values: usize) -> Option<Buffer> {
+        let value_len = value.len();
+        let total_bytes = num_values.checked_mul(value_len)?;
+        if total_bytes == 0 {
+            return Some(Buffer::from(&[] as &[u8]));
+        }
+        let mut buf = Vec::with_capacity(total_bytes);
+        if value_len == 1 {
+            buf.resize(total_bytes, value[0]);
+        } else {
+            let mut filled = value_len;
+            buf.extend_from_slice(value);
+            while filled < total_bytes {
+                let copy = filled.min(total_bytes - filled);
+                buf.extend_from_within(..copy);
+                filled += copy;
+            }
+        }
+        Some(Buffer::from(buf))
+    }
+
+    fn fill_primitive<T: ArrowPrimitiveType>(
+        scalar: &ArrayRef,
+        data_type: &DataType,
+        num_values: usize,
+    ) -> ArrayRef {
+        let value = scalar.as_primitive::<T>().value(0);
+        let values = ScalarBuffer::from(vec![value; num_values]);
+        Arc::new(PrimitiveArray::<T>::new(values, None).with_data_type(data_type.clone()))
+    }
+
+    fn fill_variable_width<T: ByteArrayType>(value: &[u8], num_values: usize) -> Option<ArrayRef> {
+        let value_len = value.len();
+        let total_bytes = num_values.checked_mul(value_len)?;
+        if !T::Offset::IS_LARGE && i32::try_from(total_bytes).is_err() {
+            return None;
+        }
+        let num_offsets = num_values.checked_add(1)?;
+        let values = Self::repeat_bytes(value, num_values)?;
+        let mut offsets = Vec::with_capacity(num_offsets);
+        if value_len == 0 {
+            offsets.resize(num_offsets, T::Offset::from_usize(0)?);
+        } else {
+            let mut cur = 0usize;
+            offsets.push(T::Offset::from_usize(0)?);
+            for _ in 0..num_values {
+                cur += value_len;
+                offsets.push(T::Offset::from_usize(cur)?);
+            }
+        }
+        let offsets = OffsetBuffer::new(ScalarBuffer::from(offsets));
+        // SAFETY: `value` comes from an existing valid array of type `T`, and `offsets`
+        // starts at 0, ends at `total_bytes`, and is monotonically non-decreasing.
+        let array = unsafe { GenericByteArray::<T>::new_unchecked(offsets, values, None) };
+        Some(Arc::new(array))
+    }
+
+    fn repeat_scalar_fast(&self, num_values: usize) -> Option<ArrayRef> {
+        if self.scalar.len() != 1 {
+            return None;
+        }
+        let data_type = self.scalar.data_type();
+        if self.scalar.is_null(0) {
+            return Some(new_null_array(data_type, num_values));
+        }
+        if matches!(data_type, DataType::Boolean) {
+            let value = self.scalar.as_boolean().value(0);
+            let buffer = if value {
+                BooleanBuffer::new_set(num_values)
+            } else {
+                BooleanBuffer::new_unset(num_values)
+            };
+            return Some(Arc::new(BooleanArray::new(buffer, None)));
+        }
+
+        macro_rules! fill_prim_helper {
+            ($t:ty) => {
+                return Some(Self::fill_primitive::<$t>(
+                    &self.scalar,
+                    data_type,
+                    num_values,
+                ))
+            };
+        }
+        downcast_primitive! {
+            data_type => (fill_prim_helper),
+            _ => {}
+        }
+
+        match data_type {
+            DataType::Utf8 => Self::fill_variable_width::<Utf8Type>(
+                self.scalar.as_string::<i32>().value(0).as_bytes(),
+                num_values,
+            ),
+            DataType::LargeUtf8 => Self::fill_variable_width::<LargeUtf8Type>(
+                self.scalar.as_string::<i64>().value(0).as_bytes(),
+                num_values,
+            ),
+            DataType::Binary => Self::fill_variable_width::<BinaryType>(
+                self.scalar.as_binary::<i32>().value(0),
+                num_values,
+            ),
+            DataType::LargeBinary => Self::fill_variable_width::<LargeBinaryType>(
+                self.scalar.as_binary::<i64>().value(0),
+                num_values,
+            ),
+            DataType::FixedSizeBinary(byte_width) if *byte_width > 0 => {
+                let value = self.scalar.as_fixed_size_binary().value(0);
+                let values = Self::repeat_bytes(value, num_values)?;
+                Some(Arc::new(FixedSizeBinaryArray::new(
+                    *byte_width,
+                    values,
+                    None,
+                )))
+            }
+            _ => None,
+        }
+    }
+
     /// Repeats the scalar once per visible item.  Items that are null (definition
     /// level > 0) are materialized as nulls instead of copies of the scalar so that
     /// a large scalar with many null slots does not amplify into an oversized array
@@ -814,6 +939,10 @@ impl DecodeConstantTask {
             );
             debug_assert_eq!(indices.len() as u64, num_values);
             return Ok(arrow_select::take::take(source.as_ref(), &indices, None)?);
+        }
+
+        if let Some(array) = self.repeat_scalar_fast(num_values as usize) {
+            return Ok(array);
         }
 
         let indices = arrow_array::UInt64Array::from(vec![0u64; num_values as usize]);
@@ -1030,5 +1159,137 @@ mod tests {
         let array =
             arrow_array::make_array(decoded.data.into_arrow(DataType::Int32, true).unwrap());
         assert!(estimate.bytes >= array.get_buffer_memory_size() as u64);
+    }
+
+    fn make_task(
+        scalar: ArrayRef,
+        def_meaning: Arc<[DefinitionInterpretation]>,
+        max_visible_def: u16,
+    ) -> DecodeConstantTask {
+        DecodeConstantTask {
+            scalar,
+            rep: None,
+            def: None,
+            level_slices: vec![],
+            visible_items_total: 0,
+            def_meaning,
+            max_visible_def,
+        }
+    }
+
+    fn take_oracle(scalar: &ArrayRef, num_values: u64) -> ArrayRef {
+        let indices = arrow_array::UInt64Array::from(vec![0u64; num_values as usize]);
+        arrow_select::take::take(scalar.as_ref(), &indices, None).unwrap()
+    }
+
+    #[test]
+    fn materialize_values_matches_take_oracle() {
+        use arrow_array::{
+            BinaryArray, Decimal128Array, Float64Array, Int32Array, ListArray, NullArray,
+            StructArray, TimestampNanosecondArray,
+        };
+        use arrow_schema::Field;
+
+        let ts_tz = TimestampNanosecondArray::from(vec![1_700_000_000_000_000_000_i64])
+            .with_timezone("UTC");
+        let dec = Decimal128Array::from(vec![12345_i128])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        let fsb = FixedSizeBinaryArray::try_from_iter(std::iter::once(&[1u8, 2, 3, 4])).unwrap();
+        let fsb_empty = FixedSizeBinaryArray::from(
+            arrow_data::ArrayData::builder(DataType::FixedSizeBinary(0))
+                .len(1)
+                .add_buffer(Buffer::from(&[] as &[u8]))
+                .build()
+                .unwrap(),
+        );
+        let struct_arr = StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Int32, false)),
+            Arc::new(Int32Array::from(vec![99])) as ArrayRef,
+        )]);
+        let empty_struct = StructArray::new_empty_fields(1, None);
+        let list_arr =
+            ListArray::from_iter_primitive::<arrow_array::types::Int32Type, _, _>(vec![Some(
+                vec![Some(1), Some(2)],
+            )]);
+
+        let scalars: Vec<ArrayRef> = vec![
+            Arc::new(NullArray::new(1)),
+            new_null_array(&DataType::Int32, 1),
+            new_null_array(&DataType::Utf8, 1),
+            new_null_array(&DataType::Boolean, 1),
+            Arc::new(BooleanArray::from(vec![true])),
+            Arc::new(BooleanArray::from(vec![false])),
+            Arc::new(Int32Array::from(vec![42])),
+            Arc::new(Float64Array::from(vec![3.25])),
+            Arc::new(ts_tz),
+            Arc::new(dec),
+            Arc::new(StringArray::from(vec![""])),
+            Arc::new(StringArray::from(vec!["hello"])),
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(LargeStringArray::from(vec![""])),
+            Arc::new(LargeStringArray::from(vec!["world"])),
+            Arc::new(BinaryArray::from(vec![b"".as_slice()])),
+            Arc::new(BinaryArray::from(vec![b"\x01\x02\x03".as_slice()])),
+            Arc::new(LargeBinaryArray::from(vec![b"".as_slice()])),
+            Arc::new(LargeBinaryArray::from(vec![b"xyz".as_slice()])),
+            Arc::new(fsb),
+            Arc::new(fsb_empty),
+            Arc::new(struct_arr),
+            Arc::new(empty_struct),
+            Arc::new(list_arr),
+        ];
+
+        for scalar in scalars {
+            let task = make_task(
+                scalar.clone(),
+                Arc::from([DefinitionInterpretation::AllValidItem]),
+                0,
+            );
+            for num_values in [0u64, 1, 17, 1024] {
+                let actual = task.materialize_values(None, num_values).unwrap();
+                let expected = if num_values == 0 {
+                    new_empty_array(scalar.data_type())
+                } else {
+                    take_oracle(&scalar, num_values)
+                };
+                assert_eq!(actual.data_type(), expected.data_type());
+                assert_eq!(actual.as_ref(), expected.as_ref());
+            }
+        }
+
+        // Verify empty struct with explicit empty fields
+        let empty_fields_struct = Arc::new(StructArray::new_empty_fields(1, None));
+        let task = make_task(
+            empty_fields_struct,
+            Arc::from([DefinitionInterpretation::AllValidItem]),
+            0,
+        );
+        let out = task.materialize_values(None, 5).unwrap();
+        assert_eq!(out.len(), 5);
+        assert_eq!(out.null_count(), 0);
+    }
+
+    #[test]
+    fn materialize_values_all_valid_item_hidden_slot() {
+        use arrow_array::Int32Array;
+
+        let task = make_task(
+            Arc::new(Int32Array::from(vec![42])),
+            Arc::from([DefinitionInterpretation::AllValidItem]),
+            1,
+        );
+        let def = [0u16, 1, 0, 2, 1];
+        let out = task.materialize_values(Some(&def), 4).unwrap();
+        let arr = out.as_primitive::<arrow_array::types::Int32Type>();
+        assert_eq!(arr.values(), &[42, 0, 42, 0]);
+        assert_eq!(arr.null_count(), 0);
+    }
+
+    #[test]
+    fn fill_variable_width_i32_overflow_returns_none() {
+        // `i32::MAX as usize + 1` bytes must fall back instead of wrapping offsets.
+        let half = vec![b'a'; 1 << 20]; // 1 MiB
+        assert!(DecodeConstantTask::fill_variable_width::<Utf8Type>(&half, 2048).is_none());
     }
 }

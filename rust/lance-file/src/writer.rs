@@ -27,6 +27,21 @@ pub use field_types::FieldTypeMismatch;
 pub(crate) const PAGE_BUFFER_ALIGNMENT: usize =
     lance_encoding::encoder::DEFAULT_PAGE_BUFFER_ALIGNMENT as usize;
 pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER_MAX_PAGE_BYTES";
+pub(crate) const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(crate) fn parse_max_page_bytes(raw: &str) -> u64 {
+    lance_core::utils::parse::parse_env_int(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, raw, 1)
+        .unwrap_or_else(|error| {
+            log::warn!("{error}, using default");
+            MAX_PAGE_BYTES as u64
+        })
+}
+
+pub(crate) fn read_env_max_page_bytes() -> u64 {
+    std::env::var(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES)
+        .map(|value| parse_max_page_bytes(&value))
+        .unwrap_or(MAX_PAGE_BYTES as u64)
+}
 
 /// Summary of a completed Lance file write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -556,3 +571,17 @@ impl FileWriter {
 #[cfg(test)]
 #[path = "writer_tests.rs"]
 pub(crate) mod writer_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_max_page_bytes() {
+        assert_eq!(parse_max_page_bytes("2097152"), 2_097_152);
+        assert_eq!(parse_max_page_bytes(" 4096\n"), 4_096);
+        assert_eq!(parse_max_page_bytes("0"), MAX_PAGE_BYTES as u64);
+        assert_eq!(parse_max_page_bytes(" 0 "), MAX_PAGE_BYTES as u64);
+        assert_eq!(parse_max_page_bytes("not-a-number"), MAX_PAGE_BYTES as u64);
+    }
+}

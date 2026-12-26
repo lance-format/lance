@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 
 use crate::expr::safe_coerce_scalar;
-use crate::numeric_coercion::{extract_literal, rewrite as rewrite_numeric};
+use crate::numeric_coercion::{extract_literal, fold_decimal_casts, rewrite as rewrite_numeric};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::logical_expr::expr::Case;
@@ -186,6 +186,7 @@ fn simplify_constant(expr: Expr) -> Option<ScalarValue> {
     let simplifier = ExprSimplifier::new(context.build());
     let folded = simplifier
         .coerce(expr, &schema)
+        .and_then(|expr| fold_decimal_casts(expr, &schema, &|part| simplifier.simplify(part)))
         .and_then(|expr| simplifier.simplify(expr))
         .ok()?;
     match folded {

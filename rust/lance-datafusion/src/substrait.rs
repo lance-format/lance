@@ -1693,7 +1693,58 @@ pub async fn parse_aggregate_rel_with_extensions(
     let group_by = parse_groupings(aggregate_rel, &df_schema, &consumer.inner).await?;
     let aggregates = parse_measures(aggregate_rel, &df_schema, &consumer).await?;
 
-    Ok(Aggregate::new(group_by, aggregates))
+    let aggregate = Aggregate::new(group_by, aggregates);
+    match aggregate_rel
+        .common
+        .as_ref()
+        .and_then(|c| c.emit_kind.as_ref())
+    {
+        Some(EmitKind::Emit(emit)) => apply_aggregate_emit(aggregate, &emit.output_mapping),
+        _ => Ok(aggregate),
+    }
+}
+
+// Aggregate emits all grouping keys before its measures. We can fold a
+// projection into those expressions only if it preserves the grouping itself.
+fn apply_aggregate_emit(aggregate: Aggregate, mapping: &[i32]) -> Result<Aggregate> {
+    let key_count = aggregate.group_by.len();
+    let field_count = key_count + aggregate.aggregates.len();
+    if mapping.is_empty() || mapping.len() < key_count {
+        return Err(Error::not_supported(
+            "Substrait aggregate output mapping must retain all grouping keys and at least one output",
+        ));
+    }
+    if mapping
+        .iter()
+        .map(|&field| field as usize)
+        .eq(0..field_count)
+    {
+        return Ok(aggregate);
+    }
+    let mut fields = aggregate
+        .group_by
+        .into_iter()
+        .chain(aggregate.aggregates)
+        .map(Some)
+        .collect::<Vec<_>>();
+    let mut output = Vec::with_capacity(mapping.len());
+    for (position, &index) in mapping.iter().enumerate() {
+        let Some(field) = fields.get_mut(index as usize) else {
+            return Err(Error::invalid_input(format!(
+                "Substrait aggregate output mapping index {index} is outside {field_count} output fields"
+            )));
+        };
+        if (position < key_count) != ((index as usize) < key_count) {
+            return Err(Error::not_supported(
+                "Substrait aggregate output mapping must retain all grouping keys before the measures",
+            ));
+        }
+        output.push(field.take().ok_or_else(|| Error::not_supported(format!(
+            "Substrait aggregate output mapping repeats field {index}; this requires a post-aggregate projection"
+        )))?);
+    }
+    let measures = output.split_off(key_count);
+    Ok(Aggregate::new(output, measures))
 }
 
 /// Parse an AggregateRel proto with default extensions.

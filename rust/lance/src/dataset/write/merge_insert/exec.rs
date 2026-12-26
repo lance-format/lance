@@ -38,7 +38,7 @@ use crate::dataset::write::{CommitArtifacts, TargetBaseInfo};
 use ledger::ControlColumnIndices;
 
 #[derive(Debug)]
-pub(super) enum MergeInsertWriteResult {
+pub(in crate::dataset) enum MergeInsertWriteResult {
     RewriteRows {
         deletions: DeletionArtifacts,
         updated_fragments: Vec<Fragment>,
@@ -55,13 +55,14 @@ pub(super) enum MergeInsertWriteResult {
 
 /// Physical outputs emitted by merge-insert execution before lowering into a
 /// legacy or staged transaction.
-pub(super) struct MergeInsertOutput {
+pub(in crate::dataset) struct MergeInsertOutput {
     pub(super) read_version: u64,
-    pub(super) write_result: MergeInsertWriteResult,
-    pub(super) inserted_rows_filter: Option<KeyExistenceFilter>,
-    pub(super) target_bases_info: Option<Vec<TargetBaseInfo>>,
+    pub(in crate::dataset) write_result: MergeInsertWriteResult,
+    pub(in crate::dataset) inserted_rows_filter: Option<KeyExistenceFilter>,
+    pub(in crate::dataset) condition_target_columns: Vec<String>,
+    pub(in crate::dataset) target_bases_info: Option<Vec<TargetBaseInfo>>,
     pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
-    pub(super) stats: MergeStats,
+    pub(in crate::dataset) stats: MergeStats,
 }
 
 impl std::fmt::Debug for MergeInsertOutput {
@@ -70,6 +71,7 @@ impl std::fmt::Debug for MergeInsertOutput {
             .field("read_version", &self.read_version)
             .field("write_result", &self.write_result)
             .field("inserted_rows_filter", &self.inserted_rows_filter)
+            .field("condition_target_columns", &self.condition_target_columns)
             .field(
                 "target_bases_count",
                 &self.target_bases_info.as_ref().map(Vec::len),
@@ -106,7 +108,7 @@ impl MergeInsertOutput {
         }
     }
 
-    pub(super) fn commit_artifacts(&self) -> CommitArtifacts {
+    pub(in crate::dataset) fn commit_artifacts(&self) -> CommitArtifacts {
         let (data_fragments, data_files, deletion_files) = match &self.write_result {
             MergeInsertWriteResult::RewriteRows {
                 deletions,

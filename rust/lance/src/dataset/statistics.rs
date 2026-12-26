@@ -157,7 +157,12 @@ pub(super) async fn collect_current_data_stats(
         SchedulerConfig::max_bandwidth(dataset.table_state.storage.as_ref()),
     );
     let schema = dataset.schema().clone();
-    let fragments = dataset.fragments().as_ref().clone();
+    let fragments = dataset
+        .table_view()
+        .load_all_fragments()
+        .await?
+        .as_ref()
+        .clone();
     futures::stream::iter(fragments)
         .map(|fragment| {
             let file_fragment = FileFragment::new(dataset.clone(), fragment);
@@ -1035,7 +1040,7 @@ async fn remaining_fragments_for_row_ids<'a>(
 ) -> Result<&'a HashMap<u32, Fragment>> {
     if cache.is_none() {
         let mut fragments = HashMap::new();
-        for fragment in dataset.fragments().iter() {
+        for fragment in dataset.table_view().load_all_fragments().await?.iter() {
             fragments.insert(fragment.id as u32, fragment.clone());
         }
         let version_numbers = dataset

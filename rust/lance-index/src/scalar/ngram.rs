@@ -1034,10 +1034,7 @@ pub struct NGramIndexBuilderOptions {
 
 // A higher value will use more RAM.  A lower value will have to do more spilling
 static DEFAULT_TOKENS_PER_SPILL: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_NGRAM_TOKENS_PER_SPILL")
-        .unwrap_or_else(|_| "1000000000".to_string())
-        .parse()
-        .expect("failed to parse LANCE_NGRAM_TOKENS_PER_SPILL")
+    lance_core::utils::parse::parse_env_int_or("LANCE_NGRAM_TOKENS_PER_SPILL", 1_000_000_000, 0)
 });
 // How many partitions to use for shuffling out the work.  We slightly
 // over-allocate this since the amount of work per-partition is not uniform.
@@ -1045,18 +1042,15 @@ static DEFAULT_TOKENS_PER_SPILL: LazyLock<usize> = LazyLock::new(|| {
 // Increasing this may increase the performance but it could increase RAM (since we will spill less often)
 // and could hurt performance (since there will be more files at the end for the final spill)
 static DEFAULT_NUM_PARTITIONS: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_NGRAM_NUM_PARTITIONS")
-        .map(|s| s.parse().expect("failed to parse LANCE_NGRAM_PARALLELISM"))
-        .unwrap_or((get_global_num_compute_intensive_cpus() * 4).max(128))
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_NGRAM_NUM_PARTITIONS",
+        (get_global_num_compute_intensive_cpus() * 4).max(128),
+        0,
+    )
 });
 // Just enough so that tokenizing is faster than I/O
 static DEFAULT_TOKENIZE_PARALLELISM: LazyLock<usize> = LazyLock::new(|| {
-    std::env::var("LANCE_NGRAM_TOKENIZE_PARALLELISM")
-        .map(|s| {
-            s.parse()
-                .expect("failed to parse LANCE_NGRAM_TOKENIZE_PARALLELISM")
-        })
-        .unwrap_or(8)
+    lance_core::utils::parse::parse_env_int_or("LANCE_NGRAM_TOKENIZE_PARALLELISM", 8, 0)
 });
 
 impl Default for NGramIndexBuilderOptions {
@@ -1409,7 +1403,7 @@ impl NGramIndexBuilder {
     fn from_state(state: NGramIndexBuildState, options: NGramIndexBuilderOptions) -> Result<Self> {
         let tokenizer = NGRAM_TOKENIZER.clone();
 
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(
             LanceIndexStore::new(
                 Arc::new(Storage::local()),

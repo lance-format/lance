@@ -180,6 +180,9 @@ impl Scanner {
     /// scan with [`Self::try_into_stream_with_metadata`] to observe
     /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
     /// at successful end-of-stream.
+    ///
+    /// A zero vector has no cosine distance. A cosine search leaves out rows that
+    /// store one, and a zero query returns one empty page with no next page token.
     pub fn paginate(&mut self, request: super::PageRequest) -> &mut Self {
         self.pagination = Some(request);
         self
@@ -380,7 +383,7 @@ impl Scanner {
         Ok(self.set_projection_plan(plan))
     }
 
-    pub(in crate::dataset) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
+    pub(crate) fn set_projection_plan(&mut self, plan: ProjectionPlan) -> &mut Self {
         self.explicit_projection = true;
         self.projection_plan = plan;
         if self.legacy_with_row_id {
