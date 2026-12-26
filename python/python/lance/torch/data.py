@@ -71,34 +71,40 @@ def _is_blob_column(field: pa.Field) -> bool:
     )
 
 
+def _field_named(parent: Union[pa.Schema, pa.StructType], name: str):
+    """The field *name*, or else the first one that matches ignoring ASCII case.
+
+    This is the rule of ``resolve_column`` in ``lance-datafusion``."""
+    index = parent.get_field_index(name)
+    if index >= 0:
+        return parent.field(index)
+    lower = name.encode().lower()  # Only bytes.lower() keeps non-ASCII letters.
+    return next((f for f in parent if f.name.encode().lower() == lower), None)
+
+
 def _field_at_path(
     schema: pa.Schema, path: str
 ) -> Tuple[Optional[pa.Field], Optional[str]]:
     """The field of a column path such as ``a.b`` or ``` `my column` ```, and its path
     with the stored names. Both are None if *path* is no such path.
 
-    Like SQL, this ignores the case of a name if only one field matches then."""
-    index = schema.get_field_index(path)
-    if index >= 0:
-        return schema.field(index), path
+    As in a scan, a top-level column with *path* as its name comes first."""
+    field = _field_named(schema, path)
+    if field is not None:
+        return field, _format_field_path([field.name])
     try:
         names = _parse_field_path(path)
     except ValueError:
         return None, None
-    parent, field, stored = schema, None, []
+    parent, stored = schema, []
     for name in names:
         if field is not None:
             if not pa.types.is_struct(field.type):
                 return None, None
             parent = field.type
-        index = parent.get_field_index(name)
-        if index >= 0:
-            field = parent.field(index)
-        else:
-            matches = [f for f in parent if f.name.lower() == name.lower()]
-            if len(matches) != 1:
-                return None, None
-            (field,) = matches
+        field = _field_named(parent, name)
+        if field is None:
+            return None, None
         stored.append(field.name)
     return field, _format_field_path(stored)
 
@@ -776,22 +782,19 @@ class LanceDataset(torch.utils.data.IterableDataset):
             field, stored = _field_at_path(schema, source)
             if field is None or not _is_blob_column(field):
                 continue
-            if (
-                isinstance(self.columns, dict)
-                and schema.get_field_index(source) < 0
-                and not self._sql_selects_blob(source)
-            ):
+            if schema.get_field_index(source) < 0 and not self._selects_blob(source):
                 continue
             logging.debug("Column %s is a Blob column", col)
             blob_cols[col] = stored
         return blob_cols
 
-    def _sql_selects_blob(self, path: str) -> bool:
-        """Whether SQL reads the path of a blob column as that column. For example,
-        ``meta.score-1`` is a subtraction."""
+    def _selects_blob(self, path: str) -> bool:
+        """Whether a scan reads the path of a blob column as that column. For example,
+        ``meta.score-1`` is a subtraction in SQL."""
+        columns = {path: path} if isinstance(self.columns, dict) else [path]
         try:
-            scanner = self.dataset.scanner(columns={"value": path}, with_row_id=True)
-            field = scanner.projected_schema.field("value")
+            scanner = self.dataset.scanner(columns=columns, with_row_id=True)
+            field = scanner.projected_schema.field(path)
         except ValueError:
             # Reading the column reports the error.
             return False

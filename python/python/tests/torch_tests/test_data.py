@@ -1919,6 +1919,55 @@ def test_blob_column_name_in_other_case(tmp_path):
         assert [file.read() for file in batch[name]] == [b"a", b"b"]
 
 
+def test_blob_column_name_with_backticks(tmp_path):
+    names = ["`image`", "image", "a`b", "`id`"]
+    blobs = [lance.blob_array([name.encode()]) for name in names]
+    fields = [lance.blob_field(name) for name in names]
+    schema = pa.schema(
+        [*fields, pa.field("id", "int64"), pa.field("`image2`", "int64")]
+    )
+    schema = schema.append(lance.blob_field("image2"))
+    table = pa.table([*blobs, [1], [2], lance.blob_array([b"image2"])], schema=schema)
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+
+    def read(columns):
+        (batch,) = LanceDataset(
+            ds, batch_size=1, columns=columns, to_tensor_fn=lambda batch, **_: batch
+        )
+        values = {name: batch[name][0] for name in columns}
+        return {
+            name: value.read().decode() if isinstance(value, lance.BlobFile) else value
+            for name, value in values.items()
+        }
+
+    assert read(names) == {name: name for name in names}
+    # SQL also takes a column of that name first, and then reads the quotes.
+    assert read({name: name for name in names}) == {name: name for name in names}
+    quoted = {"a": "`IMAGE`", "b": "```image```", "c": "`a``b`", "d": "`image2`"}
+    assert read(quoted) == {
+        "a": "`image`",
+        "b": "`image`",
+        "c": "a`b",
+        "d": pa.scalar(2),
+    }
+
+
+def test_blob_column_name_like_other_names(tmp_path):
+    """Names are resolved as in a scan, which takes the first match in ASCII case."""
+    names = ["`foo`", "`FOO`", "foo", "`é`", "É"]
+    table = pa.table(
+        [lance.blob_array([name.encode()]) for name in names],
+        schema=pa.schema([lance.blob_field(name) for name in names]),
+    )
+    ds = lance.write_dataset(table, tmp_path, data_storage_version="2.2")
+    for columns in (["`Foo`", "`É`"], {"`Foo`": "`Foo`", "`É`": "`É`"}):
+        (batch,) = LanceDataset(
+            ds, batch_size=1, columns=columns, to_tensor_fn=lambda batch, **_: batch
+        )
+        assert batch["`Foo`"][0].read() == b"`foo`"
+        assert batch["`É`"][0].read() == "É".encode()
+
+
 def test_nested_blob_column_with_filtered_samples(tmp_path):
     blobs = lance.blob_array([b"a", b"b", b"c", b"d"])
     meta = pa.StructArray.from_arrays([blobs], fields=[lance.blob_field("image")])
