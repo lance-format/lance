@@ -249,7 +249,8 @@ if _PANDAS_AVAILABLE:
             if isinstance(other, PandasBFloat16Array):
                 return other._to_float32()
             if type(other) in (int, float):
-                # NumPy also rounds a Python number to the type of the array.
+                # Round to bfloat16, as NumPy rounds a Python number to float32 for
+                # a float32 array. A NumPy scalar keeps its exact value.
                 other = BFloat16(other)
             if isinstance(other, BFloat16):
                 return np.float32(other.as_float())
