@@ -11,7 +11,7 @@
 //!
 //! - **Cache Key**: SHA-256 of the table location and the full api_key / auth_token
 //! - **TTL**: Half of the credential's remaining lifetime, capped at 30 minutes
-//! - **Eviction**: Credentials are evicted when TTL expires or when explicitly cleared
+//! - **Eviction**: Stale entries are removed on every cache miss, or when explicitly cleared
 //!
 //! ## Example
 //!
@@ -236,6 +236,10 @@ impl CredentialVendor for CachingCredentialVendor {
             };
 
             let mut cache = self.cache.write().await;
+            // Keys include the full auth token, so rotated tokens never hit their
+            // old entries again. Sweep on every miss so the map stays bounded by
+            // the live entries; a miss already pays for a vending call.
+            cache.retain(|_, entry| !entry.is_stale());
             cache.insert(cache_key, entry);
 
             debug!(
