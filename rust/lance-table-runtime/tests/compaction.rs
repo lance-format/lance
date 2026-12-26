@@ -15,8 +15,9 @@ use lance_table::format::IndexMetadata;
 use lance_table::transaction::{Operation, Transaction};
 use lance_table_runtime::optimize::remapping::transpose_row_addrs;
 use lance_table_runtime::optimize::{
-    CompactionMode, CompactionOptions, CompactionPlan, CompactionScope, CompactionTask,
-    CompactionTaskKind, RewriteResult, TaskData, commit_compaction, compact_files, plan_compaction,
+    CompactionGroup, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,
+    CompactionTask, CompactionTaskKind, DefaultCompactionPlanner, RewriteResult, TaskData,
+    commit_compaction, compact_files, plan_compaction,
 };
 use lance_table_runtime::{
     CommitBuilder, FileFragment, InsertBuilder, Table, TableBuilder, WriteMode, WriteParams,
@@ -83,6 +84,52 @@ fn values(batch: &RecordBatch) -> &[i32] {
 
 fn system_values<'a>(batch: &'a RecordBatch, column: &str) -> &'a [u64] {
     batch[column].as_primitive::<UInt64Type>().values()
+}
+
+#[tokio::test]
+async fn rewrite_planners_recover_missing_counts_from_the_current_snapshot() {
+    let table = write(
+        "memory://",
+        record_batch!(("value", Int32, (0..12).collect::<Vec<i32>>())).unwrap(),
+        &WriteParams {
+            max_rows_per_file: 4,
+            ..Default::default()
+        },
+    )
+    .await;
+    let stale_group = CompactionGroup {
+        fragments: table.fragments().to_vec(),
+        output_clustering_id: None,
+        output_metadata: Default::default(),
+    };
+    let mut table = delete_offset(&table, 0, 1).await;
+    let manifest = Arc::make_mut(&mut table.manifest);
+    let fragments = Arc::make_mut(&mut manifest.fragments);
+    fragments[0]
+        .deletion_file
+        .as_mut()
+        .unwrap()
+        .num_deleted_rows = None;
+    fragments[1].physical_rows = None;
+
+    // The group would exceed this budget if the planner used the stale listing.
+    let planner = DefaultCompactionPlanner::new(CompactionOptions {
+        max_source_rows: Some(11),
+        ..Default::default()
+    })
+    .unwrap();
+    let ordinary = planner.plan_with_budget(&table).await.unwrap();
+    let grouped = planner
+        .plan_groups_with_budget(&table, vec![stale_group])
+        .await
+        .unwrap();
+    assert_eq!(ordinary.source_budget.selected_source_rows, 11);
+    assert_eq!(ordinary.plan.num_tasks(), 1);
+    assert_eq!(
+        ordinary.plan.tasks[0].fragments,
+        table.fragments().as_slice()
+    );
+    assert_eq!(grouped, ordinary);
 }
 
 #[rstest]
