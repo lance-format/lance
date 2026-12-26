@@ -30,7 +30,7 @@ pub(crate) const ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES: &str = "LANCE_FILE_WRITER
 pub(crate) const MAX_PAGE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn parse_max_page_bytes(raw: &str) -> u64 {
-    lance_core::utils::parse::parse_env_int(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, raw, 0)
+    lance_core::utils::parse::parse_env_int(ENV_LANCE_FILE_WRITER_MAX_PAGE_BYTES, raw, 1)
         .unwrap_or_else(|error| {
             log::warn!("{error}, using default");
             MAX_PAGE_BYTES as u64
@@ -580,6 +580,8 @@ mod tests {
     fn test_parse_max_page_bytes() {
         assert_eq!(parse_max_page_bytes("2097152"), 2_097_152);
         assert_eq!(parse_max_page_bytes(" 4096\n"), 4_096);
+        assert_eq!(parse_max_page_bytes("0"), MAX_PAGE_BYTES as u64);
+        assert_eq!(parse_max_page_bytes(" 0 "), MAX_PAGE_BYTES as u64);
         assert_eq!(parse_max_page_bytes("not-a-number"), MAX_PAGE_BYTES as u64);
     }
 }
