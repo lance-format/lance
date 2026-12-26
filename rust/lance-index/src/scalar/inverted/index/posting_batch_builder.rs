@@ -139,11 +139,17 @@ impl PostingListBatchBuilder {
         postings + impacts + max_scores + lengths + positions
     }
 
-    /// Encoded v3 payload bytes, excluding array offsets and allocation slack.
+    /// Encoded posting, impact, and position payload bytes, excluding array
+    /// offsets and allocation slack.
     pub fn payload_bytes(&self) -> usize {
         let positions = match &self.positions {
+            BatchPositionsBuilder::None => 0,
             BatchPositionsBuilder::Shared { bytes, .. } => bytes.values_slice().len(),
-            _ => 0,
+            BatchPositionsBuilder::Legacy(position_lists) => position_lists
+                .values_ref()
+                .values_ref()
+                .values_slice()
+                .len(),
         };
         self.postings.values_ref().values_slice().len()
             + self

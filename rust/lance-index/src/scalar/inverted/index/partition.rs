@@ -2048,6 +2048,14 @@ impl InvertedPartition {
                 read_window.saturating_add(pipeline)
             };
 
+        // `LegacyPerDoc` loads per-token metadata (`offsets`/`max_scores`/`lengths`),
+        // clones it into `ChunkBuildState`, and builds `chunk_ranges` (~32–40 B/token).
+        let legacy_metadata_bytes = if can_stream {
+            0
+        } else {
+            self.tokens.len().saturating_mul(48)
+        };
+
         // Pre-load strict memory admission: reject irreducible partitions
         // BEFORE reading `docs.lance` so even huge document sets cannot spike
         // RSS past the caller's strict memory limit.
@@ -2063,7 +2071,7 @@ impl InvertedPartition {
             let min_pipeline = if can_stream {
                 compute_stream_pipeline(16 << 10, 32 << 10, 64, 256)
             } else {
-                0
+                legacy_metadata_bytes
             };
             let pre_load_required = est_docs_resident
                 .saturating_add(est_docs_chunk)
@@ -2180,19 +2188,21 @@ impl InvertedPartition {
             }
             if !can_stream {
                 // `LegacyPerDoc` selects one token per chunk regardless of
-                // `read_chunk_target_bytes`; per-token decoded workspace is
-                // checked below before calling `into_builder`.
+                // `read_chunk_target_bytes`, but still loads per-token metadata
+                // and builds `chunk_ranges` before iterating tokens; per-token
+                // decoded workspace is checked below before calling `into_builder`.
                 let non_stream_posting_peak = docs_resident_bytes
                     .saturating_add(removed_docs_bytes)
                     .saturating_add(tokens_resident_bytes)
                     .saturating_add(removed_tokens_bytes)
                     .saturating_add(writer_retained_bytes)
-                    .saturating_add(posting_upload_bound);
+                    .saturating_add(posting_upload_bound)
+                    .saturating_add(legacy_metadata_bytes);
                 if non_stream_posting_peak > raw_budget {
                     return Err(Error::backpressure(format!(
                         "FTS filtered rewrite for partition {} posting write requires \
-                         {non_stream_posting_peak} bytes (posting_upload={posting_upload_bound}), \
-                         exceeding strict budget {raw_budget} bytes",
+                         {non_stream_posting_peak} bytes (posting_upload={posting_upload_bound}, \
+                         legacy_metadata={legacy_metadata_bytes}), exceeding strict budget {raw_budget} bytes",
                         self.id
                     )));
                 }
@@ -2242,6 +2252,14 @@ impl InvertedPartition {
                 }
                 while pipeline_bytes > budget && max_chunk_tokens > 256 {
                     max_chunk_tokens = (max_chunk_tokens / 2).max(256);
+                    pipeline_bytes = compute_stream_pipeline(
+                        target_chunk_bytes,
+                        batch_bytes,
+                        batch_rows,
+                        max_chunk_tokens,
+                    );
+                }
+                while pipeline_bytes > budget && batch_rows > 64 {
                     batch_rows = (batch_rows / 2).max(64);
                     pipeline_bytes = compute_stream_pipeline(
                         target_chunk_bytes,
@@ -2357,12 +2375,24 @@ impl InvertedPartition {
             let mut writer = dest_store
                 .new_index_file(posting_path, schema.clone())
                 .await?;
+            let initial_batch_cap = if strict_memory_limit {
+                posting_batch_rows.clamp(1, 64)
+            } else {
+                posting_batch_rows.max(1)
+            };
             let mut batch_builder = PostingListBatchBuilder::new(
                 schema,
                 with_position,
                 format_version,
-                posting_batch_rows.max(1),
+                initial_batch_cap,
             );
+            let legacy_fixed_resident = docs_resident_bytes
+                .saturating_add(removed_docs_bytes)
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(removed_tokens_bytes)
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(posting_upload_bound)
+                .saturating_add(legacy_metadata_bytes);
             let mut removed_token_ids = Vec::new();
             for (tok_start, tok_end) in chunk_ranges {
                 let chunk_postings = self
@@ -2377,15 +2407,10 @@ impl InvertedPartition {
                     .await?;
                 for (token_id, posting_list) in chunk_postings {
                     if strict_memory_limit {
-                        let base_token_peak = docs_resident_bytes
-                            .saturating_add(removed_docs_bytes)
-                            .saturating_add(tokens_resident_bytes)
-                            .saturating_add(removed_tokens_bytes)
-                            .saturating_add(writer_retained_bytes)
-                            .saturating_add(posting_upload_bound)
+                        let base_token_peak = legacy_fixed_resident
                             .saturating_add(posting_list.deep_size_of())
                             .saturating_add(posting_list.estimated_builder_bytes());
-                        if base_token_peak.saturating_add(batch_builder.payload_bytes())
+                        if base_token_peak.saturating_add(batch_builder.allocated_bytes())
                             > raw_budget
                             && !batch_builder.is_empty()
                         {
@@ -2393,7 +2418,7 @@ impl InvertedPartition {
                             writer.write_record_batch(batch).await?;
                         }
                         let token_builder_peak =
-                            base_token_peak.saturating_add(batch_builder.payload_bytes());
+                            base_token_peak.saturating_add(batch_builder.allocated_bytes());
                         if token_builder_peak > raw_budget {
                             return Err(Error::backpressure(format!(
                                 "FTS filtered rewrite for partition {} token {token_id} requires \
@@ -2413,6 +2438,10 @@ impl InvertedPartition {
                     pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
                     if batch_builder.len() >= posting_batch_rows.max(1)
                         || batch_builder.payload_bytes() >= posting_batch_bytes
+                        || (strict_memory_limit
+                            && legacy_fixed_resident
+                                .saturating_add(batch_builder.allocated_bytes())
+                                >= raw_budget)
                     {
                         let batch = batch_builder.finish()?;
                         writer.write_record_batch(batch).await?;
