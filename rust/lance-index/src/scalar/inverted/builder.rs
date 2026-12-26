@@ -2758,13 +2758,14 @@ impl InvertedIndexBuilder {
                     // retries with a smaller read chunk (`NeedsSmallerReadChunk`)
                     // before rejecting, keeping strict admission monotonic as
                     // memory budgets increase.
-                    let exclusive_oversized_budget = available_budget_bytes.saturating_sub(
-                        doc_resident_bytes
-                            .saturating_add(removed_docs_bytes)
-                            .saturating_add(removed_tokens_bytes)
-                            .saturating_add(writer_retained_bytes)
-                            .saturating_add(posting_upload_bound),
-                    );
+                    let exclusive_oversized_budget = exclusive_available_budget_bytes
+                        .saturating_sub(
+                            doc_resident_bytes
+                                .saturating_add(removed_docs_bytes)
+                                .saturating_add(removed_tokens_bytes)
+                                .saturating_add(writer_retained_bytes)
+                                .saturating_add(posting_upload_bound),
+                        );
                     let mut cur_target_chunk_bytes = target_chunk_bytes;
                     let mut cur_max_chunk_tokens = max_chunk_tokens;
                     let stats = loop {
