@@ -21,6 +21,7 @@ use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, UInt64Array
 use arrow_buffer::NullBuffer;
 use arrow_schema::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::logical_expr::{col, lit};
 use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{
     common::DataFusionError,
@@ -281,6 +282,46 @@ impl PartialStruct {
     }
 }
 
+/// Execute a `_rowaddr`-sorted fragment update/overlay plan while bounding
+/// `SortExec` input batches to the merge budget's share of the memory pool.
+pub(super) async fn execute_fragment_sort(
+    sorted: datafusion::dataframe::DataFrame,
+    session_ctx: &SessionContext,
+    spill_execution_options: &LanceExecutionOptions,
+    analysis_purpose: &'static str,
+) -> Result<SendableRecordBatchStream> {
+    // SortExec reserves a whole input batch even when spilling. Leave room
+    // for sort overhead and the spill/merge reservation. A single oversized
+    // row or competing consumers can still exhaust a small pool.
+    let batch_bytes = MergeInsertBudget::new(spill_execution_options).batch_bytes;
+    let sorted_plan = sorted.create_physical_plan().await?;
+    // Bound every sort input, joining small batches and deep-copying slices
+    // of oversized batches so they release their original buffers.
+    let capped_plan = sorted_plan
+        .transform_down(|node| {
+            if node.downcast_ref::<SortExec>().is_some() {
+                let new_children: Vec<Arc<dyn ExecutionPlan>> = node
+                    .children()
+                    .into_iter()
+                    .map(|child| bound_sort_input(child.clone(), batch_bytes))
+                    .collect();
+                let new_node = replace_children_if_necessary(node, new_children)?;
+                Ok(Transformed::yes(new_node))
+            } else {
+                Ok(Transformed::no(node))
+            }
+        })?
+        .data;
+    if analysis::scope(session_ctx).is_some() {
+        // The fragment session has its own budget-derived batch size. Preserve it.
+        let mut options = spill_execution_options.clone();
+        options.batch_size = None;
+        analysis::execute(analysis_purpose, capped_plan, options, session_ctx)
+    } else {
+        Ok(capped_plan.execute(0, session_ctx.task_ctx())?)
+    }
+}
+
 impl MergeInsertJob {
     /// Patches the columns carried by `source` into the fragments that hold the
     /// rows it names, and writes the rows with no target address as new
@@ -374,47 +415,19 @@ impl MergeInsertJob {
             fragment_column.push('_');
         }
         // Expected source schema: _rowaddr, updated_cols*
-        use datafusion::logical_expr::{col, lit};
         let session_ctx =
             fragment_update_session_context(spill_session_context, spill_execution_options);
-        // Bound input batches by the budget's share of the pool to leave room for
-        // DataFusion's per-batch sort overhead and spill/merge reservation. SortExec
-        // must reserve an entire input batch even when spilling is enabled, so small
-        // batches are not joined beyond that share either. The cap reduces
-        // reservation pressure but cannot guarantee success with a small pool
-        // or competing consumers; indivisible oversized rows pass through with
-        // a warning.
-        let batch_bytes = MergeInsertBudget::new(spill_execution_options).batch_bytes;
         let sorted = session_ctx
             .read_one_shot(source)?
             .with_column(&fragment_column, col(ROW_ADDR) >> lit(32))?
             .sort(vec![col(ROW_ADDR).sort(true, true)])?;
-        let sorted_plan = sorted.create_physical_plan().await?;
-        // Walk the physical plan and bound the input batches of every sort node:
-        // small ones are joined, and oversized ones are cut (deep-copying slices).
-        let capped_plan = sorted_plan
-            .transform_down(|node| {
-                if node.downcast_ref::<SortExec>().is_some() {
-                    let children = node.children();
-                    let new_children: Vec<Arc<dyn ExecutionPlan>> = children
-                        .into_iter()
-                        .map(|c| bound_sort_input(c.clone(), batch_bytes))
-                        .collect();
-                    let new_node = replace_children_if_necessary(node, new_children)?;
-                    Ok(Transformed::yes(new_node))
-                } else {
-                    Ok(Transformed::no(node))
-                }
-            })?
-            .data;
-        let capped_stream = if analysis::scope(&session_ctx).is_some() {
-            // The fragment session has its own budget-derived batch size. Preserve it.
-            let mut options = spill_execution_options.clone();
-            options.batch_size = None;
-            analysis::execute("fragment_update_sort", capped_plan, options, &session_ctx)?
-        } else {
-            capped_plan.execute(0, session_ctx.task_ctx())?
-        };
+        let capped_stream = execute_fragment_sort(
+            sorted,
+            &session_ctx,
+            spill_execution_options,
+            "fragment_update_sort",
+        )
+        .await?;
 
         if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
             return adaptive::move_rows(
