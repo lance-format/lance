@@ -36,6 +36,7 @@ from ..sampler import (
     FullScanSampler,
     Sampler,
     ShardedBatchSampler,
+    ShardedFixedBatchSampler,
     ShardedFragmentSampler,
     _SharedEpoch,
     maybe_sample,
@@ -43,6 +44,8 @@ from ..sampler import (
 from .dist import get_global_rank, get_global_world_size
 
 __all__ = ["LanceDataset", "SafeLanceDataset", "get_safe_loader"]
+
+_SHARDED = (ShardedFragmentSampler, ShardedBatchSampler, ShardedFixedBatchSampler)
 
 
 class ToTensorFn(Protocol):
@@ -477,6 +480,15 @@ class LanceDataset(torch.utils.data.IterableDataset):
             # Let set_epoch in the main process reach persistent DataLoader workers.
             sampler._share_epoch_with_workers()
         self._sampler = sampler
+        # Subclass properties may not be ready yet.
+        if type(self) is LanceDataset and torch.utils.data.get_worker_info() is None:
+            self._warn_shard = self._shard_inputs(sampler)
+
+    def _shard_inputs(self, sampler):
+        if type(sampler) in _SHARDED:
+            source = self.dataset, self.filter, self.rank, self.world_size
+            shard = sampler, sampler._rank, sampler._world_size
+            return tuple(map(id, source + shard))
 
     def __getstate__(self) -> Any:
         # Spawned workers do not inherit the training process's group. Capture
@@ -484,6 +496,8 @@ class LanceDataset(torch.utils.data.IterableDataset):
         state = super().__getstate__()
         state, slots = state if isinstance(state, tuple) else (state, None)
         state = dict(state or {})
+        if type(self) is LanceDataset:
+            state.pop("_warn_shard", None)
         if (
             state.get("_auto_detect_rank")
             and state.get("_sampler") is None
@@ -595,6 +609,24 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 raise ValueError(f"Invalid shard_granularity: {self.shard_granularity}")
         else:
             sampler = self.sampler
+            worker = torch.utils.data.get_worker_info()
+            if (
+                worker is not None
+                and worker.num_workers > 1
+                and worker.id == 0
+                and worker.dataset is self
+                and type(self) is LanceDataset
+                and (shard := vars(self).pop("_warn_shard", None)) is not None
+                and shard == self._shard_inputs(sampler)
+            ):
+                warnings.warn(
+                    "Each DataLoader worker reads the same shard, "
+                    f"so each row appears {worker.num_workers} times. "
+                    "Set a sampler per worker in worker_init_fn (see Lance's "
+                    "PyTorch guide) or use num_workers=0. Ignore if you already "
+                    "split rows by worker.",
+                    stacklevel=2,
+                )
 
         dataset = self.dataset
         use_blob_api = bool(self._blob_columns)

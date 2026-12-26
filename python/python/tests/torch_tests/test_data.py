@@ -5,8 +5,9 @@ import copy
 import multiprocessing
 import pickle
 import shutil
+import warnings
 import weakref
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -17,7 +18,11 @@ import psutil
 import pyarrow as pa
 import pytest
 from lance._dataset.cache import CachedDataset
-from lance.sampler import ShardedBatchSampler, ShardedFragmentSampler
+from lance.sampler import (
+    ShardedBatchSampler,
+    ShardedFixedBatchSampler,
+    ShardedFragmentSampler,
+)
 
 torch = pytest.importorskip("torch")
 from lance.torch.data import (  # noqa: E402
@@ -760,6 +765,213 @@ def test_sample_batches(tmp_path: Path):
     # 100 rows per fragment, so row ID (fragment << 32) + offset.
     row_ids = chain.from_iterable([batch["_rowid"].tolist() for batch in batches])
     assert list(row_ids) == [((i // 100) << 32) + i % 100 for i in all_ids]
+
+
+def _always_warn(worker_id):
+    warnings.simplefilter("always", UserWarning)
+
+
+def test_explicit_shard_warns_once_in_persistent_workers(tmp_path, capfd):
+    lance.write_dataset(pa.table({"id": range(64)}), tmp_path, max_rows_per_file=4)
+    dataset = LanceDataset(tmp_path, batch_size=4, to_tensor_fn=None)
+    dataset.sampler = ShardedFragmentSampler(0, 1)
+    loader = torch.utils.data.DataLoader(
+        dataset,
+        batch_size=None,
+        num_workers=2,
+        multiprocessing_context="spawn",
+        persistent_workers=True,
+        worker_init_fn=_always_warn,
+    )
+    # Each worker still yields the original shard in order on every pass.
+    expected = [list(range(i, i + 4)) for i in range(0, 64, 4) for _ in range(2)]
+    for _ in range(2):
+        assert [batch["id"].to_pylist() for batch in loader] == expected
+    err = capfd.readouterr().err
+    assert err.count("UserWarning: Each DataLoader worker reads") == 1
+    assert "each row appears 2 times" in err
+    assert (
+        "Set a sampler per worker in worker_init_fn (see Lance's PyTorch guide) "
+        "or use num_workers=0. Ignore if you already split rows by worker."
+    ) in err
+
+
+class _CustomSamplerDataset(LanceDataset):
+    @property
+    def sampler(self):
+        return self._custom_sampler
+
+    @sampler.setter
+    def sampler(self, sampler):
+        self._custom_sampler = sampler
+
+
+class _LateFilterDataset(LanceDataset):
+    __slots__ = ("_ready",)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._ready = True
+
+    @property
+    def filter(self):
+        if not getattr(self, "_ready", False):
+            raise RuntimeError("filter unavailable during initialization")
+        return self._filter
+
+    @filter.setter
+    def filter(self, value):
+        self._filter = value
+
+
+class _CustomStateDataset(LanceDataset):
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+
+
+@pytest.mark.parametrize(
+    "cls", [_CustomSamplerDataset, _LateFilterDataset, _CustomStateDataset]
+)
+def test_explicit_shard_subclass_rows(tmp_path, monkeypatch, cls):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    dataset = cls(ds, 2, sampler=ShardedBatchSampler(0, 2), to_tensor_fn=None)
+    # Spawn restores the dataset before PyTorch installs the worker info.
+    restored = pickle.loads(pickle.dumps(dataset))
+    worker = SimpleNamespace(id=0, num_workers=2, dataset=restored)
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: worker)
+    assert [batch["id"].to_pylist() for batch in restored] == [[0, 1], [4, 5]]
+
+
+class _StridedDataset(LanceDataset):
+    def __iter__(self):
+        worker = torch.utils.data.get_worker_info()
+        return islice(super().__iter__(), worker.id, None, worker.num_workers)
+
+
+def _worker_rows(batch, **kwargs):
+    worker = torch.utils.data.get_worker_info()
+    if isinstance(batch, pa.RecordBatch):
+        batch = torch.tensor(batch["id"].to_pylist())
+    return batch[batch % worker.num_workers == worker.id]
+
+
+@pytest.mark.parametrize(
+    "mode", ["wrapper", "subclass", "filter", "dataset", "to_tensor_fn", "collate_fn"]
+)
+def test_manual_worker_partition(tmp_path, monkeypatch, mode):
+    ds = lance.write_dataset(
+        pa.table({"id": range(64)}), tmp_path / "all.lance", max_rows_per_file=4
+    )
+    cls = _StridedDataset if mode == "subclass" else LanceDataset
+    options = {"to_tensor_fn": _worker_rows} if mode == "to_tensor_fn" else {}
+    rows = []
+    for i in range(2):
+        dataset = cls(ds, 4, sampler=ShardedFragmentSampler(0, 1), **options)
+        outer = islice(dataset, i, None, 2) if mode == "wrapper" else dataset
+        worker = SimpleNamespace(id=i, num_workers=2, dataset=outer)
+        with (
+            monkeypatch.context() as patch,
+            warnings.catch_warnings(record=True) as log,
+        ):
+            patch.setattr(torch.utils.data, "get_worker_info", lambda: worker)
+            warnings.simplefilter("always")
+            if mode == "filter":
+                dataset.filter = f"id % 2 = {i}"
+            if mode == "dataset":
+                dataset.dataset = lance.write_dataset(
+                    pa.table({"id": range(i * 32, i * 32 + 32)}),
+                    tmp_path / f"{i}.lance",
+                    max_rows_per_file=4,
+                )
+            if mode == "collate_fn":
+                outer = torch.utils.data.DataLoader(
+                    dataset, batch_size=None, collate_fn=_worker_rows
+                )
+            batches = [batch.tolist() for batch in outer]
+        expected = int(i == 0 and mode in ("to_tensor_fn", "collate_fn"))
+        assert (
+            sum("Each DataLoader worker reads" in str(w.message) for w in log)
+            == expected
+        )
+        rows.extend(chain.from_iterable(batches))
+    assert sorted(rows) == list(range(64))
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "zero",
+        "one",
+        "automatic",
+        "custom",
+        "rank",
+        "world_size",
+        "sampler",
+        "_sampler",
+        "_rank",
+        "_world_size",
+    ],
+)
+@pytest.mark.filterwarnings("error:Each DataLoader worker reads")
+def test_no_explicit_shard_warning(tmp_path, monkeypatch, mode):
+    class CustomSampler(ShardedBatchSampler):
+        pass
+
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    sampler = ShardedBatchSampler(0, 2)
+    if mode == "custom":
+        sampler = CustomSampler(0, 2)
+    dataset = LanceDataset(
+        ds, 2, sampler=None if mode == "automatic" else sampler, to_tensor_fn=None
+    )
+    if mode == "zero":
+        assert list(
+            torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=0)
+        )
+        return
+
+    worker = SimpleNamespace(
+        id=0, num_workers=1 if mode == "one" else 2, dataset=dataset
+    )
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: worker)
+    if mode in ("rank", "world_size"):
+        setattr(dataset, mode, 1)
+    if mode in ("_rank", "_world_size"):
+        setattr(sampler, mode, 1)
+    if mode in ("sampler", "_sampler"):
+        setattr(dataset, mode, ShardedBatchSampler(0, 2))
+    assert list(dataset)
+
+
+@pytest.mark.parametrize("sampler_cls", [ShardedBatchSampler, ShardedFixedBatchSampler])
+def test_explicit_shard_warning(tmp_path, monkeypatch, sampler_cls):
+    ds = lance.write_dataset(pa.table({"id": range(8)}), tmp_path, max_rows_per_file=2)
+    dataset = LanceDataset(ds, 2, sampler=sampler_cls(0, 2), to_tensor_fn=None)
+    worker = SimpleNamespace(id=0, num_workers=3, dataset=dataset)
+    monkeypatch.setattr(torch.utils.data, "get_worker_info", lambda: worker)
+    with pytest.warns(UserWarning, match="each row appears 3 times") as log:
+        for _ in range(2):
+            assert [b["id"].to_pylist() for b in dataset] == [[0, 1], [4, 5]]
+    assert len(log) == 1
+
+
+@pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
+@pytest.mark.parametrize("num_workers", [2, 3])
+@pytest.mark.filterwarnings("error:Each DataLoader worker reads")
+def test_explicit_worker_shards(tmp_path, monkeypatch, sampler_cls, num_workers):
+    ds = lance.write_dataset(pa.table({"id": range(64)}), tmp_path, max_rows_per_file=4)
+    rows = []
+    for rank in range(2):
+        for i in range(num_workers):
+            dataset = LanceDataset(ds, 4, sampler=sampler_cls(rank, 2))
+            worker = SimpleNamespace(id=i, num_workers=num_workers, dataset=dataset)
+            with monkeypatch.context() as patch:
+                patch.setattr(torch.utils.data, "get_worker_info", lambda: worker)
+                worker.dataset.sampler = sampler_cls(
+                    worker.id * 2 + rank, worker.num_workers * 2
+                )
+                rows.extend(torch.cat(list(dataset)).tolist())
+    assert sorted(rows) == list(range(64))
 
 
 @pytest.mark.parametrize("granularity", [None, "batch"])
