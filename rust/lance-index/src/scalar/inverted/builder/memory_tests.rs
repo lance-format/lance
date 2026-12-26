@@ -4453,17 +4453,18 @@ async fn test_open_dictionary_budget_fails_closed_when_dictionary_size_unknown()
         index_file_write_unknown_covering_upload_bound_bytes(opaque.as_ref(), 1024),
         usize::MAX
     );
-    let mem_store = LanceIndexStore::new(
-        Arc::new(Storage::memory()),
-        lance_io::storage::Path::from("mem_unknown_covering"),
+    assert_eq!(
+        index_file_write_unknown_covering_upload_bound_bytes(store.as_ref(), 1024),
+        usize::MAX
+    );
+    let local_dir = TempDir::default();
+    let local_store = LanceIndexStore::new(
+        Arc::new(Storage::local()),
+        local_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
     assert_eq!(
-        index_file_write_unknown_covering_upload_bound_bytes(&mem_store, 1024),
-        usize::MAX
-    );
-    assert_eq!(
-        index_file_write_unknown_covering_upload_bound_bytes(store.as_ref(), 1024),
+        index_file_write_unknown_covering_upload_bound_bytes(&local_store, 1024),
         (256 << 10) + (2 << 20)
     );
 

@@ -1993,7 +1993,16 @@ impl InvertedPartition {
         let identity_column = builder.docs.identity_column;
         builder = builder.with_identity_column(identity_column);
 
-        let mut live_bytes = builder
+        // Under a strict memory budget, never overlap up to 8 un-admitted
+        // positional chunk reads concurrently; serialize chunk reads and verify
+        // every chunk against the remaining budget before reading.
+        let legacy_position_concurrency = if strict_budget_bytes.is_some() {
+            1
+        } else {
+            legacy_position_concurrency
+        };
+        let metadata_and_state_overhead = self.inverted_list.len().saturating_mul(40);
+        let initial_live_bytes = builder
             .tokens
             .memory_size()
             .saturating_add(builder.docs.deep_size_of())
@@ -2002,15 +2011,44 @@ impl InvertedPartition {
                 self.inverted_list
                     .len()
                     .saturating_mul(std::mem::size_of::<PostingListBuilder>()),
-            );
-        if let Some(budget) = strict_budget_bytes
-            && live_bytes > budget
-        {
-            return Err(Error::backpressure(format!(
-                "FTS legacy partition {} decode baseline ({live_bytes} bytes) exceeds strict budget {budget} bytes",
-                self.id
-            )));
-        }
+            )
+            .saturating_add(metadata_and_state_overhead);
+        let strict_chunk_budget = if let Some(budget) = strict_budget_bytes {
+            if initial_live_bytes > budget {
+                return Err(Error::backpressure(format!(
+                    "FTS legacy partition {} decode baseline ({initial_live_bytes} bytes) \
+                     exceeds strict budget {budget} bytes",
+                    self.id
+                )));
+            }
+            let Some(posting_file_bytes) = self.inverted_list.reader.file_size_bytes() else {
+                return Err(Error::backpressure(format!(
+                    "FTS legacy partition {} posting file size unavailable under strict budget \
+                     {budget} bytes",
+                    self.id
+                )));
+            };
+            let effective_posting_bytes =
+                match crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                    self.store.as_ref(),
+                    &posting_file_path(self.id),
+                ) {
+                    Some(None) => {
+                        return Err(Error::backpressure(format!(
+                            "FTS legacy partition {} posting file uses unbounded compression \
+                             under strict budget {budget} bytes",
+                            self.id
+                        )));
+                    }
+                    Some(Some(bound)) => posting_file_bytes.max(bound),
+                    None => posting_file_bytes,
+                };
+            let worst_case_chunk_read =
+                usize::try_from(effective_posting_bytes).unwrap_or(usize::MAX);
+            Some((budget, initial_live_bytes, worst_case_chunk_read))
+        } else {
+            None
+        };
 
         builder
             .posting_lists
@@ -2035,34 +2073,36 @@ impl InvertedPartition {
                 effective_chunk_tokens,
                 max_list_children_override,
                 legacy_position_concurrency,
-                |posting_list| {
+                strict_chunk_budget,
+                |posting_list, live_bytes, remaining_chunk_bytes| {
                     let estimated_decoded = posting_list.estimated_builder_bytes();
                     if let Some(budget) = strict_budget_bytes {
                         let next = live_bytes
-                            .saturating_add(posting_list.deep_size_of())
+                            .saturating_add(remaining_chunk_bytes)
                             .saturating_add(estimated_decoded);
                         if next > budget {
                             return Err(Error::backpressure(format!(
-                                "FTS legacy partition {} posting decode requires {next} bytes, \
-                                 exceeding strict budget {budget} bytes",
+                                "FTS legacy partition {} posting decode requires {next} bytes \
+                                 (live={live_bytes}, chunk={remaining_chunk_bytes}, \
+                                 decoded={estimated_decoded}), exceeding strict budget {budget} bytes",
                                 self.id
                             )));
                         }
                     }
                     let pb = posting_list.into_builder(&builder.docs);
+                    let actual_pb_bytes = usize::try_from(pb.size()).unwrap_or(usize::MAX);
                     if let Some(budget) = strict_budget_bytes {
-                        let actual_pb_bytes = usize::try_from(pb.size()).unwrap_or(usize::MAX);
-                        live_bytes = live_bytes.saturating_add(actual_pb_bytes);
-                        if live_bytes > budget {
+                        let next_live = live_bytes.saturating_add(actual_pb_bytes);
+                        if next_live > budget {
                             return Err(Error::backpressure(format!(
-                                "FTS legacy partition {} accumulated decoded postings ({live_bytes} bytes) \
-                                 exceed strict budget {budget} bytes",
+                                "FTS legacy partition {} accumulated decoded postings \
+                                 ({next_live} bytes) exceed strict budget {budget} bytes",
                                 self.id
                             )));
                         }
                     }
                     builder.posting_lists.push(pb);
-                    Ok(())
+                    Ok(actual_pb_bytes)
                 },
             )
             .await?;

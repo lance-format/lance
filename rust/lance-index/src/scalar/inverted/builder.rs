@@ -3549,6 +3549,7 @@ impl InvertedIndexBuilder {
 
                 // Fallback: legacy V1 or LegacyPerDoc positions.
                 drop(docs);
+                drop(removed);
                 drop(posting_reader_raw);
                 let fallback_active_budget = if exclusive_mode {
                     exclusive_available_budget_bytes
@@ -3593,6 +3594,7 @@ impl InvertedIndexBuilder {
                 };
                 let (removed, _) = builder.docs.remap_streaming_with_changed(mapping).await?;
                 if strict_memory_limit && !removed.is_empty() {
+                    let tokens_bytes = builder.tokens.memory_size();
                     let posting_lists_vec_bytes = builder
                         .posting_lists
                         .capacity()
@@ -3601,15 +3603,18 @@ impl InvertedIndexBuilder {
                         builder.posting_lists.iter().fold(0usize, |acc, pb| {
                             acc.saturating_add(usize::try_from(pb.size()).unwrap_or(usize::MAX))
                         });
-                    let builder_live_bytes = builder
-                        .tokens
-                        .memory_size()
+                    let removed_cap_bytes = removed
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<u32>());
+                    let builder_live_bytes = tokens_bytes
                         .saturating_add(builder.docs.deep_size_of())
                         .saturating_add(posting_lists_vec_bytes)
                         .saturating_add(posting_lists_heap_bytes)
-                        .saturating_add(removed.len().saturating_mul(4))
+                        .saturating_add(removed_cap_bytes)
                         .saturating_add(builder.posting_lists.len().saturating_mul(4));
-                    let mut max_remap_peak = builder_live_bytes;
+                    // `TokenDictionary::remap` rebuilds a second dictionary of
+                    // surviving tokens while the original dictionary stays live.
+                    let mut max_remap_peak = builder_live_bytes.saturating_add(tokens_bytes);
                     for pb in &builder.posting_lists {
                         let pb_size = usize::try_from(pb.size()).unwrap_or(usize::MAX);
                         let scratch =
@@ -3631,11 +3636,18 @@ impl InvertedIndexBuilder {
                         )));
                     }
                 }
-                let (mut builder, removed) = spawn_cpu(move || {
+                let (mut builder, mut removed) = spawn_cpu(move || {
                     builder.remove_docs_from_posting_lists(&removed);
                     Result::Ok((builder, removed))
                 })
                 .await?;
+                if covered.is_empty() {
+                    removed.clear();
+                    removed.shrink_to_fit();
+                }
+                let retained_removed_bytes = removed
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>());
                 let schema = inverted_list_schema_for_version_with_block_size(
                     builder.with_position,
                     builder.format_version,
@@ -3675,6 +3687,7 @@ impl InvertedIndexBuilder {
                             post_remap_posting_heap.saturating_mul(2)
                         };
                     let phase1_postings = docs_bytes
+                        .saturating_add(retained_removed_bytes)
                         .saturating_add(tokens_bytes)
                         .saturating_add(posting_lists_vec_bytes)
                         .saturating_add(post_remap_posting_heap)
@@ -3691,6 +3704,7 @@ impl InvertedIndexBuilder {
                         .saturating_add(dict_fst_workspace)
                         .saturating_add(token_writer_retained_bytes);
                     let phase2_tokens = docs_bytes
+                        .saturating_add(retained_removed_bytes)
                         .saturating_add(tokens_bytes)
                         .saturating_add(token_phase_bytes.max(dict_write_phase))
                         .saturating_add(token_upload_bound);
@@ -3700,6 +3714,7 @@ impl InvertedIndexBuilder {
                         0
                     };
                     let phase3_docs = docs_bytes
+                        .saturating_add(retained_removed_bytes)
                         .saturating_add(fallback_doc_batch)
                         .saturating_add(doc_writer_retained_bytes)
                         .saturating_add(doc_upload_bound);
@@ -3728,6 +3743,7 @@ impl InvertedIndexBuilder {
                             builder
                                 .docs
                                 .deep_size_of()
+                                .saturating_add(retained_removed_bytes)
                                 .saturating_add(doc_writer_retained_bytes)
                                 .saturating_add(doc_upload_bound),
                         )
@@ -5191,11 +5207,17 @@ async fn write_remapped_docs(
     let mut present = Vec::new();
     let mut names = Vec::new();
     let mut variable_names = Vec::new();
+    let mut fixed_width_row_bytes = 0usize;
     for id in fields {
         if let Some(&field) = declared.get(id) {
             let arrow_field = arrow_schema::Field::from(field);
-            if fixed_data_type_width(arrow_field.data_type()).is_none() {
-                variable_names.push(field.name.as_str());
+            match fixed_data_type_width(arrow_field.data_type()) {
+                Some(width) => {
+                    fixed_width_row_bytes = fixed_width_row_bytes.saturating_add(width);
+                }
+                None => {
+                    variable_names.push(field.name.as_str());
+                }
             }
             out_fields.push(Arc::new(arrow_field));
             present.push(id.to_string());
@@ -5228,24 +5250,41 @@ async fn write_remapped_docs(
             .columns()
             .to_vec();
         if !names.is_empty() {
-            if let Some(strict_budget) = strict_read_budget_bytes
-                && !variable_names.is_empty()
-            {
+            if let Some(strict_budget) = strict_read_budget_bytes {
                 let base_batch_bytes = columns
                     .iter()
                     .map(|c| c.get_array_memory_size())
                     .sum::<usize>();
-                let remaining = strict_budget.saturating_sub(base_batch_bytes);
-                crate::scalar::lance_format::check_index_file_variable_read_budget(
-                    src_store,
-                    doc_path,
-                    reader.as_ref(),
-                    &variable_names,
-                    start..end,
-                    remaining,
-                    count < keep.len(),
-                )
-                .await?;
+                let fixed_read_bytes = (end - start).saturating_mul(fixed_width_row_bytes);
+                let fixed_filter_bytes = if count < keep.len() {
+                    count.saturating_mul(fixed_width_row_bytes)
+                } else {
+                    0
+                };
+                let known_batch_bytes = base_batch_bytes
+                    .saturating_add(fixed_read_bytes)
+                    .saturating_add(fixed_filter_bytes);
+                if known_batch_bytes > strict_budget {
+                    return Err(Error::backpressure(format!(
+                        "FTS carried covering batch rows {start}..{end} requires \
+                         {known_batch_bytes} bytes (base={base_batch_bytes}, \
+                         fixed_read={fixed_read_bytes}, fixed_filter={fixed_filter_bytes}), \
+                         exceeding strict memory budget {strict_budget} bytes"
+                    )));
+                }
+                if !variable_names.is_empty() {
+                    let remaining = strict_budget.saturating_sub(known_batch_bytes);
+                    crate::scalar::lance_format::check_index_file_variable_read_budget(
+                        src_store,
+                        doc_path,
+                        reader.as_ref(),
+                        &variable_names,
+                        start..end,
+                        remaining,
+                        count < keep.len(),
+                    )
+                    .await?;
+                }
             }
             let values = reader.read_range(start..end, Some(&names)).await?;
             for name in &names {

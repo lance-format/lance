@@ -1002,11 +1002,22 @@ impl PostingListReader {
         chunk_tokens_override: Option<usize>,
         max_list_children_override: Option<u64>,
         legacy_position_concurrency: usize,
+        mut strict_budget: Option<(usize, usize, usize)>,
         mut visit: F,
     ) -> Result<usize>
     where
-        F: FnMut(PostingList) -> Result<()>,
+        F: FnMut(PostingList, usize, usize) -> Result<usize>,
     {
+        if let Some((budget, live_bytes, worst_case_chunk_read)) = strict_budget {
+            let needed = live_bytes.saturating_add(worst_case_chunk_read);
+            if needed > budget {
+                return Err(Error::backpressure(format!(
+                    "FTS legacy posting decode pre-metadata read requires {needed} bytes \
+                     (live={live_bytes}, chunk_bound={worst_case_chunk_read}), exceeding \
+                     strict budget {budget} bytes"
+                )));
+            }
+        }
         self.ensure_metadata_loaded().await?;
         let token_count = self.len();
         let chunk_tokens = chunk_tokens_override
@@ -1022,11 +1033,12 @@ impl PostingListReader {
         let chunk_count = chunk_ranges.len();
         let state = self.chunk_build_state();
 
-        if with_position
+        if strict_budget.is_none()
+            && legacy_position_concurrency > 1
+            && with_position
             && matches!(&self.metadata, PostingMetadata::V2 { .. })
             && matches!(self.positions_layout, PositionsLayout::LegacyPerDoc)
         {
-            let legacy_position_concurrency = legacy_position_concurrency.max(1);
             let read_build_start = Instant::now();
             debug!(
                 token_count,
@@ -1048,7 +1060,7 @@ impl PostingListReader {
                 .buffered(legacy_position_concurrency);
             while let Some(posting_lists) = posting_chunks.try_next().await? {
                 for (_, posting_list) in posting_lists {
-                    visit(posting_list)?;
+                    let _ = visit(posting_list, 0, 0)?;
                 }
             }
             debug!(
@@ -1062,6 +1074,16 @@ impl PostingListReader {
         }
 
         for (tok_start, tok_end) in chunk_ranges {
+            if let Some((budget, live_bytes, worst_case_chunk_read)) = strict_budget {
+                let needed = live_bytes.saturating_add(worst_case_chunk_read);
+                if needed > budget {
+                    return Err(Error::backpressure(format!(
+                        "FTS legacy posting decode chunk {tok_start}..{tok_end} requires \
+                         {needed} bytes (live={live_bytes}, chunk_bound={worst_case_chunk_read}), \
+                         exceeding strict budget {budget} bytes"
+                    )));
+                }
+            }
             let posting_lists = self
                 .build_chunk_postings(
                     tok_start,
@@ -1071,8 +1093,28 @@ impl PostingListReader {
                     ChunkPostingMode::Merge,
                 )
                 .await?;
+            let mut remaining_chunk_bytes = if strict_budget.is_some() {
+                let vec_cap = posting_lists
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, PostingList)>());
+                posting_lists.iter().fold(vec_cap, |acc, (_, pl)| {
+                    acc.saturating_add(pl.deep_size_of())
+                })
+            } else {
+                0
+            };
             for (_, posting_list) in posting_lists {
-                visit(posting_list)?;
+                let pl_bytes = if strict_budget.is_some() {
+                    posting_list.deep_size_of()
+                } else {
+                    0
+                };
+                let live_bytes = strict_budget.map_or(0, |(_, live, _)| live);
+                let delta = visit(posting_list, live_bytes, remaining_chunk_bytes)?;
+                remaining_chunk_bytes = remaining_chunk_bytes.saturating_sub(pl_bytes);
+                if let Some((_, ref mut live, _)) = strict_budget {
+                    *live = live.saturating_add(delta);
+                }
             }
         }
         Ok(chunk_count)
