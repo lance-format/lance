@@ -467,17 +467,14 @@ class DatasetOptimizer:
     ) -> None:
         """Optimizes index performance.
 
-        As new data arrives it is not added to existing indexes automatically.
-        When searching we need to perform an indexed search of the old data plus
-        an expensive unindexed search on the new data.  As the amount of new
-        unindexed data grows this can have an impact on search latency.
-        This function will add the new data to existing indexes, restoring the
-        performance. By default, this function does not retrain the index: it
-        assigns the new data to existing partitions, splitting vector index
-        partitions that grow too large and joining ones that shrink too small.
-        This means an update is much quicker than retraining the entire index but
-        may have less accuracy (especially if the new data exhibits new patterns,
-        concepts, or trends)
+        Appending data leaves the new rows unindexed. Scanning those rows
+        alongside the indexed data can increase search latency.
+
+        By default, this function adds the new data to existing indices.
+        For vector indices, it assigns the new data to existing partitions
+        without retraining, splitting partitions that grow too large and
+        joining ones that shrink too small. This is faster than retraining
+        but may reduce recall if the data distribution has changed.
 
         Parameters
         ----------
@@ -563,6 +560,10 @@ class DatasetOptimizer:
             rows per index; a segment over the remaining budget waits.
             Only a dataset that tracks minor versions has segments behind (see
             :py:meth:`lance.LanceDataset.start_tracking_index_minor_versions`).
+            This option skips the usual pass over unindexed fragments.
+            To index new rows, call ``optimize_indices()`` separately without
+            this option. A minor version upgrade preserves the index version
+            and does not migrate segments from stable row IDs to row addresses.
         commit_message: optional, str, default None
             Optional commit message to store in the transaction properties as
             ``__lance_commit_message``. If both ``commit_message`` and

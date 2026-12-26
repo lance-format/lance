@@ -2018,18 +2018,25 @@ def test_min_bytes_per_file(tmp_path: Path, min_bytes):
 
 
 def test_optimize_indices_upgrade_option(tmp_path: Path):
-    """An upgrade reaches every entry point; nothing is behind at minor 0."""
+    """An upgrade skips new fragments even when the budget covers every row."""
     uri = str(tmp_path / "dataset")
-    dataset = lance.write_dataset(pa.table({"id": range(64)}), uri)
+    dataset = lance.write_dataset(pa.table({"id": [0, 1]}), uri)
     dataset.start_tracking_index_minor_versions()
     dataset.create_scalar_index("id", "BTREE", name="id_idx")
     [segment] = dataset.describe_indices()[0].segments
+    dataset.insert(pa.table({"id": [2]}))
     assert dataset.stats.index_stats("id_idx")["num_segments_behind"] == 0
 
-    dataset.optimize.optimize_indices(max_rows_to_upgrade=1)
-    plan = OptimizeIndices.plan(dataset, {"max_rows_to_upgrade": 1})
+    budget = dataset.count_rows()
+    plan = OptimizeIndices.plan(dataset, {"max_rows_to_upgrade": budget})
     assert not plan.tasks
+    assert not plan.merges
+    dataset.optimize.optimize_indices(max_rows_to_upgrade=budget)
     assert [s.uuid for s in dataset.describe_indices()[0].segments] == [segment.uuid]
+    assert dataset.stats.index_stats("id_idx")["num_unindexed_rows"] == 1
+
+    dataset.optimize.optimize_indices()
+    assert dataset.stats.index_stats("id_idx")["num_unindexed_rows"] == 0
 
 
 def test_optimize_indices_rejects_unknown_options(tmp_path: Path):
