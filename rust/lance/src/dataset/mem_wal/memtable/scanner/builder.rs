@@ -750,12 +750,12 @@ impl MemTableScanner {
         let mut query_vector = query.slice(0, query.len());
         if let Ok(field) = self.schema.field_with_name(column)
             && let DataType::FixedSizeList(item, dim) = field.data_type()
-            && item.data_type() == &DataType::Float16
+            && matches!(item.data_type(), DataType::Float16 | DataType::Float64)
         {
-            use crate::dataset::mem_wal::scanner::{coerce_f16_fsl_query, coerce_f16_query};
+            use crate::dataset::mem_wal::scanner::{coerce_float_fsl_query, coerce_float_query};
 
             query_vector = if let Some(fsl) = query.as_fixed_size_list_opt() {
-                Arc::new(coerce_f16_fsl_query(fsl, *dim)?)
+                Arc::new(coerce_float_fsl_query(fsl, *dim, item.data_type())?)
             } else {
                 if query.len() != *dim as usize {
                     return Err(Error::invalid_input(format!(
@@ -763,7 +763,7 @@ impl MemTableScanner {
                         query.len()
                     )));
                 }
-                coerce_f16_query(query_vector)?
+                coerce_float_query(query_vector, item.data_type())?
             };
         }
         self.search.set_vector(VectorQuery {

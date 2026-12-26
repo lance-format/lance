@@ -1272,6 +1272,37 @@ def test_lsm_scanner_nearest_reads_unpublished_vectors(tmp_path):
         assert published.to_table()["id"].to_pylist() == [1, 2]
 
 
+@pytest.mark.parametrize(
+    ("metric", "expected"), [("l2", [3, 1]), ("cosine", [2, 3]), ("dot", [2, 3])]
+)
+def test_lsm_scanner_nearest_float64_column(tmp_path, metric, expected):
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64(), nullable=False, metadata=_PK_META),
+            pa.field("vector", pa.list_(pa.float64(), 2)),
+        ]
+    )
+
+    def rows(ids, vectors):
+        return pa.table({"id": ids, "vector": vectors}, schema=schema)
+
+    ds = lance.write_dataset(rows([1, 2], [[0, 0], [9, 9]]), tmp_path / "vec")
+    ds.initialize_mem_wal()
+    query = pa.array([1.0, 1.0], type=pa.float32())
+
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(rows([3], [[1.5, 1.0]]))
+
+        def search():
+            scanner = writer.lsm_scanner().nearest("vector", query, k=2, metric=metric)
+            return scanner.to_table()
+
+        hits = search()
+        assert hits["id"].to_pylist() == expected
+        writer.flush()
+        assert search().equals(hits)
+
+
 def test_lsm_scanner_nearest_invalid_query(tmp_path):
     ds = lance.write_dataset(_vector_search_table([10, 20, 30]), tmp_path / "vec")
     scanner = LsmScanner.from_snapshots(ds, []).project(["id"])

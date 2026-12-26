@@ -45,7 +45,7 @@ use super::super::hnsw::{
     count_fsl_eligible_rows, is_f32_slice_eligible, validate_fsl_batch,
 };
 use super::super::memtable::batch_store::StoredBatch;
-use super::super::scanner::coerce_f16_query;
+use super::super::scanner::coerce_float_query;
 use super::plugin::{
     FlushContext, FlushOutcome, GenerationWrite, MemIndex, MemIndexBuildContext, MemIndexPlugin,
     MemIndexSpec, ResolveContext, ResolvedIndex,
@@ -492,7 +492,7 @@ impl HnswMemIndex {
         let params = SearchParams::new(ef_actual, ef_actual);
         let results = match &state.storage {
             HnswStorage::Float16(store) => {
-                let query = coerce_f16_query(query_values)?;
+                let query = coerce_float_query(query_values, &DataType::Float16)?;
                 let values = query.as_primitive::<Float16Type>().values();
                 if !Float16Type::row_eligible(values, self.distance_type) {
                     return Ok(Vec::new());

@@ -2129,7 +2129,7 @@ async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_
         lance_linalg::distance::DistanceType::Dot
     )]
     metric: lance_linalg::distance::DistanceType,
-    #[values(DataType::Float16, DataType::Float32)] element_type: DataType,
+    #[values(DataType::Float16, DataType::Float32, DataType::Float64)] element_type: DataType,
 ) {
     use arrow_array::types::Float32Type;
 
@@ -2153,7 +2153,12 @@ async fn test_replay_after_unclosed_drop_recovers_hnsw_with_nonfinite_and_child_
         ),
     ]));
     let shard_id = Uuid::new_v4();
-    let specs = vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)];
+    // HNSW does not support Float64, so those vectors are searched by brute force.
+    let specs = if element_type == DataType::Float64 {
+        vec![]
+    } else {
+        vec![MemIndexSpec::hnsw("vec_idx", 1, "vector", metric)]
+    };
     let config = ShardWriterConfig {
         durable_write: true,
         max_wal_buffer_size: 1,

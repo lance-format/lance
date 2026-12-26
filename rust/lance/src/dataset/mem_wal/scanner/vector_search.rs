@@ -526,9 +526,9 @@ impl LsmVectorSearchPlanner {
         let coerced;
         let query_vector = if let Ok(field) = self.base_schema.field_with_name(&self.vector_column)
             && let DataType::FixedSizeList(item, dim) = field.data_type()
-            && item.data_type() == &DataType::Float16
+            && matches!(item.data_type(), DataType::Float16 | DataType::Float64)
         {
-            coerced = super::coerce_f16_fsl_query(query_vector, *dim)?;
+            coerced = super::coerce_float_fsl_query(query_vector, *dim, item.data_type())?;
             &coerced
         } else {
             query_vector
