@@ -970,7 +970,7 @@ def _coerce_query_vector(
         value_field = query.type.value_field
         if value_type != target_element_type:
             value_field = value_field.with_type(
-                target_element_type if is_int8_target else pa.float32()
+                target_element_type if is_int8_target else query_float_type
             )
         if isinstance(query, pa.FixedSizeListArray):
             dim = query.type.list_size
