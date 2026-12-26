@@ -94,7 +94,7 @@ impl NewColumnTransformOptimizer for SqlToAllNullsOptimizer {
     ) -> Result<NewColumnTransform> {
         match &transform {
             NewColumnTransform::SqlExpressions(expressions) => {
-                let planner = Planner::new(super::add_columns_input_schema(dataset));
+                let planner = Planner::new(super::add_columns_input_schema(dataset.schema()));
                 let mut all_null_schema_fields = vec![];
                 for (name, expr) in expressions {
                     let expr = planner.parse_expr(expr)?;
