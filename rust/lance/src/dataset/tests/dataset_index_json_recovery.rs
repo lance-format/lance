@@ -3999,3 +3999,79 @@ mod zone_coverage_verification {
         assert_eq!(scan_ids(&ds, "val = 100", false).await, vec![0, 4]);
     }
 }
+
+#[tokio::test]
+async fn test_json_index_legacy_unpaired_surrogate_path_agrees_with_full_scan() {
+    let batch = json_id_batch(vec![
+        r#"{"\\uD800\\u0041": 1, "\\uD800A": 2}"#,
+        r#"{"\\uD800\\u0041": 2, "\\uD800A": 1}"#,
+    ]);
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Train on the literal key `\uD800\u0041` so the target BTree holds the exact
+    // entries an older writer produced for `$."\uD800\u0041"`, then rewrite the
+    // stored path to `$."\uD800\u0041"`.
+    let name = "json_legacy_surrogate_idx";
+    let params = ScalarIndexParams::new("json".to_string()).with_params(&serde_json::json!({
+        "target_index_type": "btree",
+        "path": r#"$."\\uD800\\u0041""#,
+    }));
+    dataset
+        .create_index(
+            &["json"],
+            IndexType::Scalar,
+            Some(name.to_string()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let rewritten = dataset
+        .load_indices_by_name(name)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|segment| {
+            let mut details =
+                JsonIndexDetails::decode(segment.index_details.as_ref().unwrap().value.as_slice())
+                    .unwrap();
+            details.path = r#"$."\uD800\u0041""#.to_string();
+            IndexMetadata {
+                index_details: Some(Arc::new(prost_types::Any::from_msg(&details).unwrap())),
+                ..segment
+            }
+        })
+        .collect::<Vec<_>>();
+    dataset
+        .commit_existing_index_segments(name, "json", rewritten)
+        .await
+        .unwrap();
+
+    for (filter, expected) in [
+        (r#"json_extract(json, '$."\uD800\u0041"') = '2'"#, vec![0]),
+        (r#"json_extract(json, '$."\uD800\u0041"') = '1'"#, vec![1]),
+    ] {
+        assert_eq!(json_filter_ids(&dataset, filter, true).await, expected);
+        assert_eq!(json_filter_ids(&dataset, filter, false).await, expected);
+    }
+
+    forget_json_index_target_type(&mut dataset, name).await;
+    for (filter, expected) in [
+        (r#"json_extract(json, '$."\uD800\u0041"') = '2'"#, vec![0]),
+        (r#"json_extract(json, '$."\uD800\u0041"') = '1'"#, vec![1]),
+    ] {
+        assert_eq!(json_filter_ids(&dataset, filter, true).await, expected);
+        assert_eq!(json_filter_ids(&dataset, filter, false).await, expected);
+    }
+}

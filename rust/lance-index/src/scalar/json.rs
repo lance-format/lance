@@ -2310,11 +2310,15 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
 impl crate::pb::JsonIndexDetails {
     // Typed accessors read one literal key. json_extract can also read a chain
     // of object keys and individual array positions. Keep paths with filters,
-    // arithmetic or multiple matches off the index: older writers used
-    // different JSONPath evaluation rules for those expressions.
+    // arithmetic, multiple matches, or unpaired high-surrogate escape sequences
+    // whose decoding changed off the index: older writers used different
+    // JSONPath evaluation rules for those expressions.
     fn path_allows_query(&self, target: &prost_types::Any) -> bool {
-        use lance_jsonb::jsonpath::{ArrayIndex, Path};
+        use lance_jsonb::jsonpath::{ArrayIndex, Path, has_unpaired_surrogate_escape_ambiguity};
 
+        if has_unpaired_surrogate_escape_ambiguity(self.path.as_bytes()) {
+            return false;
+        }
         if JsonQueryParser::path_matches_typed_accessor(&self.path) {
             return true;
         }
@@ -3325,6 +3329,76 @@ mod tests {
             recorded, other_target_kind,
             "different target kinds answer a predicate differently"
         );
+    }
+
+    #[test]
+    fn test_json_query_rejects_ambiguous_unpaired_surrogate_paths() {
+        let registry = IndexPluginRegistry::with_default_plugins();
+        let plugin = registry.get_plugin_by_name("json").unwrap();
+        let target_details =
+            prost_types::Any::from_msg(&crate::pbold::BTreeIndexDetails::default()).unwrap();
+        let make_details = |path: &str, target_data_type: crate::pb::JsonTargetDataType| {
+            prost_types::Any::from_msg(&crate::pb::JsonIndexDetails {
+                path: path.to_string(),
+                target_details: Some(target_details.clone()),
+                target_data_type: target_data_type as i32,
+                target_index_version: Some(0),
+            })
+            .unwrap()
+        };
+
+        for ambiguous in [
+            r#"$."\uD800\u0041""#,
+            r#"$.\uD800\u0041"#,
+            r#"\uD800\u0041"#,
+            r#"$["\uD800\u0041"]"#,
+            r#"$:"\uD800\u0041""#,
+            r#"$."\u{D800}\u{41}""#,
+            r#"$."\uD800\uD834\uDD1E""#,
+        ] {
+            let typed = make_details(ambiguous, crate::pb::JsonTargetDataType::Int64);
+            assert!(
+                plugin
+                    .new_query_parser("json_idx".to_string(), &typed)
+                    .is_none(),
+                "expected no query parser for ambiguous path {ambiguous}"
+            );
+            assert!(
+                plugin.recorded_query_domain(&typed, 0).is_none(),
+                "expected no query domain for ambiguous path {ambiguous}"
+            );
+            let legacy = make_details(ambiguous, crate::pb::JsonTargetDataType::Unspecified);
+            assert_eq!(
+                plugin.query_domain_recovery_support(&legacy),
+                Some(false),
+                "expected recovery blocked for ambiguous path {ambiguous}"
+            );
+        }
+
+        for unambiguous in [
+            r#"$."\uD800A""#,
+            r#"$."\uD834\uDD1E""#,
+            r#"$."\\uD800\u0041""#,
+            r#"$."\uD800\uD800""#,
+        ] {
+            let typed = make_details(unambiguous, crate::pb::JsonTargetDataType::Int64);
+            assert!(
+                plugin
+                    .new_query_parser("json_idx".to_string(), &typed)
+                    .is_some(),
+                "expected query parser for unambiguous path {unambiguous}"
+            );
+            assert!(
+                plugin.recorded_query_domain(&typed, 0).is_some(),
+                "expected query domain for unambiguous path {unambiguous}"
+            );
+            let legacy = make_details(unambiguous, crate::pb::JsonTargetDataType::Unspecified);
+            assert_eq!(
+                plugin.query_domain_recovery_support(&legacy),
+                Some(true),
+                "expected recovery allowed for unambiguous path {unambiguous}"
+            );
+        }
     }
 
     #[test]

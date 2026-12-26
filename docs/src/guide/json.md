@@ -315,6 +315,13 @@ result = dataset.to_table(filter="json_get_int(data, 'x') = 10")
     nested object keys and individual array positions. Range comparisons use
     serialized text order, so they are evaluated on the rows.
 
+    An unpaired UTF-16 high-surrogate escape (such as `\uD800`) is preserved as
+    literal `\uD800` text while a following valid `\u` escape is still decoded. Paths
+    such as `$."\uD800\u0041"` evaluate on the scan path so pre-existing indices do
+    not return stale results; spell the path `$."\\uD800A"` to index and query the
+    decoded `\uD800A` key, or `$."\\uD800\\u0041"` to match the literal
+    `\uD800\u0041` key.
+
 ### Full-Text Search on JSON Documents
 
 If you want text search over the contents of a JSON document instead of scalar filtering

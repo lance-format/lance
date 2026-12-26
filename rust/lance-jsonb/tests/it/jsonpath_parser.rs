@@ -278,3 +278,39 @@ fn test_braced_escape_in_a_quoted_name() {
     // An unquoted name with no closing quote takes the same guard.
     assert_eq!(parse_json_path(br#"$."abc"#), Err(Error::InvalidJsonPath));
 }
+
+#[test]
+fn test_has_unpaired_surrogate_escape_ambiguity() {
+    use lance_jsonb::jsonpath::has_unpaired_surrogate_escape_ambiguity;
+
+    for ambiguous in [
+        br#"$."\uD800\u0041""#.as_slice(),
+        br#"$.\uD800\u0041"#,
+        br#"\uD800\u0041"#,
+        br#"$["\uD800\u0041"]"#,
+        br#"$:"\uD800\u0041""#,
+        br#"$."\u{D800}\u{41}""#,
+        br#"$."\uD800\uD834\uDD1E""#,
+    ] {
+        assert!(
+            has_unpaired_surrogate_escape_ambiguity(ambiguous),
+            "expected ambiguity for {}",
+            String::from_utf8_lossy(ambiguous)
+        );
+    }
+
+    for unambiguous in [
+        b"$.user.id".as_slice(),
+        br#"$."\uD800A""#,
+        br#"$."\uD834\uDD1E""#,
+        br#"$."\\uD800\u0041""#,
+        br#"$."\uD800\uD800""#,
+        br#"$."\uD800\n""#,
+    ] {
+        assert!(
+            !has_unpaired_surrogate_escape_ambiguity(unambiguous),
+            "unexpected ambiguity for {}",
+            String::from_utf8_lossy(unambiguous)
+        );
+    }
+}
