@@ -3778,6 +3778,8 @@ class LanceDataset(pa.dataset.Dataset):
             The names of the columns that the UDF will read. If None, then the
             UDF will read all columns. This is only used when transforms is a
             UDF. Otherwise, the read columns are inferred from the SQL expressions.
+            For a nested path such as ``s.x`` the UDF gets the struct ``s`` with
+            only the field ``x``.
 
             This can include _rowid or _rowaddr to read the row id or row address
             from the dataset.
