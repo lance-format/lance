@@ -25,6 +25,7 @@
 //! append             pure logical preparation for Operation::Append
 //! delete             pure logical preparation for Operation::Delete
 //! rewrite            pure logical preparation for Operation::Rewrite
+//! update             pure logical preparation for Operation::Update
 //! manifest_build     applying an operation to produce the next manifest
 //! index_maintenance  how that narrows or drops index metadata
 //! row_version        how it assigns row ids and per-row version metadata
@@ -47,6 +48,7 @@ mod proto;
 mod rewrite;
 mod row_version;
 pub mod staged;
+mod update;
 mod update_map;
 mod validate;
 

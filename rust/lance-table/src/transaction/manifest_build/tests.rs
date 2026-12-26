@@ -4,6 +4,7 @@
 mod append;
 mod delete;
 mod rewrite;
+mod update;
 
 use super::*;
 use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS};
@@ -15,12 +16,15 @@ use crate::format::{
     RowIdMeta,
 };
 use crate::rowids::{RowIdSequence, write_row_ids};
+use crate::transaction::UpdateMode::RewriteRows;
 use crate::transaction::test_support::{
     created_at_versions, default_build_config, last_updated_at_versions,
     make_stable_row_id_manifest, overlay_with_field, sample_index_metadata, sample_manifest,
     tagged_entry,
 };
-use crate::transaction::{DataOverlayGroup, UpdateMode, validate_operation};
+use crate::transaction::{
+    DataOverlayGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
+};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};

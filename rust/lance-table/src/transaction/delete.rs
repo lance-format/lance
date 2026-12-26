@@ -103,6 +103,7 @@ impl Transaction {
                 fragments: FragmentChanges {
                     removed,
                     deletion_updates,
+                    replaced: Vec::new(),
                     added: Vec::new(),
                 },
                 was_auto_ids: Vec::new(),
