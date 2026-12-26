@@ -185,6 +185,10 @@ impl PostingList {
                 }
                 let mut total_positions = 0usize;
                 let mut max_doc_positions = 0usize;
+                let mut max_block_positions = 0usize;
+                let mut cur_block_positions = 0usize;
+                let mut docs_in_block = 0usize;
+                let block_size = posting.block_size.max(1);
                 for (_, freq, _) in CompressedPostingListIterator::new(
                     posting.length as usize,
                     posting.blocks.clone(),
@@ -195,13 +199,25 @@ impl PostingList {
                     let f = freq as usize;
                     total_positions = total_positions.saturating_add(f);
                     max_doc_positions = max_doc_positions.max(f);
+                    cur_block_positions = cur_block_positions.saturating_add(f);
+                    docs_in_block += 1;
+                    if docs_in_block == block_size {
+                        max_block_positions = max_block_positions.max(cur_block_positions);
+                        cur_block_positions = 0;
+                        docs_in_block = 0;
+                    }
                 }
-                // `PostingListBuilder` stores `total_positions` u32s plus
-                // `positions_buf` holds up to `max_doc_positions` u32s and
-                // allocates `Box<PostingListOverflow>` + position tail buffer.
+                max_block_positions = max_block_positions.max(cur_block_positions);
+                // `CompressedPostingListIterator` holds one decoded block
+                // (`max_block_positions` u32s) plus an owned per-doc copy
+                // (`OwnedPositionsIter`, up to `max_doc_positions` u32s);
+                // `into_builder` copies into `positions_buf` (another
+                // `max_doc_positions` u32s) while building `PostingListBuilder`
+                // (`total_positions` u32s) + `Box<PostingListOverflow>`.
                 base.saturating_add(positional_overflow).saturating_add(
                     total_positions
-                        .saturating_add(max_doc_positions)
+                        .saturating_add(max_block_positions)
+                        .saturating_add(max_doc_positions.saturating_mul(2))
                         .saturating_mul(std::mem::size_of::<u32>()),
                 )
             }

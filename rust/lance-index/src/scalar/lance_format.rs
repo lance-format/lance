@@ -566,12 +566,32 @@ pub(crate) fn opened_index_file_uncompressed_bound_bytes(
         .map(|s| s.rewrite_output_bound_bytes)
 }
 
+/// Returns a weak handle to the decoded [`CachedFileMetadata`] for an index
+/// file previously opened through `store`, when `store` is a [`LanceIndexStore`].
+/// Callers performing same-store remaps can snapshot this before opening a
+/// destination writer at the same path so source metadata remains available
+/// while the source reader is still alive.
+pub(crate) fn opened_index_file_metadata(
+    store: &dyn IndexStore,
+    name: &str,
+) -> Option<Weak<CachedFileMetadata>> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .opened_file_metadata
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .map(|s| s.metadata.clone())
+}
+
 /// Verify that reading `range` of variable-width covering `columns` from
 /// `doc_path` in `src_store` will not exceed `max_bytes` of decoded payload
 /// memory before calling `IndexReader::read_range`.
 ///
 /// Fails closed with `Error::Backpressure` whenever the decoded size exceeds
 /// `max_bytes` or cannot be bounded from page metadata / offsets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_index_file_variable_read_budget(
     src_store: &dyn IndexStore,
     doc_path: &str,
@@ -580,6 +600,7 @@ pub(crate) async fn check_index_file_variable_read_budget(
     range: Range<usize>,
     max_bytes: usize,
     needs_filter_copy: bool,
+    cached_meta_override: Option<&Weak<CachedFileMetadata>>,
 ) -> Result<()> {
     if columns.is_empty() || range.is_empty() {
         return Ok(());
@@ -590,12 +611,14 @@ pub(crate) async fn check_index_file_variable_read_budget(
         max_bytes
     };
     let lance_store = src_store.as_any().downcast_ref::<LanceIndexStore>();
-    let cached_meta = lance_store.and_then(|s| {
-        s.opened_file_metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(doc_path)
-            .and_then(|summary| summary.metadata.upgrade())
+    let cached_meta = cached_meta_override.and_then(Weak::upgrade).or_else(|| {
+        lance_store.and_then(|s| {
+            s.opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(doc_path)
+                .and_then(|summary| summary.metadata.upgrade())
+        })
     });
     let mut raw_file_reader: Option<Arc<dyn Reader>> = None;
     let mut mini_block_io: Option<Arc<dyn lance_encoding::EncodingsIo>> = None;

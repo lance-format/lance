@@ -718,21 +718,23 @@ impl PostingListReader {
         }
     }
 
-    /// Read one token-row chunk and build its posting lists off the runtime thread.
-    /// Shared buffers are retained only by that chunk's returned posting lists;
-    /// callers bound the number of concurrently retained chunks.
-    pub(super) async fn build_chunk_postings(
+    /// Read one token-row chunk and build its posting lists off the runtime thread,
+    /// returning both the posting lists and the underlying Arrow chunk batch byte
+    /// size (which remains shared across Merge-mode slices until the whole chunk
+    /// drops).
+    pub(super) async fn build_chunk_postings_with_size(
         &self,
         tok_start: usize,
         tok_end: usize,
         with_position: bool,
         state: &ChunkBuildState,
         mode: ChunkPostingMode,
-    ) -> Result<Vec<(u32, PostingList)>> {
+    ) -> Result<(Vec<(u32, PostingList)>, usize)> {
         let chunk_token_count = tok_end - tok_start;
         let chunk_batch = self
             .read_chunk_batch(tok_start, tok_end, with_position)
             .await?;
+        let chunk_batch_bytes = chunk_batch.get_array_memory_size();
 
         let (chunk_offsets, chunk_end_row) = match state.offsets.as_ref() {
             Some(offsets) => {
@@ -791,7 +793,23 @@ impl PostingListReader {
                 .enumerate()
                 .all(|(i, (token_id, _))| *token_id as usize == tok_start + i)
         );
-        Ok(posting_lists)
+        Ok((posting_lists, chunk_batch_bytes))
+    }
+
+    /// Read one token-row chunk and build its posting lists off the runtime thread.
+    /// Shared buffers are retained only by that chunk's returned posting lists;
+    /// callers bound the number of concurrently retained chunks.
+    pub(super) async fn build_chunk_postings(
+        &self,
+        tok_start: usize,
+        tok_end: usize,
+        with_position: bool,
+        state: &ChunkBuildState,
+        mode: ChunkPostingMode,
+    ) -> Result<Vec<(u32, PostingList)>> {
+        self.build_chunk_postings_with_size(tok_start, tok_end, with_position, state, mode)
+            .await
+            .map(|(posting_lists, _)| posting_lists)
     }
 
     /// Build compact v2 groups directly from one posting-row chunk. Shared
@@ -1084,8 +1102,8 @@ impl PostingListReader {
                     )));
                 }
             }
-            let posting_lists = self
-                .build_chunk_postings(
+            let (posting_lists, chunk_batch_bytes) = self
+                .build_chunk_postings_with_size(
                     tok_start,
                     tok_end,
                     with_position,
@@ -1093,25 +1111,23 @@ impl PostingListReader {
                     ChunkPostingMode::Merge,
                 )
                 .await?;
-            let mut remaining_chunk_bytes = if strict_budget.is_some() {
+            // Merge-mode slices share the underlying Arrow chunk backing
+            // buffers until the final slice in `posting_lists` drops, so keep
+            // the full chunk byte footprint charged across the entire chunk.
+            let retained_chunk_bytes = if strict_budget.is_some() {
                 let vec_cap = posting_lists
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(u32, PostingList)>());
-                posting_lists.iter().fold(vec_cap, |acc, (_, pl)| {
-                    acc.saturating_add(pl.deep_size_of())
-                })
+                let summed_slices = posting_lists
+                    .iter()
+                    .fold(0usize, |acc, (_, pl)| acc.saturating_add(pl.deep_size_of()));
+                vec_cap.saturating_add(chunk_batch_bytes.max(summed_slices))
             } else {
                 0
             };
             for (_, posting_list) in posting_lists {
-                let pl_bytes = if strict_budget.is_some() {
-                    posting_list.deep_size_of()
-                } else {
-                    0
-                };
                 let live_bytes = strict_budget.map_or(0, |(_, live, _)| live);
-                let delta = visit(posting_list, live_bytes, remaining_chunk_bytes)?;
-                remaining_chunk_bytes = remaining_chunk_bytes.saturating_sub(pl_bytes);
+                let delta = visit(posting_list, live_bytes, retained_chunk_bytes)?;
                 if let Some((_, ref mut live, _)) = strict_budget {
                     *live = live.saturating_add(delta);
                 }

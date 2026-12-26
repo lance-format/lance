@@ -1515,7 +1515,19 @@ impl TokenDictionary {
         if removed_token_ids.is_empty() {
             return;
         }
-        let mut remapped = Self::default();
+        let surviving_tokens = self.len().saturating_sub(removed_token_ids.len());
+        let mut surviving_bytes = 0usize;
+        for (token_id, token) in self.iter() {
+            if removed_token_ids.binary_search(&token_id).is_err() {
+                surviving_bytes += token.len();
+            }
+        }
+        let mut remapped = Self {
+            bytes: Vec::with_capacity(surviving_bytes),
+            ends: Vec::with_capacity(surviving_tokens),
+            ids: HashTable::with_capacity(surviving_tokens),
+            hasher: DefaultHashBuilder::default(),
+        };
         for (token_id, token) in self.iter() {
             if removed_token_ids.binary_search(&token_id).is_err() {
                 remapped.get_or_add(token);

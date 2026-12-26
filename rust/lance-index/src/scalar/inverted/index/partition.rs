@@ -2691,9 +2691,9 @@ impl InvertedPartition {
                 .saturating_add(legacy_metadata_bytes);
             let mut removed_token_ids = Vec::new();
             for (tok_start, tok_end) in chunk_ranges {
-                let chunk_postings = self
+                let (chunk_postings, chunk_batch_bytes) = self
                     .inverted_list
-                    .build_chunk_postings(
+                    .build_chunk_postings_with_size(
                         tok_start,
                         tok_end,
                         with_position,
@@ -2701,10 +2701,21 @@ impl InvertedPartition {
                         ChunkPostingMode::Merge,
                     )
                     .await?;
+                let retained_chunk_bytes = if strict_memory_limit {
+                    let vec_cap = chunk_postings
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(u32, PostingList)>());
+                    let summed_slices = chunk_postings
+                        .iter()
+                        .fold(0usize, |acc, (_, pl)| acc.saturating_add(pl.deep_size_of()));
+                    vec_cap.saturating_add(chunk_batch_bytes.max(summed_slices))
+                } else {
+                    0
+                };
                 for (token_id, posting_list) in chunk_postings {
                     if strict_memory_limit {
                         let base_token_peak = legacy_fixed_resident
-                            .saturating_add(posting_list.deep_size_of())
+                            .saturating_add(retained_chunk_bytes)
                             .saturating_add(posting_list.estimated_builder_bytes());
                         if base_token_peak.saturating_add(batch_builder.allocated_bytes())
                             > raw_budget
@@ -2725,6 +2736,24 @@ impl InvertedPartition {
                     }
                     let mut pb = posting_list.into_builder(&docs);
                     if !removed.is_empty() {
+                        if strict_memory_limit {
+                            let pb_size = usize::try_from(pb.size()).unwrap_or(usize::MAX);
+                            let scratch =
+                                usize::try_from(pb.merge_scratch_bytes()?).unwrap_or(usize::MAX);
+                            let remap_peak = legacy_fixed_resident
+                                .saturating_add(retained_chunk_bytes)
+                                .saturating_add(batch_builder.allocated_bytes())
+                                .saturating_add(pb_size.saturating_mul(2))
+                                .saturating_add(scratch);
+                            if remap_peak > raw_budget {
+                                return Err(Error::backpressure(format!(
+                                    "FTS filtered rewrite for partition {} token {token_id} \
+                                     posting remap requires {remap_peak} bytes, exceeding strict \
+                                     budget {raw_budget} bytes",
+                                    self.id
+                                )));
+                            }
+                        }
                         pb.remap(&removed);
                     }
                     if pb.is_empty() {
@@ -2753,6 +2782,7 @@ impl InvertedPartition {
             drop(batch_builder);
             (posting_file, removed_token_ids)
         };
+        drop(removed);
         drop(self.inverted_list);
 
         let token_set_format = self.token_set_format;
