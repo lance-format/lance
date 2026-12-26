@@ -131,6 +131,22 @@ impl UpdateBuilder {
         self.condition.as_ref()
     }
 
+    /// The paths of the assigned fields, and the top-level columns that the
+    /// assigned values read.
+    pub(crate) fn assigned_and_read_columns(&self) -> Result<(Vec<String>, HashSet<String>)> {
+        let assignments = resolve_assignments(self.dataset.schema(), &self.updates)?;
+        let read_columns = assignments
+            .iter()
+            .flat_map(|(_, expr)| expr.column_refs())
+            .map(|column| column.name.clone())
+            .collect();
+        let assigned_paths = assignments
+            .iter()
+            .map(|(path, _)| field_path(path))
+            .collect();
+        Ok((assigned_paths, read_columns))
+    }
+
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
         let extra_columns = ArrowSchema::new(vec![
             ROW_ID_FIELD.clone(),
@@ -472,19 +488,7 @@ enum Assignment {
 impl UpdatePlan {
     fn try_new(dataset: &Dataset, updates: &HashMap<Vec<String>, String>) -> Result<Self> {
         let schema = dataset.schema();
-        let assignments = updates
-            .iter()
-            .map(|(path, value)| {
-                let fields = resolve_assigned_field(schema, &field_path(path))?;
-                let Some(field) = fields.last() else {
-                    return Err(Error::internal(format!(
-                        "'{}' resolved to no field",
-                        field_path(path)
-                    )));
-                };
-                Ok((path, assignment_expr(schema, field, value)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let assignments = resolve_assignments(schema, updates)?;
 
         // Blob fields come from the dataset schema: scans drop their extension
         // metadata, so a scanned field cannot tell blob v2 apart. Only a whole
@@ -583,6 +587,26 @@ fn insert_assignment(
             ))),
         },
     }
+}
+
+/// Plan the SQL expression of each assignment against `schema`.
+fn resolve_assignments<'a>(
+    schema: &LanceSchema,
+    updates: &'a HashMap<Vec<String>, String>,
+) -> Result<Vec<(&'a Vec<String>, Expr)>> {
+    updates
+        .iter()
+        .map(|(path, value)| {
+            let fields = resolve_assigned_field(schema, &field_path(path))?;
+            let Some(field) = fields.last() else {
+                return Err(Error::internal(format!(
+                    "'{}' resolved to no field",
+                    field_path(path)
+                )));
+            };
+            Ok((path, assignment_expr(schema, field, value)?))
+        })
+        .collect()
 }
 
 /// `path` quoted so that it resolves back to the same field.
@@ -2009,8 +2033,45 @@ mod tests {
     use lance_linalg::distance::MetricType;
     use lance_table::feature_flags::FLAG_MIXED_DATA_FILE_VERSIONS;
     use lance_table::format::{BasePath, ROW_CREATED_AT_VERSION_FIELD_ID};
+    use lance_table::transaction::staged::RowChangePlan;
     use rstest::rstest;
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn test_assigned_and_read_columns_resolve_for_planning() {
+        let int = |name: &str| Field::new(name, DataType::Int32, true);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            int("id"),
+            int("price"),
+            Field::new(
+                "s",
+                DataType::Struct(vec![int("x.y"), int("z")].into()),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::new_empty(schema);
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let builder = UpdateBuilder::new(Arc::new(dataset))
+            .set("s.`x.y`", "price + 1")
+            .unwrap()
+            .set("id", "s.z")
+            .unwrap();
+
+        let (mut assigned, read) = builder.assigned_and_read_columns().unwrap();
+        assigned.sort();
+        assert_eq!(assigned, ["id", "s.`x.y`"]);
+        assert_eq!(read, HashSet::from(["price".into(), "s".into()]));
+        RowChangePlan::update(
+            builder.dataset().schema(),
+            [],
+            assigned.iter().map(String::as_str),
+            read.iter().map(String::as_str),
+        )
+        .unwrap();
+    }
 
     /// Returns a dataset with 3 fragments, each with 10 rows.
     ///
