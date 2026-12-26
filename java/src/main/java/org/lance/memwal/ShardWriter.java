@@ -109,6 +109,8 @@ public class ShardWriter implements Closeable {
    * narrowed to the column type. A value outside the column precision throws {@link
    * IllegalArgumentException} before anything is written.
    *
+   * <p>Null structs are rejected on a table of file version 2.0, which cannot store them.
+   *
    * @param reader the source data, closed after reading
    * @param maxBytes positive input buffer budget in bytes for this call
    */

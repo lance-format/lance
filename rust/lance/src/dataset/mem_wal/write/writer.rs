@@ -19,6 +19,7 @@ use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
 use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, FenceReason, Result};
+use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::ShardManifest;
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
@@ -1037,6 +1038,7 @@ enum WriterMode {
         /// Caller input is checked against it. Unlike memtable mode, it never
         /// changes.
         logical_schema: Arc<ArrowSchema>,
+        v2_0_schema: Option<Schema>,
     },
 }
 
@@ -1143,8 +1145,20 @@ impl ShardWriter {
         }
         config.validate()?;
 
+        let logical_schema = Arc::new(without_field_ids(&schema));
+        let mut v2_0_schema = base_dataset
+            .as_ref()
+            .is_some_and(|base| {
+                base.manifest().data_storage_format.lance_file_format() == ConcreteFileVersion::V2_0
+            })
+            .then(|| Schema::try_from(logical_schema.as_ref()))
+            .transpose()?;
+
         // Claiming the epoch fences the incumbent, even if the new writer fails to open.
-        let writer_schema = WriterSchema::for_open(&schema, index_specs, &config)?;
+        let mut writer_schema = WriterSchema::for_open(&schema, index_specs, &config)?;
+        if let Some(writer) = &mut writer_schema {
+            writer.v2_0_schema = v2_0_schema.take();
+        }
 
         let shard_id = config.shard_id;
         let manifest_store = Arc::new(ShardManifestStore::new(
@@ -1236,7 +1250,8 @@ impl ShardWriter {
         } else {
             Self::open_wal_only_mode(
                 &config,
-                Arc::new(without_field_ids(&schema)),
+                logical_schema,
+                v2_0_schema,
                 wal_flusher.clone(),
                 wal_flush_tx,
                 wal_flush_rx,
@@ -1574,6 +1589,7 @@ impl ShardWriter {
     async fn open_wal_only_mode(
         config: &ShardWriterConfig,
         logical_schema: Arc<ArrowSchema>,
+        v2_0_schema: Option<Schema>,
         wal_flusher: Arc<WalFlusher>,
         wal_flush_tx: mpsc::UnboundedSender<TriggerWalFlush>,
         wal_flush_rx: mpsc::UnboundedReceiver<TriggerWalFlush>,
@@ -1638,6 +1654,7 @@ impl ShardWriter {
             trigger: StdRwLock::new(WalOnlyTriggerState::default()),
             backpressure,
             logical_schema,
+            v2_0_schema,
         })
     }
 
@@ -1657,6 +1674,9 @@ impl ShardWriter {
     /// stored under null keys). An overflowing write is rejected atomically.
     /// Call [`Self::force_freeze_active`] and retry; if the write alone exceeds
     /// capacity, split it into smaller writes with a freeze between them.
+    ///
+    /// A writer opened from a dataset of file version 2.0 rejects null structs,
+    /// also inside structs and lists, because that version cannot store them.
     ///
     /// # Arguments
     ///
@@ -1690,8 +1710,9 @@ impl ShardWriter {
                 trigger,
                 backpressure,
                 logical_schema,
+                v2_0_schema,
             } => {
-                prepare_logical_batches(logical_schema, &mut batches)?;
+                prepare_logical_batches(logical_schema, v2_0_schema.as_ref(), &mut batches)?;
                 validate_wal_only_batch_schemas(&batches)?;
                 self.put_wal_only(batches, state, wal_flush_tx, trigger, backpressure)
                     .await
@@ -2434,8 +2455,12 @@ impl ShardWriter {
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
     ) -> Result<Option<FreezeFence>> {
-        self.replace_writer_schema("evolve_schema", |_current| {
-            WriterSchema::try_new(&schema, index_specs)
+        self.replace_writer_schema("evolve_schema", |current| {
+            let mut next = WriterSchema::try_new(&schema, index_specs)?;
+            if current.v2_0_schema.is_some() {
+                next.v2_0_schema = Some(Schema::try_from(next.logical.as_ref())?);
+            }
+            Ok(next)
         })
         .await
     }
@@ -2780,6 +2805,7 @@ impl ShardWriter {
                 trigger: _,
                 backpressure: _,
                 logical_schema: _,
+                v2_0_schema: _,
             } => {
                 // Drain any pending batches via a final flush; wait for completion.
                 let pending = state.batch_count();
