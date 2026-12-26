@@ -546,9 +546,11 @@ public class Dataset implements Closeable {
       effectiveSession = options.getSession().get();
     }
     Dataset dataset;
+    boolean usedProvidedSession;
     // Pin the session so a concurrent close() cannot free the handle during the native call.
     try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
-      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
+      usedProvidedSession = pinnedSession != null;
+      long sessionHandle = usedProvidedSession ? pinnedSession.getNativeHandle() : 0;
       dataset =
           openNative(
               path,
@@ -571,7 +573,7 @@ public class Dataset implements Closeable {
     } else {
       dataset.allocator = allocator;
     }
-    if (effectiveSession != null) {
+    if (usedProvidedSession) {
       dataset.session = effectiveSession;
     } else {
       dataset.initializeSession();
@@ -2318,8 +2320,8 @@ public class Dataset implements Closeable {
    * Returns the session associated with this dataset.
    *
    * <p>The session holds runtime state for the dataset, including index and metadata caches. If a
-   * session was provided when opening the dataset, that session is returned. Otherwise, a new
-   * session was created automatically.
+   * session was open when the dataset was opened with it, that session is returned. Otherwise, a
+   * new session was created automatically.
    *
    * <p>The returned session can be used to open other datasets to share caches.
    *
