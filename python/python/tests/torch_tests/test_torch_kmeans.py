@@ -878,3 +878,34 @@ def test_accelerated_uncommitted_fragment_ids(tmp_path: Path, monkeypatch):
     assert len(trained_row_ids) == 299
     assert {row_id >> 32 for row_id in trained_row_ids} == {0}
     assign_accel.assert_not_called()
+
+
+@pytest.mark.parametrize("accelerator", [None, torch.device("cpu")])
+def test_create_index_with_tensor_centroids(tmp_path: Path, accelerator):
+    rng = np.random.default_rng(0)
+    values = rng.standard_normal((512, 8), dtype=np.float32)
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), 8)
+    ds = lance.write_dataset(pa.table({"vector": vectors}), tmp_path)
+    centroids = torch.from_numpy(values[:2]).requires_grad_()
+    codebook = torch.from_numpy(values[:512].reshape(2, 256, 8)[:, :, :4].copy())
+
+    def create_index(**kwargs):
+        return ds.create_index(
+            "vector",
+            "IVF_PQ",
+            num_sub_vectors=2,
+            accelerator=accelerator,
+            replace=True,
+            **kwargs,
+        )
+
+    # With a codebook as well there is nothing to train on the accelerator.
+    codebooks = {} if accelerator else {"pq_codebook": codebook}
+    ds = create_index(ivf_centroids=centroids, **codebooks)
+
+    (stats,) = ds.stats.index_stats("vector_idx")["indices"]
+    assert stats["centroids"] == centroids.tolist()
+    validate_vector_index(ds, "vector", refine_factor=256, sample_size=8)
+
+    with pytest.raises(ValueError, match="2D array"):
+        create_index(ivf_centroids=centroids[0])
