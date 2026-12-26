@@ -26,6 +26,7 @@ use lance_index::{
     scalar::{BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams},
 };
 use lance_select::{MaskDomain, RowAddrMask};
+use lance_table::format::list_index_files_with_sizes;
 use rstest::rstest;
 
 #[rstest]
@@ -415,6 +416,21 @@ async fn coordinated_btree_merge_unlocks_compaction() -> Result<()> {
     assert!(options.execute(&mut ds).await?);
     assert_eq!(ds.version_id(), version + 1);
     assert_eq!(ds.load_indices_by_name("c_idx").await?, untouched);
+
+    // A local pass can keep build evidence in memory instead of writing
+    // a staged coverage receipt alongside each merged segment.
+    let storage = ds.storage(None).await?;
+    for name in ["a_idx", "b_idx"] {
+        let segments = ds.load_indices_by_name(name).await?;
+        let merged = segments
+            .iter()
+            .find(|s| s.fragment_bitmap.as_ref().unwrap().contains(0))
+            .unwrap();
+        let dir = ds.indices_dir().join(merged.uuid.to_string());
+        let files = list_index_files_with_sizes(&storage, &dir).await?;
+        let bytes = files.iter().map(|f| f.size_bytes).sum::<u64>();
+        assert_eq!(merged.total_size_bytes(), Some(bytes), "{files:?}");
+    }
 
     let plan = plan_compaction(&ds, &compaction).await?;
     let mut tasks = plan.compaction_tasks();

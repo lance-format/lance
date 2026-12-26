@@ -10,6 +10,7 @@
 use std::ops::Range;
 
 use super::*;
+use crate::index::provenance::with_local_optimize_coverage;
 use crate::index::segment::segment_has_btree_details;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::format::is_detached_version;
@@ -171,18 +172,21 @@ impl BTreeMergeOptions {
         if plan.merges.is_empty() {
             return Ok(false);
         }
-        let mut results = Vec::with_capacity(plan.merges.len());
-        for merge in plan.merges {
-            let result = merge.execute(dataset, &[]).await?.ok_or_else(|| {
-                Error::internal(format!(
-                    "B-tree merge group {} produced no output",
-                    merge.group
-                ))
-            })?;
-            results.push(result);
-        }
-        commit_optimize_indices(dataset, results, &OptimizeOptions::default()).await?;
-        Ok(true)
+        with_local_optimize_coverage(async {
+            let mut results = Vec::with_capacity(plan.merges.len());
+            for merge in plan.merges {
+                let result = merge.execute(dataset, &[]).await?.ok_or_else(|| {
+                    Error::internal(format!(
+                        "B-tree merge group {} produced no output",
+                        merge.group
+                    ))
+                })?;
+                results.push(result);
+            }
+            commit_optimize_indices(dataset, results, &OptimizeOptions::default()).await?;
+            Ok(true)
+        })
+        .await
     }
 
     // Project one index onto the common set of cuts. A segment can cover
