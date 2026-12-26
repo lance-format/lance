@@ -148,8 +148,11 @@ impl Dataset {
             fragments.push(fragment);
         }
         let all = self.fragments();
+        // The cached bitmap holds the IDs of the manifest this handle loaded.
+        let unique_ids = self.table_state.is_stored_manifest(&self.manifest)
+            && all.len() as u64 == self.fragment_bitmap().len();
         let mut manifest = self.manifest.as_ref().clone();
-        manifest.fragments = Arc::new(if all.len() as u64 == self.fragment_bitmap().len() {
+        manifest.fragments = Arc::new(if unique_ids {
             // `find_fragment` borrows from `all`, so offsets give the manifest's order.
             fragments.sort_unstable_by_key(|fragment| all.element_offset(fragment));
             fragments.dedup_by_key(|fragment| fragment.id);
@@ -827,12 +830,14 @@ mod tests {
     /// Manifests from Lance 0.10 and earlier can list fragments out of ID order,
     /// and those from 0.16 and earlier can repeat an ID.
     #[rstest]
-    #[case::current(&[0, 1, 2], &[1, 2], 10)]
-    #[case::unsorted(&[2, 0, 1], &[2, 1], 10)]
-    #[case::duplicate_ids(&[0, 1, 1, 2], &[1, 1, 2], 17)]
+    #[case::current(&[0, 1, 2], true, &[1, 2], 10)]
+    #[case::unsorted(&[2, 0, 1], true, &[2, 1], 10)]
+    #[case::duplicate_ids(&[0, 1, 1, 2], true, &[1, 1, 2], 17)]
+    #[case::replaced_manifest(&[1, 1, 2], false, &[1, 1, 2], 17)]
     #[tokio::test]
     async fn serialize_partial_state_lists_named_fragments_in_manifest_order(
         #[case] manifest_ids: &[u64],
+        #[case] loaded: bool,
         #[case] listed_ids: &[u64],
         #[case] rows: usize,
     ) {
@@ -844,8 +849,13 @@ mod tests {
                 .map(|&id| dataset.find_fragment(id).unwrap().clone())
                 .collect(),
         );
-        let location = dataset.manifest_location().clone();
-        dataset.set_manifest(Arc::new(manifest), location);
+        if loaded {
+            let location = dataset.manifest_location().clone();
+            dataset.set_manifest(Arc::new(manifest), location);
+        } else {
+            // The handle's cached fragment bitmap still holds IDs 0, 1 and 2.
+            dataset.manifest = Arc::new(manifest);
+        }
         // Descending fragment order, two slices of fragment 1, none of fragment 0.
         let slices =
             [(2, 5, 3), (1, 6, 4), (1, 0, 4)].map(|(fragment_id, row_offset, row_count)| {
