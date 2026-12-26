@@ -157,7 +157,8 @@ class KMeans:
         Parameters
         ----------
         data : pa.FixedSizeListArray, np.ndarray, or torch.Tensor
-            2-D vectors to train kmeans. Null rows of an Arrow array are skipped.
+            2-D vectors to train kmeans. Null rows of an Arrow array and rows
+            with a NaN or infinite value are skipped.
 
         Raises
         ------
@@ -295,11 +296,14 @@ class KMeans:
             dtype = chunk.dtype
             ids, dists = self._transform(chunk, y2=self.y2)
 
-            # Training is significantly faster w/o these checks
-            valid_mask = ids >= 0
-            if torch.any(~valid_mask):
+            # Training is significantly faster w/o these checks. A row with an
+            # infinite value has an infinite distance, but so can a finite row
+            # that overflows, so look at the values before dropping a row.
+            if torch.any((ids < 0) | dists.isinf()):
+                valid_mask = (ids >= 0) & chunk.isfinite().all(dim=1)
                 chunk = chunk[valid_mask]
                 ids = ids[valid_mask]
+                dists = dists[valid_mask]
 
             # A float16 batch sum can overflow before reaching total_dist.
             sum_dtype = torch.float32 if dists.dtype == torch.float16 else None
