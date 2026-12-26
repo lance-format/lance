@@ -46,16 +46,20 @@ use crate::{
     },
 };
 use arrow_schema::DataType;
+use datafusion::common::Column;
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion_functions::core::expr_ext::FieldAccessor;
 use futures::TryStreamExt;
 use itertools::Itertools;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, format_field_path};
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::utils::tracing::{IO_TYPE_OPEN_SCALAR, TRACE_IO_EVENTS};
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::LanceExecutionOptions;
+use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::pb::{
     BloomFilterIndexDetails, FmIndexDetails, MinHashLshIndexDetails, RTreeIndexDetails,
@@ -302,6 +306,35 @@ fn resolve_value_sorted_training_bounds(
     }
 }
 
+/// Reads the field at `column` as the value column of an index.
+///
+/// The field is resolved in the schema and never written as SQL, where a path
+/// can mean something else: `null.val` is a field of the literal `null`, and
+/// `` `a` `` can also be the whole name of another column.
+fn value_projection(dataset: &Dataset, column: &str) -> Result<ProjectionPlan> {
+    let schema = dataset.schema();
+    let path = schema
+        .resolve_case_insensitive(column)
+        .ok_or_else(|| Error::invalid_input(format!("Column {column} not found")))?;
+    let [root, children @ ..] = path.as_slice() else {
+        return Err(Error::internal(format!("Empty field path for {column}")));
+    };
+    let field = children.last().unwrap_or(root);
+    let expr = children.iter().fold(
+        Expr::Column(Column::from_name(&root.name)),
+        |expr, child| expr.field(child.name.as_str()),
+    );
+    Ok(ProjectionPlan::from_physical_projection(
+        Arc::new(dataset.clone())
+            .empty_projection()
+            .union_schema(&schema.project_by_ids(&[field.id], true)),
+        vec![OutputColumn {
+            expr,
+            name: VALUE_COLUMN_NAME.to_string(),
+        }],
+    ))
+}
+
 /// Reads the rows a scalar index is built from: `column` projected as the
 /// index's value column, with row ids or addresses as `criteria` asks, sorted
 /// by value when the index type needs it. The scan goes through the regular
@@ -437,7 +470,7 @@ pub(crate) async fn scan_training_data(
         scan.with_row_address();
     }
 
-    scan.project_with_transform(&[(VALUE_COLUMN_NAME, column)])?;
+    scan.set_projection_plan(value_projection(dataset, column)?);
 
     match selection {
         Some(TrainingRows::Fragments(fragments)) => {
@@ -595,13 +628,14 @@ pub(crate) async fn load_fts_training_data(
     .batch_size_bytes
     .get_or_insert(scan_config.batch_size_bytes);
     let scan_column = if resolved.has_lists() {
-        resolved.root_column.as_str()
+        // The root is a plain name, and the scan takes a path.
+        format_field_path(&[&resolved.root_column])
     } else {
-        resolved.canonical_path.as_str()
+        resolved.canonical_path.clone()
     };
     let stream = load_training_data(
         &dataset,
-        scan_column,
+        &scan_column,
         criteria,
         selection,
         train,
