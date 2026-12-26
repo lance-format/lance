@@ -66,7 +66,7 @@ use lance_index::vector::bq::storage::{RabitQueryEstimator, SEGMENT_NUM_CODES};
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatMetadata, FlatQuantizer};
 use lance_index::vector::graph::{OrderedFloat, OrderedNode};
 use lance_index::vector::hnsw::HNSW;
-use lance_index::vector::ivf::storage::IvfModel;
+use lance_index::vector::ivf::storage::{IvfModel, VectorNormStats, certify_unit_norm_dot};
 use lance_index::vector::pq::{ProductQuantizer, storage::ProductQuantizationMetadata};
 use lance_index::vector::quantizer::{
     QuantizationType, Quantizer, QuantizerMetadata, QuantizerStorage,
@@ -2118,6 +2118,13 @@ pub struct IVFIndex<S: IvfSubIndex + 'static, Q: Quantization + 'static> {
     partition_payload_bytes: OnceLock<Option<Vec<u64>>>,
 
     distance_type: DistanceType,
+    /// Authoritative per-segment vector norm statistics parsed from `index.idx`
+    /// Arrow schema metadata (`lance:ivf:vector_norm_stats`).
+    vector_norm_stats: Option<VectorNormStats>,
+    /// True iff `distance_type == Dot`, `vector_norm_stats` certifies all
+    /// indexed vectors are within `1.0 ± UNIT_NORM_TOLERANCE`, and every IVF
+    /// centroid is also verified unit-norm at open / cache-reconstruction time.
+    certified_unit_norm_dot: bool,
 
     index_cache: WeakLanceCache,
     /// Immutable planes and code-only entries, independent of FRI translation.
@@ -2825,6 +2832,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 i64::try_from(open_io_stats.bytes_read).unwrap_or(i64::MAX),
             );
         }
+        let (vector_norm_stats, certified_unit_norm_dot) =
+            Self::resolve_norm_stats_and_certification(
+                distance_type,
+                &ivf,
+                storage.num_rows(),
+                &index_reader.schema().metadata,
+            );
         Ok(Self {
             uri: to_local_path(&uri),
             index_path: uri.as_ref().to_string(),
@@ -2840,6 +2854,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             sub_index_metadata: sub_index_metadata.into(),
             partition_payload_bytes: OnceLock::new(),
             distance_type,
+            vector_norm_stats,
+            certified_unit_norm_dot,
             index_cache: WeakLanceCache::from(&index_cache),
             raw_cache,
             io_parallelism,
@@ -3033,6 +3049,13 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         let use_query_residual = Self::use_query_residual(&storage, distance_type);
         let use_residual_scratch = Self::use_residual_scratch(&ivf, use_query_residual);
         let read_projection = Self::read_projection(&reader)?;
+        let (vector_norm_stats, certified_unit_norm_dot) =
+            Self::resolve_norm_stats_and_certification(
+                distance_type,
+                &ivf,
+                storage.num_rows(),
+                &reader.schema().metadata,
+            );
         Ok(Self {
             uri,
             index_path,
@@ -3048,6 +3071,8 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             sub_index_metadata,
             partition_payload_bytes: OnceLock::new(),
             distance_type,
+            vector_norm_stats,
+            certified_unit_norm_dot,
             index_cache: WeakLanceCache::from(&index_cache),
             raw_cache,
             io_parallelism,
@@ -3061,6 +3086,19 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             request_planner: None,
             _marker: PhantomData,
         })
+    }
+
+    fn resolve_norm_stats_and_certification(
+        distance_type: DistanceType,
+        ivf: &IvfModel,
+        num_vectors: u64,
+        metadata: &std::collections::HashMap<String, String>,
+    ) -> (Option<VectorNormStats>, bool) {
+        let vector_norm_stats = VectorNormStats::try_parse_metadata(metadata)
+            .filter(|stats| stats.count.is_none_or(|c| c == num_vectors));
+        let certified_unit_norm_dot =
+            certify_unit_norm_dot(distance_type, ivf, num_vectors, vector_norm_stats.as_ref());
+        (vector_norm_stats, certified_unit_norm_dot)
     }
 
     /// The origin latency class of an index opened on `storage` by a
@@ -5128,6 +5166,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
 
     fn metric_type(&self) -> DistanceType {
         self.distance_type
+    }
+
+    fn vector_norm_stats(&self) -> Option<&VectorNormStats> {
+        self.vector_norm_stats.as_ref()
+    }
+
+    fn is_certified_unit_norm_dot(&self) -> bool {
+        self.certified_unit_norm_dot
     }
 
     fn open_io_stats(&self) -> Option<ScanStats> {

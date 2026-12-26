@@ -21,13 +21,16 @@ use std::sync::Arc;
 
 use lance_core::storage::Path;
 use lance_core::{Error, Result};
-use lance_index::INDEX_FILE_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::vector::distributed::index_merger::{
     SegmentContentDigest, ensure_ivf_centroids_compatible, ensure_segment_quantizer_models_match,
     read_segment_content_digest, read_segment_content_digest_with_filter,
     read_segment_ivf_centroids,
 };
+use lance_index::vector::ivf::storage::{
+    IVF_METADATA_KEY, IVF_VECTOR_NORM_STATS_KEY, VectorNormStats, reconcile_vector_norm_stats,
+};
+use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Storage;
 use lance_io::utils::CachedFileSize;
@@ -474,6 +477,8 @@ async fn validate_merge_output_files(
         )));
     }
     let mut hashes = Vec::with_capacity(listed.len());
+    let mut output_index_meta = None;
+    let mut output_aux_meta = None;
     for file in &listed {
         let path = dir.clone().join(file.path.as_str());
         // Pin the exact bytes admission is about to trust. The copy into the
@@ -491,12 +496,21 @@ async fn validate_merge_output_files(
             }
             Err(err) => Err(err),
         };
-        if let Err(err) = decoded {
-            return Err(Error::invalid_input(format!(
-                "index merge output file {} of task {} is not a readable Lance index \
-                 file ({}); re-run the task",
-                path, result.task_id, err
-            )));
+        match decoded {
+            Ok(meta) => {
+                if file.path == INDEX_FILE_NAME {
+                    output_index_meta = Some(meta);
+                } else if file.path == INDEX_AUXILIARY_FILE_NAME {
+                    output_aux_meta = Some(meta);
+                }
+            }
+            Err(err) => {
+                return Err(Error::invalid_input(format!(
+                    "index merge output file {} of task {} is not a readable Lance index \
+                     file ({}); re-run the task",
+                    path, result.task_id, err
+                )));
+            }
         }
     }
     // Metadata strings are forgeable, so the segment must open through the
@@ -703,11 +717,162 @@ async fn validate_merge_output_files(
             result.output.uuid, result.task_id, output_content, expected_content
         )));
     }
+    validate_output_vector_norm_stats(
+        storage.as_ref(),
+        &scan_scheduler,
+        result,
+        output_model.metric_type,
+        output_content.num_rows,
+        output_index_meta.as_ref(),
+        output_aux_meta.as_ref(),
+        &source_dirs,
+    )
+    .await?;
     Ok(ValidatedOutput {
         source_dir: dir,
         files: listed,
         hashes,
     })
+}
+
+/// Read the logical vector count stored in a segment's IVF partition table.
+async fn read_segment_ivf_num_rows(
+    storage: &Storage,
+    scan_scheduler: &Arc<ScanScheduler>,
+    segment_dir: &Path,
+) -> Result<Option<u64>> {
+    use prost::Message;
+
+    let aux_path = segment_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+    if !storage.exists(&aux_path).await? {
+        return Ok(None);
+    }
+    let fh = scan_scheduler
+        .open_file(&aux_path, &CachedFileSize::unknown())
+        .await?;
+    let reader = lance_file::reader::FileReader::try_open(
+        fh,
+        None,
+        Arc::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        lance_file::reader::FileReaderOptions::default(),
+    )
+    .await?;
+    let Some(ivf_idx) = reader.metadata().file_schema.metadata.get(IVF_METADATA_KEY) else {
+        return Ok(None);
+    };
+    let ivf_idx: u32 = ivf_idx
+        .parse()
+        .map_err(|_| Error::index("IVF index parse error".to_string()))?;
+    let bytes = reader.read_global_buffer(ivf_idx).await?;
+    let ivf = lance_index::pb::Ivf::decode(bytes)?;
+    Ok(Some(ivf.lengths.iter().map(|&l| u64::from(l)).sum()))
+}
+
+/// Fence query-affecting `lance:ivf:vector_norm_stats` metadata on a worker
+/// output against reconciled source evidence. Omitting the key is always
+/// fail-closed; presenting it requires valid, matching `index.idx` and
+/// `auxiliary.idx` certificates reconciled from verified source segments.
+#[allow(clippy::too_many_arguments)]
+async fn validate_output_vector_norm_stats(
+    storage: &Storage,
+    scan_scheduler: &Arc<ScanScheduler>,
+    result: &IndexMergeResult,
+    metric_type: i32,
+    output_num_rows: u64,
+    output_index_meta: Option<&lance_file::reader::CachedFileMetadata>,
+    output_aux_meta: Option<&lance_file::reader::CachedFileMetadata>,
+    source_dirs: &[Path],
+) -> Result<()> {
+    let out_idx_has_key = output_index_meta.is_some_and(|m| {
+        m.file_schema
+            .metadata
+            .contains_key(IVF_VECTOR_NORM_STATS_KEY)
+    });
+    let out_aux_has_key = output_aux_meta.is_some_and(|m| {
+        m.file_schema
+            .metadata
+            .contains_key(IVF_VECTOR_NORM_STATS_KEY)
+    });
+    if !out_idx_has_key && !out_aux_has_key {
+        return Ok(());
+    }
+
+    if metric_type != lance_index::pb::VectorMetricType::Dot as i32 {
+        return Err(Error::invalid_input(format!(
+            "index merge output {} of task {} carries {} metadata on non-Dot metric ({}); \
+             re-run the task",
+            result.output.uuid, result.task_id, IVF_VECTOR_NORM_STATS_KEY, metric_type
+        )));
+    }
+
+    let out_idx_stats = output_index_meta
+        .and_then(|m| VectorNormStats::try_parse_metadata(&m.file_schema.metadata));
+    let out_aux_stats =
+        output_aux_meta.and_then(|m| VectorNormStats::try_parse_metadata(&m.file_schema.metadata));
+    let (Some(out_idx), Some(out_aux)) = (out_idx_stats, out_aux_stats) else {
+        return Err(Error::invalid_input(format!(
+            "index merge output {} of task {} has invalid or incomplete {} metadata across \
+             index and auxiliary files; re-run the task",
+            result.output.uuid, result.task_id, IVF_VECTOR_NORM_STATS_KEY
+        )));
+    };
+    if !out_idx.approx_eq(&out_aux) || !out_idx.count.is_none_or(|c| c == output_num_rows) {
+        return Err(Error::invalid_input(format!(
+            "index merge output {} of task {} carries inconsistent {} metadata or row count \
+             (expected {} rows); re-run the task",
+            result.output.uuid, result.task_id, IVF_VECTOR_NORM_STATS_KEY, output_num_rows
+        )));
+    }
+
+    let mut source_stats: Vec<Option<VectorNormStats>> = Vec::with_capacity(source_dirs.len());
+    for source_dir in source_dirs {
+        let source_rows = read_segment_ivf_num_rows(storage, scan_scheduler, source_dir).await?;
+        if source_rows == Some(0) {
+            continue;
+        }
+        let idx_path = source_dir.clone().join(INDEX_FILE_NAME);
+        let aux_path = source_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
+        let verified = if storage.exists(&idx_path).await? && storage.exists(&aux_path).await? {
+            let idx_fh = scan_scheduler
+                .open_file(&idx_path, &CachedFileSize::unknown())
+                .await?;
+            let aux_fh = scan_scheduler
+                .open_file(&aux_path, &CachedFileSize::unknown())
+                .await?;
+            let idx_meta = lance_file::reader::FileReader::read_all_metadata(&idx_fh).await?;
+            let aux_meta = lance_file::reader::FileReader::read_all_metadata(&aux_fh).await?;
+            match (
+                VectorNormStats::try_parse_metadata(&idx_meta.file_schema.metadata),
+                VectorNormStats::try_parse_metadata(&aux_meta.file_schema.metadata),
+            ) {
+                (Some(s_idx), Some(s_aux))
+                    if s_idx.approx_eq(&s_aux)
+                        && source_rows
+                            .is_some_and(|rows| s_idx.count.is_none_or(|c| c == rows)) =>
+                {
+                    Some(s_idx)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        source_stats.push(verified);
+    }
+
+    let expected = reconcile_vector_norm_stats(&source_stats, output_num_rows, true);
+    let matches = expected.as_ref().is_some_and(|exp| {
+        exp.approx_eq(&out_idx) || exp.without_exact_moments().approx_eq(&out_idx)
+    });
+    if !matches {
+        return Err(Error::invalid_input(format!(
+            "index merge output {} of task {} carries {} metadata not supported by its source \
+             segments; re-run the task",
+            result.output.uuid, result.task_id, IVF_VECTOR_NORM_STATS_KEY
+        )));
+    }
+    Ok(())
 }
 
 /// Plan a distributed merge of `index_name`'s segments.

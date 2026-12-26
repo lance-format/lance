@@ -148,6 +148,7 @@ pub(crate) mod compatibility;
 mod coreset_algo;
 pub(crate) mod descriptor;
 pub mod io;
+mod norm_stats;
 mod partition_serde;
 mod retention;
 pub(crate) use retention::{
@@ -3148,7 +3149,7 @@ async fn reset_final_segment_dir(storage: &Storage, final_dir: &Path) -> Result<
     Ok(())
 }
 
-async fn write_root_vector_index_from_auxiliary(
+pub(crate) async fn write_root_vector_index_from_auxiliary(
     storage: &Storage,
     index_dir: &Path,
     requested_index_type: Option<IndexType>,
@@ -3315,6 +3316,17 @@ async fn write_root_vector_index_from_auxiliary(
         let empty_batch = RecordBatch::new_empty(arrow_schema);
         v2_writer.write_batch(&empty_batch).await?;
     }
+
+    norm_stats::propagate_root_norm_stats(
+        storage,
+        &scheduler,
+        centroid_source_index_paths,
+        &idx_meta.distance_type,
+        &meta.file_schema.metadata,
+        ivf_model.num_rows(),
+        &mut v2_writer,
+    )
+    .await?;
 
     let result = v2_writer.finish_with_metadata_size().await?;
     progress.stage_progress("write_root_index", 1).await?;
