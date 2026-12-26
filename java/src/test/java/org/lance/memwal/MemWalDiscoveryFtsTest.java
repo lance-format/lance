@@ -394,6 +394,42 @@ public class MemWalDiscoveryFtsTest {
   }
 
   @Test
+  void testWriterScannerReadsRowsCompactedAfterOpen(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    String[] shards = sortedShardIds();
+    String shardB = shards[1];
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = writeLookupDataset(allocator, path, new long[] {1, 2}, "base")) {
+      dataset.initializeMemWal(new InitializeMemWalParams());
+      String dirId = dataset.memWalIndexDetails().orElseThrow().dirId();
+      try (ShardWriter writer = dataset.memWalWriter(shards[0], durableWriterConfig())) {
+        putLookup(writer, allocator, new long[] {4}, "a");
+        try (ShardWriter other = dataset.memWalWriter(shardB, durableWriterConfig())) {
+          putLookup(other, allocator, new long[] {2, 3}, "b");
+        }
+
+        MergeInsertParams params =
+            new MergeInsertParams(Collections.singletonList("id"))
+                .withMatchedUpdateAll()
+                .withNotMatched(MergeInsertParams.WhenNotMatched.InsertAll)
+                .markSstablesAsCompacted(
+                    dirId, Collections.singletonList(new CompactedSsTable(shardB, 1)));
+        try (VectorSchemaRoot root = lookupRoot(allocator, new long[] {2, 3}, "b");
+            ArrowReader reader = toReader(allocator, root);
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          Data.exportArrayStream(allocator, reader, stream);
+          MergeInsertResult result = dataset.mergeInsert(params, stream);
+          try (Dataset merged = result.dataset();
+              LsmScanner scanner = writer.lsmScanner(ShardSnapshot.discover(merged))) {
+            assertEquals(
+                Map.of(1L, "base_1", 2L, "b_2", 3L, "b_3", 4L, "a_4"), readRowsChecked(scanner, 4));
+          }
+        }
+      }
+    }
+  }
+
+  @Test
   void testFullTextSearchAcrossFlush(@TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("fts").toString();
     String shardId = UUID.randomUUID().toString();

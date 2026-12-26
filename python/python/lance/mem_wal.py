@@ -408,9 +408,9 @@ class ShardWriter:
     ) -> "LsmScanner":
         """Create an LSM scanner that includes this writer's in-memory MemTables.
 
-        This scanner covers the base table, the given SSTables, the current
-        active MemTable, and every frozen MemTable still awaiting flush —
-        providing strong read-your-writes consistency.
+        This scanner covers the latest version of the base table, the given
+        SSTables, the current active MemTable, and every frozen MemTable still
+        awaiting flush — providing strong read-your-writes consistency.
 
         Parameters
         ----------

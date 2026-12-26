@@ -562,7 +562,6 @@ impl PyShardWriter {
 
         let pk_columns = get_pk_columns(&self.dataset)?;
         let inner = self.inner.clone();
-        let dataset = self.dataset.clone();
         let shard_id = self.shard_id;
 
         let (in_memory_memtables, writer_snapshot, dir_id) = rt()
@@ -593,6 +592,12 @@ impl PyShardWriter {
             .map_err(|e| PyIOError::new_err(e.to_string()))?;
         snapshots.retain(|snapshot| snapshot.shard_id != shard_id);
         snapshots.push(writer_snapshot);
+
+        // Read the base after the snapshots: a base newer than a snapshot skips
+        // the SSTables it already holds, but an older one lacks their rows.
+        let dataset = rt()
+            .block_on(Some(py), latest_writer_base(&self.dataset, &dir_id))?
+            .map_err(|e| PyIOError::new_err(e.to_string()))?;
 
         let scanner = LsmScanner::new(dataset, snapshots, pk_columns)
             .with_mem_wal_dir_id(dir_id)
@@ -1190,6 +1195,28 @@ impl PyLsmVectorSearchPlanner {
 
         Ok(PyExecutionPlan::new(plan, self.dataset_schema.clone()))
     }
+}
+
+/// The latest version of the table a writer opened on, for its scanner to read.
+///
+/// `opened` stays at the version the writer was opened on, which lacks the rows
+/// compacted since. It is kept only when the table's MemWAL is no longer the
+/// writer's `dir_id`, so the writer's rows are never laid over another table's.
+async fn latest_writer_base(
+    opened: &Arc<LanceDataset>,
+    dir_id: &str,
+) -> lance::Result<Arc<LanceDataset>> {
+    let mut latest = opened.as_ref().clone();
+    latest.checkout_latest().await?;
+    let is_same_mem_wal = latest
+        .mem_wal_index_details()
+        .await?
+        .is_some_and(|details| details.dir_id == dir_id);
+    Ok(if is_same_mem_wal {
+        Arc::new(latest)
+    } else {
+        opened.clone()
+    })
 }
 
 /// The dataset's MemWAL `dir_id`; empty when it has no MemWAL.

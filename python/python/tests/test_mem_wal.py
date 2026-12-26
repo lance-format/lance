@@ -859,6 +859,44 @@ def test_shard_writer_lsm_scanner_skips_compacted_sstables(tmp_path):
     assert rows == [{"id": 0, "name": "base_0"}, {"id": 1, "name": "b_1"}]
 
 
+def test_shard_writer_lsm_scanner_reads_base_changes(tmp_path):
+    # The writer stays open while the base table takes in another shard's
+    # SSTable and an update, so its scanner must read the base as it is now.
+    ds_path = str(tmp_path / "base")
+    ds = lance.write_dataset(
+        _lookup_table([0, 1], "base"), ds_path, schema=_LOOKUP_SCHEMA
+    )
+    ds.initialize_mem_wal()
+    dir_id = ds.mem_wal_index_details()["dir_id"]
+    shard_b = str(uuid.uuid4())
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.put(_lookup_table([3], "a"))
+        with ds.mem_wal_writer(shard_b) as other:
+            other.put(_lookup_table([1, 2], "b"))
+
+        def read():
+            snapshots = lance.dataset(ds_path).mem_wal_shard_snapshots()
+            table = writer.lsm_scanner(snapshots).to_table()
+            assert table.num_rows == len(set(table["id"].to_pylist()))
+            return {row["id"]: row["name"] for row in table.to_pylist()}
+
+        expected = {0: "base_0", 1: "b_1", 2: "b_2", 3: "a_3"}
+        assert read() == expected
+
+        (
+            lance.dataset(ds_path)
+            .merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .mark_sstables_as_compacted([CompactedSsTable(shard_b, 1)], dir_id)
+            .execute(_lookup_table([1, 2], "b"))
+        )
+        assert read() == expected
+
+        lance.dataset(ds_path).update({"name": "'updated'"}, where="id = 0")
+        assert read() == expected | {0: "updated"}
+
+
 def test_shard_writer_lsm_scanner_reads_frozen_memtables(tmp_path):
     """A row is readable from the moment ``put`` returns.
 
