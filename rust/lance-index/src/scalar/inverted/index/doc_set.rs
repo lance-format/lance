@@ -1296,6 +1296,7 @@ impl DocSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_core::ROW_ADDR;
 
     #[test]
     fn test_from_num_tokens_only_to_batch_returns_error() {

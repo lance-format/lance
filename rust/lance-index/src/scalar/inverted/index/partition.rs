@@ -2113,14 +2113,79 @@ impl InvertedPartition {
         let orig_num_docs = u32::try_from(docs.len() + removed.len()).map_err(|_| {
             Error::index("FTS partition document count exceeds u32 range".to_owned())
         })?;
+        let docs_resident_bytes = docs.deep_size_of();
+        let removed_docs_bytes = removed.capacity().saturating_mul(4);
+        let (_, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
+        let mut posting_upload_bound = 0usize;
+        if strict_memory_limit
+            && !crate::scalar::lance_format::index_file_write_uses_local_writer(dest_store)
+        {
+            let mut posting_size = self.inverted_list.reader.file_size_bytes();
+            let mut token_size = None;
+            if posting_size.is_none() {
+                let files = self.store.list_files_with_sizes().await?;
+                let sizes: HashMap<String, u64> =
+                    files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                posting_size = sizes.get(&posting_file_path(self.id)).copied();
+                token_size = sizes.get(&token_file_path(self.id)).copied();
+            }
+            posting_upload_bound = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                dest_store,
+                posting_size,
+            );
+            let token_upload_bound =
+                crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    dest_store,
+                    token_size.or(Some(tokens_resident_bytes as u64)),
+                );
+            let doc_upload_bound =
+                crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
+                    dest_store,
+                    &docs,
+                    doc_row_bytes,
+                    &[],
+                    None,
+                );
+            let token_phase_peak = docs_resident_bytes
+                .saturating_add(tokens_resident_bytes.saturating_mul(2))
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(token_upload_bound);
+            let doc_phase_peak = docs_resident_bytes
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(doc_upload_bound);
+            let post_posting_peak = token_phase_peak.max(doc_phase_peak);
+            if post_posting_peak > raw_budget {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} post-posting write requires \
+                     {post_posting_peak} bytes (token_upload={token_upload_bound}, \
+                     doc_upload={doc_upload_bound}), exceeding strict budget {raw_budget} bytes",
+                    self.id
+                )));
+            }
+            if !can_stream {
+                let non_stream_posting_peak = docs_resident_bytes
+                    .saturating_add(removed_docs_bytes)
+                    .saturating_add(tokens_resident_bytes)
+                    .saturating_add(removed_tokens_bytes)
+                    .saturating_add(writer_retained_bytes)
+                    .saturating_add(posting_upload_bound);
+                if non_stream_posting_peak > raw_budget {
+                    return Err(Error::backpressure(format!(
+                        "FTS filtered rewrite for partition {} posting write requires \
+                         {non_stream_posting_peak} bytes (posting_upload={posting_upload_bound}), \
+                         exceeding strict budget {raw_budget} bytes",
+                        self.id
+                    )));
+                }
+            }
+        }
         let (posting_file, removed_token_ids) = if can_stream {
-            let docs_resident_bytes = docs.deep_size_of();
-            let removed_docs_bytes = removed.capacity().saturating_mul(4);
             let fixed_resident_bytes = docs_resident_bytes
                 .saturating_add(removed_docs_bytes)
                 .saturating_add(tokens_resident_bytes)
                 .saturating_add(removed_tokens_bytes)
-                .saturating_add(writer_retained_bytes);
+                .saturating_add(writer_retained_bytes)
+                .saturating_add(posting_upload_bound);
             let budget = raw_budget.saturating_sub(fixed_resident_bytes);
 
             let mut target_chunk_bytes = usize::try_from(read_chunk_target_bytes)

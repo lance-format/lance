@@ -2875,7 +2875,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
 
     let dest_partial_with_covering = Arc::new(
         LanceIndexStore::new(
-            plain_mem_obj,
+            plain_mem_obj.clone(),
             lance_io::storage::Path::from("dest_partial_with_new_covering"),
             Arc::new(LanceCache::no_cache()),
         )
@@ -2896,7 +2896,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
     let err = partial_dest_covering_remapper
         .remap(
             &partial_delete_map,
-            plain_src_store,
+            plain_src_store.clone(),
             dest_partial_with_covering.as_ref(),
         )
         .await
@@ -2910,6 +2910,175 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
             .await?
             .is_empty(),
         "rejected partial-delete destination-covering remap must not have written any file"
+    );
+
+    // Subcase 5: skewed deletion (15,000 docs where 1,500 carry incompressible
+    // 4 KiB Binary covering values and 13,500 carry empty values; delete all
+    // 13,500 empty rows). Nearly the entire ~5.86 MiB covering payload survives
+    // despite 90% doc deletion, so strict 4 MiB budget must still reject with
+    // `Error::Backpressure` before writing any destination file.
+    #[derive(Debug)]
+    struct SkewedBinaryCovering {
+        wide_count: u32,
+    }
+    #[async_trait::async_trait]
+    impl FtsDocumentColumns for SkewedBinaryCovering {
+        fn schema(&self, base: &Schema) -> Arc<Schema> {
+            let mut fields = base.fields().iter().cloned().collect::<Vec<_>>();
+            fields.push(Arc::new(Field::new("skewed_bin", DataType::Binary, false)));
+            let mut metadata = base.metadata().clone();
+            metadata.insert("covering_field_ids".into(), "1".into());
+            Arc::new(Schema::new_with_metadata(fields, metadata))
+        }
+
+        async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch> {
+            let ids = documents[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+            let mut builder = arrow_array::builder::BinaryBuilder::new();
+            for &id in ids.values() {
+                let row_offset = RowAddress::from(id).row_offset();
+                if row_offset < self.wide_count {
+                    let mut buf = [0u8; 4096];
+                    let mut state = id.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    for chunk in buf.as_chunks_mut::<8>().0 {
+                        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        let mut z = state;
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        z ^= z >> 31;
+                        *chunk = z.to_le_bytes();
+                    }
+                    builder.append_value(buf);
+                } else {
+                    builder.append_value([]);
+                }
+            }
+            let mut arrays = documents.columns().to_vec();
+            arrays.push(Arc::new(builder.finish()));
+            Ok(RecordBatch::try_new(schema, arrays)?)
+        }
+    }
+
+    let skewed_mem_obj = Arc::new(Storage::memory());
+    let skewed_src_store = Arc::new(
+        LanceIndexStore::new(
+            skewed_mem_obj.clone(),
+            lance_io::storage::Path::from("skewed_covering_src"),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(Arc::new(SkewedBinaryCovering { wide_count: 1_500 })),
+    );
+    let skewed_total_docs = 15_000u32;
+    let mut skewed_rows = Vec::with_capacity(skewed_total_docs as usize);
+    let mut skewed_delete_mapping = HashMap::with_capacity(skewed_total_docs as usize);
+    for d in 0..skewed_total_docs {
+        let old_addr = u64::from(RowAddress::new_from_parts(0, d));
+        skewed_rows.push((old_addr, "skewanchor".to_owned()));
+        if d < 1_500 {
+            skewed_delete_mapping
+                .insert(old_addr, Some(u64::from(RowAddress::new_from_parts(2, d))));
+        } else {
+            skewed_delete_mapping.insert(old_addr, None);
+        }
+    }
+    let mut skewed_builder = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    skewed_builder
+        .update(
+            batch_stream(make_text_batch(&skewed_rows)),
+            skewed_src_store.as_ref(),
+            None,
+        )
+        .await?;
+    let skewed_dest_store = Arc::new(LanceIndexStore::new(
+        skewed_mem_obj.clone(),
+        lance_io::storage::Path::from("skewed_covering_dest"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let skewed_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(skewed_delete_mapping);
+    let mut skewed_remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(skewed_src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = skewed_remapper
+        .remap_with(
+            (&skewed_map).into(),
+            skewed_src_store,
+            skewed_dest_store.as_ref(),
+            &[1],
+        )
+        .await
+        .expect_err("skewed 90% deletion leaving >= 5 MiB covering payload must fail under 4 MiB");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        skewed_dest_store.list_files_with_sizes().await?.is_empty(),
+        "rejected skewed-deletion covering remap must not have written any destination file"
+    );
+
+    // Subcase 6: filtered segment rewrite (`stream_filter_rewrite_to_with_budget`)
+    // appending >= 5 MiB destination covering payload must also enforce upload
+    // admission under strict 4 MiB budget before opening any destination writer.
+    let filter_dest_store = Arc::new(
+        LanceIndexStore::new(
+            plain_mem_obj,
+            lance_io::storage::Path::from("filtered_rewrite_dest_covering"),
+            Arc::new(LanceCache::no_cache()),
+        )
+        .with_fts_document_columns(Arc::new(WideIncompressibleCovering)),
+    );
+    let filter_part = InvertedPartition::load(
+        plain_src_store,
+        0,
+        None,
+        &LanceCache::no_cache(),
+        TokenSetFormat::Fst,
+    )
+    .await?;
+    let mut deleted_rows = lance_select::RowAddrTreeMap::new();
+    deleted_rows.insert(u64::from(RowAddress::new_from_parts(0, 0)));
+    let mut to_keep = RoaringBitmap::new();
+    to_keep.insert(0);
+    let filter = OldIndexDataFilter::RowAddresses {
+        to_keep,
+        to_remove: RoaringBitmap::new(),
+        deleted_rows,
+    };
+    let err = filter_part
+        .stream_filter_rewrite_to_with_budget(
+            filter_dest_store.as_ref(),
+            0,
+            &posting_file_path(0),
+            &token_file_path(0),
+            &doc_file_path(0),
+            InvertedListFormatVersion::V2,
+            Some(&filter),
+            256 << 10,
+            256,
+            64 << 10,
+            Some(4 << 20),
+            Some(512 << 10),
+            true,
+        )
+        .await
+        .expect_err(
+            "filtered rewrite appending >= 5 MiB destination covering must fail under 4 MiB",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        filter_dest_store.list_files_with_sizes().await?.is_empty(),
+        "rejected filtered rewrite must not have written any destination file"
     );
     Ok(())
 }

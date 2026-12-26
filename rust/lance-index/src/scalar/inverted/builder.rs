@@ -17,7 +17,7 @@ use crate::scalar::lance_format::{
     index_file_copy_uses_native_local_copy, index_file_write_unknown_covering_upload_bound_bytes,
     index_file_write_upload_bound_bytes, index_file_write_uses_local_writer,
 };
-use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
+use crate::scalar::{CreatedIndex, IndexFile, IndexReader, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
 use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
 use arrow::array::AsArray;
@@ -2031,7 +2031,6 @@ impl InvertedIndexBuilder {
                                     let doc_upload_bound = estimate_doc_write_upload_bound(
                                         write_store,
                                         &docs,
-                                        orig_num_docs,
                                         doc_row_bytes,
                                         covered,
                                         d_sz,
@@ -2365,18 +2364,12 @@ impl InvertedIndexBuilder {
                         doc_size_known = doc_size_known.or_else(|| sizes.get(&doc_src).copied());
                     }
 
-                    let surviving_docs = docs.len() as u64;
-                    let scale_by_surviving = |sz: u64| -> u64 {
-                        if orig_num_docs == 0 || surviving_docs >= orig_num_docs as u64 {
-                            sz
-                        } else {
-                            sz.saturating_mul(surviving_docs)
-                                .div_ceil(orig_num_docs as u64)
-                        }
-                    };
-                    let est_posting_output = posting_size_known.map(scale_by_surviving);
+                    // Use full source file sizes rather than proportional
+                    // surviving-doc scaling: skewed deletions (e.g. deleting
+                    // empty rows while wide covering payloads or long postings
+                    // survive) can leave nearly the entire source size intact.
                     posting_upload_bound =
-                        index_file_write_upload_bound_bytes(write_store, est_posting_output);
+                        index_file_write_upload_bound_bytes(write_store, posting_size_known);
                     let est_token_output = token_size_known
                         .or_else(|| {
                             existing_token_set
@@ -2389,7 +2382,6 @@ impl InvertedIndexBuilder {
                     let doc_upload_bound = estimate_doc_write_upload_bound(
                         write_store,
                         &docs,
-                        orig_num_docs,
                         doc_row_bytes,
                         covered,
                         doc_size_known,
@@ -2691,11 +2683,15 @@ impl InvertedIndexBuilder {
                     removed: &removed,
                     batch_bytes: covering_read_bytes,
                 });
+                let mut write_options = policy.write_options;
+                if serialize_token_and_doc_writes || strict_memory_limit {
+                    write_options.sequential_writes = true;
+                }
                 let files = builder
                     .write_with_schema_and_options(
                         write_store,
                         schema,
-                        policy.write_options,
+                        write_options,
                         carried,
                         None,
                     )
@@ -3763,24 +3759,15 @@ impl InnerBuilder {
     }
 }
 
-fn estimate_doc_write_upload_bound(
+pub(super) fn estimate_doc_write_upload_bound(
     write_store: &dyn IndexStore,
     docs: &DocSet,
-    orig_num_docs: u32,
     doc_row_bytes: usize,
     covered: &[i32],
     src_doc_file_bytes: Option<u64>,
 ) -> usize {
     let surviving_docs = docs.len() as u64;
     let surviving_resident = docs.len().saturating_mul(doc_row_bytes) as u64;
-    let scaled_src_doc_bytes = src_doc_file_bytes.map(|sz| {
-        if orig_num_docs == 0 || surviving_docs >= orig_num_docs as u64 {
-            sz
-        } else {
-            sz.saturating_mul(surviving_docs)
-                .div_ceil(orig_num_docs as u64)
-        }
-    });
     if covered.is_empty()
         && let Some((doc_cols, _)) = document_columns(write_store)
     {
@@ -3793,7 +3780,7 @@ fn estimate_doc_write_upload_bound(
             .try_fold(0usize, |acc, field| {
                 acc.checked_add(fixed_data_type_width(field.data_type())?)
             });
-        let base_bytes = scaled_src_doc_bytes.unwrap_or(0).max(surviving_resident);
+        let base_bytes = src_doc_file_bytes.unwrap_or(0).max(surviving_resident);
         match fixed_extra_row_bytes {
             Some(extra_per_row) => {
                 let est_output =
@@ -3804,9 +3791,9 @@ fn estimate_doc_write_upload_bound(
         }
     } else {
         let doc_output_size = if !covered.is_empty() {
-            scaled_src_doc_bytes.map(|s| s.max(surviving_resident))
+            src_doc_file_bytes.map(|s| s.max(surviving_resident))
         } else {
-            Some(scaled_src_doc_bytes.unwrap_or(0).max(surviving_resident))
+            Some(src_doc_file_bytes.unwrap_or(0).max(surviving_resident))
         };
         index_file_write_upload_bound_bytes(write_store, doc_output_size)
     }
