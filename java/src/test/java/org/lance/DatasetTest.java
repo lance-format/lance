@@ -2071,6 +2071,62 @@ public class DatasetTest {
         name, FieldType.nullable(new ArrowType.FixedSizeList(2)), Collections.singletonList(item));
   }
 
+  private static Field keyField(String name, String key, String value) {
+    ArrowType int64 = new ArrowType.Int(64, true);
+    Map<String, String> metadata = Map.of("lance-schema:unenforced-" + key, value);
+    return new Field(name, new FieldType(false, int64, null, metadata), null);
+  }
+
+  @Test
+  void testUnenforcedKeysIncludeNestedFields(@TempDir Path tempDir) {
+    // Field ids follow this order: unpositioned 0, a 1, a.id 2, a.ts 3, id 4, tags 5, item 6,
+    // other 7.
+    Field unpositioned = keyField("unpositioned", "primary-key", "true");
+    Field id = keyField("id", "primary-key:position", "1");
+    Field other = keyField("other", "primary-key", "true");
+    Schema schema =
+        new Schema(
+            List.of(
+                unpositioned,
+                new Field(
+                    "a",
+                    FieldType.notNullable(ArrowType.Struct.INSTANCE),
+                    List.of(
+                        keyField("id", "primary-key:position", "2"),
+                        keyField("ts", "clustering-key:position", "2"))),
+                id,
+                new Field(
+                    "tags",
+                    FieldType.notNullable(ArrowType.List.INSTANCE),
+                    List.of(keyField("item", "clustering-key:position", "1"))),
+                other));
+    String uri = tempDir.resolve("nested_keys").toString();
+    try (RootAllocator allocator = new RootAllocator();
+        Dataset dataset = Dataset.write().allocator(allocator).uri(uri).schema(schema).execute()) {
+      LanceSchema lanceSchema = dataset.getLanceSchema();
+      assertArrayEquals(
+          new int[] {4, 2, 0, 7},
+          lanceSchema.getUnenforcedPrimaryKey().stream().mapToInt(LanceField::getId).toArray());
+      assertArrayEquals(
+          new int[] {6, 3},
+          lanceSchema.getUnenforcedClusteringKey().stream().mapToInt(LanceField::getId).toArray());
+
+      Schema reordered = new Schema(List.of(other, unpositioned, id));
+      try (SourcedTransaction txn =
+              dataset
+                  .newTransactionBuilder()
+                  .operation(Project.builder().schema(reordered).build())
+                  .build();
+          Dataset projected = txn.commit()) {
+        assertArrayEquals(
+            new int[] {4, 0, 7},
+            projected.getLanceSchema().getUnenforcedPrimaryKey().stream()
+                .mapToInt(LanceField::getId)
+                .toArray());
+      }
+    }
+  }
+
   private static void writeDictionaryDataset(BufferAllocator allocator, String path)
       throws IOException {
     ArrowType.Int int16 = new ArrowType.Int(16, true);
