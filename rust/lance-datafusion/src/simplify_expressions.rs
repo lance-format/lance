@@ -290,6 +290,7 @@ mod tests {
     #[case::not_equal("SELECT count(*) FROM t WHERE d <> 8.05", 1)]
     #[case::list("SELECT count(*) FROM t WHERE d IN (8.05, 1.5)", 1)]
     #[case::default("SELECT count(*) FROM t WHERE coalesce(d, 8.05) = 8.05", 2)]
+    #[case::computed("SELECT count(*) FROM t WHERE d = abs(-8.05)", 1)]
     #[case::subquery("SELECT count(*) FROM t WHERE d = (SELECT 8.05)", 1)]
     #[case::join("SELECT count(*) FROM t a JOIN t b ON a.d = b.d AND a.d = 8.05", 1)]
     #[case::aggregate_filter("SELECT count(*) FILTER (WHERE d = 8.05) FROM t", 1)]

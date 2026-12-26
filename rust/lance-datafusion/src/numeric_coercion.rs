@@ -23,7 +23,7 @@ use datafusion::scalar::ScalarValue;
 use lance_core::Result;
 
 use crate::expr::safe_coerce_scalar;
-use crate::logical_expr::{ColumnTypes, coerce_expr, resolve_column_type};
+use crate::logical_expr::{ColumnTypes, coerce_expr, resolve_column_type, simplify_constant};
 use crate::planner::{Planner, parse_decimal};
 
 /// Inclusive lower and exclusive upper bounds, exactly representable as f64.
@@ -86,18 +86,30 @@ fn double_as_decimal(double: f64, data_type: &DataType) -> Option<ScalarValue> {
     ScalarValue::Utf8(Some(text)).cast_to(data_type).ok()
 }
 
-/// Folds the casts of literals to a decimal with `extract_literal`. Coercion adds
+/// The double that a constant expression such as `round(8.05, 2)` gives.
+fn constant_double(expr: &Expr) -> Option<ScalarValue> {
+    if expr.any_column_refs() || expr.is_volatile() {
+        return None;
+    }
+    simplify_constant(expr.clone()).filter(|value| value.data_type() == DataType::Float64)
+}
+
+/// Folds the casts of constants to a decimal with `cast_literal`. Coercion adds
 /// one to the default in `coalesce(price, 8.05)`.
 pub fn fold_decimal_casts(expr: Expr) -> DFResult<Expr> {
     Ok(expr
         .transform_down(|expr| {
-            let is_decimal_cast = match &expr {
-                Expr::Cast(cast) => cast.field.data_type().is_decimal(),
-                Expr::TryCast(cast) => cast.field.data_type().is_decimal(),
-                _ => false,
+            let (input, data_type) = match &expr {
+                Expr::Cast(cast) => (&cast.expr, cast.field.data_type()),
+                Expr::TryCast(cast) => (&cast.expr, cast.field.data_type()),
+                _ => return Ok(Transformed::no(expr)),
             };
+            if !data_type.is_decimal() {
+                return Ok(Transformed::no(expr));
+            }
             // A cast that fails is left to report its error.
-            let value = is_decimal_cast.then(|| extract_literal(&expr)).flatten();
+            let value = extract_literal(&expr)
+                .or_else(|| cast_literal(&constant_double(input)?, data_type).ok());
             Ok(match value {
                 Some(value) => Transformed::yes(lit(value)),
                 None => Transformed::no(expr),
@@ -1246,7 +1258,7 @@ mod tests {
         assert_eq!(result.as_boolean(), &expected, "{sql}");
     }
 
-    /// A double literal keeps its digits as a decimal, as the default of a
+    /// A constant double keeps its digits as a decimal, as the default of a
     /// decimal expression or under a cast. `d` holds 8.05 and a NULL.
     #[rstest]
     #[case::coalesce("coalesce(d, 8.05) = 8.05", [true, true])]
@@ -1257,6 +1269,8 @@ mod tests {
     #[case::explicit_cast("coalesce(d, CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
     #[case::try_cast("coalesce(d, TRY_CAST(8.05 AS DECIMAL(30, 15))) = 8.05", [true, true])]
     #[case::cast_operand("d = CAST(8.05 AS DECIMAL(30, 15))", [true, false])]
+    #[case::computed("coalesce(d, abs(-8.05)) = 8.05", [true, true])]
+    #[case::computed_operand("d = round(8.05, 2)", [true, false])]
     fn double_literal_as_decimal(#[case] sql: &str, #[case] expected: [bool; 2]) {
         let batch = decimal_batch(&PRICE, 805);
         let planner = Planner::new(batch.schema());
