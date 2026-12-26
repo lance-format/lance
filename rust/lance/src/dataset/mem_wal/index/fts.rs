@@ -6277,6 +6277,67 @@ mod tests {
         assert!(sibling.inner.merge.lock().unwrap().is_none());
     }
 
+    #[test]
+    fn recovery_fts_index_never_freezes_or_spawns_background_maintenance_past_threshold() {
+        let schema = create_test_schema();
+        let lance_schema = LanceSchema::try_from(schema.as_ref()).unwrap();
+        let params = FtsParams {
+            params: InvertedIndexParams::default(),
+            resolved_field: None,
+        };
+        let field_ids = [1i32];
+        let columns = vec!["description".to_string()];
+        let ctx = MemIndexBuildContext {
+            name: "desc_fts",
+            schema: &lance_schema,
+            field_ids: &field_ids,
+            columns: &columns,
+            capacity_rows: 1000,
+            capacity_batches: 16,
+            params: &params,
+        };
+
+        let plugin = FtsMemIndexPlugin;
+        let dyn_index = plugin.create_with_maintenance(&ctx, false).unwrap();
+        let fts_arc = (dyn_index.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FtsMemIndex>()
+            .expect("recovery plugin must construct FtsMemIndex");
+        assert!(!fts_arc.background_maintenance());
+
+        // Also build an instance via the same maintenance=false path and
+        // lower `freeze_threshold_rows` to 1 so multiple batches cross both the
+        // freeze threshold AND MERGE_FACTOR without creating partitions or
+        // spawning background tiered-merge threads.
+        let recovery_index = FtsMemIndex::try_with_params_and_maintenance(
+            1,
+            "description".to_string(),
+            InvertedIndexParams::default(),
+            false,
+        )
+        .unwrap()
+        .with_freeze_threshold_rows(1);
+
+        let batch = create_test_batch(schema.as_ref());
+        for i in 0..(FtsMemIndex::MERGE_FACTOR + 2) {
+            recovery_index
+                .insert(&batch, (i * batch.num_rows()) as u64)
+                .unwrap();
+        }
+        assert!(!recovery_index.background_maintenance());
+        assert!(
+            recovery_index.state.load().partitions.is_empty(),
+            "background_maintenance=false must keep docs in tail even past freeze_threshold_rows"
+        );
+        assert!(
+            recovery_index.merge.lock().unwrap().is_none(),
+            "background_maintenance=false must never spawn detached tiered-merge threads"
+        );
+        assert_eq!(
+            recovery_index.doc_count(),
+            (FtsMemIndex::MERGE_FACTOR + 2) * batch.num_rows()
+        );
+    }
+
     fn create_element_test_batch() -> RecordBatch {
         let mut tags = ListBuilder::new(StringBuilder::new());
         tags.values().append_value("alpha beta");

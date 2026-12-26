@@ -772,7 +772,7 @@ enum LookaheadOutcome {
 }
 
 enum AttemptOutcome {
-    Ready(Option<(ReadOnlyShardRecovery, BudgetLease)>),
+    Ready(Option<Box<(ReadOnlyShardRecovery, BudgetLease)>>),
     CoherenceMismatch,
 }
 
@@ -1018,6 +1018,12 @@ async fn create_read_only_memtable(
             return Err(err);
         }
 
+        if cancel_for_worker.load(Ordering::Acquire) {
+            drop(indexes);
+            cleanup(attempt, Some(gate));
+            return Err(recovery_cancelled_error(shard_id));
+        }
+
         attempt
             .active
             .as_mut()
@@ -1132,6 +1138,11 @@ async fn index_replayed_batches_bounded(
                 return Err(err);
             }
 
+            if cancel_for_worker.load(Ordering::Acquire) {
+                cleanup(stored, indexes, attempt, Some(gate));
+                return Err(recovery_cancelled_error(shard_id));
+            }
+
             drop(gate);
         }
 
@@ -1189,7 +1200,7 @@ pub(in crate::dataset::mem_wal) async fn recover_shard_read_only(
         )
         .await?
         {
-            AttemptOutcome::Ready(result) => return Ok(result),
+            AttemptOutcome::Ready(result) => return Ok(result.map(|boxed| *boxed)),
             AttemptOutcome::CoherenceMismatch => continue,
         }
     }
@@ -1570,11 +1581,11 @@ async fn recover_shard_attempt(
     }
 
     let (in_memory, lease) = attempt.into_in_memory();
-    Ok(AttemptOutcome::Ready(Some((
+    Ok(AttemptOutcome::Ready(Some(Box::new((
         ReadOnlyShardRecovery {
             manifest: manifest_1,
             in_memory,
         },
         lease,
-    ))))
+    )))))
 }

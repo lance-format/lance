@@ -422,7 +422,11 @@ async fn test_read_only_recovery_multi_generation_and_mixed_unstamped_stamped() 
     let epoch = manifest.writer_epoch;
     let pos1 = manifest.replay_after_wal_entry_position + 1;
 
-    // Position pos1: unstamped prefix (must stay attached to base_gen via lookahead).
+    // Positions pos1 and pos1 + 1: TWO unstamped prefix entries. With
+    // `max_memtable_size = 1`, `pos1` enters an empty memtable and `pos1 + 1`
+    // arrives when the active memtable is NON-EMPTY and at flush threshold,
+    // exercising `find_next_generation_position_for_read_only` lookahead so
+    // `pos1 + 1` stays constrained to `base_gen` rather than rotating early.
     write_raw_wal_entry(
         &dataset,
         shard_id,
@@ -436,22 +440,32 @@ async fn test_read_only_recovery_multi_generation_and_mixed_unstamped_stamped() 
         ])],
     )
     .await;
-    // Position pos1 + 1: stamped base_gen.
     write_raw_wal_entry(
         &dataset,
         shard_id,
         pos1 + 1,
         epoch,
         false,
-        Some(base_gen),
-        &[storage_batch(&[(2, "stamped_gen1", false)])],
+        None,
+        &[storage_batch(&[(4, "unstamped_2", false)])],
     )
     .await;
-    // Position pos1 + 2: stamped base_gen + 1 (rotates base_gen into frozen!).
+    // Position pos1 + 2: stamped base_gen.
     write_raw_wal_entry(
         &dataset,
         shard_id,
         pos1 + 2,
+        epoch,
+        false,
+        Some(base_gen),
+        &[storage_batch(&[(2, "stamped_gen1", false)])],
+    )
+    .await;
+    // Position pos1 + 3: stamped base_gen + 1 (rotates base_gen into frozen!).
+    write_raw_wal_entry(
+        &dataset,
+        shard_id,
+        pos1 + 3,
         epoch,
         false,
         Some(base_gen + 1),
@@ -463,8 +477,9 @@ async fn test_read_only_recovery_multi_generation_and_mixed_unstamped_stamped() 
     .await;
 
     let reader_ds = Arc::new(Dataset::open(uri).await.unwrap());
-    // Set tiny `max_memtable_size` so pos1 + 1 would hit flush threshold if lookahead
-    // didn't keep the unstamped prefix constrained to `base_gen`.
+    // Set tiny `max_memtable_size` so pos1 + 1 hits flush threshold on a
+    // non-empty memtable and triggers lookahead to keep the unstamped prefix
+    // constrained to `base_gen`.
     let opts = ReadOnlyRecoveryOptions::default().with_writer_options(WriterOptions {
         max_memtable_size: Some(1),
         max_memtable_batches: Some(8),
@@ -480,6 +495,11 @@ async fn test_read_only_recovery_multi_generation_and_mixed_unstamped_stamped() 
     assert_eq!(mem.active.generation, base_gen + 1);
     assert_eq!(mem.frozen.len(), 1);
     assert_eq!(mem.frozen[0].generation, base_gen);
+    assert_eq!(
+        mem.frozen[0].batch_store.len(),
+        3,
+        "lookahead must keep both unstamped entries plus stamped base_gen in a single generation"
+    );
 
     let rows = scan_id_name_rows(reader_ds, &[rec]).await;
     assert_eq!(
@@ -488,7 +508,91 @@ async fn test_read_only_recovery_multi_generation_and_mixed_unstamped_stamped() 
             (1, "unstamped_1".to_string()),
             (2, "stamped_gen2".to_string()),
             (3, "gen2_3".to_string()),
+            (4, "unstamped_2".to_string()),
         ])
+    );
+
+    // Subcase 3b: Concurrent writer takeover (higher-epoch entry) encountered
+    // DURING lookahead returns `LookaheadOutcome::CoherenceMismatch`.
+    let shard_takeover = Uuid::new_v4();
+    let w2 = dataset
+        .mem_wal_writer_builder(shard_takeover)
+        .with_durable_write(true)
+        .open()
+        .await
+        .unwrap();
+    w2.close().await.unwrap();
+    let manifest2 = ShardManifestStore::new(
+        dataset.storage(None).await.unwrap(),
+        &dataset.branch_location().path,
+        &dataset
+            .mem_wal_index_details()
+            .await
+            .unwrap()
+            .unwrap()
+            .dir_id,
+        shard_takeover,
+        16,
+    )
+    .latest()
+    .await
+    .unwrap()
+    .unwrap();
+    let ep2 = manifest2.writer_epoch;
+    let p0 = manifest2.replay_after_wal_entry_position + 1;
+    // Two unstamped entries at `ep2` so `p0 + 1` enters a non-empty memtable at
+    // flush threshold and calls `find_next_generation_position_for_read_only`,
+    // which immediately sees `p0 + 2` at `ep2 + 1` (> manifest epoch).
+    write_raw_wal_entry(
+        &dataset,
+        shard_takeover,
+        p0,
+        ep2,
+        false,
+        None,
+        &[storage_batch(&[(10, "pre_takeover_1", false)])],
+    )
+    .await;
+    write_raw_wal_entry(
+        &dataset,
+        shard_takeover,
+        p0 + 1,
+        ep2,
+        false,
+        None,
+        &[storage_batch(&[(11, "pre_takeover_2", false)])],
+    )
+    .await;
+    write_raw_wal_entry(
+        &dataset,
+        shard_takeover,
+        p0 + 2,
+        ep2 + 1,
+        false,
+        Some(manifest2.current_generation),
+        &[storage_batch(&[(12, "takeover_entry", false)])],
+    )
+    .await;
+
+    let reader_ds2 = Arc::new(Dataset::open(uri).await.unwrap());
+    let err = reader_ds2
+        .recover_mem_wal_shard_read_only(
+            shard_takeover,
+            ReadOnlyRecoveryOptions::default()
+                .with_max_coherence_retries(0)
+                .with_writer_options(WriterOptions {
+                    max_memtable_size: Some(1),
+                    max_memtable_batches: Some(8),
+                    max_memtable_rows: Some(100),
+                    ..Default::default()
+                }),
+        )
+        .await
+        .err()
+        .expect("higher-epoch entry observed during lookahead must trigger coherence mismatch");
+    assert!(
+        matches!(err, Error::IO { .. }) && err.to_string().contains("failed coherence check"),
+        "expected coherence exhaustion error from lookahead mismatch, got {err:?}"
     );
 }
 
@@ -899,7 +1003,8 @@ struct CountingPlugin {
     reported_create_bytes: usize,
     reported_insert_bytes: usize,
     fail_insert_on_call: Option<usize>,
-    on_insert_enter: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_create_enter: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_insert_enter: Option<Arc<dyn Fn(usize, &RecordBatch) + Send + Sync>>,
 }
 
 impl fmt::Debug for CountingPlugin {
@@ -915,7 +1020,7 @@ struct CountingIndex {
     reported_bytes: AtomicUsize,
     reported_insert_bytes: usize,
     fail_insert_on_call: Option<usize>,
-    on_insert_enter: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    on_insert_enter: Option<Arc<dyn Fn(usize, &RecordBatch) + Send + Sync>>,
 }
 
 impl fmt::Debug for CountingIndex {
@@ -938,10 +1043,10 @@ impl MemIndex for CountingIndex {
     fn can_answer(&self, _query: &dyn MemQuery) -> bool {
         false
     }
-    fn insert(&self, _batch: &RecordBatch, _row_offset: RowPosition) -> Result<()> {
+    fn insert(&self, batch: &RecordBatch, _row_offset: RowPosition) -> Result<()> {
         let call = self.insert_calls.fetch_add(1, Ordering::SeqCst) + 1;
         if let Some(hook) = &self.on_insert_enter {
-            hook(call);
+            hook(call, batch);
         }
         if self.fail_insert_on_call == Some(call) {
             return Err(Error::internal("injected plugin insert failure"));
@@ -982,7 +1087,10 @@ impl MemIndexPlugin for CountingPlugin {
         ctx.check_top_level_columns()
     }
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
-        self.create_calls.fetch_add(1, Ordering::SeqCst);
+        let call = self.create_calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(hook) = &self.on_create_enter {
+            hook(call);
+        }
         self.live_instances.fetch_add(1, Ordering::SeqCst);
         Ok(Arc::new(CountingIndex {
             columns: ctx.columns.to_vec(),
@@ -1076,6 +1184,7 @@ async fn test_read_only_recovery_zero_budget_and_invalid_options() {
             reported_create_bytes: 0,
             reported_insert_bytes: 0,
             fail_insert_on_call: None,
+            on_create_enter: None,
             on_insert_enter: None,
         }))
         .unwrap();
@@ -1333,6 +1442,7 @@ async fn test_read_only_recovery_exact_saturation_precheck_skips_insert_batches(
             reported_create_bytes: 0,
             reported_insert_bytes: 0,
             fail_insert_on_call: None,
+            on_create_enter: None,
             on_insert_enter: None,
         }))
         .unwrap();
@@ -1606,6 +1716,7 @@ async fn test_read_only_recovery_complete_attempt_drop_before_unlock_and_cancel_
             reported_create_bytes: 0,
             reported_insert_bytes: overshoot_bytes,
             fail_insert_on_call: None,
+            on_create_enter: None,
             on_insert_enter: None,
         }))
         .unwrap();
@@ -1650,6 +1761,7 @@ async fn test_read_only_recovery_complete_attempt_drop_before_unlock_and_cancel_
             reported_create_bytes: 0,
             reported_insert_bytes: 1024,
             fail_insert_on_call: Some(2), // fail on gen 2 while gen 1 is frozen!
+            on_create_enter: None,
             on_insert_enter: None,
         }))
         .unwrap();
@@ -1675,20 +1787,45 @@ async fn test_read_only_recovery_complete_attempt_drop_before_unlock_and_cancel_
     assert_eq!(live_b.load(Ordering::SeqCst), 0);
     assert_eq!(budget_b.reserved(), 0);
 
-    // --- Subtest C: Delayed caller resumption + concurrent sibling shard +
-    //     cancellation mid-indexing with frozen generation!
-    //     Shard A blocks inside gen 2 insert; we drop/cancel Shard A's future
-    //     while blocked, then release the barrier -> Shard A's blocking worker
-    //     sees cancel, destroys BOTH gen 1 (frozen) and gen 2 (active) BEFORE
-    //     releasing lease/gate, and Shard B observes live_c == 1 (only itself)!
+    // --- Subtest C: Cancellation mid-insert_batches with frozen generation +
+    //     waiting sibling shard!
+    //     Shard A blocks inside gen 2 insert (holding `index_gate`, with gen 1
+    //     frozen + gen 2 active + `stored` batches). Waiting sibling Shard B
+    //     queues behind `index_gate`. We abort Shard A, then release its insert
+    //     barrier so `insert_batches` and `sync_to` both succeed within budget;
+    //     the post-`sync_to` cancellation recheck MUST destroy `stored`,
+    //     `indexes`, `active`, `frozen`, and `lease` BEFORE unlocking
+    //     `index_gate`. At the exact instant Shard B acquires `index_gate`,
+    //     both Shard A's index instances AND its retained Arrow batch Arrays
+    //     (Weak<dyn Array>) MUST already be dead!
     let live_c = Arc::new(AtomicUsize::new(0));
     let entered_gen2 = Arc::new(Notify::new());
     let release_gen2 = Arc::new(std::sync::Mutex::new(false));
     let release_cv = Arc::new(std::sync::Condvar::new());
+    let a_batch_weaks: Arc<std::sync::Mutex<Vec<std::sync::Weak<dyn arrow_array::Array>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let obs_live_at_b_create = Arc::new(AtomicUsize::new(usize::MAX));
+    let obs_weaks_at_b_create = Arc::new(AtomicUsize::new(usize::MAX));
+    let obs_reserved_at_b_create = Arc::new(AtomicUsize::new(usize::MAX));
+    let obs_live_at_b_insert = Arc::new(AtomicUsize::new(usize::MAX));
+    let obs_weaks_at_b_insert = Arc::new(AtomicUsize::new(usize::MAX));
 
+    let budget_c = SharedMemoryBudget::new(16 * 1024 * 1024);
     let entered_hook = entered_gen2.clone();
     let rel_hook = release_gen2.clone();
     let cv_hook = release_cv.clone();
+    let weaks_insert_hook = a_batch_weaks.clone();
+    let live_insert_hook = live_c.clone();
+    let obs_live_insert_hook = obs_live_at_b_insert.clone();
+    let obs_weaks_insert_hook = obs_weaks_at_b_insert.clone();
+
+    let weaks_create_hook = a_batch_weaks.clone();
+    let live_create_hook = live_c.clone();
+    let budget_create_hook = budget_c.clone();
+    let obs_live_create_hook = obs_live_at_b_create.clone();
+    let obs_weaks_create_hook = obs_weaks_at_b_create.clone();
+    let obs_reserved_create_hook = obs_reserved_at_b_create.clone();
+
     let mut reg_c = MemIndexRegistry::default();
     reg_c
         .replace_plugin(Arc::new(CountingPlugin {
@@ -1698,38 +1835,63 @@ async fn test_read_only_recovery_complete_attempt_drop_before_unlock_and_cancel_
             reported_create_bytes: 0,
             reported_insert_bytes: 1024,
             fail_insert_on_call: None,
-            on_insert_enter: Some(Arc::new(move |call| {
+            on_create_enter: Some(Arc::new(move |call| {
+                if call == 3 {
+                    // Shard B just acquired `index_gate` for its first index!
+                    // Shard A's gen 1 (frozen), gen 2 (active), stored batches,
+                    // and lease MUST already be completely destroyed.
+                    let alive_weaks = weaks_create_hook
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w.upgrade().is_some())
+                        .count();
+                    obs_live_create_hook
+                        .store(live_create_hook.load(Ordering::SeqCst), Ordering::SeqCst);
+                    obs_weaks_create_hook.store(alive_weaks, Ordering::SeqCst);
+                    obs_reserved_create_hook.store(budget_create_hook.reserved(), Ordering::SeqCst);
+                }
+            })),
+            on_insert_enter: Some(Arc::new(move |call, batch| {
+                if call <= 2 {
+                    weaks_insert_hook
+                        .lock()
+                        .unwrap()
+                        .push(Arc::downgrade(batch.column(0)));
+                }
                 if call == 2 {
                     entered_hook.notify_one();
                     let mut guard = rel_hook.lock().unwrap();
                     while !*guard {
                         guard = cv_hook.wait(guard).unwrap();
                     }
+                } else if call == 3 {
+                    let alive_weaks = weaks_insert_hook
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w.upgrade().is_some())
+                        .count();
+                    obs_live_insert_hook
+                        .store(live_insert_hook.load(Ordering::SeqCst), Ordering::SeqCst);
+                    obs_weaks_insert_hook.store(alive_weaks, Ordering::SeqCst);
                 }
             })),
         }))
         .unwrap();
-    let budget_c = SharedMemoryBudget::new(16 * 1024 * 1024);
     let mut cfg_c = ShardWriterConfig::new_with_registry(Uuid::nil(), reg_c);
     cfg_c.max_memtable_batches = 8;
     let ds_c = dataset.clone();
     let details_c = details.clone();
     let storage_c = storage.clone();
     let base_c = base_path.clone();
-    let budget_c_task = budget_c.clone();
+    let cfg_c_a = cfg_c.clone();
+    let budget_c_a = budget_c.clone();
 
     let task_a = tokio::spawn(async move {
         let cell = tokio::sync::OnceCell::new();
         recover_shard_read_only(
-            &ds_c,
-            &details_c,
-            storage_c,
-            base_c,
-            shard_a,
-            &cfg_c,
-            0,
-            budget_c_task,
-            &cell,
+            &ds_c, &details_c, storage_c, base_c, shard_a, &cfg_c_a, 0, budget_c_a, &cell,
         )
         .await
     });
@@ -1741,28 +1903,216 @@ async fn test_read_only_recovery_complete_attempt_drop_before_unlock_and_cancel_
         2,
         "gen 1 (frozen) + gen 2 (active) must both be live before cancel"
     );
+    assert_eq!(
+        a_batch_weaks.lock().unwrap().len(),
+        2,
+        "both gen 1 and gen 2 batch arrays must be tracked"
+    );
+
+    // Spawn waiting sibling Shard B while Shard A holds `index_gate`.
+    let ds_b = dataset.clone();
+    let details_b = details.clone();
+    let storage_b = storage.clone();
+    let base_b = base_path.clone();
+    let cfg_c_b = cfg_c.clone();
+    let budget_c_b = budget_c.clone();
+    let task_b = tokio::spawn(async move {
+        let cell = tokio::sync::OnceCell::new();
+        recover_shard_read_only(
+            &ds_b, &details_b, storage_b, base_b, shard_b, &cfg_c_b, 0, budget_c_b, &cell,
+        )
+        .await
+    });
+
+    // Give Shard B time to reserve its pre_floor and queue on `index_gate`.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pre_cancel_reserved = budget_c.reserved();
 
     // Cancel Shard A's async future while spawn_blocking is still inside insert().
     task_a.abort();
     let _ = task_a.await;
 
-    // Release the blocking worker -> it MUST see cancel, drop gen 1 + gen 2,
-    // and return budget_c.reserved() to 0!
+    // Release Shard A's blocking worker -> insert_batches & sync_to succeed, then
+    // post-sync_to cancel check MUST destroy stored + indexes + active + frozen
+    // + lease BEFORE unlocking `index_gate` for Shard B!
     {
         let mut guard = release_gen2.lock().unwrap();
         *guard = true;
         release_cv.notify_all();
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while live_c.load(Ordering::SeqCst) != 0 || budget_c.reserved() != 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "cancelled blocking worker leaked live_instances={} reserved={}",
-            live_c.load(Ordering::SeqCst),
-            budget_c.reserved()
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let (rec_b, lease_b) = task_b
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("sibling Shard B must recover cleanly after Shard A cancels");
+    assert_eq!(
+        obs_live_at_b_create.load(Ordering::SeqCst),
+        0,
+        "Shard A's frozen + active indexes must be dropped BEFORE unlocking index_gate for Shard B"
+    );
+    assert_eq!(
+        obs_weaks_at_b_create.load(Ordering::SeqCst),
+        0,
+        "Shard A's retained Arrow batch ownership (stored + active + frozen) must be dropped BEFORE unlocking index_gate"
+    );
+    assert!(
+        obs_reserved_at_b_create.load(Ordering::SeqCst) < pre_cancel_reserved,
+        "Shard A's lease must be released BEFORE unlocking index_gate (obs={} pre_cancel={})",
+        obs_reserved_at_b_create.load(Ordering::SeqCst),
+        pre_cancel_reserved
+    );
+    assert_eq!(
+        obs_live_at_b_insert.load(Ordering::SeqCst),
+        1,
+        "only Shard B's own index may be live when Shard B enters insert"
+    );
+    assert_eq!(obs_weaks_at_b_insert.load(Ordering::SeqCst), 0);
+    drop(rec_b);
+    drop(lease_b);
+    assert_eq!(live_c.load(Ordering::SeqCst), 0);
+    assert_eq!(budget_c.reserved(), 0);
+
+    // --- Subtest D: Cancellation mid-index-construction (`create_read_only_memtable`)
+    //     with frozen gen 1 + waiting sibling Shard B!
+    let live_d = Arc::new(AtomicUsize::new(0));
+    let entered_create_gen2 = Arc::new(Notify::new());
+    let release_create_gen2 = Arc::new(std::sync::Mutex::new(false));
+    let release_create_cv = Arc::new(std::sync::Condvar::new());
+    let d_batch_weaks: Arc<std::sync::Mutex<Vec<std::sync::Weak<dyn arrow_array::Array>>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let obs_live_d = Arc::new(AtomicUsize::new(usize::MAX));
+    let obs_weaks_d = Arc::new(AtomicUsize::new(usize::MAX));
+
+    let entered_d_hook = entered_create_gen2.clone();
+    let rel_d_hook = release_create_gen2.clone();
+    let cv_d_hook = release_create_cv.clone();
+    let weaks_d_create_hook = d_batch_weaks.clone();
+    let live_d_create_hook = live_d.clone();
+    let obs_live_d_hook = obs_live_d.clone();
+    let obs_weaks_d_hook = obs_weaks_d.clone();
+    let weaks_d_insert_hook = d_batch_weaks.clone();
+
+    let mut reg_d = MemIndexRegistry::default();
+    reg_d
+        .replace_plugin(Arc::new(CountingPlugin {
+            create_calls: Arc::new(AtomicUsize::new(0)),
+            insert_calls: Arc::new(AtomicUsize::new(0)),
+            live_instances: live_d.clone(),
+            reported_create_bytes: 512,
+            reported_insert_bytes: 512,
+            fail_insert_on_call: None,
+            on_create_enter: Some(Arc::new(move |call| {
+                if call == 2 {
+                    // Shard A is constructing gen 2's index while gen 1 is frozen.
+                    entered_d_hook.notify_one();
+                    let mut guard = rel_d_hook.lock().unwrap();
+                    while !*guard {
+                        guard = cv_d_hook.wait(guard).unwrap();
+                    }
+                } else if call == 3 {
+                    // Shard B acquired `index_gate` immediately after Shard A cancelled.
+                    let alive_weaks = weaks_d_create_hook
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|w| w.upgrade().is_some())
+                        .count();
+                    obs_live_d_hook
+                        .store(live_d_create_hook.load(Ordering::SeqCst), Ordering::SeqCst);
+                    obs_weaks_d_hook.store(alive_weaks, Ordering::SeqCst);
+                }
+            })),
+            on_insert_enter: Some(Arc::new(move |call, batch| {
+                if call == 1 {
+                    weaks_d_insert_hook
+                        .lock()
+                        .unwrap()
+                        .push(Arc::downgrade(batch.column(0)));
+                }
+            })),
+        }))
+        .unwrap();
+    let budget_d = SharedMemoryBudget::new(16 * 1024 * 1024);
+    let mut cfg_d = ShardWriterConfig::new_with_registry(Uuid::nil(), reg_d);
+    cfg_d.max_memtable_batches = 8;
+
+    let ds_da = dataset.clone();
+    let details_da = details.clone();
+    let storage_da = storage.clone();
+    let base_da = base_path.clone();
+    let cfg_da = cfg_d.clone();
+    let budget_da = budget_d.clone();
+    let task_da = tokio::spawn(async move {
+        let cell = tokio::sync::OnceCell::new();
+        recover_shard_read_only(
+            &ds_da,
+            &details_da,
+            storage_da,
+            base_da,
+            shard_a,
+            &cfg_da,
+            0,
+            budget_da,
+            &cell,
+        )
+        .await
+    });
+
+    entered_create_gen2.notified().await;
+    assert_eq!(live_d.load(Ordering::SeqCst), 1);
+
+    let ds_db = dataset.clone();
+    let details_db = details.clone();
+    let storage_db = storage.clone();
+    let base_db = base_path.clone();
+    let cfg_db = cfg_d.clone();
+    let budget_db = budget_d.clone();
+    let task_db = tokio::spawn(async move {
+        let cell = tokio::sync::OnceCell::new();
+        recover_shard_read_only(
+            &ds_db,
+            &details_db,
+            storage_db,
+            base_db,
+            shard_b,
+            &cfg_db,
+            0,
+            budget_db,
+            &cell,
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    task_da.abort();
+    let _ = task_da.await;
+
+    {
+        let mut guard = release_create_gen2.lock().unwrap();
+        *guard = true;
+        release_create_cv.notify_all();
     }
+
+    let (rec_db, lease_db) = task_db
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("sibling Shard B must recover cleanly after create cancellation");
+    assert_eq!(
+        obs_live_d.load(Ordering::SeqCst),
+        0,
+        "Shard A's gen 1 + newly created gen 2 index must be dropped BEFORE unlocking index_gate"
+    );
+    assert_eq!(
+        obs_weaks_d.load(Ordering::SeqCst),
+        0,
+        "Shard A's frozen gen 1 batch ownership must be dropped BEFORE unlocking index_gate"
+    );
+    drop(rec_db);
+    drop(lease_db);
+    assert_eq!(live_d.load(Ordering::SeqCst), 0);
+    assert_eq!(budget_d.reserved(), 0);
 }
 
 #[tokio::test]
@@ -1808,24 +2158,41 @@ async fn test_read_only_recovery_slot_inclusive_resident_bytes_and_fts_no_bg_mai
         .unwrap();
     w.close().await.unwrap();
 
-    // Write 2 generations (gen 1 frozen + gen 2 active) with several batches.
-    let writer = dataset
-        .mem_wal_writer_builder(shard_id)
-        .with_durable_write(true)
-        .with_max_wal_flush_interval(Duration::from_millis(5))
-        .open()
-        .await
-        .unwrap();
-    for i in 0..8 {
-        writer
-            .put(vec![create_test_batch(
-                &schema,
-                100 + i * 10,
-                10,
-                vector_dim,
-            )])
-            .await
-            .unwrap();
+    // Write 2 distinct stamped generations (gen 1 -> frozen, gen 2 -> active)
+    // with 4 batches each so slot-inclusive accounting and FTS
+    // `background_maintenance == false` are deterministically verified across
+    // BOTH active and frozen generations!
+    let mut storage_fields: Vec<Arc<Field>> = schema.fields().iter().cloned().collect();
+    storage_fields.push(Arc::new(Field::new("_tombstone", DataType::Boolean, false)));
+    let storage_schema = Arc::new(ArrowSchema::new(storage_fields));
+    let with_tombstone = |batch: RecordBatch| -> RecordBatch {
+        let mut cols = batch.columns().to_vec();
+        cols.push(Arc::new(arrow_array::BooleanArray::from(vec![
+            false;
+            batch
+                .num_rows(
+                )
+        ])));
+        RecordBatch::try_new(storage_schema.clone(), cols).unwrap()
+    };
+    for i in 0..8usize {
+        let generation = if i < 4 { 1 } else { 2 };
+        let batch = with_tombstone(create_test_batch(
+            &schema,
+            100 + (i as i64) * 10,
+            10,
+            vector_dim,
+        ));
+        write_raw_wal_entry(
+            &dataset,
+            shard_id,
+            (i + 1) as u64,
+            1,
+            false,
+            Some(generation),
+            &[batch],
+        )
+        .await;
     }
 
     let details = dataset.mem_wal_index_details().await.unwrap().unwrap();
@@ -1833,6 +2200,7 @@ async fn test_read_only_recovery_slot_inclusive_resident_bytes_and_fts_no_bg_mai
     cfg.apply_table_defaults(&details.writer_config_defaults, false)
         .unwrap();
     cfg.max_memtable_batches = 256;
+    cfg.max_memtable_rows = 100;
     let budget = SharedMemoryBudget::new(64 * 1024 * 1024);
     let cell = tokio::sync::OnceCell::new();
 
@@ -1852,6 +2220,10 @@ async fn test_read_only_recovery_slot_inclusive_resident_bytes_and_fts_no_bg_mai
     .unwrap();
 
     let mem = rec.in_memory.as_ref().unwrap();
+    assert!(
+        !mem.frozen.is_empty(),
+        "test must force at least one frozen generation to verify active+frozen slot accounting"
+    );
     let expected_slot_inclusive = memtable_ref_accounted_bytes(&mem.active)
         + mem
             .frozen
@@ -1861,7 +2233,11 @@ async fn test_read_only_recovery_slot_inclusive_resident_bytes_and_fts_no_bg_mai
     let without_slots =
         mem.active.resident_bytes() + mem.frozen.iter().map(|m| m.resident_bytes()).sum::<usize>();
     assert_eq!(rec.resident_bytes(), expected_slot_inclusive);
-    assert!(rec.resident_bytes() > without_slots);
+    assert_eq!(
+        rec.resident_bytes() - without_slots,
+        BatchStore::slots_bytes(256) * (1 + mem.frozen.len()),
+        "slot-inclusive delta must cover active plus every frozen generation"
+    );
     assert_eq!(
         budget.reserved(),
         rec.resident_bytes(),
@@ -1869,23 +2245,25 @@ async fn test_read_only_recovery_slot_inclusive_resident_bytes_and_fts_no_bg_mai
     );
     assert!(budget.peak_reserved() >= rec.resident_bytes());
 
-    // Verify FTS index built for recovery has background_maintenance == false!
-    let fts_arc = mem
-        .active
-        .index_store
-        .get_index("text_fts")
-        .expect("text_fts must be rebuilt");
-    let fts = (fts_arc.as_ref() as &dyn std::any::Any)
-        .downcast_ref::<FtsMemIndex>()
-        .expect("text_fts must be FtsMemIndex");
-    assert!(
-        !fts.background_maintenance(),
-        "recovery-built FtsMemIndex must disable background_maintenance"
-    );
+    // Verify FTS index built for recovery has background_maintenance == false
+    // on BOTH active and every frozen generation!
+    for mt in std::iter::once(&mem.active).chain(mem.frozen.iter()) {
+        let fts_arc = mt
+            .index_store
+            .get_index("text_fts")
+            .expect("text_fts must be rebuilt");
+        let fts = (fts_arc.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FtsMemIndex>()
+            .expect("text_fts must be FtsMemIndex");
+        assert!(
+            !fts.background_maintenance(),
+            "recovery-built FtsMemIndex must disable background_maintenance on gen {}",
+            mt.generation
+        );
+    }
 
     drop(lease);
     assert_eq!(budget.reserved(), 0);
-    writer.close().await.unwrap();
 }
 
 // =============================================================================
@@ -2441,7 +2819,8 @@ async fn test_read_only_recovery_delayed_caller_resumption_destroys_frozen_befor
             reported_create_bytes: 0,
             reported_insert_bytes: overshoot_bytes,
             fail_insert_on_call: None,
-            on_insert_enter: Some(Arc::new(move |call| {
+            on_create_enter: None,
+            on_insert_enter: Some(Arc::new(move |call, _batch| {
                 if call == 2 {
                     // Shard A's gen 2 insert holds index_gate while gen 1 is frozen.
                     entered_hook.notify_one();
@@ -2489,11 +2868,9 @@ async fn test_read_only_recovery_delayed_caller_resumption_destroys_frozen_befor
     // Poll fut_a until Shard A enters gen 2 insert (and is parked on release_cv).
     let notify = a_entered_gen2.notified();
     tokio::pin!(notify);
-    loop {
-        tokio::select! {
-            _ = &mut notify => break,
-            _ = &mut fut_a => panic!("fut_a should not complete before release_cv"),
-        }
+    tokio::select! {
+        _ = &mut notify => {},
+        _ = &mut fut_a => panic!("fut_a should not complete before release_cv"),
     }
 
     // Now spawn Shard B while fut_a is NOT polled (simulating delayed async caller resumption!).
