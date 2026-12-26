@@ -2188,7 +2188,7 @@ impl LanceNamespace for DirectoryNamespace {
         }
 
         if let Some(filter) = request.when_not_matched_by_source_delete_filt.as_deref() {
-            let behavior = WhenNotMatchedBySource::delete_if(dataset.as_ref(), filter).map_err(|e| {
+            merge_builder.when_not_matched_by_source_delete_if(filter).map_err(|e| {
                 lance_core::Error::from(NamespaceError::InvalidInput {
                     message: format!(
                         "Invalid when_not_matched_by_source_delete_filt for merge_insert_into_table: {}",
@@ -2196,7 +2196,6 @@ impl LanceNamespace for DirectoryNamespace {
                     ),
                 })
             })?;
-            merge_builder.when_not_matched_by_source(behavior);
         } else if request.when_not_matched_by_source_delete.unwrap_or(false) {
             merge_builder.when_not_matched_by_source(WhenNotMatchedBySource::Delete);
         }

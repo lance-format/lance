@@ -139,6 +139,7 @@ impl MergeInsertJob {
         Self {
             dataset: self.dataset.clone(),
             params: self.params.clone(),
+            delete_if_sql: self.delete_if_sql.clone(),
             write_params: self.write_params.clone(),
             transaction_properties: self.transaction_properties.clone(),
             spill_session_context: self.spill_session_context.clone(),
@@ -2777,6 +2778,10 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
 
         // Re-scan the provider on each retry attempt.
         let mut attempt_job = self.job.clone_for_retry();
+        if let Some(filter) = &self.job.delete_if_sql {
+            attempt_job.params.delete_not_matched_by_source =
+                WhenNotMatchedBySource::delete_if(&attempt_job.dataset, filter)?;
+        }
         let pending = self
             .job
             .should_overlap_data_manifest_write()

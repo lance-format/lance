@@ -118,6 +118,7 @@ impl MergeInsertBuilder {
                 target_all_bases: None,
                 data_storage_version: None,
             },
+            delete_if_sql: None,
             write_params: Arc::new(WriteParams::default()),
             transaction_properties: None,
             runtime_env: None,
@@ -150,7 +151,37 @@ impl MergeInsertBuilder {
     /// These are typically "old rows"
     pub fn when_not_matched_by_source(&mut self, behavior: WhenNotMatchedBySource) -> &mut Self {
         self.params.delete_not_matched_by_source = behavior;
+        self.delete_if_sql = None;
         self
+    }
+
+    /// Delete the target rows that have no match in the source and satisfy the
+    /// SQL condition `filter`.
+    ///
+    /// Fails if `filter` is not valid for the dataset. Replaces any behavior set
+    /// with [`Self::when_not_matched_by_source`], and is replaced by a later call
+    /// to it.
+    ///
+    /// Unlike a [`WhenNotMatchedBySource::DeleteIf`] expression, `filter` is
+    /// planned again whenever the commit is retried on a newer version, so it
+    /// selects the right rows even if a concurrent write changed a column's type.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::MergeInsertBuilder;
+    /// # use std::sync::Arc;
+    /// # fn example(dataset: Arc<Dataset>) -> Result<()> {
+    /// let mut builder = MergeInsertBuilder::try_new(dataset, vec!["my_key".to_string()])?;
+    /// builder.when_not_matched_by_source_delete_if("month = 'january'")?;
+    /// let job = builder.try_build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn when_not_matched_by_source_delete_if(&mut self, filter: &str) -> Result<&mut Self> {
+        self.params.delete_not_matched_by_source =
+            WhenNotMatchedBySource::delete_if(&self.dataset, filter)?;
+        self.delete_if_sql = Some(filter.to_string());
+        Ok(self)
     }
 
     /// Set number of times to retry the operation if there is contention.
@@ -476,6 +507,7 @@ impl MergeInsertBuilder {
         Ok(MergeInsertJob {
             dataset: self.dataset.clone(),
             params,
+            delete_if_sql: self.delete_if_sql.clone(),
             spill_session_context,
             spill_execution_options,
             write_params: self.write_params.clone(),

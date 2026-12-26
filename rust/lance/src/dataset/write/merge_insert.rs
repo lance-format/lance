@@ -371,6 +371,10 @@ impl WhenNotMatchedBySource {
     ///
     /// This will parse the filter string (using the schema of the provided
     /// dataset) and simplify the resulting expression
+    ///
+    /// The expression is tied to the column types of `dataset`. Prefer
+    /// [`MergeInsertBuilder::when_not_matched_by_source_delete_if`], which plans
+    /// the filter again when a commit is retried on a version with other types.
     pub fn delete_if(dataset: &Dataset, expr: &str) -> Result<Self> {
         let planner = Planner::new(Arc::new(dataset.schema().into()));
         let expr = planner
@@ -586,6 +590,10 @@ pub struct MergeInsertJob {
     dataset: Arc<Dataset>,
     // The parameters controlling how to merge the two streams
     params: MergeInsertParams,
+    // The SQL that `params.delete_not_matched_by_source` was planned from, if
+    // any. Each committed attempt plans it again, since a plan bakes in the
+    // column types of the version it was made for.
+    delete_if_sql: Option<String>,
     // The caller's parameters for the data files this job writes. Kept out of
     // `MergeInsertParams`, which the logical plan compares and hashes.
     write_params: Arc<WriteParams>,
@@ -648,6 +656,7 @@ pub struct MergeInsertJob {
 pub struct MergeInsertBuilder {
     dataset: Arc<Dataset>,
     params: MergeInsertParams,
+    delete_if_sql: Option<String>,
     write_params: Arc<WriteParams>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
     runtime_env: Option<Arc<RuntimeEnv>>,

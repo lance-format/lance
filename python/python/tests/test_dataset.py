@@ -9102,6 +9102,42 @@ def test_merge_insert_conflict_after_overwrite(tmp_path: Path, source):
     assert exc_info.value.retryable is False
 
 
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+@pytest.mark.parametrize(
+    "conditions,expected_ids",
+    [
+        (["x < 3000000000"], [0, 4]),
+        (["x BETWEEN 2 AND 3000000000"], [0, 4]),
+        (["x = 2 OR x = 5000000000"], [0, 2, 3]),
+        # The last call wins, also when the commit is retried.
+        (["x < 3000000000", None], [0]),
+        ([None, "x < 3000000000"], [0, 4]),
+    ],
+)
+def test_merge_insert_delete_condition_after_concurrent_cast(
+    tmp_path: Path, conditions, expected_ids, enable_stable_row_ids
+):
+    """A retry deletes the rows the condition selects in the new schema."""
+    stale = lance.write_dataset(
+        pa.table({"id": [0, 1, 2], "x": pa.array([1, 2, 3], pa.int32()), "y": [0] * 3}),
+        tmp_path,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    merge = stale.merge_insert("id").when_matched_update_all()
+    for condition in conditions:
+        merge = merge.when_not_matched_by_source_delete(condition)
+
+    other = lance.dataset(tmp_path)
+    other.alter_columns({"path": "x", "data_type": pa.int64()})
+    other.insert(pa.table({"id": [3, 4], "x": [5, 5_000_000_000], "y": [0, 0]}))
+
+    stats = merge.execute(pa.table({"id": [0], "y": [7]}))
+    assert stats["num_updated_rows"] == 1
+    assert stats["num_deleted_rows"] == 5 - len(expected_ids)
+    ids = lance.dataset(tmp_path).to_table(columns=["id"])["id"].to_pylist()
+    assert sorted(ids) == expected_ids
+
+
 def test_merge_insert(tmp_path: Path):
     nrows = 1000
     # Create a schema with some metadata to regress an issue where the metadata
