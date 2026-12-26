@@ -979,6 +979,7 @@ class LanceDataset(pa.dataset.Dataset):
         builder: ScannerBuilder,
         *,
         override_nearest: bool = False,
+        override_columns: bool = False,
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
     ):
@@ -1003,6 +1004,14 @@ class LanceDataset(pa.dataset.Dataset):
                     key: value
                     for key, value in default_options.items()
                     if key not in ("nearest", "minhash_search")
+                }
+            # Explicit columns replace any saved default projection (list or dict) so
+            # ScannerBuilder does not retain both columns and columns_with_transform.
+            if override_columns and "columns" in default_options:
+                default_options = {
+                    key: value
+                    for key, value in default_options.items()
+                    if key != "columns"
                 }
             builder.apply_defaults(default_options)
         if row_addr_allowlist is not None or row_addr_blocklist is not None:
@@ -1424,6 +1433,7 @@ class LanceDataset(pa.dataset.Dataset):
         builder = self._apply_default_scan_options(
             builder,
             override_nearest=nearest is not None,
+            override_columns=columns is not None,
             row_addr_allowlist=row_addr_allowlist,
             row_addr_blocklist=row_addr_blocklist,
         )

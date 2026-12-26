@@ -2266,6 +2266,728 @@ def test_saved_nearest_edge_cases(tmp_path):
     assert dup_saved_view._default_scan_options == dup_saved_opts
 
 
+def _rechunk_table(table: pa.Table, chunk_size: int) -> list[pa.RecordBatch]:
+    if table.num_rows == 0:
+        return []
+    chunks: list[pa.RecordBatch] = []
+    for start in range(0, table.num_rows, chunk_size):
+        length = min(chunk_size, table.num_rows - start)
+        if table.num_columns == 0:
+            batch = pa.RecordBatch.from_arrays([pa.nulls(length)], names=["_"]).select(
+                []
+            )
+            if table.schema.metadata:
+                batch = batch.replace_schema_metadata(table.schema.metadata)
+            chunks.append(batch)
+        else:
+            chunks.append(table.slice(start, length).combine_chunks().to_batches()[0])
+    return chunks
+
+
+class _StreamedSearchDataset(lance.LanceDataset):
+    """Dataset subclass that streams pre-chunked batches without calling to_table."""
+
+    def __init__(self, uri, batches: list[pa.RecordBatch], **kwargs):
+        super().__init__(uri, **kwargs)
+        self._stream_batches = batches
+        self.consumed = 0
+
+    def to_table(self, *args, **kwargs):
+        raise AssertionError("to_table must not be called on streaming path")
+
+    def scanner(self, *args, **kwargs):
+        dataset = self
+
+        class _Scanner:
+            def to_batches(self):
+                for batch in dataset._stream_batches:
+                    dataset.consumed += 1
+                    yield batch
+
+        return _Scanner()
+
+
+def test_saved_search_streaming_laziness(tmp_path, monkeypatch):
+    data = pa.table(
+        {
+            "id": range(20),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=5)
+    query = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 10}
+    view = lance.dataset(tmp_path, default_scan_options={"nearest": query})
+    expected = view.to_table(columns=["id"])
+    chunks = _rechunk_table(expected, 2)
+    assert len(chunks) == 5
+
+    def _forbid_to_table(*args, **kwargs):
+        raise AssertionError("to_table must not be called on streaming path")
+
+    monkeypatch.setattr(lance.LanceDataset, "to_table", _forbid_to_table)
+
+    # Real LanceDataset streams via scanner without ever calling to_table().
+    real_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(view, columns=["id"], batch_size=2)
+    ]
+    assert (
+        pa.Table.from_batches(real_batches)
+        .sort_by("_distance")
+        .equals(expected.sort_by("_distance"))
+    )
+
+    # even_batches=True: rank 0 yields batch 0 after pulling only chunk 0.
+    ds = _StreamedSearchDataset(
+        tmp_path, chunks, default_scan_options={"nearest": query}
+    )
+    it0 = iter(ShardedBatchSampler(0, 2)(ds, columns=["id"], batch_size=2))
+    first0 = next(it0)
+    assert ds.consumed == 1
+    assert first0.equals(chunks[0])
+    rest0 = list(it0)
+    assert ds.consumed == 5
+    assert [b["id"].to_pylist() for b in [first0, *rest0]] == [
+        chunks[0]["id"].to_pylist(),
+        chunks[2]["id"].to_pylist(),
+        chunks[4]["id"].to_pylist(),
+    ]
+
+    # even_batches=True: rank 1 yields batch 1 after pulling chunks 0 and 1.
+    ds.consumed = 0
+    it1 = iter(ShardedBatchSampler(1, 2)(ds, columns=["id"], batch_size=2))
+    first1 = next(it1)
+    assert ds.consumed == 2
+    assert first1.equals(chunks[1])
+
+    # even_batches=False: rank 0 yields batch 0 as soon as round 0 completes
+    # (chunk 1 starts), before pulling chunks 2..4.
+    ds.consumed = 0
+    it_even = iter(
+        ShardedBatchSampler(0, 2, even_batches=False)(ds, columns=["id"], batch_size=2)
+    )
+    first_even = next(it_even)
+    assert ds.consumed == 2
+    assert first_even.equals(chunks[0])
+    rest_even = list(it_even)
+    assert ds.consumed == 5
+    assert len(rest_even) == 1
+    assert rest_even[0].equals(chunks[2])
+
+    class _NormalizingSubDataset(lance.LanceDataset):
+        def __init__(self, uri, **kwargs):
+            super().__init__(uri, **kwargs)
+            self.scanner_calls = []
+
+        def scanner(self, *args, **kwargs):
+            self.scanner_calls.append(kwargs)
+            return super().scanner(*args, **kwargs)
+
+    sub_opts = {
+        "nearest": query,
+        "columns": ["id", "id"],
+        "with_row_id": 1,
+        "with_row_address": 1,
+    }
+    sub = _NormalizingSubDataset(tmp_path, default_scan_options=sub_opts)
+    sub_none = list(ShardedBatchSampler(0, 2)(sub, columns=None, batch_size=2))
+    assert len(sub.scanner_calls) == 1
+    assert sub._default_scan_options == sub_opts
+    assert pa.Table.from_batches(sub_none).column_names == [
+        "id",
+        "_distance",
+        "_rowid",
+        "_rowaddr",
+    ]
+    sub_explicit = list(ShardedBatchSampler(0, 2)(sub, columns=["id"], batch_size=2))
+    assert len(sub.scanner_calls) == 2
+    assert sub._default_scan_options == sub_opts
+    assert pa.Table.from_batches(sub_explicit).column_names == [
+        "id",
+        "_distance",
+        "_rowid",
+        "_rowaddr",
+    ]
+    # Explicit dict projection with saved list columns works for subclasses,
+    # bound-method instance overrides, and closure instance overrides.
+    sub_dict_opts = {
+        "nearest": query,
+        "columns": ["id"],
+        "with_row_id": 1,
+        "with_row_address": 1,
+    }
+    expected_dict = (
+        lance.dataset(
+            tmp_path,
+            default_scan_options={
+                "nearest": query,
+                "with_row_id": True,
+                "with_row_address": True,
+            },
+        )
+        .scanner(columns={"x": "id * 2"})
+        .to_table()
+    )
+    sub_dict = _NormalizingSubDataset(tmp_path, default_scan_options=sub_dict_opts)
+    sub_dict_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            sub_dict, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(sub_dict.scanner_calls) == 2
+    assert sub_dict._default_scan_options == sub_dict_opts
+    assert pa.Table.from_batches(sub_dict_batches).column_names == [
+        "x",
+        "_distance",
+        "_rowid",
+        "_rowaddr",
+    ]
+    assert (
+        pa.Table.from_batches(sub_dict_batches)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    import functools
+    import inspect
+    import random
+    import types
+
+    bound_ds = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    bound_calls = []
+
+    def _bound_scanner(self, *args, **kwargs):
+        bound_calls.append(kwargs)
+        return lance.LanceDataset.scanner(self, *args, **kwargs)
+
+    bound_ds.scanner = types.MethodType(_bound_scanner, bound_ds)
+    bound_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            bound_ds, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(bound_calls) == 2
+    assert bound_ds._default_scan_options == sub_dict_opts
+    assert (
+        pa.Table.from_batches(bound_batches)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    # Private __slots__, custom __copy__ returning self, and slot-backed MethodType.
+    class _SlottedSubDataset(lance.LanceDataset):
+        __slots__ = ("__state", "scanner")
+
+        def __init__(self, uri, state, **kwargs):
+            super().__init__(uri, **kwargs)
+            self.__state = state
+
+        def __copy__(self):
+            return self
+
+        def _custom_scan(self, *args, **kwargs):
+            self.__state.append(kwargs)
+            return lance.LanceDataset.scanner(self, *args, **kwargs)
+
+    slot_state = []
+    slot_ds = _SlottedSubDataset(
+        tmp_path, slot_state, default_scan_options=dict(sub_dict_opts)
+    )
+    slot_ds.scanner = types.MethodType(_SlottedSubDataset._custom_scan, slot_ds)
+    slot_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            slot_ds, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(slot_state) == 2
+    assert slot_ds._default_scan_options == sub_dict_opts
+    assert (
+        pa.Table.from_batches(slot_batches)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    # functools.partial instance scanner overrides (both dataset arg and bound method).
+    partial_calls_1 = []
+
+    def _partial_fn(target, *args, **kwargs):
+        partial_calls_1.append(kwargs)
+        return lance.LanceDataset.scanner(target, *args, **kwargs)
+
+    partial_ds1 = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    partial_ds1.scanner = functools.partial(_partial_fn, partial_ds1)
+    partial_batches1 = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            partial_ds1, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(partial_calls_1) == 2
+    assert partial_ds1._default_scan_options == sub_dict_opts
+    assert (
+        pa.Table.from_batches(partial_batches1)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    partial_calls_2 = []
+
+    def _partial_bound(self, *args, **kwargs):
+        partial_calls_2.append(kwargs)
+        return lance.LanceDataset.scanner(self, *args, **kwargs)
+
+    partial_ds2 = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    partial_ds2.scanner = functools.partial(
+        types.MethodType(_partial_bound, partial_ds2)
+    )
+    partial_batches2 = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            partial_ds2, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(partial_calls_2) == 2
+    assert partial_ds2._default_scan_options == sub_dict_opts
+    assert (
+        pa.Table.from_batches(partial_batches2)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    # Opaque closure and callable instance overrides are never bypassed,
+    # including explicit computed dict projections against saved list columns.
+    closure_ds = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    orig_scanner = closure_ds.scanner
+    closure_calls = []
+
+    def _closure(*args, **kwargs):
+        closure_calls.append(kwargs)
+        return orig_scanner(*args, **kwargs)
+
+    closure_ds.scanner = _closure
+    closure_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            closure_ds, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(closure_calls) == 2
+    assert closure_ds._default_scan_options == sub_dict_opts
+    assert (
+        pa.Table.from_batches(closure_batches)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    class _CallableOverride:
+        def __init__(self, target):
+            self.target = target
+            self.calls = []
+
+        def __call__(self, *args, **kwargs):
+            self.calls.append(kwargs)
+            return lance.LanceDataset.scanner(self.target, *args, **kwargs)
+
+    callable_ds = lance.dataset(tmp_path, default_scan_options=dict(sub_dict_opts))
+    callable_override = _CallableOverride(callable_ds)
+    callable_ds.scanner = callable_override
+    callable_batches = [
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank, 2)(
+            callable_ds, columns={"x": "id * 2"}, batch_size=2
+        )
+    ]
+    assert len(callable_override.calls) == 2
+    assert callable_ds._default_scan_options == sub_dict_opts
+    assert (
+        pa.Table.from_batches(callable_batches)
+        .sort_by("_distance")
+        .equals(expected_dict.sort_by("_distance"))
+    )
+
+    # Multi-batch combine_chunks().to_batches() output preserves every row when
+    # even_batches=True and raises instead of breaking equal counts otherwise.
+    import types as _types
+
+    split_chunks = _rechunk_table(expected, 1)
+    real_from_batches = pa.Table.from_batches
+
+    class _MultiBatchTable:
+        def __init__(self, batches):
+            self._batches = batches
+
+        def combine_chunks(self):
+            return self
+
+        def to_batches(self):
+            return self._batches
+
+    def _patched_from_batches(batches, schema=None):
+        if len(batches) == 2 and sum(b.num_rows for b in batches) == 2:
+            return _MultiBatchTable(list(batches))
+        return real_from_batches(batches, schema=schema)
+
+    fake_table = _types.SimpleNamespace(from_batches=_patched_from_batches)
+    fake_pa = _types.SimpleNamespace(Table=fake_table)
+
+    split_ds = _StreamedSearchDataset(
+        tmp_path, split_chunks[:4], default_scan_options={"nearest": query}
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(lance.sampler, "pa", fake_pa)
+        got_r0 = list(
+            ShardedBatchSampler(0, 2, even_batches=True)(
+                split_ds, columns=["id"], batch_size=2
+            )
+        )
+        got_r1 = list(
+            ShardedBatchSampler(1, 2, even_batches=True)(
+                split_ds, columns=["id"], batch_size=2
+            )
+        )
+    assert [b["id"].to_pylist() for b in got_r0] == [
+        split_chunks[0]["id"].to_pylist(),
+        split_chunks[1]["id"].to_pylist(),
+    ]
+    assert [b["id"].to_pylist() for b in got_r1] == [
+        split_chunks[2]["id"].to_pylist(),
+        split_chunks[3]["id"].to_pylist(),
+    ]
+
+    for rank in (0, 1):
+        with monkeypatch.context() as mp:
+            mp.setattr(lance.sampler, "pa", fake_pa)
+            with pytest.raises(ValueError, match="equal batch counts"):
+                next(
+                    iter(
+                        ShardedBatchSampler(rank, 2, even_batches=False)(
+                            split_ds, columns=["id"], batch_size=2
+                        )
+                    )
+                )
+
+    # Asymmetric complete rounds under even_batches=False reject the round on
+    # every rank before any rank yields a batch (both split directions).
+    asym_cases = (
+        split_chunks[:3],
+        [chunks[0], split_chunks[2], split_chunks[3]],
+    )
+    for asym_chunks in asym_cases:
+        asym_ds = _StreamedSearchDataset(
+            tmp_path, asym_chunks, default_scan_options={"nearest": query}
+        )
+        for rank in (0, 1):
+            with monkeypatch.context() as mp:
+                mp.setattr(lance.sampler, "pa", fake_pa)
+                with pytest.raises(ValueError, match="equal batch counts"):
+                    next(
+                        iter(
+                            ShardedBatchSampler(rank, 2, even_batches=False)(
+                                asym_ds, columns=["id"], batch_size=2
+                            )
+                        )
+                    )
+
+    # An incomplete trailing round under even_batches=False is discarded on
+    # every rank without raising even if its pending batch had multiple chunks.
+    short_split_ds = _StreamedSearchDataset(
+        tmp_path, split_chunks[:2], default_scan_options={"nearest": query}
+    )
+    for rank in (0, 1):
+        with monkeypatch.context() as mp:
+            mp.setattr(lance.sampler, "pa", fake_pa)
+            assert (
+                list(
+                    ShardedBatchSampler(rank, 2, even_batches=False)(
+                        short_split_ds, columns=["id"], batch_size=2
+                    )
+                )
+                == []
+            )
+
+    # _shuffle_batches preserves seeded drain order (matching rng.shuffle + yield from).
+    items = _rechunk_table(expected, 1)
+    shuf_sampler = ShardedBatchSampler(0, 1, randomize=True, seed=19)
+    shuf_sampler.set_epoch(3)
+    got_order = [b["id"].to_pylist() for b in shuf_sampler._shuffle_batches(items)]
+    expected_items = list(items)
+    random.Random(19 + 3).shuffle(expected_items)
+    assert got_order == [b["id"].to_pylist() for b in expected_items]
+
+    # Generator frame drops yielded batch references before pulling the next one.
+    for even_flag in (True, False):
+        ds.consumed = 0
+        it_ref = ShardedBatchSampler(
+            0, 2, even_batches=even_flag
+        )._iter_saved_search_batches(
+            ds, batch_size=2, columns=["id"], batch_readahead=1, with_row_id=None
+        )
+        first_ref = next(it_ref)
+        frame_locals = inspect.getgeneratorlocals(it_ref)
+        assert not any(v is first_ref for v in frame_locals.values())
+        assert frame_locals.get("my_round_batch") is None
+        assert frame_locals.get("holder", []) == []
+        assert not frame_locals.get("combined")
+        assert frame_locals.get("current_chunks", []) == []
+        list(it_ref)
+
+
+def test_saved_search_streaming_misaligned_and_even_batches(tmp_path):
+    data = pa.table(
+        {
+            "id": range(8),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(16, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    base_query = {"column": "vec", "q": np.array([14, 15], dtype="float32")}
+    batch_size = 2
+
+    tables_by_total: dict[int, pa.Table] = {}
+    for total in range(8):
+        if total == 0:
+            opts = {"nearest": {**base_query, "k": 1}, "filter": "id < 0"}
+        else:
+            opts = {"nearest": {**base_query, "k": total}}
+        tables_by_total[total] = lance.dataset(
+            tmp_path, default_scan_options=opts
+        ).to_table(columns=["id"])
+        assert tables_by_total[total].num_rows == total
+
+    empty_batch = tables_by_total[0].schema.empty_table().to_batches()
+    empty_zero = (
+        empty_batch[0]
+        if empty_batch
+        else pa.RecordBatch.from_arrays(
+            [pa.array([], type=f.type) for f in tables_by_total[0].schema],
+            schema=tables_by_total[0].schema,
+        )
+    )
+    stream_ds = _StreamedSearchDataset(
+        tmp_path,
+        [],
+        default_scan_options={"nearest": {**base_query, "k": 1}},
+    )
+
+    for total in range(8):
+        table = tables_by_total[total]
+        for scanner_batch_size in (1, 3, 5):
+            raw_chunks = _rechunk_table(table, scanner_batch_size)
+            # Interleave empty batches so 0-row chunks never flush pending state.
+            chunks = [empty_zero]
+            for chunk in raw_chunks:
+                chunks.append(chunk)
+                chunks.append(empty_zero)
+            stream_ds._stream_batches = chunks
+            for world_size in (2, 3):
+                for even_batches in (True, False):
+                    per_rank_counts = []
+                    for rank in range(world_size):
+                        sampler = ShardedBatchSampler(
+                            rank, world_size, even_batches=even_batches
+                        )
+                        actual = list(
+                            sampler(stream_ds, columns=["id"], batch_size=batch_size)
+                        )
+                        expected_starts = list(sampler._batch_starts(total, batch_size))
+                        expected_batches = [
+                            table.slice(start, min(batch_size, total - start))
+                            .combine_chunks()
+                            .to_batches()[0]
+                            for start in expected_starts
+                        ]
+                        assert len(actual) == len(expected_batches)
+                        for got, want in zip(actual, expected_batches):
+                            assert got.equals(want)
+                        per_rank_counts.append(len(actual))
+                    if not even_batches:
+                        assert len(set(per_rank_counts)) == 1
+
+    # End-to-end check on real LanceDataset for world_size=3 with partial last
+    # batch (total=5 -> 3 kept batches, 1-row tail) and dropped tail (total=7).
+    for total, expected_kept_rows in ((5, 5), (7, 6)):
+        view = lance.dataset(
+            tmp_path,
+            default_scan_options={"nearest": {**base_query, "k": total}},
+        )
+        expected = view.to_table(columns=["id"]).slice(0, expected_kept_rows)
+        rank_batches = [
+            list(
+                ShardedBatchSampler(rank, 3, even_batches=False)(
+                    view, columns=["id"], batch_size=2
+                )
+            )
+            for rank in range(3)
+        ]
+        assert [len(batches) for batches in rank_batches] == [1, 1, 1]
+        combined = pa.Table.from_batches(
+            [rank_batches[0][0], rank_batches[1][0], rank_batches[2][0]]
+        )
+        assert combined.equals(expected)
+
+
+def test_saved_search_streaming_zero_columns(tmp_path):
+    data = pa.table(
+        {
+            "id": range(8),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(16, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    base_query = {"column": "vec", "q": np.array([14, 15], dtype="float32")}
+    batch_size = 2
+
+    for total in (5, 7):
+        opts = {
+            "nearest": {**base_query, "k": total},
+            "disable_scoring_autoprojection": True,
+        }
+        view = lance.dataset(tmp_path, default_scan_options=opts)
+        table = view.to_table(columns=[])
+        assert table.num_columns == 0
+        assert table.num_rows == total
+        stream_ds = _StreamedSearchDataset(tmp_path, [], default_scan_options=opts)
+
+        for scanner_batch_size in (1, 3, 5):
+            stream_ds._stream_batches = _rechunk_table(table, scanner_batch_size)
+            for world_size in (2, 3):
+                for even_batches in (True, False):
+                    for rank in range(world_size):
+                        sampler = ShardedBatchSampler(
+                            rank, world_size, even_batches=even_batches
+                        )
+                        actual = list(
+                            sampler(stream_ds, columns=[], batch_size=batch_size)
+                        )
+                        expected_lengths = [
+                            min(batch_size, total - start)
+                            for start in sampler._batch_starts(total, batch_size)
+                        ]
+                        assert all(b.num_columns == 0 for b in actual)
+                        assert [b.num_rows for b in actual] == expected_lengths
+
+        # End-to-end check on real LanceDataset with even_batches=False.
+        even_ranks = [
+            list(
+                ShardedBatchSampler(rank, 2, even_batches=False)(
+                    view, columns=[], batch_size=2
+                )
+            )
+            for rank in range(2)
+        ]
+        assert len({len(batches) for batches in even_ranks}) == 1
+        assert all(b.num_columns == 0 for batches in even_ranks for b in batches)
+        expected_rows = min(total, (total // 2 + total % 2) // 2 * 2 * 2)
+        assert (
+            sum(b.num_rows for batches in even_ranks for b in batches) == expected_rows
+        )
+
+
+def test_saved_search_streaming_randomize(tmp_path):
+    data = pa.table(
+        {
+            "id": range(20),
+            "vec": pa.FixedSizeListArray.from_arrays(np.arange(40, dtype="float32"), 2),
+        }
+    )
+    lance.write_dataset(data, tmp_path, max_rows_per_file=5)
+    query = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 12}
+    view = lance.dataset(tmp_path, default_scan_options={"nearest": query})
+    expected = view.to_table(columns=["id"])
+
+    # Determinism for the same seed and epoch, and multiset equality across ranks.
+    def collect(epoch: int, even_batches: bool = True, batch_size: int = 1):
+        out = []
+        for rank in range(2):
+            sampler = ShardedBatchSampler(
+                rank, 2, randomize=True, seed=7, even_batches=even_batches
+            )
+            sampler.set_epoch(epoch)
+            out.append(list(sampler(view, columns=["id"], batch_size=batch_size)))
+        return out
+
+    run_a = collect(epoch=0)
+    run_b = collect(epoch=0)
+    for rank in range(2):
+        assert [b["id"].to_pylist() for b in run_a[rank]] == [
+            b["id"].to_pylist() for b in run_b[rank]
+        ]
+        assert [b["_distance"].to_pylist() for b in run_a[rank]] == [
+            b["_distance"].to_pylist() for b in run_b[rank]
+        ]
+
+    combined = pa.Table.from_batches([b for batches in run_a for b in batches]).sort_by(
+        "_distance"
+    )
+    assert combined.equals(expected.sort_by("_distance"))
+
+    # Different epochs change shuffle order.
+    run_epoch1 = collect(epoch=1)
+    assert [b["id"].to_pylist() for b in run_a[0]] != [
+        b["id"].to_pylist() for b in run_epoch1[0]
+    ]
+
+    # even_batches=False with randomize=True keeps equal batch counts per rank.
+    query5 = {"column": "vec", "q": np.array([38, 39], dtype="float32"), "k": 5}
+    view5 = lance.dataset(tmp_path, default_scan_options={"nearest": query5})
+    expected5 = view5.to_table(columns=["id"]).slice(0, 4)
+    even_rand = [
+        list(
+            ShardedBatchSampler(rank, 2, randomize=True, seed=11, even_batches=False)(
+                view5, columns=["id"], batch_size=2
+            )
+        )
+        for rank in range(2)
+    ]
+    assert [len(batches) for batches in even_rand] == [1, 1]
+    assert (
+        pa.Table.from_batches([b for batches in even_rand for b in batches])
+        .sort_by("_distance")
+        .equals(expected5.sort_by("_distance"))
+    )
+
+    # Exercises bounded shuffle buffer eviction (> 256 batches per rank) while
+    # preserving exact multiset equality and determinism.
+    many_rows = pa.table({"id": np.arange(530, dtype=np.int64)})
+    many_chunks = _rechunk_table(many_rows, 3)
+    ds_many = _StreamedSearchDataset(
+        tmp_path, many_chunks, default_scan_options={"nearest": query}
+    )
+    rank0_a = list(
+        ShardedBatchSampler(0, 2, randomize=True, seed=3)(
+            ds_many, columns=["id"], batch_size=1
+        )
+    )
+    rank0_b = list(
+        ShardedBatchSampler(0, 2, randomize=True, seed=3)(
+            ds_many, columns=["id"], batch_size=1
+        )
+    )
+    rank1_a = list(
+        ShardedBatchSampler(1, 2, randomize=True, seed=3)(
+            ds_many, columns=["id"], batch_size=1
+        )
+    )
+    assert len(rank0_a) == 265
+    assert [b["id"].to_pylist() for b in rank0_a] == [
+        b["id"].to_pylist() for b in rank0_b
+    ]
+    assert [b["id"].to_pylist() for b in rank0_a] != [[i] for i in range(0, 530, 2)]
+    all_many = pa.Table.from_batches(rank0_a + rank1_a).sort_by("id")
+    assert all_many.equals(many_rows)
+
+
 @pytest.mark.parametrize("randomize", [False, True])
 def test_dataset_sample_reads_only_saved_scan(
     tmp_path, randomize, preserve_random_state, preserve_numpy_state
