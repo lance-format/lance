@@ -12,6 +12,7 @@ use lance_table::format::pb;
 use lance_table::io::commit::ManifestNamingScheme;
 use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use prost::Message;
+use roaring::RoaringBitmap;
 
 use super::{
     DatasetRecordBatchStream, ExecutionStatsCallback, FragmentSlice, MaterializationStyle,
@@ -146,11 +147,26 @@ impl Dataset {
             }
             fragments.push(fragment);
         }
-        // A manifest lists each fragment once, in ascending ID order.
-        fragments.sort_unstable_by_key(|fragment| fragment.id);
-        fragments.dedup_by_key(|fragment| fragment.id);
+        let all = self.fragments();
         let mut manifest = self.manifest.as_ref().clone();
-        manifest.fragments = Arc::new(fragments.into_iter().cloned().collect());
+        manifest.fragments = Arc::new(if all.len() as u64 == self.fragment_bitmap().len() {
+            // `find_fragment` borrows from `all`, so offsets give the manifest's order.
+            fragments.sort_unstable_by_key(|fragment| all.element_offset(fragment));
+            fragments.dedup_by_key(|fragment| fragment.id);
+            fragments.into_iter().cloned().collect()
+        } else {
+            // Manifests from Lance 0.16 and earlier can repeat an ID: keep every entry.
+            let fragment_ids = slices
+                .iter()
+                .map(|slice| slice.fragment_id)
+                .collect::<RoaringBitmap>();
+            all.iter()
+                .filter(|fragment| {
+                    u32::try_from(fragment.id).is_ok_and(|id| fragment_ids.contains(id))
+                })
+                .cloned()
+                .collect()
+        });
         // With an index section, a filtered scan reads the manifest file again.
         manifest.index_section = None;
         let state = PartialState {
@@ -808,9 +824,28 @@ mod tests {
         assert!(message.contains(&fields), "{message}");
     }
 
+    /// Manifests from Lance 0.10 and earlier can list fragments out of ID order,
+    /// and those from 0.16 and earlier can repeat an ID.
+    #[rstest]
+    #[case::current(&[0, 1, 2], &[1, 2], 10)]
+    #[case::unsorted(&[2, 0, 1], &[2, 1], 10)]
+    #[case::duplicate_ids(&[0, 1, 1, 2], &[1, 1, 2], 17)]
     #[tokio::test]
-    async fn serialize_partial_state_lists_named_fragments_in_id_order() {
-        let (dir, dataset) = fixture(false).await;
+    async fn serialize_partial_state_lists_named_fragments_in_manifest_order(
+        #[case] manifest_ids: &[u64],
+        #[case] listed_ids: &[u64],
+        #[case] rows: usize,
+    ) {
+        let (dir, mut dataset) = fixture(false).await;
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.fragments = Arc::new(
+            manifest_ids
+                .iter()
+                .map(|&id| dataset.find_fragment(id).unwrap().clone())
+                .collect(),
+        );
+        let location = dataset.manifest_location().clone();
+        dataset.set_manifest(Arc::new(manifest), location);
         // Descending fragment order, two slices of fragment 1, none of fragment 0.
         let slices =
             [(2, 5, 3), (1, 6, 4), (1, 0, 4)].map(|(fragment_id, row_offset, row_count)| {
@@ -824,13 +859,13 @@ mod tests {
         let encoded = PartialState::decode(state.as_slice()).unwrap().manifest;
         let manifest = pb::Manifest::decode(encoded.as_slice()).unwrap();
         let fragment_ids = manifest.fragments.iter().map(|fragment| fragment.id);
-        assert_eq!(fragment_ids.collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(fragment_ids.collect::<Vec<_>>(), listed_ids);
 
         let mut scanner = dataset.scan();
         scanner.project(&["id"]).unwrap();
         scanner.with_fragment_slices(&slices).await.unwrap();
         let expected = ids(&[scanner.try_into_batch().await.unwrap()]);
-        assert_eq!(expected, [10, 11, 13, 16, 17, 18, 19, 25, 26, 27]);
+        assert_eq!(expected.len(), rows);
         let builder = DatasetBuilder::from_uri(&dir);
         assert_eq!(scan_ids(builder, &state, None).await, expected);
     }
