@@ -132,10 +132,11 @@ impl Utf8ViewReader {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that local data files cannot be modified or
-    /// truncated while this reader or any Arrow buffers derived from it exist.
-    /// Normal Lance appends and compactions write new files and are compatible.
-    /// Mapping external files that another process can overwrite is unsafe.
+    /// The caller must ensure published local data files are never modified
+    /// or truncated in place. Mappings can outlive the reader through returned
+    /// Arrow buffers and through blocking reads that continue after a take
+    /// future is cancelled. Normal Lance appends and compactions write new
+    /// files. Unlinking an old file without modifying its contents is fine.
     pub unsafe fn try_new(dataset: Arc<Dataset>, column: &str) -> Result<Self> {
         let field = dataset
             .schema()
