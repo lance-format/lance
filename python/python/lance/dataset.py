@@ -2875,9 +2875,10 @@ class LanceDataset(pa.dataset.Dataset):
         """Select a random sample of rows without replacement.
 
         If the dataset was opened with default scan options that select rows,
-        such as a filter, a limit or offset, a fragment selection, a search or
-        ``include_deleted_rows``, the sample is drawn from the rows that scan
-        returns. For example,
+        such as a filter, a limit or offset, a fragment selection, a search,
+        ``substrait_aggregate``, or ``include_deleted_rows``, or with
+        ``order_by`` when ``randomize_order=False``, the sample is drawn from
+        the rows that scan returns. For example,
         ``lance.dataset(uri, default_scan_options={"filter": "x > 0"}).sample(10)``
         returns ten rows that match ``x > 0``. :meth:`count_rows` without
         arguments still ignores those options.
@@ -2915,7 +2916,12 @@ class LanceDataset(pa.dataset.Dataset):
         from .sampler import _has_saved_row_selection, _sample_saved_scan
 
         defaults = self._default_scan_options or {}
-        if defaults.get("include_deleted_rows") or _has_saved_row_selection(self):
+        if (
+            defaults.get("include_deleted_rows")
+            or defaults.get("substrait_aggregate") is not None
+            or (defaults.get("order_by") is not None and not randomize_order)
+            or _has_saved_row_selection(self)
+        ):
             # Dataset.take uses positions in the whole dataset, not the saved scan.
             for name in sorted(kwargs.keys() - {"io_parallelism"}):
                 raise TypeError(f"sample() got an unexpected keyword argument '{name}'")
