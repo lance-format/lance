@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import operator
 import re
 import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
@@ -234,6 +235,10 @@ def train_pq_codebook_on_accelerator(
     return pq_codebook, kmeans_list
 
 
+# Limit the sampled vector payload held in host memory across IVF epochs.
+_IVF_SAMPLE_CACHE_BYTES = 512 * 1024 * 1024
+
+
 def _sample_init_centroids(
     ds: Iterable["torch.Tensor"], k: int, filter_nan: bool
 ) -> "torch.Tensor":
@@ -244,8 +249,12 @@ def _sample_init_centroids(
     sampled = []
     num_sampled = 0
     for batch in ds:
+        remaining = k - num_sampled
         if filter_nan:
-            batch = batch[batch.isfinite().flatten(1).all(dim=1)]
+            finite = batch.isfinite().flatten(1).all(dim=1)
+            batch = batch[finite.nonzero(as_tuple=True)[0][:remaining]]
+        else:
+            batch = batch[:remaining]
         if batch.shape[0] == 0:
             continue
         sampled.append(batch)
@@ -258,7 +267,7 @@ def _sample_init_centroids(
             "Cannot initialize centroids: the sampled vectors are all null or "
             "non-finite"
         )
-    return torch.cat(sampled)[:k]
+    return torch.cat(sampled)
 
 
 def _vector_column(
@@ -310,37 +319,55 @@ def train_ivf_centroids_on_accelerator(
             + f"only support 'cuda' or 'mps' as accelerator, got '{accelerator}'."
         )
 
-    sample_size = k * sample_rate
-
     k = int(k)
+    sample_size = k * operator.index(sample_rate)
 
     filt = not_null if filter_nan else None
 
     LOGGER.info("Randomly select %s centroids from %s (filt=%s)", k, dataset, filt)
 
-    ds = TorchDataset(
-        dataset,
-        batch_size=k,
-        columns=[column],
-        samples=sample_size,
-        filter=filt,
-        # Index builds are single-node, so train on a sample of the whole dataset
-        # even when torch.distributed is initialized.
-        auto_detect_rank=False,
+    # Reuse the sampled tensors for initialization and every training epoch.
+    # Larger samples keep the streaming initializer and disk-backed training.
+    storage = (
+        vector_type.storage_type
+        if isinstance(vector_type, pa.FixedShapeTensorType)
+        else vector_type
     )
-
-    init_centroids = _sample_init_centroids(ds, k, filter_nan)
-    LOGGER.info("Done sampling: centroids shape: %s", init_centroids.shape)
-
+    in_memory = (
+        max_iters > 0
+        and sample_size > 0
+        and pa.types.is_fixed_size_list(storage)
+        and pa.types.is_floating(storage.value_type)
+        and sample_size * storage.list_size * (storage.value_type.bit_width // 8)
+        <= _IVF_SAMPLE_CACHE_BYTES
+    )
     ds = TorchDataset(
         dataset,
         batch_size=20480,
         columns=[column],
         samples=sample_size,
         filter=filt,
-        cache=True,
+        cache=not in_memory,
+        # Index builds are single-node, so train on a sample of the whole dataset
+        # even when torch.distributed is initialized.
         auto_detect_rank=False,
     )
+
+    if in_memory:
+        training = list(ds)
+        seeds = training
+    else:
+        training = ds
+        seeds = TorchDataset(
+            dataset,
+            batch_size=k,
+            columns=[column],
+            samples=sample_size,
+            filter=filt,
+            auto_detect_rank=False,
+        )
+    init_centroids = _sample_init_centroids(seeds, k, filter_nan)
+    LOGGER.info("Done sampling: centroids shape: %s", init_centroids.shape)
 
     LOGGER.info("Training IVF partitions using GPU(%s)", accelerator)
     kmeans = KMeans(
@@ -350,7 +377,7 @@ def train_ivf_centroids_on_accelerator(
         device=accelerator,
         centroids=init_centroids,
     )
-    kmeans.fit(ds)
+    kmeans.fit(training)
 
     centroids = (
         kmeans.centroids.cpu().numpy().astype(vector_type.value_type.to_pandas_dtype())

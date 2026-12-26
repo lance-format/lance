@@ -145,6 +145,7 @@ class KMeans:
         self,
         data: Union[
             torch.utils.data.IterableDataset,
+            List[torch.Tensor],
             np.ndarray,
             torch.Tensor,
             pa.FixedSizeListArray,
@@ -250,7 +251,7 @@ class KMeans:
 
     def _fit_once(
         self,
-        data: torch.utils.data.IterableDataset,
+        data: Union[torch.utils.data.IterableDataset, List[torch.Tensor]],
         epoch: int,
         last_dist: float = 0.0,
         column: Optional[str] = None,
