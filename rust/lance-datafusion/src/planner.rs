@@ -1594,6 +1594,71 @@ impl Planner {
         }
     }
 
+    /// Convert the literal keys that a `get_field` call looks up in maps to the
+    /// key types of those maps. DataFusion compares a key with the stored keys as
+    /// it is, so the `Int64` key of `m[1]` fails on a map with `Int32` keys. No
+    /// map holds an integer that its key type cannot, so such a lookup is null.
+    fn coerce_map_keys(
+        mut lookup: ScalarFunction,
+        schema: &DFSchema,
+    ) -> DFResult<Transformed<Expr>> {
+        let mut is_changed = false;
+        let mut is_missing = false;
+        if let Some((source, names)) = lookup.args.split_first_mut()
+            && let Ok(mut data_type) = source.get_type(schema)
+        {
+            for name in names {
+                let next = match &data_type {
+                    ArrowDataType::Struct(fields) => get_as_string_scalar_opt(name)
+                        .and_then(|name| fields.find(name))
+                        .map(|(_, field)| field.data_type().clone()),
+                    ArrowDataType::Map(entries, _) => {
+                        let ArrowDataType::Struct(entry) = entries.data_type() else {
+                            break;
+                        };
+                        let [key, value] = &entry[..] else {
+                            break;
+                        };
+                        if let Expr::Literal(literal, _) = name
+                            && !literal.is_null()
+                            && literal.data_type() != *key.data_type()
+                        {
+                            let literal_type = literal.data_type();
+                            let is_integer =
+                                literal_type.is_integer() && key.data_type().is_integer();
+                            let is_string = literal_type.is_string() && key.data_type().is_string();
+                            if is_integer || is_string {
+                                match safe_coerce_scalar(literal, key.data_type()) {
+                                    Some(coerced) => {
+                                        *literal = coerced;
+                                        is_changed = true;
+                                    }
+                                    None => is_missing |= is_integer,
+                                }
+                            }
+                        }
+                        Some(value.data_type().clone())
+                    }
+                    _ => None,
+                };
+                match next {
+                    Some(next) => data_type = next,
+                    None => break,
+                }
+            }
+        }
+        let expr = Expr::ScalarFunction(lookup);
+        if is_missing {
+            let null = ScalarValue::try_new_null(&expr.get_type(schema)?)?;
+            return Ok(Transformed::yes(Expr::Literal(null, None)));
+        }
+        Ok(Transformed::new(
+            expr,
+            is_changed,
+            TreeNodeRecursion::Continue,
+        ))
+    }
+
     /// Optimize the filter expression and coerce data types.
     pub fn optimize_expr(&self, expr: Expr) -> Result<Expr> {
         let df_schema = Arc::new(DFSchema::try_from(self.schema.as_ref().clone())?);
@@ -1646,6 +1711,17 @@ impl Planner {
                     Some(coerced) => Transformed::yes(coerced),
                     None => Transformed::no(expr),
                 })
+            })?
+            .data;
+
+        let expr = expr
+            .transform_up(|expr| match expr {
+                Expr::ScalarFunction(function)
+                    if function.name() == GetFieldFunc::default().name() =>
+                {
+                    Self::coerce_map_keys(function, &df_schema)
+                }
+                expr => Ok(Transformed::no(expr)),
             })?
             .data;
 
@@ -3310,6 +3386,64 @@ mod tests {
             planner.parse_filter("info.id = 'a'").unwrap(),
             key_expr.eq(lit("a"))
         );
+    }
+
+    /// A map key is found whatever the type of the literal that names it, and an
+    /// integer that the key type cannot hold is in no map.
+    #[rstest]
+    #[case::int8(DataType::Int8, "1", "300")]
+    #[case::int32(DataType::Int32, "1", "3000000000")]
+    #[case::uint32(DataType::UInt32, "1", "-1")]
+    #[case::uint64(DataType::UInt64, "1", "-1")]
+    #[case::int64(DataType::Int64, "1", "3")]
+    #[case::large_string(DataType::LargeUtf8, "'1'", "'3'")]
+    fn test_map_lookup_converts_the_key(
+        #[case] key_type: DataType,
+        #[case] present: &str,
+        #[case] absent: &str,
+    ) {
+        // {1: 10}, {2: 20, 1: 30}, null
+        let keys = arrow::compute::cast(&Int64Array::from(vec![1, 2, 1]), &key_type).unwrap();
+        let entries = StructArray::from(vec![
+            (Arc::new(Field::new("key", key_type, false)), keys),
+            (
+                Arc::new(Field::new("value", DataType::Int32, true)),
+                Arc::new(Int32Array::from(vec![10, 20, 30])) as ArrayRef,
+            ),
+        ]);
+        let map = arrow_array::MapArray::new(
+            Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 1, 3, 3].into()),
+            entries,
+            Some(vec![true, true, false].into()),
+            false,
+        );
+        let map: ArrayRef = Arc::new(map);
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("m", map.data_type().clone(), true)),
+            map.clone(),
+        )]);
+        let batch =
+            RecordBatch::try_from_iter([("m", map), ("st", Arc::new(nested) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let evaluate = |expr: &str| {
+            let expr = planner
+                .optimize_expr(planner.parse_expr(expr).unwrap())
+                .unwrap();
+            let physical = planner.create_physical_expr(&expr).unwrap();
+            physical.evaluate(&batch).unwrap().into_array(3).unwrap()
+        };
+
+        for lookup in ["m[KEY]", "st.m[KEY]", "get_field(st, 'm', KEY)"] {
+            let found = evaluate(&lookup.replace("KEY", present));
+            assert_eq!(
+                found.as_ref(),
+                &Int32Array::from(vec![Some(10), Some(30), None]),
+                "{lookup}"
+            );
+            let missing = evaluate(&lookup.replace("KEY", absent));
+            assert_eq!(missing.as_ref(), &Int32Array::new_null(3), "{lookup}");
+        }
     }
 
     /// One `get_field` call can name every step to a nested field.
