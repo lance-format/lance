@@ -298,21 +298,6 @@ impl PostingGrouping {
         None
     }
 
-    #[cfg(test)]
-    pub(super) fn publish(&self, value: Arc<PostingGroupBoundaries>) {
-        if let Self::Bytes {
-            shared_boundaries,
-            live_fallback_boundaries,
-            boundaries_known,
-            ..
-        } = self
-        {
-            shared_boundaries.store(Arc::downgrade(&value));
-            boundaries_known.store(true, Ordering::Release);
-            let _ = live_fallback_boundaries.set(value);
-        }
-    }
-
     pub(super) fn is_grouped(&self) -> bool {
         !matches!(self, Self::None)
     }

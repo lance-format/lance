@@ -1530,23 +1530,6 @@ impl PostingListReader {
     /// is not available in metadata, so those reads stay at one token per batch.
     /// For row-based legacy indexes, persisted posting row offsets provide the
     /// best available bound.
-    #[cfg(test)]
-    pub(super) fn posting_read_chunk_ranges(
-        &self,
-        max_tokens: usize,
-        max_list_children: u64,
-        with_position: bool,
-    ) -> Result<Vec<(usize, usize)>> {
-        let pinned_v2 = self.loaded_v2_metadata();
-        self.posting_read_chunk_ranges_with_byte_target_and_metadata(
-            max_tokens,
-            max_list_children,
-            with_position,
-            None,
-            pinned_v2.as_deref(),
-        )
-    }
-
     pub(super) fn posting_read_chunk_ranges_with_byte_target_and_metadata(
         &self,
         max_tokens: usize,

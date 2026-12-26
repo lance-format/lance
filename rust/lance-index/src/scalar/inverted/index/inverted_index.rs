@@ -404,21 +404,6 @@ impl InvertedIndex {
         &self.payload_cache
     }
 
-    #[cfg(test)]
-    pub(in crate::scalar::inverted) fn physical_handle_weak(
-        &self,
-    ) -> Option<Weak<PhysicalInvertedIndex>> {
-        self.physical_handle
-            .as_ref()
-            .map(Arc::downgrade)
-            .or_else(|| self.snapshot.as_ref().map(|snap| snap.physical.clone()))
-    }
-
-    #[cfg(test)]
-    pub(in crate::scalar::inverted) fn is_mapping_snapshot(&self) -> bool {
-        self.snapshot.is_some()
-    }
-
     /// Reject a segment whose `docs.lance` names its identity column for one
     /// domain while the manifest declares the other.
     ///
