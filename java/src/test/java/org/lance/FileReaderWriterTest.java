@@ -47,6 +47,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -118,13 +119,21 @@ public class FileReaderWriterTest {
       assertFalse(batches.loadNextBatch());
     }
 
-    reader.close();
+    try (ArrowReader outlivesReader = reader.readAll(null, null, 100)) {
+      reader.close();
+      assertTrue(outlivesReader.loadNextBatch());
+      assertEquals(100, outlivesReader.getVectorSchemaRoot().getRowCount());
+      assertFalse(outlivesReader.loadNextBatch());
+    }
     try {
       reader.numRows();
       fail("Expected LanceException to be thrown");
     } catch (IOException e) {
       assertEquals("FileReader has already been closed", e.getMessage());
     }
+    assertEquals(
+        "FileReader has already been closed",
+        assertThrows(IOException.class, () -> reader.readAll(null, null, 100)).getMessage());
 
     // Ok to call schema after close
     assertEquals(expectedSchema, reader.schema());
@@ -249,6 +258,7 @@ public class FileReaderWriterTest {
     } catch (IllegalArgumentException e) {
       assertTrue(e.getMessage().contains("no data provided"));
     }
+    writer.close();
   }
 
   @Test
@@ -427,5 +437,39 @@ public class FileReaderWriterTest {
       }
     }
     allocator.close();
+  }
+
+  @Test
+  void testWriterAfterCloseAndConcurrentClose(@TempDir Path tempDir) throws Exception {
+    String readPath = tempDir.resolve("race_read.lance").toString();
+    String writePath = tempDir.resolve("race_write.lance").toString();
+    createSimpleFile(readPath);
+    try (BufferAllocator allocator = new RootAllocator();
+        VectorSchemaRoot batch = createBatch(allocator)) {
+      LanceFileWriter closed = LanceFileWriter.open(writePath, allocator, null);
+      closed.write(batch);
+      closed.close();
+      closed.close();
+      assertThrows(IOException.class, () -> closed.write(batch));
+      assertThrows(IOException.class, () -> closed.write(null));
+      assertEquals(
+          "FileWriter has already been closed",
+          assertThrows(IOException.class, () -> closed.addSchemaMetadata(Map.of("k", "v")))
+              .getMessage());
+      DatasetTest.raceClose(
+          () -> LanceFileReader.open(readPath, allocator),
+          r -> assertEquals(100, r.numRows()),
+          IOException.class,
+          "FileReader has already been closed");
+      DatasetTest.raceClose(
+          () -> {
+            LanceFileWriter w = LanceFileWriter.open(writePath, allocator, null);
+            w.write(batch);
+            return w;
+          },
+          w -> w.addSchemaMetadata(Map.of("k", "v")),
+          IOException.class,
+          "FileWriter has already been closed");
+    }
   }
 }
