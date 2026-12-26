@@ -1493,21 +1493,30 @@ impl InvertedIndexBuilder {
             self.params.block_size,
         );
 
+        let resident_tokens_bytes: usize = existing_tokens
+            .values()
+            .map(|tokens| tokens.deep_size_of())
+            .sum();
+        let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_tokens_bytes);
+        let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
         let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
             1
         } else {
             get_num_compute_intensive_cpus()
                 .min(self.partitions.len())
+                .min(max_by_budget)
                 .max(1)
         };
-        let resident_tokens_bytes: usize = existing_tokens
-            .values()
-            .map(|tokens| tokens.deep_size_of())
-            .sum();
         let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
-        let available_budget_bytes = raw_budget_bytes
-            .saturating_sub(resident_tokens_bytes.saturating_add(pre_open_overhead_bytes));
+        let parallel_available_budget_bytes =
+            budget_after_tokens.saturating_sub(pre_open_overhead_bytes);
+        let exclusive_available_budget_bytes = budget_after_tokens.saturating_sub(64 * 1024);
         let initial_exclusive = max_concurrency <= 1 || !can_copy;
+        let available_budget_bytes = if initial_exclusive {
+            exclusive_available_budget_bytes
+        } else {
+            parallel_available_budget_bytes
+        };
         let oversized_headroom_bytes = if self.partitions.len() > 1
             && !initial_exclusive
             && available_budget_bytes >= (4 << 20)
@@ -1552,6 +1561,11 @@ impl InvertedIndexBuilder {
         }
 
         let run_partition = |part_id: u64, exclusive_mode: bool| {
+            let available_budget_bytes = if exclusive_mode {
+                exclusive_available_budget_bytes
+            } else {
+                parallel_available_budget_bytes
+            };
             let src_store = src_store.clone();
             let budget_semaphore = budget_semaphore.clone();
             let oversized_gate = oversized_gate.clone();
@@ -2284,6 +2298,15 @@ impl InvertedIndexBuilder {
                         }
                     }
                     drop(posting_reader_raw);
+                    // Release retained empty-vector capacity before opening writers
+                    // so all-deleted partitions do not hold pre-truncation buffers
+                    // alongside `BufWriter` / encoder allocations.
+                    docs.shrink_to_fit();
+                    let mut removed = removed;
+                    if covered.is_empty() {
+                        removed.clear();
+                        removed.shrink_to_fit();
+                    }
                     let empty_posting_batch = RecordBatch::new_empty(target_posting_schema.clone());
                     let empty_token_batch = TokenSet::empty_batch(token_set_format)?;
                     let carried = (!covered.is_empty()).then(|| RemappedColumns {
@@ -2306,19 +2329,36 @@ impl InvertedIndexBuilder {
                         w.write_record_batch(empty_token_batch).await?;
                         w.finish().await
                     };
-                    let (posting_file, token_file, doc_file) = tokio::try_join!(
-                        write_empty_posting,
-                        write_empty_token,
-                        InnerBuilder::write_docs_inner(
-                            part_id,
-                            docs.identity_column(),
-                            write_store,
-                            &docs,
-                            &doc_src,
-                            carried,
-                            None,
-                        ),
-                    )?;
+                    let (posting_file, token_file, doc_file) =
+                        if serialize_token_and_doc_writes || strict_memory_limit {
+                            let posting_file = write_empty_posting.await?;
+                            let token_file = write_empty_token.await?;
+                            let doc_file = InnerBuilder::write_docs_inner(
+                                part_id,
+                                docs.identity_column(),
+                                write_store,
+                                &docs,
+                                &doc_src,
+                                carried,
+                                None,
+                            )
+                            .await?;
+                            (posting_file, token_file, doc_file)
+                        } else {
+                            tokio::try_join!(
+                                write_empty_posting,
+                                write_empty_token,
+                                InnerBuilder::write_docs_inner(
+                                    part_id,
+                                    docs.identity_column(),
+                                    write_store,
+                                    &docs,
+                                    &doc_src,
+                                    carried,
+                                    None,
+                                ),
+                            )?
+                        };
                     return Result::Ok(PartitionRemapResult::Done(vec![
                         posting_file,
                         token_file,

@@ -475,6 +475,15 @@ impl DocSet {
         self.inv.shrink_to_fit();
     }
 
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.row_ids.shrink_to_fit();
+        self.num_tokens.shrink_to_fit();
+        for col in &mut self.doc_indices {
+            col.shrink_to_fit();
+        }
+        self.inv.shrink_to_fit();
+    }
+
     pub(crate) fn batch_schema(&self, identity_column: &str) -> Arc<arrow_schema::Schema> {
         let mut fields = vec![
             arrow_schema::Field::new(identity_column, DataType::UInt64, false),
