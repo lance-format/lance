@@ -19,6 +19,8 @@ pub mod buffer_pool;
 pub(crate) mod direct;
 pub mod ffi;
 pub mod local;
+#[doc(hidden)]
+pub mod local_cleanup;
 pub mod object_reader;
 pub mod object_writer;
 pub mod read_budget;

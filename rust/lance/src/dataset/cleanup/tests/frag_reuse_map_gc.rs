@@ -26,7 +26,7 @@ impl MockDatasetFixture {
                 .await
                 .unwrap();
         let mut ids = std::collections::HashSet::new();
-        let mut stream = os.read_dir_all(&path.clone().join("_fri"), None);
+        let mut stream = os.list(Some(&path.clone().join("_fri")));
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {
@@ -796,7 +796,7 @@ async fn merge_commits_live_coverage_on_tagged_tables() {
     let derived = derived_coverage(&dataset, "i_idx").await;
     assert_eq!(
         derived,
-        dataset.table_state.fragment_bitmap.as_ref().clone(),
+        dataset.fragment_bitmap().as_ref().clone(),
         "the merged segment must answer for every live fragment"
     );
     assert_index_used(&dataset).await;
@@ -909,7 +909,7 @@ async fn partial_merge_keeps_unselected_sibling_coverage_on_tagged_tables() {
     }
     assert_eq!(
         derived_coverage(&dataset, "i_idx").await,
-        dataset.table_state.fragment_bitmap.as_ref().clone()
+        dataset.fragment_bitmap().as_ref().clone()
     );
     assert_index_used(&dataset).await;
     assert_eq!(dataset.count_rows(None).await.unwrap(), all_rows);

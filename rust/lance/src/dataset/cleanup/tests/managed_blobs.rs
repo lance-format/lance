@@ -2126,7 +2126,7 @@ async fn cascade_payload_error_preserves_all_descriptors_and_manifests(
         protected.push(descriptor);
         protected.extend(
             store
-                .read_dir_all(&dataset.versions_dir(), None)
+                .list(Some(&dataset.versions_dir()))
                 .map_ok(|o| o.location)
                 .try_collect::<Vec<_>>()
                 .await?,

@@ -23,15 +23,23 @@ import org.lance.index.scalar.ZoneStats;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BitVector;
+import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.DecimalVector;
+import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeStampMicroTZVector;
 import org.apache.arrow.vector.UInt8Vector;
+import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.Text;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -39,8 +47,10 @@ import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -480,6 +490,95 @@ public class ZonemapStatsTest {
             dataset.getZonemapStats("u").isEmpty(),
             "A UInt64 bound above Long.MAX_VALUE must empty the whole column");
       }
+    }
+  }
+
+  @Test
+  public void testGetZonemapStatsBoundTypes(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("bound_types").toString();
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("s", new ArrowType.Utf8()),
+                Field.nullable("b", new ArrowType.Bool()),
+                Field.nullable("d", new ArrowType.Date(DateUnit.DAY)),
+                Field.nullable("ts", new ArrowType.Timestamp(TimeUnit.MICROSECOND, "UTC")),
+                Field.nullable("f", new ArrowType.FloatingPoint(FloatingPointPrecision.SINGLE))),
+            null);
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, schema, new WriteParams.Builder().build()).close();
+      List<FragmentMetadata> metas;
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+        root.allocateNew();
+        // Rows 0 and 1 hold values and make the first zone; rows 2 and 3 are null.
+        VarCharVector s = (VarCharVector) root.getVector("s");
+        s.setSafe(0, new Text("\u00e9\u4e2d"));
+        s.setSafe(1, new Text("b"));
+        BitVector b = (BitVector) root.getVector("b");
+        b.setSafe(0, 1);
+        b.setSafe(1, 0);
+        DateDayVector d = (DateDayVector) root.getVector("d");
+        d.setSafe(0, 19000);
+        d.setSafe(1, -1);
+        TimeStampMicroTZVector ts = (TimeStampMicroTZVector) root.getVector("ts");
+        ts.setSafe(0, 1_700_000_000_000_001L);
+        ts.setSafe(1, -5L);
+        Float4Vector f = (Float4Vector) root.getVector("f");
+        f.setSafe(0, 1.5f);
+        f.setSafe(1, -0.25f);
+        root.setRowCount(4);
+        metas = Fragment.create(path, allocator, root, new WriteParams.Builder().build());
+      }
+      Dataset.commit(allocator, path, new FragmentOperation.Append(metas), Optional.of(1L)).close();
+
+      Map<String, Comparable<?>[]> expected = new HashMap<>();
+      expected.put("s", new Comparable<?>[] {"b", "\u00e9\u4e2d"});
+      expected.put("b", new Comparable<?>[] {false, true});
+      expected.put("d", new Comparable<?>[] {-1L, 19000L});
+      expected.put("ts", new Comparable<?>[] {-5L, 1_700_000_000_000_001L});
+      expected.put("f", new Comparable<?>[] {-0.25, 1.5});
+      try (Dataset dataset = Dataset.open(path, allocator)) {
+        ScalarIndexParams params = ScalarIndexParams.create("zonemap", "{\"rows_per_zone\": 2}");
+        IndexParams indexParams = IndexParams.builder().setScalarIndexParams(params).build();
+        for (String column : expected.keySet()) {
+          dataset.createIndex(
+              Collections.singletonList(column),
+              IndexType.ZONEMAP,
+              Optional.of(column + "_zm"),
+              indexParams,
+              true);
+          List<ZoneStats> stats = dataset.getZonemapStats(column);
+          assertEquals(2, stats.size(), column);
+          assertEquals(expected.get(column)[0], stats.get(0).getMin(), column);
+          assertEquals(expected.get(column)[1], stats.get(0).getMax(), column);
+          assertEquals(0, stats.get(0).getNullCount(), column);
+          assertNull(stats.get(1).getMin(), column);
+          assertNull(stats.get(1).getMax(), column);
+          assertEquals(2, stats.get(1).getNullCount(), column);
+          assertEquals(2, stats.get(1).getZoneStart(), column);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testGetZonemapStatsIgnoresAllocatorLimit(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("allocator_limit").toString();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Dataset.create(allocator, path, intSchema(), new WriteParams.Builder().build()).close();
+      try (Dataset dataset = writeIntFragment(allocator, path, 1, 0, 50)) {
+        ScalarIndexParams params = ScalarIndexParams.create("zonemap", "{}");
+        dataset.createIndex(
+            Collections.singletonList("value"),
+            IndexType.ZONEMAP,
+            Optional.of("value_zm"),
+            IndexParams.builder().setScalarIndexParams(params).build(),
+            true);
+      }
+    }
+    try (BufferAllocator limited = new RootAllocator(64);
+        Dataset dataset = Dataset.open(path, limited)) {
+      assertEquals(1, dataset.getZonemapStats("value").size());
     }
   }
 

@@ -14,7 +14,7 @@ fn tos_bucket() -> String {
 
 async fn delete_prefix(store: &Storage, prefix: &Path) {
     let locations = store
-        .list_objects(Some(prefix))
+        .list(Some(prefix))
         .map_ok(|meta| meta.location)
         .try_collect::<Vec<_>>()
         .await
@@ -54,10 +54,7 @@ async fn test_tos_write_read_list_delete() {
             return Err("downloaded TOS object content did not match".into());
         }
 
-        let listed = store
-            .list_objects(Some(&base_path))
-            .try_collect::<Vec<_>>()
-            .await?;
+        let listed = store.list(Some(&base_path)).try_collect::<Vec<_>>().await?;
         if !listed.iter().any(|meta| meta.location == path) {
             return Err("uploaded TOS object was not returned by list".into());
         }

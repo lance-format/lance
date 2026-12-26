@@ -2176,7 +2176,7 @@ impl WalTailer {
     ) -> Result<BoundaryEpochAnchor> {
         let mut at_or_below = Vec::new();
         let mut has_higher_excluding_fence = false;
-        let mut stream = self.storage.list_objects(Some(&self.wal_dir));
+        let mut stream = self.storage.list(Some(&self.wal_dir));
         while let Some(item) = stream.next().await {
             let meta = item.map_err(|e| {
                 Error::io(format!(
@@ -2655,7 +2655,7 @@ async fn scan_first_gap_from(
     start_position: u64,
 ) -> Result<(u64, std::collections::HashSet<u64>)> {
     let mut existing = std::collections::HashSet::new();
-    let mut stream = storage.list_objects(Some(wal_dir));
+    let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
             Error::io(format!(
@@ -2681,7 +2681,7 @@ async fn scan_first_gap_from(
 
 async fn scan_next_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -> Result<u64> {
     let mut max_position = None::<u64>;
-    let mut stream = storage.list_objects(Some(wal_dir));
+    let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
             Error::io(format!(
@@ -2705,7 +2705,7 @@ async fn scan_next_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -
 
 async fn scan_first_position(storage: &Storage, wal_dir: &Path, shard_id: Uuid) -> Result<u64> {
     let mut min_position = None::<u64>;
-    let mut stream = storage.list_objects(Some(wal_dir));
+    let mut stream = storage.list(Some(wal_dir));
     while let Some(item) = stream.next().await {
         let meta = item.map_err(|e| {
             Error::io(format!(

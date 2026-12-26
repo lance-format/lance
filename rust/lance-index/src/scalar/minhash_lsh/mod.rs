@@ -873,6 +873,7 @@ impl BasicTrainer for MinHashLshIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn crate::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("MinHash LSH trainer")?;
         let request = (request as Box<dyn Any>)
             .downcast::<MinHashLshTrainingRequest>()
             .map_err(|_| {
@@ -904,6 +905,10 @@ impl ScalarIndexPlugin for MinHashLshIndexPlugin {
 
     fn name(&self) -> &str {
         "MinHashLsh"
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {

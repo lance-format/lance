@@ -22,7 +22,7 @@ use crate::{Error, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, LargeListArray, ListArray, RecordBatch, StructArray,
-    new_null_array,
+    new_empty_array, new_null_array,
 };
 use arrow_buffer::NullBuffer;
 use arrow_cast::CastOptions;
@@ -31,13 +31,13 @@ use arrow_select::nullif::nullif;
 use datafusion::common::DFSchema;
 use datafusion::common::nested_struct::cast_column;
 use datafusion::error::{DataFusionError, Result as DFResult};
-use datafusion::logical_expr::ExprSchemable;
+use datafusion::logical_expr::{ColumnarValue, ExprSchemable};
 use datafusion::physical_plan::PhysicalExpr;
 use datafusion::prelude::Expr;
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::json::{
-    JsonArray, convert_json_columns, has_arrow_json_fields, has_json_fields, is_arrow_json_field,
-    is_json_field, lance_json_to_arrow_json,
+    JsonArray, convert_json_columns, convert_lance_json_to_arrow, has_arrow_json_fields,
+    has_json_fields, is_arrow_json_field, is_json_field, lance_json_to_arrow_json, try_decode_json,
 };
 use lance_arrow::{ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, FieldExt};
 use lance_core::datatypes::{BLOB_V2_LOGICAL_FIELDS, BLOB_V2_LOGICAL_TYPE, BlobHandling};
@@ -196,6 +196,9 @@ impl UpdateBuilder {
     /// and `size`, in any order. `uri` is a string that must fall under a
     /// registered external base; `position` and `size` are integers selecting
     /// a byte range of that object. Any other struct is refused.
+    ///
+    /// A JSON column takes null, JSON text, or bytes that hold JSONB or JSON text.
+    /// The update fails on any other value. Cast a number to a string to store it.
     ///
     /// ```
     /// # use lance::{Dataset, Result};
@@ -653,6 +656,7 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
         .context(InvalidInputSnafu {})?;
 
     let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let declared = Field::from(field);
     let src_type = expr
         .get_type(&df_schema)
         .map_err(box_error)
@@ -660,12 +664,24 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
     // Cast expression to the column's data type if necessary. Blob v2 fields
     // take bytes or an external reference struct, which `apply_updates` lays
     // out in the logical layout.
-    let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
-        .data_type()
-        .clone();
+    let assigned = assignment_field(&declared, Some(&src_type), &field.name)?;
+    let dest_type = assigned.data_type().clone();
+    if has_json_fields(&assigned) {
+        // A `CASE` has the type of its first branch until optimization coerces all
+        // branches to one type, which is the type that is cast. Use it only for this
+        // check: coercion drops the markers of JSON fields.
+        let coerced_type = planner
+            .optimize_expr(expr.clone())
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})?
+            .get_type(&df_schema)
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})?;
+        check_json_source(&assigned, &coerced_type, &field.name)?;
+    }
     // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
     // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
-    let is_json_string = is_json_field(&Field::from(field))
+    let is_json_string = is_json_field(&declared)
         && matches!(
             &src_type,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -793,6 +809,36 @@ fn restore_assignment_values(
         }
     }
     restore_assignment_type(values, declared.data_type(), column)
+}
+
+/// Fail for a value of `declared` that holds JSON a read could not decode. An
+/// expression does not say what its bytes hold, and one such value fails every
+/// read that includes its row.
+fn check_json_values(values: &ArrayRef, declared: &Field, column: &str) -> DFResult<()> {
+    if !has_json_fields(declared) || values.data_type() != declared.data_type() {
+        return Ok(());
+    }
+    let checked = if is_json_field(declared) {
+        values
+            .as_binary::<i64>()
+            .iter()
+            .flatten()
+            .try_for_each(|value| try_decode_json(value).map(|_| ()))
+    } else {
+        // The caller rejects nulls that the column does not allow.
+        let field = declared.clone().with_nullable(true);
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new(vec![field])),
+            vec![values.clone()],
+        )
+        .and_then(|batch| convert_lance_json_to_arrow(&batch))
+        .map(|_| ())
+    };
+    checked.map_err(|error| {
+        DataFusionError::External(Box::new(Error::invalid_input(format!(
+            "Cannot update JSON in column '{column}' with a value that is not JSON: {error}"
+        ))))
+    })
 }
 
 impl UpdateJob {
@@ -1437,11 +1483,17 @@ impl UpdateJob {
                             )
                         })?;
                         Arc::new(json_array.into_inner())
-                    } else if let Some(declared) = blob_columns.get(column) {
-                        map_blob_values(&new_values, declared, None, column)?
-                    } else if let Some(field) = output_field {
-                        restore_assignment_values(new_values, field, column)?
                     } else {
+                        let new_values = if let Some(declared) = blob_columns.get(column) {
+                            map_blob_values(&new_values, declared, None, column)?
+                        } else if let Some(field) = output_field {
+                            restore_assignment_values(new_values, field, column)?
+                        } else {
+                            new_values
+                        };
+                        if let Some(field) = output_field {
+                            check_json_values(&new_values, field, column)?;
+                        }
                         new_values
                     }
                 }
@@ -1669,6 +1721,69 @@ fn assignment_field(field: &Field, source: Option<&DataType>, column: &str) -> R
     Ok(field.clone().with_data_type(data_type))
 }
 
+/// Refuse a source type whose cast to `assigned` would store the raw bytes of a
+/// number in a JSON field. Arrow casts integers to `LargeBinary` but not to
+/// `BinaryView`, which takes the same text and bytes.
+fn check_json_source(assigned: &Field, source: &DataType, column: &str) -> Result<()> {
+    fn with_json_views(field: &Field) -> Field {
+        if is_json_field(field) {
+            return field.clone().with_data_type(DataType::BinaryView);
+        }
+        let child = |child: &FieldRef| Arc::new(with_json_views(child));
+        let data_type = match field.data_type() {
+            DataType::Struct(children) => DataType::Struct(children.iter().map(child).collect()),
+            DataType::List(item) => DataType::List(child(item)),
+            DataType::LargeList(item) => DataType::LargeList(child(item)),
+            DataType::FixedSizeList(item, size) => DataType::FixedSizeList(child(item), *size),
+            DataType::Map(entries, sorted) => DataType::Map(child(entries), *sorted),
+            _ => return field.clone(),
+        };
+        field.clone().with_data_type(data_type)
+    }
+    if !can_build_array(source) {
+        return Ok(());
+    }
+    // Run the cast of the update on no rows. `can_cast_types` is not enough: it can
+    // match the fields of a struct by position where the cast matches them by name.
+    let no_rows = ColumnarValue::Array(new_empty_array(source));
+    let casts_to = |field: &Field| {
+        let data_type = relax_nested_nullability(field.data_type());
+        no_rows.cast_to(&data_type, None).is_ok()
+    };
+    if casts_to(assigned) && !casts_to(&with_json_views(assigned)) {
+        return Err(Error::invalid_input(format!(
+            "Cannot assign {source} to column '{column}': JSON must be text, or bytes that \
+             hold JSON. Cast a number to a string first"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `new_empty_array` takes this type. It panics on types that no array can
+/// have but SQL can name, such as `Dictionary(Utf8, Int64)`. Their casts fail later.
+fn can_build_array(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(keys, values) => {
+            keys.is_dictionary_key_type() && can_build_array(values)
+        }
+        DataType::RunEndEncoded(run_ends, values) => {
+            run_ends.data_type().is_run_ends_type() && can_build_array(values.data_type())
+        }
+        DataType::Map(entries, _) => {
+            matches!(entries.data_type(), DataType::Struct(fields) if fields.len() == 2)
+                && can_build_array(entries.data_type())
+        }
+        DataType::Struct(fields) => fields.iter().all(|f| can_build_array(f.data_type())),
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _) => can_build_array(item.data_type()),
+        DataType::Union(..) => false,
+        _ => true,
+    }
+}
+
 /// Refuse a struct assigned to the blob v2 field `blob` of `column` unless it
 /// is an external reference.
 fn check_external_blob_reference(reference: &Fields, blob: &Field, column: &str) -> Result<()> {
@@ -1872,14 +1987,17 @@ mod tests {
     use arrow_array::record_batch;
     use arrow_array::types::{Float32Type, Int32Type};
     use arrow_array::{
-        Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatchIterator, StringArray,
-        StructArray, TimestampMicrosecondArray, UInt32Array, UInt64Array,
+        Decimal128Array, FixedSizeListArray, Float64Array, Int32Array, Int64Array, MapArray,
+        RecordBatchIterator, StringArray, StructArray, TimestampMicrosecondArray, UInt32Array,
+        UInt64Array,
     };
+    use arrow_buffer::OffsetBuffer;
+    use arrow_cast::display::array_value_to_string;
     use arrow_schema::{Field, Schema as ArrowSchema};
     use arrow_select::concat::concat_batches;
     use futures::{TryStreamExt, future::try_join_all};
     use lance_arrow::ARROW_EXT_NAME_KEY;
-    use lance_arrow::json::{ARROW_JSON_EXT_NAME, is_arrow_json_field};
+    use lance_arrow::json::{ARROW_JSON_EXT_NAME, is_arrow_json_field, json_field};
     use lance_core::ROW_ID;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{Dimension, RowCount};
@@ -2545,6 +2663,238 @@ mod tests {
             .unwrap();
         assert_eq!(filtered_batch.num_rows(), 1);
         assert_eq!(filtered_batch["id"].as_primitive::<Int64Type>().value(0), 2);
+    }
+
+    #[test]
+    fn test_check_json_source_skips_types_without_arrays() {
+        let source = "Dictionary(Utf8, Int64)".parse().unwrap();
+        check_json_source(&json_field("j", true), &source, "j").unwrap();
+    }
+
+    /// `expected` is the stored value of the first row, or part of the error.
+    #[rstest]
+    #[case::text_bytes("j", "X'7b226b223a20317d'", Ok(r#"{"k": 1}"#))]
+    #[case::jsonb("j", "j2", Ok(r#"{"n":1}"#))]
+    #[case::empty("j", "X''", Ok("null"))]
+    #[case::null("j", "NULL", Ok(""))]
+    #[case::null_bytes("j", "CAST(NULL AS BINARY)", Ok(""))]
+    #[case::number_as_text("j", "CAST(id AS STRING)", Ok("1"))]
+    #[case::dictionary("j", "arrow_cast('5', 'Dictionary(Int32, Utf8)')", Ok("5"))]
+    #[case::mixed_case("j", "CASE WHEN id = 1 THEN 5 ELSE '6' END", Ok("5"))]
+    #[case::list("l", "array_append(l, j2)", Ok(r#"[1, {"n":1}]"#))]
+    // The type of the first branch differs from the type of both.
+    #[case::list_or_stored("l", "CASE WHEN id > 0 THEN ['5'] ELSE l END", Ok("[5]"))]
+    #[case::list_number_as_text("l", "CASE WHEN id = 2 THEN [NULL] ELSE [5] END", Ok("[5]"))]
+    #[case::map("m", "map(['a'], [j2])", Ok(r#"{a: {"n":1}}"#))]
+    #[case::map_text("m", "map(['a'], ['5'])", Ok("{a: 5}"))]
+    #[case::map_of_lists("ml", "map(['a'], [named_struct('j', '5')])", Ok("{a: [{j: 5}]}"))]
+    #[case::map_reordered_struct_text(
+        "ms",
+        "map(['a'], [named_struct('n', '1', 'j', '32')])",
+        Ok("{a: {j: 32, n: 1}}")
+    )]
+    #[case::map_partial_positional_struct(
+        "ms",
+        "map(['a'], [named_struct('x', '1', 'j', 32)])",
+        Ok("{a: {j: 1, n: 32}}")
+    )]
+    #[case::list_partial_positional_struct(
+        "f",
+        "make_array(named_struct('x', '1', 'j', 32))",
+        Ok("[{j: 1, n: 32}]")
+    )]
+    #[case::bad_bytes("j", "X'6e6f74'", Err("is not JSON"))]
+    #[case::bad_bytes_in_one_row(
+        "j",
+        "CASE WHEN id = 2 THEN X'6e6f74' ELSE j END",
+        Err("is not JSON")
+    )]
+    #[case::bad_list(
+        "l",
+        "array_append(l, arrow_cast('not', 'LargeBinary'))",
+        Err("is not JSON")
+    )]
+    #[case::bad_map("m", "map(['a'], [X'6e6f74'])", Err("is not JSON"))]
+    #[case::bad_map_text("m", "map(['a'], ['not'])", Err("is not JSON"))]
+    #[case::bad_map_beside_blob(
+        "b",
+        "named_struct('blob', X'00', 'm', map(['a'], ['not']))",
+        Err("is not JSON")
+    )]
+    // The bytes of the integer 32 read as JSON null.
+    #[case::integer("j", "32", Err("Cast a number to a string first"))]
+    #[case::integer_column("j", "id", Err("Cast a number to a string first"))]
+    #[case::integer_in_one_row(
+        "j",
+        "CASE WHEN id = 1 THEN 5 END",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_map_of_lists(
+        "ml",
+        "map(['a'], [named_struct('j', 32)])",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_map_in_partial_struct(
+        "b",
+        "named_struct('m', map(['a'], [32]))",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_map("m", "map(['a'], [32])", Err("Cast a number to a string first"))]
+    #[case::integer_map_after_null(
+        "m",
+        "CASE WHEN id = 1 THEN map(['a'], [NULL]) ELSE map(['a'], [32]) END",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_map(
+        "ms",
+        "map(['a'], [named_struct('n', '1', 'j', 32)])",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_fixed_size_list(
+        "f",
+        "named_struct('n', '1', 'j', 32)",
+        Err("Cast a number to a string first")
+    )]
+    #[case::integer_reordered_struct_in_dictionary(
+        "f",
+        r#"arrow_cast(named_struct('n', '1', 'j', 32), 'Dictionary(Int32, Struct("n": Utf8, "j": Int64))')"#,
+        Err("Cast a number to a string first")
+    )]
+    #[tokio::test]
+    async fn test_update_json_values(
+        #[case] column: &str,
+        #[case] value: &str,
+        #[case] expected: std::result::Result<&str, &str>,
+    ) {
+        let jsonb = |values: [&str; 2]| -> ArrayRef {
+            let values = JsonArray::try_from_iter(values.map(Some)).unwrap();
+            Arc::new(values.into_inner())
+        };
+        let list = ListArray::new(
+            Arc::new(json_field("item", true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            jsonb(["1", "2"]),
+            None,
+        );
+        let map = |value: Field, values: ArrayRef| {
+            let entries = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("key", DataType::Utf8, false)),
+                    Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef,
+                ),
+                (Arc::new(value), values),
+            ]);
+            MapArray::new(
+                Arc::new(Field::new("entries", entries.data_type().clone(), false)),
+                OffsetBuffer::from_lengths([1, 1]),
+                entries,
+                None,
+                false,
+            )
+        };
+        let structs = StructArray::from(vec![(Arc::new(json_field("j", true)), jsonb(["1", "2"]))]);
+        let structs = ListArray::new(
+            Arc::new(Field::new("item", structs.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 1]),
+            Arc::new(structs),
+            None,
+        );
+        let map_of_lists = map(
+            Field::new("value", structs.data_type().clone(), true),
+            Arc::new(structs),
+        );
+        let named_structs: ArrayRef = Arc::new(StructArray::from(vec![
+            (Arc::new(json_field("j", true)), jsonb(["1", "2"])),
+            (
+                Arc::new(Field::new("n", DataType::Utf8, true)),
+                Arc::new(StringArray::from(vec!["x", "y"])) as ArrayRef,
+            ),
+        ]));
+        let map_of_structs = map(
+            Field::new("value", named_structs.data_type().clone(), true),
+            named_structs.clone(),
+        );
+        let fixed_size_list = FixedSizeListArray::new(
+            Arc::new(Field::new("item", named_structs.data_type().clone(), true)),
+            1,
+            named_structs,
+            None,
+        );
+        let map = map(json_field("value", true), jsonb(["1", "2"]));
+        let mut blobs = crate::BlobArrayBuilder::new(2);
+        blobs.push_bytes(b"zero").unwrap();
+        blobs.push_bytes(b"one").unwrap();
+        let blob_and_map = StructArray::from(vec![
+            (
+                Arc::new(crate::blob_field("blob", true)),
+                blobs.finish().unwrap(),
+            ),
+            (
+                Arc::new(Field::new("m", map.data_type().clone(), true)),
+                Arc::new(map.clone()) as ArrayRef,
+            ),
+        ]);
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            json_field("j", true),
+            json_field("j2", true),
+            Field::new("l", list.data_type().clone(), true),
+            Field::new("m", map.data_type().clone(), true),
+            Field::new("ms", map_of_structs.data_type().clone(), true),
+            Field::new("ml", map_of_lists.data_type().clone(), true),
+            Field::new("f", fixed_size_list.data_type().clone(), true),
+            Field::new("b", blob_and_map.data_type().clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                jsonb(["1", "2"]),
+                jsonb([r#"{"n":1}"#, r#"{"n":2}"#]),
+                Arc::new(list),
+                Arc::new(map),
+                Arc::new(map_of_structs),
+                Arc::new(map_of_lists),
+                Arc::new(fixed_size_list),
+                Arc::new(blob_and_map),
+            ],
+        )
+        .unwrap();
+        let test_dir = TempStrDir::default();
+        let params = WriteParams {
+            // Map columns need it.
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let batches = RecordBatchIterator::new([Ok(batch)], schema);
+        let dataset = Dataset::write(batches, &test_dir, Some(params))
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let result = async {
+            UpdateBuilder::new(Arc::new(dataset))
+                .set(column, value)?
+                .build()?
+                .execute()
+                .await
+        }
+        .await;
+
+        match expected {
+            Ok(expected) => {
+                let stored = result.unwrap().new_dataset.scan().try_into_batch().await;
+                let stored = array_value_to_string(&stored.unwrap()[column], 0).unwrap();
+                assert_eq!(stored, expected);
+            }
+            Err(expected) => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+                assert!(error.to_string().contains(expected), "{error}");
+                let latest = Dataset::open(&test_dir).await.unwrap();
+                assert_eq!(latest.version().version, version);
+            }
+        }
     }
 
     #[rstest]

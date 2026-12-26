@@ -20,6 +20,7 @@ use bytemuck::Pod;
 use lance_bitpacking::BitPackingUninit;
 use lance_core::{Error, Result};
 use num_traits::PrimInt;
+use std::mem::{MaybeUninit, align_of};
 
 use crate::buffer::LanceBuffer;
 use crate::data::{BlockInfo, FixedWidthDataBlock};
@@ -65,7 +66,7 @@ pub struct ShiftedBitpacking {
 impl ShiftedBitpacking {
     /// Validates the widths of a descriptor. The checks run in an order that
     /// cannot overflow, since every field can be an arbitrary `u64` on disk.
-    pub(crate) fn try_new(bits_per_value: u64, packed_bits: u64, shift: u64) -> Result<Self> {
+    pub fn try_new(bits_per_value: u64, packed_bits: u64, shift: u64) -> Result<Self> {
         if !matches!(bits_per_value, 16 | 32 | 64) {
             return Err(Error::invalid_input(format!(
                 "Shifted bitpacking requires a 16, 32, or 64-bit element width, got {bits_per_value}"
@@ -157,14 +158,26 @@ impl ShiftedBitpacking {
     ///
     /// Returns an error if any element has a bit set outside the packed window,
     /// which means the selected parameters do not describe the values.
-    pub(crate) fn pack<T: ShiftedWord>(&self, values: &[T], output: &mut Vec<u8>) -> Result<()> {
-        debug_assert_eq!(size_of::<T>() as u64 * 8, self.bits_per_value);
+    pub fn pack<T: ShiftedWord>(&self, values: &[T], output: &mut Vec<u8>) -> Result<()> {
+        // `pack` is public, so a mismatched word width must be rejected here
+        // rather than left to a debug-only assertion: the descriptor selects a
+        // decoder of `bits_per_value` width, so the wrong `T` would otherwise
+        // silently reorder values in release builds.
+        if size_of::<T>() as u64 * 8 != self.bits_per_value {
+            return Err(Error::invalid_input(format!(
+                "Shifted bitpacking of {}-bit values expected, got {}-bit words",
+                self.bits_per_value,
+                size_of::<T>() * 8,
+            )));
+        }
         let shift = self.shift as usize;
         let packed_bits = self.packed_bits as usize;
         let window = (T::max_value() >> (size_of::<T>() * 8 - packed_bits)) << shift;
         let outside_window = !window;
         let words_per_block = BLOCK_ITEMS * packed_bits / (size_of::<T>() * 8);
         let mut shifted = [T::zero(); BLOCK_ITEMS];
+        // Scratch words used only when the output tail is not `T`-aligned. The aligned
+        // fast path packs straight into `output`, so this is only touched then.
         let mut packed = [T::zero(); BLOCK_ITEMS];
         let (blocks, remainder) = values.as_chunks::<BLOCK_ITEMS>();
         output.reserve(self.packed_bytes(values.len() as u64)? as usize);
@@ -175,17 +188,35 @@ impl ShiftedBitpacking {
                 *window = value >> shift;
             }
             self.check_window(stray_bits)?;
-            // SAFETY: `shifted` holds 1024 values and `packed[..words_per_block]` holds
-            // `1024 * b / W` words, the lengths the kernel requires. `b < W` was validated
-            // when this codec was constructed.
+            let words_bytes = words_per_block * size_of::<T>();
+            // SAFETY: `shifted` holds 1024 values and, on the aligned path, the kernel
+            // writes `words_per_block` words into the reserved tail of `output` before
+            // `set_len` exposes them. `b < W` was validated on construction, so the
+            // output length stays a whole number of `T` words and the tail pointer is
+            // only used when it is `T`-aligned. The fallback packs into the aligned
+            // `packed` scratch and copies it, mirroring the decode-side alignment path.
             unsafe {
-                lance_bitpacking::BitPacking::unchecked_pack(
-                    packed_bits,
-                    &shifted,
-                    &mut packed[..words_per_block],
-                );
+                let out_ptr = output.as_mut_ptr().add(output.len());
+                if out_ptr.align_offset(align_of::<T>()) == 0 {
+                    let words = core::slice::from_raw_parts_mut(
+                        out_ptr.cast::<MaybeUninit<T>>(),
+                        words_per_block,
+                    );
+                    lance_bitpacking::BitPackingUninit::unchecked_pack_uninit(
+                        packed_bits,
+                        &shifted,
+                        words,
+                    );
+                    output.set_len(output.len() + words_bytes);
+                } else {
+                    lance_bitpacking::BitPacking::unchecked_pack(
+                        packed_bits,
+                        &shifted,
+                        &mut packed[..words_per_block],
+                    );
+                    output.extend_from_slice(bytemuck::cast_slice(&packed[..words_per_block]));
+                }
             }
-            output.extend_from_slice(bytemuck::cast_slice(&packed[..words_per_block]));
         }
 
         let mut stray_bits = T::zero();
@@ -648,5 +679,16 @@ mod tests {
             let error = codec.pack(&values, &mut Vec::new()).unwrap_err();
             assert!(matches!(error, Error::Internal { .. }), "{error:?}");
         }
+    }
+
+    #[test]
+    fn pack_rejects_mismatched_word_width() {
+        // A 32-bit descriptor must reject 64-bit words even though the packed
+        // window fits: the descriptor picks a u32 decoder, so u64 input would
+        // silently move values to other lanes in release builds.
+        let codec = ShiftedBitpacking::try_new(32, 1, 1).unwrap();
+        let values = vec![0_u64; 1024];
+        let error = codec.pack(&values, &mut Vec::new()).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     }
 }

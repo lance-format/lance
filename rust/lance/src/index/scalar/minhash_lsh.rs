@@ -1,66 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use datafusion::execution::SendableRecordBatchStream;
-use futures::future::try_join_all;
-use lance_index::progress::noop_progress;
-use lance_index::scalar::lance_format::LanceIndexStore;
-use lance_index::scalar::minhash_lsh::MinHashLshIndex;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter};
-use lance_table::format::IndexMetadata;
-
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_source};
+use super::merge::RowMergePlan;
+use super::segment_merge::{MergeSources, downcast_sources, open_dyn_source};
 use crate::index::frag_reuse::StagedRemappingPlans;
 use crate::{Dataset, Result};
+use futures::future::try_join_all;
+use lance_index::progress::IndexBuildProgress;
+use lance_index::scalar::CreatedIndex;
+use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_index::scalar::minhash_lsh::MinHashLshIndex;
+use std::sync::Arc;
 
-/// Merge one caller-defined group of MinHash LSH segments into a single segment.
-///
-/// Rows of fragments that no longer exist are dropped through per-segment
-/// filters; the merged segment is rebuilt from the stored signatures without
-/// tokenizing the column again.
-pub(in crate::index) async fn merge_segments(
+pub(super) async fn merge_segments(
     dataset: &Dataset,
-    segments: Vec<IndexMetadata>,
+    merge: &MergeSources<'_>,
     staged: Option<&StagedRemappingPlans>,
-) -> Result<IndexMetadata> {
-    let merge = SegmentMerge::new(dataset, "MinHash LSH", &segments)?;
-    // The merged segment is always written in the current (row-address)
-    // format with each source's identifiers copied as-is, so a pre-migration
-    // segment's row ids would be misread as addresses wherever the two differ.
-    merge.reject_legacy_segments_on_stable(dataset, "MinHash LSH")?;
-    // Current segments store addresses. A legacy segment can only reach here
-    // without stable row IDs, where its IDs are also physical addresses.
-    let (fragment_bitmap, filters) = merge.per_segment_filters(dataset, staged, true).await?;
-
-    let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = open_and_merge_segments(
-        dataset,
-        merge.field_path(),
-        merge.segments(),
-        None,
-        &new_store,
-        &filters,
-        staged,
-    )
-    .await?;
-
-    Ok(merge.build_metadata(
-        new_uuid,
-        merge.dataset_version(),
-        fragment_bitmap,
-        super::BuiltScalarIndex::from_created(created_index, &new_store),
-    ))
-}
-
-pub(in crate::index) async fn open_and_merge_segments(
-    dataset: &Dataset,
-    field_path: &str,
-    segments: &[&IndexMetadata],
-    new_data: Option<SendableRecordBatchStream>,
+    plan: &mut RowMergePlan,
     new_store: &LanceIndexStore,
-    filters: &[Option<OldIndexDataFilter>],
-    staged: Option<&StagedRemappingPlans>,
+    progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<CreatedIndex> {
+    let field_path = merge.field_path();
+    let segments = merge.segments();
     let opened = try_join_all(segments.iter().map(|&segment| {
         open_dyn_source(
             dataset,
@@ -70,14 +31,21 @@ pub(in crate::index) async fn open_and_merge_segments(
         )
     }))
     .await?;
+    let new_data = plan
+        .take_training_stream(
+            dataset,
+            field_path,
+            &opened[0].update_criteria().data_criteria,
+        )
+        .await?;
     let source_indices = downcast_sources::<MinHashLshIndex>(&opened, segments, "MinHash LSH")?;
     let sources = source_indices
         .iter()
-        .zip(filters)
+        .zip(&plan.source_filters)
         .map(|(source, filter)| (*source, filter.as_ref()))
         .collect::<Vec<_>>();
 
-    MinHashLshIndex::merge_segments(&sources, new_data, new_store, noop_progress()).await
+    MinHashLshIndex::merge_segments(&sources, new_data, new_store, progress).await
 }
 
 #[cfg(test)]
@@ -342,7 +310,7 @@ mod tests {
     }
 
     async fn create_index_segments(dataset: &mut Dataset, fragments_per_segment: usize) {
-        let fragments: Vec<_> = dataset.table_state.fragment_bitmap.iter().collect();
+        let fragments: Vec<_> = dataset.fragment_bitmap().iter().collect();
         let groups = fragments.chunks(fragments_per_segment);
         let mut staged = Vec::with_capacity(groups.len());
         for group in groups {
@@ -548,7 +516,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             merged.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert!(
             merged
@@ -738,7 +706,7 @@ mod tests {
                 .iter()
                 .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
                 .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
+            **dataset.fragment_bitmap()
         );
         for id in (0..8 + added).filter(|&id| id != 1) {
             assert_eq!(
@@ -905,7 +873,7 @@ mod tests {
                 .iter()
                 .flat_map(|segment| segment.fragment_bitmap.as_ref().unwrap().iter())
                 .collect::<RoaringBitmap>(),
-            *dataset.table_state.fragment_bitmap
+            **dataset.fragment_bitmap()
         );
         for id in 0..append_end {
             let mut scan = dataset.scan();
@@ -992,7 +960,7 @@ mod tests {
         assert!(segments[0].base_id.is_none());
         assert_eq!(
             segments[0].fragment_bitmap.as_ref(),
-            Some(dataset.table_state.fragment_bitmap.as_ref())
+            Some(dataset.fragment_bitmap().as_ref())
         );
         for id in (0..8).filter(|&id| id != 1) {
             assert_eq!(
@@ -1039,7 +1007,7 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(
             segments[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         for id in [0, 3, 5] {
             assert_eq!(search_ids(&dataset, id, 1).await, vec![id]);

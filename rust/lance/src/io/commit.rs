@@ -39,6 +39,11 @@ use lance_table_runtime::commit as runtime;
 mod hooks;
 
 pub(crate) use hooks::LanceCommitHook;
+#[cfg(test)]
+pub(crate) use hooks::{
+    AUTO_CLEANUP_INLINE_BUDGET, AUTO_CLEANUP_TIMEOUT_COOLDOWN, CLEANUP_IN_FLIGHT,
+    CLEANUP_TIMED_OUT_AT,
+};
 pub use lance_table_runtime::namespace_manifest;
 /// Directory, relative to the dataset root, that holds transaction files.
 pub use lance_table_runtime::paths::TRANSACTIONS_DIR;

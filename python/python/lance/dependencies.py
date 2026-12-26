@@ -251,18 +251,56 @@ def model_to_dict(obj: Any, *, use_field_names: bool = False) -> dict[str, Any]:
     return _enum_values(_dump_model(obj, use_field_names=use_field_names))
 
 
+_PLAIN_SCALAR_TYPES = frozenset((int, float, str, bytes, bool, type(None)))
+
+
 def _enum_values(value: Any, preserve_tuples: bool = False) -> Any:
     # Arrow cannot convert Enum members unless they also subclass str or int, and
     # the schema stores an Enum field as the type of its values.
     if isinstance(value, Enum):
-        return value.value
+        return _enum_values(value.value, preserve_tuples)
     if isinstance(value, dict):
-        return {key: _enum_values(item, preserve_tuples) for key, item in value.items()}
-    if preserve_tuples and isinstance(value, tuple):
-        return tuple(_enum_values(item, preserve_tuples) for item in value)
-    if isinstance(value, (list, tuple)) and value:
-        # Skip lists of plain scalars, such as vectors, without walking them.
-        if isinstance(value[0], (int, float, str, bytes)):
+        normalized: dict[Any, Any] = {}
+        key_origins: dict[Any, Any] = {}
+        for key, item in value.items():
+            normalized_key = (
+                key
+                if type(key) in _PLAIN_SCALAR_TYPES
+                else _enum_values(key, preserve_tuples=True)
+            )
+            if normalized_key in normalized:
+                first_key = key_origins[normalized_key]
+                raise ValueError(
+                    f"Conflicting dictionary keys {first_key!r} and {key!r} "
+                    f"both normalize to {normalized_key!r}"
+                )
+            key_origins[normalized_key] = key
+            normalized[normalized_key] = _enum_values(item, preserve_tuples)
+        return normalized
+    if isinstance(value, tuple):
+        if not value or (
+            type(value) is tuple
+            and all(type(item) in _PLAIN_SCALAR_TYPES for item in value)
+        ):
+            return value
+        converted = [_enum_values(item, preserve_tuples) for item in value]
+        if not preserve_tuples and all(
+            isinstance(item, (list, tuple))
+            and len(item) == 2
+            and isinstance(item[0], (str, bytes))
+            for item in converted
+        ):
+            return converted
+        if type(value) is tuple and all(
+            new is old for new, old in zip(converted, value)
+        ):
+            return value
+        return tuple(converted)
+    if isinstance(value, list):
+        if not value or (
+            type(value) is list
+            and all(type(item) in _PLAIN_SCALAR_TYPES for item in value)
+        ):
             return value
         return [_enum_values(item, preserve_tuples) for item in value]
     return value

@@ -25,7 +25,9 @@ use futures::{StreamExt, stream};
 use lance_arrow::RecordBatchExt;
 use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID};
 use lance_datafusion::utils::from_datafusion_stream;
+use lance_file::version::ConcreteFileVersion;
 use lance_select::RowAddrTreeMap;
+use lance_table::feature_flags::managed_blobs_enabled;
 use lance_table::format::{Fragment, RowDatasetVersionSequence, RowIdMeta};
 use lance_table::rowids::version::rechunk_version_sequences;
 use lance_table::rowids::{RowIdSequence, rechunk_sequences, write_row_ids};
@@ -130,9 +132,6 @@ pub struct FullSchemaMergeInsertExec {
     /// The caller's write parameters for the data files this node writes.
     write_params: Arc<WriteParams>,
     update_if_deferred: bool,
-    /// Whether the ON columns match the schema's unenforced primary key.
-    /// If true, inserted_rows_filter will be included in the transaction for conflict detection.
-    is_primary_key: bool,
     /// Optional collector for deferred single-PUT uploads on eligible
     /// committed merge-insert attempts.
     pending_data_uploads: Option<lance_io::object_writer::PendingSinglePutCollector>,
@@ -155,9 +154,6 @@ impl FullSchemaMergeInsertExec {
             Boundedness::Bounded,
         ));
 
-        // Check if ON columns match the schema's unenforced primary key
-        let is_primary_key = params.primary_key_field_ids(dataset.schema()).is_some();
-
         Ok(Self {
             input,
             dataset,
@@ -170,7 +166,6 @@ impl FullSchemaMergeInsertExec {
             source_blob_columns,
             write_params,
             update_if_deferred: false,
-            is_primary_key,
             pending_data_uploads: None,
         })
     }
@@ -199,6 +194,21 @@ impl FullSchemaMergeInsertExec {
     /// completed.
     pub(crate) fn created_blob_payloads(&self) -> &BlobPayloadInventory {
         &self.created_blob_payloads
+    }
+
+    /// Whether a target Blob v2 value the source omits keeps its stored
+    /// reference instead of being read back and uploaded again.
+    ///
+    /// A preserved reference is written as it is stored, so the writer must
+    /// accept it as a Managed reference into the dataset's primary storage:
+    /// the dataset opted into Managed blobs, the files are V2_2+, and no
+    /// registered base receives the new files.
+    fn preserves_managed_blobs(&self) -> lance_core::Result<bool> {
+        Ok(matches!(
+            self.params.write_version(&self.dataset),
+            ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+        ) && !self.params.routes_to_target_bases()
+            && managed_blobs_enabled(self.dataset.schema())?)
     }
 
     /// Creates a filtered stream that captures row addresses for deletion and returns
@@ -837,7 +847,6 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             source_blob_columns: self.source_blob_columns.clone(),
             write_params: self.write_params.clone(),
             update_if_deferred: self.update_if_deferred,
-            is_primary_key: self.is_primary_key,
             pending_data_uploads: self.pending_data_uploads.clone(),
         }))
     }
@@ -890,14 +899,19 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
             .any(|field| field.is_blob_v2());
         let input_stream = if has_blob_v2_columns {
             let input_schema = input_stream.schema();
+            // Only target values arrive as stored descriptors; source values
+            // arrive as bytes or prepared references and pass through.
             let rewrite_plan = Arc::new(
-                crate::dataset::blob::BlobV2BatchRewritePlan::try_new(
-                    self.dataset.schema(),
-                    input_schema.as_ref(),
-                    true,
-                    false,
-                )
-                .map_err(|error| DataFusionError::External(Box::new(error)))?,
+                self.preserves_managed_blobs()
+                    .and_then(|preserve_managed| {
+                        crate::dataset::blob::BlobV2BatchRewritePlan::try_new(
+                            self.dataset.schema(),
+                            input_schema.as_ref(),
+                            true,
+                            preserve_managed,
+                        )
+                    })
+                    .map_err(|error| DataFusionError::External(Box::new(error)))?,
             );
             let output_schema = rewrite_plan.output_schema().clone();
             let dataset = self.dataset.clone();
@@ -928,14 +942,7 @@ impl ExecutionPlan for FullSchemaMergeInsertExec {
         );
         // Inserted keys only reach the transaction when the ON columns are the
         // primary key, so other merges skip collecting them.
-        if self.is_primary_key {
-            // Field IDs for the ON columns from the dataset schema.
-            let field_ids: Vec<i32> = self
-                .params
-                .on
-                .iter()
-                .filter_map(|name| self.dataset.schema().field(name).map(|f| f.id))
-                .collect();
+        if let Some(field_ids) = self.params.primary_key_field_ids(self.dataset.schema()) {
             ledger = ledger.with_inserted_rows_filter(field_ids);
         }
         let ledger: SharedLedger = Arc::new(Mutex::new(ledger));

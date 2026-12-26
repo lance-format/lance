@@ -21,9 +21,9 @@ use crate::object_reader::ConditionalGetSupport;
 use crate::storage::SnapshotGet;
 use crate::storage::hf_throttle::mark_huggingface_rate_limited;
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 use crate::utils::testing::{ProxyBackend, ProxyBackendPolicy};
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 use std::sync::{Arc, Mutex};
 
 /// Adapts OpenDAL listing paths to the spelling used by the request.
@@ -487,7 +487,7 @@ impl OSObjectStore for OpendalStore {
     }
 }
 
-#[cfg(feature = "test-util")]
+#[cfg(any(test, feature = "test-util"))]
 impl super::Storage {
     /// Create a backend config backed by OpenDAL memory with strict path parts.
     #[doc(hidden)]

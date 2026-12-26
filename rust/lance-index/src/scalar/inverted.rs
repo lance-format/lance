@@ -1016,6 +1016,7 @@ impl InvertedIndexPlugin {
         progress: Arc<dyn IndexBuildProgress>,
         index_version: u32,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("FTS training")?;
         params.validate_format_version()?;
         let legacy_version = Self::legacy_index_version(&params);
         if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
@@ -1169,6 +1170,7 @@ impl BasicTrainer for InvertedIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        crate::resources::admission::check_unscoped_index_build("inverted trainer")?;
         let request = (request as Box<dyn std::any::Any>)
             .downcast::<InvertedIndexTrainingRequest>()
             .map_err(|_| {
@@ -1267,6 +1269,10 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
 
     fn name(&self) -> &str {
         "Inverted"
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {
@@ -1418,6 +1424,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
                     index_store,
                     index,
                     snapshot,
+                    cache,
                 )),
             )
             .await;
@@ -1477,7 +1484,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await else {
             return Ok(None);
         };
-        if let Some(index) = entry.index_for_store(&index_store) {
+        if let Some(index) = entry.index_for_store(&index_store, cache) {
             return Ok(Some(index));
         }
         let index = entry.index();

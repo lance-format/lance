@@ -811,6 +811,7 @@ impl RTreeIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: Arc<dyn IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree segment merge")?;
         if source_indices.is_empty() {
             return Err(Error::invalid_input(
                 "RTree merge requires at least one source index",
@@ -854,7 +855,10 @@ impl RTreeIndex {
         let mut null_map = RowAddrTreeMap::new();
 
         for (source, filter) in source_indices.iter().zip(old_data_filters) {
-            if filter_keeps_nothing(filter) {
+            if filter
+                .as_ref()
+                .is_some_and(OldIndexDataFilter::has_empty_allowlist)
+            {
                 continue;
             }
             let (data, source_nulls) = source.retained_data(filter.as_ref()).await?;
@@ -870,7 +874,7 @@ impl RTreeIndex {
             BBOX_ROWADDR_SCHEMA.clone(),
             stream::select_all(data_streams),
         ));
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -965,6 +969,7 @@ impl RTreeIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree remap")?;
         // A legacy segment may store a page size of 1, which is only valid
         // while it holds at most one item. Such a tree is a single page at any
         // page size, so repack it with the smallest one the writer accepts
@@ -979,7 +984,7 @@ impl RTreeIndex {
 
         // The translator is borrowed, so the remapped entries are spilled and
         // read back as the owned stream the tree builder consumes.
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -1090,17 +1095,6 @@ async fn remap_null_map(
     }
 }
 
-fn filter_keeps_nothing(filter: &Option<OldIndexDataFilter>) -> bool {
-    match filter {
-        Some(
-            OldIndexDataFilter::Fragments { to_keep, .. }
-            | OldIndexDataFilter::RowAddresses { to_keep, .. },
-        ) => to_keep.is_empty(),
-        Some(OldIndexDataFilter::RowIds(valid)) => valid.is_empty(),
-        None => false,
-    }
-}
-
 fn filter_rtree_data(
     data: SendableRecordBatchStream,
     filter: OldIndexDataFilter,
@@ -1153,6 +1147,7 @@ pub async fn merge_rtree_indices(
     dest_store: &dyn IndexStore,
     old_data_filters: &[Option<OldIndexDataFilter>],
 ) -> Result<CreatedIndex> {
+    lance_index::resources::admission::check_unscoped_index_build("R-tree segment merge")?;
     RTreeIndex::merge_segments(
         source_indices,
         None,
@@ -1307,6 +1302,7 @@ impl ScalarIndex for RTreeIndex {
         dest_store: &dyn IndexStore,
         old_data_filter: Option<OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("R-tree update")?;
         Self::merge_segments(
             &[Arc::new(self.clone())],
             Some(new_data),
@@ -1674,6 +1670,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         _fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
     ) -> Result<CreatedIndex> {
+        lance_index::resources::admission::check_unscoped_index_build("rtree trainer")?;
         Self::validate_schema(&data.schema())?;
 
         let request = request
@@ -1687,7 +1684,7 @@ impl BasicTrainer for RTreeIndexPlugin {
         validate_page_size(page_size)?;
 
         let bbox_data = Self::convert_bbox_stream(data)?;
-        let tmpdir = Arc::new(TempDir::default());
+        let tmpdir = Arc::new(TempDir::try_new()?);
         let spill_store = Arc::new(LanceIndexStore::new(
             Arc::new(Storage::local()),
             tmpdir.obj_path(),
@@ -1723,6 +1720,10 @@ impl ScalarIndexPlugin for RTreeIndexPlugin {
 
     fn name(&self) -> &str {
         "RTree"
+    }
+
+    fn supports_live_cache_reuse(&self) -> bool {
+        true
     }
 
     fn provides_exact_answer(&self) -> bool {

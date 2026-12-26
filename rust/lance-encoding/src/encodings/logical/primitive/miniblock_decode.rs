@@ -3,7 +3,7 @@
 
 use std::fmt::Debug;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::{iter, vec};
 
 use arrow_buffer::{ArrowNativeType, ScalarBuffer};
@@ -17,12 +17,14 @@ use lance_core::utils::bit::pad_bytes;
 
 use super::structure::StructuralProjection;
 use crate::buffer::LanceBuffer;
-use crate::compression::{BlockDecompressor, MiniBlockDecompressor};
+use crate::compression::{
+    BlockDecompressor, MiniBlockDecompressor, SelectedVariableRanges, VariableWidthOffsets,
+};
 #[cfg(feature = "bitpacking")]
 use crate::data::{BlockInfo, FixedWidthDataBlock};
 use crate::data::{DataBlock, DataBlockBuilder, DictionaryDataBlock, VariableWidthBlock};
-use crate::decoder::{DecodePageTask, DecodedPage};
-use crate::encodings::physical::binary::checked_legacy_offsets;
+use crate::decoder::{DecodePageTask, DecodedPage, VariablePageDecodePlan};
+use crate::encodings::physical::binary::{append_selected_variable_ranges, checked_legacy_offsets};
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::bitpacking::InlineBitpacking;
 #[cfg(feature = "bitpacking")]
@@ -40,13 +42,13 @@ mod structure;
 
 use decoder::MiniBlockDecoder;
 use repdef_cursor::ChunkRepDefCursor;
-pub(super) use scheduler::inspect_miniblock_frames;
 use scheduler::{
     ChunkDrainInstructions, ChunkInstructions, PreambleAction, Words, build_chunk_index,
 };
 pub use scheduler::{MiniBlockBuffers, MiniBlockScheduler};
 #[cfg(test)]
 use scheduler::{MiniBlockCacheableState, MiniBlockSchedulerDictionary, ensure_scheduled_rows};
+pub(super) use scheduler::{inspect_miniblock_frames, inspect_miniblock_values};
 
 use super::chunk_index::MiniBlockChunkIndex;
 #[cfg(test)]
@@ -70,6 +72,20 @@ struct MiniBlockChunkSections {
     value_buffers: Vec<LanceBuffer>,
 }
 
+#[derive(Debug)]
+enum CachedVariableChunk {
+    Selected(SelectedVariableRanges),
+    ItemRanges(Vec<Range<u64>>),
+}
+
+#[derive(Debug)]
+struct CachedVariablePlan {
+    plan: VariablePageDecodePlan,
+    repbuf: Option<LevelBuffer>,
+    defbuf: Option<LevelBuffer>,
+    chunks: Vec<CachedVariableChunk>,
+}
+
 /// A task to decode a one or more mini-blocks of data into an output batch
 ///
 /// Note: Two batches might share the same mini-block of data.  When this happens
@@ -91,6 +107,8 @@ struct DecodeMiniBlockTask {
     chunks: Vec<LoadedChunk>,
     instructions: Vec<ChunkDrainInstructions>,
     has_large_chunk: bool,
+    // Lazily populated only when variable_decode_plan is queried.
+    variable_plan: OnceLock<Option<CachedVariablePlan>>,
 }
 
 impl DecodeMiniBlockTask {
@@ -979,6 +997,9 @@ impl DecodeMiniBlockTask {
     /// We have a separate parameter (`preamble_action`) to control whether we want the preamble or not.
     ///
     /// Note that the "trailer" is considered a "row" and if we want it we should include it in the range.
+    ///
+    /// Returns a `CorruptFile` error if the levels cannot hold the requested rows.  The caller must
+    /// check the item range against the number of items in the chunk.
     fn map_range(
         range: Range<u64>,
         rep: Option<&impl AsRef<[u16]>>,
@@ -989,9 +1010,18 @@ impl DecodeMiniBlockTask {
         // rep.len() / def.len() because it doesn't count invisible items
         total_items: u64,
         preamble_action: PreambleAction,
-    ) -> (Range<u64>, Range<u64>) {
+    ) -> Result<(Range<u64>, Range<u64>)> {
         if let Some(rep) = rep {
             let mut rep = rep.as_ref();
+            let num_levels = rep.len();
+            let inconsistent_levels = || {
+                Error::corrupt_file_named(
+                    "miniblock_levels",
+                    format!(
+                        "a chunk with {num_levels} levels cannot hold rows {range:?} ({preamble_action:?} preamble)"
+                    ),
+                )
+            };
             // If there is a preamble and we need to skip it then do that first.  The work is the same
             // whether there is def information or not
             let mut items_in_preamble = 0_u64;
@@ -1015,18 +1045,21 @@ impl DecodeMiniBlockTask {
                         items_in_preamble = first_row_start.unwrap_or(rep.len() as u64);
                         first_row_start
                     };
-                    // It is possible for a chunk to be entirely partial values but if it is then it
+                    // A chunk can be entirely partial values, but then it has no rows to take and
                     // should never show up as a preamble to skip
-                    if first_row_start.is_none() {
-                        assert!(preamble_action == PreambleAction::Take);
-                        return (0..total_items, 0..rep.len() as u64);
-                    }
-                    let first_row_start = first_row_start.unwrap();
+                    let Some(first_row_start) = first_row_start else {
+                        if preamble_action == PreambleAction::Skip || range.start != range.end {
+                            return Err(inconsistent_levels());
+                        }
+                        return Ok((0..total_items, 0..rep.len() as u64));
+                    };
                     rep = &rep[first_row_start as usize..];
                     first_row_start
                 }
                 PreambleAction::Absent => {
-                    debug_assert!(rep[0] == max_rep);
+                    if rep.first().is_some_and(|r| *r != max_rep) {
+                        return Err(inconsistent_levels());
+                    }
                     0
                 }
             };
@@ -1034,15 +1067,16 @@ impl DecodeMiniBlockTask {
             // Empty row ranges can occur when nested scheduling aligns child decode tasks.  Such a
             // range either requests only the preamble or no values at all.
             if range.start == range.end {
-                debug_assert!(items_in_preamble <= total_items);
                 let (item_start, level_start) = if preamble_action == PreambleAction::Take {
                     (0, 0)
                 } else {
                     (items_in_preamble, first_row_start)
                 };
-                return (item_start..items_in_preamble, level_start..first_row_start);
+                return Ok((item_start..items_in_preamble, level_start..first_row_start));
             }
-            assert!(range.start < range.end);
+            if range.start > range.end || rep.is_empty() {
+                return Err(inconsistent_levels());
+            }
 
             let mut rows_seen = 0;
             let mut new_start = 0;
@@ -1071,6 +1105,9 @@ impl DecodeMiniBlockTask {
                             lead_invis_seen += 1;
                         }
                     }
+                    if rows_seen < range.start {
+                        return Err(inconsistent_levels());
+                    }
                 }
 
                 rows_seen += 1;
@@ -1098,6 +1135,9 @@ impl DecodeMiniBlockTask {
                 }
 
                 if new_end == u64::MAX {
+                    if rows_seen < range.end {
+                        return Err(inconsistent_levels());
+                    }
                     new_levels_end = rep.len() as u64;
                     let total_invis_seen = lead_invis_seen + tail_invis_seen;
                     new_end = rep.len() as u64 - total_invis_seen;
@@ -1118,8 +1158,7 @@ impl DecodeMiniBlockTask {
                     new_levels_end += first_row_start;
                 }
 
-                debug_assert!(new_end <= total_items);
-                (new_start..new_end, new_levels_start..new_levels_end)
+                Ok((new_start..new_end, new_levels_start..new_levels_end))
             } else {
                 // Easy case, there are no invisible items, so we don't need to check for them
                 // The items range and levels range will be the same.  We do still need to walk
@@ -1136,19 +1175,23 @@ impl DecodeMiniBlockTask {
                             }
                         }
                     }
+                    if rows_seen < range.start {
+                        return Err(inconsistent_levels());
+                    }
                 }
                 let mut new_end = rep.len() as u64;
-                // range.end == max_items always maps to rep.len(), otherwise we need to walk
-                if range.end < total_items {
-                    for (idx, rep) in rep[(new_start + 1) as usize..].iter().enumerate() {
-                        if *rep == max_rep {
-                            rows_seen += 1;
-                            if rows_seen == range.end {
-                                new_end = idx as u64 + new_start + 1;
-                                break;
-                            }
+                for (idx, rep) in rep[(new_start + 1) as usize..].iter().enumerate() {
+                    if *rep == max_rep {
+                        rows_seen += 1;
+                        if rows_seen == range.end {
+                            new_end = idx as u64 + new_start + 1;
+                            break;
                         }
                     }
+                }
+                // The first row's start is not counted in `rows_seen`
+                if rows_seen + 1 < range.end {
+                    return Err(inconsistent_levels());
                 }
 
                 // Adjust for any skipped preamble
@@ -1160,13 +1203,12 @@ impl DecodeMiniBlockTask {
                     new_end += first_row_start;
                 }
 
-                debug_assert!(new_end <= total_items);
-                (new_start..new_end, new_start..new_end)
+                Ok((new_start..new_end, new_start..new_end))
             }
         } else {
             // No repetition info, easy case, just use the range as-is and the item
             // and level ranges are the same
-            (range.clone(), range)
+            Ok((range.clone(), range))
         }
     }
 
@@ -1344,6 +1386,171 @@ impl DecodeMiniBlockTask {
         Ok((rep, def, value_buffers))
     }
 
+    fn map_instruction(
+        instructions: &ChunkDrainInstructions,
+        chunk: &LoadedChunk,
+        rep: Option<&ScalarBuffer<u16>>,
+        def: Option<&ScalarBuffer<u16>>,
+        cursor: &mut ChunkRepDefCursor,
+    ) -> Result<(Range<u64>, Range<u64>)> {
+        let row_range_start = instructions
+            .rows_to_skip
+            .checked_add(instructions.chunk_instructions.rows_to_skip)
+            .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection start overflow"))?;
+        let row_range_end = row_range_start
+            .checked_add(instructions.rows_to_take)
+            .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection end overflow"))?;
+
+        let (item_range, level_range) = cursor.map_range(
+            row_range_start..row_range_end,
+            rep.map(AsRef::as_ref),
+            def.map(AsRef::as_ref),
+            instructions.preamble_action,
+        )?;
+        if item_range.end > chunk.items_in_chunk || item_range.start > item_range.end {
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
+                format!(
+                    "Item range {:?} is greater than chunk items in chunk {:?}",
+                    item_range, chunk.items_in_chunk
+                ),
+            ));
+        }
+        if let Some(rep_buf) = rep
+            && (level_range.end as usize) > rep_buf.len()
+        {
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
+                format!(
+                    "level selection {:?} exceeds {} decoded repetition levels",
+                    level_range,
+                    rep_buf.len()
+                ),
+            ));
+        }
+        if let Some(def_buf) = def
+            && (level_range.end as usize) > def_buf.len()
+        {
+            return Err(Error::corrupt_file_named(
+                "miniblock_levels",
+                format!(
+                    "level selection {:?} exceeds {} decoded definition levels",
+                    level_range,
+                    def_buf.len()
+                ),
+            ));
+        }
+        Ok((item_range, level_range))
+    }
+
+    fn can_bridge_variable(&self) -> bool {
+        self.structural_projection.is_none()
+            && self.dictionary_data.is_none()
+            && !self.chunks.is_empty()
+            && !self.instructions.is_empty()
+            && self.value_decompressor.supports_variable_range_plan()
+    }
+
+    fn build_variable_plan(&self) -> Result<Option<CachedVariablePlan>> {
+        if !self.can_bridge_variable() {
+            return Ok(None);
+        }
+        let max_rep = self.def_meaning.iter().filter(|l| l.is_list()).count() as u16;
+        let max_visible_level = self.max_visible_level;
+        let mut repbuf: Option<LevelBuffer> = None;
+        let mut defbuf: Option<LevelBuffer> = None;
+        let mut level_offset = 0usize;
+        let mut bits_per_offset: Option<u8> = None;
+        let mut total_values = 0_u64;
+        let mut total_bytes = 0_u64;
+        let mut chunk_item_ranges = Vec::with_capacity(self.chunks.len());
+        let mut visited_instructions = 0usize;
+
+        for (chunk, group) in self.groups() {
+            let (rep, def, value_buffers) = self.decode_chunk_sections(&chunk.data)?;
+            let mut cursor =
+                ChunkRepDefCursor::new(max_rep, max_visible_level, chunk.items_in_chunk);
+            let mut item_ranges = Vec::with_capacity(group.len());
+            let mut chunk_values = 0_u64;
+            for instructions in group {
+                let (item_range, level_range) = Self::map_instruction(
+                    instructions,
+                    chunk,
+                    rep.as_ref(),
+                    def.as_ref(),
+                    &mut cursor,
+                )?;
+                Self::extend_levels(level_range.clone(), &mut repbuf, &rep, level_offset);
+                Self::extend_levels(level_range.clone(), &mut defbuf, &def, level_offset);
+                level_offset += (level_range.end - level_range.start) as usize;
+                chunk_values = match chunk_values.checked_add(item_range.end - item_range.start) {
+                    Some(v) => v,
+                    None => return Ok(None),
+                };
+                item_ranges.push(item_range);
+            }
+            visited_instructions += group.len();
+            let Some((chunk_bits, chunk_bytes, selected)) = self
+                .value_decompressor
+                .plan_variable_ranges(&value_buffers, chunk.items_in_chunk, &item_ranges)
+            else {
+                return Ok(None);
+            };
+            if !matches!(chunk_bits, 32 | 64) {
+                return Ok(None);
+            }
+            if let Some(ref sel) = selected
+                && (sel.num_values != chunk_values || sel.bits_per_offset != chunk_bits)
+            {
+                return Ok(None);
+            }
+            if let Some(expected_bits) = bits_per_offset {
+                if chunk_bits != expected_bits {
+                    return Ok(None);
+                }
+            } else {
+                bits_per_offset = Some(chunk_bits);
+            }
+            total_values = match total_values.checked_add(chunk_values) {
+                Some(v) => v,
+                None => return Ok(None),
+            };
+            total_bytes = match total_bytes.checked_add(chunk_bytes) {
+                Some(b) => b,
+                None => return Ok(None),
+            };
+            chunk_item_ranges.push(match selected {
+                Some(sel) => CachedVariableChunk::Selected(sel),
+                None => CachedVariableChunk::ItemRanges(item_ranges),
+            });
+        }
+
+        if chunk_item_ranges.len() != self.chunks.len()
+            || visited_instructions != self.instructions.len()
+        {
+            return Ok(None);
+        }
+        let Some(bits_per_offset) = bits_per_offset else {
+            return Ok(None);
+        };
+        if (bits_per_offset == 32 && total_bytes > i32::MAX as u64)
+            || (bits_per_offset == 64 && total_bytes > i64::MAX as u64)
+        {
+            return Ok(None);
+        }
+
+        Ok(Some(CachedVariablePlan {
+            plan: VariablePageDecodePlan {
+                num_values: total_values,
+                decompressed_bytes: total_bytes,
+                bits_per_offset,
+            },
+            repbuf,
+            defbuf,
+            chunks: chunk_item_ranges,
+        }))
+    }
+
     // Unserialize a miniblock into a collection of vectors
     #[cfg(test)]
     fn decode_miniblock_chunk(
@@ -1365,7 +1572,68 @@ impl DecodeMiniBlockTask {
 }
 
 impl DecodePageTask for DecodeMiniBlockTask {
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        if !self.can_bridge_variable() {
+            return None;
+        }
+        self.variable_plan
+            .get_or_init(|| self.build_variable_plan().ok().flatten())
+            .as_ref()
+            .map(|cached| cached.plan)
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let computed = if self.variable_plan.get().is_none() {
+            Some(self.build_variable_plan()?)
+        } else {
+            None
+        };
+        let task = *self;
+        let Some(Some(cached)) = computed.or_else(|| task.variable_plan.into_inner()) else {
+            return Err(Error::not_supported(
+                "Direct variable-width decoding is not supported for this mini-block task"
+                    .to_string(),
+            ));
+        };
+        let has_rep = task.rep_decompressor.is_some();
+        let has_def = task.def_decompressor.is_some();
+        for (chunk, planned) in task.chunks.into_iter().zip(cached.chunks) {
+            match planned {
+                CachedVariableChunk::Selected(selected) => {
+                    append_selected_variable_ranges(&selected, out_data, out_offsets)?;
+                }
+                CachedVariableChunk::ItemRanges(item_ranges) => {
+                    let sections = Self::split_miniblock_chunk(
+                        &chunk.data,
+                        has_rep,
+                        has_def,
+                        task.num_buffers,
+                        task.has_large_chunk,
+                    )?;
+                    task.value_decompressor.decompress_ranges_into(
+                        sections.value_buffers,
+                        chunk.items_in_chunk,
+                        &item_ranges,
+                        out_data,
+                        out_offsets,
+                    )?;
+                }
+            }
+        }
+        Ok(RepDefUnraveler::new(
+            cached.repbuf,
+            cached.defbuf,
+            task.def_meaning,
+            cached.plan.num_values,
+        ))
+    }
+
     fn decode(mut self: Box<Self>) -> Result<DecodedPage> {
+        let _ = self.variable_plan.take();
         #[cfg(feature = "bitpacking")]
         if self.rep_decompressor.is_none()
             && self.structural_projection.is_none()
@@ -1415,61 +1683,6 @@ impl DecodePageTask for DecodeMiniBlockTask {
         let max_visible_level = self.max_visible_level;
         let mut level_offset = 0usize;
 
-        let map_instruction = |instructions: &ChunkDrainInstructions,
-                               chunk: &LoadedChunk,
-                               rep: Option<&ScalarBuffer<u16>>,
-                               def: Option<&ScalarBuffer<u16>>,
-                               cursor: &mut ChunkRepDefCursor|
-         -> Result<(Range<u64>, Range<u64>)> {
-            let row_range_start = instructions
-                .rows_to_skip
-                .checked_add(instructions.chunk_instructions.rows_to_skip)
-                .ok_or_else(|| {
-                    Error::corrupt_file_named("mini-block", "selection start overflow")
-                })?;
-            let row_range_end = row_range_start
-                .checked_add(instructions.rows_to_take)
-                .ok_or_else(|| Error::corrupt_file_named("mini-block", "selection end overflow"))?;
-
-            let (item_range, level_range) = cursor.map_range(
-                row_range_start..row_range_end,
-                rep.map(AsRef::as_ref),
-                def.map(AsRef::as_ref),
-                instructions.preamble_action,
-            );
-            if item_range.end > chunk.items_in_chunk || item_range.start > item_range.end {
-                return Err(lance_core::Error::internal(format!(
-                    "Item range {:?} is greater than chunk items in chunk {:?}",
-                    item_range, chunk.items_in_chunk
-                )));
-            }
-            if let Some(rep_buf) = rep
-                && (level_range.end as usize) > rep_buf.len()
-            {
-                return Err(Error::corrupt_file_named(
-                    "miniblock_levels",
-                    format!(
-                        "level selection {:?} exceeds {} decoded repetition levels",
-                        level_range,
-                        rep_buf.len()
-                    ),
-                ));
-            }
-            if let Some(def_buf) = def
-                && (level_range.end as usize) > def_buf.len()
-            {
-                return Err(Error::corrupt_file_named(
-                    "miniblock_levels",
-                    format!(
-                        "level selection {:?} exceeds {} decoded definition levels",
-                        level_range,
-                        def_buf.len()
-                    ),
-                ));
-            }
-            Ok((item_range, level_range))
-        };
-
         let binary_bits = if self.has_large_chunk
             && self.num_buffers == 1
             && self.rep_decompressor.is_none()
@@ -1490,7 +1703,7 @@ impl DecodePageTask for DecodeMiniBlockTask {
             let (rep, def, value_buffers) = self.decode_chunk_sections(&chunk.data)?;
             let mut cursor =
                 ChunkRepDefCursor::new(max_rep, max_visible_level, chunk.items_in_chunk);
-            let (item_range, level_range) = map_instruction(
+            let (item_range, level_range) = Self::map_instruction(
                 instructions,
                 &chunk,
                 rep.as_ref(),
@@ -1557,7 +1770,7 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 let mut cursor =
                     ChunkRepDefCursor::new(max_rep, max_visible_level, chunk.items_in_chunk);
                 for instructions in group {
-                    let (item_range, level_range) = map_instruction(
+                    let (item_range, level_range) = Self::map_instruction(
                         instructions,
                         chunk,
                         rep.as_ref(),
@@ -1596,7 +1809,7 @@ impl DecodePageTask for DecodeMiniBlockTask {
                 let mut min_item = u64::MAX;
                 let mut max_item = 0_u64;
                 for (instructions, selection) in group.iter().zip(item_ranges.iter_mut()) {
-                    let (item_range, level_range) = map_instruction(
+                    let (item_range, level_range) = Self::map_instruction(
                         instructions,
                         chunk,
                         rep.as_ref(),

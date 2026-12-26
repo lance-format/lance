@@ -347,7 +347,7 @@ async fn test_external_manifest_store_invokes_namespace_apis() {
     let root = dataset.branch_location().path;
     let files = || {
         store
-            .list(Some(root.clone()))
+            .list(Some(&root))
             .map_ok(|file| file.location)
             .try_collect::<BTreeSet<_>>()
     };
@@ -509,6 +509,69 @@ impl LanceNamespace for RegisteredVersion {
         }
         Ok(ListTableVersionsResponse::new(vec![record]))
     }
+}
+
+#[rstest]
+#[case::pinned(Some(2))]
+#[case::latest(None)]
+#[tokio::test]
+async fn test_managed_branch_requires_storage_ref(#[case] version: Option<u64>) {
+    let temp = TempStdDir::default();
+    let uri = temp.to_str().unwrap();
+    let batch = |value| {
+        let rows = record_batch!(("id", Int32, [value])).unwrap();
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema())
+    };
+    let mut main = Dataset::write(batch(1), uri, None).await.unwrap();
+    let mut dev = main.create_branch("dev", 1, None).await.unwrap();
+    dev.append(batch(7), None).await.unwrap();
+    let location = &dev.manifest_location().path;
+    let namespace = Arc::new(RegisteredVersion {
+        table_uri: uri.to_string(),
+        record: TableVersion::new(2, location.to_string()),
+        listed_path: None,
+    });
+    let open = async || {
+        DatasetBuilder::from_namespace(namespace.clone(), vec!["t".into()])
+            .await
+            .unwrap()
+            .with_branch("dev", version)
+            .load()
+            .await
+    };
+
+    let expected = record_batch!(("id", Int32, [1, 7])).unwrap();
+    let opened = open().await.unwrap();
+    assert_eq!(opened.manifest_location().path, *location);
+    assert_eq!(opened.manifest.branch.as_deref(), Some("dev"));
+    assert_eq!(opened.version_id(), 2);
+    assert_eq!(opened.get_fragments().len(), 2);
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+
+    // Keep the same catalog record and manifest, hiding only the branch identity.
+    let store = main.storage(None).await.unwrap();
+    let root = main.branch_location().path;
+    let reference = lance::dataset::refs::branch_contents_path(&root, "dev");
+    let saved = root.join("saved-dev.json");
+    store.rename(&reference, &saved).await.unwrap();
+    assert!(store.exists(location).await.unwrap());
+    let error = open().await.unwrap_err();
+    assert!(
+        matches!(error.find_root(), lance_core::Error::RefNotFound { .. }),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("branch dev does not exist"),
+        "{error}"
+    );
+
+    store.rename(&saved, &reference).await.unwrap();
+    let restored = open().await.unwrap();
+    assert_eq!(
+        restored.branch_identifier().await.unwrap(),
+        dev.branch_identifier().await.unwrap()
+    );
+    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -877,7 +940,7 @@ async fn test_dataset_commit_with_external_manifest_store() {
         .storage(None)
         .await
         .unwrap()
-        .list(Some(dataset.versions_dir()))
+        .list(Some(&dataset.versions_dir()))
         .try_collect()
         .await
         .unwrap();
@@ -1995,7 +2058,7 @@ async fn test_cleanup_staging_manifest_without_version_record(
                 .storage(None)
                 .await
                 .unwrap()
-                .list(Some(dataset.versions_dir()))
+                .list(Some(&dataset.versions_dir()))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap()
@@ -3097,6 +3160,50 @@ async fn test_query_table_vector_search() {
     let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
     assert_eq!(total_rows, 2);
     assert!(batches[0].column_by_name("query_index").is_none());
+}
+
+/// `k` counts the rows to return after the offset, so consecutive pages of a vector
+/// search list every neighbor once, nearest first.
+#[rstest]
+#[case::no_offset(2, None, &[1, 2])]
+#[case::overlapping_page(2, Some(1), &[2, 3])]
+#[case::second_page(1, Some(1), &[2])]
+#[case::third_page(1, Some(2), &[3])]
+#[case::last_page_is_short(2, Some(2), &[3])]
+#[case::past_the_end(2, Some(3), &[])]
+#[case::default_k(0, Some(1), &[2, 3])]
+#[tokio::test]
+async fn test_query_table_vector_search_with_offset(
+    #[case] k: i32,
+    #[case] offset: Option<i32>,
+    #[case] expected: &[i32],
+) {
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int32Type;
+
+    let (namespace, _temp_dir, table_id) = create_ns_with_vector_table().await;
+    // The rows hold the first three unit vectors, so this query is nearest to id 1, then
+    // to 2 and 3.
+    let request = QueryTableRequest {
+        id: Some(table_id),
+        k,
+        vector: Box::new(QueryTableRequestVector {
+            single_vector: Some(vec![3.0, 2.0, 1.0, 0.0]),
+            multi_vector: None,
+        }),
+        offset,
+        ..Default::default()
+    };
+
+    let bytes = namespace.query_table(request).await.unwrap();
+    let reader = FileReader::try_new(Cursor::new(bytes.to_vec()), None).unwrap();
+    let ids = reader
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            batch["id"].as_primitive::<Int32Type>().values().to_vec()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
 }
 
 #[tokio::test]

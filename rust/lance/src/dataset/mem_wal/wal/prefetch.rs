@@ -367,7 +367,7 @@ fn can_prefetch(tailer: &WalTailer) -> bool {
     // can preserve native pagination while implementing its own HEAD/GET.
     Arc::ptr_eq(store, &store.for_external_blobs())
         && store
-            .try_read_dir_all_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
+            .try_list_with_first_page_limit(tailer.wal_dir.clone(), NonZeroUsize::MIN)
             .is_some()
 }
 

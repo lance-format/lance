@@ -128,13 +128,12 @@ mod tests {
             let objects = dataset
                 .table_state
                 .storage
-                .read_dir_all(
+                .list(Some(
                     &dataset
                         .data_file_dir(&fragment.metadata().files[0])
                         .unwrap()
                         .join(data_file_key_from_path(&fragment.metadata().files[0].path)),
-                    None,
-                )
+                ))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
@@ -149,7 +148,7 @@ mod tests {
         let before = dataset
             .table_state
             .storage
-            .read_dir_all(&dataset.table_state.base, None)
+            .list(Some(&dataset.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -172,7 +171,7 @@ mod tests {
         let after = dataset
             .table_state
             .storage
-            .read_dir_all(&dataset.table_state.base, None)
+            .list(Some(&dataset.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();
@@ -271,7 +270,7 @@ mod tests {
             let retained = dataset
                 .table_state
                 .storage
-                .read_dir_all(&sidecar_dir, None)
+                .list(Some(&sidecar_dir))
                 .try_collect::<Vec<_>>()
                 .await
                 .unwrap();
@@ -308,7 +307,7 @@ mod tests {
         let objects = dataset
             .table_state
             .storage
-            .read_dir_all(&dataset.table_state.base, None)
+            .list(Some(&dataset.table_state.base))
             .try_collect::<Vec<_>>()
             .await
             .unwrap();

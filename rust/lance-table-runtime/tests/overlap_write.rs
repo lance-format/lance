@@ -259,7 +259,7 @@ async fn overlap_commit_with_barrier_never_publishes_on_data_failure(
 
     // No stray .tmp manifest files should remain under _versions/.
     let versions_prefix = base.clone().join("_versions");
-    let entries: Vec<_> = store.list(Some(versions_prefix)).collect::<Vec<_>>().await;
+    let entries: Vec<_> = store.list(Some(&versions_prefix)).collect::<Vec<_>>().await;
     for entry in entries {
         let meta = entry.unwrap();
         assert!(
@@ -1179,7 +1179,7 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
     );
     let versions_prefix = create_base.clone().join("_versions");
     let entries: Vec<ObjectMeta> = fail_store
-        .list(Some(versions_prefix))
+        .list(Some(&versions_prefix))
         .try_collect()
         .await
         .unwrap();
@@ -1206,7 +1206,7 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
     let table_store = table.storage(None).await.unwrap();
     let detached_versions = table.refs.base().clone().join("_versions");
     let mut pre_entries: Vec<Path> = table_store
-        .list(Some(detached_versions.clone()))
+        .list(Some(&detached_versions))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()
@@ -1249,7 +1249,7 @@ async fn overlap_commit_builder_detached_and_create_enforce_pending_uploads() {
         "unexpected error: {err}"
     );
     let mut post_entries: Vec<Path> = table_store
-        .list(Some(detached_versions))
+        .list(Some(&detached_versions))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()
@@ -1309,7 +1309,7 @@ async fn overlap_write_fragments_drains_pending_put_before_cleanup_on_progress_e
     let store = table.storage(None).await.unwrap();
     let data_prefix = table.refs.base().clone().join("data");
     let mut pre_data_files: Vec<Path> = store
-        .list(Some(data_prefix.clone()))
+        .list(Some(&data_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()
@@ -1338,7 +1338,7 @@ async fn overlap_write_fragments_drains_pending_put_before_cleanup_on_progress_e
     // Wait longer than `put_delay` to ensure no deferred upload lands after cleanup.
     tokio::time::sleep(Duration::from_millis(80)).await;
     let mut post_data_files: Vec<Path> = store
-        .list(Some(data_prefix))
+        .list(Some(&data_prefix))
         .try_collect::<Vec<ObjectMeta>>()
         .await
         .unwrap()

@@ -7,6 +7,8 @@ use arrow_array::{Array, BooleanArray, GenericListArray, OffsetSizeTrait};
 use arrow_buffer::{BooleanBufferBuilder, OffsetBuffer, ScalarBuffer};
 use arrow_schema::Field;
 
+use crate::dictionary::trim_dictionaries;
+
 pub trait ListArrayExt {
     /// Filters out masked null items from the list array
     ///
@@ -71,7 +73,9 @@ impl<OffsetSize: OffsetSizeTrait> ListArrayExt for GenericListArray<OffsetSize> 
 
         let should_keep = should_keep.finish();
         let should_keep = BooleanArray::new(should_keep, None);
-        let new_values = arrow_select::filter::filter(self.values(), &should_keep).unwrap();
+        // Arrow cannot filter lists or maps of a dictionary with entries no key addresses.
+        let values = trim_dictionaries(self.values());
+        let new_values = arrow_select::filter::filter(&values, &should_keep).unwrap();
         let new_offsets = ScalarBuffer::from(new_offsets);
         let new_offsets = OffsetBuffer::new(new_offsets);
 

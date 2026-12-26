@@ -766,3 +766,192 @@ async fn test_label_list_partial_group_can_be_completed_later() {
         label_list_optimize_ids(&dataset, "array_has_all(labels, [1, 2])", false).await,
     );
 }
+
+#[rstest::rstest]
+#[tokio::test]
+async fn assigned_label_list_append_merge_and_nulls(#[values(false, true)] stable: bool) {
+    let make_batch = |ids: Vec<i32>, rows: Vec<Option<Vec<Option<&str>>>>| {
+        let mut builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+        for entry in rows {
+            match entry {
+                Some(items) => {
+                    for item in items {
+                        builder.values().append_option(item);
+                    }
+                    builder.append(true);
+                }
+                None => builder.append(false),
+            }
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new(
+                "labels",
+                arrow_schema::DataType::List(Arc::new(arrow_schema::Field::new(
+                    "item",
+                    arrow_schema::DataType::Utf8,
+                    true,
+                ))),
+                true,
+            ),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(ids)), Arc::new(builder.finish())],
+        )
+        .unwrap()
+    };
+
+    let initial = make_batch(
+        vec![0, 1, 2, 3],
+        vec![
+            Some(vec![Some("a"), Some("b")]),
+            Some(vec![Some("b"), None]),
+            Some(vec![]),
+            None,
+        ],
+    );
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(initial.clone())], initial.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let idx_params = ScalarIndexParams::for_builtin(BuiltinIndexType::LabelList);
+    let mut staged = Vec::new();
+    let fragments = ds.fragment_bitmap().as_ref().clone();
+    for fragment in fragments.iter() {
+        staged.push(
+            ds.create_index_builder(&["labels"], IndexType::LabelList, &idx_params)
+                .fragments(vec![fragment])
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    ds.commit_existing_index_segments("labels_idx", "labels", staged)
+        .await
+        .unwrap();
+
+    // Append unindexed tail containing NULL list, duplicate, and NULL element.
+    let tail = make_batch(
+        vec![4, 5],
+        vec![Some(vec![Some("a"), Some("a"), None]), None],
+    );
+    ds.append(
+        RecordBatchIterator::new(vec![Ok(tail.clone())], tail.schema()),
+        None,
+    )
+    .await
+    .unwrap();
+    ds.delete("id = 1").await.unwrap();
+
+    let planner =
+        lance_datafusion::planner::Planner::new(Arc::new(arrow_schema::Schema::from(ds.schema())));
+    let expr_not = planner
+        .optimize_expr(planner.parse_filter("NOT array_has(labels, 'a')").unwrap())
+        .unwrap();
+    let expected_version = if stable {
+        LABEL_LIST_ROW_ADDR_DOMAIN_VERSION as i32
+    } else {
+        LABEL_LIST_ROW_ID_DOMAIN_VERSION as i32
+    };
+
+    // Before optimizing: tail fragment is unindexed -> conservative unknown.
+    let old_segments = segments(&ds, "labels_idx").await;
+    assert_eq!(old_segments.len(), 2);
+    let old_uuids = old_segments.iter().map(|s| s.uuid).collect::<Vec<_>>();
+    let (unknown, cov) = lance::dataset::retrieval::evaluate_assigned_scalar_filter(
+        &Arc::new(ds.clone()),
+        "labels_idx",
+        &expr_not,
+        ds.fragment_bitmap().as_ref(),
+        &old_uuids,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(!unknown.is_exact());
+    assert!(cov.is_empty());
+    assert_eq!(unknown.lower, lance_select::RowAddrMask::allow_nothing());
+
+    // Test both optimize(append) and optimize(merge).
+    for merge in [false, true] {
+        let options = if merge {
+            OptimizeOptions::merge(usize::MAX)
+        } else {
+            OptimizeOptions::append()
+        };
+        ds.optimize_indices(&options).await.unwrap();
+        let segs = segments(&ds, "labels_idx").await;
+        assert_eq!(segs.len(), if merge { 1 } else { 3 });
+        assert!(segs.iter().all(|s| s.index_version == expected_version));
+        let assigned = segs.iter().map(|s| s.uuid).collect::<Vec<_>>();
+        let ds_arc = Arc::new(ds.clone());
+        let (bounds, covered) = lance::dataset::retrieval::evaluate_assigned_scalar_filter(
+            &ds_arc,
+            "labels_idx",
+            &expr_not,
+            ds.fragment_bitmap().as_ref(),
+            &assigned,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(bounds.is_exact());
+        assert_eq!(bounds.domain, lance_select::MaskDomain::RowAddress);
+        assert_eq!(&covered, ds.fragment_bitmap().as_ref());
+
+        // Independent oracle scan with scalar index disabled.
+        let mut scan = ds.scan();
+        scan.filter("NOT array_has(labels, 'a')")
+            .unwrap()
+            .project(&["id"])
+            .unwrap()
+            .with_row_address()
+            .use_scalar_index(false);
+        let oracle = scan.try_into_batch().await.unwrap();
+        assert_eq!(oracle["id"].as_primitive::<Int32Type>().values(), &[2]);
+        let mut expected_addrs = oracle[lance_core::ROW_ADDR]
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values()
+            .to_vec();
+        expected_addrs.sort_unstable();
+
+        let mut all = ds.scan();
+        all.project(&["id"])
+            .unwrap()
+            .with_row_address()
+            .use_scalar_index(false);
+        let all_batch = all.try_into_batch().await.unwrap();
+        for mask in [&bounds.lower, &bounds.upper] {
+            let mut actual = all_batch[lance_core::ROW_ADDR]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .iter()
+                .copied()
+                .filter(|a| mask.selected(*a))
+                .collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected_addrs);
+        }
+
+        // Verify TwoMask round-trip.
+        let batch = bounds
+            .serialize(
+                &covered,
+                lance_select::result::IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap();
+        let (decoded, decoded_cov) = lance_select::IndexExprResult::deserialize(&batch).unwrap();
+        assert_eq!(decoded.lower, bounds.lower);
+        assert_eq!(decoded.upper, bounds.upper);
+        assert_eq!(decoded_cov, covered);
+    }
+}

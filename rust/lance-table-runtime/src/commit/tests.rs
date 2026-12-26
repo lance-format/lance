@@ -24,7 +24,7 @@ use lance_io::storage::{
     PaginatedListOptions, PaginatedListResult, Path, PutMultipartOptions, PutOptions, PutPayload,
     PutResult, RenameOptions, Result as StorageResult, StorageBackend,
 };
-use lance_io::utils::testing::TestBackendWrapper;
+use lance_io::utils::testing::{DelayConfig, DelayedBackend, TestBackendWrapper};
 use lance_namespace::models::{ListTableVersionsRequest, ListTableVersionsResponse, TableVersion};
 use lance_table::format::{
     DETACHED_VERSION_MASK, DeletionFile, DeletionFileType, Fragment, IndexFile, IndexMetadata,
@@ -228,6 +228,7 @@ enum InjectedConflict {
 struct ConflictHandler {
     conflict: InjectedConflict,
     conflicts: u32,
+    latency: Duration,
     attempts: AtomicU32,
     latest_resolutions: AtomicU32,
 }
@@ -237,6 +238,7 @@ impl Default for ConflictHandler {
         Self {
             conflict: InjectedConflict::BeforeWrite,
             conflicts: 1,
+            latency: Duration::ZERO,
             attempts: AtomicU32::new(0),
             latest_resolutions: AtomicU32::new(0),
         }
@@ -300,6 +302,7 @@ impl CommitHandler for ConflictHandler {
         transaction: Option<lance_table::format::Transaction>,
     ) -> Result<ManifestLocation, CommitError> {
         let inject_conflict = self.attempts.fetch_add(1, Ordering::Relaxed) < self.conflicts;
+        tokio::time::sleep(self.latency).await;
         if inject_conflict && matches!(self.conflict, InjectedConflict::BeforeWrite) {
             return Err(CommitError::CommitConflict);
         }
@@ -329,6 +332,135 @@ impl CommitHandler for ConflictHandler {
         }
         Ok(location)
     }
+}
+
+/// Publishes a rival append just before each of the first `losses` attempts, and
+/// records the versions that are looked up one by one.
+#[derive(Debug)]
+struct OvertakenHandler {
+    rival: Table,
+    losses: usize,
+    attempts: AtomicU32,
+    looked_up: std::sync::Mutex<Vec<u64>>,
+}
+
+#[lance_derive::async_trait]
+impl CommitHandler for OvertakenHandler {
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
+    async fn resolve_version_location(
+        &self,
+        base_path: &Path,
+        version: u64,
+        storage: &Storage,
+    ) -> lance_core::Result<ManifestLocation> {
+        self.looked_up.lock().unwrap().push(version);
+        ConditionalPutCommitHandler
+            .resolve_version_location(base_path, version, storage)
+            .await
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        storage: &Storage,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> Result<ManifestLocation, CommitError> {
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+        if (attempt as usize) < self.losses {
+            let append = append_transaction(&self.rival, &format!("{attempt}.lance"), &[9]).await;
+            CommitBuilder::new(Arc::new(self.rival.clone()))
+                .execute(append)
+                .await
+                .unwrap();
+        }
+        ConditionalPutCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                storage,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+/// A retry already holds the version its transaction was rebased on. Only the
+/// winners of the lost races are looked up.
+#[tokio::test]
+async fn a_retried_row_change_does_not_reload_the_version_it_was_rebased_on() {
+    let mut table = test_commit_table(4, 2).await;
+    let handler = Arc::new(OvertakenHandler {
+        rival: table.clone(),
+        losses: 3,
+        attempts: AtomicU32::new(0),
+        looked_up: Default::default(),
+    });
+    table.state.commit_handler = handler.clone();
+    let delete = Transaction::new(
+        table.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![0],
+            predicate: "true".into(),
+        },
+        None,
+    );
+    let committed = CommitBuilder::new(Arc::new(table))
+        .execute(delete)
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), 5);
+    assert_eq!(committed.count_fragments(), 4);
+    assert_eq!(*handler.looked_up.lock().unwrap(), [2, 3, 4]);
+}
+
+/// Deleting the transaction file of a lost race is not part of the attempt, so a
+/// slow delete does not stretch the backoff slots.
+#[tokio::test(start_paused = true)]
+async fn a_slow_cleanup_does_not_widen_the_backoff() {
+    const DELETE: Duration = Duration::from_secs(1);
+    const LOSSES: usize = 4;
+    let table = test_commit_table(4, 2).await;
+    let rival = table.clone();
+    let mut table = table.with_backend_wrappers([Arc::new(TestBackendWrapper::new(|inner| {
+        Arc::new(DelayedBackend::new(
+            inner,
+            DelayConfig {
+                wait_delete_per_call: DELETE,
+                ..Default::default()
+            },
+        )) as Arc<dyn StorageBackend>
+    })) as _]);
+    table.state.commit_handler = Arc::new(OvertakenHandler {
+        rival,
+        losses: LOSSES,
+        attempts: AtomicU32::new(0),
+        looked_up: Default::default(),
+    });
+    let staged = append_transaction(&table, "staged.lance", &[2]).await;
+    let start = tokio::time::Instant::now();
+    let committed = CommitBuilder::new(Arc::new(table))
+        .execute(staged)
+        .await
+        .unwrap();
+    // Each lost race spends DELETE on cleanup. With cleanup counted in the unit,
+    // any slot other than the first would add at least another DELETE.
+    assert!(start.elapsed() < DELETE * (LOSSES as u32 + 1));
+    assert_eq!(committed.version_id(), LOSSES as u64 + 2);
 }
 
 const CONFLICT_LOG_CHILD: &str = "LANCE_MANIFEST_COMMIT_LOG_TEST_CHILD";
@@ -754,7 +886,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
         !latest
             .state
             .storage
-            .list(Some(latest.state.base.clone().join("_versions")))
+            .list(Some(&latest.state.base.clone().join("_versions")))
             .map_ok(|meta| ManifestLocation::try_from(meta).unwrap().naming_scheme)
             .try_any(|scheme| futures::future::ready(scheme == ManifestNamingScheme::V1))
             .await
@@ -1046,6 +1178,27 @@ async fn max_retries_buys_retries_after_the_first_attempt() {
     #[cfg(feature = "metrics")]
     assert_manifest_retries(&recorder, Some(("success", 1.0)));
     assert_eq!(committed.version_id(), 2);
+    assert_eq!(committed.count_fragments(), 2);
+}
+
+/// On a slow store the default retries must also fit into the default time: a
+/// commit that loses every race but the last one still lands.
+#[tokio::test(start_paused = true)]
+async fn default_retries_fit_into_the_default_timeout() {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let retries = CommitConfig::default().num_retries;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: retries,
+        latency: Duration::from_millis(100),
+        ..Default::default()
+    });
+    let committed = CommitBuilder::new(Arc::new(initial))
+        .with_commit_handler(handler.clone())
+        .execute(staged)
+        .await
+        .unwrap();
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), retries + 1);
     assert_eq!(committed.count_fragments(), 2);
 }
 
@@ -1492,7 +1645,7 @@ async fn detached_commit_absent_verification_keeps_transaction_file(
     let landed: Vec<Path> = initial
         .state
         .storage
-        .list(Some(versions))
+        .list(Some(&versions))
         .filter_map(|meta| async move {
             let meta = meta.ok()?;
             let filename = meta.location.filename()?;
@@ -1821,7 +1974,7 @@ async fn failed_preparation_reclaims_only_its_transaction_file(#[case] detached:
         initial
             .state
             .storage
-            .list(Some(initial.transactions_dir()))
+            .list(Some(&initial.transactions_dir()))
             .map_ok(|meta| meta.location)
             .try_collect::<std::collections::BTreeSet<_>>()
             .await

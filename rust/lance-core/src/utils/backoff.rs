@@ -147,10 +147,36 @@ impl SlotBackoff {
     }
 
     pub fn next_backoff(&mut self) -> Duration {
+        self.next_backoff_within(Duration::MAX, 1)
+    }
+
+    /// Like [`Self::next_backoff`], for a caller that stops retrying at a deadline.
+    ///
+    /// The number of slots is also limited to an equal share of `time_left` for each
+    /// of the `attempts_left`, so that every one of them gets its turn. Without that
+    /// limit a slow store spends the time on a few long waits, and the writers that
+    /// lost most often try least often. The first window of 4 slots is kept even when
+    /// the time is too short for it, because it separates the writers.
+    ///
+    /// ```
+    /// # use std::time::Duration;
+    /// # use lance_core::utils::backoff::SlotBackoff;
+    /// let mut backoff = SlotBackoff::default().with_unit(100);
+    /// for retry in 0..20 {
+    ///     // 12 s for 20 attempts of 100 ms: 6 slots each, of which one is the attempt.
+    ///     let wait = backoff.next_backoff_within(Duration::from_secs(12), 20);
+    ///     assert!(wait <= Duration::from_millis(500));
+    /// }
+    /// ```
+    pub fn next_backoff_within(&mut self, time_left: Duration, attempts_left: u32) -> Duration {
+        let first_window = self.base.saturating_pow(self.starting_i);
+        let share =
+            time_left.as_millis() / u128::from(self.unit.max(1)) / u128::from(attempts_left.max(1));
         let num_slots = self
             .base
             .saturating_pow(self.attempt.saturating_add(self.starting_i))
-            .min(MAX_SLOTS);
+            .min(MAX_SLOTS)
+            .min(u32::try_from(share).unwrap_or(u32::MAX).max(first_window));
         let slot_i = self.rng.random_range(0..num_slots);
         self.attempt = self.attempt.saturating_add(1);
         // Widen before multiplying: `unit` is the first-attempt latency, which
@@ -254,6 +280,32 @@ mod tests {
             assert!(backoff.next_backoff() <= max_backoff);
         }
         assert_eq!(backoff.attempt(), 40);
+    }
+
+    #[rstest::rstest]
+    #[case::fast_store_keeps_the_cap(5, 30_000, 20, MAX_SLOTS)]
+    #[case::equal_share(100, 30_000, 20, 15)]
+    #[case::unused_time_rolls_over(100, 30_000, 5, 60)]
+    #[case::first_window_is_kept(1_000, 30_000, 20, 4)]
+    #[case::no_time_left(100, 0, 20, 4)]
+    #[case::last_attempt(100, 500, 0, 5)]
+    fn test_slot_backoff_within(
+        #[case] unit: u32,
+        #[case] time_left_ms: u64,
+        #[case] attempts_left: u32,
+        #[case] slots: u32,
+    ) {
+        let mut backoff = SlotBackoff {
+            attempt: 10,
+            rng: rand::rngs::SmallRng::seed_from_u64(0),
+            ..SlotBackoff::default().with_unit(unit)
+        };
+        let time_left = Duration::from_millis(time_left_ms);
+        let drawn: std::collections::HashSet<_> = (0..2_000)
+            .map(|_| backoff.next_backoff_within(time_left, attempts_left))
+            .collect();
+        let expected = (0..slots).map(|slot| Duration::from_millis((slot * unit).into()));
+        assert_eq!(drawn, expected.collect());
     }
 
     #[test]

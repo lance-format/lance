@@ -19,6 +19,7 @@ use arrow_schema::{ArrowError, DataType, Field as ArrowField};
 use arrow_select::dictionary::garbage_collect_any_dictionary;
 use arrow_select::interleave::interleave;
 use lance_arrow::FieldExt;
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::datatypes::{BlobKind, BlobV2Layout, Field as LanceField};
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
@@ -50,10 +51,13 @@ pub(super) fn compact_blank_source(
     write_schema: Option<&Schema>,
 ) -> Result<RecordBatch> {
     debug_assert_eq!(source.num_rows(), 1);
+    // The caller's dictionaries can hold more entries than their keys address, and the
+    // `take` below panics on a list or map of one.
+    let source = trim_batch_dictionaries(source.clone());
     // Unlike `apply_blank_plan`, this can use arrow's validating `take`: the source row
     // was read back from storage, and the map decoder builds maps with
     // `MapArray::try_new`, so the maps `copy_rows_unvalidated` exists for never get here.
-    let source = arrow_select::take::take_record_batch(source, &UInt32Array::from(vec![0]))?;
+    let source = arrow_select::take::take_record_batch(&source, &UInt32Array::from(vec![0]))?;
     let plans = blank_plans(&source, storage_version, write_schema)?;
     let columns = source
         .columns()

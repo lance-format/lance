@@ -175,7 +175,7 @@ async fn inventory_of(ds: &Dataset, watermark: DateTime<Utc>) -> Result<distribu
     let entries = ds
         .table_state
         .storage
-        .read_dir_all(&ds.table_state.base, None)
+        .list(Some(&ds.table_state.base))
         .map_ok(|meta| InventoryEntry {
             path: meta.location,
             size: meta.size,
@@ -360,7 +360,7 @@ async fn fail_closed_keeps_blobs_but_collects_data(#[case] shard: UnsafeShard) -
     let v1_blobs: Vec<Path> = ds
         .table_state
         .storage
-        .read_dir_all(&ds.table_state.base.clone().join("_blobs"), None)
+        .list(Some(&ds.table_state.base.clone().join("_blobs")))
         .try_filter_map(|m| future::ready(Ok((m.location != expired_blob).then_some(m.location))))
         .try_collect()
         .await?;
@@ -714,7 +714,7 @@ async fn verified_blob_waits_for_the_memwal(#[values(false, true)] fast: bool) -
     let verified: Vec<Path> = ds
         .table_state
         .storage
-        .read_dir_all(&blobs_dir, None)
+        .list(Some(&blobs_dir))
         .map_ok(|meta| meta.location)
         .try_collect()
         .await?;

@@ -37,6 +37,12 @@ use crate::write::PRIMARY_BASE_ID;
 use crate::write::dictionary_budget::DictionaryValueBudget;
 use crate::{FileFragment, FragReadConfig, Table, WriteParams};
 
+mod index_boundaries;
+use index_boundaries::{IndexSplitDiagnostics, constrain_bins};
+
+/// Bound per-bin and index coverage previews in the debug log.
+const MAX_PREVIEW_ITEMS: usize = 100;
+
 /// Default small-file threshold as a percentage of the maximum file size.
 const DEFAULT_MIN_FILE_SIZE_PERCENT: u128 = 95;
 
@@ -1537,6 +1543,7 @@ impl DefaultCompactionPlanner {
             can_merge_vector_segments,
             &candidate_windows,
             hooks,
+            None,
         )
         .await?;
         let indices_containing_frag = |frag_id: u32| {
@@ -1994,59 +2001,23 @@ impl DefaultCompactionPlanner {
         let can_merge_vector_segments = self.can_replace_vector_segments
             && !self.options.defer_index_remap
             && !dataset.manifest.uses_stable_row_ids();
+        let mut diagnostics =
+            log::log_enabled!(log::Level::Debug).then(IndexSplitDiagnostics::default);
         let index_fragmaps = load_index_fragmaps(
             dataset,
             can_merge_vector_segments,
             &candidate_windows,
             hooks,
+            diagnostics.as_mut(),
         )
         .await?;
-        let indices_containing_frag = |frag_id: u32| {
-            index_fragmaps
-                .iter()
-                .enumerate()
-                .filter(|(_, bitmap)| bitmap.contains(frag_id))
-                .map(|(pos, _)| pos)
-                .collect::<Vec<_>>()
-        };
+        let constrained_bins =
+            constrain_bins(candidate_bins, &index_fragmaps, diagnostics.as_mut());
 
-        let mut constrained_bins = Vec::new();
-        for bin in candidate_bins {
-            let mut current: Option<CandidateBin> = None;
-            for (offset, ((fragment, candidacy), row_count)) in bin
-                .fragments
-                .into_iter()
-                .zip(bin.candidacy)
-                .zip(bin.row_counts)
-                .enumerate()
-            {
-                let indices = indices_containing_frag(fragment.id as u32);
-                if current
-                    .as_ref()
-                    .is_some_and(|current| current.indices != indices)
-                {
-                    constrained_bins.extend(current.take());
-                }
-                let pos = bin.pos_range.start + offset;
-                let current = current.get_or_insert_with(|| CandidateBin {
-                    fragments: Vec::new(),
-                    candidacy: Vec::new(),
-                    row_counts: Vec::new(),
-                    pos_range: pos..pos,
-                    indices,
-                });
-                current.fragments.push(fragment);
-                current.candidacy.push(candidacy);
-                current.row_counts.push(row_count);
-                current.pos_range.end = pos + 1;
-            }
-            constrained_bins.extend(current);
-        }
-
-        if log::log_enabled!(log::Level::Debug) {
+        if let Some(diagnostics) = diagnostics {
+            log::debug!("Compaction index coverage: {diagnostics:?}");
             // Bound both dimensions of the candidate bin previews.
             const MAX_PREVIEW_BINS: usize = 100;
-            const MAX_PREVIEW_ITEMS: usize = 100;
             log::debug!(
                 "Compaction constrained_bins: count={}, omitted_bins={}, index_fragmaps={:?}",
                 constrained_bins.len(),
@@ -2783,6 +2754,7 @@ async fn load_index_fragmaps(
     can_merge_vector_segments: bool,
     candidate_windows: &[RoaringBitmap],
     hooks: &CompactionHooks<'_>,
+    mut diagnostics: Option<&mut IndexSplitDiagnostics>,
 ) -> Result<Vec<RoaringBitmap>> {
     // A rewrite group must respect the coverage of every user segment,
     // including opaque indices a query could not use.
@@ -2810,10 +2782,16 @@ async fn load_index_fragmaps(
     }
 
     for segment in segments {
-        if let Some(group) = merge_group_by_id.get(&segment.index.uuid) {
-            index_fragmaps[*group] |= segment.coverage;
+        let position = if let Some(&group) = merge_group_by_id.get(&segment.index.uuid) {
+            index_fragmaps[group] |= segment.coverage;
+            group
         } else {
+            let position = index_fragmaps.len();
             index_fragmaps.push(segment.coverage);
+            position
+        };
+        if let Some(stats) = &mut diagnostics {
+            stats.record_segment(position, segment.index);
         }
     }
     Ok(index_fragmaps)

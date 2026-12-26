@@ -36,7 +36,7 @@ async fn inventory_sweep(#[values(false, true)] fail: bool) -> Result<()> {
     let watermark = utc_now() - TimeDelta::days(10);
     let old = watermark - TimeDelta::days(2);
     let mut entries = store
-        .read_dir_all(base, None)
+        .list(Some(base))
         .map_ok(|meta| InventoryEntry {
             path: meta.location,
             size: meta.size,
@@ -201,7 +201,7 @@ async fn inventory_protects_verified_young_objects() -> Result<()> {
     let mut entries = old
         .table_state
         .storage
-        .read_dir_all(&old.table_state.base, None)
+        .list(Some(&old.table_state.base))
         .try_filter(|m| future::ready(matches!(m.location.extension(), Some("blob" | "lance"))))
         .map_ok(|m| InventoryEntry {
             path: m.location,

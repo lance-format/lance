@@ -74,7 +74,7 @@ impl InvertedIndex {
         let io_parallelism = self.store.io_parallelism().max(1);
         let mut count = 0u64;
         let mut previous_row = None;
-        for part in &self.partitions {
+        for part in self.partitions.iter() {
             let token_ids: Vec<u32> = terms
                 .iter()
                 .filter_map(|term| part.tokens.get(term))

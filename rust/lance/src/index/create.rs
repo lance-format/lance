@@ -29,9 +29,14 @@ use crate::{
     },
 };
 use futures::{FutureExt, future::BoxFuture};
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+use lance_index::resources::{
+    FtsMemoryLimit, IndexBuildOptions,
+    admission::{process_index_build_coordinator, resolve_index_build_options},
+};
 use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url};
 use lance_index::{
     metrics::NoOpMetricsCollector,
@@ -45,7 +50,7 @@ use std::{collections::HashMap, future::IntoFuture, sync::Arc};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{RecordBatchIterator, RecordBatchReader};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_datafusion::utils::reader_to_stream;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
@@ -74,7 +79,9 @@ fn resolved_inverted_params(params: &ScalarIndexParams) -> Result<InvertedIndexP
     Ok(serde_json::from_value(provided)?)
 }
 
-fn scalar_params_from_inverted(params: &InvertedIndexParams) -> Result<ScalarIndexParams> {
+pub(super) fn scalar_params_from_inverted(
+    params: &InvertedIndexParams,
+) -> Result<ScalarIndexParams> {
     Ok(ScalarIndexParams::new("inverted".to_string()).with_params(&params.to_training_json()?))
 }
 
@@ -86,7 +93,7 @@ struct ResolvedSegmentTarget {
 }
 
 /// Shared build configuration for [`CreateIndexBuilder`] and [`IndexSegmentBuilder`].
-struct IndexBuildOptions<'a> {
+struct IndexBuildRequest<'a> {
     columns: Vec<String>,
     index_type: IndexType,
     params: &'a dyn IndexParams,
@@ -95,13 +102,14 @@ struct IndexBuildOptions<'a> {
     index_uuid: Option<Uuid>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
+    resource_options: IndexBuildOptions,
     /// `None` when the build is part of an operation it would misreport.
     memory_operation: Option<ObservedOperation>,
     /// Skips checks that only new indexes must pass (see [`InvertedIndexParams::validate_for_creation`]).
     is_copy_of_existing: bool,
 }
 
-impl<'a> IndexBuildOptions<'a> {
+impl<'a> IndexBuildRequest<'a> {
     fn new(columns: &[&str], index_type: IndexType, params: &'a dyn IndexParams) -> Self {
         lance_index::registry::ensure_table_details_capabilities_registered();
         Self {
@@ -113,14 +121,56 @@ impl<'a> IndexBuildOptions<'a> {
             index_uuid: None,
             preprocessed_data: None,
             progress: Arc::new(NoopIndexBuildProgress),
+            resource_options: IndexBuildOptions::default(),
             memory_operation: Some(ObservedOperation::CreateIndex),
             is_copy_of_existing: false,
         }
     }
 
+    fn check_build_resources(&self) -> Result<()> {
+        self.resource_options.validate()?;
+        let coordinator = process_index_build_coordinator();
+        if !self.resource_options.is_bounded() && coordinator.is_none() {
+            return Ok(());
+        }
+        let params = self.params.as_any();
+        let memory_limit_mb = if self.index_type == IndexType::Inverted
+            && let Some(params) = params.downcast_ref::<InvertedIndexParams>()
+        {
+            params
+                .explicit_memory_limit_mb()
+                .map(|limit| {
+                    usize::try_from(limit).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "FTS memory_limit_mb={limit} does not fit usize"
+                        ))
+                    })
+                })
+                .transpose()?
+        } else if let Some(params) = params.downcast_ref::<ScalarIndexParams>()
+            && (self.index_type == IndexType::Inverted
+                || (self.index_type == IndexType::Scalar
+                    && scalar_plugin_name(&params.index_type).eq_ignore_ascii_case("inverted")))
+        {
+            FtsMemoryLimit::parse(params.params.as_deref().unwrap_or("{}"))?.memory_limit_mb
+        } else {
+            None
+        };
+        let options = self
+            .resource_options
+            .clone()
+            .with_fts_memory_limit_mb(memory_limit_mb)?;
+        resolve_index_build_options(options, coordinator.as_deref())?
+            .require_unbounded(&format!("{} create", self.index_type))
+    }
+
     fn with_preprocessed_data(self, reader: Box<dyn RecordBatchReader + Send + 'static>) -> Self {
+        // Arrow panics on a dictionary with more entries than its keys address when a trainer
+        // combines or sorts the rows.
+        let schema = reader.schema();
+        let batches = reader.map(|batch| batch.map(trim_batch_dictionaries));
         self.with_preprocessed_stream(
-            reader_to_stream(reader),
+            reader_to_stream(Box::new(RecordBatchIterator::new(batches, schema))),
             TrainingCriteria::new(TrainingOrdering::Values).with_row_addr(),
         )
     }
@@ -284,7 +334,7 @@ fn resolve_segment_target(
 /// not open the fragment reuse index for scalar builds.
 pub struct IndexSegmentBuilder<'a> {
     dataset: &'a Dataset,
-    options: IndexBuildOptions<'a>,
+    options: IndexBuildRequest<'a>,
     name_hint: Option<String>,
 }
 
@@ -297,7 +347,7 @@ impl<'a> IndexSegmentBuilder<'a> {
     ) -> Self {
         Self {
             dataset,
-            options: IndexBuildOptions::new(columns, index_type, params),
+            options: IndexBuildRequest::new(columns, index_type, params),
             name_hint: None,
         }
     }
@@ -345,10 +395,33 @@ impl<'a> IndexSegmentBuilder<'a> {
         self
     }
 
+    /// Set operation limits in bytes. Staged segment builds currently refuse
+    /// configured limits before beginning training.
+    ///
+    /// ```
+    /// # use lance::{Dataset, IndexBuildOptions};
+    /// # use lance::index::DatasetIndexExt;
+    /// # use lance_index::{IndexType, scalar::ScalarIndexParams};
+    /// # fn example(dataset: &Dataset) {
+    /// let params = ScalarIndexParams::default();
+    /// let segment = dataset
+    ///     .index_segment_builder(&["id"], IndexType::BTree, &params)
+    ///     .with_index_build_options(IndexBuildOptions {
+    ///         memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///         ..Default::default()
+    ///     });
+    /// # }
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.options.resource_options = options;
+        self
+    }
+
     /// Build the uncommitted physical [`IndexSegment`] without mutating or
     /// committing to the dataset.
     #[instrument(skip_all)]
     pub async fn execute(mut self) -> Result<IndexSegment> {
+        self.options.check_build_resources()?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
@@ -381,7 +454,7 @@ impl<'a> IndexSegmentBuilder<'a> {
 }
 
 fn execute_segment<'a>(
-    options: &'a mut IndexBuildOptions<'_>,
+    options: &'a mut IndexBuildRequest<'_>,
     dataset: &'a Dataset,
     name_hint: Option<&'a str>,
     artifacts: &'a mut CommitArtifacts,
@@ -422,7 +495,7 @@ fn execute_segment<'a>(
         // silently train a different model later.
         if !train
             && options.train
-            && !dataset.table_state.fragment_bitmap.is_empty()
+            && !dataset.fragment_bitmap().is_empty()
             && let Some(params) = options.params.as_any().downcast_ref::<VectorIndexParams>()
             && vector_params_have_precomputed_ivf(params)
         {
@@ -722,12 +795,7 @@ fn execute_segment<'a>(
         let fragment_bitmap: Vec<u32> = if train {
             match &options.fragments {
                 Some(fragment_ids) => fragment_ids.clone(),
-                None => dataset
-                    .table_state
-                    .fragment_bitmap
-                    .as_ref()
-                    .iter()
-                    .collect(),
+                None => dataset.fragment_bitmap().as_ref().iter().collect(),
             }
         } else {
             Vec::new()
@@ -764,7 +832,7 @@ impl<'a> IntoFuture for IndexSegmentBuilder<'a> {
 
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
-    options: IndexBuildOptions<'a>,
+    options: IndexBuildRequest<'a>,
     name: Option<String>,
     replace: bool,
     /// Transaction properties to store with this commit.
@@ -780,11 +848,36 @@ impl<'a> CreateIndexBuilder<'a> {
     ) -> Self {
         Self {
             dataset,
-            options: IndexBuildOptions::new(columns, index_type, params),
+            options: IndexBuildRequest::new(columns, index_type, params),
             name: None,
             replace: false,
             transaction_properties: None,
         }
+    }
+
+    /// Set execution limits in bytes for the entire build.
+    ///
+    /// Dataset build routes currently refuse these limits before starting work.
+    /// The FTS worker memory setting in MiB conflicts with an explicit operation
+    /// memory limit. With no operation limits or process policy, that setting
+    /// continues to tune the existing FTS worker.
+    ///
+    /// ```
+    /// # use lance::{Dataset, IndexBuildOptions};
+    /// # use lance::index::CreateIndexBuilder;
+    /// # use lance_index::{IndexType, scalar::ScalarIndexParams};
+    /// # fn example(dataset: &mut Dataset) {
+    /// let params = ScalarIndexParams::default();
+    /// let builder = CreateIndexBuilder::new(dataset, &["value"], IndexType::BTree, &params)
+    ///     .with_index_build_options(IndexBuildOptions {
+    ///         memory_limit_bytes: Some(256 * 1024 * 1024),
+    ///         ..Default::default()
+    ///     });
+    /// # }
+    /// ```
+    pub fn with_index_build_options(mut self, options: IndexBuildOptions) -> Self {
+        self.options.resource_options = options;
+        self
     }
 
     /// Mark the parameters as copied from an existing index, skipping the checks
@@ -870,6 +963,7 @@ impl<'a> CreateIndexBuilder<'a> {
     /// Caller-supplied UUIDs and cancelled builds remain for dataset cleanup.
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
+        self.options.check_build_resources()?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
@@ -994,6 +1088,7 @@ impl<'a> CreateIndexBuilder<'a> {
 
     #[instrument(skip_all)]
     async fn execute(mut self) -> Result<IndexMetadata> {
+        self.options.check_build_resources()?;
         self.dataset.ensure_published()?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
@@ -1191,13 +1286,7 @@ impl<'a> CreateIndexBuilder<'a> {
             )));
         }
 
-        let all_fragment_ids: Vec<u32> = self
-            .dataset
-            .table_state
-            .fragment_bitmap
-            .as_ref()
-            .iter()
-            .collect();
+        let all_fragment_ids: Vec<u32> = self.dataset.fragment_bitmap().as_ref().iter().collect();
         if !train || all_fragment_ids.is_empty() {
             let segment_uuid = Uuid::new_v4();
             artifacts
@@ -1438,7 +1527,7 @@ async fn should_train_index(
         return Ok(false);
     }
 
-    if dataset.table_state.fragment_bitmap.is_empty() {
+    if dataset.fragment_bitmap().is_empty() {
         return Ok(false);
     }
 
@@ -1468,7 +1557,7 @@ fn vector_params_have_precomputed_ivf(params: &VectorIndexParams) -> bool {
 fn effective_vector_fragments(dataset: &Dataset, fragments: Option<&[u32]>) -> Option<Vec<u32>> {
     let fragments = Dataset::normalize_fragment_ids(fragments?);
     let fragment_bitmap: roaring::RoaringBitmap = fragments.iter().copied().collect();
-    (fragment_bitmap != *dataset.table_state.fragment_bitmap).then_some(fragments)
+    (fragment_bitmap != **dataset.fragment_bitmap()).then_some(fragments)
 }
 
 /// Validate that a user-supplied `index_uuid` is permitted for this build.
@@ -4247,7 +4336,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             logical.calculate_included_frags().await.unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref().clone()
+            dataset.fragment_bitmap().as_ref().clone()
         );
 
         let mut trimmed = staged.clone();
@@ -4288,16 +4377,12 @@ mod tests {
             "unexpected merge error: {err}"
         );
 
-        let expected_dataset_version = staged
-            .iter()
-            .map(|segment| segment.dataset_version)
-            .min()
-            .unwrap();
+        let merge_version = dataset.manifest.version;
         let merged = dataset.merge_existing_index_segments(staged).await.unwrap();
-        assert_eq!(merged.dataset_version, expected_dataset_version);
+        assert_eq!(merged.dataset_version, merge_version);
         assert_eq!(
             merged.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert!(
             merged
@@ -4315,7 +4400,7 @@ mod tests {
             .load_indices_by_name("value_bloom_merged")
             .await
             .unwrap();
-        assert_eq!(committed[0].dataset_version, expected_dataset_version);
+        assert_eq!(committed[0].dataset_version, merge_version);
         let merged_logical = crate::index::scalar_logical::open_named_scalar_index(
             &dataset,
             "value",
@@ -4481,7 +4566,7 @@ mod tests {
 
         assert_eq!(
             segment.fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
     }
 
@@ -5260,7 +5345,7 @@ mod tests {
         .unwrap();
 
         let staged_coverage = staged.fragment_bitmap.clone().unwrap();
-        let live = dataset.table_state.fragment_bitmap.as_ref();
+        let live = dataset.fragment_bitmap().as_ref();
         assert!(
             !staged_coverage.is_subset(live) && !staged_coverage.is_disjoint(live),
             "precondition: the staged coverage must be partly retired, staged {staged_coverage:?} live {live:?}"
@@ -5291,7 +5376,7 @@ mod tests {
             .expect("a merged segment records its coverage");
         assert_eq!(
             coverage,
-            &(&staged_coverage & dataset.table_state.fragment_bitmap.as_ref()),
+            &(&staged_coverage & dataset.fragment_bitmap().as_ref()),
             "with no applicable mapping the claim is exactly the staged fragments still live"
         );
         assert!(
@@ -5410,7 +5495,7 @@ mod tests {
             .as_ref()
             .expect("a merged segment records its coverage");
         assert!(
-            coverage.is_disjoint(dataset.table_state.fragment_bitmap.as_ref()),
+            coverage.is_disjoint(dataset.fragment_bitmap().as_ref()),
             "a merge with no applicable mapping must not claim live fragments, got {coverage:?}"
         );
         assert!(
@@ -5708,8 +5793,7 @@ mod tests {
             );
             assert!(
                 row_addrs.iter().all(|row_addr| dataset
-                    .table_state
-                    .fragment_bitmap
+                    .fragment_bitmap()
                     .contains(RowAddress::from(u64::from(*row_addr)).fragment_id())),
                 "{index_type:?} merge returned retired row addresses (compacted: {compact})"
             );
@@ -6261,7 +6345,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            !dataset.table_state.fragment_bitmap.contains(0),
+            !dataset.fragment_bitmap().contains(0),
             "compaction should retire fragment 0"
         );
 
@@ -6451,7 +6535,7 @@ mod tests {
                 "vector",
                 vec![IndexSegment::new(
                     uuid,
-                    dataset.table_state.fragment_bitmap.as_ref().clone(),
+                    dataset.fragment_bitmap().as_ref().clone(),
                     [dataset.schema().field("vector").unwrap().id],
                     Arc::new(vector_index_details(&params, None)),
                     IndexType::IvfHnswFlat.version(),
@@ -6467,7 +6551,7 @@ mod tests {
         assert_eq!(indices[0].uuid, uuid);
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap(),
-            dataset.table_state.fragment_bitmap.as_ref()
+            dataset.fragment_bitmap().as_ref()
         );
         assert_eq!(indices[0].dataset_version, source_dataset_version);
 
@@ -6477,7 +6561,7 @@ mod tests {
                 "vector",
                 vec![IndexSegment::new(
                     Uuid::new_v4(),
-                    dataset.table_state.fragment_bitmap.as_ref().clone(),
+                    dataset.fragment_bitmap().as_ref().clone(),
                     [dataset.schema().field("vector").unwrap().id],
                     Arc::new(vector_index_details(&params, None)),
                     IndexType::IvfHnswFlat.version(),

@@ -6,6 +6,7 @@
 //! This module provides a namespace implementation that uses a manifest table
 //! to track tables and nested namespaces.
 
+use super::DirectoryNamespace;
 use super::manifest_feature_flags::{
     FLAG_ESCAPED_OBJECT_IDS, READER_FEATURE_FLAGS_KEY, WRITER_FEATURE_FLAGS_KEY, ensure_readable,
     ensure_writable, reader_flags, writer_flags,
@@ -14,7 +15,6 @@ use super::snapshot::SnapshotReader;
 use arrow::array::builder::{ListBuilder, StringBuilder};
 use arrow::array::{Array, ListArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef};
-use arrow_ipc::reader::StreamReader;
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
 use datafusion_physical_plan::{
@@ -64,10 +64,9 @@ use lance_table::format::{Fragment, IndexMetadata, Manifest};
 use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::transaction::validate_non_reusable_field_id_transition;
 use roaring::RoaringBitmap;
-use std::io::Cursor;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     ops::{Deref, DerefMut},
     sync::{Arc, LazyLock, Mutex as StdMutex, MutexGuard as StdMutexGuard},
@@ -514,12 +513,50 @@ impl<M: ManifestStreamMutation> ManifestRewriteShared<M> {
     }
 }
 
+/// The namespaces that must exist for a new object, checked against the rows a rewrite
+/// reads, so that a namespace dropped after the caller's own check is noticed.
+struct ParentNamespaces {
+    /// Object ids not seen yet. Ordered, so the outermost missing level is reported.
+    missing: BTreeSet<String>,
+}
+
+impl ParentNamespaces {
+    fn new<'a>(object_ids: impl IntoIterator<Item = &'a str>) -> Self {
+        // Names escape the delimiter, so each one in an id ends the id of a parent.
+        let missing = object_ids
+            .into_iter()
+            .flat_map(|id| {
+                id.match_indices(DELIMITER)
+                    .map(move |(end, _)| id[..end].to_string())
+            })
+            .collect();
+        Self { missing }
+    }
+
+    fn observe(&mut self, object_id: &str, object_type: ObjectType) {
+        if object_type == ObjectType::Namespace {
+            self.missing.remove(object_id);
+        }
+    }
+
+    fn ensure_all_found(&self) -> Result<()> {
+        if let Some(object_id) = self.missing.first() {
+            return Err(NamespaceError::NamespaceNotFound {
+                message: format!("parent namespace '{}'", object_id),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 struct UpsertManifestMutation {
     entries: Vec<ManifestEntry>,
     base_objects: Vec<Option<Vec<String>>>,
     entry_positions: HashMap<String, usize>,
     matched: Vec<bool>,
     when_matched: WhenMatched,
+    parents: ParentNamespaces,
 }
 
 impl UpsertManifestMutation {
@@ -538,12 +575,18 @@ impl UpsertManifestMutation {
         if !entry_base_objects.is_empty() {
             entry_base_objects[0] = base_objects;
         }
+        let mut parents = ParentNamespaces::new(entries.iter().map(|e| e.object_id.as_str()));
+        // One batch may add a namespace together with its children.
+        for entry in &entries {
+            parents.observe(&entry.object_id, entry.object_type);
+        }
         Self {
             entries,
             base_objects: entry_base_objects,
             entry_positions,
             matched,
             when_matched,
+            parents,
         }
     }
 
@@ -568,6 +611,7 @@ impl ManifestStreamMutation for UpsertManifestMutation {
         output: &mut ManifestBatchBuilder,
         index_data: &mut ManifestIndexAccumulator,
     ) -> Result<()> {
+        self.parents.observe(&row.object_id, row.object_type);
         if let Some(index) = self.entry_positions.get(&row.object_id).copied() {
             match self.when_matched {
                 WhenMatched::Fail => {
@@ -580,6 +624,9 @@ impl ManifestStreamMutation for UpsertManifestMutation {
                     .into());
                 }
                 WhenMatched::UpdateAll => {
+                    if row.location != self.entries[index].location {
+                        return Err(table_changed_error(&row.object_id));
+                    }
                     self.matched[index] = true;
                     output.append(index_data, self.entry_row(index))?;
                     return Ok(());
@@ -613,8 +660,12 @@ impl ManifestStreamMutation for UpsertManifestMutation {
         output: &mut ManifestBatchBuilder,
         index_data: &mut ManifestIndexAccumulator,
     ) -> Result<()> {
+        self.parents.ensure_all_found()?;
         for index in 0..self.entries.len() {
             if !self.matched[index] {
+                if matches!(self.when_matched, WhenMatched::UpdateAll) {
+                    return Err(table_changed_error(&self.entries[index].object_id));
+                }
                 output.append(index_data, self.entry_row(index))?;
             }
         }
@@ -632,19 +683,72 @@ impl ManifestStreamMutation for UpsertManifestMutation {
             WhenMatched::Fail => ConflictResolution::FailIfExists(
                 self.entries.iter().map(|e| e.object_id.clone()).collect(),
             ),
-            // Metadata upsert is last-writer-wins: re-read and re-apply.
+            // Metadata update is last-writer-wins: re-read and re-apply.
             _ => ConflictResolution::Retry,
         }
     }
 }
 
+/// The entry an operation read is gone or names another location, so the operation
+/// must not touch the files at the location it read.
+fn table_changed_error(object_id: &str) -> Error {
+    NamespaceError::ConcurrentModification {
+        message: format!(
+            "Table '{}' was concurrently removed, renamed or replaced by another operation",
+            object_id
+        ),
+    }
+    .into()
+}
+
+/// Finds tables whose storage a recursive delete of `table_path` would also remove.
+/// Registrations can share storage, across namespaces too.
+#[derive(Clone)]
+struct DropGuard {
+    root: String,
+    base_path: Path,
+    session: Option<Arc<Session>>,
+    object_id: String,
+    location: String,
+    table_path: Path,
+}
+
+impl DropGuard {
+    fn check(&self, other_id: &str, other_location: &str) -> Result<()> {
+        let other_path = ManifestNamespace::resolve_location(
+            &self.root,
+            &self.base_path,
+            self.session.as_ref(),
+            other_location,
+        )?;
+        if self.table_path.prefix_matches(&other_path)
+            || other_path.prefix_matches(&self.table_path)
+        {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "Refusing to drop table '{}': location '{}' overlaps table '{}' at '{}'. Use deregister_table to remove only the registration",
+                    self.object_id, self.location, other_id, other_location
+                ),
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 struct DeleteObjectMutation {
     object_id: String,
+    /// Delete the object only while it is still registered at this location.
+    location: Option<String>,
+    /// Keep the object if another table uses its files, which the caller will delete.
+    drop_guard: Option<DropGuard>,
+    overlap: Option<LanceError>,
     deleted: bool,
 }
 
 impl ManifestStreamMutation for DeleteObjectMutation {
-    type Output = ();
+    /// Whether this mutation deleted the object, rather than finding it already gone.
+    type Output = bool;
 
     fn process_existing_row(
         &mut self,
@@ -652,9 +756,17 @@ impl ManifestStreamMutation for DeleteObjectMutation {
         output: &mut ManifestBatchBuilder,
         index_data: &mut ManifestIndexAccumulator,
     ) -> Result<()> {
-        if row.object_id == self.object_id {
+        if row.object_id == self.object_id
+            && (self.location.is_none() || row.location == self.location)
+        {
             self.deleted = true;
             return Ok(());
+        }
+        if self.overlap.is_none()
+            && row.object_type == ObjectType::Table
+            && let (Some(guard), Some(location)) = (&self.drop_guard, &row.location)
+        {
+            self.overlap = guard.check(&row.object_id, location).err();
         }
 
         output.append(
@@ -674,6 +786,95 @@ impl ManifestStreamMutation for DeleteObjectMutation {
         _output: &mut ManifestBatchBuilder,
         _index_data: &mut ManifestIndexAccumulator,
     ) -> Result<()> {
+        // An entry that is already gone is reported by the caller instead.
+        if self.deleted
+            && let Some(error) = self.overlap.take()
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> CopyOnWriteMutation<Self::Output> {
+        if self.deleted {
+            CopyOnWriteMutation::updated(true)
+        } else {
+            CopyOnWriteMutation::unchanged(false)
+        }
+    }
+
+    fn conflict_resolution(&self) -> ConflictResolution<Self::Output> {
+        // If a concurrent writer already removed the object, the delete is satisfied.
+        ConflictResolution::SucceedIfAbsent {
+            object_id: self.object_id.clone(),
+            output: false,
+        }
+    }
+}
+
+/// Delete a namespace only if the rewrite finds nothing inside it, so that a child added
+/// after the caller's own check is not left without its namespace.
+struct DeleteNamespaceMutation {
+    object_id: String,
+    child_prefix: String,
+    child_count: usize,
+    deleted: bool,
+}
+
+impl DeleteNamespaceMutation {
+    fn new(object_id: String) -> Self {
+        Self {
+            child_prefix: format!("{object_id}{DELIMITER}"),
+            object_id,
+            child_count: 0,
+            deleted: false,
+        }
+    }
+}
+
+impl ManifestStreamMutation for DeleteNamespaceMutation {
+    type Output = ();
+
+    fn process_existing_row(
+        &mut self,
+        row: ManifestRowValue,
+        output: &mut ManifestBatchBuilder,
+        index_data: &mut ManifestIndexAccumulator,
+    ) -> Result<()> {
+        if row.object_id == self.object_id && row.object_type == ObjectType::Namespace {
+            self.deleted = true;
+            return Ok(());
+        }
+        if row.object_id.starts_with(&self.child_prefix) {
+            self.child_count += 1;
+        }
+
+        output.append(
+            index_data,
+            ManifestOutputRow {
+                object_id: &row.object_id,
+                object_type: row.object_type,
+                location: row.location.as_deref(),
+                metadata: row.metadata.as_deref(),
+                base_objects: row.base_objects.as_deref(),
+            },
+        )
+    }
+
+    fn append_rows(
+        &mut self,
+        _output: &mut ManifestBatchBuilder,
+        _index_data: &mut ManifestIndexAccumulator,
+    ) -> Result<()> {
+        if self.deleted && self.child_count > 0 {
+            return Err(NamespaceError::NamespaceNotEmpty {
+                message: format!(
+                    "'{}' (contains {} child objects)",
+                    self.object_id, self.child_count
+                ),
+            }
+            .into());
+        }
         Ok(())
     }
 
@@ -686,7 +887,6 @@ impl ManifestStreamMutation for DeleteObjectMutation {
     }
 
     fn conflict_resolution(&self) -> ConflictResolution<Self::Output> {
-        // If a concurrent writer already removed the object, the delete is satisfied.
         ConflictResolution::SucceedIfAbsent {
             object_id: self.object_id.clone(),
             output: (),
@@ -703,14 +903,17 @@ struct RenameObjectMutation {
     source_object_id: String,
     destination_object_id: String,
     source_row: Option<ManifestRowValue>,
+    parents: ParentNamespaces,
 }
 
 impl RenameObjectMutation {
     fn new(source_object_id: String, destination_object_id: String) -> Self {
+        let parents = ParentNamespaces::new([destination_object_id.as_str()]);
         Self {
             source_object_id,
             destination_object_id,
             source_row: None,
+            parents,
         }
     }
 }
@@ -724,6 +927,7 @@ impl ManifestStreamMutation for RenameObjectMutation {
         output: &mut ManifestBatchBuilder,
         index_data: &mut ManifestIndexAccumulator,
     ) -> Result<()> {
+        self.parents.observe(&row.object_id, row.object_type);
         if row.object_id == self.source_object_id {
             self.source_row = Some(row);
             return Ok(());
@@ -756,6 +960,7 @@ impl ManifestStreamMutation for RenameObjectMutation {
         output: &mut ManifestBatchBuilder,
         index_data: &mut ManifestIndexAccumulator,
     ) -> Result<()> {
+        self.parents.ensure_all_found()?;
         let source_row =
             self.source_row
                 .take()
@@ -2624,7 +2829,7 @@ impl ManifestNamespace {
         // `_versions/` should only contain manifest files, so probing the first entry is enough
         // to distinguish declared-only tables (empty `_versions/`) from created tables.
         Ok(storage
-            .list(Some(versions_path))
+            .list(Some(&versions_path))
             .try_next()
             .await?
             .is_some())
@@ -2646,6 +2851,15 @@ impl ManifestNamespace {
     /// base path captured at build time, which a relative root does not follow
     /// when the current directory changes.
     fn join_location(&self, location: &str) -> Result<lance_io::storage::Path> {
+        Self::resolve_location(&self.root, &self.base_path, self.session.as_ref(), location)
+    }
+
+    fn resolve_location(
+        root: &str,
+        base_path: &Path,
+        session: Option<&Arc<Session>>,
+        location: &str,
+    ) -> Result<Path> {
         let mut canonical = String::new();
         for segment in location.split('/') {
             if segment.is_empty() || segment == "." {
@@ -2677,18 +2891,15 @@ impl ManifestNamespace {
             canonical.push_str(segment);
         }
         if canonical.is_empty() {
-            return Ok(self.base_path.clone());
+            return Ok(base_path.clone());
         }
-        let registry = self
-            .session
-            .as_ref()
+        let registry = session
             .map(|session| session.store_registry())
             .unwrap_or_else(|| Arc::new(StorageRegistry::default()));
-        match Self::provider_path_under_base(registry, &self.root, &self.base_path, &canonical) {
+        match Self::provider_path_under_base(registry, root, base_path, &canonical) {
             Ok(path) => Ok(path),
             Err(_) => Ok(lance_io::storage::Path::parse(format!(
-                "{}/{canonical}",
-                self.base_path
+                "{base_path}/{canonical}"
             ))?),
         }
     }
@@ -2696,6 +2907,17 @@ impl ManifestNamespace {
     async fn location_has_actual_manifests(&self, location: &str) -> Result<bool> {
         let path = self.join_location(location)?;
         Self::path_has_actual_manifests(&self.storage, &path).await
+    }
+
+    fn drop_guard(&self, object_id: &str, location: &str, table_path: Path) -> DropGuard {
+        DropGuard {
+            root: self.root.clone(),
+            base_path: self.base_path.clone(),
+            session: self.session.clone(),
+            object_id: object_id.to_string(),
+            location: location.to_string(),
+            table_path,
+        }
     }
 
     // Validate the recursive delete before removing the manifest row. Registrations
@@ -2728,6 +2950,7 @@ impl ManifestNamespace {
             .into());
         }
 
+        let guard = self.drop_guard(object_id, location, table_path.clone());
         let (mut scanner, has_escaped_ids) = self.manifest_scanner().await?;
         scanner.filter("object_type = 'table'")?;
         scanner.project(&["object_id", "location"])?;
@@ -2741,17 +2964,7 @@ impl ManifestNamespace {
                     continue;
                 }
                 let other_location = Self::required_string_value(locations, row, "location")?;
-                let other_path = self.join_location(other_location)?;
-                if table_path.prefix_matches(&other_path) || other_path.prefix_matches(&table_path)
-                {
-                    return Err(NamespaceError::InvalidInput {
-                        message: format!(
-                            "Refusing to drop table '{}': location '{}' overlaps table '{}' at '{}'. Use deregister_table to remove only the registration",
-                            object_id, location, other_id, other_location
-                        ),
-                    }
-                    .into());
-                }
+                guard.check(other_id, other_location)?;
             }
         }
         Ok(table_path)
@@ -2890,7 +3103,8 @@ impl ManifestNamespace {
     /// Insert one or more entries into the manifest table with metadata and base_objects.
     ///
     /// This is the unified entry point for both single and batch inserts.
-    /// If any entry already exists (matching object_id), the entire batch fails.
+    /// If any entry already exists (matching object_id), or the parent namespace of any
+    /// entry does not, the entire batch fails.
     pub async fn insert_into_manifest_with_metadata(
         &self,
         entries: Vec<ManifestEntry>,
@@ -2900,7 +3114,9 @@ impl ManifestNamespace {
             .await
     }
 
-    async fn upsert_into_manifest_with_metadata(
+    /// Update entries that are still registered at the given locations. Fails if any of
+    /// them is gone or names another location.
+    async fn update_in_manifest_with_metadata(
         &self,
         entries: Vec<ManifestEntry>,
         base_objects: Option<Vec<String>>,
@@ -2927,9 +3143,25 @@ impl ManifestNamespace {
 
     /// Delete an entry from the manifest table
     pub async fn delete_from_manifest(&self, object_id: &str) -> Result<()> {
-        let object_id = object_id.to_string();
+        self.delete_object_from_manifest(object_id, None, None)
+            .await?;
+        Ok(())
+    }
+
+    /// Delete an entry, or only an entry registered at `location` when one is given.
+    /// Returns false if there was no such entry to delete, and an error if `drop_guard`
+    /// finds that another table uses its files.
+    async fn delete_object_from_manifest(
+        &self,
+        object_id: &str,
+        location: Option<&str>,
+        drop_guard: Option<DropGuard>,
+    ) -> Result<bool> {
         self.rewrite_manifest("Failed to delete from manifest", || DeleteObjectMutation {
-            object_id: object_id.clone(),
+            object_id: object_id.to_string(),
+            location: location.map(str::to_string),
+            drop_guard: drop_guard.clone(),
+            overlap: None,
             deleted: false,
         })
         .await
@@ -3583,41 +3815,9 @@ impl LanceNamespace for ManifestNamespace {
             }
         }
 
-        // Validate that request_data is provided
-        if data.is_empty() {
-            return Err(NamespaceError::InvalidInput {
-                message: "Request data (Arrow IPC stream) is required for create_table".to_string(),
-            }
-            .into());
-        }
-
-        // Write the data using Lance Dataset
-        let cursor = Cursor::new(data.to_vec());
-        let stream_reader = StreamReader::try_new(cursor, None).map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to read IPC stream: {:?}", e),
-            })
-        })?;
-
-        let batches: Vec<RecordBatch> = stream_reader
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| {
-            lance_core::Error::from(NamespaceError::Internal {
-                message: format!("Failed to collect batches: {:?}", e),
-            })
-        })?;
-
-        if batches.is_empty() {
-            return Err(NamespaceError::Internal {
-                message: "No data provided for table creation".to_string(),
-            }
-            .into());
-        }
-
-        let schema = batches[0].schema();
-        let batch_results: Vec<std::result::Result<RecordBatch, arrow_schema::ArrowError>> =
-            batches.into_iter().map(Ok).collect();
-        let reader = RecordBatchIterator::new(batch_results, schema);
+        // A stream without batches still has a schema and creates an empty table.
+        let (reader, _num_rows) =
+            DirectoryNamespace::ipc_reader_from_request_data(&data, "create_table")?;
 
         let mut write_storage_options = self.storage_options.clone().unwrap_or_default();
         if let Some(request_storage_options) = request.storage_options.as_ref() {
@@ -3640,7 +3840,7 @@ impl LanceNamespace for ManifestNamespace {
             store_params: Some(store_params),
             ..Default::default()
         };
-        let dataset = Dataset::write(Box::new(reader), &table_uri, Some(write_params))
+        let dataset = Dataset::write(reader, &table_uri, Some(write_params))
             .await
             .map_err(|e| {
                 lance_core::Error::from(NamespaceError::Internal {
@@ -3652,7 +3852,9 @@ impl LanceNamespace for ManifestNamespace {
         if overwriting_existing_table {
             let metadata =
                 Self::serialize_metadata(request.properties.as_ref(), "table", &object_id)?;
-            self.upsert_into_manifest_with_metadata(
+            // Adding the entry back after a concurrent rename would leave two names for
+            // one directory, and after a drop a name without data.
+            self.update_in_manifest_with_metadata(
                 vec![ManifestEntry {
                     object_id,
                     object_type: ObjectType::Table,
@@ -3738,7 +3940,19 @@ impl LanceNamespace for ManifestNamespace {
                     .preflight_remove_dir_all(&table_path)
                     .boxed()
                     .await?;
-                self.delete_from_manifest(&object_id).boxed().await?;
+                // The directory belongs to this table only while its entry names it. A
+                // concurrent rename moves the entry to another name and a deregister
+                // keeps the data, so delete the files only after deleting that entry. The
+                // guard also refuses if a table was registered at the location since the
+                // check above.
+                let guard = self.drop_guard(&object_id, &info.location, table_path.clone());
+                if !self
+                    .delete_object_from_manifest(&object_id, Some(&info.location), Some(guard))
+                    .boxed()
+                    .await?
+                {
+                    return Err(table_changed_error(&object_id));
+                }
 
                 // Remove the table directory
                 self.storage
@@ -4103,7 +4317,11 @@ impl LanceNamespace for ManifestNamespace {
             };
         }
 
-        self.delete_from_manifest(&object_id).boxed().await?;
+        self.rewrite_manifest("Failed to delete from manifest", || {
+            DeleteNamespaceMutation::new(object_id.clone())
+        })
+        .boxed()
+        .await?;
 
         Ok(DropNamespaceResponse::default())
     }
@@ -4591,7 +4809,7 @@ mod tests {
     use lance_namespace::models::{
         CreateNamespaceRequest, CreateTableRequest, DeclareTableRequest, DeregisterTableRequest,
         DescribeTableRequest, DropNamespaceRequest, DropTableRequest, ListTablesRequest,
-        RegisterTableRequest, TableExistsRequest,
+        RegisterTableRequest, RenameTableRequest, TableExistsRequest,
     };
     use lance_table::feature_flags::FLAG_UNKNOWN;
     use lance_table::format::{
@@ -4786,7 +5004,7 @@ mod tests {
     }
 
     impl ManifestStreamMutation for ConcurrentDeleteBeforeCommitMutation {
-        type Output = ();
+        type Output = bool;
 
         fn process_existing_row(
             &mut self,
@@ -4823,7 +5041,7 @@ mod tests {
         fn conflict_resolution(&self) -> ConflictResolution<Self::Output> {
             ConflictResolution::SucceedIfAbsent {
                 object_id: self.target.clone(),
-                output: (),
+                output: false,
             }
         }
     }
@@ -4851,7 +5069,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_DATA_DIR);
-        let mut stream = manifest_ns.storage.read_dir_all(&data_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&data_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());
@@ -4865,7 +5083,7 @@ mod tests {
             .clone()
             .join(MANIFEST_TABLE_NAME)
             .join(LANCE_INDICES_DIR);
-        let mut stream = manifest_ns.storage.read_dir_all(&index_dir, None);
+        let mut stream = manifest_ns.storage.list(Some(&index_dir));
         let mut paths = HashSet::new();
         while let Some(meta) = stream.next().await.transpose().unwrap() {
             paths.insert(meta.location.to_string());
@@ -5577,8 +5795,9 @@ mod tests {
             .unwrap();
         assert_eq!(initial.location, "initial.lance");
 
+        manifest_ns.delete_from_manifest("source").await.unwrap();
         manifest_ns
-            .upsert_into_manifest_with_metadata(
+            .insert_into_manifest_with_metadata(
                 vec![ManifestEntry {
                     object_id: "source".to_string(),
                     object_type: ObjectType::Table,
@@ -6490,6 +6709,9 @@ mod tests {
                 ConcurrentDeleteBeforeCommitMutation {
                     inner: DeleteObjectMutation {
                         object_id: "table".to_string(),
+                        location: None,
+                        drop_guard: None,
+                        overlap: None,
                         deleted: false,
                     },
                     root: temp_path.to_string(),
@@ -6500,6 +6722,243 @@ mod tests {
 
         assert!(result.is_ok(), "delete should succeed: {result:?}");
         assert!(!manifest_ns.manifest_contains_object("table").await.unwrap());
+    }
+
+    /// What another client does to table `people` during a drop or overwrite.
+    #[derive(Debug, Clone, Copy)]
+    enum ConcurrentChange {
+        Drop,
+        Rename,
+        Deregister,
+        Replace,
+        RegisterAlias,
+    }
+
+    impl ConcurrentChange {
+        async fn apply(self, namespace: &DirectoryNamespace) {
+            let id = Some(vec!["people".to_string()]);
+            match self {
+                Self::Drop => {
+                    let mut request = DropTableRequest::new();
+                    request.id = id;
+                    namespace.drop_table(request).await.unwrap();
+                }
+                Self::Rename => {
+                    let mut request = RenameTableRequest::new("renamed".to_string());
+                    request.id = id;
+                    namespace.rename_table(request).await.unwrap();
+                }
+                Self::Deregister => {
+                    let mut request = DeregisterTableRequest::new();
+                    request.id = id;
+                    namespace.deregister_table(request).await.unwrap();
+                }
+                Self::RegisterAlias => {
+                    let mut request = DescribeTableRequest::new();
+                    request.id = id;
+                    let response = namespace.describe_table(request).await.unwrap();
+                    let location = response.location.unwrap();
+                    let directory = location.rsplit('/').next().unwrap();
+                    let mut request = RegisterTableRequest::new(directory.to_string());
+                    request.id = Some(vec!["alias".to_string()]);
+                    LanceNamespace::register_table(namespace, request)
+                        .await
+                        .unwrap();
+                }
+                Self::Replace => {
+                    let mut request = DropTableRequest::new();
+                    request.id = id.clone();
+                    namespace.drop_table(request).await.unwrap();
+                    let mut request = CreateTableRequest::new();
+                    request.id = id;
+                    namespace
+                        .create_table(request, Bytes::from(create_test_ipc_data()))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    /// Lets another client commit a change right before the next manifest commit.
+    #[derive(Debug)]
+    struct ConcurrentChangeCommitHandler {
+        root: String,
+        change: std::sync::Mutex<Option<ConcurrentChange>>,
+    }
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for ConcurrentChangeCommitHandler {
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            storage: &Storage,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<ManifestTransaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            let change = self.change.lock().unwrap().take();
+            if let Some(change) = change {
+                let root = self.root.clone();
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    runtime.block_on(async move {
+                        let other_client = create_manifest_only_namespace(&root).await;
+                        change.apply(&other_client).await;
+                    });
+                })
+                .join()
+                .unwrap();
+            }
+            RenameCommitHandler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    storage,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
+
+    async fn create_manifest_only_namespace(root: &str) -> DirectoryNamespace {
+        DirectoryNamespaceBuilder::new(root)
+            .manifest_enabled(true)
+            .dir_listing_enabled(false)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// Creates table `people` with 3 rows. Returns its location and a client whose next
+    /// manifest commit runs after another client has applied `change`.
+    async fn create_table_changed_before_commit(
+        root: &str,
+        change: ConcurrentChange,
+    ) -> (String, DirectoryNamespace) {
+        let namespace = create_manifest_only_namespace(root).await;
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["people".to_string()]);
+        let response = namespace
+            .create_table(request, Bytes::from(create_test_ipc_data()))
+            .await
+            .unwrap();
+
+        let mut manifest_ns = create_manifest_namespace(root, true).await;
+        let manifest_dataset = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_commit_handler(Arc::new(ConcurrentChangeCommitHandler {
+                root: root.to_string(),
+                change: std::sync::Mutex::new(Some(change)),
+            }))
+            .load()
+            .await
+            .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+        let client = create_manifest_only_namespace(root).await;
+        assert!(client.write_manifest_ns.set(Arc::new(manifest_ns)).is_ok());
+        (response.location.unwrap(), client)
+    }
+
+    /// The location of a root table, or `None` if a new client cannot find it.
+    async fn root_table_location(root: &str, name: &str) -> Option<String> {
+        let mut request = DescribeTableRequest::new();
+        request.id = Some(vec![name.to_string()]);
+        let namespace = create_manifest_only_namespace(root).await;
+        let response = namespace.describe_table(request).await.ok()?;
+        response.location
+    }
+
+    async fn assert_three_rows(location: &str) {
+        let dataset = Dataset::open(location).await.unwrap();
+        assert_eq!(dataset.count_rows(None).await.unwrap(), 3);
+    }
+
+    fn assert_table_changed<T>(result: lance_core::Result<T>) {
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("was concurrently removed"), "{error}");
+    }
+
+    /// A drop that loses to a rename, deregister or replacement of the table must keep
+    /// the data and the entry that the other change left behind.
+    #[rstest]
+    #[case::renamed(ConcurrentChange::Rename, Some("renamed"))]
+    #[case::deregistered(ConcurrentChange::Deregister, None)]
+    #[case::replaced(ConcurrentChange::Replace, Some("people"))]
+    #[tokio::test]
+    async fn test_drop_table_changed_concurrently(
+        #[case] change: ConcurrentChange,
+        #[case] surviving_name: Option<&str>,
+    ) {
+        let temp_dir = TempStdDir::default();
+        let root = temp_dir.to_str().unwrap();
+        let (created_location, client) = create_table_changed_before_commit(root, change).await;
+
+        let mut request = DropTableRequest::new();
+        request.id = Some(vec!["people".to_string()]);
+        let result = client.drop_table(request).await;
+
+        let location = match surviving_name {
+            Some(name) => root_table_location(root, name).await.unwrap(),
+            None => created_location,
+        };
+        assert_three_rows(&location).await;
+        assert_table_changed(result);
+    }
+
+    /// A drop refuses to delete files that another table uses. A table registered at the
+    /// location while the drop runs needs the same protection.
+    #[tokio::test]
+    async fn test_drop_table_with_concurrently_registered_alias() {
+        let temp_dir = TempStdDir::default();
+        let root = temp_dir.to_str().unwrap();
+        let (created_location, client) =
+            create_table_changed_before_commit(root, ConcurrentChange::RegisterAlias).await;
+
+        let mut request = DropTableRequest::new();
+        request.id = Some(vec!["people".to_string()]);
+        let result = client.drop_table(request).await;
+
+        assert_three_rows(&created_location).await;
+        for name in ["people", "alias"] {
+            assert_eq!(
+                root_table_location(root, name).await.as_ref(),
+                Some(&created_location)
+            );
+        }
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("overlaps table 'alias'"), "{error}");
+    }
+
+    /// An overwrite that loses to a rename or drop must not register the old name again:
+    /// it would share the renamed table's directory, or name a deleted one.
+    #[rstest]
+    #[case::renamed(ConcurrentChange::Rename)]
+    #[case::dropped(ConcurrentChange::Drop)]
+    #[tokio::test]
+    async fn test_overwrite_table_changed_concurrently(#[case] change: ConcurrentChange) {
+        let temp_dir = TempStdDir::default();
+        let root = temp_dir.to_str().unwrap();
+        let (created_location, client) = create_table_changed_before_commit(root, change).await;
+
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["people".to_string()]);
+        request.mode = Some("overwrite".to_string());
+        let result = client
+            .create_table(request, Bytes::from(create_test_ipc_data()))
+            .await;
+
+        assert_eq!(root_table_location(root, "people").await, None);
+        if matches!(change, ConcurrentChange::Rename) {
+            let location = root_table_location(root, "renamed").await.unwrap();
+            assert_eq!(location, created_location);
+            assert_three_rows(&location).await;
+        }
+        assert_table_changed(result);
     }
 
     #[rstest]
@@ -7139,6 +7598,206 @@ mod tests {
         let mut request = TableExistsRequest::new();
         request.id = Some(table_id);
         dir_namespace.table_exists(request).await.unwrap();
+    }
+
+    /// Something another client does to namespace `team` or its contents.
+    #[derive(Debug, Clone, Copy)]
+    enum TeamChange {
+        DropNamespace,
+        CreateTable,
+        DeclareTable,
+        RegisterTable,
+        RenameTableInto,
+        CreateChildNamespace,
+    }
+
+    impl TeamChange {
+        async fn apply(self, namespace: &DirectoryNamespace) -> lance_core::Result<()> {
+            let child = Some(vec!["team".to_string(), "child".to_string()]);
+            match self {
+                Self::DropNamespace => {
+                    let mut request = DropNamespaceRequest::new();
+                    request.id = Some(vec!["team".to_string()]);
+                    namespace.drop_namespace(request).await?;
+                }
+                Self::CreateTable => {
+                    let mut request = CreateTableRequest::new();
+                    request.id = child;
+                    namespace
+                        .create_table(request, Bytes::from(create_test_ipc_data()))
+                        .await?;
+                }
+                Self::DeclareTable => {
+                    let mut request = DeclareTableRequest::new();
+                    request.id = child;
+                    namespace.declare_table(request).await?;
+                }
+                Self::RegisterTable => {
+                    let mut request = RegisterTableRequest::new("external.lance".to_string());
+                    request.id = child;
+                    LanceNamespace::register_table(namespace, request).await?;
+                }
+                Self::RenameTableInto => {
+                    let mut request = RenameTableRequest::new("child".to_string());
+                    request.id = Some(vec!["people".to_string()]);
+                    request.new_namespace_id = Some(vec!["team".to_string()]);
+                    namespace.rename_table(request).await?;
+                }
+                Self::CreateChildNamespace => {
+                    let mut request = CreateNamespaceRequest::new();
+                    request.id = child;
+                    namespace.create_namespace(request).await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Lets another client commit `change` right before the next manifest commit.
+    #[derive(Debug)]
+    struct TeamChangeCommitHandler {
+        root: String,
+        change: std::sync::Mutex<Option<TeamChange>>,
+    }
+
+    #[lance_derive::async_trait]
+    impl CommitHandler for TeamChangeCommitHandler {
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            storage: &Storage,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<ManifestTransaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            let change = self.change.lock().unwrap().take();
+            if let Some(change) = change {
+                let root = self.root.clone();
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    runtime.block_on(async move {
+                        let other_client = open_manifest_only_namespace(&root).await;
+                        change.apply(&other_client).await.unwrap();
+                    });
+                })
+                .join()
+                .unwrap();
+            }
+            RenameCommitHandler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    storage,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
+
+    async fn open_manifest_only_namespace(root: &str) -> DirectoryNamespace {
+        DirectoryNamespaceBuilder::new(root)
+            .manifest_enabled(true)
+            .dir_listing_enabled(false)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// Creates root table `people` and the empty namespace `team`. Returns a client whose
+    /// next manifest commit runs after another client has applied `change`.
+    async fn create_team_changed_before_commit(
+        root: &str,
+        change: TeamChange,
+    ) -> DirectoryNamespace {
+        let namespace = open_manifest_only_namespace(root).await;
+        let mut request = CreateTableRequest::new();
+        request.id = Some(vec!["people".to_string()]);
+        namespace
+            .create_table(request, Bytes::from(create_test_ipc_data()))
+            .await
+            .unwrap();
+        let mut request = CreateNamespaceRequest::new();
+        request.id = Some(vec!["team".to_string()]);
+        namespace.create_namespace(request).await.unwrap();
+
+        let mut manifest_ns = create_manifest_namespace(root, true).await;
+        let manifest_dataset = DatasetBuilder::from_uri(format!("{root}/{MANIFEST_TABLE_NAME}"))
+            .with_commit_handler(Arc::new(TeamChangeCommitHandler {
+                root: root.to_string(),
+                change: std::sync::Mutex::new(Some(change)),
+            }))
+            .load()
+            .await
+            .unwrap();
+        manifest_ns.manifest_dataset = DatasetConsistencyWrapper::new(manifest_dataset);
+        let client = open_manifest_only_namespace(root).await;
+        assert!(client.write_manifest_ns.set(Arc::new(manifest_ns)).is_ok());
+        client
+    }
+
+    /// The object ids a new client finds in the catalog.
+    async fn catalog_object_ids(root: &str) -> Vec<&'static str> {
+        let manifest_ns = create_manifest_namespace(root, true).await;
+        let mut found = Vec::new();
+        for object_id in ["people", "team", "team$child"] {
+            if manifest_ns
+                .manifest_contains_object(object_id)
+                .await
+                .unwrap()
+            {
+                found.push(object_id);
+            }
+        }
+        found
+    }
+
+    #[rstest]
+    #[case::create_table(TeamChange::CreateTable)]
+    #[case::declare_table(TeamChange::DeclareTable)]
+    #[case::register_table(TeamChange::RegisterTable)]
+    #[case::rename_table(TeamChange::RenameTableInto)]
+    #[case::create_namespace(TeamChange::CreateChildNamespace)]
+    #[tokio::test]
+    async fn test_add_child_to_concurrently_dropped_namespace(#[case] add_child: TeamChange) {
+        let temp_dir = TempStdDir::default();
+        let root = temp_dir.to_str().unwrap();
+        let client = create_team_changed_before_commit(root, TeamChange::DropNamespace).await;
+
+        let result = add_child.apply(&client).await;
+
+        assert_eq!(catalog_object_ids(root).await, ["people"]);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Namespace not found"), "{error}");
+    }
+
+    #[rstest]
+    #[case::create_table(TeamChange::CreateTable, &["people", "team", "team$child"])]
+    #[case::declare_table(TeamChange::DeclareTable, &["people", "team", "team$child"])]
+    #[case::register_table(TeamChange::RegisterTable, &["people", "team", "team$child"])]
+    #[case::rename_table(TeamChange::RenameTableInto, &["team", "team$child"])]
+    #[case::create_namespace(
+        TeamChange::CreateChildNamespace,
+        &["people", "team", "team$child"]
+    )]
+    #[tokio::test]
+    async fn test_drop_namespace_with_concurrently_added_child(
+        #[case] add_child: TeamChange,
+        #[case] expected_object_ids: &[&str],
+    ) {
+        let temp_dir = TempStdDir::default();
+        let root = temp_dir.to_str().unwrap();
+        let client = create_team_changed_before_commit(root, add_child).await;
+
+        let result = TeamChange::DropNamespace.apply(&client).await;
+
+        assert_eq!(catalog_object_ids(root).await, expected_object_ids);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Namespace not empty"), "{error}");
     }
 
     #[rstest]

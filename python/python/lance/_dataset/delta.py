@@ -135,6 +135,14 @@ class _DatasetDeltaBuilder:
         self._builder = self._builder.with_end_version(version)
         return self
 
+    def with_expected_begin_version(self, version: int) -> "_DatasetDeltaBuilder":
+        self._builder = self._builder.with_expected_begin_version(version)
+        return self
+
+    def with_expected_end_version(self, version: int) -> "_DatasetDeltaBuilder":
+        self._builder = self._builder.with_expected_end_version(version)
+        return self
+
     def with_begin_date(self, timestamp: datetime) -> "_DatasetDeltaBuilder":
         # `_as_utc` yields a microsecond datetime. The extension then covers
         # that whole microsecond before the full-precision Rust comparison.

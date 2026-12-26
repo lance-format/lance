@@ -429,7 +429,7 @@ pub async fn collect_tagged_row_map_sources(
             .join(reference.map_id.as_str());
         let mut mapping_size = None;
         let store = dataset.storage(reference.base_id).await?;
-        let mut stream = store.read_dir_all(&map_dir, None);
+        let mut stream = store.list(Some(&map_dir));
         loop {
             match stream.try_next().await {
                 Ok(Some(meta)) => {

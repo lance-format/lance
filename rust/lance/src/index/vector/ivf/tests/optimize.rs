@@ -87,6 +87,10 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
         )
     };
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
+    let unindexed_bitmap = unindexed
+        .iter()
+        .map(|fragment| fragment.id as u32)
+        .collect::<RoaringBitmap>();
     assert_eq!(
         unindexed.len(),
         1,
@@ -98,9 +102,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view);
     optimize_vector_indices_v2(
         &dataset,
-        Some(new_data(unindexed.clone()).await),
+        Some(VectorIndexInput {
+            data: new_data(unindexed.clone()).await,
+            fragments: unindexed_bitmap.clone(),
+        }),
         "vector",
         &sources,
+        &[],
         &append_options,
         None,
     )
@@ -114,9 +122,13 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view);
     optimize_vector_indices_v2(
         &dataset,
-        Some(new_data(unindexed).await),
+        Some(VectorIndexInput {
+            data: new_data(unindexed).await,
+            fragments: unindexed_bitmap,
+        }),
         "vector",
         &sources,
+        &[],
         &OptimizeOptions::merge(1),
         None,
     )

@@ -1059,6 +1059,12 @@ impl FileFragment {
     /// This is the fragment-level version of [`Dataset::add_columns`].
     /// Call [`Self::add_columns_with_cleanup`] when the resulting files will be
     /// committed by a separate fallible operation and explicit cleanup is needed.
+    ///
+    /// A child added to a stored `list<struct>` column needs lists of the same
+    /// length as the stored lists in every row. A child added to a stored struct must
+    /// not leave a row without a value for a required field: see
+    /// [`Dataset::add_columns`]. Otherwise this returns an invalid input error and the
+    /// new data file is removed.
     pub async fn add_columns(
         &self,
         transforms: NewColumnTransform,

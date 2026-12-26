@@ -88,7 +88,10 @@ use lance_core::{Error, Result};
 use crate::planner::Planner;
 
 mod lambda;
+mod projection;
 mod transform;
+
+pub use projection::read_columns_in_expr;
 
 pub use lambda::rewrite_element_lambdas;
 pub(super) use transform::transform_elements_udf;

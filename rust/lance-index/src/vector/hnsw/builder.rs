@@ -284,6 +284,7 @@ impl HnswBuildParams {
     /// - `data`: A FixedSizeList to build the HNSW.
     /// - `distance_type`: The distance type to use.
     pub async fn build(self, data: ArrayRef, distance_type: DistanceType) -> Result<HNSW> {
+        crate::resources::admission::check_unscoped_index_build("HNSW build")?;
         let vectors = data.as_fixed_size_list().clone();
         match (vectors.value_type(), distance_type) {
             (DataType::UInt8, DistanceType::Hamming) => {

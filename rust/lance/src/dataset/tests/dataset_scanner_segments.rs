@@ -17,6 +17,7 @@ use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::btree::{BTREE_ROW_ADDR_DOMAIN_VERSION, BTreeParameters};
 use lance_index::scalar::inverted::query::{
     BooleanQuery, FtsQuery, MatchQuery, MultiMatchQuery, Occur, Operator, PhraseQuery,
@@ -45,7 +46,7 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::scanner::test_dataset::{
     TestVectorDataset, assert_query_index_field, batch_knn_two_queries,
 };
-use crate::dataset::scanner::{RowAddrMask, RowAddrTreeMap, Scanner};
+use crate::dataset::scanner::{QueryFilter, RowAddrMask, RowAddrTreeMap, Scanner};
 use crate::dataset::tests::dataset_index::create_fragmented_fts_index_with_groups;
 use crate::dataset::tests::dataset_overlay_index_masking::commit_overlay;
 use crate::dataset::{Dataset, WriteParams};
@@ -975,6 +976,284 @@ async fn test_filtered_read_prunes_scalar_segments(
         .collect::<BTreeSet<_>>();
     assert!(!expected.is_empty());
     assert_eq!(actual, expected);
+}
+
+async fn fts_vector_segment_dataset(index_append: bool) -> (Dataset, Uuid) {
+    let row = |id: i32| {
+        gen_batch()
+            .col("id", array::cycle::<Int32Type>(vec![id]))
+            .col(
+                "text",
+                array::cycle_utf8_literals(if id == 10 {
+                    &["needle indexed"]
+                } else {
+                    &["needle appended"]
+                }),
+            )
+            .col("other_vec", array::rand_vec::<Float32Type>(2.into()))
+            .col(
+                "vec",
+                array::cycle_vec(
+                    array::cycle::<Float32Type>(vec![id as f32, 0.0]),
+                    Dimension::from(2),
+                ),
+            )
+    };
+    let mut dataset = row(10)
+        .into_ram_dataset_with_params(
+            1.into(),
+            1.into(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+    let selected = dataset.load_indices().await.unwrap()[0].uuid;
+    dataset
+        .append(row(0).into_reader_rows(1.into(), 1.into()), None)
+        .await
+        .unwrap();
+    if index_append {
+        dataset
+            .optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(dataset.load_indices().await.unwrap().len(), 2);
+    }
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    (dataset, selected)
+}
+
+#[rstest]
+#[case::unknown(true, "vec", "unknown index segments")]
+#[case::wrong_column(false, "other_vec", "does not belong to vector column 'other_vec'")]
+#[tokio::test]
+async fn test_fts_prefilter_validates_vector_segments(
+    #[case] unknown_segment: bool,
+    #[case] column: &str,
+    #[case] cause: &str,
+) {
+    let (dataset, selected) = fts_vector_segment_dataset(false).await;
+    let segment = if unknown_segment {
+        Uuid::nil()
+    } else {
+        selected
+    };
+    let mut scan = dataset.scan();
+    scan.nearest(column, &Float32Array::from(vec![0.0, 0.0]), 1)
+        .unwrap()
+        .with_index_segments(vec![segment])
+        .unwrap()
+        .prefilter(true);
+    for with_fts in [false, true] {
+        if with_fts {
+            scan.filter_query(QueryFilter::Fts(FullTextSearchQuery::new("needle".into())))
+                .unwrap();
+        }
+        let err = scan.create_plan().await.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains(cause), "{err}");
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fts_prefilter_respects_vector_segments(
+    #[values(false, true)] index_append: bool,
+    #[values(false, true)] is_batch: bool,
+    #[values(false, true)] is_fast: bool,
+) {
+    let (dataset, selected) = fts_vector_segment_dataset(index_append).await;
+    let queries =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0, 0.0, 1.0, 0.0]), 2)
+            .unwrap();
+    let single = queries.value(0);
+    let key: &dyn Array = if is_batch { &queries } else { single.as_ref() };
+    let fts = QueryFilter::Fts(FullTextSearchQuery::new("needle".into()));
+    let mut scan = dataset.scan();
+    scan.nearest("vec", key, 1)
+        .unwrap()
+        .with_index_segments(vec![selected])
+        .unwrap()
+        .project(&["id"])
+        .unwrap();
+    if is_fast {
+        scan.fast_search();
+    }
+    let count = if is_batch { 2 } else { 1 };
+    for explicit_fragments in [false, true] {
+        if explicit_fragments {
+            scan.with_fragments(dataset.fragments().to_vec());
+        }
+        let expected_id = if explicit_fragments && !is_fast {
+            0
+        } else {
+            10
+        };
+        let expected = vec![expected_id; count];
+        let mut sql = scan.clone();
+        sql.prefilter(true).filter("text LIKE 'needle%'").unwrap();
+        let batch = sql.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+            expected
+        );
+        for prefilter in [false, true] {
+            let batch = scan
+                .clone()
+                .prefilter(prefilter)
+                .filter_query(fts.clone())
+                .unwrap()
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(
+                batch["id"].as_primitive::<Int32Type>().values().as_ref(),
+                expected
+            );
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fts_prefilter_flat_residual(#[values(false, true)] overlay: bool) {
+    let (mut dataset, segment) = fts_vector_segment_dataset(false).await;
+    if overlay {
+        let field = dataset.schema().field_id("vec").unwrap();
+        let vector =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![1.0, 0.0]), 2).unwrap();
+        dataset = commit_overlay(
+            dataset,
+            "vector_update",
+            0,
+            &[field],
+            OverlayCoverage::dense([0].into_iter().collect()),
+            vec![Arc::new(vector)],
+        )
+        .await;
+    }
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0, 0.0]), 1)
+        .unwrap()
+        .with_index_segments(vec![segment])
+        .unwrap()
+        .prefilter(true);
+    scan.filter_query(QueryFilter::Fts(FullTextSearchQuery::new(
+        "appended".into(),
+    )))
+    .unwrap();
+    // Neither an indexed row nor a stale row replayed from its current vector
+    // may enter merely because the text predicate matched another fragment.
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 0);
+    scan.filter_query(QueryFilter::Fts(FullTextSearchQuery::new("indexed".into())))
+        .unwrap();
+    scan.with_fragments(dataset.fragments().to_vec());
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[10]);
+    // With no overlap the only input is a flat residual, still subject to FTS.
+    scan.with_fragments(dataset.fragments()[1..].to_vec());
+    assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 0);
+    scan.filter_query(QueryFilter::Fts(FullTextSearchQuery::new(
+        "appended".into(),
+    )))
+    .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[0]);
+}
+
+#[tokio::test]
+async fn test_fts_prefilter_selected_index_probe_budget() {
+    let mut dataset = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .col(
+            "text",
+            array::cycle_utf8_literals(&["other", "needle needle", "needle padded text"]),
+        )
+        .col(
+            "vec",
+            array::cycle_vec(array::cycle::<Float32Type>(vec![4.8, 0.0, 5.1]), 1.into()),
+        )
+        .into_ram_dataset(1.into(), 3.into())
+        .await
+        .unwrap();
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0, 10.0]), 1).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        MetricType::L2,
+        IvfBuildParams::try_with_centroids(2, Arc::new(centroids)).unwrap(),
+    );
+    dataset
+        .create_index(&["vec"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let segment = dataset.load_indices().await.unwrap()[0].uuid;
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let query = Float32Array::from(vec![4.9]);
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &query, 1)
+        .unwrap()
+        .nprobes(1)
+        .prefilter(true)
+        .filter_query(QueryFilter::Fts(FullTextSearchQuery::new("needle".into())))
+        .unwrap();
+    // Without selected segments, FTS hits retain exact vector ranking.
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[2]);
+    scan.with_index_segments(vec![segment]).unwrap();
+    // Only the first partition is probed. Its closest row (4.8) is not a hit.
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[1]);
+    scan.nprobes(2);
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[2]);
+    let batch = scan
+        .clone()
+        .filter_query(QueryFilter::Fts(
+            FullTextSearchQuery::new("needle".into()).limit(Some(1)),
+        ))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[1]);
+    scan.nprobes(1)
+        .use_index(false)
+        .with_index_segments(vec![Uuid::nil()])
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(batch["id"].as_primitive::<Int32Type>().values(), &[2]);
 }
 
 #[rstest]

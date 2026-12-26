@@ -717,7 +717,7 @@ fn source_before_overlay(value: i32, s: Uuid, t: Uuid) -> Uuid {
 }
 
 /// Rewrites the indexed value of the row at [`OVERLAID_OFFSET`] of
-/// destination 10 with a data overlay committed after S and T were built,
+/// destination 10 with a data overlay committed after the sources were built,
 /// and returns the reopened table with the overlay's commit version. An
 /// overlay commit on a tagged table is refused by the gate, so the staged
 /// overlay is persisted as a manifest fixture, as the tagged overlay
@@ -726,7 +726,7 @@ async fn overlay_destination(
     dataset: Dataset,
     uri: &str,
     kind: Kind,
-    sources: [&IndexMetadata; 2],
+    sources: &[&IndexMetadata],
 ) -> (Dataset, u64) {
     let destination = DESTINATIONS[0];
     let address = u64::from(RowAddress::new_from_parts(destination, OVERLAID_OFFSET));
@@ -834,15 +834,10 @@ async fn overlay_destination(
         fragments_now, fragments_before,
         "fixture: the overlay rewrites no fragment: ids, files and rows unchanged"
     );
-    assert_stored(
-        &dataset,
-        kind.name(),
-        &[(sources[0].uuid, &[0]), (sources[1].uuid, &[1])],
-        "the overlay leaves S, T",
-    )
-    .await;
+    let name = &sources[0].name;
+    assert_eq!(raw_segments(&dataset, name).await.len(), sources.len());
     for source in sources {
-        assert_unchanged(&dataset, kind.name(), source, "fixture: across the overlay").await;
+        assert_unchanged(&dataset, name, source, "fixture: across the overlay").await;
     }
     assert_eq!(
         ledger_transitions(&dataset).await,
@@ -1030,17 +1025,7 @@ async fn merge_of_every_holder_commits_the_live_coverage(#[case] kind: Kind) {
     }
     report(&mismatches, label);
 
-    // What the merge stamps today: a remapping (BTree) merge the manifest it
-    // read, an FTS merge the oldest selected source's stamp.
-    let expected_stamp = match kind {
-        Kind::BTree => read_version,
-        Kind::Fts => state.s.dataset_version.min(state.t.dataset_version),
-    };
-    assert_eq!(
-        m.dataset_version, expected_stamp,
-        "M's stamp (read {read_version}, S {}, T {})",
-        state.s.dataset_version, state.t.dataset_version
-    );
+    assert_eq!(m.dataset_version, read_version);
 
     // No segment names the transition's sources any more, so the trim
     // releases it; M must keep answering, as committed, without it.
@@ -1194,13 +1179,19 @@ async fn untagged_merge_commits_the_merged_fragments() {
 /// {10, 11} and an append. The default optimize updates Z alone, carrying
 /// its zones forward keyed by 0 and 1, so the new segment commits that
 /// provenance with the appended fragment, and the trim keeps the transition
-/// those zones are translated through.
+/// those zones are translated through. With an overlay on a destination,
+/// the merge must replace the retired zones and publish live coverage.
 #[rstest::rstest]
-#[case::zonemap(IndexType::ZoneMap)]
-#[case::bloomfilter(IndexType::BloomFilter)]
+#[case::zonemap(IndexType::ZoneMap, false)]
+#[case::bloomfilter(IndexType::BloomFilter, false)]
+#[case::zonemap_overlay(IndexType::ZoneMap, true)]
+#[case::bloomfilter_overlay(IndexType::BloomFilter, true)]
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn zone_carrying_update_keeps_its_provenance_across_the_trim(#[case] index_type: IndexType) {
+async fn zone_update_commits_the_coverage_its_file_uses(
+    #[case] index_type: IndexType,
+    #[case] overlay: bool,
+) {
     let name = "i_zones";
     let dir = TempStrDir::default();
     let uri = dir.as_str().to_string();
@@ -1257,30 +1248,42 @@ async fn zone_carrying_update_keeps_its_provenance_across_the_trim(#[case] index
     let appended = added[0];
     assert_stored(&dataset, name, &[(z.uuid, &[0, 1][..])], "step 3: Z {0, 1}").await;
 
+    if overlay {
+        (dataset, _) = overlay_destination(dataset, &uri, Kind::BTree, &[&z]).await;
+    }
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
     let dataset = fresh_session(&uri).await;
     let m = only_new_segment(&dataset, name, &[z.uuid]).await;
-    assert_eq!(
-        raw_bitmaps(&dataset, name).await,
-        expected_bitmaps(&[(m.uuid, &[0, 1, appended])]),
-        "the update replaces Z and commits its provenance with the appended fragment"
-    );
-    let label = "after the update";
-    report(&btree_mismatches(&dataset, label).await, label);
+    let [first, second] = if overlay { DESTINATIONS } else { [0, 1] };
+    assert_stored(
+        &dataset,
+        name,
+        &[(m.uuid, &[first, second, appended])],
+        "after the update",
+    )
+    .await;
+    let check_queries = async |dataset: &Dataset, label: &str| {
+        let mismatches = if overlay {
+            overlaid_read_mismatches(Kind::BTree, dataset, label, None).await
+        } else {
+            btree_mismatches(dataset, label).await
+        };
+        report(&mismatches, label);
+    };
+    check_queries(&dataset, "after the update").await;
 
     let dataset = trim_and_reopen(dataset, &uri).await;
     assert_eq!(
         ledger_transitions(&dataset).await,
-        transition,
-        "the trim keeps the transition the carried zones are keyed through"
+        if overlay { Vec::new() } else { transition },
+        "only carried zones still need the transition"
     );
     assert_unchanged(&dataset, name, &m, "M across the trim").await;
     // The point queries cover the values living in 10 and 11.
-    let label = "after the trim";
-    report(&btree_mismatches(&dataset, label).await, label);
+    check_queries(&dataset, "after the trim").await;
 }
 
 /// The one committed segment of [`BTREE`] after a merge that replaced every
@@ -1361,7 +1364,7 @@ async fn overlay_before_full_merge_is_honored(#[case] kind: Kind) {
         state.dataset,
         &state.uri,
         kind,
-        [&state.s, &state.t],
+        &[&state.s, &state.t],
     ))
     .await;
     let label = "before the merge";
@@ -1422,25 +1425,7 @@ async fn overlay_before_full_merge_is_honored(#[case] kind: Kind) {
     mismatches.extend(overlaid_read_mismatches(kind, &dataset, label, Some(&answered_by_m)).await);
     report(&mismatches, label);
 
-    // A remapping (BTree) merge re-reads the overlaid row and is stamped with
-    // the manifest it read; an FTS merge keeps the oldest selected source's
-    // stamp, below the overlay, so readers keep replaying the overlaid row.
-    let expected_stamp = match kind {
-        Kind::BTree => read_version,
-        Kind::Fts => state.s.dataset_version.min(state.t.dataset_version),
-    };
-    assert_eq!(
-        m.dataset_version, expected_stamp,
-        "M's stamp (read {read_version}, overlay {overlay_version}, S {}, T {})",
-        state.s.dataset_version, state.t.dataset_version
-    );
-    if kind == Kind::Fts {
-        assert!(
-            m.dataset_version < overlay_version,
-            "M's stamp {} stays below the overlay's version {overlay_version}",
-            m.dataset_version
-        );
-    }
+    assert_eq!(m.dataset_version, read_version);
 
     let dataset = trim_and_reopen(dataset, &state.uri).await;
     assert!(
@@ -1477,7 +1462,7 @@ async fn overlay_before_declined_merge_is_honored(#[case] kind: Kind) {
         state.dataset,
         &state.uri,
         kind,
-        [&state.s, &state.t],
+        &[&state.s, &state.t],
     ))
     .await;
     let label = "before the optimize";
@@ -1569,17 +1554,10 @@ async fn overlay_before_declined_merge_is_honored(#[case] kind: Kind) {
     );
 }
 
-/// Gate 2 Mandatory Item #2:
-/// When a tagged FTS merge claim is declined while unindexed fragments remain
-/// and `reference_idx` differs from the last committed segment `D`,
-/// `optimize_indices` reopens `D` through the scoped uncached reference opener.
-/// With a multi-partition last segment `D`, verify it opens at most one
-/// partition of `D` and causes zero session `index_cache` growth.
+/// A declined merge trains the delta from the last segment's metadata alone.
 #[tokio::test]
 #[serial_test::serial(frag_reuse_maintenance)]
-async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth() {
-    use std::collections::BTreeSet;
-
+async fn declined_fts_merge_reads_settings_without_opening_partitions() {
     use crate::dataset::index::LanceIndexStoreExt;
     use crate::index::scalar::inverted::read_fts_partition_ids;
     use lance_index::scalar::lance_format::LanceIndexStore;
@@ -1589,8 +1567,7 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
 
     // Build a multi-partition FTS sibling `D` over destination fragment 10 so
     // `old_indices = [S, T, D]` and `OptimizeOptions::merge(2)` selects `[T, D]`
-    // (`reference_idx = T != D`), gets `MergeClaim::Declined`, and falls back to
-    // reopening `D` at `append.rs:2499`.
+    // but the declined claim must switch the reference from T to D.
     let d_params = InvertedIndexParams::default()
         .with_position(true)
         .num_workers(1)
@@ -1635,43 +1612,8 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         .await
         .expect("fixture: D commits");
 
-    // Reopen fresh session and warm only the FRI listing/remapper metadata via
-    // segment T so any cache growth from opening multi-partition D is isolated.
     let mut dataset = fresh_session(&state.uri).await;
     let _ = dataset.load_indices().await.unwrap();
-    let _ = crate::index::scalar::inverted::open_fts_segment_for_reference(
-        &dataset,
-        "text",
-        &state.t,
-        &lance_index::metrics::NoOpMetricsCollector,
-    )
-    .await
-    .unwrap();
-    let cache_before_d_ref = dataset.index_cache_entry_count().await;
-    let direct_ref = crate::index::scalar::inverted::open_fts_segment_for_reference(
-        &dataset,
-        "text",
-        &direct,
-        &lance_index::metrics::NoOpMetricsCollector,
-    )
-    .await
-    .unwrap();
-    let direct_ref_inv = direct_ref
-        .as_any()
-        .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
-        .expect("reference index must be InvertedIndex");
-    assert_eq!(
-        direct_ref_inv.partition_count(),
-        1,
-        "open_fts_segment_for_reference must load at most 1 partition from multi-partition D"
-    );
-    drop(direct_ref);
-    assert_eq!(
-        dataset.index_cache_entry_count().await,
-        cache_before_d_ref,
-        "open_fts_segment_for_reference on multi-partition D must cause zero session.index_cache growth"
-    );
-
     let _ = dataset.table_state.storage.io_stats_incremental();
     dataset
         .optimize_indices(&OptimizeOptions::merge(2))
@@ -1688,29 +1630,26 @@ async fn declined_fts_merge_reopens_single_partition_without_index_cache_growth(
         );
     }
 
-    let d_uuid = direct.uuid.to_string();
-    let mut opened_d_partitions = BTreeSet::new();
-    for req in &io_stats.requests {
-        let path_str = req.path.as_ref();
-        if let Some(pos) = path_str.find(&d_uuid) {
-            let tail = &path_str[pos + d_uuid.len()..];
-            if let Some(rest) = tail.trim_start_matches('/').strip_prefix("part_")
-                && let Some((part_id, _)) = rest.split_once('_')
-                && let Ok(id) = part_id.parse::<u64>()
-            {
-                opened_d_partitions.insert(id);
-            }
-        }
-    }
-    assert_eq!(
-        opened_d_partitions.len(),
-        1,
-        "declined FTS merge must open at most one partition of multi-partition last segment D, opened: {opened_d_partitions:?}"
+    let partition = format!("{}/part_", direct.uuid);
+    assert!(
+        !io_stats
+            .requests
+            .iter()
+            .any(|req| req.path.as_ref().contains(&partition)),
+        "append must not open D's partitions"
     );
 
     // Verify S, T, D stayed untouched and the new segment covers the appended fragment.
     let reopened = fresh_session(&state.uri).await;
     let n = only_new_segment(&reopened, TEXT, &[state.s.uuid, state.t.uuid, direct.uuid]).await;
+    // Only D stores positions. Its metadata may already be cached.
+    let details = n
+        .index_details
+        .as_ref()
+        .unwrap()
+        .to_msg::<lance_index::pbold::InvertedIndexDetails>()
+        .unwrap();
+    assert!(details.with_position, "the delta must inherit D's settings");
     assert_eq!(
         raw_bitmaps(&reopened, TEXT).await,
         expected_bitmaps(&[

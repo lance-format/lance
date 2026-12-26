@@ -145,6 +145,47 @@ def test_aborted_write(tmp_path):
     assert not path.exists()
 
 
+@pytest.mark.parametrize("schema", [pa.schema([pa.field("a", pa.int64())]), None])
+def test_exception_in_context_aborts_write(tmp_path, schema):
+    path = tmp_path / "foo.lance"
+    with pytest.raises(RuntimeError, match="source failed"):
+        with LanceFileWriter(str(path), schema) as writer:
+            if schema is not None:
+                writer.write_batch(pa.table({"a": [1, 2, 3]}))
+            raise RuntimeError("source failed")
+    assert list(tmp_path.iterdir()) == []
+    writer.close()
+    assert list(tmp_path.iterdir()) == []
+    for use in [
+        lambda: writer.write_batch(pa.table({"a": [4]})),
+        lambda: writer.add_schema_metadata("key", "value"),
+        lambda: writer.add_global_buffer(b"data"),
+    ]:
+        with pytest.raises(ValueError, match="after its write was aborted"):
+            use()
+
+
+def test_failed_write_removes_temporary_file(tmp_path):
+    schema = pa.schema([pa.field("a", pa.int64())])
+    try:
+        with LanceFileWriter(str(tmp_path / "foo.lance"), schema) as writer:
+            writer.write_batch(pa.table({"b": [1]}))
+    except Exception:
+        # The traceback is still alive here and must not keep the writer open.
+        assert list(tmp_path.iterdir()) == []
+    else:
+        pytest.fail("a batch without the column was written")
+
+
+def test_failed_close_removes_temporary_file(tmp_path):
+    with pytest.raises(ValueError, match="No schema provided"):
+        with LanceFileWriter(str(tmp_path / "foo.lance")) as writer:
+            try:
+                writer.close()
+            finally:
+                assert list(tmp_path.iterdir()) == []
+
+
 def test_multiple_close(tmp_path):
     path = tmp_path / "foo.lance"
     schema = pa.schema([pa.field("a", pa.int64())])

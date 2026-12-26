@@ -12,7 +12,8 @@ use lance_io::storage::Path;
 use lance_io::storage::{Storage, StorageParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{
-    ClusteringDefinition, DataStorageFormat, ManifestBuildConfig, is_detached_version,
+    ClusteringDefinition, DataStorageFormat, IndexMetadata, ManifestBuildConfig,
+    is_detached_version,
 };
 use lance_table::io::commit::{
     CommitConfig, CommitHandler, ManifestNamingScheme, commit_handler_from_url,
@@ -167,6 +168,7 @@ pub struct CommitBuilder<'a> {
     timeout: Option<Duration>,
     /// Set only by `Dataset::deep_clone`, after it has copied the source files.
     deep_clone_files_copied: bool,
+    deep_clone_indices: Option<&'a [IndexMetadata]>,
     inherited_field_ids: bool,
     /// Whether the caller has opted in to committing a composite operation.
     allow_composite_operations: bool,
@@ -208,6 +210,7 @@ impl<'a> CommitBuilder<'a> {
             append_idempotency_property: None,
             timeout: Some(DEFAULT_COMMIT_TIMEOUT),
             deep_clone_files_copied: false,
+            deep_clone_indices: None,
             inherited_field_ids: false,
             allow_composite_operations: false,
             expected_latest_version: None,
@@ -607,6 +610,13 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Pin the raw index entries used to plan the deep clone's file copies.
+    #[doc(hidden)]
+    pub fn with_deep_clone_indices(mut self, indices: &'a [IndexMetadata]) -> Self {
+        self.deep_clone_indices = Some(indices);
+        self
+    }
+
     /// Create the table keeping an existing table's field IDs.
     pub fn with_inherited_field_ids(mut self) -> Self {
         self.inherited_field_ids = true;
@@ -883,7 +893,7 @@ impl<'a> CommitBuilder<'a> {
             .map(|(table, _)| table)
     }
 
-    async fn execute_commit(
+    pub(crate) async fn execute_commit(
         mut self,
         transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
@@ -1344,6 +1354,11 @@ impl<'a> CommitBuilder<'a> {
                 .with_append_idempotency_key(append_idempotency_key)
                 .with_read_snapshot(self.read_snapshot.as_ref());
                 options.publication = Some(publication);
+                // Catalog binding and read-snapshot checkout can replace the
+                // caller's handle with the predecessor of the new commit.
+                if matches!(transaction.operation, Operation::Restore { .. }) {
+                    options.restore_source = self.dest.table();
+                }
                 if let Some(version) = self.expected_latest_version {
                     options = options.with_expected_latest_version(version);
                 }
@@ -1384,6 +1399,7 @@ impl<'a> CommitBuilder<'a> {
                 hooks,
                 Some(publication),
                 source_table,
+                self.deep_clone_indices,
                 self.store_params.as_ref(),
                 self.base_store_params.as_deref(),
             )

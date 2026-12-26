@@ -30,9 +30,9 @@ use super::batch::ANNIvfBatchExec;
 use super::refine::{ChunkRefiner, EXACT_WORK_BYTES};
 use super::translate_hits_to_row_ids;
 use super::{
-    AnnIndexMetrics, SegmentPreFilter, batch_probe, cached_quantized_partition,
+    AnnIndexMetrics, ResultRestriction, SegmentFilter, batch_probe, cached_quantized_partition,
     capped_cpu_pool_size, check_segment_contract, delta_segment_efs, knn_empty_result_schema,
-    normalize_query_for_index, quantized_top_k, restrict_to_segment, segment_ownership_mask,
+    normalize_query_for_index, quantized_top_k, restrict_to_segment,
 };
 use crate::Dataset;
 use crate::dataset::rowids::RowAddrToRowId;
@@ -241,8 +241,7 @@ impl PreFilter for PreparedSegmentMask {
 struct Segment {
     index: Arc<dyn VectorIndex>,
     policy: AutoProbePolicy,
-    pre_filter: Arc<dyn PreFilter>,
-    restriction: Option<Arc<RowAddrMask>>,
+    filter: SegmentFilter,
     cache: Option<QuantizedRefinementCache>,
     ef: Option<usize>,
     memory: Option<SegmentSearchMemory>,
@@ -306,20 +305,24 @@ impl QuantizedBatchSearch {
                 VectorQueryContract::of_index(index.as_ref()),
             )?;
             quantized_metrics.ownership_checks.add(1);
-            let restriction = segment_ownership_mask(dataset, metadata).await?;
-            let segment_filter: Arc<dyn PreFilter> = match &restriction {
-                Some(mask) => Arc::new(SegmentPreFilter::new(pre_filter.clone(), mask.clone())),
-                None => pre_filter.clone(),
-            };
+            // Quantized batches always check each available ownership mask,
+            // even when another segment lacks a fragment bitmap.
+            let mut filter = SegmentFilter::load(
+                dataset,
+                metadata,
+                pre_filter.clone(),
+                ResultRestriction::ByOwnership,
+            )
+            .await?;
             let policy = AutoProbePolicy::from_env(
                 query,
                 index.as_ref(),
                 pre_filter.as_ref(),
-                segment_filter.as_ref(),
+                filter.prefilter.as_ref(),
             )
             .await?;
-            segment_filter.wait_for_ready().await?;
-            if segment_filter.selects_nothing() {
+            filter.prefilter.wait_for_ready().await?;
+            if filter.prefilter.selects_nothing() {
                 metrics.segments_skipped.add(1);
                 continue;
             }
@@ -328,11 +331,9 @@ impl QuantizedBatchSearch {
             } else {
                 None
             };
-            let segment_filter: Arc<dyn PreFilter> = if restriction.is_some() {
-                Arc::new(PreparedSegmentMask(segment_filter.mask()))
-            } else {
-                segment_filter
-            };
+            if filter.result_mask.is_some() {
+                filter.prefilter = Arc::new(PreparedSegmentMask(filter.prefilter.mask()));
+            }
             segments.push(Segment {
                 memory: memory.clone().map(|memory| {
                     SegmentSearchMemory::for_quantized_batch(
@@ -343,8 +344,7 @@ impl QuantizedBatchSearch {
                 }),
                 index,
                 policy,
-                pre_filter: segment_filter,
-                restriction,
+                filter,
                 cache,
                 ef: segment_efs.get(&metadata.uuid).copied(),
             });
@@ -847,15 +847,17 @@ impl Segment {
                     load_shared_quantized_partition(
                         self.index.as_ref(),
                         partition_id,
-                        self.pre_filter.clone(),
+                        self.filter.prefilter.clone(),
                         &metrics.index_metrics,
                         rerank.then_some(options.candidate_limit),
                         reservation.clone(),
                     )
                 })
                 .await?;
-            let batch =
-                restrict_to_segment(partition.search(&query).await?, self.restriction.as_deref())?;
+            let batch = restrict_to_segment(
+                partition.search(&query).await?,
+                self.filter.result_mask.as_deref(),
+            )?;
             if rerank {
                 Ok(quantized_top_k(&batch, &query)?)
             } else {

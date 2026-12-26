@@ -77,13 +77,7 @@ impl KeyBytes {
                 return match first ^ invert {
                     0x01 => Ok(1),
                     0x02 => {
-                        utf8.clear();
-                        let gather = (self == Self::Utf8).then_some(&mut *utf8);
-                        let len =
-                            canonical_blocks_len(rest, invert, gather).ok_or(NOT_CANONICAL)?;
-                        if self == Self::Utf8 && std::str::from_utf8(utf8).is_err() {
-                            return Err("holds invalid UTF-8");
-                        }
+                        let len = canonical_blocks_len(rest, invert, self == Self::Utf8, utf8)?;
                         Ok(1 + len)
                     }
                     _ => Err(NOT_CANONICAL),
@@ -104,20 +98,70 @@ impl KeyBytes {
     }
 }
 
-fn canonical_blocks_len(
-    bytes: &[u8],
-    invert: u8,
-    mut value: Option<&mut Vec<u8>>,
-) -> Option<usize> {
-    let mut len = 0;
+#[inline]
+fn has_non_ascii(bytes: &[u8], invert: u8) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut bits = 0u64;
+    if invert == 0 {
+        for chunk in chunks {
+            bits |= u64::from_ne_bytes(*chunk);
+        }
+    } else {
+        for chunk in chunks {
+            bits |= !u64::from_ne_bytes(*chunk);
+        }
+    }
+    if (bits & 0x8080_8080_8080_8080) != 0 {
+        return true;
+    }
+    let mut tail = 0u8;
+    for &byte in remainder {
+        tail |= byte ^ invert;
+    }
+    (tail & 0x80) != 0
+}
+
+fn decode_blocks(bytes: &[u8], invert: u8, out: &mut Vec<u8>) {
+    out.clear();
+    let mut offset = 0;
     for block in 0.. {
         let width = if block < MINI_BLOCKS {
             MINI_BLOCK_WIDTH
         } else {
             BLOCK_WIDTH
         };
-        let data = bytes.get(len..len + width)?;
-        let marker = bytes.get(len + width)? ^ invert;
+        let data = &bytes[offset..offset + width];
+        let marker = bytes[offset + width] ^ invert;
+        offset += width + 1;
+        let used = if marker == BLOCK_CONTINUATION {
+            width
+        } else {
+            usize::from(marker)
+        };
+        out.extend(data[..used].iter().map(|byte| byte ^ invert));
+        if marker != BLOCK_CONTINUATION {
+            return;
+        }
+    }
+}
+
+fn canonical_blocks_len(
+    bytes: &[u8],
+    invert: u8,
+    check_utf8: bool,
+    utf8: &mut Vec<u8>,
+) -> std::result::Result<usize, &'static str> {
+    let mut len = 0;
+    let mut non_ascii = false;
+    for block in 0.. {
+        let width = if block < MINI_BLOCKS {
+            MINI_BLOCK_WIDTH
+        } else {
+            BLOCK_WIDTH
+        };
+        let block_bytes = bytes.get(len..len + width + 1).ok_or(NOT_CANONICAL)?;
+        let data = &block_bytes[..width];
+        let marker = block_bytes[width] ^ invert;
         len += width + 1;
         let used = if marker == BLOCK_CONTINUATION {
             width
@@ -125,16 +169,22 @@ fn canonical_blocks_len(
             usize::from(marker)
         };
         if !(1..=width).contains(&used) || data[used..].iter().any(|byte| *byte != invert) {
-            return None;
+            return Err(NOT_CANONICAL);
         }
-        if let Some(value) = value.as_deref_mut() {
-            value.extend(data[..used].iter().map(|byte| byte ^ invert));
+        if check_utf8 && !non_ascii && has_non_ascii(&data[..used], invert) {
+            non_ascii = true;
         }
         if marker != BLOCK_CONTINUATION {
-            return Some(len);
+            if check_utf8 && non_ascii {
+                decode_blocks(bytes, invert, utf8);
+                if std::str::from_utf8(utf8).is_err() {
+                    return Err("holds invalid UTF-8");
+                }
+            }
+            return Ok(len);
         }
     }
-    None
+    Err(NOT_CANONICAL)
 }
 
 /// The smallest byte string that sorts after every byte string starting with
@@ -1319,5 +1369,115 @@ mod tests {
 
         let error = ArrowRowV1::try_new(vec![]).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    }
+
+    fn encode_blocks_raw(payload: &[u8], invert: u8) -> Vec<u8> {
+        if payload.is_empty() {
+            return vec![0x01 ^ invert];
+        }
+        let mut out = vec![0x02 ^ invert];
+        let mut offset = 0;
+        for block in 0.. {
+            let width = if block < MINI_BLOCKS {
+                MINI_BLOCK_WIDTH
+            } else {
+                BLOCK_WIDTH
+            };
+            let remaining = payload.len() - offset;
+            if remaining > width {
+                out.extend(payload[offset..offset + width].iter().map(|b| b ^ invert));
+                out.push(BLOCK_CONTINUATION ^ invert);
+                offset += width;
+            } else {
+                out.extend(payload[offset..].iter().map(|b| b ^ invert));
+                out.resize(out.len() + (width - remaining), invert);
+                out.push((remaining as u8) ^ invert);
+                break;
+            }
+        }
+        out
+    }
+
+    #[rstest]
+    #[case::asc(ASC_NULLS_FIRST)]
+    #[case::desc(DESC_NULLS_LAST)]
+    fn validate_utf8_ascii_and_non_ascii_blocks(#[case] options: SortOptions) {
+        let codec = codec(&[(DataType::Utf8, options)]);
+        let long_ascii = "a".repeat(45);
+        let long_non_ascii = format!("{}é{}", "b".repeat(35), "z".repeat(10));
+        let values = vec![
+            Some(""),
+            Some("abc"),
+            Some("abcdefgh"),
+            Some("abcdefghé"),
+            Some("éabcdefgh"),
+            Some(long_ascii.as_str()),
+            Some(long_non_ascii.as_str()),
+            None,
+        ];
+        let col: ArrayRef = Arc::new(StringArray::from(values));
+        let encoded = codec.encode(&[Arc::clone(&col)]).unwrap();
+        let validated = codec.validate(encoded).unwrap();
+        assert_eq!(codec.decode(&validated).unwrap(), vec![col]);
+    }
+
+    #[rstest]
+    #[case::asc(ASC_NULLS_FIRST, 0x00)]
+    #[case::desc(DESC_NULLS_LAST, 0xFF)]
+    fn validate_rejects_invalid_utf8_across_blocks(
+        #[case] options: SortOptions,
+        #[case] invert: u8,
+    ) {
+        let codec = codec(&[(DataType::Utf8, options)]);
+
+        // Invalid UTF-8 in first mini-block.
+        let single_invalid = encode_blocks_raw(b"\xff", invert);
+        let err = codec
+            .validate(BinaryArray::from_iter_values([single_invalid]))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"), "{err}");
+
+        // Valid ASCII in first mini-block, invalid UTF-8 inside a full 8-byte second mini-block.
+        let mut multi_invalid = b"abcdefgh".to_vec();
+        multi_invalid.extend_from_slice(b"\xc3\x28abcdef");
+        let err = codec
+            .validate(BinaryArray::from_iter_values([encode_blocks_raw(
+                &multi_invalid,
+                invert,
+            )]))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"), "{err}");
+
+        // Valid ASCII across all 4 mini-blocks, invalid UTF-8 in 32-byte block.
+        let mut full_block_invalid = vec![b'a'; 36];
+        full_block_invalid.push(0x80);
+        let err = codec
+            .validate(BinaryArray::from_iter_values([encode_blocks_raw(
+                &full_block_invalid,
+                invert,
+            )]))
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"), "{err}");
+
+        // Error precedence: invalid padding in block 1 must report NOT_CANONICAL
+        // even when block 0 contains invalid UTF-8 bytes.
+        let mut bad_padding = vec![0x02 ^ invert];
+        bad_padding.extend([0xFF ^ invert; MINI_BLOCK_WIDTH]);
+        bad_padding.push(BLOCK_CONTINUATION ^ invert);
+        bad_padding.extend([
+            b'a' ^ invert,
+            invert,
+            invert,
+            invert,
+            invert,
+            invert,
+            invert,
+            0x01 ^ invert,
+        ]);
+        bad_padding.push(1 ^ invert);
+        let err = codec
+            .validate(BinaryArray::from_iter_values([bad_padding]))
+            .unwrap_err();
+        assert!(err.to_string().contains(NOT_CANONICAL), "{err}");
     }
 }

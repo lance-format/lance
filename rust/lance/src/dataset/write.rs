@@ -700,7 +700,7 @@ mod tests {
             let completed_store = completed_store.clone();
             async move {
                 let files: Vec<_> = completed_store
-                    .list(Some(completed_data_dir))
+                    .list(Some(&completed_data_dir))
                     .try_collect()
                     .await
                     .unwrap();

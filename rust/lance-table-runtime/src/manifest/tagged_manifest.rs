@@ -20,13 +20,16 @@ use lance_table::io::commit::{ManifestLocation, ManifestSuffixRead, read_manifes
 use lance_table::transaction::Transaction;
 use prost::Message;
 
-use crate::{TableState, TableView, VersionTransaction, caches::TransactionKey};
+use crate::{TableState, VersionTransaction, caches::TransactionKey};
 
 /// Sections belonging to the physical manifest selected by a named-branch tag.
 #[derive(Clone)]
 pub struct TaggedManifest {
     indices: Option<Frame>,
     transaction: Option<TransactionSource>,
+    // A conditional token is local to its backend. Retain an independent
+    // check when the transaction is already in the manifest tail.
+    pub(super) inline_digest: Option<blake3::Hash>,
 }
 
 #[derive(Clone)]
@@ -79,41 +82,11 @@ async fn collect_stream_bytes(
     Ok(buf.freeze())
 }
 
-/// A numbered history lookup on a tagged branch observes the current record,
-/// including when a namespace has republished the same version.
-pub(super) async fn read_version_record(
-    view: &TableView<'_>,
-    version: u64,
-) -> Result<VersionTransaction> {
-    view.ensure_branch_exists().await?;
-    let state = view.state;
-    let store = &state.storage;
-    let location = state
-        .commit_handler
-        .resolve_version_location(&state.base, version, store)
-        .await?;
-    let record = read_record_at(state, &location, |manifest, _| {
-        if manifest.branch != view.manifest.branch || manifest.version != version {
-            return Err(Error::corrupt_file(
-                location.path.clone(),
-                format!(
-                    "expected {:?}@{version}, found {:?}@{}",
-                    view.manifest.branch, manifest.branch, manifest.version
-                ),
-            ));
-        }
-        Ok(())
-    })
-    .await?;
-    view.ensure_branch_exists().await?;
-    Ok(record)
-}
-
-async fn read_record_tail(
+pub(super) async fn read_record_tail(
     store: &Storage,
     location: &ManifestLocation,
     offset: Option<u64>,
-) -> Result<(Range<u64>, Bytes)> {
+) -> Result<(Range<u64>, Bytes, Option<String>)> {
     let read_error = |err| match err {
         StorageError::NotFound { path, source } => Error::dataset_not_found(path, source),
         other => Error::from(other),
@@ -126,7 +99,7 @@ async fn read_record_tail(
         (None, Some(size)) => tail_start(size),
         (None, None) => match read_manifest_suffix(store, &location.path).await? {
             ManifestSuffixRead::Ok { meta, bytes } => {
-                return Ok((meta.size - bytes.len() as u64..meta.size, bytes));
+                return Ok((meta.size - bytes.len() as u64..meta.size, bytes, meta.e_tag));
             }
             ManifestSuffixRead::NotFound { path, source } => {
                 return Err(Error::dataset_not_found(path, source));
@@ -140,12 +113,12 @@ async fn read_record_tail(
         range: Some(start..u64::MAX),
         ..Default::default()
     };
-    let (_, observed, body) = store
+    let (meta, observed, body) = store
         .read_object_stream(&location.path, options)
         .await
         .map_err(read_error)?;
     let tail = collect_stream_bytes(body, Some(observed.end - observed.start)).await?;
-    Ok((observed, tail))
+    Ok((observed, tail, meta.e_tag))
 }
 
 /// Read an inline transaction and its manifest from the same object response.
@@ -155,13 +128,22 @@ pub async fn read_record_at(
     location: &ManifestLocation,
     validate: impl Fn(&Manifest, u64) -> Result<()>,
 ) -> Result<VersionTransaction> {
+    read_record_with_selection(state, location, None, validate).await
+}
+
+pub(super) async fn read_record_with_selection(
+    state: &TableState,
+    location: &ManifestLocation,
+    selected: Option<&TaggedManifest>,
+    validate: impl Fn(&Manifest, u64) -> Result<()>,
+) -> Result<VersionTransaction> {
     let store = &state.storage;
     let mut start = None;
     // A small tail can require widening first to the manifest, then to its
     // inline transaction. Reparse the footer on each read: offsets alone do
     // not identify an object after its version has been republished.
     for _ in 0..3 {
-        let (observed, tail) = read_record_tail(store, location, start).await?;
+        let (observed, tail, etag) = read_record_tail(store, location, start).await?;
         if tail.len() < 16 || !tail.ends_with(MAGIC) {
             return Err(Error::corrupt_file(
                 location.path.clone(),
@@ -195,6 +177,26 @@ pub async fn read_record_at(
                 continue;
             }
             let frame = tail.slice((offset - observed.start) as usize..pos);
+            // The manifest records an inline offset, not the transaction bytes.
+            // Retain the tag's frame check even when a new backend serves it.
+            if let Some(selected) = selected
+                && let Some(TransactionSource::Inline(expected)) = &selected.transaction
+            {
+                let digest = match expected {
+                    Frame::Conditional { etag: original, .. } => {
+                        if !etag.as_deref().is_some_and(|actual| {
+                            super::etags_match(store.scheme(), original, actual)
+                        }) {
+                            return Err(changed(location));
+                        }
+                        selected.inline_digest.ok_or_else(|| changed(location))?
+                    }
+                    Frame::Observed { digest, .. } => *digest,
+                };
+                if inline_digest(&frame) != Some(digest) {
+                    return Err(changed(location));
+                }
+            }
             Some(Transaction::try_from(read_message_from_buf::<
                 pb::Transaction,
             >(&frame)?)?)
@@ -228,7 +230,13 @@ pub(super) async fn read_range(
             },
         )
         .await?;
-    if observed != range || etag.is_some_and(|expected| meta.e_tag.as_deref() != Some(expected)) {
+    if observed != range
+        || etag.is_some_and(|expected| {
+            meta.e_tag
+                .as_deref()
+                .is_none_or(|actual| !super::etags_match(store.scheme(), expected, actual))
+        })
+    {
         return Err(StorageError::Precondition {
             path: location.path.to_string(),
             source: changed(location).into(),
@@ -347,10 +355,16 @@ impl FrameDigest {
     }
 }
 
+fn inline_digest(frame: &[u8]) -> Option<blake3::Hash> {
+    let length = u32::from_le_bytes(frame.get(..4)?.try_into().ok()?) as usize;
+    Some(blake3::hash(frame.get(..length.checked_add(4)?)?))
+}
+
 impl TaggedManifest {
     fn new(manifest: &Manifest, indices: Option<Frame>, inline: Option<Frame>) -> Self {
         Self {
             indices,
+            inline_digest: None,
             transaction: inline.map(TransactionSource::Inline).or_else(|| {
                 manifest
                     .transaction_file
@@ -383,7 +397,14 @@ impl TaggedManifest {
         snapshot: Option<&dyn Reader>,
     ) -> Result<Self> {
         if let Some(etag) = &location.e_tag {
-            return Ok(Self::with_etag(manifest, etag));
+            let mut tagged = Self::with_etag(manifest, etag);
+            let tail_start = size - tail.len();
+            tagged.inline_digest = manifest
+                .transaction_section
+                .and_then(|offset| offset.checked_sub(tail_start))
+                .and_then(|start| tail.get(start..))
+                .and_then(inline_digest);
+            return Ok(tagged);
         }
         let mut sections = [manifest.index_section, manifest.transaction_section]
             .map(|offset| offset.map(FrameDigest::new));

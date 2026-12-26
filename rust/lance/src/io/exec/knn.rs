@@ -49,6 +49,7 @@ use datafusion_physical_expr::{
 use datafusion_physical_plan::metrics::{BaselineMetrics, Count, Time};
 use futures::{Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use itertools::Itertools;
+use lance_core::utils::address::RowAddress;
 use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_core::{
@@ -76,11 +77,13 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_arrow;
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
+use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::rowids::RowAddrToRowId;
+use crate::dataset::rowids::{DomainMask, RowAddrToRowId, live_row_addr_to_row_id_lookup};
 use crate::dataset::{Dataset, ProjectionRequest, TakeBuilder};
+use crate::index::DatasetIndexExt;
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::details::vector_index_distance_scales;
@@ -446,43 +449,15 @@ pub static KNN_PARTITION_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
     ]))
 });
 
-/// Create a new ANN execution node. `overlay_block`, when `Some`, excludes rows whose index
-/// entries may be stale due to a newer data overlay (see [`ANNIvfSubIndexExec::with_overlay_block`]).
-/// `external_mask`, when `Some`, additionally restricts the scan to a caller-supplied
-/// allow/block set (see [`ANNIvfSubIndexExec::with_external_mask`]).
+type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
+
+/// Build the ANN partition and search nodes with the planner's mask domains.
 pub fn new_knn_exec(
     dataset: Arc<Dataset>,
     indices: &[IndexMetadata],
     query: &Query,
     prefilter_source: PreFilterSource,
-    overlay_block: Option<RowAddrMask>,
-    external_mask: Option<Arc<RowAddrMask>>,
-    quantized_refine_factor: Option<u32>,
-) -> Result<Arc<dyn ExecutionPlan>> {
-    new_knn_exec_with_refinement_cache(
-        dataset,
-        indices,
-        query,
-        prefilter_source,
-        overlay_block,
-        external_mask,
-        quantized_refine_factor,
-        None,
-    )
-}
-
-type OpenedIndicesMap = Arc<std::sync::Mutex<HashMap<Uuid, Arc<dyn VectorIndex>>>>;
-
-// Keep the public constructor's signature and conservative behavior for callers
-// that cannot prove the scanner-level eligibility conditions.
-#[allow(clippy::too_many_arguments)]
-pub fn new_knn_exec_with_refinement_cache(
-    dataset: Arc<Dataset>,
-    indices: &[IndexMetadata],
-    query: &Query,
-    prefilter_source: PreFilterSource,
-    overlay_block: Option<RowAddrMask>,
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
     quantized_refine_factor: Option<u32>,
     refinement_cache_options: Option<QuantizedRefinementOptions>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -503,12 +478,7 @@ pub fn new_knn_exec_with_refinement_cache(
         prefilter_source,
     )?;
     sub_index.opened_indices = Some(opened_indices);
-    if let Some(overlay_block) = overlay_block {
-        sub_index = sub_index.with_overlay_block(overlay_block);
-    }
-    if external_mask.is_some() {
-        sub_index = sub_index.with_external_mask(external_mask);
-    }
+    sub_index.masks = masks;
     if let Some(factor) = quantized_refine_factor {
         sub_index = sub_index.with_quantized_refine_factor(factor)?;
     }
@@ -818,13 +788,7 @@ pub struct ANNIvfSubIndexExec {
     /// Prefiltering input
     prefilter_source: PreFilterSource,
 
-    /// Row addresses whose index entries are stale due to a newer data overlay. Blocked from
-    /// index results at execution time via [`DatasetPreFilter::with_overlay_block`].
-    overlay_block: Option<RowAddrMask>,
-
-    /// Optional external row-address allow/block mask, combined with the
-    /// prefilter using logical AND.
-    external_mask: Option<Arc<RowAddrMask>>,
+    masks: PreFilterMasks,
 
     /// Datafusion Plan Properties
     properties: Arc<PlanProperties>,
@@ -845,7 +809,8 @@ pub struct ANNIvfSubIndexExec {
 impl ANNIvfSubIndexExec {
     /// Whether this ANN node applies a filter and reads only IVF_RQ segments.
     pub(crate) fn is_filtered_ivf_rq(&self) -> bool {
-        (!matches!(self.prefilter_source, PreFilterSource::None) || self.external_mask.is_some())
+        (!matches!(self.prefilter_source, PreFilterSource::None)
+            || self.masks.external_mask.is_some())
             && self.indices.iter().all(|index| {
                 index.index_details.as_ref().is_some_and(|details| {
                     crate::index::vector::details::derive_vector_index_type(details) == "IVF_RQ"
@@ -878,8 +843,7 @@ impl ANNIvfSubIndexExec {
             indices,
             query,
             prefilter_source,
-            overlay_block: None,
-            external_mask: None,
+            masks: PreFilterMasks::default(),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             quantized_refine_factor: None,
@@ -888,17 +852,17 @@ impl ANNIvfSubIndexExec {
         })
     }
 
-    /// Block stale row addresses (see the `overlay_block` field) from index results.
+    /// Block stale row IDs from index results.
     pub fn with_overlay_block(mut self, overlay_block: RowAddrMask) -> Self {
-        self.overlay_block = Some(overlay_block);
+        self.masks.overlay_block = Some(DomainMask::row_ids(Arc::new(overlay_block)));
         self
     }
 
-    /// Restrict the ANN search to a caller-supplied row-address allow/block set.
+    /// Restrict the ANN search to a caller-supplied row-ID allow/block set.
     /// Intersected with the prefilter, so top-k is computed over surviving rows
     /// rather than filtered afterwards. No-op when `mask` is `None`.
     pub fn with_external_mask(mut self, mask: Option<Arc<RowAddrMask>>) -> Self {
-        self.external_mask = mask;
+        self.masks.external_mask = mask.map(DomainMask::row_ids);
         self
     }
 
@@ -938,14 +902,18 @@ impl ANNIvfSubIndexExec {
         self.quantized_refine_factor
     }
 
-    /// Returns the stale-overlay row-address block mask, if configured.
+    /// Returns the row-ID block mask for reconstructing an exported plan.
     pub fn overlay_block(&self) -> Option<&RowAddrMask> {
-        self.overlay_block.as_ref()
+        self.masks.row_id_overlay_block()
     }
 
-    /// Returns the external row-address restriction mask, if configured.
+    /// Returns the external row-ID restriction mask, if configured.
     pub fn external_mask(&self) -> Option<&Arc<RowAddrMask>> {
-        self.external_mask.as_ref()
+        self.masks.external_mask.as_ref().map(|mask| &mask.mask)
+    }
+
+    pub(crate) fn has_masks(&self) -> bool {
+        self.masks.overlay_block.is_some() || self.masks.external_mask.is_some()
     }
 }
 
@@ -1006,6 +974,7 @@ struct ANNIvfEarlySearchResults {
     deltas_remaining: AtomicUsize,
     all_deltas_done: Notify,
     took_no_rows_shortcut: AtomicBool,
+    unseen_rows: Option<UnseenRowSource>,
 }
 
 impl ANNIvfEarlySearchResults {
@@ -1020,6 +989,7 @@ impl ANNIvfEarlySearchResults {
             deltas_remaining: AtomicUsize::new(deltas_remaining),
             all_deltas_done: Notify::new(),
             took_no_rows_shortcut: AtomicBool::new(false),
+            unseen_rows: None,
         }
     }
 
@@ -1095,6 +1065,96 @@ impl ANNIvfEarlySearchResults {
     }
 }
 
+/// A filter row can stand in for an unprobed index entry only if fragment
+/// coverage establishes its owner. After a fragment rewrite, several physical
+/// segments of a logical index can each contribute part of the same fragment.
+struct UnseenRowSource {
+    dataset: Arc<Dataset>,
+    segments: Arc<Vec<IndexMetadata>>,
+    address_domain: bool,
+    exclusive_coverage: tokio::sync::OnceCell<bool>,
+}
+
+impl UnseenRowSource {
+    fn new(dataset: Arc<Dataset>, segments: Arc<Vec<IndexMetadata>>, address_domain: bool) -> Self {
+        Self {
+            dataset,
+            segments,
+            address_domain,
+            exclusive_coverage: Default::default(),
+        }
+    }
+
+    /// The prefilter already restricts rows to the selected segments' coverage.
+    /// That establishes row ownership only for fragments with a unique contributor
+    /// in the *whole* logical index, including segments the caller left out.
+    /// Check once per search, and only for a small, enumerable mask.
+    async fn has_exclusive_coverage(&self, mask: &RowAddrMask) -> bool {
+        *self
+            .exclusive_coverage
+            .get_or_init(|| async {
+                let Some(first) = self.segments.first() else {
+                    return false;
+                };
+                let Ok(indices) = self.dataset.load_indices().await else {
+                    return false;
+                };
+                let mut siblings = indices
+                    .iter()
+                    .filter(|idx| idx.name == first.name)
+                    .peekable();
+                let Some(head) = siblings.next() else {
+                    return false;
+                };
+                let physical = self.address_domain || !self.dataset.manifest.uses_stable_row_ids();
+                if siblings.peek().is_none() {
+                    let Some(bitmap) = &head.fragment_bitmap else {
+                        return false;
+                    };
+                    return self.segments.len() == 1
+                        && first.uuid == head.uuid
+                        && (!physical
+                            || mask.allow_list().is_some_and(|rows| {
+                                rows.iter().all(|(&id, _)| bitmap.contains(id))
+                            }));
+                }
+                // In the physical domain, overlaps outside the allow-list cannot
+                // affect this search. Stable row IDs do not name physical fragments.
+                let scope: RoaringBitmap = if physical {
+                    let Some(rows) = mask.allow_list() else {
+                        return false;
+                    };
+                    rows.iter().map(|(&id, _)| id).collect()
+                } else {
+                    let mut scope = RoaringBitmap::new();
+                    for segment in self.segments.iter() {
+                        let Some(bitmap) = &segment.fragment_bitmap else {
+                            return false;
+                        };
+                        scope |= bitmap;
+                    }
+                    scope & self.dataset.fragment_bitmap().as_ref()
+                };
+                let selected: HashSet<_> = self.segments.iter().map(|idx| idx.uuid).collect();
+                let mut claimed = RoaringBitmap::new();
+                for sibling in std::iter::once(head).chain(siblings) {
+                    let Some(bitmap) = &sibling.fragment_bitmap else {
+                        return false;
+                    };
+                    if scope.is_disjoint(bitmap) {
+                        continue;
+                    }
+                    if !selected.contains(&sibling.uuid) || !claimed.is_disjoint(bitmap) {
+                        return false;
+                    }
+                    claimed |= &scope & bitmap;
+                }
+                claimed == scope
+            })
+            .await
+    }
+}
+
 /// When late search stops for one query, given how many rows the prefilter allows.
 ///
 /// Shared by the single-query and batch paths so both stop at the same row count
@@ -1129,15 +1189,26 @@ impl LateSearchBudget {
         self.prefilter_rows.unwrap_or(usize::MAX).min(self.k)
     }
 
-    /// Whether fewer than `k` rows match the prefilter and the query has not yet
-    /// found them all, so the remaining allowed rows can be returned unscored
-    /// instead of probing further. A query with a distance range has to probe
-    /// for them instead, since an unscored row can lie outside the range.
-    fn emits_unseen_rows(&self, found: usize) -> bool {
+    /// An unbounded query can fit the entire mask, but probing hasn't found
+    /// every allowed row. This is a cardinality test, not an ownership proof.
+    fn has_small_unbounded_remainder(&self, found: usize) -> bool {
         !self.has_distance_range
             && self
                 .prefilter_rows
                 .is_some_and(|rows| found < rows && rows <= self.k)
+    }
+
+    async fn can_emit_from_mask(
+        &self,
+        found: usize,
+        mask: &RowAddrMask,
+        source: Option<&UnseenRowSource>,
+    ) -> bool {
+        self.has_small_unbounded_remainder(found)
+            && match source {
+                Some(source) => source.has_exclusive_coverage(mask).await,
+                None => cfg!(test), // Only synthetic test indices have no backing dataset.
+            }
     }
 }
 
@@ -1478,6 +1549,41 @@ impl PreFilter for SegmentPreFilter {
     }
 }
 
+/// Batch IVF and WARP have already merged the top-k across all segments.
+/// Only load row ID sequences and deletion vectors for fragments in those hits.
+async fn translate_top_k_to_row_ids(
+    dataset: &Dataset,
+    segments: &[IndexMetadata],
+    address_domain: bool,
+    batch: RecordBatch,
+) -> DataFusionResult<RecordBatch> {
+    if !address_domain || !dataset.manifest.uses_stable_row_ids() || batch.num_rows() == 0 {
+        return Ok(batch);
+    }
+
+    let addresses = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::internal("vector search result has no row-id column"))?
+        .as_primitive::<UInt64Type>();
+    let fragments: RoaringBitmap = addresses
+        .values()
+        .iter()
+        .map(|&addr| RowAddress::from(addr).fragment_id())
+        .collect();
+    // Preserve the coverage restriction of vector_segments_row_addr_to_row_id.
+    // A segment without a bitmap may cover any live fragment.
+    let covered = fragments.iter().filter(|id| {
+        segments.iter().any(|segment| {
+            segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|bitmap| bitmap.contains(*id))
+        })
+    });
+    let lookup = live_row_addr_to_row_id_lookup(dataset, covered).await?;
+    translate_hits_to_row_ids(batch, &lookup)
+}
+
 /// Replace a search result's stored row addresses with row ids.
 ///
 /// A row whose address no longer resolves -- deleted, or moved by a rewrite
@@ -1621,14 +1727,90 @@ fn covered_rows(dataset: &Dataset, index: &IndexMetadata) -> Option<u64> {
         .sum()
 }
 
-async fn prefilter_for_segment(
-    dataset: Arc<Dataset>,
-    index: &IndexMetadata,
-    base: Arc<DatasetPreFilter>,
-) -> Result<Arc<dyn PreFilter>> {
-    match segment_ownership_mask(&dataset, index).await? {
-        Some(ownership_mask) => Ok(Arc::new(SegmentPreFilter::new(base, ownership_mask))),
-        None => Ok(base),
+/// Bind both sides of a vector search to one segment. The shared prefilter
+/// covers the union of the segments, so it can admit a stale entry for a row
+/// that now lives in another segment. Exclude that entry before ranking and
+/// before counting returned rows toward the shared search budget.
+#[derive(Clone)]
+struct SegmentFilter {
+    prefilter: Arc<dyn PreFilter>,
+    result_mask: Option<Arc<RowAddrMask>>,
+}
+
+#[derive(Clone, Copy)]
+enum ResultRestriction {
+    ByOwnership,
+    Unrestricted,
+}
+
+impl ResultRestriction {
+    /// Match the dataset prefilter's fallback for a set of segments with
+    /// incomplete coverage. Known segments still restrict their candidates.
+    fn for_indices(indices: &[IndexMetadata]) -> Self {
+        if indices.iter().all(|index| index.fragment_bitmap.is_some()) {
+            Self::ByOwnership
+        } else {
+            Self::Unrestricted
+        }
+    }
+}
+
+impl SegmentFilter {
+    async fn load(
+        dataset: &Arc<Dataset>,
+        index: &IndexMetadata,
+        base: Arc<DatasetPreFilter>,
+        restriction: ResultRestriction,
+    ) -> Result<Self> {
+        let ownership = segment_ownership_mask(dataset, index).await?;
+        let prefilter: Arc<dyn PreFilter> = match &ownership {
+            Some(mask) => Arc::new(SegmentPreFilter::new(base, mask.clone())),
+            None => base,
+        };
+        let result_mask = match restriction {
+            ResultRestriction::ByOwnership => ownership,
+            ResultRestriction::Unrestricted => None,
+        };
+        Ok(Self {
+            prefilter,
+            result_mask,
+        })
+    }
+
+    fn with_query_membership(
+        mut self,
+        base: &Arc<DatasetPreFilter>,
+        index: &Arc<dyn VectorIndex>,
+        query: &Query,
+        partitions: &Arc<UInt32Array>,
+    ) -> Self {
+        if !index.supports_prepared_partition_search()
+            || query.k == 0
+            || query.refine_factor == Some(0)
+            || self.prefilter.is_empty()
+            || self.prefilter.deletions_only()
+            || !self.prefilter.is_mask_equivalent()
+        {
+            return self;
+        }
+
+        // Only initial probes are guaranteed to execute. Late probes may
+        // stop early and cannot fund preparation.
+        let index = index.clone();
+        let partitions = partitions.clone();
+        let initial_probes = query.minimum_nprobes.min(partitions.len());
+        let partition_row_counts = move || {
+            (0..initial_probes)
+                .map(|idx| index.partition_size(partitions.value(idx) as usize))
+                .collect()
+        };
+        let dataset_filter: Arc<dyn PreFilter> = base.clone();
+        self.prefilter = if Arc::ptr_eq(&dataset_filter, &self.prefilter) {
+            base.with_query_membership(self.prefilter, partition_row_counts)
+        } else {
+            DatasetPreFilter::with_restricted_membership(self.prefilter, partition_row_counts)
+        };
+        self
     }
 }
 
@@ -2018,7 +2200,7 @@ fn effective_query_parallelism(
 /// and so does a value changed after Lance built the session. A later change
 /// to the default value itself cannot be told apart; set
 /// `LanceExecutionOptions::target_partition` to limit a session reliably.
-fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
+pub(super) fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
     let target = config.target_partitions();
     let is_default = config
         .get_extension::<DefaultTargetPartitions>()
@@ -2032,7 +2214,10 @@ fn explicit_target_partitions(config: &SessionConfig) -> Option<usize> {
 /// would undo a `LANCE_CPU_THREADS` set above the core count, which is how callers
 /// oversubscribe partition search: each probed partition is loaded from object
 /// storage, so an 8-CPU container would otherwise load at most 8 at a time.
-fn capped_cpu_pool_size(cpu_pool_size: usize, target_partitions: Option<usize>) -> usize {
+pub(super) fn capped_cpu_pool_size(
+    cpu_pool_size: usize,
+    target_partitions: Option<usize>,
+) -> usize {
     target_partitions
         .map_or(cpu_pool_size, |target| cpu_pool_size.min(target))
         .max(1)
@@ -2506,45 +2691,41 @@ impl ANNIvfSubIndexExec {
             query,
             partitions,
             q_c_dists,
-            prefilter,
+            SegmentFilter {
+                prefilter,
+                result_mask: seg_mask,
+            },
             global_prefilter,
             metrics,
             state,
             target_partitions,
-            seg_mask,
             quantized_refine_factor,
             result_cache,
             None,
             None,
-            None,
-            // These tests build row-id-domain fixtures; the address-domain
-            // shortcut is covered end to end through the scanner.
-            false,
         )
     }
 
-    /// `vector_column` names the dataset and column the indexed vectors come
-    /// from. The fewer-than-k shortcut reads it to drop rows without a vector;
-    /// `None` skips that check, for indices with no backing dataset.
     #[allow(clippy::too_many_arguments)]
     fn late_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
         query: Query,
         partitions: Arc<UInt32Array>,
         q_c_dists: Arc<Float32Array>,
-        prefilter: Arc<dyn PreFilter>,
+        filter: SegmentFilter,
         global_prefilter: Arc<DatasetPreFilter>,
         metrics: Arc<AnnIndexMetrics>,
         state: Arc<ANNIvfEarlySearchResults>,
         target_partitions: Option<usize>,
-        seg_mask: Option<Arc<RowAddrMask>>,
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
-        vector_column: Option<(Arc<Dataset>, String)>,
         memory: Option<SegmentSearchMemory>,
-        address_domain: bool,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
+        let SegmentFilter {
+            prefilter,
+            result_mask: seg_mask,
+        } = filter;
         let stream = futures::stream::once(async move {
             let max_nprobes = query
                 .maximum_nprobes
@@ -2589,10 +2770,11 @@ impl ANNIvfSubIndexExec {
                 LateSearchBudget::new(&prefilter_mask, query.k).with_distance_range_of(&query);
             budget.has_distance_range |= state.deferred_upper_bound.is_some();
 
-            if budget.emits_unseen_rows(found_so_far)
-                // Quantized refinement must score every returned row and apply its
-                // distance bounds, so it cannot emit unscored rows from this shortcut.
-                && quantized_refine_factor.is_none()
+            // Quantized refinement must score every returned row.
+            if quantized_refine_factor.is_none()
+                && budget
+                    .can_emit_from_mask(found_so_far, &prefilter_mask, state.unseen_rows.as_ref())
+                    .await
             {
                 // In this case there are fewer than k results matching the prefilter so
                 // just return the prefilter ids and don't bother searching any further
@@ -2631,13 +2813,13 @@ impl ANNIvfSubIndexExec {
                             })
                             .collect::<Vec<_>>();
                         if state.distinct_rows.is_some()
-                            && let Some((dataset, column)) = &vector_column
+                            && let Some(source) = &state.unseen_rows
                         {
                             let scored = score_unseen_multivectors(
-                                dataset,
-                                column,
+                                &source.dataset,
+                                &query.column,
                                 not_found_addrs,
-                                address_domain,
+                                source.address_domain,
                                 index.as_ref(),
                                 &query,
                             )
@@ -2645,12 +2827,12 @@ impl ANNIvfSubIndexExec {
                             .map_err(DataFusionError::from);
                             return stream::once(async move { scored }).boxed();
                         }
-                        if let Some((dataset, column)) = &vector_column {
+                        if let Some(source) = &state.unseen_rows {
                             not_found_addrs = match retain_rows_with_vectors(
-                                dataset,
-                                column,
+                                &source.dataset,
+                                &query.column,
                                 not_found_addrs,
-                                address_domain,
+                                source.address_domain,
                                 index.metric_type(),
                             )
                             .await
@@ -2795,18 +2977,15 @@ impl ANNIvfSubIndexExec {
         mut query: Query,
         partitions: Arc<UInt32Array>,
         q_c_dists: Arc<Float32Array>,
-        prefilter: Arc<dyn PreFilter>,
+        filter: SegmentFilter,
         global_prefilter: Arc<DatasetPreFilter>,
         metrics: Arc<AnnIndexMetrics>,
         state: Arc<ANNIvfEarlySearchResults>,
         target_partitions: Option<usize>,
-        seg_mask: Option<Arc<RowAddrMask>>,
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
-        vector_column: Option<(Arc<Dataset>, String)>,
         memory: Option<SegmentSearchMemory>,
-        address_domain: bool,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         stream::once(async move {
             let searched = query.minimum_nprobes.min(partitions.len());
@@ -2815,7 +2994,7 @@ impl ANNIvfSubIndexExec {
                 index.as_ref(),
                 index_rows,
                 global_prefilter.as_ref(),
-                prefilter.as_ref(),
+                filter.prefilter.as_ref(),
                 q_c_dists.values(),
             )
             .await?;
@@ -2828,11 +3007,10 @@ impl ANNIvfSubIndexExec {
                     query,
                     Arc::new(partitions.slice(searched, additional)),
                     Arc::new(q_c_dists.slice(searched, additional)),
-                    prefilter.clone(),
+                    filter.clone(),
                     metrics.clone(),
                     state.clone(),
                     target_partitions,
-                    seg_mask.clone(),
                     quantized_refine_factor,
                     result_cache.clone(),
                     rq_query_context.clone(),
@@ -2844,18 +3022,15 @@ impl ANNIvfSubIndexExec {
                 query,
                 partitions,
                 q_c_dists,
-                prefilter,
+                filter,
                 global_prefilter,
                 metrics,
                 state,
                 target_partitions,
-                seg_mask,
                 quantized_refine_factor,
                 result_cache,
                 rq_query_context,
-                vector_column,
                 memory,
-                address_domain,
             );
             Ok::<_, DataFusionError>(stream::iter(additional_search).flatten().chain(late_search))
         })
@@ -2882,11 +3057,13 @@ impl ANNIvfSubIndexExec {
             query,
             partitions,
             q_c_dists,
-            prefilter,
+            SegmentFilter {
+                prefilter,
+                result_mask: seg_mask,
+            },
             metrics,
             state,
             target_partitions,
-            seg_mask,
             quantized_refine_factor,
             result_cache,
             None,
@@ -2900,16 +3077,19 @@ impl ANNIvfSubIndexExec {
         query: Query,
         partitions: Arc<UInt32Array>,
         q_c_dists: Arc<Float32Array>,
-        prefilter: Arc<dyn PreFilter>,
+        filter: SegmentFilter,
         metrics: Arc<AnnIndexMetrics>,
         state: Arc<ANNIvfEarlySearchResults>,
         target_partitions: Option<usize>,
-        seg_mask: Option<Arc<RowAddrMask>>,
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
         memory: Option<SegmentSearchMemory>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
+        let SegmentFilter {
+            prefilter,
+            result_mask: seg_mask,
+        } = filter;
         let minimum_nprobes = query.minimum_nprobes.min(partitions.len());
 
         let query_parallelism =
@@ -3268,8 +3448,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 indices: self.indices.clone(),
                 query: self.query.clone(),
                 prefilter_source,
-                overlay_block: self.overlay_block.clone(),
-                external_mask: self.external_mask.clone(),
+                masks: self.masks.clone(),
                 properties: self.properties.clone(),
                 metrics: ExecutionPlanMetricsSet::new(),
                 quantized_refine_factor: self.quantized_refine_factor,
@@ -3308,22 +3487,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
         let cache_eligible = cache_options.is_some()
             && quantized_refine_factor.is_some()
             && matches!(self.prefilter_source, PreFilterSource::None)
-            && self.overlay_block.is_none()
-            && self.external_mask.is_none();
+            && !self.has_masks();
         let ds = self.dataset.clone();
         let column = self.query.column.clone();
-        let indices = self.indices.clone();
-        // Per-segment fragment restriction, applied to every partition result before
-        // the shared search accounting sees it. Only enabled when every segment has a
-        // fragment_bitmap, mirroring the `all_have_bitmaps` gate in
-        // DatasetPreFilter::new so we never restrict more aggressively than the
-        // shared prefilter's fallback.
-        let restricted_segments: Arc<HashSet<Uuid>> =
-            Arc::new(if indices.iter().all(|idx| idx.fragment_bitmap.is_some()) {
-                indices.iter().map(|idx| idx.uuid).collect()
-            } else {
-                HashSet::new()
-            });
+        let indices = Arc::new(self.indices.clone());
+        let restriction = ResultRestriction::for_indices(&indices);
         let prefilter_source = self.prefilter_source.clone();
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)
@@ -3381,7 +3549,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &prefilter_source,
             ds.clone(),
             &indices,
-            PreFilterMasks::row_ids(self.overlay_block.clone(), self.external_mask.clone()),
+            self.masks.clone(),
             &self.metrics,
             // A vector search consults the prefilter against the identifiers
             // its partitions actually store, before anything translates them
@@ -3393,7 +3561,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
             &indices,
             &query,
             quantized_refine_factor,
-            self.external_mask.as_ref(),
+            self.external_mask(),
             pre_filter.as_ref(),
         );
         let indices_by_uuid = Arc::new(
@@ -3406,6 +3574,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
         let mut state = ANNIvfEarlySearchResults::new(indices.len(), query.k)
             .with_deferred_upper_bound(deferred_upper_bound);
+        state.unseen_rows = Some(UnseenRowSource::new(
+            ds.clone(),
+            indices.clone(),
+            address_domain,
+        ));
         if matches!(
             get_vector_type(ds.schema(), &query.column),
             Ok((DataType::List(_), _))
@@ -3439,8 +3612,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     part_ids: Arc<UInt32Array>,
                     q_c_dists: Arc<Float32Array>,
                     index_uuid: Uuid,
-                    index_metadata: IndexMetadata,
-                    segment_pre_filter: Arc<dyn PreFilter>,
+                    filter: SegmentFilter,
                     raw_index: Arc<dyn VectorIndex>,
                     query: Query,
                     policy_applied: bool,
@@ -3449,20 +3621,14 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
 
                 let mut prepared = Vec::with_capacity(raw_segments.len());
                 for (part_ids, q_c_dists, index_uuid) in raw_segments {
-                    let index_metadata = indices_by_uuid
-                        .get(&index_uuid)
-                        .ok_or_else(|| {
-                            DataFusionError::Execution(format!(
-                                "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
-                            ))
-                        })?
-                        .clone();
-                    let segment_pre_filter = prefilter_for_segment(
-                        ds.clone(),
-                        &index_metadata,
-                        pre_filter.clone(),
-                    )
-                    .await?;
+                    let index_metadata = indices_by_uuid.get(&index_uuid).ok_or_else(|| {
+                        DataFusionError::Execution(format!(
+                            "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
+                        ))
+                    })?;
+                    let filter =
+                        SegmentFilter::load(&ds, index_metadata, pre_filter.clone(), restriction)
+                            .await?;
                     let cached_index = opened_indices
                         .as_ref()
                         .and_then(|cache| cache.lock().ok())
@@ -3483,8 +3649,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         part_ids,
                         q_c_dists,
                         index_uuid,
-                        index_metadata,
-                        segment_pre_filter,
+                        filter,
                         raw_index,
                         query: seg_query,
                         policy_applied: false,
@@ -3517,7 +3682,9 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         || s.raw_index.preloads_partitions()
                 });
 
-                if !any_pre_transform && all_ivf_rq && (!would_lose_overlap || pre_filter.is_ready())
+                if !any_pre_transform
+                    && all_ivf_rq
+                    && (!would_lose_overlap || pre_filter.is_ready())
                 {
                     pre_filter.wait_for_ready().await?;
                     if pre_filter.selects_nothing() {
@@ -3539,7 +3706,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                         {
                             let budget = LateSearchBudget::new(&mask, original_query.k)
                                 .with_distance_range_of(&original_query);
-                            if !budget.emits_unseen_rows(0)
+                            if !budget.has_small_unbounded_remainder(0)
                                 && let Some(take_io) = direct_take::estimate_take_io(
                                     ds.as_ref(),
                                     mask.as_ref(),
@@ -3561,229 +3728,176 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     })
                                     .unwrap_or(true)
                             {
-                            // `mask_has_bounded_fragments` + `estimate_take_io` already guaranteed
-                            // `distinct_fragments <= MAX_DIRECT_TAKE_FRAGMENTS`, so scattered
-                            // filters never reach this per-segment residency loop.
-                            let mut ivf_work = direct_take::IvfGuaranteedWork::default();
-                            for seg in &mut prepared {
-                                // Skip delta segments whose ownership-restricted prefilter
-                                // selects zero rows: standard IVF skips them without loading
-                                // partitions (`partition_search.rs:360`, `knn.rs:3199`), so
-                                // they must never inflate cold IVF work or trigger direct take.
-                                seg.segment_pre_filter.wait_for_ready().await?;
-                                if seg.segment_pre_filter.selects_nothing() {
-                                    seg.selects_nothing = true;
-                                    continue;
-                                }
-
-                                seg.query = normalize_query_for_index(
-                                    seg.raw_index.as_ref(),
-                                    seg.query.clone(),
-                                )?;
-                                // The prefilter is ready, so the first wave covers
-                                // the filtered budget and is priced with it.
-                                apply_auto_probe_policy(
-                                    &mut seg.query,
-                                    seg.raw_index.as_ref(),
-                                    pre_filter.as_ref(),
-                                    seg.segment_pre_filter.as_ref(),
-                                    seg.q_c_dists.values(),
-                                )
-                                .await?;
-                                seg.policy_applied = true;
-
-                                let min_probes =
-                                    seg.query.minimum_nprobes.min(seg.part_ids.len());
-                                if min_probes == 0 {
-                                    continue;
-                                }
-                                let cold_probes = seg
-                                    .raw_index
-                                    .count_cold_partitions(
-                                        &seg.part_ids.values()[..min_probes],
-                                        min_probes,
-                                    )
-                                    .await;
-                                let warm_probes = min_probes.saturating_sub(cold_probes);
-                                ivf_work.total_min_probes += min_probes;
-                                ivf_work.cold_min_probes += cold_probes;
-                                ivf_work.warm_min_probes += warm_probes;
-                                if cold_probes > 0
-                                    && let Ok(Some(payload_bytes)) =
-                                        seg.raw_index.ivf_partition_payload_bytes()
-                                {
-                                    let total_bytes: u64 = (0..min_probes)
-                                        .filter_map(|i| {
-                                            payload_bytes
-                                                .get(seg.part_ids.value(i) as usize)
-                                                .copied()
-                                        })
-                                        .sum();
-                                    ivf_work.cold_ivf_bytes =
-                                        ivf_work.cold_ivf_bytes.saturating_add(
-                                            total_bytes.saturating_mul(cold_probes as u64)
-                                                / (min_probes as u64),
-                                        );
-                                }
-                                if warm_probes > 0 {
-                                    let total_rows: usize = (0..min_probes)
-                                        .map(|i| {
-                                            seg.raw_index
-                                                .partition_size(seg.part_ids.value(i) as usize)
-                                        })
-                                        .sum();
-                                    ivf_work.warm_ivf_rows = ivf_work
-                                        .warm_ivf_rows
-                                        .saturating_add(
-                                            total_rows.saturating_mul(warm_probes) / min_probes,
-                                        );
-                                }
-                            }
-
-                            if direct_take::DirectTakeCostConfig::DEFAULT.should_direct_take(
-                                m,
-                                &take_io,
-                                &ivf_work,
-                            ) && let Some(reservation) =
-                                direct_take::try_reserve_direct_take_memory(
-                                    &memory_pool,
-                                    take_io.take_bytes,
-                                )
-                            {
-                                let opened_pairs: Vec<(Uuid, Arc<dyn VectorIndex>)> = prepared
-                                    .iter()
-                                    .map(|s| (s.index_uuid, s.raw_index.clone()))
-                                    .collect();
-                                let batch = direct_take::execute_direct_take(
-                                    ds,
-                                    &indices,
-                                    &opened_pairs,
-                                    &original_query,
-                                    mask.as_ref(),
-                                    &metrics,
-                                    reservation,
-                                    address_domain,
-                                )
-                                .await?;
-                                return DataFusionResult::Ok(
-                                    stream::once(async move { Ok(batch) }).boxed(),
-                                );
-                            }
-
-                            // Post-Wave-1 Tier 2 late-wave bypass:
-                            // Uses a pure O(1) remaining-probe check before Wave 1 (ZERO
-                            // late-tail cache lookups when Wave 1 already satisfies `k`, e.g.
-                            // `warm_ivf_cold_data` `tenant_2000`). Only if Wave 1 falls short
-                            // of `k` do we inspect read-only `peek_tier_with_key` residency
-                            // over the exact expected late-wave horizon on non-empty segments.
-                            let has_late_probe_budget = take_io.distinct_fragments
-                                <= direct_take::MAX_DIRECT_TAKE_FRAGMENTS
-                                && take_io.take_bytes <= direct_take::MAX_DIRECT_TAKE_BYTES
-                                && prepared.iter().any(|seg| {
-                                    if seg.selects_nothing {
-                                        return false;
+                                // `mask_has_bounded_fragments` + `estimate_take_io` already guaranteed
+                                // `distinct_fragments <= MAX_DIRECT_TAKE_FRAGMENTS`, so scattered
+                                // filters never reach this per-segment residency loop.
+                                let mut ivf_work = direct_take::IvfGuaranteedWork::default();
+                                for seg in &mut prepared {
+                                    // Skip delta segments whose ownership-restricted prefilter
+                                    // selects zero rows: standard IVF skips them without loading
+                                    // partitions (`partition_search.rs:360`, `knn.rs:3199`), so
+                                    // they must never inflate cold IVF work or trigger direct take.
+                                    seg.filter.prefilter.wait_for_ready().await?;
+                                    if seg.filter.prefilter.selects_nothing() {
+                                        seg.selects_nothing = true;
+                                        continue;
                                     }
-                                    let max_p = seg
-                                        .query
-                                        .maximum_nprobes
-                                        .unwrap_or(seg.part_ids.len())
-                                        .min(seg.part_ids.len());
-                                    let min_p = seg.query.minimum_nprobes.min(max_p);
-                                    max_p > min_p
-                                });
-                            if has_late_probe_budget {
+
+                                    seg.query = normalize_query_for_index(
+                                        seg.raw_index.as_ref(),
+                                        seg.query.clone(),
+                                    )?;
+                                    // The prefilter is ready, so the first wave covers
+                                    // the filtered budget and is priced with it.
+                                    apply_auto_probe_policy(
+                                        &mut seg.query,
+                                        seg.raw_index.as_ref(),
+                                        pre_filter.as_ref(),
+                                        seg.filter.prefilter.as_ref(),
+                                        seg.q_c_dists.values(),
+                                    )
+                                    .await?;
+                                    seg.policy_applied = true;
+
+                                    let min_probes =
+                                        seg.query.minimum_nprobes.min(seg.part_ids.len());
+                                    if min_probes == 0 {
+                                        continue;
+                                    }
+                                    let cold_probes = seg
+                                        .raw_index
+                                        .count_cold_partitions(
+                                            &seg.part_ids.values()[..min_probes],
+                                            min_probes,
+                                        )
+                                        .await;
+                                    let warm_probes = min_probes.saturating_sub(cold_probes);
+                                    ivf_work.total_min_probes += min_probes;
+                                    ivf_work.cold_min_probes += cold_probes;
+                                    ivf_work.warm_min_probes += warm_probes;
+                                    if cold_probes > 0
+                                        && let Ok(Some(payload_bytes)) =
+                                            seg.raw_index.ivf_partition_payload_bytes()
+                                    {
+                                        let total_bytes: u64 = (0..min_probes)
+                                            .filter_map(|i| {
+                                                payload_bytes
+                                                    .get(seg.part_ids.value(i) as usize)
+                                                    .copied()
+                                            })
+                                            .sum();
+                                        ivf_work.cold_ivf_bytes =
+                                            ivf_work.cold_ivf_bytes.saturating_add(
+                                                total_bytes.saturating_mul(cold_probes as u64)
+                                                    / (min_probes as u64),
+                                            );
+                                    }
+                                    if warm_probes > 0 {
+                                        let total_rows: usize = (0..min_probes)
+                                            .map(|i| {
+                                                seg.raw_index
+                                                    .partition_size(seg.part_ids.value(i) as usize)
+                                            })
+                                            .sum();
+                                        ivf_work.warm_ivf_rows =
+                                            ivf_work.warm_ivf_rows.saturating_add(
+                                                total_rows.saturating_mul(warm_probes) / min_probes,
+                                            );
+                                    }
+                                }
+
+                                if direct_take::DirectTakeCostConfig::DEFAULT
+                                    .should_direct_take(m, &take_io, &ivf_work)
+                                    && let Some(reservation) =
+                                        direct_take::try_reserve_direct_take_memory(
+                                            &memory_pool,
+                                            take_io.take_bytes,
+                                        )
+                                {
+                                    let opened_pairs: Vec<(Uuid, Arc<dyn VectorIndex>)> = prepared
+                                        .iter()
+                                        .map(|s| (s.index_uuid, s.raw_index.clone()))
+                                        .collect();
+                                    let batch = direct_take::execute_direct_take(
+                                        ds,
+                                        &indices,
+                                        &opened_pairs,
+                                        &original_query,
+                                        mask.as_ref(),
+                                        &metrics,
+                                        reservation,
+                                        address_domain,
+                                    )
+                                    .await?;
+                                    return DataFusionResult::Ok(
+                                        stream::once(async move { Ok(batch) }).boxed(),
+                                    );
+                                }
+
+                                // Post-Wave-1 Tier 2 late-wave bypass:
+                                // Uses a pure O(1) remaining-probe check before Wave 1 (ZERO
+                                // late-tail cache lookups when Wave 1 already satisfies `k`, e.g.
+                                // `warm_ivf_cold_data` `tenant_2000`). Only if Wave 1 falls short
+                                // of `k` do we inspect read-only `peek_tier_with_key` residency
+                                // over the exact expected late-wave horizon on non-empty segments.
+                                let has_late_probe_budget = take_io.distinct_fragments
+                                    <= direct_take::MAX_DIRECT_TAKE_FRAGMENTS
+                                    && take_io.take_bytes <= direct_take::MAX_DIRECT_TAKE_BYTES
+                                    && prepared.iter().any(|seg| {
+                                        if seg.selects_nothing {
+                                            return false;
+                                        }
+                                        let max_p = seg
+                                            .query
+                                            .maximum_nprobes
+                                            .unwrap_or(seg.part_ids.len())
+                                            .min(seg.part_ids.len());
+                                        let min_p = seg.query.minimum_nprobes.min(max_p);
+                                        max_p > min_p
+                                    });
+                                if has_late_probe_budget {
                                     struct Wave1SegmentState {
                                         seg: PreparedSegment,
-                                        seg_mask: Option<Arc<RowAddrMask>>,
-                                        segment_pre_filter: Arc<dyn PreFilter>,
                                         seg_memory: Option<SegmentSearchMemory>,
                                     }
 
                                     let mut wave1_states = Vec::with_capacity(prepared.len());
                                     let mut early_streams = Vec::with_capacity(prepared.len());
-                                    for seg in prepared {
-                                        let seg_mask =
-                                            if restricted_segments.contains(&seg.index_uuid) {
-                                                segment_ownership_mask(&ds, &seg.index_metadata)
-                                                    .await?
-                                            } else {
-                                                None
-                                            };
-                                        let segment_pre_filter = if seg
-                                            .raw_index
-                                            .supports_prepared_partition_search()
-                                            && seg.query.k != 0
-                                            && seg.query.refine_factor != Some(0)
-                                            && !seg.segment_pre_filter.is_empty()
-                                            && !seg.segment_pre_filter.deletions_only()
-                                            && seg.segment_pre_filter.is_mask_equivalent()
-                                        {
-                                            let index = seg.raw_index.clone();
-                                            let partitions = seg.part_ids.clone();
-                                            let initial_probes =
-                                                seg.query.minimum_nprobes.min(partitions.len());
-                                            let partition_row_counts = move || {
-                                                (0..initial_probes)
-                                                    .map(|idx| {
-                                                        index.partition_size(
-                                                            partitions.value(idx) as usize,
-                                                        )
-                                                    })
-                                                    .collect()
-                                            };
-                                            let dataset_filter: Arc<dyn PreFilter> =
-                                                pre_filter.clone();
-                                            if Arc::ptr_eq(
-                                                &dataset_filter,
-                                                &seg.segment_pre_filter,
-                                            ) {
-                                                pre_filter.with_query_membership(
-                                                    seg.segment_pre_filter.clone(),
-                                                    partition_row_counts,
-                                                )
-                                            } else {
-                                                DatasetPreFilter::with_restricted_membership(
-                                                    seg.segment_pre_filter.clone(),
-                                                    partition_row_counts,
-                                                )
-                                            }
-                                        } else {
-                                            seg.segment_pre_filter.clone()
-                                        };
+                                    for mut seg in prepared {
+                                        seg.filter = seg.filter.with_query_membership(
+                                            &pre_filter,
+                                            &seg.raw_index,
+                                            &seg.query,
+                                            &seg.part_ids,
+                                        );
                                         let seg_memory = memory
                                             .as_ref()
                                             .filter(|_| {
                                                 seg.raw_index.supports_prepared_partition_search()
                                             })
-                                            .map(|m| SegmentSearchMemory::new(m.clone(), &seg.raw_index));
+                                            .map(|m| {
+                                                SegmentSearchMemory::new(m.clone(), &seg.raw_index)
+                                            });
                                         let early = Self::initial_search_with_rq_context(
                                             seg.raw_index.clone(),
                                             seg.query.clone(),
                                             seg.part_ids.clone(),
                                             seg.q_c_dists.clone(),
-                                            segment_pre_filter.clone(),
+                                            seg.filter.clone(),
                                             metrics.clone(),
                                             state.clone(),
                                             target_partitions,
-                                            seg_mask.clone(),
                                             None,
                                             None,
                                             None,
                                             seg_memory.clone(),
                                         );
                                         early_streams.push(early);
-                                        wave1_states.push(Wave1SegmentState {
-                                            seg,
-                                            seg_mask,
-                                            segment_pre_filter,
-                                            seg_memory,
-                                        });
+                                        wave1_states.push(Wave1SegmentState { seg, seg_memory });
                                     }
 
                                     let wave1_batches: Vec<RecordBatch> = stream::iter(
-                                        early_streams
-                                            .into_iter()
-                                            .map(Ok::<_, DataFusionError>),
+                                        early_streams.into_iter().map(Ok::<_, DataFusionError>),
                                     )
                                     .try_flatten_unordered(None)
                                     .try_collect()
@@ -3801,9 +3915,8 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                         );
                                     }
 
-                                    if !budget.emits_unseen_rows(found_so_far) {
-                                        let needed =
-                                            budget.stop_at().saturating_sub(found_so_far);
+                                    if !budget.has_small_unbounded_remainder(found_so_far) {
+                                        let needed = budget.stop_at().saturating_sub(found_so_far);
                                         let rem_matching = m.saturating_sub(found_so_far).max(1);
                                         let mut exp_cold_probes = 0usize;
                                         let mut exp_cold_bytes = 0u64;
@@ -3908,26 +4021,21 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                                 ws.seg.query,
                                                 ws.seg.part_ids,
                                                 ws.seg.q_c_dists,
-                                                ws.segment_pre_filter,
+                                                ws.seg.filter,
                                                 pre_filter.clone(),
                                                 metrics.clone(),
                                                 state.clone(),
                                                 target_partitions,
-                                                ws.seg_mask,
                                                 None,
                                                 None,
                                                 None,
-                                                Some((ds.clone(), column.clone())),
                                                 ws.seg_memory,
-                                                address_domain,
                                             )
                                             .boxed()
                                         })
                                         .collect();
                                     let late_merged = stream::iter(
-                                        late_streams
-                                            .into_iter()
-                                            .map(Ok::<_, DataFusionError>),
+                                        late_streams.into_iter().map(Ok::<_, DataFusionError>),
                                     )
                                     .try_flatten_unordered(None);
                                     return DataFusionResult::Ok(
@@ -3942,30 +4050,21 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                 }
 
                 // Fallback to standard IVF search over the already-opened segments.
-                let fallback = stream::iter(
-                    prepared
-                        .into_iter()
-                        .map(Ok::<PreparedSegment, DataFusionError>),
-                )
-                    .and_then(move |seg| {
-                        let ds = ds.clone();
-                        let column = column.clone();
+                let fallback = stream::iter(prepared)
+                    .then(move |seg| {
                         let metrics = metrics.clone();
                         let pre_filter = pre_filter.clone();
                         let state = state.clone();
-                        let restricted_segments = restricted_segments.clone();
                         let memory = memory.clone();
                         async move {
                             let PreparedSegment {
                                 part_ids,
                                 q_c_dists,
-                                index_uuid,
-                                index_metadata,
-                                segment_pre_filter,
+                                filter,
                                 raw_index,
                                 mut query,
                                 policy_applied,
-                                selects_nothing: _,
+                                ..
                             } = seg;
                             if !policy_applied {
                                 query = normalize_query_for_index(raw_index.as_ref(), query)?;
@@ -3973,7 +4072,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     &query,
                                     raw_index.as_ref(),
                                     pre_filter.as_ref(),
-                                    segment_pre_filter.as_ref(),
+                                    filter.prefilter.as_ref(),
                                 )
                                 .await?;
                                 policy.apply(
@@ -3982,44 +4081,12 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                     raw_index.metric_type(),
                                 );
                             }
-                            let seg_mask = if restricted_segments.contains(&index_uuid) {
-                                segment_ownership_mask(&ds, &index_metadata).await?
-                            } else {
-                                None
-                            };
-                            let segment_pre_filter = if raw_index
-                                .supports_prepared_partition_search()
-                                && query.k != 0
-                                && query.refine_factor != Some(0)
-                                && !segment_pre_filter.is_empty()
-                                && !segment_pre_filter.deletions_only()
-                                && segment_pre_filter.is_mask_equivalent()
-                            {
-                                let index = raw_index.clone();
-                                let partitions = part_ids.clone();
-                                let initial_probes = query.minimum_nprobes.min(partitions.len());
-                                let partition_row_counts = move || {
-                                    (0..initial_probes)
-                                        .map(|idx| {
-                                            index.partition_size(partitions.value(idx) as usize)
-                                        })
-                                        .collect()
-                                };
-                                let dataset_filter: Arc<dyn PreFilter> = pre_filter.clone();
-                                if Arc::ptr_eq(&dataset_filter, &segment_pre_filter) {
-                                    pre_filter.with_query_membership(
-                                        segment_pre_filter,
-                                        partition_row_counts,
-                                    )
-                                } else {
-                                    DatasetPreFilter::with_restricted_membership(
-                                        segment_pre_filter,
-                                        partition_row_counts,
-                                    )
-                                }
-                            } else {
-                                segment_pre_filter
-                            };
+                            let filter = filter.with_query_membership(
+                                &pre_filter,
+                                &raw_index,
+                                &query,
+                                &part_ids,
+                            );
                             let memory = memory
                                 .filter(|_| raw_index.supports_prepared_partition_search())
                                 .map(|memory| SegmentSearchMemory::new(memory, &raw_index));
@@ -4028,11 +4095,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 query.clone(),
                                 part_ids.clone(),
                                 q_c_dists.clone(),
-                                segment_pre_filter.clone(),
+                                filter.clone(),
                                 metrics.clone(),
                                 state.clone(),
                                 target_partitions,
-                                seg_mask.clone(),
                                 None,
                                 None,
                                 None,
@@ -4044,20 +4110,17 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 query,
                                 part_ids,
                                 q_c_dists,
-                                segment_pre_filter,
+                                filter,
                                 pre_filter,
                                 metrics,
                                 state,
                                 target_partitions,
-                                seg_mask,
                                 None,
                                 None,
                                 None,
-                                Some((ds, column)),
                                 memory,
-                                address_domain,
                             );
-                            DataFusionResult::Ok(early_search.chain(late_search).boxed())
+                            Ok::<_, DataFusionError>(early_search.chain(late_search).boxed())
                         }
                     })
                     .try_flatten_unordered(None)
@@ -4104,7 +4167,6 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                     let pre_filter = pre_filter.clone();
                     let indices_by_uuid = indices_by_uuid.clone();
                     let state = state.clone();
-                    let restricted_segments = restricted_segments.clone();
                     let quantized_refine_factor = quantized_refine_factor;
                     let opened_indices = opened_indices.clone();
                     let memory = memory.clone();
@@ -4118,10 +4180,11 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                                 "ANNSubIndexExec: input referenced unknown index segment {index_uuid}"
                             ))
                         })?;
-                        let segment_pre_filter = prefilter_for_segment(
-                            ds.clone(),
+                        let filter = SegmentFilter::load(
+                            &ds,
                             index_metadata,
                             pre_filter.clone(),
+                            restriction,
                         )
                         .await?;
                         let cached_index = opened_indices
@@ -4138,7 +4201,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             QuantizedRefinementCache::for_segment(&ds, index_metadata, &query, options).await?
                         } else { None };
                         query = normalize_query_for_index(raw_index.as_ref(), query)?;
-                        let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref(), segment_pre_filter.as_ref()).await?;
+                        let policy = AutoProbePolicy::from_env(&query, raw_index.as_ref(), pre_filter.as_ref(), filter.prefilter.as_ref()).await?;
                         policy.apply(&mut query, q_c_dists.values(), raw_index.metric_type());
                         let result_cache = result_cache.zip(quantized_refine_factor).map(|(mut cache, factor)| {
                             cache.identity = QuantizedRefinementKey::query_identity(
@@ -4147,57 +4210,17 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             Arc::new(cache)
                         });
 
-                        // A segment's index file may still physically contain rows for
-                        // fragments that were pruned from its fragment_bitmap (e.g. after an
-                        // in-place column update via update_columns). Once a newer delta
-                        // segment owns such a fragment, the stale rows in this segment must
-                        // not be returned, otherwise the same row is emitted by two segments.
-                        // Build a per-segment restriction mask, reusing the scheme-aware
-                        // helper so it is correct for both row-address and stable-row-id
-                        // datasets. The shared prefilter is built from the union of all
-                        // segment bitmaps and cannot express this per-segment rule.
-                        let seg_mask = if restricted_segments.contains(&index_uuid) {
-                            segment_ownership_mask(&ds, index_metadata).await?
-                        } else {
-                            None
-                        };
-
                         let row_addr_to_row_id = vector_segments_row_addr_to_row_id(
                             &ds,
                             std::slice::from_ref(index_metadata),
                         )
                         .await?;
-                        let segment_pre_filter = if raw_index.supports_prepared_partition_search()
-                            && query.k != 0
-                            && query.refine_factor != Some(0)
-                            && !segment_pre_filter.is_empty()
-                            && !segment_pre_filter.deletions_only()
-                            && segment_pre_filter.is_mask_equivalent()
-                        {
-                            let index = raw_index.clone();
-                            let partitions = part_ids.clone();
-                            let initial_probes = query.minimum_nprobes.min(partitions.len());
-                            // Only initial probes are guaranteed to execute. Late
-                            // probes may stop early and cannot fund preparation.
-                            let partition_row_counts = move || {
-                                (0..initial_probes)
-                                    .map(|idx| index.partition_size(partitions.value(idx) as usize))
-                                    .collect()
-                            };
-                            let dataset_filter: Arc<dyn PreFilter> = pre_filter.clone();
-                            if Arc::ptr_eq(&dataset_filter, &segment_pre_filter) {
-                                pre_filter.with_query_membership(segment_pre_filter, partition_row_counts)
-                            } else {
-                                // A segment ownership filter derived from this query's
-                                // filter: prepare its own final mask.
-                                DatasetPreFilter::with_restricted_membership(
-                                    segment_pre_filter,
-                                    partition_row_counts,
-                                )
-                            }
-                        } else {
-                            segment_pre_filter
-                        };
+                        let filter = filter.with_query_membership(
+                            &pre_filter,
+                            &raw_index,
+                            &query,
+                            &part_ids,
+                        );
 
                         let rq_query_context = (quantized_refine_factor.is_some()
                             && raw_index.as_any().is::<RabitIndex>())
@@ -4211,11 +4234,10 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             query.clone(),
                             part_ids.clone(),
                             q_c_dists.clone(),
-                            segment_pre_filter.clone(),
+                            filter.clone(),
                             metrics.clone(),
                             state.clone(),
                             target_partitions,
-                            seg_mask.clone(),
                             quantized_refine_factor,
                             result_cache.clone(),
                             rq_query_context.clone(),
@@ -4233,18 +4255,15 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             query,
                             part_ids,
                             q_c_dists,
-                            segment_pre_filter,
+                            filter,
                             pre_filter,
                             metrics,
                             state,
                             target_partitions,
-                            seg_mask,
                             quantized_refine_factor,
                             result_cache,
                             rq_query_context,
-                            Some((ds, column)),
                             memory,
-                            address_domain,
                         );
                         let hits = early_search.chain(late_search);
                         let hits = match row_addr_to_row_id {
@@ -4740,7 +4759,7 @@ mod tests {
             &indices,
             &query,
             PreFilterSource::None,
-            None,
+            PreFilterMasks::default(),
             None,
             None,
         )
@@ -5820,7 +5839,7 @@ mod tests {
             .unwrap();
         let first_index = dataset.load_indices_by_name("vector_idx").await.unwrap();
         let first_version = dataset.manifest.version;
-        let first_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let first_fragments = dataset.fragment_bitmap().as_ref().clone();
         let field_id = dataset.schema().field("vector").unwrap().id;
 
         let second = lance_datagen::gen_batch()
@@ -5831,7 +5850,7 @@ mod tests {
             .into_reader_rows(RowCount::from(20), BatchCount::from(1));
         assert_eq!(second.schema(), first_schema);
         dataset.append(second, None).await.unwrap();
-        let appended_fragments = dataset.table_state.fragment_bitmap.as_ref() - &first_fragments;
+        let appended_fragments = dataset.fragment_bitmap().as_ref() - &first_fragments;
         let dataset = Arc::new(dataset);
         let old_segment = IndexMetadata {
             uuid: first_index[0].uuid,
@@ -5871,23 +5890,24 @@ mod tests {
             !appended_fragments.is_empty(),
             "the append fixture must create at least one new fragment"
         );
-        let base = Arc::new(DatasetPreFilter::new(
-            dataset.clone(),
-            &[old_segment.clone(), new_segment.clone()],
-            None,
-        ));
+        let indices = [old_segment.clone(), new_segment.clone()];
+        let base = Arc::new(DatasetPreFilter::new(dataset.clone(), &indices, None));
         base.wait_for_ready().await.unwrap();
         assert!(base.is_empty(), "the combined delta coverage is unfiltered");
-        let segment_prefilter = prefilter_for_segment(dataset.clone(), &old_segment, base)
-            .await
-            .unwrap();
+        let filter = SegmentFilter::load(
+            &dataset,
+            &old_segment,
+            base,
+            ResultRestriction::for_indices(&indices),
+        )
+        .await
+        .unwrap();
+        let segment_prefilter = filter.prefilter;
         segment_prefilter.wait_for_ready().await.unwrap();
 
-        // The ownership mask is derived from the manifest, so the same segment at
-        // the same version serves the cached entry instead of walking the fragments.
-        let first_mask = segment_ownership_mask(&dataset, &old_segment)
-            .await
-            .unwrap()
+        // The candidate prefilter and the result check share the cached ownership mask.
+        let first_mask = filter
+            .result_mask
             .expect("a segment that owns a subset of the fragments is restricted");
         let second_mask = segment_ownership_mask(&dataset, &old_segment)
             .await
@@ -5949,10 +5969,15 @@ mod tests {
             !single_segment_base.is_empty(),
             "one selected segment restricts the base to its fragments"
         );
-        let single_segment_prefilter =
-            prefilter_for_segment(dataset.clone(), &old_segment, single_segment_base)
-                .await
-                .unwrap();
+        let single_segment_prefilter = SegmentFilter::load(
+            &dataset,
+            &old_segment,
+            single_segment_base,
+            ResultRestriction::ByOwnership,
+        )
+        .await
+        .unwrap()
+        .prefilter;
         single_segment_prefilter.wait_for_ready().await.unwrap();
         assert!(single_segment_prefilter.needs_partition_row_ids());
         assert!(
@@ -6035,9 +6060,15 @@ mod tests {
         retired_base.wait_for_ready().await.unwrap();
         assert!(!retired_base.is_empty());
         assert!(retired_base.only_deletions());
-        let retired_segment = prefilter_for_segment(retired, &new_segment, retired_base)
-            .await
-            .unwrap();
+        let retired_segment = SegmentFilter::load(
+            &retired,
+            &new_segment,
+            retired_base,
+            ResultRestriction::ByOwnership,
+        )
+        .await
+        .unwrap()
+        .prefilter;
         retired_segment.wait_for_ready().await.unwrap();
         let live_rows = (1..20_u64)
             .map(|offset| deleted_row | offset)
@@ -6102,7 +6133,7 @@ mod tests {
         let dataset = Dataset::write(vectors(), "memory://", Some(params))
             .await
             .unwrap();
-        let first_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
+        let first_fragments = dataset.fragment_bitmap().as_ref().clone();
         let segment = IndexMetadata {
             uuid: Uuid::new_v4(),
             fields: vec![dataset.schema().field("vector").unwrap().id],
@@ -6152,7 +6183,7 @@ mod tests {
         let mut appended = (*dataset).clone();
         appended.append(vectors(), None).await.unwrap();
         let appended = Arc::new(appended);
-        let new_fragment = (appended.table_state.fragment_bitmap.as_ref() - &first_fragments)
+        let new_fragment = (appended.fragment_bitmap().as_ref() - &first_fragments)
             .iter()
             .next()
             .unwrap();
@@ -6177,6 +6208,31 @@ mod tests {
             .await
             .unwrap();
         assert!(stale.is_none());
+
+        // Mixed coverage disables result restrictions, but a segment with
+        // known coverage must still keep stale candidates out of its top-k.
+        let legacy = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fragment_bitmap: None,
+            ..segment.clone()
+        };
+        let indices = [segment, legacy];
+        let restriction = ResultRestriction::for_indices(&indices);
+        let base = Arc::new(DatasetPreFilter::new(appended.clone(), &indices, None));
+        let known = SegmentFilter::load(&appended, &indices[0], base.clone(), restriction)
+            .await
+            .unwrap();
+        known.prefilter.wait_for_ready().await.unwrap();
+        assert!(known.result_mask.is_none());
+        let candidates = known.prefilter.mask();
+        assert!(fixture_rows(owned_fragment, stable_row_ids).all(|row| candidates.selected(row)));
+        assert!(fixture_rows(new_fragment, stable_row_ids).all(|row| !candidates.selected(row)));
+        let unknown = SegmentFilter::load(&appended, &indices[1], base.clone(), restriction)
+            .await
+            .unwrap();
+        assert!(unknown.result_mask.is_none());
+        let base: Arc<dyn PreFilter> = base;
+        assert!(Arc::ptr_eq(&unknown.prefilter, &base));
     }
 
     pub(super) fn prepared_metrics() -> Arc<AnnIndexMetrics> {
@@ -6782,7 +6838,10 @@ mod tests {
             query,
             Arc::new(UInt32Array::from_iter_values(0..64)),
             Arc::new(Float32Array::from(vec![0.1; 64])),
-            prefilter.clone(),
+            SegmentFilter {
+                prefilter: prefilter.clone(),
+                result_mask: None,
+            },
             prefilter,
             prepared_metrics(),
             state,
@@ -6791,9 +6850,6 @@ mod tests {
             None,
             None,
             None,
-            None,
-            None,
-            false,
         )
         .try_collect::<Vec<_>>()
         .await
@@ -7790,6 +7846,67 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::known_coverage(Some(RoaringBitmap::from_iter([2, 3])), &[4, 2, 4], &[0., 3., 4.])]
+    #[case::unknown_coverage(None, &[4, 1, 2, 4], &[0., 2., 3., 4.])]
+    #[tokio::test]
+    async fn top_k_translation_preserves_coverage_and_live_rows(
+        #[case] coverage: Option<RoaringBitmap>,
+        #[case] expected_ids: &[u64],
+        #[case] expected_distances: &[f32],
+    ) {
+        let reader = lance_datagen::gen_batch()
+            .col("i", array::step::<arrow_array::types::Int32Type>())
+            .into_reader_rows(RowCount::from(2), BatchCount::from(3));
+        let mut dataset = Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset.delete("i = 3").await.unwrap();
+        let segments = [
+            segment_over(&dataset, Some(RoaringBitmap::from_iter([1]))),
+            segment_over(&dataset, coverage),
+        ];
+        // Include a deletion, a live row outside the known coverage, a repeat,
+        // an out-of-bounds offset, and a fragment absent from the snapshot.
+        let addr = |id, offset| u64::from(RowAddress::new_from_parts(id, offset));
+        let hits = arrow_array::record_batch!(
+            (DIST_COL, Float32, [0., 1., 2., 3., 4., 5., 6.]),
+            (
+                ROW_ID,
+                UInt64,
+                [
+                    addr(2, 0),
+                    addr(1, 1),
+                    addr(0, 1),
+                    addr(1, 0),
+                    addr(2, 0),
+                    addr(2, 2),
+                    addr(3, 0)
+                ]
+            )
+        )
+        .unwrap();
+        let translated = translate_top_k_to_row_ids(&dataset, &segments, true, hits)
+            .await
+            .unwrap();
+        assert_eq!(
+            translated[ROW_ID].as_primitive::<UInt64Type>().values(),
+            expected_ids
+        );
+        assert_eq!(
+            translated[DIST_COL].as_primitive::<Float32Type>().values(),
+            expected_distances
+        );
+    }
+
     /// The delta segments' `ef` comes from the rows the manifest records for
     /// each segment's fragments; the base keeps the query's `ef`.
     #[tokio::test]
@@ -7945,28 +8062,28 @@ mod tests {
 
         let few = LateSearchBudget::new(&allow(&[1, 2]), k);
         assert_eq!(few.stop_at(), 2);
-        assert!(few.emits_unseen_rows(0));
-        assert!(few.emits_unseen_rows(1));
+        assert!(few.has_small_unbounded_remainder(0));
+        assert!(few.has_small_unbounded_remainder(1));
         assert!(
-            !few.emits_unseen_rows(2),
+            !few.has_small_unbounded_remainder(2),
             "every allowed row is already found"
         );
 
         let exactly_k = LateSearchBudget::new(&allow(&[1, 2, 3, 4]), k);
         assert_eq!(exactly_k.stop_at(), k);
-        assert!(exactly_k.emits_unseen_rows(3));
-        assert!(!exactly_k.emits_unseen_rows(4));
+        assert!(exactly_k.has_small_unbounded_remainder(3));
+        assert!(!exactly_k.has_small_unbounded_remainder(4));
 
         let many = LateSearchBudget::new(&allow(&[1, 2, 3, 4, 5]), k);
         assert_eq!(many.stop_at(), k);
         assert!(
-            !many.emits_unseen_rows(0),
+            !many.has_small_unbounded_remainder(0),
             "more than k rows must be ranked"
         );
 
         let nothing = LateSearchBudget::new(&RowAddrMask::allow_nothing(), k);
         assert_eq!(nothing.stop_at(), 0);
-        assert!(!nothing.emits_unseen_rows(0));
+        assert!(!nothing.has_small_unbounded_remainder(0));
 
         let mut whole_fragment = RowAddrTreeMap::new();
         whole_fragment.insert_fragment(0);
@@ -7976,7 +8093,7 @@ mod tests {
         ] {
             let budget = LateSearchBudget::new(&uncounted, k);
             assert_eq!(budget.stop_at(), k);
-            assert!(!budget.emits_unseen_rows(0));
+            assert!(!budget.has_small_unbounded_remainder(0));
         }
     }
 
@@ -8576,11 +8693,13 @@ mod tests {
             query.clone(),
             partitions.clone(),
             q_c_dists.clone(),
-            empty_filter,
+            SegmentFilter {
+                prefilter: empty_filter,
+                result_mask: None,
+            },
             metrics.clone(),
             state,
             Some(4),
-            None,
             Some(2),
             None,
             Some(rq_ctx),
@@ -8621,11 +8740,13 @@ mod tests {
             query,
             partitions,
             q_c_dists,
-            non_empty_filter.clone(),
+            SegmentFilter {
+                prefilter: non_empty_filter.clone(),
+                result_mask: Some(restriction),
+            },
             metrics2.clone(),
             state2,
             Some(4),
-            Some(restriction),
             Some(2),
             None,
             Some(rq_ctx2),

@@ -1417,11 +1417,14 @@ pub struct SchedulerConfig {
 
 impl SchedulerConfig {
     pub fn new(io_buffer_size_bytes: u64) -> Self {
+        static USE_LITE_SCHEDULER: LazyLock<Option<bool>> = LazyLock::new(|| {
+            std::env::var("LANCE_USE_LITE_SCHEDULER")
+                .ok()
+                .map(|v| str_is_truthy(v.trim()))
+        });
         Self {
             io_buffer_size_bytes,
-            use_lite_scheduler: std::env::var("LANCE_USE_LITE_SCHEDULER")
-                .ok()
-                .map(|v| str_is_truthy(v.trim())),
+            use_lite_scheduler: *USE_LITE_SCHEDULER,
         }
     }
 
@@ -1624,6 +1627,7 @@ impl ScanScheduler {
         Ok(FileScheduler {
             reader: reader.into(),
             has_store_prefix: true,
+            file_size: Some(file_size_bytes),
             block_size,
             has_explicit_block_size: self.storage.has_explicit_block_size(),
             root: self.clone(),
@@ -1680,13 +1684,14 @@ impl ScanScheduler {
         size: &CachedFileSize,
         budget: Arc<dyn PayloadReadBudget>,
     ) -> Result<FileScheduler> {
+        let file_size = size.get().map(u64::from);
         let reader = self
             .storage
-            .open_admitted_range_reader(path, size.get().map(u64::from))
+            .open_admitted_range_reader(path, file_size)
             .await?;
-        self.open_reader(reader.into())
-            .with_priority(base_priority)
-            .with_payload_read_budget(budget)
+        let mut file = self.open_reader(reader.into()).with_priority(base_priority);
+        file.file_size = file_size;
+        file.with_payload_read_budget(budget)
     }
 
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
@@ -1703,6 +1708,7 @@ impl ScanScheduler {
         FileScheduler {
             reader,
             has_store_prefix: false,
+            file_size: None,
             block_size: self.storage.block_size() as u64,
             has_explicit_block_size: self.storage.has_explicit_block_size(),
             root: self.clone(),
@@ -2000,6 +2006,17 @@ impl ScanScheduler {
         self.stats.snapshot()
     }
 
+    /// Whether the underlying storage supports whole-page reads without the
+    /// default chunk split.
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.storage.supports_whole_page_reads()
+    }
+
+    /// Maximum single range read size configured for the underlying storage.
+    pub fn max_iop_size(&self) -> u64 {
+        self.storage.max_iop_size()
+    }
+
     /// Whether this scheduler uses the lite queue, which cannot admit payload
     /// reads against a [`PayloadReadBudget`].
     ///
@@ -2059,6 +2076,8 @@ impl AsRef<[u8]> for ReservedReadBytes {
 pub struct FileScheduler {
     reader: Arc<dyn Reader>,
     has_store_prefix: bool,
+    /// Size of the file in bytes, when it was known at open.
+    file_size: Option<u64>,
     root: Arc<ScanScheduler>,
     block_size: u64,
     has_explicit_block_size: bool,
@@ -2515,7 +2534,7 @@ impl FileScheduler {
     }
 
     fn plan_and_split_requests(&self, request: &[Range<u64>]) -> Vec<Range<u64>> {
-        let max_iop = self.max_iop_size.min(isize::MAX as u64);
+        let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
         let merged_requests = match &self.request_planner {
             Some(planner) => planned_requests(planner, request, self.block_size),
             None => {
@@ -2657,7 +2676,7 @@ impl FileScheduler {
         // The final priority is a combination of the row offset and the file number
         let priority = ((self.base_priority as u128) << 64) + priority as u128;
 
-        if let Err(error) = validate_buffered_ranges(&request) {
+        if let Err(error) = self.validate_ranges(&request) {
             return Either::Left(std::future::ready(Err(error)));
         }
 
@@ -2956,7 +2975,7 @@ impl FileScheduler {
         if self.request_planner.is_some() || self.payload_read_budget.is_some() {
             return None;
         }
-        if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+        if let Err(error) = self.validate_ranges(std::slice::from_ref(range)) {
             return Some(Err(error));
         }
         if range.is_empty() {
@@ -3017,7 +3036,7 @@ impl FileScheduler {
         // Fast path for a single unsplit range with zero intermediate Vec allocations.
         if request.len() == 1 && self.request_planner.is_none() {
             let range = &request[0];
-            if let Err(error) = validate_buffered_ranges(std::slice::from_ref(range)) {
+            if let Err(error) = self.validate_ranges(std::slice::from_ref(range)) {
                 return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
             }
             if range.is_empty() {
@@ -3032,7 +3051,7 @@ impl FileScheduler {
                 );
             }
             let len = range.end - range.start;
-            let max_iop = self.max_iop_size.min(isize::MAX as u64);
+            let max_iop = self.max_iop_size.min(isize::MAX as u64).max(1);
             if len <= max_iop {
                 let mut skip_sync_probe_idx = None;
                 if len <= MAX_SYNC_IOP_BYTES
@@ -3065,7 +3084,7 @@ impl FileScheduler {
             }
         }
 
-        if let Err(error) = validate_buffered_ranges(&request) {
+        if let Err(error) = self.validate_ranges(&request) {
             return SubmittedRequest::Ready(Err(error), SyncReadReservation::noop());
         }
 
@@ -3247,6 +3266,28 @@ impl FileScheduler {
             .then_some(self.root.storage.store_prefix.as_str())
     }
 
+    /// Rejects ranges that cannot be read from this file.
+    ///
+    /// Every submit method runs this check. Call it directly only before splitting
+    /// ranges, which allocates in proportion to their size. The end-of-file check
+    /// is skipped if the file size was not known at open.
+    #[doc(hidden)]
+    pub fn validate_ranges(&self, ranges: &[Range<u64>]) -> Result<()> {
+        if let Some(file_size) = self.file_size
+            && let Some(range) = ranges
+                .iter()
+                .find(|range| range.end > file_size && !range.is_empty())
+        {
+            return Err(Error::corrupt_file(
+                self.reader.path().clone(),
+                format!(
+                    "read range {range:?} extends past the end of the file ({file_size} bytes)"
+                ),
+            ));
+        }
+        validate_buffered_ranges(ranges)
+    }
+
     /// Largest single read this scheduler issues; larger requests are split.
     pub fn max_iop_size(&self) -> u64 {
         self.max_iop_size
@@ -3256,6 +3297,12 @@ impl FileScheduler {
     /// [`Storage::is_direct_io`].
     pub fn is_direct_io(&self) -> bool {
         self.root.storage.is_direct_io()
+    }
+
+    /// Whether the underlying store supports whole-page reads.
+    /// See [`Storage::supports_whole_page_reads`].
+    pub fn supports_whole_page_reads(&self) -> bool {
+        self.root.storage.supports_whole_page_reads()
     }
 }
 
@@ -3628,6 +3675,67 @@ mod tests {
             data.is_err(),
             "undelivered slot must yield an error, got {data:?}",
         );
+    }
+
+    #[rstest]
+    #[case::small(90..101)]
+    #[case::huge(0..(1 << 62))]
+    #[case::larger_than_a_buffer(0..u64::MAX)]
+    #[tokio::test]
+    async fn test_read_past_end_of_file_is_rejected(
+        #[case] range: Range<u64>,
+        #[values(false, true)] budgeted: bool,
+    ) {
+        let storage = Arc::new(Storage::memory());
+        let path = Path::from("foo");
+        storage.put(&path, &[0; 100]).await.unwrap();
+        let config = SchedulerConfig {
+            use_lite_scheduler: Some(false),
+            ..SchedulerConfig::default_for_testing()
+        };
+        let scheduler = ScanScheduler::new(storage, config);
+        let file = if budgeted {
+            let budget = Arc::new(TestPayloadBudget {
+                limit: 1024,
+                used: Arc::new(AtomicU64::new(0)),
+            });
+            let size = CachedFileSize::new(100);
+            scheduler
+                .open_file_with_payload_read_budget(&path, 0, &size, budget)
+                .await
+        } else {
+            scheduler.open_file(&path, &CachedFileSize::unknown()).await
+        }
+        .unwrap();
+
+        let mut results = vec![
+            file.submit_single(range.clone(), 0).await.map(|b| vec![b]),
+            file.submit_request(vec![0..10, range.clone()], 0).await,
+        ];
+        for request in [vec![range.clone()], vec![0..10, range.clone()]] {
+            results.push(match file.submit_request_or_sync(request, 0) {
+                SubmittedRequest::Ready(result, _) => result,
+                SubmittedRequest::Pending(fut) => fut.await,
+            });
+        }
+        results.extend(
+            file.try_submit_single_range_sync(&range)
+                .map(|result| result.map(|b| vec![b])),
+        );
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("past the end of the file (100 bytes)"),
+                "{error}"
+            );
+        }
+
+        assert_eq!(file.submit_single(90..100, 0).await.unwrap().len(), 10);
+        // An empty range reads nothing, so where it points does not matter.
+        assert!(file.submit_single(101..101, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]

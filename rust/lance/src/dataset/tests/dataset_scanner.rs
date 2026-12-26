@@ -3131,6 +3131,32 @@ async fn test_element_index_overlay_optimize(#[values(false, true)] enable_stabl
     let expected = any_element_ids(&dataset, filter, false).await;
     assert!(!expected.contains(&500));
     assert_eq!(any_element_ids(&dataset, filter, true).await, expected);
+
+    // Scalar expression projections also need the full list when the
+    // snapshot contains an overlay, not just the filter read.
+    let counts = dataset
+        .scan()
+        .project_with_transform(&[
+            ("id", "id"),
+            ("n", "count_elements(detections, 'label = ''car''')"),
+        ])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = counts["id"].as_primitive::<Int32Type>();
+    let values = counts["n"].as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(ids.len(), DETECTION_ROWS as usize);
+    for (&id, value) in ids.values().iter().zip(values.iter()) {
+        let original = if id == 500 { 3 } else { id };
+        let expected = detection_row(original).1.map(|detections| {
+            detections
+                .iter()
+                .filter(|d| d.is_some_and(|d| d.0 == "car"))
+                .count() as i64
+        });
+        assert_eq!(value, expected, "row {id}");
+    }
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await

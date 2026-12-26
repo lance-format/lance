@@ -159,6 +159,55 @@ async fn commit_and_reopen(dataset: &mut Dataset, uri: &str, merged: &IndexMetad
     dataset
 }
 
+#[tokio::test]
+#[serial_test::serial(frag_reuse_maintenance)]
+async fn zonemap_refresh_beside_a_staged_destination() {
+    let dir = TempStrDir::default();
+    let mut dataset = nullable_fixture(dir.as_str()).await;
+    let old = staged_segment(&mut dataset, COLUMN, IndexType::ZoneMap, vec![0]).await;
+
+    // Overlays must precede tagging. Partition only the other fragment.
+    let mut writer = dataset
+        .get_fragment(0)
+        .unwrap()
+        .write_overlay(&dataset.schema().project(&[COLUMN]).unwrap())
+        .await
+        .unwrap();
+    let batch = arrow_array::record_batch!(("_rowaddr", UInt64, [2_u64]), ("n", Int32, [Some(99)]))
+        .unwrap();
+    writer.write_batch(&batch).await.unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    dataset
+        .apply_commit(
+            Transaction::new(
+                dataset.version_id(),
+                Operation::DataOverlay {
+                    groups: vec![group],
+                },
+                None,
+            ),
+            &Default::default(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    reserve_fragments(&mut dataset, 20).await;
+    let mut dataset = commit_stable_partition(dataset, &[1], 10).await;
+    let live = staged_segment(&mut dataset, COLUMN, IndexType::ZoneMap, vec![10, 11]).await;
+
+    let merged = dataset
+        .merge_existing_index_segments(vec![old, live])
+        .await
+        .unwrap();
+    assert_eq!(
+        merged.fragment_bitmap,
+        Some(RoaringBitmap::from_iter([0, 10, 11]))
+    );
+    let dataset = commit_and_reopen(&mut dataset, dir.as_str(), &merged).await;
+    assert_eq!(values(&dataset, Some("n = 99"), true).await, vec![2]);
+    assert_indexed_matches_scan(&dataset, true).await;
+}
+
 #[rstest::rstest]
 #[case::zonemap(IndexType::ZoneMap)]
 #[case::bloomfilter(IndexType::BloomFilter)]

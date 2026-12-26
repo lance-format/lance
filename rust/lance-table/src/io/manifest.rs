@@ -87,7 +87,7 @@ async fn read_manifest_tail(
             ));
         }
         let tail_start = file_size.saturating_sub(PREFETCH_SIZE);
-        file_size = match storage.read_range(path, tail_start..file_size).await {
+        file_size = match storage.read_range_raw(path, tail_start..file_size).await {
             Ok(buf) => {
                 // A bounded read can be clipped at EOF while still ending in a valid footer.
                 let expected_tail_len = file_size - tail_start;

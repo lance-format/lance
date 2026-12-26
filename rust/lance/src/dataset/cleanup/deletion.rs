@@ -19,8 +19,7 @@ use lance_core::utils::tracing::{
     AUDIT_TYPE_INDEX, AUDIT_TYPE_MANIFEST, TRACE_FILE_AUDIT,
 };
 use lance_core::{Error, Result};
-use lance_io::storage::Path;
-use lance_io::storage::Storage;
+use lance_io::storage::{ListOptions, Path, Storage};
 use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 
 use std::collections::{HashMap, HashSet};
@@ -449,7 +448,10 @@ impl<'a> CleanupTask<'a> {
             self.dataset
                 .table_state
                 .storage
-                .read_dir_all(&dir, unmodified_since)
+                .list_with_options(
+                    Some(&dir),
+                    ListOptions::default().with_unmodified_since(unmodified_since),
+                )
                 // A directory that does not exist contributes no candidates.
                 // Collapse that into a `None` item instead of rebuilding the
                 // stream type, so the common path stays a plain `map` over the

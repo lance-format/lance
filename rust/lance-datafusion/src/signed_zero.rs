@@ -9,11 +9,11 @@ use std::sync::{Arc, LazyLock};
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, BooleanArray};
+use arrow_array::{Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, BooleanArray};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field};
 use datafusion::error::Result as DFResult;
-use datafusion::functions_nested::expr_fn::array_has_any;
+use datafusion::functions_nested::expr_fn::{array_has_all, array_has_any};
 use datafusion::logical_expr::expr::{Between, InList, ScalarFunction};
 use datafusion::logical_expr::{
     BinaryExpr, ColumnarValue, ExprSchemable, Operator, ScalarFunctionArgs, ScalarUDF,
@@ -236,7 +236,9 @@ fn compare_floats_expr(left: Expr, op: Operator, right: Expr) -> Expr {
 /// | `x > c`, `x >= c`          | for non-NaN `c`, comparison plus `x < -inf`     |
 /// | `x = 0` / `x = NaN`        | `IN` both sign encodings                        |
 /// | `x IN (0, NaN, ..)`        | missing sign encodings are added                |
-/// | `array_has(xs, 0 / NaN)`   | `array_has_any` over both sign encodings        |
+/// | `array_has(xs, 0 / NaN)`      | `array_has_any` over both sign encodings        |
+/// | `array_has_any(xs, [0, ..])`  | missing sign encodings are added to literal lists |
+/// | `array_has_all(xs, [0, ..])`  | `array_has_all` of rest `AND` `array_has_any`   |
 /// | `x IS NOT DISTINCT FROM 0` | that `IN`, wrapped in `IS TRUE`                 |
 /// | `x IS DISTINCT FROM 0`     | that `IN`, wrapped in `IS NOT TRUE`             |
 ///
@@ -249,8 +251,9 @@ fn compare_floats_expr(left: Expr, op: Operator, right: Expr) -> Expr {
 /// A dictionary of floats takes the same rewrites. Coercion wraps the literal
 /// it is compared with in the dictionary type, and the rewritten literals keep
 /// that type, so the column is still compared as stored and its scalar index
-/// still applies. The UDF compares plain floats, so a dictionary operand is cast
-/// to its value type for it.
+/// still applies. The same holds for the items of a list of such dictionaries.
+/// The UDF compares plain floats, so a dictionary operand is cast to its value
+/// type for it.
 ///
 /// Runs as the last step of [`crate::planner::Planner::optimize_expr`], after
 /// coercion has given the literal the column's type and the simplifier has
@@ -325,6 +328,12 @@ pub fn normalize_float_comparisons(
                         .collect::<DFResult<Vec<_>>>()?,
                     negated: in_list.negated,
                 }),
+                Expr::ScalarFunction(ScalarFunction { func, args })
+                    if matches!(func.name(), "array_has" | "array_has_any" | "array_has_all") =>
+                {
+                    let args = args.into_iter().map(fold).collect::<DFResult<Vec<_>>>()?;
+                    Expr::ScalarFunction(ScalarFunction { func, args })
+                }
                 other => return Ok(Transformed::no(other)),
             };
             Ok(match rewrite_node(&folded, schema) {
@@ -810,20 +819,204 @@ fn rewrite_node(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
             let [haystack, Expr::Literal(value, metadata)] = args.as_slice() else {
                 return None;
             };
-            // A list of dictionaries is left to compare as it does today.
-            if matches!(value, ScalarValue::Dictionary(..)) {
-                return None;
-            }
             let (negative, positive) = equivalent_encodings(value)?;
             let data_type = negative.data_type();
-            let needles = ScalarValue::new_list(&[negative, positive], &data_type, true);
+            float_item_type(&data_type)?;
+            // Use the list type of the haystack. Coercion would change any other one
+            // when the filter is optimized again. `array_has` takes a column of type
+            // null as the list and `array_has_any` does not.
+            let is_large = match haystack.get_type(schema).ok()? {
+                DataType::List(_) | DataType::FixedSizeList(..) => false,
+                DataType::LargeList(_) => true,
+                _ => return None,
+            };
+            let needles = build_literal_list(&[negative, positive], &data_type, is_large);
             Some(array_has_any(
                 haystack.clone(),
-                Expr::Literal(ScalarValue::List(needles), metadata.clone()),
+                Expr::Literal(needles, metadata.clone()),
             ))
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) if func.name() == "array_has_any" => {
+            let [haystack, needles] = args.as_slice() else {
+                return None;
+            };
+            let new_haystack = widen_literal_list_arg(haystack);
+            let new_needles = widen_literal_list_arg(needles);
+            if new_haystack.is_none() && new_needles.is_none() {
+                return None;
+            }
+            let mut haystack = new_haystack.unwrap_or_else(|| haystack.clone());
+            let mut needles = new_needles.unwrap_or_else(|| needles.clone());
+            // A widened literal that no longer fits its dictionary is a plain list, so
+            // the other side has to be one too. An untyped `NULL` is not a list.
+            match (
+                has_dictionary_items(&haystack, schema),
+                has_dictionary_items(&needles, schema),
+            ) {
+                (Some(true), Some(false)) => {
+                    haystack = cast(haystack, needles.get_type(schema).ok()?)
+                }
+                (Some(false), Some(true)) => {
+                    needles = cast(needles, haystack.get_type(schema).ok()?)
+                }
+                _ => {}
+            }
+            Some(array_has_any(haystack, needles))
+        }
+        Expr::ScalarFunction(ScalarFunction { func, args }) if func.name() == "array_has_all" => {
+            let [haystack, Expr::Literal(value, metadata)] = args.as_slice() else {
+                return None;
+            };
+            let (item_type, items, is_large) = extract_literal_list_values(value)?;
+            let mut plain = Vec::new();
+            let mut pairs: Vec<(ScalarValue, ScalarValue)> = Vec::new();
+            for item in items {
+                if let Some(pair) = equivalent_encodings(&item) {
+                    if !pairs.contains(&pair) {
+                        pairs.push(pair);
+                    }
+                } else {
+                    plain.push(item);
+                }
+            }
+            if pairs.is_empty() {
+                return None;
+            }
+            // Splitting into multiple probes evaluates `haystack` more than once;
+            // leave volatile haystacks untouched unless one `array_has_any` suffices.
+            if haystack.is_volatile() && (!plain.is_empty() || pairs.len() > 1) {
+                return None;
+            }
+            let mut terms = Vec::with_capacity(usize::from(!plain.is_empty()) + pairs.len());
+            if !plain.is_empty() {
+                terms.push(array_has_all(
+                    haystack.clone(),
+                    Expr::Literal(
+                        build_literal_list(&plain, &item_type, is_large),
+                        metadata.clone(),
+                    ),
+                ));
+            }
+            for (negative, positive) in pairs {
+                terms.push(array_has_any(
+                    haystack.clone(),
+                    Expr::Literal(
+                        build_literal_list(&[negative, positive], &item_type, is_large),
+                        metadata.clone(),
+                    ),
+                ));
+            }
+            terms.into_iter().reduce(Expr::and)
         }
         _ => None,
     }
+}
+
+fn widen_literal_list_arg(arg: &Expr) -> Option<Expr> {
+    let Expr::Literal(value, metadata) = arg else {
+        return None;
+    };
+    let (item_type, items, is_large) = extract_literal_list_values(value)?;
+    let widened = widen_equivalent_scalars(&items)?;
+    Some(Expr::Literal(
+        build_literal_list(&widened, &item_type, is_large),
+        metadata.clone(),
+    ))
+}
+
+fn extract_literal_list_values(value: &ScalarValue) -> Option<(DataType, Vec<ScalarValue>, bool)> {
+    let (values, is_large) = match value {
+        ScalarValue::List(list) if list.len() == 1 && !list.is_null(0) => (list.value(0), false),
+        ScalarValue::LargeList(list) if list.len() == 1 && !list.is_null(0) => {
+            (list.value(0), true)
+        }
+        _ => return None,
+    };
+    let item_type = values.data_type().clone();
+    float_item_type(&item_type)?;
+    let mut items = Vec::with_capacity(values.len());
+    for idx in 0..values.len() {
+        items.push(ScalarValue::try_from_array(values.as_ref(), idx).ok()?);
+    }
+    Some((item_type, items, is_large))
+}
+
+/// The float type of list items that are floats or dictionary encoded floats.
+///
+/// Arrow cannot build a dictionary of dictionaries, so a list of those has none.
+fn float_item_type(item_type: &DataType) -> Option<&DataType> {
+    let float = match item_type {
+        DataType::Dictionary(_, value_type) => value_type.as_ref(),
+        _ => item_type,
+    };
+    matches!(
+        float,
+        DataType::Float16 | DataType::Float32 | DataType::Float64
+    )
+    .then_some(float)
+}
+
+/// Whether the items of `list` are dictionary encoded, or `None` if it is not a list.
+fn has_dictionary_items(list: &Expr, schema: &DFSchema) -> Option<bool> {
+    match list.get_type(schema).ok()? {
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            Some(matches!(item.data_type(), DataType::Dictionary(..)))
+        }
+        _ => None,
+    }
+}
+
+/// A literal list of floats, or of dictionary encoded floats.
+///
+/// The result is a list of plain floats if `values` has more distinct values than
+/// the keys of the dictionary can count.
+fn build_literal_list(values: &[ScalarValue], item_type: &DataType, is_large: bool) -> ScalarValue {
+    if let (DataType::Dictionary(..), Some(float)) = (item_type, float_item_type(item_type)) {
+        // `ScalarValue::new_list` uses one key per item and panics when it runs out of
+        // keys. A cast stores each distinct value once.
+        let plain = values.iter().map(|value| match value {
+            ScalarValue::Dictionary(_, inner) => inner.as_ref().clone(),
+            value => value.clone(),
+        });
+        let plain = build_literal_list(&plain.collect::<Vec<_>>(), float, is_large);
+        let item = Arc::new(Field::new_list_field(item_type.clone(), true));
+        let list_type = if is_large {
+            DataType::LargeList(item)
+        } else {
+            DataType::List(item)
+        };
+        return plain.cast_to(&list_type).unwrap_or(plain);
+    }
+    if is_large {
+        ScalarValue::LargeList(ScalarValue::new_large_list(values, item_type))
+    } else {
+        ScalarValue::List(ScalarValue::new_list(values, item_type, true))
+    }
+}
+
+fn widen_equivalent_scalars(items: &[ScalarValue]) -> Option<Vec<ScalarValue>> {
+    let mut missing: Vec<ScalarValue> = Vec::new();
+    for value in items {
+        let Some((negative, positive)) = equivalent_encodings(value) else {
+            continue;
+        };
+        let counterpart = if *value == negative {
+            positive
+        } else {
+            negative
+        };
+        if items.contains(&counterpart) || missing.contains(&counterpart) {
+            continue;
+        }
+        missing.push(counterpart);
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let mut widened = Vec::with_capacity(items.len() + missing.len());
+    widened.extend(items.iter().cloned());
+    widened.append(&mut missing);
+    Some(widened)
 }
 
 /// Add the missing sign encoding for each zero or NaN in an `IN` list.
@@ -994,15 +1187,277 @@ mod tests {
         f64::from_bits(0x7ff8_0000_0000_0042),
         f64::from_bits(0xfff8_0000_0000_0042)
     )]
-    fn array_has_probes_both_sign_encodings_at_once(#[case] positive: f64, #[case] negative: f64) {
-        let needles = ScalarValue::new_list(
-            &[Float64(Some(negative)), Float64(Some(positive))],
-            &DataType::Float64,
-            true,
-        );
+    fn array_has_probes_both_sign_encodings_at_once(
+        #[case] positive: f64,
+        #[case] negative: f64,
+        #[values(false, true)] in_dictionary: bool,
+    ) {
+        let item = |value| match in_dictionary {
+            true => dictionary_value(value),
+            false => Float64(Some(value)),
+        };
+        let item_type = item(positive).data_type();
+        let needles = ScalarValue::new_list(&[item(negative), item(positive)], &item_type, true);
         let expected = array_has_any(col("l"), lit(ScalarValue::List(needles)));
-        assert_eq!(rewrite(array_has(col("l"), lit(positive))), expected);
-        assert_eq!(rewrite(array_has(col("l"), lit(negative))), expected);
+        assert_eq!(rewrite(array_has(col("l"), lit(item(positive)))), expected);
+        assert_eq!(rewrite(array_has(col("l"), lit(item(negative)))), expected);
+        assert_eq!(rewrite(expected.clone()), expected);
+    }
+
+    #[rstest]
+    #[case::positive_zero(0.0, -0.0)]
+    #[case::negative_zero(-0.0, 0.0)]
+    #[case::quiet_nan(
+        f64::from_bits(0x7ff8_0000_0000_0042),
+        f64::from_bits(0xfff8_0000_0000_0042)
+    )]
+    fn array_has_any_widens_sign_encodings(
+        #[case] written: f64,
+        #[case] counterpart: f64,
+        #[values(false, true)] large_list: bool,
+    ) {
+        let input = build_literal_list(
+            &[Float64(Some(written)), Float64(Some(1.0)), Float64(None)],
+            &DataType::Float64,
+            large_list,
+        );
+        let expected_list = build_literal_list(
+            &[
+                Float64(Some(written)),
+                Float64(Some(1.0)),
+                Float64(None),
+                Float64(Some(counterpart)),
+            ],
+            &DataType::Float64,
+            large_list,
+        );
+        let expected = array_has_any(col("l"), lit(expected_list));
+        let rewritten = rewrite(array_has_any(col("l"), lit(input)));
+        assert_eq!(rewritten, expected);
+        // Fixed point: rewriting again must not add duplicates.
+        assert_eq!(rewrite(rewritten.clone()), rewritten);
+    }
+
+    #[rstest]
+    #[case::single_zero(vec![0.0], vec![], vec![(-0.0, 0.0)])]
+    #[case::both_zeros(vec![-0.0, 0.0], vec![], vec![(-0.0, 0.0)])]
+    #[case::mixed(vec![0.0, 1.0], vec![1.0], vec![(-0.0, 0.0)])]
+    #[case::zero_and_nan(
+        vec![0.0, f64::from_bits(0x7ff8_0000_0000_0042), 2.0],
+        vec![2.0],
+        vec![
+            (-0.0, 0.0),
+            (
+                f64::from_bits(0xfff8_0000_0000_0042),
+                f64::from_bits(0x7ff8_0000_0000_0042),
+            ),
+        ],
+    )]
+    fn array_has_all_splits_sign_encodings(
+        #[case] input_values: Vec<f64>,
+        #[case] plain_values: Vec<f64>,
+        #[case] pairs: Vec<(f64, f64)>,
+        #[values(false, true)] large_list: bool,
+    ) {
+        let input_scalars: Vec<_> = input_values.into_iter().map(|v| Float64(Some(v))).collect();
+        let input = build_literal_list(&input_scalars, &DataType::Float64, large_list);
+        let mut terms = Vec::new();
+        if !plain_values.is_empty() {
+            let plain_scalars: Vec<_> =
+                plain_values.into_iter().map(|v| Float64(Some(v))).collect();
+            terms.push(array_has_all(
+                col("l"),
+                lit(build_literal_list(
+                    &plain_scalars,
+                    &DataType::Float64,
+                    large_list,
+                )),
+            ));
+        }
+        for (negative, positive) in pairs {
+            terms.push(array_has_any(
+                col("l"),
+                lit(build_literal_list(
+                    &[Float64(Some(negative)), Float64(Some(positive))],
+                    &DataType::Float64,
+                    large_list,
+                )),
+            ));
+        }
+        let expected = terms.into_iter().reduce(Expr::and).unwrap();
+        let rewritten = rewrite(array_has_all(col("l"), lit(input)));
+        assert_eq!(rewritten, expected);
+        assert_eq!(rewrite(rewritten.clone()), rewritten);
+    }
+
+    #[test]
+    fn array_has_any_normalizes_both_argument_orders() {
+        let labels = arrow_array::ListArray::from_iter_primitive::<Float64Type, _, _>([
+            Some(vec![Some(-0.0)]),
+            Some(vec![Some(0.0)]),
+            Some(vec![Some(1.0)]),
+            None,
+        ]);
+        let batch =
+            arrow_array::RecordBatch::try_from_iter([("l", Arc::new(labels) as ArrayRef)]).unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        for sql in ["array_has_any(l, [0.0])", "array_has_any([0.0], l)"] {
+            let expr = planner
+                .optimize_expr(planner.parse_filter(sql).unwrap())
+                .unwrap();
+            let actual = planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(batch.num_rows())
+                .unwrap();
+            assert_eq!(
+                actual.as_boolean(),
+                &BooleanArray::from(vec![Some(true), Some(true), Some(false), None]),
+                "{sql}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::has("array_has(l, 0.0)", [Some(true), Some(true), Some(false), Some(true), None])]
+    #[case::any("array_has_any(l, [0.0])", [Some(true), Some(true), Some(false), Some(true), None])]
+    #[case::all("array_has_all(l, [0.0, 1.0])", [Some(false), Some(false), Some(false), Some(true), None])]
+    #[case::not_has("NOT array_has(l, 0.0)", [Some(false), Some(false), Some(true), Some(false), None])]
+    fn membership_in_a_list_of_dictionaries_ignores_sign(
+        #[case] sql: &str,
+        #[case] expected: [Option<bool>; 5],
+        #[values(false, true)] large_list: bool,
+    ) {
+        let items = arrow_array::DictionaryArray::<arrow_array::types::Int32Type>::try_new(
+            arrow_array::Int32Array::from(vec![0, 1, 2, 2, 0]),
+            Arc::new(Float64Array::from(vec![-0.0, 0.0, 1.0])),
+        )
+        .unwrap();
+        // [-0.0], [0.0], [1.0], [1.0, -0.0], null
+        let labels = arrow_array::ListArray::new(
+            Arc::new(Field::new_list_field(dictionary_type(), true)),
+            arrow_buffer::OffsetBuffer::from_lengths([1, 1, 1, 2, 0]),
+            Arc::new(items),
+            Some(vec![true, true, true, true, false].into()),
+        );
+        let labels: ArrayRef = match large_list {
+            true => {
+                let item = Arc::new(Field::new_list_field(dictionary_type(), true));
+                arrow_cast::cast(&labels, &DataType::LargeList(item)).unwrap()
+            }
+            false => Arc::new(labels),
+        };
+        assert_eq!(
+            evaluate_filter(labels, sql),
+            BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
+    }
+
+    /// Evaluate `sql` over a column `l`, and check that a second pass changes nothing.
+    fn evaluate_filter(labels: ArrayRef, sql: &str) -> BooleanArray {
+        let batch = arrow_array::RecordBatch::try_from_iter([("l", labels)]).unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner
+            .optimize_expr(planner.parse_filter(sql).unwrap())
+            .unwrap();
+        assert_eq!(planner.optimize_expr(expr.clone()).unwrap(), expr);
+        let actual = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        actual.as_boolean().clone()
+    }
+
+    /// `Int8` keys count 128 values. A longer literal still works if it repeats values,
+    /// and one with 128 different values has no key left for the other zero.
+    #[rstest]
+    #[case::repeated((0..200).map(|i| f64::from(i.min(1))).collect())]
+    #[case::all_keys_used((0..128).map(f64::from).collect())]
+    fn literal_list_outgrows_the_dictionary_keys(
+        #[case] needles: Vec<f64>,
+        #[values(false, true)] large_list: bool,
+    ) {
+        let items = arrow_array::DictionaryArray::<arrow_array::types::Int8Type>::try_new(
+            arrow_array::Int8Array::from(vec![0, 1, 2, 0, 1]),
+            Arc::new(Float64Array::from(vec![-0.0, 1.0, 500.0])),
+        )
+        .unwrap();
+        let item = Arc::new(Field::new_list_field(items.data_type().clone(), true));
+        // [-0.0], [1.0], [500.0], [-0.0, 1.0]
+        let offsets = arrow_buffer::OffsetBuffer::from_lengths([1, 1, 1, 2]);
+        let mut labels: ArrayRef = Arc::new(arrow_array::ListArray::new(
+            item.clone(),
+            offsets,
+            Arc::new(items),
+            None,
+        ));
+        if large_list {
+            labels = arrow_cast::cast(&labels, &DataType::LargeList(item)).unwrap();
+        }
+        let holds_all = needles.iter().all(|needle| *needle <= 1.0);
+        let needles = format!("{needles:?}");
+        for arguments in [format!("l, {needles}"), format!("{needles}, l")] {
+            assert_eq!(
+                evaluate_filter(labels.clone(), &format!("array_has_any({arguments})")),
+                BooleanArray::from(vec![true, true, false, true]),
+                "{arguments}"
+            );
+        }
+        assert_eq!(
+            evaluate_filter(labels, &format!("array_has_all(l, {needles})")),
+            BooleanArray::from(vec![false, false, false, holds_all])
+        );
+    }
+
+    #[rstest]
+    #[case::has("array_has(l, 0.0)")]
+    #[case::has_in_dictionary("array_has(l, arrow_cast(0.0, 'Dictionary(Int32, Float64)'))")]
+    #[case::any("array_has_any(arrow_cast([0.0], 'List(Dictionary(Int32, Float64))'), NULL)")]
+    fn membership_with_a_null_type_is_null(#[case] sql: &str) {
+        let labels = arrow_array::new_null_array(&DataType::Null, 1);
+        assert_eq!(evaluate_filter(labels, sql), BooleanArray::from(vec![None]));
+    }
+
+    #[test]
+    fn constant_array_membership_ignores_sign() {
+        let planner = crate::planner::Planner::new(Arc::new(Schema::empty()));
+        for sql in [
+            "array_has([-0.0], 0.0)",
+            "array_has_any([-0.0], [0.0])",
+            "array_has_all([-0.0], [0.0])",
+            "array_has_any([-1.0 * 0.0], [0.0])",
+            "array_has_all([-1.0 * 0.0], [0.0])",
+        ] {
+            let result = planner
+                .optimize_expr(planner.parse_filter(sql).unwrap())
+                .unwrap();
+            assert_eq!(result, lit(true), "{sql}");
+        }
+    }
+
+    #[test]
+    fn array_has_any_and_all_leave_non_floating_and_plain_lists_unchanged() {
+        let plain_float = build_literal_list(&[Float64(Some(1.0))], &DataType::Float64, false);
+        let any_plain = array_has_any(col("l"), lit(plain_float.clone()));
+        assert_eq!(rewrite(any_plain.clone()), any_plain);
+        let all_plain = array_has_all(col("l"), lit(plain_float));
+        assert_eq!(rewrite(all_plain.clone()), all_plain);
+
+        let ints = build_literal_list(
+            &[ScalarValue::Int32(Some(0)), ScalarValue::Int32(Some(1))],
+            &DataType::Int32,
+            false,
+        );
+        let any_ints = array_has_any(col("l"), lit(ints.clone()));
+        assert_eq!(rewrite(any_ints.clone()), any_ints);
+        let all_ints = array_has_all(col("l"), lit(ints));
+        assert_eq!(rewrite(all_ints.clone()), all_ints);
     }
 
     #[test]
@@ -1395,6 +1850,8 @@ mod tests {
     #[case::not_between("NOT (value >= -1.0 AND value <= 0.0)")]
     #[case::column_comparison("value < other")]
     #[case::array_has("array_has(values, 0.0)")]
+    #[case::array_has_any("array_has_any(values, [0.0, 1.0])")]
+    #[case::array_has_all("array_has_all(values, [0.0, 1.0])")]
     #[case::is_not_distinct_from("value IS NOT DISTINCT FROM 0.0")]
     #[case::is_distinct_from("value IS DISTINCT FROM 0.0")]
     #[case::simple_case("CASE value WHEN 0.0 THEN 'z' ELSE 'n' END = 'z'")]

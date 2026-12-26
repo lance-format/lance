@@ -115,7 +115,7 @@ pub use indices::register_indices;
 pub use reader::LanceReader;
 use rowids::{PyRowIdSequence, PyRowIdSequenceIterator};
 pub use scanner::Scanner;
-pub use scanner::serialize_row_addrs;
+pub use scanner::{scan_partial_state, serialize_row_addrs};
 use transaction::PyInsertedRowsFilter;
 
 use crate::blob::{
@@ -382,6 +382,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_wrapped(wrap_pyfunction!(dataset::blob::read_blob_file_ranges))?;
     m.add_wrapped(wrap_pyfunction!(dataset::optimize::evacuate_blob_packs))?;
     m.add_wrapped(wrap_pyfunction!(serialize_row_addrs))?;
+    m.add_wrapped(wrap_pyfunction!(scan_partial_state))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments))?;
     m.add_wrapped(wrap_pyfunction!(write_fragments_transaction))?;
     m.add_wrapped(wrap_pyfunction!(schema_to_json))?;

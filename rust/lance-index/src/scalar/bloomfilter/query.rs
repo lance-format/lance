@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+use std::arch::aarch64::{
+    uint32x4_t, vandq_u32, vld1q_u8, vminvq_u32, vreinterpretq_u32_u8, vtstq_u32,
+};
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+use std::arch::x86_64::{
+    _mm256_and_si256, _mm256_cmpeq_epi32, _mm256_loadu_si256, _mm256_setzero_si256,
+    _mm256_testz_si256,
+};
 use std::ops::ControlFlow;
 
 use arrow_array::{Array, ArrayRef, cast::AsArray, types};
@@ -50,9 +59,11 @@ pub(super) fn block_mask_words(hash_lo: u32) -> [u32; 8] {
     result
 }
 
-/// Check a single 32-byte little-endian SBBF block against a precomputed 8-word mask.
+/// Scalar reference check: returns `true` iff `(word & m) != 0` for all 8 little-endian `u32`
+/// words in the first 32 bytes of `block`.
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
 #[inline]
-pub(super) fn block_bytes_match_mask(block: &[u8], mask: &[u32; 8]) -> bool {
+fn block_bytes_match_mask_scalar(block: &[u8], mask: &[u32; 8]) -> bool {
     debug_assert!(block.len() >= 32);
     for (i, &m) in mask.iter().enumerate() {
         let off = i * 4;
@@ -62,6 +73,81 @@ pub(super) fn block_bytes_match_mask(block: &[u8], mask: &[u32; 8]) -> bool {
         }
     }
     true
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+fn load_mask_neon(mask: &[u32; 8]) -> (uint32x4_t, uint32x4_t) {
+    // SAFETY: `mask` has 8 `u32` values (32 bytes); `vld1q_u8` permits unaligned loads.
+    unsafe {
+        let ptr = mask.as_ptr().cast::<u8>();
+        let m0 = vreinterpretq_u32_u8(vld1q_u8(ptr));
+        let m1 = vreinterpretq_u32_u8(vld1q_u8(ptr.add(16)));
+        (m0, m1)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[inline]
+unsafe fn block_matches_neon_preloaded(ptr: *const u8, m0: uint32x4_t, m1: uint32x4_t) -> bool {
+    // SAFETY: caller guarantees at least 32 readable bytes at `ptr`.
+    // `vld1q_u8` permits arbitrary byte alignment, and `vtstq_u32` yields all-1s iff
+    // `(word & mask) != 0`, matching `block_bytes_match_mask_scalar` for every `u32` mask
+    // including single-bit, multi-bit, and zero masks.
+    unsafe {
+        let lo = vreinterpretq_u32_u8(vld1q_u8(ptr));
+        let hi = vreinterpretq_u32_u8(vld1q_u8(ptr.add(16)));
+        let nz0 = vtstq_u32(lo, m0);
+        let nz1 = vtstq_u32(hi, m1);
+        vminvq_u32(vandq_u32(nz0, nz1)) != 0
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn block_bytes_match_mask_avx2(block: &[u8], mask: &[u32; 8]) -> bool {
+    // SAFETY: caller guarantees AVX2 support and `block.len() >= 32`.
+    // `_mm256_loadu_si256` allows unaligned loads. Checking `testz(cmpeq(block & mask, 0))`
+    // returns true iff `(word & mask) != 0` in all 8 lanes, matching the scalar oracle for
+    // single-bit, multi-bit, and zero masks.
+    unsafe {
+        let blk = _mm256_loadu_si256(block.as_ptr().cast());
+        let msk = _mm256_loadu_si256(mask.as_ptr().cast());
+        let zero = _mm256_setzero_si256();
+        let any_zero = _mm256_cmpeq_epi32(_mm256_and_si256(blk, msk), zero);
+        _mm256_testz_si256(any_zero, any_zero) != 0
+    }
+}
+
+/// Check a single 32-byte little-endian SBBF block against a precomputed 8-word mask.
+#[inline]
+pub(super) fn block_bytes_match_mask(block: &[u8], mask: &[u32; 8]) -> bool {
+    assert!(
+        block.len() >= 32,
+        "SBBF block must be at least 32 bytes, got {}",
+        block.len()
+    );
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        let (m0, m1) = load_mask_neon(mask);
+        // SAFETY: asserted `block.len() >= 32` above.
+        unsafe { block_matches_neon_preloaded(block.as_ptr(), m0, m1) }
+    }
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: checked `is_x86_feature_detected!("avx2")` and `block.len() >= 32`.
+            return unsafe { block_bytes_match_mask_avx2(block, mask) };
+        }
+        block_bytes_match_mask_scalar(block, mask)
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "x86_64", target_endian = "little"),
+    )))]
+    {
+        block_bytes_match_mask_scalar(block, mask)
+    }
 }
 
 /// Probe a raw serialized row-major SBBF bitset (`num_blocks * 32` bytes) directly in-place
@@ -85,27 +171,125 @@ pub(super) fn probe_transposed_slice(
     masks: &[[u32; 8]],
     matched: &mut [u8],
 ) {
-    debug_assert!(slice_bytes.len() >= num_zones * 32);
-    debug_assert!(matched.len() >= num_zones.div_ceil(8));
+    assert!(
+        num_zones <= slice_bytes.len() / 32,
+        "transposed slice holds {} zones, need {num_zones}",
+        slice_bytes.len() / 32
+    );
+    assert!(
+        matched.len() >= num_zones.div_ceil(8),
+        "matched bitmap too short: {} < {}",
+        matched.len(),
+        num_zones.div_ceil(8)
+    );
+    if num_zones == 0 || masks.is_empty() {
+        return;
+    }
+
+    let full_bytes = num_zones / 8;
+    let rem_start = full_bytes * 8;
+
     if masks.len() == 1 {
         let mask = masks[0];
-        for z in 0..num_zones {
-            let off = z * 32;
-            if block_bytes_match_mask(&slice_bytes[off..off + 32], &mask) {
-                matched[z / 8] |= 1_u8 << (z % 8);
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        {
+            let (m0, m1) = load_mask_neon(&mask);
+            let base_ptr = slice_bytes.as_ptr();
+            // SAFETY: asserted `slice_bytes.len() >= num_zones * 32`, so every
+            // zone index `< num_zones` has 32 readable bytes at `base_ptr.add(z * 32)`.
+            unsafe {
+                for (byte_idx, dst) in matched.iter_mut().take(full_bytes).enumerate() {
+                    let mut acc = 0_u8;
+                    let group_ptr = base_ptr.add(byte_idx * 8 * 32);
+                    for bit in 0..8 {
+                        if block_matches_neon_preloaded(group_ptr.add(bit * 32), m0, m1) {
+                            acc |= 1_u8 << bit;
+                        }
+                    }
+                    if acc != 0 {
+                        *dst |= acc;
+                    }
+                }
+                if rem_start < num_zones {
+                    let mut acc = 0_u8;
+                    for z in rem_start..num_zones {
+                        if block_matches_neon_preloaded(base_ptr.add(z * 32), m0, m1) {
+                            acc |= 1_u8 << (z - rem_start);
+                        }
+                    }
+                    if acc != 0 {
+                        matched[full_bytes] |= acc;
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+        {
+            for (byte_idx, dst) in matched.iter_mut().take(full_bytes).enumerate() {
+                let mut acc = 0_u8;
+                let base = byte_idx * 8;
+                for bit in 0..8 {
+                    let off = (base + bit) * 32;
+                    if block_bytes_match_mask(&slice_bytes[off..off + 32], &mask) {
+                        acc |= 1_u8 << bit;
+                    }
+                }
+                if acc != 0 {
+                    *dst |= acc;
+                }
+            }
+            if rem_start < num_zones {
+                let mut acc = 0_u8;
+                for z in rem_start..num_zones {
+                    let off = z * 32;
+                    if block_bytes_match_mask(&slice_bytes[off..off + 32], &mask) {
+                        acc |= 1_u8 << (z - rem_start);
+                    }
+                }
+                if acc != 0 {
+                    matched[full_bytes] |= acc;
+                }
             }
         }
     } else {
-        for z in 0..num_zones {
-            let byte_idx = z / 8;
-            let bit = 1_u8 << (z % 8);
-            if (matched[byte_idx] & bit) != 0 {
+        for (byte_idx, dst) in matched.iter_mut().take(full_bytes).enumerate() {
+            let existing = *dst;
+            if existing == 0xFF {
                 continue;
             }
-            let off = z * 32;
-            let blk = &slice_bytes[off..off + 32];
-            if masks.iter().any(|mask| block_bytes_match_mask(blk, mask)) {
-                matched[byte_idx] |= bit;
+            let mut acc = 0_u8;
+            let base = byte_idx * 8;
+            for bit in 0..8 {
+                let bit_mask = 1_u8 << bit;
+                if (existing & bit_mask) != 0 {
+                    continue;
+                }
+                let off = (base + bit) * 32;
+                let blk = &slice_bytes[off..off + 32];
+                if masks.iter().any(|mask| block_bytes_match_mask(blk, mask)) {
+                    acc |= bit_mask;
+                }
+            }
+            if acc != 0 {
+                *dst = existing | acc;
+            }
+        }
+        if rem_start < num_zones {
+            let existing = matched[full_bytes];
+            let mut acc = 0_u8;
+            for z in rem_start..num_zones {
+                let bit_mask = 1_u8 << (z - rem_start);
+                if (existing & bit_mask) != 0 {
+                    continue;
+                }
+                let off = z * 32;
+                let blk = &slice_bytes[off..off + 32];
+                if masks.iter().any(|mask| block_bytes_match_mask(blk, mask)) {
+                    acc |= bit_mask;
+                }
+            }
+            if acc != 0 {
+                matched[full_bytes] = existing | acc;
             }
         }
     }
@@ -513,6 +697,184 @@ mod tests {
                 filter.check_hash(h),
                 "transposed parity mismatch on {v}"
             );
+        }
+    }
+
+    fn probe_transposed_slice_scalar_oracle(
+        slice_bytes: &[u8],
+        num_zones: usize,
+        masks: &[[u32; 8]],
+        matched: &mut [u8],
+    ) {
+        for z in 0..num_zones {
+            let byte_idx = z / 8;
+            let bit = 1_u8 << (z % 8);
+            if (matched[byte_idx] & bit) != 0 {
+                continue;
+            }
+            let off = z * 32;
+            let blk = &slice_bytes[off..off + 32];
+            if masks
+                .iter()
+                .any(|mask| block_bytes_match_mask_scalar(blk, mask))
+            {
+                matched[byte_idx] |= bit;
+            }
+        }
+    }
+
+    #[test]
+    fn block_mask_matches_scalar_oracle_on_adversarial_masks() {
+        let single_bit = block_mask_words(0xdead_beef);
+        let multi_bit = [
+            0b1010_0101_u32,
+            0x0000_0003,
+            0x8000_0001,
+            0x0f0f_0f0f,
+            0xffff_0000,
+            0x0000_ffff,
+            0x1234_5678,
+            0x89ab_cdef,
+        ];
+        let all_zero = [0_u32; 8];
+        let all_ones = [u32::MAX; 8];
+        let masks = [single_bit, multi_bit, all_zero, all_ones];
+
+        for (mi, mask) in masks.iter().enumerate() {
+            // Full match block (and unaligned slice offset +1).
+            let mut buf = [0x00_u8; 33];
+            for w in 0..8 {
+                buf[1 + w * 4..1 + w * 4 + 4].copy_from_slice(&mask[w].to_le_bytes());
+            }
+            assert_eq!(
+                block_bytes_match_mask(&buf[1..33], mask),
+                block_bytes_match_mask_scalar(&buf[1..33], mask),
+                "full-match mismatch for mask {mi}"
+            );
+
+            // Partial 7/8-word match failing in each of the 8 u32 lane positions.
+            for fail_lane in 0..8 {
+                let mut partial = [0_u8; 32];
+                for w in 0..8 {
+                    let word = if w == fail_lane { 0 } else { mask[w] };
+                    partial[w * 4..w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                assert_eq!(
+                    block_bytes_match_mask(&partial, mask),
+                    block_bytes_match_mask_scalar(&partial, mask),
+                    "partial-match mismatch for mask {mi} fail_lane {fail_lane}"
+                );
+            }
+
+            // Multi-bit subset match (only one bit of mask set in each word).
+            let mut one_bit_each = [0_u8; 32];
+            for w in 0..8 {
+                let word = if mask[w] == 0 {
+                    0
+                } else {
+                    1_u32 << mask[w].trailing_zeros()
+                };
+                one_bit_each[w * 4..w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            assert_eq!(
+                block_bytes_match_mask(&one_bit_each, mask),
+                block_bytes_match_mask_scalar(&one_bit_each, mask),
+                "single-bit-of-multi-mask mismatch for mask {mi}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_transposed_slice_matches_scalar_oracle_adversarial() {
+        let zone_counts = [0, 1, 2, 7, 8, 9, 15, 16, 31, 32, 63, 64, 65, 127, 128, 131];
+        let single_bit = block_mask_words(0x1357_9bdf);
+        let multi_bit = [
+            0b1010_u32,
+            0b1100,
+            0x8000_0001,
+            0x00ff_0000,
+            0x0f0f,
+            0xf0f0,
+            0x0101,
+            0x8080,
+        ];
+        let all_zero = [0_u32; 8];
+        let all_ones = [u32::MAX; 8];
+        let mask_sets: &[&[[u32; 8]]] = &[
+            &[],
+            &[single_bit],
+            &[multi_bit],
+            &[all_zero],
+            &[all_ones],
+            &[single_bit, multi_bit, block_mask_words(0x2468_ace0)],
+        ];
+        let init_patterns = [0x00_u8, 0xAA, 0x55, 0xFF, 0x80];
+
+        // Deterministic synthetic blocks covering full matches, 7/8 partial matches failing
+        // in every lane 0..8, all-zero blocks, and all-ones blocks.
+        let max_zones = *zone_counts.last().unwrap();
+        let mut slab = vec![0_u8; max_zones * 32 + 1];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        for z in 0..max_zones {
+            let base = 1 + z * 32; // intentionally unaligned by 1 byte
+            match z % 11 {
+                0 => {
+                    for w in 0..8 {
+                        slab[base + w * 4..base + w * 4 + 4]
+                            .copy_from_slice(&single_bit[w].to_le_bytes());
+                    }
+                }
+                1..=8 => {
+                    let fail_lane = (z % 11) - 1;
+                    for w in 0..8 {
+                        let word = if w == fail_lane { 0 } else { single_bit[w] };
+                        slab[base + w * 4..base + w * 4 + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                }
+                9 => {
+                    for w in 0..8 {
+                        slab[base + w * 4..base + w * 4 + 4]
+                            .copy_from_slice(&u32::MAX.to_le_bytes());
+                    }
+                }
+                _ => {
+                    for w in 0..8 {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        slab[base + w * 4..base + w * 4 + 4]
+                            .copy_from_slice(&(seed as u32).to_le_bytes());
+                    }
+                }
+            }
+        }
+        let unaligned_slab = &slab[1..];
+
+        for &num_zones in &zone_counts {
+            let min_bytes = num_zones.div_ceil(8);
+            for (mi, &masks) in mask_sets.iter().enumerate() {
+                for &pat in &init_patterns {
+                    // Add 2 extra trailing guard bytes to ensure they are never modified.
+                    let mut actual = vec![pat; min_bytes + 2];
+                    let mut expected = actual.clone();
+                    // Flip tail bits inside the last used byte if any.
+                    if min_bytes > 0 {
+                        actual[min_bytes - 1] ^= 0xC0;
+                        expected[min_bytes - 1] ^= 0xC0;
+                    }
+                    probe_transposed_slice(unaligned_slab, num_zones, masks, &mut actual);
+                    probe_transposed_slice_scalar_oracle(
+                        unaligned_slab,
+                        num_zones,
+                        masks,
+                        &mut expected,
+                    );
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for num_zones={num_zones} mask_set={mi} pat={pat:#04x}"
+                    );
+                }
+            }
         }
     }
 }

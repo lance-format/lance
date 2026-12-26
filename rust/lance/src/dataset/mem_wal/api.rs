@@ -412,7 +412,7 @@ async fn mint_mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
         let dir_id = generate_mem_wal_dir_id(dataset.uri());
         let prefix = mem_wal_path(&base_path, &dir_id);
         let first = store
-            .list_objects(Some(&prefix))
+            .list(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -4027,7 +4027,7 @@ mod tests {
         flush_shard(&dataset, shard_id, &[(2, 200)]).await;
         let store = dataset.storage(None).await.unwrap();
         let manifest_dir = shard_manifest_path(&dataset.branch_location().path, &dir_id, &shard_id);
-        let mut listing = store.list_objects(Some(&manifest_dir));
+        let mut listing = store.list(Some(&manifest_dir));
         while let Some(meta) = listing.next().await {
             let meta = meta.unwrap();
             if meta

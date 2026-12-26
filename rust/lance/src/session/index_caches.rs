@@ -31,6 +31,7 @@ use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
 pub use lance_table_runtime::caches::{IndexMetadataKey, RowIdIndexKey};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 /// Owned partition results only: no resident buffers, prefilters or dataset handles.
@@ -677,6 +678,54 @@ impl CacheKey for QueryIndexListingKey<'_> {
     }
 
     // Reader compatibility depends on the current build, so keep this memory-only.
+}
+
+/// Physical fragment IDs read from a ZoneMap or BloomFilter segment's
+/// `fragment_id` column, before applying `local_fragment_aliases` or FRI.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedZoneStoredFragments(pub(crate) RoaringBitmap);
+
+impl DeepSizeOf for CachedZoneStoredFragments {
+    fn deep_size_of_children(&self, _context: &mut Context) -> usize {
+        self.0.serialized_size()
+    }
+}
+
+/// Cache key for stored physical fragment IDs of a ZoneMap or BloomFilter file.
+/// Immutable per segment UUID and path, so it stays warm across versions.
+#[derive(Debug)]
+pub(crate) struct ZoneStoredFragmentsKey<'a> {
+    pub(crate) uuid: &'a Uuid,
+    pub(crate) store_prefix: &'a str,
+    pub(crate) file_path: &'a str,
+}
+
+impl CacheKey for ZoneStoredFragmentsKey<'_> {
+    type ValueType = CachedZoneStoredFragments;
+
+    fn key(&self) -> Cow<'_, str> {
+        Cow::Owned(format!(
+            "zone_stored_fragments/{}/{}:{}/{}",
+            self.uuid,
+            self.store_prefix.len(),
+            self.store_prefix,
+            self.file_path
+        ))
+    }
+
+    fn type_name() -> &'static str {
+        "ZoneStoredFragments"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.index.zone-stored-fragments-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_fixed_bytes(self.uuid.as_bytes());
+        builder.write_str(self.store_prefix);
+        builder.write_str(self.file_path);
+    }
 }
 
 pub struct ProstAny(pub Arc<prost_types::Any>);

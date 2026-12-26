@@ -445,6 +445,26 @@ pub(crate) fn narrow_reader_for_lance(
     })
 }
 
+/// [`narrow_reader_for_lance`] for a single batch, for writers that receive batches one
+/// at a time.
+pub(crate) fn narrow_batch_to_target(batch: RecordBatch, target: &Schema) -> Result<RecordBatch> {
+    reject_java_narrow_decimals(batch.schema_ref())?;
+    match narrowed_schema_for_lance(batch.schema_ref(), target) {
+        Some(schema) => narrow_batch_for_lance(batch, &schema).map_err(narrowed_batch_error),
+        None => Ok(batch),
+    }
+}
+
+/// Converts an error from a batch [`narrow_reader_for_lance`] produced. A narrowing
+/// overflow arrives as an `ExternalError` wrapping Lance `InvalidInput`, which is unwrapped
+/// so Java gets `IllegalArgumentException`. Other Arrow errors keep their usual mapping.
+pub(crate) fn narrowed_batch_error(err: ArrowError) -> Error {
+    match err {
+        ArrowError::ExternalError(_) => Error::from(LanceError::from(err)),
+        other => Error::from(other),
+    }
+}
+
 /// Validate explicit targets for new columns before consuming any batches.
 pub(crate) fn prepare_new_columns_reader(
     env: &mut JNIEnv,
@@ -865,10 +885,10 @@ mod tests {
     use arrow::ipc::reader::StreamReader;
     use arrow::ipc::writer::IpcWriteOptions;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Int32Type;
+    use arrow_array::types::{Decimal32Type, Int32Type};
     use arrow_array::{
         Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, DictionaryArray,
-        Int32Array, RecordBatchIterator, record_batch,
+        Int32Array, RecordBatchIterator, UInt64Array, record_batch,
     };
     use futures::TryStreamExt;
 
@@ -1729,6 +1749,53 @@ mod tests {
         let error = error.to_string();
         assert!(error.contains("Column 'd' cannot be narrowed"), "{error}");
         assert!(error.contains("for Lance"), "{error}");
+    }
+
+    #[test]
+    fn narrows_a_single_batch_by_column_name() {
+        let target = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("d", DataType::Decimal32(9, 2), true),
+        ]);
+        // A subset of the target in another order, as an overlay batch sends.
+        let batch = RecordBatch::try_from_iter([
+            ("d", decimal128_column(18, 2, vec![Some(-2025), None])),
+            (
+                "_rowaddr",
+                Arc::new(UInt64Array::from(vec![0, 1])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+
+        let narrowed = narrow_batch_to_target(batch, &target).unwrap();
+        assert_eq!(
+            narrowed.schema().field(0).data_type(),
+            &DataType::Decimal32(9, 2)
+        );
+        assert_eq!(narrowed.schema().field(1).data_type(), &DataType::UInt64);
+        let values = narrowed.column(0).as_primitive::<Decimal32Type>();
+        assert_eq!(values.value(0), -2025);
+        assert!(values.is_null(1));
+    }
+
+    #[test]
+    fn narrowing_a_single_batch_reports_overflow() {
+        let target = Schema::new(vec![Field::new("d", DataType::Decimal32(9, 2), true)]);
+        let batch = RecordBatch::try_from_iter([(
+            "d",
+            decimal128_column(18, 2, vec![Some(1_000_000_000)]),
+        )])
+        .unwrap();
+
+        let error = narrow_batch_to_target(batch, &target)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("java/lang/IllegalArgumentException:"),
+            "{error}"
+        );
+        assert!(error.contains("Column 'd' cannot be narrowed"), "{error}");
+        assert!(error.contains("Decimal32(9, 2)"), "{error}");
     }
 
     #[rstest::rstest]

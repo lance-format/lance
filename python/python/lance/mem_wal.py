@@ -33,7 +33,7 @@ from .lance import (
     _ShardWriter,
 )
 from .query import FullTextQuery
-from .types import _coerce_reader
+from .types import _coerce_reader, _rebase_nested_structs
 
 if TYPE_CHECKING:
     from .dataset import LanceDataset
@@ -114,7 +114,7 @@ def evaluate_sharding_spec(
     if not isinstance(batch, pa.RecordBatch):
         raise TypeError(f"Expected pyarrow.RecordBatch, got {type(batch)!r}")
     return _evaluate_sharding_spec(
-        batch,
+        _rebase_nested_structs(batch),
         _sharding_spec_to_dict(spec),
         schema,
     )
@@ -252,7 +252,8 @@ class ShardWriter:
             DataFrame, etc. A JSON column takes JSON text typed as
             ``pa.json_()``, the type :meth:`LanceDataset.to_table` returns
             for it, at the top level or inside a struct or a list. A plain
-            string column is rejected.
+            string column is rejected. Null structs are rejected on a table of
+            file version 2.0, which cannot store them.
         schema : pa.Schema, optional
             Schema hint, needed when *data* is a generator.
         max_bytes : int, default 268435456 (256 MiB)
@@ -442,8 +443,7 @@ class LsmScanner:
     its active and frozen MemTables), `LsmScanner.latest` (every flushed SSTable) or
     `LsmScanner.from_snapshots` (the given SSTables).
 
-    The builder methods (`project`, `filter`, `full_text_search`, `order_by`, `limit`)
-    return ``self`` for chaining.
+    The builder methods return ``self`` for chaining.
 
     Examples
     --------
@@ -498,7 +498,20 @@ class LsmScanner:
         return self
 
     def filter(self, expr: str) -> "LsmScanner":
-        """Set a SQL filter expression (e.g. ``"value > 0.5"``)."""
+        """Set a SQL filter expression (e.g. ``"value > 0.5"``).
+
+        An unquoted column name reads the column with exactly that name, or else
+        the first one in schema order that matches ignoring case. A dataset scan
+        does the same, except that it only matches SQL keywords such as ``USER``
+        exactly. Quote a name with double quotes or backticks to only match it
+        exactly here.
+
+        With columns ``UserId`` and ``userid``, in that order, ``UserId = 1`` and
+        ``USERID = 1`` read ``UserId``. Both used to read ``userid``.
+
+        Unquoted struct children are still lowercased: ``info.Score`` reads
+        ``score``.
+        """
         self._raw = self._raw.filter(expr)
         return self
 
@@ -513,7 +526,7 @@ class LsmScanner:
         choice. Include a unique final key for deterministic ordering of ties.
 
         This replaces any previous ordering. Pass ``None`` or an empty iterable
-        to clear it. Ordering cannot be combined with a full-text search.
+        to clear it. Ordering cannot be combined with vector or full-text search.
 
         Raises
         ------
@@ -530,6 +543,37 @@ class LsmScanner:
             table = page.limit(10, offset=5).to_table()
         """
         self._raw = self._raw.order_by(_normalize_orderings(orderings))
+        return self
+
+    def nearest(
+        self, column: str, q: pa.Array, k: int = 10, *, metric: Optional[str] = None
+    ) -> "LsmScanner":
+        """Find the nearest neighbors across this scanner's LSM sources.
+
+        Results are ordered by ascending ``_distance`` among the visible rows
+        that satisfy the scanner's filter. With an offset, the scanner skips
+        that many neighbors before returning up to ``k`` rows.
+
+        Parameters
+        ----------
+        column : str
+            Name of the fixed-size-list vector column.
+        q : pa.Array
+            One query vector with the column's dimension. Use a flat Float32
+            array, or a Float16 array for a Float16 column.
+        k : int, optional
+            Maximum number of neighbors to return. Must be positive.
+        metric : str, optional
+            Distance metric, such as ``"l2"`` (default), ``"cosine"``, or ``"dot"``.
+
+        Examples
+        --------
+        ::
+
+            query = pa.array([0.0, 1.0], type=pa.float32())
+            hits = writer.lsm_scanner().nearest("vector", query, k=5).to_table()
+        """
+        self._raw = self._raw.nearest(column, q, k, metric=metric)
         return self
 
     def full_text_search(self, query: FullTextQuery) -> "LsmScanner":
@@ -740,7 +784,7 @@ class LsmVectorSearchPlanner:
         ``"dot"``, ``"hamming"``.
     filter : str, optional
         SQL predicate applied as a prefilter to every LSM source before vector
-        candidate selection.
+        candidate selection. Column names resolve as in :meth:`LsmScanner.filter`.
 
     Examples
     --------

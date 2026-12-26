@@ -1008,7 +1008,7 @@ mod tests {
 
     async fn data_file_paths(store: &Storage, dir: &Path) -> BTreeSet<Path> {
         store
-            .list(Some(dir.clone()))
+            .list(Some(dir))
             .map_ok(|entry| entry.location)
             .try_collect()
             .await

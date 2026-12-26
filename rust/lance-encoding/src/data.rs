@@ -35,6 +35,7 @@ use arrow_data::{ArrayData, ArrayDataBuilder};
 use arrow_schema::DataType;
 use arrow_select::dictionary::garbage_collect_dictionary;
 use lance_arrow::DataTypeExt;
+use lance_arrow::dictionary::addressable_dictionary_values;
 
 use lance_core::{Error, Result};
 
@@ -2117,6 +2118,9 @@ impl DictionaryDataBlock {
         let dictionary = self
             .dictionary
             .into_arrow_impl((*value_type).clone(), true)?;
+        // A writer stores every entry it is given, so a page can hold more of them
+        // than the keys address, and arrow panics when it rebuilds such an array.
+        let dictionary = addressable_dictionary_values(&key_type, dictionary);
 
         let builder = indices
             .into_builder()
@@ -4791,6 +4795,81 @@ mod tests {
             .iter()
             .map(|value| value.map(str::to_owned))
             .collect()
+    }
+
+    #[rstest]
+    #[case::int8(DataType::Int8, 8, 128)]
+    #[case::uint8(DataType::UInt8, 8, 256)]
+    #[case::int16(DataType::Int16, 16, 32768)]
+    #[case::uint16(DataType::UInt16, 16, 65536)]
+    fn dictionary_drops_entries_its_keys_cannot_address(
+        #[case] key_type: DataType,
+        #[case] bits_per_value: u64,
+        #[case] addressable: usize,
+        #[values(-1, 0, 1)] spare: i64,
+    ) {
+        // A writer keeps every entry it is given, so a page can hold `spare` entries
+        // past the ones its keys address.
+        let entries = (addressable as i64 + spare) as usize;
+        let kept = entries.min(addressable);
+        let values = StringArray::from_iter_values((0..entries).map(|i| format!("v{i}")));
+        let keys = [0, 5, kept - 1, 5];
+        let indices = if bits_per_value == 8 {
+            LanceBuffer::reinterpret_vec(keys.iter().map(|key| *key as u8).collect::<Vec<_>>())
+        } else {
+            LanceBuffer::reinterpret_vec(keys.iter().map(|key| *key as u16).collect::<Vec<_>>())
+        };
+        let block = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: indices,
+                bits_per_value,
+                num_values: keys.len() as u64,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(values)),
+        });
+        let data_type = DataType::Dictionary(Box::new(key_type), Box::new(DataType::Utf8));
+        let array = make_array(block.into_arrow(data_type.clone(), false).unwrap());
+
+        assert_eq!(array.data_type(), &data_type);
+        assert_eq!(array.as_any_dictionary().values().len(), kept);
+        let expected = keys
+            .iter()
+            .map(|key| Some(format!("v{key}")))
+            .collect::<Vec<_>>();
+        assert_eq!(decode_strings(&array), expected);
+        // A reader combines the batches of one column like this, and they share the
+        // dictionary.  Arrow panics here when the dictionary holds the spare entries.
+        let twice = arrow_select::concat::concat(&[array.as_ref(), array.as_ref()]).unwrap();
+        assert_eq!(
+            decode_strings(&twice),
+            [expected.clone(), expected].concat()
+        );
+    }
+
+    #[test]
+    fn dictionary_keeps_entries_under_keys_that_address_any_number() {
+        // UInt64 keys address more entries than a count can name, so nothing is dropped.
+        let values = StringArray::from_iter_values((0..3).map(|i| format!("v{i}")));
+        let block = DataBlock::Dictionary(DictionaryDataBlock {
+            indices: FixedWidthDataBlock {
+                data: LanceBuffer::reinterpret_vec(vec![2_u64, 0, 1]),
+                bits_per_value: 64,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            dictionary: Box::new(DataBlock::from_array(values)),
+        });
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8));
+        let array = make_array(block.into_arrow(data_type, false).unwrap());
+
+        assert_eq!(array.as_any_dictionary().values().len(), 3);
+        assert_eq!(
+            decode_strings(&array),
+            ["v2", "v0", "v1"]
+                .map(|value| Some(value.to_owned()))
+                .to_vec()
+        );
     }
 
     #[test]

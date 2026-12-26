@@ -88,7 +88,7 @@ pub(super) async fn blob_sidecars(store: &Storage, data_dir: &Path) -> Vec<Path>
     use futures::TryStreamExt;
 
     let mut paths = store
-        .list_objects(Some(data_dir))
+        .list(Some(data_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()

@@ -12,9 +12,12 @@ use arrow_array::{
     RecordBatchIterator, StringArray, UInt64Array, record_batch,
 };
 use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_select::concat::concat_batches;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::datasource::memory::MemorySourceConfig;
+use datafusion::execution::TaskContext;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use futures::FutureExt;
 use lance::dataset::WriteParams;
 use lance::dataset::retrieval::{
@@ -24,12 +27,13 @@ use lance::dataset::retrieval::{
 use lance::dataset::scanner::QueryFilter;
 use lance::index::DatasetIndexExt;
 use lance::io::exec::PreFilterSource;
-use lance::io::exec::fts::{FlatCombinedFieldsExec, FlatStatsScope};
+use lance::io::exec::fts::{FlatCombinedFieldsExec, FlatStatsScope, MatchQueryExec};
 use lance::pb::FtsGlobalStatisticsProto;
 use lance::{Dataset, Error, Result};
 use lance_arrow::json::{ARROW_JSON_EXT_NAME, JSON_EXT_NAME, JsonArray, JsonEncoding, json_field};
 use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt, RecordBatchExt};
-use lance_core::ROW_ID;
+use lance_core::utils::address::RowAddress;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
@@ -41,7 +45,7 @@ use lance_index::scalar::inverted::query::{
 use lance_index::scalar::inverted::{
     DocumentGranularity, Language, tokenizer::InvertedIndexParams,
 };
-use lance_select::RowAddrMask;
+use lance_select::{IndexExprResult, RowAddrMask, result::IndexExprResultWireFormat};
 use prost::Message;
 use roaring::RoaringBitmap;
 use rstest::rstest;
@@ -461,6 +465,86 @@ fn checked_bm25_query(terms: &str, operator: Operator) -> FullTextSearchQuery {
         .with_operator(operator)
         .with_fuzziness(Some(0));
     FullTextSearchQuery::new_query(query.into())
+}
+
+#[rstest]
+#[case::scalar_ids(true, MaskDomain::RowId)]
+#[case::scalar_addresses(true, MaskDomain::RowAddress)]
+#[case::filtered_ids(false, MaskDomain::RowId)]
+#[case::filtered_addresses(false, MaskDomain::RowAddress)]
+#[tokio::test]
+async fn reconstructed_match_preserves_identity_domains(
+    #[case] is_scalar: bool,
+    #[case] domain: MaskDomain,
+) {
+    let ds = checked_bm25_dataset(RowIdMode::StableRowId).await;
+    // IDs 4 and 5 live in the second fragment, at offsets 0 and 1.
+    let addr = u64::from(RowAddress::first_row(1));
+    let (column, identities) = match domain {
+        MaskDomain::RowId => (ROW_ID, [0, 4, 5]),
+        MaskDomain::RowAddress => (
+            ROW_ADDR,
+            [0, addr, u64::from(RowAddress::new_from_parts(1, 1))],
+        ),
+    };
+    let batch = if is_scalar {
+        IndexExprResult::exact(RowAddrMask::from_allowed(identities.into_iter().collect()))
+            .with_domain(domain)
+            .serialize(
+                &RoaringBitmap::from_iter([0, 1]),
+                IndexExprResultWireFormat::TwoMask,
+            )
+            .unwrap()
+    } else {
+        record_batch!((column, UInt64, identities.to_vec())).unwrap()
+    };
+    let schema = batch.schema();
+    let child = MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap();
+    let source = if is_scalar {
+        PreFilterSource::ScalarIndexQuery(child)
+    } else {
+        PreFilterSource::FilteredRowIds(child)
+    };
+
+    // Each input removes a distinct matching row. The source excludes 1, the
+    // external mask excludes 0 and the overlay invalidates the posting for 5.
+    let terms = "apple banana";
+    let exec = MatchQueryExec::new_with_document_granularity(
+        ds.clone(),
+        MatchQuery::new(terms.into())
+            .with_column(Some("text".into()))
+            .with_operator(Operator::Or)
+            .with_fuzziness(Some(0)),
+        FtsSearchParams::default(),
+        source,
+        DocumentGranularity::Row,
+    )
+    .with_external_mask(Some(Arc::new(RowAddrMask::from_allowed(
+        [1, 4, 5].into_iter().collect(),
+    ))))
+    .with_overlay_block(RowAddrMask::from_block([5].into_iter().collect()));
+
+    let schema = exec.schema();
+    let batches = collect(Arc::new(exec), Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let raw = concat_batches(&schema, &batches).unwrap();
+    assert!(raw.column_by_name(ROW_ID).is_none());
+    assert_eq!(raw[ROW_ADDR].as_primitive::<UInt64Type>().values(), &[addr]);
+
+    let mut scan = ds.scan();
+    scan.full_text_search(checked_bm25_query(terms, Operator::Or))
+        .unwrap()
+        .with_row_id_prefilter(RowAddrMask::from_allowed([4].into_iter().collect()))
+        .with_row_id()
+        .with_row_address();
+    let projected = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        projected[ROW_ID].as_primitive::<UInt64Type>().values(),
+        &[4]
+    );
+    assert_eq!(projected[ROW_ADDR].as_ref(), raw[ROW_ADDR].as_ref());
+    assert_eq!(projected["_score"].as_ref(), raw["_score"].as_ref());
 }
 
 async fn export_global_statistics(dataset: &Dataset, query: &FullTextSearchQuery) -> Vec<u8> {
