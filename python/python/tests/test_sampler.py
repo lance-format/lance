@@ -1215,6 +1215,200 @@ def test_filtered_sample_respects_saved_window(
     assert actual.sort_by("value").equals(expected)
 
 
+@pytest.mark.parametrize("n", [12, 20], ids=["partial", "full"])
+@pytest.mark.parametrize(
+    "filt", ["value is not null", "`value` is not null"], ids=["plain", "quoted"]
+)
+@pytest.mark.parametrize(
+    "saved",
+    [
+        {"filter": "id % 2 = 0"},
+        {"offset": 3, "limit": 3},
+        {"filter": "id % 2 = 0", "offset": 3, "limit": 3},
+    ],
+    ids=["filter", "window", "filter-and-window"],
+)
+def test_full_scan_maybe_sample_respects_saved_filter_and_window(
+    tmp_path, n, filt, saved, preserve_random_state
+):
+    values = [None if i in (4, 5, 8) else i for i in range(20)]
+    lance.write_dataset(
+        pa.table({"id": range(20), "value": values}), tmp_path, max_rows_per_file=4
+    )
+    ds = lance.dataset(tmp_path, default_scan_options=saved)
+    expected = ds.to_table(columns=["value"], with_row_id=True).drop_null()
+    batches = list(
+        maybe_sample(ds, n, "value", batch_size=2, filt=filt, with_row_id=True)
+    )
+    assert all(batch.num_rows > 0 for batch in batches)
+    actual = pa.Table.from_batches(batches, schema=expected.schema)
+    assert actual.sort_by("value").equals(expected)
+
+
+def test_full_scan_maybe_sample_keeps_deleted_rows_with_null_row_id(
+    tmp_path, preserve_random_state
+):
+    ds = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3], "value": [0, 1, None, 3]}), tmp_path
+    )
+    ds.delete("id = 0")
+    view = lance.dataset(
+        tmp_path,
+        default_scan_options={"include_deleted_rows": True, "with_row_id": True},
+    )
+    expected = view.to_table(columns=["value"], filter="value is not null")
+    batches = list(maybe_sample(view, 4, "value", filt="value is not null"))
+    actual = pa.Table.from_batches(batches)
+    assert (
+        sorted(actual["value"].to_pylist())
+        == sorted(expected["value"].to_pylist())
+        == [0, 1, 3]
+    )
+
+
+def test_full_scan_maybe_sample_preserves_identifier_case(tmp_path):
+    lance.write_dataset(
+        pa.table({"value": [0, 1, None, 3], "Value": [None, 10, 20, 30]}), tmp_path
+    )
+    view = lance.dataset(tmp_path, default_scan_options={"offset": 0})
+    expected = view.to_table(columns=["value"], filter="`Value` is not null")
+    batches = list(maybe_sample(view, 4, ["value"], filt="`Value` is not null"))
+    actual = pa.Table.from_batches(batches, schema=expected.schema)
+    assert actual["value"].to_pylist() == expected["value"].to_pylist() == [1, None, 3]
+
+
+def test_full_scan_maybe_sample_subclass_accepts_filter_none(tmp_path):
+    class Dataset(lance.LanceDataset):
+        def to_batches(self, columns, batch_size, filter):
+            return super().to_batches(columns, filter=filter, batch_size=batch_size)
+
+    lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+    view = Dataset(tmp_path, default_scan_options={"offset": 0})
+    batches = list(
+        maybe_sample(view, 6, ["id"], filt="id is not null", with_row_id=False)
+    )
+    assert sorted(pa.Table.from_batches(batches)["id"].to_pylist()) == list(range(6))
+
+
+def test_full_scan_maybe_sample_keeps_sql_expression_filter(tmp_path):
+    lance.write_dataset(
+        pa.table(
+            {
+                "start": [1, 2, 3],
+                "end": [None, 5, 6],
+                "end-start": [10, None, 30],
+                "true": [None, 1, 2],
+            }
+        ),
+        tmp_path,
+    )
+    view = lance.dataset(tmp_path, default_scan_options={"limit": 3})
+    expr_expected = view.to_table(
+        columns=["end-start"], filter="end-start is not null", with_row_id=True
+    )
+    expr_batches = list(
+        maybe_sample(
+            view, 4, ["end-start"], filt="end-start is not null", with_row_id=True
+        )
+    )
+    expr_actual = pa.Table.from_batches(expr_batches, schema=expr_expected.schema)
+    assert (
+        expr_actual["_rowid"].to_pylist()
+        == expr_expected["_rowid"].to_pylist()
+        == [1, 2]
+    )
+
+    quoted_view = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    quoted_expected = quoted_view.to_table(columns=["end-start"], with_row_id=True)
+    quoted_batches = list(
+        maybe_sample(
+            quoted_view,
+            4,
+            ["end-start"],
+            filt="`end-start` is not null",
+            with_row_id=True,
+        )
+    )
+    quoted_actual = pa.Table.from_batches(quoted_batches, schema=quoted_expected.schema)
+    assert quoted_actual["_rowid"].to_pylist() == [0]
+
+    kw_expected = view.to_table(
+        columns=["true"], filter="true is not null", with_row_id=True
+    )
+    kw_batches = list(
+        maybe_sample(view, 4, ["true"], filt="true is not null", with_row_id=True)
+    )
+    kw_actual = pa.Table.from_batches(kw_batches, schema=kw_expected.schema)
+    assert kw_actual.equals(kw_expected)
+    assert kw_actual["true"].to_pylist() == [None, 1, 2]
+
+    kw_window = lance.dataset(tmp_path, default_scan_options={"offset": 0, "limit": 2})
+    kw_quoted_batches = list(
+        maybe_sample(
+            kw_window, 4, ["true"], filt="`true` is not null", with_row_id=True
+        )
+    )
+    kw_quoted_actual = pa.Table.from_batches(
+        kw_quoted_batches, schema=kw_expected.schema
+    )
+    assert kw_quoted_actual["true"].to_pylist() == [1]
+
+
+@pytest.mark.parametrize(
+    "col", ["user", "café", "cost$usd", "हिंदी", "नाम", "किताब", "Ⅳ"]
+)
+def test_maybe_sample_accepts_valid_unquoted_identifiers(
+    tmp_path, col, preserve_random_state
+):
+    lance.write_dataset(pa.table({col: [1, None, 3]}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    partial = pa.Table.from_batches(
+        list(maybe_sample(ds, 2, [col], filt=f"{col} is not null"))
+    )
+    assert sorted(partial[col].to_pylist()) == [1, 3]
+
+    window = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    full = pa.Table.from_batches(
+        list(maybe_sample(window, 4, [col], filt=f"{col} is not null"))
+    )
+    assert full[col].to_pylist() == [1]
+
+
+def test_full_scan_maybe_sample_rejects_non_identifier_unicode(tmp_path):
+    lance.write_dataset(pa.table({"a÷b": [1, None, 3]}), tmp_path)
+    window = lance.dataset(tmp_path, default_scan_options={"limit": 2})
+    with pytest.raises(ValueError, match="Error parsing filter"):
+        list(maybe_sample(window, 4, ["a÷b"], filt="a÷b is not null"))
+
+
+@pytest.mark.parametrize(
+    "col",
+    [
+        "end-start",
+        "a÷b",
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "exists",
+        "false",
+        "interval",
+        "not",
+        "null",
+        "trim",
+        "true",
+    ],
+)
+def test_partial_maybe_sample_preserves_existing_unquoted_filters(
+    tmp_path, col, preserve_random_state
+):
+    lance.write_dataset(pa.table({col: [1, None, 3, 4]}), tmp_path)
+    ds = lance.dataset(tmp_path)
+    actual = pa.Table.from_batches(
+        list(maybe_sample(ds, 3, [col], filt=f"{col} is not null"))
+    )
+    assert sorted(actual[col].to_pylist()) == [1, 3, 4]
+
+
 @pytest.mark.parametrize("with_row_id", [False, True])
 def test_filtered_sample_preserves_implicit_row_ids(
     tmp_path, preserve_random_state, with_row_id

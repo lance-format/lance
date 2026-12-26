@@ -129,6 +129,53 @@ _SHARD_UINT_BITS = array("I").itemsize * 8
 
 # The path of a nested field with every name quoted, such as "`item`.`vector`".
 _QUOTED_PATH = re.compile(r"`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)+")
+# Unquoted SQL keywords that sqlparser-0.62.0 / Lance does not parse as a
+# column identifier before `IS NOT NULL`.
+_SQL_EXPRESSION_KEYWORDS = frozenset(
+    {
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "exists",
+        "false",
+        "interval",
+        "not",
+        "null",
+        "trim",
+        "true",
+    }
+)
+
+
+def _is_unquoted_sql_identifier(
+    name: str, filt: str, dataset: Optional[lance.LanceDataset]
+) -> bool:
+    """Whether *name* parses as an unquoted column identifier in Lance SQL."""
+    if not name or name.lower() in _SQL_EXPRESSION_KEYWORDS:
+        return False
+    first = name[0]
+    if first.isascii():
+        if not (first.isalpha() or first in ("_", "#", "@")):
+            return False
+    elif first.isspace():
+        return False
+    for ch in name[1:]:
+        if ch.isascii():
+            if not (ch.isalnum() or ch in ("_", "$", "#", "@")):
+                return False
+        elif ch.isspace():
+            return False
+    if name.isascii():
+        return True
+    if dataset is not None and hasattr(dataset, "_ds"):
+        try:
+            dataset._ds.scanner(
+                columns=[], filter=filt, use_scalar_index=False
+            ).explain_plan(verbose=False)
+        except (ValueError, OSError):
+            return False
+        return True
+    return True
 
 
 def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
@@ -140,6 +187,42 @@ def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
         shards = array(typecode, range(num_shards))
     random.shuffle(shards)
     return shards
+
+
+def _matches_not_null_filter(identifier: str, filt: str) -> bool:
+    return (
+        filt.startswith(identifier)
+        and filt[len(identifier) :].lower() == " is not null"
+    )
+
+
+def _is_single_column_not_null_filter(
+    columns: Union[List[str], Dict[str, str]],
+    filt: Optional[str],
+    dataset: Optional[lance.LanceDataset] = None,
+) -> bool:
+    if filt is None or len(columns) != 1:
+        return False
+    if isinstance(columns, dict):
+        source = next(iter(columns.values()))
+        if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
+            return False
+        return _matches_not_null_filter(source, filt)
+    column = columns[0]
+    if _matches_not_null_filter(_quoted(column), filt):
+        return True
+    return _is_unquoted_sql_identifier(
+        column, filt, dataset
+    ) and _matches_not_null_filter(column, filt)
+
+
+def _drop_null_batches(
+    batches: Generator[pa.RecordBatch, None, None], column: str
+) -> Generator[pa.RecordBatch, None, None]:
+    for batch in batches:
+        filtered = batch.filter(pc.is_valid(batch.column(column)))
+        if filtered.num_rows > 0:
+            yield filtered
 
 
 def _filtered_efficient_sample(
@@ -561,12 +644,20 @@ def maybe_sample(
         include_deleted or _has_saved_row_selection(dataset)
     )
     if full_scan or scoped_sample:
+        drop_null_in_memory = _is_single_column_not_null_filter(
+            columns, filt, dataset
+        ) and (include_deleted or _has_saved_row_selection(dataset))
         batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
-            filter=filt,
+            filter=None if drop_null_in_memory else filt,
             **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
+        if drop_null_in_memory:
+            target_col = (
+                next(iter(columns)) if isinstance(columns, dict) else columns[0]
+            )
+            batches = _drop_null_batches(batches, target_col)
         # A scan including deleted rows can exceed the live row count even
         # when the requested sample covers every live row.
         if full_scan and (
