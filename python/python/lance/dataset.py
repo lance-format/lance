@@ -5875,7 +5875,82 @@ class LanceDataset(pa.dataset.Dataset):
                     )
                 index_uuid = None
 
-        if accelerator is not None and num_partitions is None:
+        if index_type.startswith("IVF"):
+            if (ivf_centroids is not None) and (ivf_centroids_file is not None):
+                raise ValueError(
+                    "ivf_centroids and ivf_centroids_file"
+                    " cannot be provided at the same time"
+                )
+            if ivf_centroids_file is not None:
+                from pyarrow.fs import FileSystem
+
+                fs, path = FileSystem.from_uri(ivf_centroids_file)
+                with fs.open_input_file(path) as f:
+                    ivf_centroids = np.load(f)
+
+            if isinstance(num_partitions, float):
+                warnings.warn("num_partitions is float, converting to int")
+                num_partitions = int(num_partitions)
+            elif num_partitions is not None and not isinstance(num_partitions, int):
+                raise TypeError(
+                    f"num_partitions must be int, got {type(num_partitions)}"
+                )
+
+            if (
+                ivf_centroids is not None
+                and _check_for_numpy(ivf_centroids)
+                and isinstance(ivf_centroids, np.ndarray)
+            ):
+                if len(ivf_centroids.shape) != 2:
+                    raise ValueError(
+                        f"Ivf centroids must be 2D array: (clusters, dim), "
+                        f"got {ivf_centroids.shape}"
+                    )
+                if ivf_centroids.shape[0] == 0:
+                    # Zero partitions panics in the Rust residual step.
+                    raise ValueError(
+                        "Ivf centroids must have at least one cluster, "
+                        f"got {ivf_centroids.shape}"
+                    )
+                if (
+                    num_partitions is not None
+                    and ivf_centroids.shape[0] != num_partitions
+                ):
+                    raise ValueError(
+                        f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
+                        f"but num_partitions={num_partitions}"
+                    )
+                is_hamming = metric.lower() == "hamming"
+                allowed_dtypes = (
+                    (np.float16, np.float32, np.float64, np.uint8)
+                    if is_hamming
+                    else (np.float16, np.float32, np.float64)
+                )
+                if ivf_centroids.dtype not in allowed_dtypes:
+                    expected = "floating or uint8" if is_hamming else "floating"
+                    raise TypeError(
+                        f"IVF centroids must be {expected} number, "
+                        f"got {ivf_centroids.dtype}"
+                    )
+
+        if "PQ" in index_type and num_sub_vectors is None:
+            raise ValueError(
+                "num_partitions and num_sub_vectors are required for IVF_PQ"
+            )
+
+        if (
+            accelerator is not None
+            and not use_cuvs
+            and ivf_centroids is not None
+            and pq_codebook is not None
+        ):
+            LOGGER.info(
+                "IVF centroids and PQ codebook are provided; "
+                "skipping accelerated training."
+            )
+            accelerator = None
+
+        if accelerator is not None and num_partitions is None and ivf_centroids is None:
             num_partitions = _target_partition_size_to_num_partitions(
                 self.count_rows(), target_partition_size
             )
@@ -5901,52 +5976,36 @@ class LanceDataset(pa.dataset.Dataset):
                 num_sub_vectors=num_sub_vectors,
                 batch_size=20480,
                 filter_nan=filter_nan,
+                ivf_centroids=ivf_centroids,
             )
             timers["ivf+pq_train:end"] = time.time()
             ivfpq_train_time = timers["ivf+pq_train:end"] - timers["ivf+pq_train:start"]
             LOGGER.info("ivf+pq training time: %ss", ivfpq_train_time)
-            timers["ivf+pq_assign:start"] = time.time()
-            shuffle_output_dir, shuffle_buffers = one_pass_assign_ivf_pq_on_accelerator(
-                self,
-                column[0],
-                metric,
-                accelerator,
-                ivf_kmeans,
-                pq_kmeans_list,
-                batch_size=20480,
-                filter_nan=filter_nan,
-            )
-            timers["ivf+pq_assign:end"] = time.time()
-            ivfpq_assign_time = (
-                timers["ivf+pq_assign:end"] - timers["ivf+pq_assign:start"]
-            )
-            LOGGER.info("ivf+pq transform time: %ss", ivfpq_assign_time)
+            if fragment_ids is None:
+                timers["ivf+pq_assign:start"] = time.time()
+                shuffle_output_dir, shuffle_buffers = (
+                    one_pass_assign_ivf_pq_on_accelerator(
+                        self,
+                        column[0],
+                        metric,
+                        accelerator,
+                        ivf_kmeans,
+                        pq_kmeans_list,
+                        batch_size=20480,
+                        filter_nan=filter_nan,
+                    )
+                )
+                timers["ivf+pq_assign:end"] = time.time()
+                ivfpq_assign_time = (
+                    timers["ivf+pq_assign:end"] - timers["ivf+pq_assign:start"]
+                )
+                LOGGER.info("ivf+pq transform time: %ss", ivfpq_assign_time)
 
-            kwargs["precomputed_shuffle_buffers"] = shuffle_buffers
-            kwargs["precomputed_shuffle_buffers_path"] = os.path.join(
-                shuffle_output_dir, "data"
-            )
+                kwargs["precomputed_shuffle_buffers"] = shuffle_buffers
+                kwargs["precomputed_shuffle_buffers_path"] = os.path.join(
+                    shuffle_output_dir, "data"
+                )
         if index_type.startswith("IVF"):
-            if (ivf_centroids is not None) and (ivf_centroids_file is not None):
-                raise ValueError(
-                    "ivf_centroids and ivf_centroids_file"
-                    " cannot be provided at the same time"
-                )
-
-            if ivf_centroids_file is not None:
-                from pyarrow.fs import FileSystem
-
-                fs, path = FileSystem.from_uri(ivf_centroids_file)
-                with fs.open_input_file(path) as f:
-                    ivf_centroids = np.load(f)
-
-            if isinstance(num_partitions, float):
-                warnings.warn("num_partitions is float, converting to int")
-                num_partitions = int(num_partitions)
-            elif num_partitions is not None and not isinstance(num_partitions, int):
-                raise TypeError(
-                    f"num_partitions must be int, got {type(num_partitions)}"
-                )
             if num_partitions is not None:
                 kwargs["num_partitions"] = num_partitions
             if target_partition_size is not None:
@@ -6000,37 +6059,6 @@ class LanceDataset(pa.dataset.Dataset):
                 if _check_for_numpy(ivf_centroids) and isinstance(
                     ivf_centroids, np.ndarray
                 ):
-                    if len(ivf_centroids.shape) != 2:
-                        raise ValueError(
-                            f"Ivf centroids must be 2D array: (clusters, dim), "
-                            f"got {ivf_centroids.shape}"
-                        )
-                    if ivf_centroids.shape[0] == 0:
-                        # Zero partitions panics in the Rust residual step.
-                        raise ValueError(
-                            "Ivf centroids must have at least one cluster, "
-                            f"got {ivf_centroids.shape}"
-                        )
-                    if (
-                        num_partitions is not None
-                        and ivf_centroids.shape[0] != num_partitions
-                    ):
-                        raise ValueError(
-                            f"Ivf centroids has {ivf_centroids.shape[0]} clusters, "
-                            f"but num_partitions={num_partitions}"
-                        )
-                    is_hamming = metric.lower() == "hamming"
-                    allowed_dtypes = (
-                        (np.float16, np.float32, np.float64, np.uint8)
-                        if is_hamming
-                        else (np.float16, np.float32, np.float64)
-                    )
-                    if ivf_centroids.dtype not in allowed_dtypes:
-                        expected = "floating or uint8" if is_hamming else "floating"
-                        raise TypeError(
-                            f"IVF centroids must be {expected} number, "
-                            f"got {ivf_centroids.dtype}"
-                        )
                     dim = ivf_centroids.shape[1]
                     values = pa.array(ivf_centroids.reshape(-1))
                     ivf_centroids = pa.FixedSizeListArray.from_arrays(values, dim)
@@ -6039,10 +6067,6 @@ class LanceDataset(pa.dataset.Dataset):
                 )
 
         if "PQ" in index_type:
-            if num_sub_vectors is None:
-                raise ValueError(
-                    "num_partitions and num_sub_vectors are required for IVF_PQ"
-                )
             kwargs["num_sub_vectors"] = num_sub_vectors
 
             # Always attach PQ codebook if provided (global training invariant)

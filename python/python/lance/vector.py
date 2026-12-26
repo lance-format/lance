@@ -640,10 +640,38 @@ def compute_partitions(
     return str(dst_dataset_uri)
 
 
+def _kmeans_from_centroids(dataset, column, centroids, metric_type, accelerator):
+    """Build an accelerator KMeans model from caller-supplied IVF centroids."""
+    from .torch import _to_device
+    from .torch.kmeans import KMeans
+
+    if isinstance(accelerator, str) and not (
+        CUDA_REGEX.match(accelerator) or accelerator == "mps"
+    ):
+        raise ValueError(
+            f"only support 'cuda' or 'mps' as accelerator, got '{accelerator}'."
+        )
+    col_type = dataset.schema.field(column).type
+    is_fst = isinstance(col_type, pa.FixedShapeTensorType)
+    dim = col_type.shape[0] if is_fst else col_type.list_size
+    kmeans = KMeans(0, metric=metric_type, device=accelerator)
+    tensor = kmeans._to_tensor(centroids)
+    if tensor.ndim != 2 or tensor.shape[0] == 0 or tensor.shape[1] != dim:
+        raise ValueError(
+            f"Ivf centroids must be 2D array: (clusters, {dim}), "
+            f"got {tuple(tensor.shape)}"
+        )
+    pq_dtype = col_type.value_type.to_pandas_dtype()
+    target = _to_device(torch.from_numpy(np.empty(0, dtype=pq_dtype)), accelerator)
+    kmeans.k = tensor.shape[0]
+    kmeans.centroids = tensor.to(target.dtype)
+    return kmeans, pq_dtype
+
+
 def one_pass_train_ivf_pq_on_accelerator(
     dataset: LanceDataset,
     column: str,
-    k: int,
+    k: Optional[int],
     metric_type: MetricType,
     accelerator: Union[str, "torch.Device"],
     num_sub_vectors: int,
@@ -652,19 +680,27 @@ def one_pass_train_ivf_pq_on_accelerator(
     sample_rate: int = 256,
     max_iters: int = 50,
     filter_nan: bool = True,
+    ivf_centroids: Optional[Any] = None,
 ):
     metric_type = _normalize_metric_type(metric_type)
-    centroids, kmeans = train_ivf_centroids_on_accelerator(
-        dataset,
-        column,
-        k,
-        metric_type,
-        accelerator,
-        batch_size,
-        sample_rate=sample_rate,
-        max_iters=max_iters,
-        filter_nan=filter_nan,
-    )
+    if ivf_centroids is not None:
+        kmeans, pq_dtype = _kmeans_from_centroids(
+            dataset, column, ivf_centroids, metric_type, accelerator
+        )
+        centroids = ivf_centroids
+    else:
+        centroids, kmeans = train_ivf_centroids_on_accelerator(
+            dataset,
+            column,
+            k,
+            metric_type,
+            accelerator,
+            batch_size,
+            sample_rate=sample_rate,
+            max_iters=max_iters,
+            filter_nan=filter_nan,
+        )
+        pq_dtype = centroids.dtype
     dataset_residuals = compute_partitions(
         dataset,
         column,
@@ -677,7 +713,7 @@ def one_pass_train_ivf_pq_on_accelerator(
     pq_codebook, kmeans_list = train_pq_codebook_on_accelerator(
         dataset_residuals, metric_type, accelerator, num_sub_vectors, batch_size
     )
-    pq_codebook = pq_codebook.astype(dtype=centroids.dtype)
+    pq_codebook = pq_codebook.astype(dtype=pq_dtype)
     return centroids, kmeans, pq_codebook, kmeans_list
 
 
