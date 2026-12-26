@@ -306,10 +306,9 @@ pub(crate) async fn remap_index_with_budget(
                     return Ok(RemapResult::Drop);
                 }
                 let details = fetch_index_details(dataset, &field_path, matched).await?;
-                if !IndexDetails(details.clone())
-                    .get_plugin()?
-                    .can_remap(details.as_ref())?
-                {
+                let index_details = IndexDetails(details.clone());
+                let plugin = index_details.get_plugin()?;
+                if !plugin.can_remap(details.as_ref())? {
                     return Ok(RemapResult::Drop);
                 }
 
@@ -397,7 +396,9 @@ pub(crate) async fn remap_index_with_budget(
                     // postings via `load_bitmap` / `null_map`, which already apply
                     // the remapper installed at open (including local_fragment_aliases).
                     // Wrapping `row_id_map` again would apply aliases twice.
-                    IndexType::Bitmap | IndexType::LabelList => {
+                    kind if matches!(kind, IndexType::Bitmap | IndexType::LabelList)
+                        || plugin.remap_uses_loaded_addresses() =>
+                    {
                         scalar_index.remap_streaming(row_id_map, &new_store).await?
                     }
                     _ => {

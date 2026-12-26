@@ -389,6 +389,7 @@ pub(in crate::index) enum RowMergeKind {
     Fm,
     Inverted,
     RTree,
+    Plugin(&'static str),
 }
 
 impl RowMergeKind {
@@ -423,7 +424,12 @@ impl RowMergeKind {
         } else if segment_has_rtree_details(segment) {
             Some(Self::RTree)
         } else {
-            None
+            let details = segment.index_details.as_deref()?;
+            let registry = &super::SCALAR_INDEX_PLUGIN_REGISTRY;
+            let plugin = registry.get_plugin_by_details(details).ok()?;
+            plugin.row_merger()?;
+            let ty = registry.canonical_details_type_name(&details.type_url)?;
+            Some(Self::Plugin(ty))
         }
     }
 }
@@ -440,6 +446,7 @@ impl RowMergePlan {
         let segments = merge.segments();
         let column = merge.field_path();
         let name = match self.kind {
+            RowMergeKind::Plugin(name) => name,
             RowMergeKind::BTree => "BTree",
             RowMergeKind::Bitmap => "Bitmap",
             RowMergeKind::LabelList => "LabelList",
@@ -512,6 +519,52 @@ impl RowMergePlan {
                     )
                     .await?
                 }
+            }
+            RowMergeKind::Plugin(_) => {
+                let registry = &super::SCALAR_INDEX_PLUGIN_REGISTRY;
+                let details = segments[0]
+                    .index_details
+                    .as_deref()
+                    .ok_or_else(|| Error::index(format!("Missing {name} index details")))?;
+                let plugin = registry.get_plugin_by_details(details)?;
+                let merger = plugin
+                    .row_merger()
+                    .ok_or_else(|| Error::not_supported(format!("{name} has no row merger")))?;
+                if segments.iter().any(|source| {
+                    !source.results_are_row_addrs()
+                        || RowMergeKind::for_segment(source) != Some(self.kind)
+                }) {
+                    return Err(Error::invalid_input(format!(
+                        "{name} merge requires compatible row-address segments"
+                    )));
+                }
+                let opened = open_dyn_sources(dataset, column, segments, staged).await?;
+                let data = self
+                    .take_training_stream(
+                        dataset,
+                        column,
+                        &opened[0].update_criteria().data_criteria,
+                    )
+                    .await?;
+                let output = merger
+                    .merge_segments(
+                        &opened,
+                        data,
+                        store,
+                        &self.source_filters,
+                        progress.as_ref(),
+                    )
+                    .await?;
+                if !super::index_details_type_matches(
+                    &details.type_url,
+                    &output.index_details.type_url,
+                ) {
+                    return Err(Error::index(format!(
+                        "{name} merger returned incompatible details {}",
+                        output.index_details.type_url
+                    )));
+                }
+                output
             }
             RowMergeKind::Json => {
                 let mut created = super::json::open_and_merge_segments(
