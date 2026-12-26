@@ -27,8 +27,8 @@ pub enum FieldRole {
 /// if its decisions are equal. A field the transaction added is held by its
 /// token, because its id depends on the version planned against.
 ///
-/// Reading or appending a nested field counts as using its top-level column, so
-/// two nested fields that swap names go unnoticed.
+/// Appending a nested field counts as using its top-level column, so two nested
+/// fields of the input that swap names go unnoticed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepDecisions {
     /// The field that each given name resolved to, or `None` if it names

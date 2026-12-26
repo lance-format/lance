@@ -618,7 +618,7 @@ mod tests {
         btree_details, history, table, tagged_history, vector_details,
     };
     use crate::transaction::action::test_support::{
-        added_field, apply_with_indices, backed_manifest,
+        added_field, apply_with_indices, backed_manifest, backed_manifest_with_spare_column,
     };
     use crate::transaction::action::{
         Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AdjustIndexCoverage,
@@ -1612,7 +1612,7 @@ mod tests {
         // The assembly prunes indices whose fields left the schema, so an
         // operation that drops a field and indexes it cannot smuggle one in.
         let (_, indices) = apply_with_indices(
-            &backed_manifest(),
+            &backed_manifest_with_spare_column(),
             vec![
                 Action::DropField(DropField::new(FieldRef::Committed(0))),
                 Action::AddIndexSegment(segment("by_a", vec![FieldRef::Committed(0)])),

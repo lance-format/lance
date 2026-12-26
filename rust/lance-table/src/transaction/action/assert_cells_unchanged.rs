@@ -35,6 +35,10 @@ use lance_core::{Error, Result};
 /// footprint has no schema to relate a field to its descendants, so a write to
 /// a struct child or a list item would go unnoticed by an assertion over its
 /// parent, and the reverse.
+///
+/// With no rows, there are no cells to compare, and the assertion is only that
+/// each field is still in the schema. A rename or any other change to the field
+/// is allowed, and any schema field can be declared, nested ones included.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct AssertCellsUnchanged {
     fields: Vec<FieldRef>,
@@ -42,8 +46,8 @@ pub struct AssertCellsUnchanged {
 }
 
 impl AssertCellsUnchanged {
-    /// Declare that the operation read `fields` at `rows`. Either empty
-    /// declares no cells.
+    /// Declare that the operation read `fields` at `rows`. With no `rows`,
+    /// declare only that `fields` still exist.
     ///
     /// # Errors
     ///
@@ -82,7 +86,9 @@ impl AssertCellsUnchanged {
                     "AssertCellsUnchanged names field {field_id}, which is not in the schema"
                 ))
             })?;
-            check_assertable(field, "AssertCellsUnchanged")?;
+            if !self.rows.is_empty() {
+                check_assertable(field, "AssertCellsUnchanged")?;
+            }
         }
         for selection in &self.rows {
             let fragment_id =
@@ -103,9 +109,16 @@ impl AssertCellsUnchanged {
     }
 
     /// The cells of the declared fields in the selected fragments, at fragment
-    /// granularity. A minted field names nothing a concurrent set could write,
-    /// and `try_new` rejects it anyway.
+    /// granularity, or the fields' existence if no rows are declared. A minted
+    /// field names nothing a concurrent set could write, and `try_new` rejects
+    /// it anyway.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        if self.rows.is_empty() {
+            for field in &self.fields {
+                footprint.require_field(*field);
+            }
+            return;
+        }
         let fields: Vec<i32> = self
             .fields
             .iter()
@@ -232,6 +245,8 @@ mod tests {
     #[case::a_list(read(&[3], &[0]), Some("names field 3 ('tags'), which is nested or holds nested fields"))]
     #[case::a_list_item(read(&[4], &[0]), Some("names field 4 ('item'), which is nested or holds nested fields"))]
     #[case::a_reserved_id(read(&[-3], &[0]), Some("names reserved field id -3"))]
+    #[case::existence_of_nested_fields(read(&[1, 2, 3, 4], &[]), None)]
+    #[case::existence_of_a_missing_field(read(&[9], &[]), Some("names field 9 by a Committed ref"))]
     fn test_an_assertion_names_cells_that_exist(
         #[case] assertion: Action,
         #[case] expected_error: Option<&str>,

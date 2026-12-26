@@ -131,14 +131,13 @@ impl UpdateBuilder {
         self.condition.as_ref()
     }
 
-    /// The paths of the assigned fields, and the top-level columns that the
-    /// assigned values read.
+    /// The paths of the assigned fields, and of the fields that the assigned
+    /// values read.
     pub(crate) fn assigned_and_read_columns(&self) -> Result<(Vec<String>, HashSet<String>)> {
         let assignments = resolve_assignments(self.dataset.schema(), &self.updates)?;
         let read_columns = assignments
             .iter()
-            .flat_map(|(_, expr)| expr.column_refs())
-            .map(|column| column.name.clone())
+            .flat_map(|(_, expr)| crate::dataset::staged::field_paths_read(expr))
             .collect();
         let assigned_paths = assignments
             .iter()
@@ -2063,7 +2062,7 @@ mod tests {
         let (mut assigned, read) = builder.assigned_and_read_columns().unwrap();
         assigned.sort();
         assert_eq!(assigned, ["id", "s.`x.y`"]);
-        assert_eq!(read, HashSet::from(["price".into(), "s".into()]));
+        assert_eq!(read, HashSet::from(["price".into(), "s.z".into()]));
         RowChangePlan::update(
             builder.dataset().schema(),
             [],

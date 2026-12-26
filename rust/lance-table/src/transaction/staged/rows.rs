@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{Field, Schema, format_field_path_minimal, parse_field_path};
 use lance_core::{
     Error, ROW_ADDR, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, Result, row_lineage_field_id,
 };
@@ -36,7 +36,9 @@ use crate::transaction::action::{RowSelection, SelectedRows, is_assertable_field
 #[derive(Debug, Clone)]
 pub struct RowChangePlan {
     label: &'static str,
-    named_fields: Vec<(FieldRole, String, Option<i32>)>,
+    /// Each name given, with the ids from its top-level column down to the
+    /// field it names. Empty if it names no field.
+    named_fields: Vec<(FieldRole, String, Vec<i32>)>,
     copied_field_ids: Vec<i32>,
     /// Fields whose values must not change in the fragments the step touches.
     guarded_field_ids: Vec<i32>,
@@ -46,10 +48,12 @@ pub struct RowChangePlan {
 impl RowChangePlan {
     /// Plan a delete whose WHERE clause reads `predicate_columns`.
     ///
-    /// Predicate columns match case-insensitively. One that is not in `schema`
-    /// is not an error, but pins the base version if the step touches a
-    /// committed fragment, unless it is a system column whose values cannot
-    /// change in place.
+    /// Predicate columns may be nested, and match case-insensitively. A path
+    /// that goes below a column's schema fields, such as a map key, names the
+    /// deepest field it reaches. A column that is not in `schema` is not an
+    /// error, but pins the base version if the step touches a committed
+    /// fragment, unless it is a system column whose values cannot change in
+    /// place.
     pub fn delete<'a>(
         schema: &Schema,
         predicate_columns: impl IntoIterator<Item = &'a str>,
@@ -62,12 +66,14 @@ impl RowChangePlan {
             predicate_pins_version: false,
         };
         for name in predicate_columns {
-            let stored_id = schema
-                .resolve_case_insensitive(name)
-                .and_then(|path| path.first().map(|field| field.id));
+            let stored_path = deepest_field(name, |path| schema.resolve_case_insensitive(path));
             let lineage_id = row_lineage_field_id(&name.to_ascii_lowercase());
+            let path = match &stored_path {
+                Some(path) => field_ids(path),
+                None => lineage_id.into_iter().collect(),
+            };
             plan.named_fields
-                .push((FieldRole::Read, name.to_string(), stored_id.or(lineage_id)));
+                .push((FieldRole::Read, name.to_string(), path));
             // A row in a given fragment keeps its id, address, and created-at
             // version. A concurrent write in place changes its last-updated-at
             // version. The address has no field id, so it is known by name.
@@ -75,8 +81,8 @@ impl RowChangePlan {
                 lineage_id,
                 Some(ROW_ID_FIELD_ID | ROW_CREATED_AT_VERSION_FIELD_ID)
             ) || name.eq_ignore_ascii_case(ROW_ADDR);
-            if let Some(field_id) = stored_id {
-                plan.guarded_field_ids.push(field_id);
+            if let Some(path) = stored_path {
+                plan.guarded_field_ids.push(path[0].id);
             } else if !is_fixed_system_column {
                 plan.predicate_pins_version = true;
             }
@@ -87,7 +93,7 @@ impl RowChangePlan {
     /// Plan an update that moves each matched row to a new fragment.
     ///
     /// `assigned_paths` are the fields SET assigns, which may be nested.
-    /// `read_columns` are the top-level columns the assigned values read.
+    /// `read_columns` are the columns the assigned values read, which may be too.
     /// Predicate columns resolve as in [`Self::delete`]. The other names must
     /// match exactly.
     ///
@@ -113,17 +119,14 @@ impl RowChangePlan {
 
         let mut assigned_ids = HashSet::new();
         for path in assigned_paths {
-            let target = schema.field(path).ok_or_else(|| missing(path))?;
-            named_fields.push((FieldRole::SetTarget, path.to_string(), Some(target.id)));
-            assigned_ids.insert(target.id);
+            let target = field_ids(&schema.resolve(path).ok_or_else(|| missing(path))?);
+            assigned_ids.extend(target.last());
+            named_fields.push((FieldRole::SetTarget, path.to_string(), target));
         }
         for name in read_columns {
-            let column = schema
-                .fields
-                .iter()
-                .find(|field| field.name == name)
-                .ok_or_else(|| missing(name))?;
-            named_fields.push((FieldRole::Read, name.to_string(), Some(column.id)));
+            let column =
+                deepest_field(name, |path| schema.resolve(path)).ok_or_else(|| missing(name))?;
+            named_fields.push((FieldRole::Read, name.to_string(), field_ids(&column)));
         }
         let mut copied_field_ids = Vec::new();
         // Assigning a field replaces everything nested in it. Parents come first
@@ -155,6 +158,23 @@ impl RowChangePlan {
             predicate_pins_version,
         })
     }
+}
+
+/// Resolve `name` to the fields from its top-level column down, dropping
+/// trailing segments that are not schema fields.
+fn deepest_field<'a>(
+    name: &str,
+    resolve: impl Fn(&str) -> Option<Vec<&'a Field>>,
+) -> Option<Vec<&'a Field>> {
+    let segments = parse_field_path(name).ok()?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    (1..=segments.len())
+        .rev()
+        .find_map(|depth| resolve(&format_field_path_minimal(&segments[..depth])))
+}
+
+fn field_ids(path: &[&Field]) -> Vec<i32> {
+    path.iter().map(|field| field.id).collect()
 }
 
 /// Fragments one pass of a delete or update changed.
@@ -236,8 +256,12 @@ impl StagedChanges {
 
     /// Stage the fragments that a planned delete or update changed.
     ///
-    /// In the committed fragments touched, asserts that the fields the plan
-    /// guards have not changed. Pins the base version instead for a guarded
+    /// Asserts that every field the plan names in WHERE or SET still exists, so
+    /// a concurrent drop of one conflicts. This holds even if the step only
+    /// changes rows that this transaction added.
+    ///
+    /// In the committed fragments touched, also asserts that the fields the
+    /// plan guards have not changed. Pins the base version instead for a guarded
     /// field that an assertion cannot name, or a predicate column outside the
     /// schema whose values may change. With no changes, nothing is staged. On
     /// error, `self` is left unchanged.
@@ -246,7 +270,25 @@ impl StagedChanges {
         plan: RowChangePlan,
         changes: Vec<RowChanges>,
     ) -> Result<()> {
-        let decisions = self.step_decisions(plan.named_fields, plan.copied_field_ids);
+        // A promoted blob column has children that only the built manifest
+        // holds, so a name that reaches one stands for the column.
+        let schema = self.working.schema();
+        let named_fields: Vec<_> = plan
+            .named_fields
+            .into_iter()
+            .map(|(role, name, path)| {
+                let id = path
+                    .into_iter()
+                    .rev()
+                    .find(|&id| id < 0 || schema.field_by_id(id).is_some());
+                (role, name, id)
+            })
+            .collect();
+        let stored_field_ids: Vec<i32> = named_fields
+            .iter()
+            .filter_map(|(_, _, id)| id.filter(|&id| id >= 0))
+            .collect();
+        let decisions = self.step_decisions(named_fields, plan.copied_field_ids);
 
         let mut step = self.step(plan.label);
         let mut selections = Vec::new();
@@ -257,6 +299,9 @@ impl StagedChanges {
         step.assert_cells_unchanged(plan.guarded_field_ids, selections)?;
         for change in changes {
             change.stage(&mut step)?;
+        }
+        if !step.actions.is_empty() {
+            step.assert_fields_exist(stored_field_ids)?;
         }
         step.commit()?;
         self.decisions.push(decisions);
@@ -330,7 +375,8 @@ mod tests {
     #[case::exact("id", Some(0), &[0], false)]
     #[case::other_case("TOTAL", Some(4), &[4], false)]
     // A container column cannot be asserted, so its guard pins instead.
-    #[case::nested_path("s.x", Some(1), &[1], true)]
+    #[case::nested_path("s.x", Some(2), &[1], true)]
+    #[case::below_the_schema("Total.key", Some(4), &[4], false)]
     #[case::row_id("_RowId", Some(-3), &[], false)]
     #[case::row_address("_RowAddr", None, &[], false)]
     #[case::created_at("_row_created_at_version", Some(-4), &[], false)]
@@ -398,7 +444,10 @@ mod tests {
                     Action::SetDeletionFile(_),
                     Action::AddFragment(_),
                     Action::AddDataFile(_),
+                    Action::AssertCellsUnchanged(existence),
                 ] if guard.fields() == [FieldRef::Committed(0), FieldRef::Committed(4)]
+                    && existence.fields() == [FieldRef::Committed(assigned_id)]
+                    && existence.rows().is_empty()
             ),
             "{actions:?}"
         );
@@ -415,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn test_changes_to_a_staged_fragment_need_no_guard() {
+    fn test_changes_to_a_staged_fragment_assert_only_that_the_columns_exist() {
         let mut changes = staged();
         let schema = changes.working_manifest().schema().clone();
         changes
@@ -433,7 +482,11 @@ mod tests {
 
         let actions = &changes.steps()[1].actions;
         assert!(
-            matches!(actions.as_slice(), [Action::RemoveFragment(_)]),
+            matches!(
+                actions.as_slice(),
+                [Action::RemoveFragment(_), Action::AssertCellsUnchanged(existence)]
+                    if existence.fields() == [FieldRef::Committed(0)] && existence.rows().is_empty()
+            ),
             "{actions:?}"
         );
         assert!(!changes.requires_original_version());

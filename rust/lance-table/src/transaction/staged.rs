@@ -428,6 +428,35 @@ impl<'a> StagedStep<'a> {
         Ok(self)
     }
 
+    /// Stage an assertion that `field_ids` are still in the schema, whatever
+    /// else changed about them.
+    ///
+    /// Skips a field that a cell assertion in this step already names, which
+    /// asserts more, and a field this transaction added, which no other writer
+    /// can drop.
+    fn assert_fields_exist(&mut self, field_ids: impl IntoIterator<Item = i32>) -> Result<()> {
+        let mut seen: HashSet<FieldRef> = self
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::AssertCellsUnchanged(assertion) => Some(assertion.fields()),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let fields: Vec<FieldRef> = field_ids
+            .into_iter()
+            .map(|id| self.changes.working.field_ref_for_id(id))
+            .filter(|field| field.local().is_none() && seen.insert(*field))
+            .collect();
+        if !fields.is_empty() {
+            let assertion = AssertCellsUnchanged::try_new(fields, Vec::new())?;
+            self.actions.push(Action::AssertCellsUnchanged(assertion));
+        }
+        Ok(())
+    }
+
     /// Append a raw [`Action`] to this step.
     ///
     /// Advances the local fragment token allocator if `action` is an [`Action::AddFragment`]

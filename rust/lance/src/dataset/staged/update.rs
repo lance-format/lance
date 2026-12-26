@@ -3,7 +3,7 @@
 
 //! Update execution and Transaction V2 lowering for [`StagedTransaction`].
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use datafusion::prelude::Expr;
@@ -61,12 +61,15 @@ impl<'a> StagedUpdateBuilder<'a> {
         let deletion_options = self.tx.deletion_write_options();
         let target = Arc::clone(self.builder.dataset());
         let (assigned_paths, read_columns) = self.builder.assigned_and_read_columns()?;
+        let predicate_columns: BTreeSet<String> = self
+            .builder
+            .condition()
+            .into_iter()
+            .flat_map(super::field_paths_read)
+            .collect();
         let plan = RowChangePlan::update(
             target.schema(),
-            self.builder
-                .condition()
-                .into_iter()
-                .flat_map(super::predicate_columns),
+            predicate_columns.iter().map(String::as_str),
             assigned_paths.iter().map(String::as_str),
             read_columns.iter().map(String::as_str),
         )?;

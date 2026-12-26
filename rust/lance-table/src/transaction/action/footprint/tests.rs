@@ -415,6 +415,12 @@ fn assert_unchanged_in(field: i32, fragment: u32) -> Operation {
     )])
 }
 
+fn assert_exists(field: i32) -> Operation {
+    set(vec![Action::AssertCellsUnchanged(
+        AssertCellsUnchanged::try_new(vec![FieldRef::Committed(field)], vec![]).unwrap(),
+    )])
+}
+
 fn reset() -> Operation {
     set(vec![Action::ResetTable(ResetTable)])
 }
@@ -801,6 +807,17 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::two_columns_swapped(set_from(A, C), set_from(C, A), Conflicts, Conflicts)]
 #[case::cells_and_a_removal(assert_unchanged_in(C, 0), remove(0), Conflicts, Lands)]
 #[case::cells_and_a_drop(assert_unchanged_in(C, 0), drop_c(), Conflicts, Lands)]
+// With no rows, only the field's existence is asserted.
+#[case::existence_and_a_drop(assert_exists(C), drop_c(), Conflicts, Lands)]
+#[case::existence_and_a_struct_drop(assert_exists(S), drop_s(), Conflicts, Lands)]
+#[case::existence_and_a_rename(
+    assert_exists(C),
+    alter_c(|alter| alter.with_name("renamed")),
+    Lands,
+    Lands
+)]
+#[case::existence_and_a_rewrite(assert_exists(C), replace_c(0), Lands, Lands)]
+#[case::existence_and_a_child_added(assert_exists(S), add_child_under_s(), Lands, Lands)]
 #[case::cells_and_a_rename(
     assert_unchanged_in(C, 0),
     alter_c(|alter| alter.with_name("d")),

@@ -5,6 +5,8 @@ use super::*;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, Int32Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use datafusion::functions::core::expr_ext::FieldAccessor;
+use datafusion::prelude::{col, ident};
 use futures::TryStreamExt;
 use lance_core::{ROW_CREATED_AT_VERSION, ROW_ID, ROW_LAST_UPDATED_AT_VERSION};
 use lance_table_runtime::rowids::{
@@ -1329,5 +1331,110 @@ async fn test_disjoint_v1_update_commutes_over_v1_delete_undelete_and_v2_append(
             (2, (Some("two".into()), Some(2))),
             (3, (Some("three".into()), Some(3))),
         ])
+    );
+}
+
+/// A row of `id, s: { x, t: { y, z } }` for each id, every value equal to the id.
+fn nested_batch(ids: &[i32]) -> RecordBatch {
+    use arrow_array::StructArray;
+
+    let int = |name: &str| Arc::new(ArrowField::new(name, DataType::Int32, true));
+    let values = || Arc::new(Int32Array::from(ids.to_vec())) as ArrayRef;
+    let t = StructArray::from(vec![(int("y"), values()), (int("z"), values())]);
+    let t_field = Arc::new(ArrowField::new("t", t.data_type().clone(), true));
+    let s = StructArray::from(vec![
+        (int("x"), values()),
+        (t_field, Arc::new(t) as ArrayRef),
+    ]);
+    RecordBatch::try_from_iter([("id", values()), ("s", Arc::new(s) as ArrayRef)]).unwrap()
+}
+
+enum Change {
+    /// UPDATE t SET .1 = .2 WHERE .0
+    Update(&'static str, &'static str, &'static str),
+    /// Append row 3, then delete it by this predicate.
+    DeleteOwnRow(&'static str),
+}
+
+#[rstest]
+#[case::column(col("id"), &["id"])]
+#[case::qualified(col("s.x"), &["s.x"])]
+#[case::nested(col("s").field("x"), &["s.x"])]
+#[case::dotted_name(ident("a.b"), &["`a.b`"])]
+#[case::several(col("s").field("x").gt(col("id")), &["id", "s.x"])]
+fn test_field_paths_read(#[case] expr: Expr, #[case] expected: &[&str]) {
+    let paths: Vec<_> = field_paths_read(&expr).into_iter().collect();
+    assert_eq!(paths, expected);
+}
+
+/// A pending change that names a field conflicts with a drop of that field,
+/// even if the only rows it touches are its own.
+#[rstest]
+#[case::set_target_in_a_dropped_struct(Change::Update("id = 1", "s.x", "5"), "s", true)]
+#[case::set_reads_a_dropped_field(Change::Update("id = 1", "id", "s.x"), "s.x", true)]
+#[case::set_reads_a_deeper_field(Change::Update("id = 1", "id", "s.t.y"), "s.t.y", true)]
+#[case::where_reads_a_dropped_field(Change::Update("s.t.y = 1", "id", "5"), "s.t.y", true)]
+#[case::own_row(Change::DeleteOwnRow("id = 3"), "id", true)]
+#[case::own_row_by_a_nested_field(Change::DeleteOwnRow("s.t.y = 3"), "s.t.y", true)]
+#[case::own_row_and_an_unread_field(Change::DeleteOwnRow("s.t.y = 3"), "s.t.z", false)]
+#[tokio::test]
+async fn test_staged_change_over_a_drop_of_a_field(
+    #[case] change: Change,
+    #[case] dropped: &str,
+    #[case] conflicts: bool,
+) {
+    let mut dataset = InsertBuilder::new("memory://")
+        .execute(vec![nested_batch(&[1, 2])])
+        .await
+        .unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
+    let changed = match change {
+        Change::Update(filter, column, value) => {
+            let update = tx.update().unwrap().update_where(filter).unwrap();
+            update.set(column, value).unwrap().execute().await.unwrap()
+        }
+        Change::DeleteOwnRow(filter) => {
+            tx.append(vec![nested_batch(&[3])]).await.unwrap();
+            tx.delete(filter).await.unwrap()
+        }
+    };
+    assert_eq!(changed, 1);
+    dataset.drop_columns(&[dropped]).await.unwrap();
+
+    let result = tx.commit_with().with_max_retries(0).execute().await;
+    if conflicts {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "{error:?}"
+        );
+    } else {
+        assert_eq!(result.unwrap().count_rows(None).await.unwrap(), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_staged_drops_cannot_together_drop_every_column() {
+    let dataset = InsertBuilder::new("memory://")
+        .execute(vec![kv_batch(&[(1, Some("a"), Some(10))])])
+        .await
+        .unwrap();
+    let mut first = dataset.begin_experimental_transaction().await.unwrap();
+    let mut second = dataset.begin_experimental_transaction().await.unwrap();
+    let stage = |tx: &mut StagedTransaction, columns: &[&str]| {
+        tx.state.changes.stage_drop_columns(columns).unwrap();
+    };
+    stage(&mut first, &["id", "val"]);
+    stage(&mut second, &["extra"]);
+
+    let latest = first.commit().await.unwrap();
+    let error = second.commit().await.unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error:?}"
+    );
+    assert_eq!(
+        latest.latest_version_id().await.unwrap(),
+        latest.version_id()
     );
 }

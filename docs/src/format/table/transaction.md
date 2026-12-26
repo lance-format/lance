@@ -848,6 +848,17 @@ disjoint columns, so without assertions both commit and the columns end up
 swapped, which neither serial order produces (either leaves them equal); each
 declaring the column it read makes the second commit conflict.
 
+An `AssertCellsUnchanged` with no rows asserts only that its fields are still in
+the schema. A writer declares this for a column that it names but has no
+committed cells to guard, such as a struct that an update assigns into, or the
+column a delete filters on when it removes only rows the same operation added.
+A concurrent drop of the field then conflicts, even if a new field reuses its
+id, but a rename does not.
+
+An operation that drops fields must leave at least one in the schema. Two
+operations that each drop some of a table's columns can together drop them all,
+so this is checked when the operation is applied, and the later one conflicts.
+
 ### Compatibility
 
 A `CompositeOperation` produces an ordinary manifest, so a reader that scans a

@@ -424,6 +424,9 @@ mod tests {
         let mut keep_field = added_field("keep");
         keep_field.id = 1;
         manifest.schema.fields.push(keep_field);
+        let mut unbacked_field = added_field("unbacked");
+        unbacked_field.id = 2;
+        manifest.schema.fields.push(unbacked_field);
 
         let mut v2_frag = manifest.fragments[0].clone();
         v2_frag.id = 0;

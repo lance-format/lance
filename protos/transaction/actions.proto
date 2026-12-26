@@ -849,14 +849,22 @@ message AssertUniqueKeys {
  * added. A change to the deletion
  * vector does not count. Implementations may over-reject (e.g. at fragment
  * granularity) but must never under-reject.
+ *
+ * With no `rows`, there are no cells to compare, and the assertion is only that
+ * each field is still in the schema. A field that was dropped fails it, even if
+ * a new field reuses the id. A rename or any other change to the field does not.
  */
 message AssertCellsUnchanged {
   /*
    * The fields read. Committed schema field ids only: a field minted in the
-   * same operation has no prior value.
+   * same operation has no prior value. With `rows`, each must be a top-level
+   * column with no children, or a packed struct. Without, any field is allowed.
    */
   repeated FieldRef fields = 1;
-  // The rows read, one entry per fragment.
+  /*
+   * The rows read, one entry per fragment. Empty to assert only that the fields
+   * exist.
+   */
   repeated RowSelection rows = 2;
 }
 
