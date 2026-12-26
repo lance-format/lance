@@ -1697,7 +1697,7 @@ where
     }
 
     let index_store = Arc::new(if index_store_opt_scope {
-        inverted::uncached_fts_store(dataset, index).await?
+        inverted::uncached_fts_store(dataset, index, shared).await?
     } else {
         open_index_store(dataset, index, shared).await?
     });
@@ -2403,7 +2403,7 @@ pub async fn open_inverted_index_partitions(
     }
 
     let index_store = Arc::new(if uncached_store {
-        inverted::uncached_fts_store(dataset, &index).await?
+        inverted::uncached_fts_store(dataset, &index, None).await?
     } else {
         open_index_store(dataset, &index, None).await?
     });
