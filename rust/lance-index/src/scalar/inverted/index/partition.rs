@@ -2166,7 +2166,7 @@ impl InvertedPartition {
             };
             let remapped_token_batch_bytes = self
                 .tokens
-                .estimated_remapped_batch_bytes(self.token_set_format, old_data_filter.is_some());
+                .estimated_remapped_batch_bytes(self.token_set_format);
             let token_phase_peak = docs_resident_bytes
                 .saturating_add(tokens_resident_bytes)
                 .saturating_add(remapped_token_batch_bytes)

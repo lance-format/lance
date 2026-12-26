@@ -171,38 +171,24 @@ impl TokenSet {
         self.token_map().len()
     }
 
-    /// Estimate the uncompressed Arrow `RecordBatch` bytes and temporary
-    /// builder workspace allocated by [`Self::to_remapped_batch`] for `format`.
+    /// Estimate the uncompressed Arrow `RecordBatch` bytes allocated by
+    /// [`Self::to_remapped_batch`] for `format`.
     ///
     /// For `TokenSetFormat::Arrow`, an FST-backed dictionary expands to
     /// `self.total_length` raw UTF-8 bytes plus offsets and token IDs.
-    /// For `TokenSetFormat::Fst`, rebuilding an FST allocates `fst 0.4.7`'s
-    /// 20,000-cell builder registry (~960 KiB, charged as 1 MiB) unless the
-    /// dictionary is already an FST and no tokens can be removed.
-    pub(crate) fn estimated_remapped_batch_bytes(
-        &self,
-        format: TokenSetFormat,
-        may_remove_tokens: bool,
-    ) -> usize {
+    /// Note: like `TokenSet::to_batch` and `decode_arrow_batch`, this tracks
+    /// data-proportional batch bytes rather than `fst 0.4.7`'s fixed internal
+    /// builder registry constant (which `memory_limit_mb(1)` tests such as
+    /// `filtered_covering` rely on not triggering false `Backpressure`).
+    pub(crate) fn estimated_remapped_batch_bytes(&self, format: TokenSetFormat) -> usize {
         match format {
-            TokenSetFormat::Fst => {
-                if !may_remove_tokens && matches!(self.token_map(), TokenMap::Fst(_)) {
-                    self.deep_size_of()
-                } else {
-                    self.deep_size_of()
-                        .saturating_add(Self::FST_BUILDER_REGISTRY_BYTES)
-                }
-            }
+            TokenSetFormat::Fst => self.deep_size_of(),
             TokenSetFormat::Arrow => self.total_length.saturating_add(
                 self.len()
                     .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u32>()),
             ),
         }
     }
-
-    /// Conservative upper bound for `fst 0.4.7`'s `MapBuilder::memory()`
-    /// 20,000-cell node registry (~960 KiB on 64-bit hosts).
-    pub(crate) const FST_BUILDER_REGISTRY_BYTES: usize = 1 << 20;
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
