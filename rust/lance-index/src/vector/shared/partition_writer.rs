@@ -21,8 +21,9 @@ use lance_file::writer::FileWriter;
 
 use crate::vector::PQ_CODE_COLUMN;
 use crate::vector::bq::storage::{
-    RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN, RABIT_EX_CODE_COLUMN, load_blocked_ex_codes,
-    pack_codes, unpack_codes, validate_rq_rotated_dim,
+    RABIT_BLOCKED_EX_CODE_COLUMN, RABIT_CODE_COLUMN, RABIT_EX_CODE_COLUMN,
+    has_rabit_ex_code_columns, load_blocked_ex_codes, pack_codes, unpack_codes,
+    validate_rq_rotated_dim,
 };
 use crate::vector::bq::transform::{
     ERROR_FACTORS_COLUMN, EX_ADD_FACTORS_COLUMN, EX_SCALE_FACTORS_COLUMN,
@@ -345,7 +346,10 @@ pub fn normalize_rq_batch_to_schema(
         )));
     }
 
-    let batch = if num_bits > 1 {
+    let is_legacy_expanded = num_bits > 1
+        && rotated_dim.is_multiple_of(num_bits as usize)
+        && !has_rabit_ex_code_columns(target_schema);
+    let batch = if num_bits > 1 && !is_legacy_expanded {
         let (normalized, _) = load_blocked_ex_codes(batch, rotated_dim, num_bits)?;
         if normalized.column_by_name(EX_ADD_FACTORS_COLUMN).is_none() {
             return Err(Error::invalid_input(format!(
@@ -360,6 +364,8 @@ pub fn normalize_rq_batch_to_schema(
             )));
         }
         normalized
+    } else if is_legacy_expanded {
+        batch
     } else if target_schema
         .column_with_name(ERROR_FACTORS_COLUMN)
         .is_some()

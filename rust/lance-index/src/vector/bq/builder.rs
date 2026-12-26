@@ -1362,7 +1362,7 @@ impl RabitQuantizer {
     }
 
     pub fn dim(&self) -> usize {
-        self.code_dim()
+        self.metadata.vector_dim()
     }
 
     // compute the dot product of v_q * v_r
@@ -1382,7 +1382,7 @@ impl RabitQuantizer {
             )));
         }
 
-        let sqrt_dim = (dim as f32).sqrt();
+        let sqrt_dim = (self.code_dim() as f32).sqrt();
         let values = residual_vectors
             .values()
             .as_any()
@@ -1432,6 +1432,13 @@ impl RabitQuantizer {
         // because the sign of P^{-1} * v_r is the same as P^{-1} * v_r / ||v_r||
         let n = residual_vectors.len();
         let dim = self.dim();
+        if residual_vectors.value_length() as usize != dim {
+            return Err(Error::invalid_input(format!(
+                "Vector dimension mismatch: {} != {}",
+                residual_vectors.value_length(),
+                dim
+            )));
+        }
         debug_assert_eq!(residual_vectors.values().len(), n * dim);
         let values = residual_vectors
             .values()
@@ -1482,6 +1489,7 @@ impl RabitQuantizer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn quantize_split(
         &self,
         vectors: &FixedSizeListArray,
@@ -1497,6 +1505,7 @@ impl RabitQuantizer {
         }
     }
 
+    #[cfg(test)]
     fn transform_split<T: ArrowFloatType>(
         &self,
         residual_vectors: &FixedSizeListArray,
@@ -1723,6 +1732,15 @@ impl Quantization for RabitQuantizer {
         _: lance_linalg::distance::DistanceType,
     ) -> Result<Quantizer> {
         validate_rq_num_bits(metadata.num_bits)?;
+        let rotated_dim = metadata.rotated_dim();
+        if metadata.is_legacy_expanded_multi_bit()
+            && !rotated_dim.is_multiple_of(metadata.num_bits as usize)
+        {
+            return Err(Error::invalid_input(format!(
+                "RabitQ legacy residual-query metadata rotated_dim={} is not divisible by num_bits={}",
+                rotated_dim, metadata.num_bits
+            )));
+        }
         Ok(Quantizer::Rabit(Self {
             metadata: metadata.clone(),
         }))
@@ -1736,13 +1754,14 @@ impl Quantization for RabitQuantizer {
         let mut fields = vec![ADD_FACTORS_FIELD.clone(), SCALE_FACTORS_FIELD.clone()];
         if self.metadata.query_estimator == RabitQueryEstimator::RawQuery {
             fields.push(ERROR_FACTORS_FIELD.clone());
-        }
-        if let Some(ex_code_field) = rabit_ex_code_field(self.code_dim(), self.metadata.num_bits)
-            .expect("RabitQ num_bits should be validated")
-        {
-            fields.push(ex_code_field);
-            fields.push(EX_ADD_FACTORS_FIELD.clone());
-            fields.push(EX_SCALE_FACTORS_FIELD.clone());
+            if let Some(ex_code_field) =
+                rabit_ex_code_field(self.code_dim(), self.metadata.num_bits)
+                    .expect("RabitQ num_bits should be validated")
+            {
+                fields.push(ex_code_field);
+                fields.push(EX_ADD_FACTORS_FIELD.clone());
+                fields.push(EX_SCALE_FACTORS_FIELD.clone());
+            }
         }
         fields
     }

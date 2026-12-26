@@ -1283,11 +1283,11 @@ fn rq_output_schema(
     ];
     if rq_meta.query_estimator == RabitQueryEstimator::RawQuery {
         fields.push(ERROR_FACTORS_FIELD.clone());
-    }
-    if let Some(ex_code_field) = rabit_ex_code_field(rq_meta.rotated_dim(), rq_meta.num_bits)? {
-        fields.push(ex_code_field);
-        fields.push(EX_ADD_FACTORS_FIELD.clone());
-        fields.push(EX_SCALE_FACTORS_FIELD.clone());
+        if let Some(ex_code_field) = rabit_ex_code_field(rq_meta.rotated_dim(), rq_meta.num_bits)? {
+            fields.push(ex_code_field);
+            fields.push(EX_ADD_FACTORS_FIELD.clone());
+            fields.push(EX_SCALE_FACTORS_FIELD.clone());
+        }
     }
     Ok(ArrowSchema::new(fields))
 }
@@ -2375,7 +2375,8 @@ async fn merge_partial_vector_auxiliary_files_with_config(
                 validate_rq_num_bits(rq_meta_parsed.num_bits)?;
                 shard_unpack_rq_codes = rq_meta_parsed.packed;
 
-                let d0 = rq_meta_parsed.rotated_dim();
+                // Compared with the centroids, whose width is the vector's.
+                let d0 = rq_meta_parsed.vector_dim();
                 if d0 == 0 {
                     return Err(Error::index(
                         "Invalid RQ metadata: rotated dimension is zero".to_string(),
