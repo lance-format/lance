@@ -6374,3 +6374,47 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
 
     Ok(())
 }
+
+#[test]
+fn test_remap_max_concurrency_bounds_constrained_cgroups() {
+    use super::remap::remap_max_concurrency;
+    // Non-copyable (same-store) remaps always remain sequential.
+    assert_eq!(
+        remap_max_concurrency(false, false, None, 512 << 20, 16, 32),
+        1
+    );
+    assert_eq!(
+        remap_max_concurrency(false, true, Some(512 << 20), 128 << 20, 16, 32),
+        1
+    );
+
+    // Constrained cgroup tiers scale bounded concurrency with budget / 32 MiB
+    // up to 4 and degrade to 1 below 64 MiB.
+    assert_eq!(
+        remap_max_concurrency(true, true, Some(512 << 20), 128 << 20, 14, 32),
+        4
+    );
+    assert_eq!(
+        remap_max_concurrency(true, true, Some(256 << 20), 64 << 20, 14, 32),
+        2
+    );
+    assert_eq!(
+        remap_max_concurrency(true, true, Some(128 << 20), 32 << 20, 14, 32),
+        1
+    );
+    assert_eq!(
+        remap_max_concurrency(true, true, Some(512 << 20), 1 << 20, 14, 32),
+        1
+    );
+    // An explicit memory_limit_mb exceeding the cgroup limit still caps
+    // concurrency by cgroup_limit / 4.
+    assert_eq!(
+        remap_max_concurrency(true, true, Some(256 << 20), 512 << 20, 14, 32),
+        2
+    );
+    // Unconstrained cgroups preserve full partition/CPU concurrency.
+    assert_eq!(
+        remap_max_concurrency(true, false, None, 1024 << 20, 20, 32),
+        20
+    );
+}

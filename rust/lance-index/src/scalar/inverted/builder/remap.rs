@@ -8,6 +8,37 @@ use super::*;
 // partitions without over-reserving 256 MiB of read-window permits per partition.
 pub(super) const REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
 
+pub(super) fn remap_max_concurrency(
+    can_copy: bool,
+    sequential_writes: bool,
+    constrained_cgroup_limit: Option<u64>,
+    budget_after_tokens: usize,
+    partition_count: usize,
+    compute_cpus: usize,
+) -> usize {
+    if !can_copy {
+        return 1;
+    }
+    let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
+    let base_cap = compute_cpus.min(partition_count).min(max_by_budget).max(1);
+    if sequential_writes {
+        // Under constrained Linux cgroups (< 2 GiB), `budget_semaphore` still
+        // enforces the aggregate `raw_budget_bytes` ceiling across concurrent
+        // partitions. Allow bounded concurrency (~1 partition per 32 MiB of
+        // budget, capped at 4) so multi-partition cloud remaps overlap RTTs
+        // without exceeding tight cgroup limits, while degrading to 1 below
+        // 64 MiB (e.g. 128 MiB cgroups or tiny explicit budgets).
+        let effective_budget = constrained_cgroup_limit.map_or(budget_after_tokens, |limit| {
+            let cgroup_share = usize::try_from(limit / 4).unwrap_or(usize::MAX);
+            budget_after_tokens.min(cgroup_share)
+        });
+        let constrained_cap = (effective_budget / (32 << 20)).clamp(1, 4);
+        base_cap.min(constrained_cap)
+    } else {
+        base_cap
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct StreamRemapKnobInputs {
     pub(super) can_stream: bool,
@@ -397,15 +428,14 @@ impl InvertedIndexBuilder {
             .sum::<usize>()
             .saturating_add(existing_partition_overhead_bytes);
         let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_open_bytes);
-        let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
-        let max_concurrency = if policy.write_options.sequential_writes || !can_copy {
-            1
-        } else {
-            get_num_compute_intensive_cpus()
-                .min(self.partitions.len())
-                .min(max_by_budget)
-                .max(1)
-        };
+        let max_concurrency = remap_max_concurrency(
+            can_copy,
+            policy.write_options.sequential_writes,
+            policy.constrained_cgroup_limit,
+            budget_after_tokens,
+            self.partitions.len(),
+            get_num_compute_intensive_cpus(),
+        );
         let (write_store, applied_write_buffer_bytes) = {
             let explicit_write_buffer = self.params.memory_limit_mb.map(|mb| {
                 let limit = (mb << 20).max(1 << 20);
