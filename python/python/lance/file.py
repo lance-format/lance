@@ -559,6 +559,9 @@ class LanceFileWriter:
     optimized for storing multi-modal tabular data.  If you are working with
     Lance datasets then you should use the LanceDataset class instead.
 
+    Used as a context manager, it closes the file at the end of the block.  If
+    the block raises, it aborts the write instead and creates no file.
+
     Attributes
     ----------
     size_bytes: Optional[int]
@@ -615,7 +618,7 @@ class LanceFileWriter:
             wide variable-width values.
         """
         if _inner_writer is not None:
-            self._writer = _inner_writer
+            self._writer: Optional[_LanceFileWriter] = _inner_writer
         else:
             if isinstance(path, Path):
                 path = str(path)
@@ -651,10 +654,10 @@ class LanceFileWriter:
                 # a writer that has none yet, or the file cannot be created.
                 batches = [pa.RecordBatch.from_pylist([], schema=batch.schema)]
             for record_batch in batches:
-                self._writer.write_batch(_rebase_nested_structs(record_batch))
+                self._native_writer().write_batch(_rebase_nested_structs(record_batch))
                 self._schema_known = True
         else:
-            self._writer.write_batch(_rebase_nested_structs(batch))
+            self._native_writer().write_batch(_rebase_nested_structs(batch))
             self._schema_known = True
 
     def close(self) -> Optional[int]:
@@ -670,7 +673,11 @@ class LanceFileWriter:
         if self.closed:
             return
         self.closed = True
-        summary = self._writer.finish()
+        try:
+            summary = self._native_writer().finish()
+        except BaseException:
+            self._abort()
+            raise
         self.size_bytes = summary.size_bytes
         return summary.num_rows
 
@@ -686,7 +693,7 @@ class LanceFileWriter:
         value: str
             The value to add.
         """
-        self._writer.add_schema_metadata(key, value)
+        self._native_writer().add_schema_metadata(key, value)
 
     def add_global_buffer(self, data: bytes) -> int:
         """
@@ -704,13 +711,26 @@ class LanceFileWriter:
             The index of the global buffer. This will always start at 1
             and increment by 1 each time this method is called.
         """
-        return self._writer.add_global_buffer(data)
+        return self._native_writer().add_global_buffer(data)
 
     def __enter__(self) -> "LanceFileWriter":
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close()
+        if exc_type is None:
+            self.close()
+        elif not self.closed:
+            self._abort()
+
+    def _abort(self) -> None:
+        self.closed = True
+        # Dropping the native writer aborts the write.
+        self._writer = None
+
+    def _native_writer(self) -> _LanceFileWriter:
+        if self._writer is None:
+            raise ValueError("Cannot use a LanceFileWriter after its write was aborted")
+        return self._writer
 
 
 __all__ = [
