@@ -2199,6 +2199,7 @@ impl InvertedPartition {
                 let doc_upload = crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
                     dest_store,
                     &docs,
+                    None,
                     doc_row_bytes,
                     &[],
                     None,

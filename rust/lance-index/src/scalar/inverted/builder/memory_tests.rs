@@ -3811,3 +3811,123 @@ async fn test_strict_budget_rejects_cross_file_version_positional_expansion_on_r
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_strict_budget_rejects_same_version_constant_covering_expansion_on_remote_dest()
+-> Result<()> {
+    #[derive(Debug)]
+    struct ConstantWideBinaryCovering;
+
+    #[async_trait]
+    impl crate::scalar::lance_format::FtsDocumentColumns for ConstantWideBinaryCovering {
+        fn schema(&self, documents: &Schema) -> Arc<Schema> {
+            let mut fields = documents.fields.to_vec();
+            fields.push(Arc::new(Field::new("payload", DataType::Binary, false)));
+            let mut metadata = documents.metadata.clone();
+            metadata.insert("covering_field_ids".into(), "1".into());
+            Arc::new(Schema::new_with_metadata(fields, metadata))
+        }
+
+        async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch> {
+            let n = documents.num_rows();
+            let constant_val = vec![0xABu8; 192 * 1024];
+            let mut builder = arrow_array::builder::BinaryBuilder::with_capacity(n, n * 192 * 1024);
+            for _ in 0..n {
+                builder.append_value(&constant_val);
+            }
+            let mut arrays = documents.columns().to_vec();
+            arrays.push(Arc::new(builder.finish()));
+            Ok(RecordBatch::try_new(schema, arrays)?)
+        }
+    }
+
+    let mem_obj = Arc::new(Storage::memory());
+    let src_store = Arc::new(
+        LanceIndexStore::with_format_version(
+            mem_obj.clone(),
+            lance_io::storage::Path::from("same_ver_v22_const_covering_src"),
+            Arc::new(LanceCache::no_cache()),
+            lance_file::version::ConcreteFileVersion::V2_2,
+        )
+        .with_fts_document_columns(Arc::new(ConstantWideBinaryCovering)),
+    );
+
+    // Build with default (uncapped) writer buffer so 32 identical 192 KiB
+    // covering values compress into a single V2.2 constant page (~192 KiB).
+    let rows: Vec<(u64, String)> = (0..32u32)
+        .map(|d| {
+            (
+                u64::from(RowAddress::new_from_parts(0, d)),
+                format!("tok{d}"),
+            )
+        })
+        .collect();
+    let mut build = InvertedIndexBuilder::new(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .num_workers(1)
+            .format_version(InvertedListFormatVersion::V2),
+    );
+    build
+        .update(
+            batch_stream(make_text_batch(&rows)),
+            src_store.as_ref(),
+            None,
+        )
+        .await?;
+
+    // Remapping into a same-version V2.2 in-memory destination under a strict
+    // 4 MiB budget (tighter writer buffer) could flush 32 separate pages (6 MiB),
+    // so carried variable-width covering fields must use the unknown-width bound
+    // and fail closed with Backpressure before writing any destination file.
+    let mut mapping: HashMap<u64, Option<u64>> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (addr, _))| {
+            (
+                *addr,
+                Some(u64::from(RowAddress::new_from_parts(2, i as u32))),
+            )
+        })
+        .collect();
+    mapping.insert(rows[0].0, None);
+    let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    let dest_v22 = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj,
+        lance_io::storage::Path::from("same_ver_v22_const_covering_dest"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(false)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = remapper
+        .remap_with(
+            (&partial_map).into(),
+            src_store,
+            dest_v22.as_ref(),
+            &[1],
+        )
+        .await
+        .expect_err(
+            "same-version carried variable-width covering rewrite on memory dest must fail closed under strict 4 MiB budget",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(
+        dest_v22.list_files_with_sizes().await?.is_empty(),
+        "rejected carried covering remap must not write any destination files"
+    );
+
+    Ok(())
+}

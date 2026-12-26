@@ -1869,15 +1869,22 @@ impl InvertedIndexBuilder {
                     );
                     let d_up = if doc_format_may_expand {
                         index_file_write_upload_bound_bytes(write_store, None)
+                    } else if !covered.is_empty() {
+                        estimate_carried_covering_upload_bound(
+                            write_store,
+                            doc_reader.schema(),
+                            doc_rows as u64,
+                            doc_row_bytes,
+                            covered,
+                            d_sz,
+                        )
                     } else if let Some(sz) = d_sz {
                         index_file_write_upload_bound_bytes(write_store, Some(sz))
-                    } else if covered.is_empty() {
+                    } else {
                         index_file_write_upload_bound_bytes(
                             write_store,
                             Some((doc_rows as u64).saturating_mul(doc_row_bytes as u64)),
                         )
-                    } else {
-                        index_file_write_upload_bound_bytes(write_store, None)
                     };
                     (p_up, t_up, d_up)
                 } else {
@@ -2202,6 +2209,7 @@ impl InvertedIndexBuilder {
                                     let doc_upload_bound = estimate_doc_write_upload_bound(
                                         write_store,
                                         &docs,
+                                        Some(doc_reader.schema()),
                                         doc_row_bytes,
                                         covered,
                                         d_sz,
@@ -2522,6 +2530,7 @@ impl InvertedIndexBuilder {
                                 let d_up = estimate_doc_write_upload_bound(
                                     write_store,
                                     &docs,
+                                    Some(doc_reader.schema()),
                                     doc_row_bytes,
                                     covered,
                                     refined_doc_bytes.map(|b| b as u64),
@@ -2695,6 +2704,7 @@ impl InvertedIndexBuilder {
                     let doc_upload_bound = estimate_doc_write_upload_bound(
                         write_store,
                         &docs,
+                        Some(doc_reader.schema()),
                         doc_row_bytes,
                         covered,
                         doc_size_known,
@@ -4104,9 +4114,38 @@ impl InnerBuilder {
     }
 }
 
+fn estimate_carried_covering_upload_bound(
+    write_store: &dyn IndexStore,
+    doc_schema: &lance_core::datatypes::Schema,
+    surviving_docs: u64,
+    doc_row_bytes: usize,
+    covered: &[i32],
+    src_doc_file_bytes: Option<u64>,
+) -> usize {
+    let surviving_resident = surviving_docs.saturating_mul(doc_row_bytes as u64);
+    let base_bytes = src_doc_file_bytes.unwrap_or(0).max(surviving_resident);
+    let Some(carried) = super::covering_document_fields(doc_schema, covered) else {
+        return index_file_write_upload_bound_bytes(write_store, Some(base_bytes));
+    };
+    let fixed_extra_row_bytes: Option<usize> = carried.values().try_fold(0usize, |acc, field| {
+        acc.checked_add(fixed_data_type_width(&field.data_type())?)
+    });
+    match fixed_extra_row_bytes {
+        Some(extra_per_row) => {
+            let est_output = base_bytes.max(
+                surviving_resident
+                    .saturating_add(surviving_docs.saturating_mul(extra_per_row as u64)),
+            );
+            index_file_write_upload_bound_bytes(write_store, Some(est_output))
+        }
+        None => index_file_write_unknown_covering_upload_bound_bytes(write_store, base_bytes),
+    }
+}
+
 pub(super) fn estimate_doc_write_upload_bound(
     write_store: &dyn IndexStore,
     docs: &DocSet,
+    doc_schema: Option<&lance_core::datatypes::Schema>,
     doc_row_bytes: usize,
     covered: &[i32],
     src_doc_file_bytes: Option<u64>,
@@ -4138,12 +4177,23 @@ pub(super) fn estimate_doc_write_upload_bound(
             }
             None => index_file_write_unknown_covering_upload_bound_bytes(write_store, base_bytes),
         }
+    } else if !covered.is_empty() {
+        match doc_schema {
+            Some(schema) => estimate_carried_covering_upload_bound(
+                write_store,
+                schema,
+                surviving_docs,
+                doc_row_bytes,
+                covered,
+                src_doc_file_bytes,
+            ),
+            None => index_file_write_unknown_covering_upload_bound_bytes(
+                write_store,
+                src_doc_file_bytes.unwrap_or(0).max(surviving_resident),
+            ),
+        }
     } else {
-        let doc_output_size = if !covered.is_empty() {
-            src_doc_file_bytes.map(|s| s.max(surviving_resident))
-        } else {
-            Some(src_doc_file_bytes.unwrap_or(0).max(surviving_resident))
-        };
+        let doc_output_size = Some(src_doc_file_bytes.unwrap_or(0).max(surviving_resident));
         index_file_write_upload_bound_bytes(write_store, doc_output_size)
     }
 }

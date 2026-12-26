@@ -2284,6 +2284,10 @@ impl PartitionDocuments {
 
     /// Raw partition files are reusable only if maintenance needs neither
     /// address translation nor removal of any persisted document.
+    ///
+    /// Streams identities in bounded 65,536-row windows when the full identity
+    /// column is not already resident, stopping on the first excluded row so
+    /// strict-memory filtered rewrites never spike RSS before admission.
     pub(crate) async fn can_copy_unchanged(
         &self,
         filter: Option<&OldIndexDataFilter>,
@@ -2294,8 +2298,46 @@ impl PartitionDocuments {
         let Some(filter) = filter else {
             return Ok(true);
         };
-        let row_ids = self.row_ids_column().await?;
-        Ok(filter.filter_row_ids(&row_ids).true_count() == self.num_docs)
+        if self.num_docs == 0 {
+            return Ok(true);
+        }
+        if let Some(row_ids) = self.shared_addresses.load().upgrade() {
+            return Ok(filter.filter_row_ids(&row_ids).true_count() == self.num_docs);
+        }
+        const CAN_COPY_STREAM_BATCH_ROWS: u64 = 65_536;
+        let reader = self.reader().await?;
+        let mut stream = reader
+            .read_range_stream(
+                0..self.num_docs,
+                Some(&[self.identity_column]),
+                CAN_COPY_STREAM_BATCH_ROWS,
+                1,
+            )
+            .await?;
+        let mut seen = 0usize;
+        while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
+            let row_ids = required_u64_column(&batch, self.identity_column, &self.path)?;
+            if row_ids.null_count() != 0 {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!("{} contains null values", self.identity_column),
+                ));
+            }
+            if filter.filter_row_ids(row_ids).true_count() != row_ids.len() {
+                return Ok(false);
+            }
+            seen = seen.saturating_add(row_ids.len());
+        }
+        if seen != self.num_docs {
+            return Err(corrupt_docs(
+                &self.path,
+                format!(
+                    "{} has {seen} rows but the file footer reports {}",
+                    self.identity_column, self.num_docs
+                ),
+            ));
+        }
+        Ok(true)
     }
 
     pub(crate) fn coordinate_rank(&self) -> usize {

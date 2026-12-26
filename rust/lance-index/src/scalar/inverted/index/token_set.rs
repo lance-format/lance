@@ -871,13 +871,30 @@ fn fst_token_batch(
     total_length: usize,
 ) -> Result<RecordBatch> {
     let bytes = fst_map.into_fst().into_inner();
-    fst_bytes_token_batch(&bytes, next_id, total_length)
+    fst_owned_bytes_token_batch(bytes, next_id, total_length)
 }
 
 fn fst_bytes_token_batch(bytes: &[u8], next_id: u32, total_length: usize) -> Result<RecordBatch> {
-    let mut fst_builder = LargeBinaryBuilder::with_capacity(1, bytes.len());
-    fst_builder.append_value(bytes);
-    let fst_col = fst_builder.finish();
+    fst_owned_bytes_token_batch(bytes.to_vec(), next_id, total_length)
+}
+
+/// Transfer an owned FST byte vector directly into a single-row Arrow
+/// `LargeBinaryArray` without duplicating the serialized FST buffer.
+fn fst_owned_bytes_token_batch(
+    bytes: Vec<u8>,
+    next_id: u32,
+    total_length: usize,
+) -> Result<RecordBatch> {
+    let len = i64::try_from(bytes.len()).map_err(|_| {
+        Error::index(format!(
+            "FST byte length {} exceeds LargeBinary offset range",
+            bytes.len()
+        ))
+    })?;
+    let offsets =
+        arrow::buffer::OffsetBuffer::new(arrow::buffer::ScalarBuffer::from(vec![0_i64, len]));
+    let values = arrow::buffer::Buffer::from_vec(bytes);
+    let fst_col = arrow_array::LargeBinaryArray::try_new(offsets, values, None)?;
 
     let mut next_id_builder = UInt32Builder::with_capacity(1);
     next_id_builder.append_value(next_id);
