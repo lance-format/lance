@@ -166,6 +166,10 @@ def train_pq_codebook_on_accelerator(
     num_sub_vectors: int,
     batch_size: int = 1024 * 10 * 4,
     dtype: np.dtype = np.float32,
+    *,
+    num_bits: int = 8,
+    sample_rate: int = 256,
+    max_iters: int = 50,
 ) -> Tuple[np.ndarray, List[Any]]:
     """Use accelerator (GPU or MPS) to train pq codebook."""
 
@@ -179,13 +183,13 @@ def train_pq_codebook_on_accelerator(
 
     field_names = [f"__residual_subvec_{i + 1}" for i in range(num_sub_vectors)]
 
-    sample_size = 256 * 256
+    num_centroids = 2**num_bits
 
     ds_init = TorchDataset(
         dataset,
-        batch_size=256,
+        batch_size=num_centroids,
         columns=field_names,
-        samples=256,
+        samples=num_centroids,
         # Index builds are single-node, so train on a sample of the whole dataset
         # even when torch.distributed is initialized.
         auto_detect_rank=False,
@@ -197,7 +201,7 @@ def train_pq_codebook_on_accelerator(
         dataset,
         batch_size=20480,
         columns=field_names,
-        samples=sample_size,
+        samples=num_centroids * sample_rate,
         cache=True,
         auto_detect_rank=False,
     )
@@ -210,8 +214,8 @@ def train_pq_codebook_on_accelerator(
         else:
             init_centroids_slice = init_centroids[field_names[sub_vector]]
         kmeans_local = KMeans(
-            256,
-            max_iters=50,
+            num_centroids,
+            max_iters=max_iters,
             # For cosine the residuals are computed from normalized vectors, and
             # the index treats the PQ codebook as an L2 codebook over them.
             # Training it with cosine would normalize the codewords and drop
@@ -701,7 +705,21 @@ def one_pass_train_ivf_pq_on_accelerator(
     max_iters: int = 50,
     filter_nan: bool = True,
     ivf_centroids: Optional[Any] = None,
+    num_bits: int = 8,
 ):
+    # The same limits as in the index build, which comes after the training.
+    if num_bits not in (4, 8):
+        raise ValueError(f"num_bits must be 4 or 8, got {num_bits}")
+    if num_bits == 4 and num_sub_vectors % 2 != 0:
+        raise ValueError(
+            "num_sub_vectors must be divisible by 2 for num_bits=4, "
+            f"got {num_sub_vectors}"
+        )
+    if sample_rate < 1 or max_iters < 1:
+        raise ValueError(
+            "sample_rate and max_iters must be positive, "
+            f"got sample_rate={sample_rate} and max_iters={max_iters}"
+        )
     metric_type = _normalize_metric_type(metric_type)
     if ivf_centroids is not None:
         kmeans, pq_dtype = _kmeans_from_centroids(
@@ -728,10 +746,17 @@ def one_pass_train_ivf_pq_on_accelerator(
         batch_size,
         num_sub_vectors=num_sub_vectors,
         filter_nan=filter_nan,
-        sample_size=256 * 256,
+        sample_size=2**num_bits * sample_rate,
     )
     pq_codebook, kmeans_list = train_pq_codebook_on_accelerator(
-        dataset_residuals, metric_type, accelerator, num_sub_vectors, batch_size
+        dataset_residuals,
+        metric_type,
+        accelerator,
+        num_sub_vectors,
+        batch_size,
+        num_bits=num_bits,
+        sample_rate=sample_rate,
+        max_iters=max_iters,
     )
     pq_codebook = pq_codebook.astype(dtype=pq_dtype)
     return centroids, kmeans, pq_codebook, kmeans_list
@@ -749,6 +774,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     *,
     filter_nan: bool = True,
     allow_cuda_tf32: bool = True,
+    num_bits: int = 8,
 ):
     """Compute partitions for each row using GPU kmeans and spill to disk.
 
@@ -792,12 +818,13 @@ def one_pass_assign_ivf_pq_on_accelerator(
     num_sub_vectors = len(pq_kmeans_list)
     dim = ivf_kmeans.centroids.shape[1]
     subvector_size = dim // num_sub_vectors
+    code_size = num_sub_vectors * num_bits // 8
 
     output_schema = pa.schema(
         [
             pa.field("row_id", pa.uint64()),
             pa.field("__ivf_part_id", pa.uint32()),
-            pa.field("__pq_code", pa.list_(pa.uint8(), list_size=num_sub_vectors)),
+            pa.field("__pq_code", pa.list_(pa.uint8(), list_size=code_size)),
         ]
     )
 
@@ -857,9 +884,12 @@ def one_pass_assign_ivf_pq_on_accelerator(
                     dim=1,
                 )
                 pq_codes = pq_codes.to(torch.uint8)
+                if num_bits == 4:
+                    # Two codes share a byte, the first one in the low bits.
+                    pq_codes = pq_codes[:, 0::2] | (pq_codes[:, 1::2] << 4)
 
                 pq_values = pa.array(pq_codes.cpu().numpy().reshape(-1))
-                pq_codes = pa.FixedSizeListArray.from_arrays(pq_values, num_sub_vectors)
+                pq_codes = pa.FixedSizeListArray.from_arrays(pq_values, code_size)
                 part_batch = pa.RecordBatch.from_arrays(
                     [ids, partitions, pq_codes],
                     schema=output_schema,
