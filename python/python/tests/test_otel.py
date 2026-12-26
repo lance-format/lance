@@ -472,41 +472,75 @@ def test_native_snapshot_omits_heap_while_unobserved():
     assert result.returncode == 0, result.stderr
 
 
-_BOUNDED_HEAP_REFRESHES = """
+_SNAPSHOTS_PER_COLLECTION = """
 import lance.otel as otel
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 snapshots = 0
 heap_refreshes = 0
-real_snapshot = otel.snapshot_lance_metrics
+failures = 0
+name = "lance_object_store_request_duration_seconds"
 
 
-def counted_snapshot(refresh_heap=True):
-    global snapshots, heap_refreshes
+class Point:
+    attributes = {}
+    value = None
+
+    def __init__(self, count):
+        self.name = name
+        self.count = count
+        self.sum = float(count)
+        self.buckets = [("+Inf", count)]
+
+
+def growing_snapshot(refresh_heap=True):
+    # Requests keep finishing, so every snapshot differs from the one before.
+    global snapshots, heap_refreshes, failures
+    if failures:
+        failures -= 1
+        raise RuntimeError("snapshot failed")
     snapshots += 1
     heap_refreshes += int(refresh_heap)
-    return real_snapshot(refresh_heap=refresh_heap)
+    return [Point(snapshots)]
 
 
-otel.snapshot_lance_metrics = counted_snapshot
+def collect():
+    metrics = {}
+    for resource_metrics in reader.get_metrics_data().resource_metrics:
+        for scope_metrics in resource_metrics.scope_metrics:
+            for metric in scope_metrics.metrics:
+                (point,) = metric.data.data_points
+                metrics[metric.name] = point.value
+    return [metrics.get(f"{name}_{field}") for field in ("bucket", "count", "sum")]
+
+
+otel.snapshot_lance_metrics = growing_snapshot
+# The catalog has no fixed order. Put this histogram first.
+catalog = otel.lance_metrics_catalog
+otel.lance_metrics_catalog = lambda: sorted(catalog(), key=lambda d: d.name != name)
 reader = InMemoryMetricReader()
-assert otel.instrument_lance_metrics(MeterProvider(metric_readers=[reader]))
-reader.get_metrics_data()
-assert heap_refreshes == 2, (heap_refreshes, snapshots)
-assert snapshots > heap_refreshes, (heap_refreshes, snapshots)
-reader.get_metrics_data()
-assert heap_refreshes == 4, (heap_refreshes, snapshots)
+other_reader = InMemoryMetricReader()
+provider = MeterProvider(metric_readers=[reader, other_reader])
+assert otel.instrument_lance_metrics(provider)
+first = collect()
+assert first == [1, 1, 1], first
+assert collect() == [2, 2, 2]
+other_reader.get_metrics_data()
+assert collect() == [4, 4, 4]
+failures = 1
+assert collect() == [None, 5, 5]
+assert collect() == [6, 6, 6]
+assert snapshots == heap_refreshes == 6, (snapshots, heap_refreshes)
 """
 
 
-def test_otel_collection_bounds_heap_refreshes():
+def test_otel_collection_reads_one_snapshot():
     pytest.importorskip("opentelemetry.sdk.metrics")
     result = subprocess.run(
-        [sys.executable, "-c", _BOUNDED_HEAP_REFRESHES],
+        [sys.executable, "-c", _SNAPSHOTS_PER_COLLECTION],
         capture_output=True,
         text=True,
-        env={**os.environ, "LANCE_MEMORY_OBSERVE": "1"},
     )
     assert result.returncode == 0, result.stderr
 
