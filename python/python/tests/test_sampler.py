@@ -658,6 +658,36 @@ def test_sharded_batch_sampler_with_row_id(tmp_path: Path, filter, columns):
     assert actual.sort_by("_rowid").equals(expected.sort_by("_rowid"))
 
 
+@pytest.mark.parametrize("version", ["2.0", "2.1", "2.2"])
+def test_sharded_batch_sampler_blob_columns(tmp_path: Path, version):
+    payloads = [b"x" * i for i in range(12)]
+    if version == "2.2":
+        table = pa.table({"id": range(12), "blob": lance.blob_array(payloads)})
+    else:
+        metadata = {"lance-encoding:blob": "true"}
+        schema = pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                pa.field("blob", pa.large_binary(), metadata=metadata),
+            ]
+        )
+        table = pa.table({"id": range(12), "blob": payloads}, schema=schema)
+    ds = lance.write_dataset(
+        table,
+        tmp_path / "data.lance",
+        max_rows_per_file=5,
+        data_storage_version=version,
+    )
+
+    batches = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank=rank, world_size=2)
+        batches.extend(sampler(ds, batch_size=2))
+    actual = pa.Table.from_batches(batches).sort_by("id")
+    # A plain scan also returns the descriptions of the blobs.
+    assert actual.to_pylist() == ds.to_table().to_pylist()
+
+
 @pytest.mark.parametrize("with_row_id", [False, True])
 @pytest.mark.parametrize("filter", [None, "id >= 0"])
 def test_sharded_batch_sampler_dict_columns(tmp_path: Path, filter, with_row_id):

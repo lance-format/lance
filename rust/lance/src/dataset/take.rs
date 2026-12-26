@@ -11,7 +11,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use arrow_array::{RecordBatch, UInt64Array};
-use arrow_schema::{DataType, Field as ArrowField};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::common::Column;
 use datafusion::error::DataFusionError;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -20,7 +20,7 @@ use futures::{Stream, StreamExt};
 use lance_arrow::RecordBatchExt;
 use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_core::ROW_ADDR;
-use lance_core::datatypes::Schema;
+use lance_core::datatypes::{BlobHandling, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_table_runtime::{
@@ -428,7 +428,16 @@ pub fn take_scan(
     projection: Arc<Schema>,
     batch_readahead: usize,
 ) -> DatasetRecordBatchStream {
-    let arrow_schema = Arc::new(projection.as_ref().into());
+    // `take` returns blob columns as descriptions, so the stream must declare them too.
+    let output_schema = Schema {
+        fields: projection
+            .fields
+            .iter()
+            .map(|field| BlobHandling::default().unload_if_needed(field.clone()))
+            .collect(),
+        metadata: projection.metadata.clone(),
+    };
+    let arrow_schema = Arc::new(ArrowSchema::from(&output_schema));
     if batch_readahead == 0 {
         let error = DataFusionError::from(Error::invalid_input(
             "batch_readahead must be greater than 0, got 0",
