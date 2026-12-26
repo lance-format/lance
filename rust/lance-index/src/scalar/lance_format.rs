@@ -130,7 +130,7 @@ fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64
         Compression::OutOfLineBitpacking(bp) if bp.uncompressed_bits_per_value > 0 => {
             Some(bp.uncompressed_bits_per_value)
         }
-        Compression::ByteStreamSplit(bss) => fixed_width_compression_bits(bss.values.as_deref()),
+        Compression::ByteStreamSplit(bss) if bss.bits_per_value > 0 => Some(bss.bits_per_value),
         Compression::Rle(rle) => fixed_width_compression_bits(rle.values.as_deref()),
         _ => None,
     }
@@ -154,10 +154,17 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
                     .num_rows
                     .max(constant.num_rep_values)
                     .max(constant.num_def_values);
-                let scalar_len = constant
-                    .inline_value
-                    .as_ref()
-                    .map_or(0u64, |v| v.len() as u64);
+                // Per `encode_constant_page`, out-of-line scalars (when
+                // `inline_value` is `None`) sit in buffer 0 (`[value]` or
+                // `[value, rep, def]`); all-null pages have 0 or 2 buffers.
+                let scalar_len = match constant.inline_value.as_ref() {
+                    Some(v) => v.len() as u64,
+                    None => match page.buffer_offsets_and_sizes.len() {
+                        0 | 2 => 0u64,
+                        1 | 3 => page.buffer_offsets_and_sizes[0].1,
+                        _ => return None,
+                    },
+                };
                 let expanded = items
                     .saturating_mul(scalar_len)
                     .saturating_add(items.saturating_mul(16));
@@ -188,17 +195,11 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
                     .as_ref()
                     .and_then(|e| e.compression.as_ref())
                 {
-                    None => Some(stored.saturating_add(overhead)),
-                    Some(Compression::Variable(var)) if var.values.is_none() => {
-                        Some(stored.saturating_add(overhead))
-                    }
+                    None | Some(Compression::Variable(_)) => Some(stored.saturating_add(overhead)),
                     Some(Compression::Fsst(fsst)) => {
                         let inner_plain = matches!(
                             fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
-                            Some(Compression::Variable(v)) if v.values.is_none()
-                        ) || matches!(
-                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
-                            Some(Compression::Flat(f)) if f.data.is_none()
+                            None | Some(Compression::Variable(_)) | Some(Compression::Flat(_))
                         );
                         inner_plain.then(|| stored.saturating_mul(8).saturating_add(overhead))
                     }
@@ -208,8 +209,8 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
             Layout::FullZipLayout(fz) => {
                 let items = page.num_rows.max(u64::from(fz.num_items));
                 let overhead = items.saturating_mul(16);
-                if let Some(Details::BitsPerValue(bits)) = fz.details {
-                    let width = u64::from(bits).div_ceil(8).max(1);
+                if let Some(Details::BitsPerValue(bits)) = fz.details.as_ref() {
+                    let width = u64::from(*bits).div_ceil(8).max(1);
                     return Some(
                         stored
                             .max(items.saturating_mul(width))
@@ -229,17 +230,11 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
                     .as_ref()
                     .and_then(|e| e.compression.as_ref())
                 {
-                    None => Some(stored.saturating_add(overhead)),
-                    Some(Compression::Variable(var)) if var.values.is_none() => {
-                        Some(stored.saturating_add(overhead))
-                    }
+                    None | Some(Compression::Variable(_)) => Some(stored.saturating_add(overhead)),
                     Some(Compression::Fsst(fsst)) => {
                         let inner_plain = matches!(
                             fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
-                            Some(Compression::Variable(v)) if v.values.is_none()
-                        ) || matches!(
-                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
-                            Some(Compression::Flat(f)) if f.data.is_none()
+                            None | Some(Compression::Variable(_)) | Some(Compression::Flat(_))
                         );
                         inner_plain.then(|| stored.saturating_mul(8).saturating_add(overhead))
                     }
@@ -248,6 +243,7 @@ fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
             }
             Layout::BlobLayout(_) => None,
         },
+        PageEncoding::Planar(_) => None,
     }
 }
 
@@ -255,7 +251,7 @@ fn summarize_file_metadata(metadata: &CachedFileMetadata) -> OpenedFileMetadataS
     let mut extra_expansion = 0u64;
     let mut bounded = true;
     for col in &metadata.column_infos {
-        for page in &col.page_infos {
+        for page in col.page_infos.iter() {
             let stored: u64 = page
                 .buffer_offsets_and_sizes
                 .iter()
@@ -450,6 +446,22 @@ pub(crate) fn opened_index_file_version(
         .map(|s| s.version)
 }
 
+/// Returns the observed page-metadata uncompressed upper bound (if bounded) for
+/// an index file previously opened through `store`.
+pub(crate) fn opened_index_file_uncompressed_bound_bytes(
+    store: &dyn IndexStore,
+    name: &str,
+) -> Option<Option<u64>> {
+    store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()?
+        .opened_file_metadata
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(name)
+        .map(|s| s.rewrite_output_bound_bytes)
+}
+
 /// Returns `true` when rewriting `src_name` from `src_store` into `dest_store`
 /// crosses Lance physical file format versions (for example `V2_2`
 /// constant-encoded columns rewritten into `V2_0`), where compressed source
@@ -519,10 +531,7 @@ pub(crate) fn index_file_rewrite_upload_bound_bytes(
                     .unwrap_or(meta_bound);
                 index_file_write_upload_bound_bytes(dest_store, Some(effective))
             }
-            None => index_file_write_unknown_covering_upload_bound_bytes(
-                dest_store,
-                known_file_bytes.unwrap_or(0),
-            ),
+            None => index_file_write_upload_bound_bytes(dest_store, None),
         };
     }
     index_file_write_upload_bound_bytes(dest_store, known_file_bytes)

@@ -3971,11 +3971,47 @@ async fn test_strict_budget_rejects_same_version_constant_positional_expansion_o
             128,
         );
         for d in 0..num_docs {
-            pb.add(d, PositionRecorder::Position(shared_positions.clone()));
+            pb.add(
+                d,
+                PositionRecorder::Position(shared_positions.clone().into()),
+            );
         }
         inner.posting_lists.push(pb);
     }
     inner.write(src_store.as_ref()).await?;
+
+    let src_posting_size = src_store
+        .list_files_with_sizes()
+        .await?
+        .into_iter()
+        .find(|f| f.path == posting_file_path(0))
+        .expect("source posting file")
+        .size_bytes;
+    assert!(
+        src_posting_size < (1 << 20),
+        "V2.2 fixture should compress identical position lists via ConstantLayout below 1 MiB, got {src_posting_size}"
+    );
+    let dest_remap = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("same_ver_v22_const_pos_dest_remap"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    {
+        let probe_reader = src_store.open_index_file(&posting_file_path(0)).await?;
+        let bound = crate::scalar::lance_format::index_file_rewrite_upload_bound_bytes(
+            src_store.as_ref(),
+            &posting_file_path(0),
+            Some(probe_reader.as_ref()),
+            dest_remap.as_ref(),
+            Some(src_posting_size),
+            false,
+        );
+        assert!(
+            bound > (4 << 20),
+            "out-of-line ConstantLayout metadata bound must exceed 4 MiB, got {bound}"
+        );
+    }
 
     let mut mapping: HashMap<u64, Option<u64>> = (0..num_docs)
         .map(|d| {
@@ -3988,12 +4024,6 @@ async fn test_strict_budget_rejects_same_version_constant_positional_expansion_o
 
     // Same-version V2.2 -> V2.2 remap on `memory://` under a strict 4 MiB
     // budget must detect the ConstantLayout expansion (> 6 MiB) and fail closed.
-    let dest_remap = Arc::new(LanceIndexStore::with_format_version(
-        mem_obj.clone(),
-        lance_io::storage::Path::from("same_ver_v22_const_pos_dest_remap"),
-        Arc::new(LanceCache::no_cache()),
-        lance_file::version::ConcreteFileVersion::V2_2,
-    ));
     let mut remapper = InvertedIndexBuilder::from_existing_index(
         InvertedIndexParams::default()
             .with_position(true)
@@ -4061,6 +4091,113 @@ async fn test_strict_budget_rejects_same_version_constant_positional_expansion_o
         );
     assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
     assert!(dest_filter.list_files_with_sizes().await?.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_inverted_index_load_enforces_dictionary_open_budget_before_decoding() -> Result<()> {
+    let dir = TempDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(Storage::local()),
+        dir.obj_path(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Build a 4-partition FTS segment whose combined FST dictionaries are
+    // comfortably larger than a strict open budget (~40+ KiB each).
+    let mut part_ids = Vec::new();
+    let mut total_token_file_bytes = 0u64;
+    for part_id in 0..4u64 {
+        let mut inner = InnerBuilder::new_with_format_version_and_block_size(
+            part_id,
+            false,
+            TokenSetFormat::Fst,
+            InvertedListFormatVersion::V2,
+            128,
+        );
+        inner
+            .docs
+            .append(u64::from(RowAddress::new_from_parts(part_id as u32, 0)), 1);
+        for t in 0..4_000u32 {
+            inner
+                .tokens
+                .get_or_add(&format!("p{part_id}_unique_term_{t:06}_payload"));
+            let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+                false,
+                InvertedListFormatVersion::V2.posting_tail_codec(),
+                128,
+            );
+            pb.add(0, PositionRecorder::Count(1));
+            inner.posting_lists.push(pb);
+        }
+        inner.write(store.as_ref()).await?;
+        part_ids.push(part_id);
+    }
+    let params = InvertedIndexParams::default()
+        .with_position(false)
+        .stem(false)
+        .format_version(InvertedListFormatVersion::V2);
+    let metadata = HashMap::from([
+        ("params".to_string(), serde_json::to_string(&params)?),
+        ("partitions".to_string(), serde_json::to_string(&part_ids)?),
+        (
+            TOKEN_SET_FORMAT_KEY.to_string(),
+            TokenSetFormat::Fst.to_string(),
+        ),
+        (
+            POSTING_TAIL_CODEC_KEY.to_string(),
+            InvertedListFormatVersion::V2
+                .posting_tail_codec()
+                .as_str()
+                .to_string(),
+        ),
+        (
+            FTS_FORMAT_VERSION_KEY.to_string(),
+            InvertedListFormatVersion::V2.index_version().to_string(),
+        ),
+        (POSTING_BLOCK_SIZE_KEY.to_string(), "128".to_string()),
+    ]);
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![Field::new(DELETED_FRAGMENTS_COL, DataType::Binary, false)],
+        metadata,
+    ));
+    let mut writer = store.new_index_file(METADATA_FILE, schema).await?;
+    writer.finish().await?;
+
+    for f in store.list_files_with_sizes().await? {
+        if f.path.ends_with(TOKENS_FILE) {
+            total_token_file_bytes += f.size_bytes;
+        }
+    }
+    assert!(
+        total_token_file_bytes > (64 << 10),
+        "expected >64 KiB total token files across 4 partitions, got {total_token_file_bytes}"
+    );
+
+    // Budget smaller than combined token files must reject via preflight before
+    // decoding all partitions into RAM.
+    let tight_budget = (total_token_file_bytes as usize) / 2;
+    let err = InvertedIndex::load_with_dictionary_budget_for_test(
+        store.clone(),
+        &LanceCache::no_cache(),
+        tight_budget,
+        true,
+    )
+    .await
+    .expect_err("multi-partition open exceeding strict dictionary budget must fail closed");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+
+    // Budget with comfortable headroom for resident + 2x transient decode must succeed.
+    let ample_budget = (total_token_file_bytes as usize) * 8;
+    let loaded = InvertedIndex::load_with_dictionary_budget_for_test(
+        store,
+        &LanceCache::no_cache(),
+        ample_budget,
+        true,
+    )
+    .await?;
+    assert_eq!(loaded.partition_count(), 4);
 
     Ok(())
 }

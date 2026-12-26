@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::token_set::DictionaryOpenBudget;
 use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
@@ -951,15 +952,35 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
+        Self::load_with_dictionary_budget(
+            store,
+            id,
+            frag_reuse_index,
+            index_cache,
+            token_set_format,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn load_with_dictionary_budget(
+        store: Arc<dyn IndexStore>,
+        id: u64,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        index_cache: &LanceCache,
+        token_set_format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
+    ) -> Result<Self> {
         let token_path = token_file_path(id);
         let posting_path = posting_file_path(id);
         let docs_path_owned = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            TokenSet::load_partition_dictionary(
+            TokenSet::load_partition_dictionary_with_budget(
                 index_cache,
                 store.as_ref(),
                 &token_path,
-                token_set_format
+                token_set_format,
+                dict_budget,
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
@@ -1003,16 +1024,36 @@ impl InvertedPartition {
         index_cache: &LanceCache,
         token_set_format: TokenSetFormat,
     ) -> Result<Self> {
+        Self::load_with_remapping_and_dictionary_budget(
+            store,
+            id,
+            remapping,
+            index_cache,
+            token_set_format,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn load_with_remapping_and_dictionary_budget(
+        store: Arc<dyn IndexStore>,
+        id: u64,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        index_cache: &LanceCache,
+        token_set_format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
+    ) -> Result<Self> {
         lance_index_core::remapping::check_batch_remapping_entry()?;
         let token_path = token_file_path(id);
         let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            TokenSet::load_partition_dictionary(
+            TokenSet::load_partition_dictionary_with_budget(
                 index_cache,
                 store.as_ref(),
                 &token_path,
-                token_set_format
+                token_set_format,
+                dict_budget,
             ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;

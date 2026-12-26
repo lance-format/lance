@@ -243,10 +243,145 @@ impl TokenSet {
         }
         Ok(builder.into_map())
     }
+}
 
+/// Shared dictionary memory budget enforced while opening an `InvertedIndex`
+/// under a cgroup memory limit (or test override) so multi-partition dictionary
+/// decoding cannot OOM before remap/merge admission begins.
+pub(super) struct DictionaryOpenBudget {
+    limit_bytes: usize,
+    accounted_bytes: std::sync::Mutex<usize>,
+}
+
+pub(super) struct DictionaryOpenReservation {
+    budget: Arc<DictionaryOpenBudget>,
+    reserved: usize,
+}
+
+impl DictionaryOpenBudget {
+    pub(super) fn new(limit_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit_bytes,
+            accounted_bytes: std::sync::Mutex::new(0),
+        })
+    }
+
+    pub(super) fn limit_bytes(&self) -> usize {
+        self.limit_bytes
+    }
+
+    pub(super) fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<DictionaryOpenReservation> {
+        let mut accounted = self
+            .accounted_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let next = accounted.saturating_add(bytes);
+        if next > self.limit_bytes {
+            return Err(Error::backpressure(format!(
+                "FTS index open dictionary allocation requires ~{next} bytes \
+                 (resident={}, incoming={bytes}), exceeding strict dictionary budget \
+                 of {} bytes",
+                *accounted, self.limit_bytes
+            )));
+        }
+        *accounted = next;
+        Ok(DictionaryOpenReservation {
+            budget: self.clone(),
+            reserved: bytes,
+        })
+    }
+
+    pub(super) fn check_additional(&self, extra_bytes: usize) -> Result<()> {
+        if extra_bytes == 0 {
+            return Ok(());
+        }
+        let accounted = self
+            .accounted_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let peak = accounted.saturating_add(extra_bytes);
+        if peak > self.limit_bytes {
+            return Err(Error::backpressure(format!(
+                "FTS index open decoded dictionary batch requires ~{peak} bytes, \
+                 exceeding strict dictionary budget of {} bytes",
+                self.limit_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl DictionaryOpenReservation {
+    /// Replace the transient decode reservation with the actual resident
+    /// `deep_size_of()` of the decoded dictionary. Fails closed with
+    /// `Error::Backpressure` if actual resident memory exceeds the budget.
+    pub(super) fn commit(mut self, actual_resident_bytes: usize) -> Result<()> {
+        let mut accounted = self
+            .budget
+            .accounted_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = accounted.saturating_sub(self.reserved);
+        let next = base.saturating_add(actual_resident_bytes);
+        if next > self.budget.limit_bytes {
+            *accounted = base;
+            self.reserved = 0;
+            return Err(Error::backpressure(format!(
+                "FTS index open resident dictionaries require {next} bytes \
+                 (prior={base}, current={actual_resident_bytes}), exceeding strict \
+                 dictionary budget of {} bytes",
+                self.budget.limit_bytes
+            )));
+        }
+        *accounted = next;
+        self.reserved = 0;
+        Ok(())
+    }
+}
+
+impl Drop for DictionaryOpenReservation {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            let mut accounted = self
+                .budget
+                .accounted_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *accounted = accounted.saturating_sub(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
+impl TokenSet {
     pub async fn load(reader: Arc<dyn IndexReader>, format: TokenSetFormat) -> Result<Self> {
         let batch = reader.read_range(0..reader.num_rows(), None).await?;
         Self::decode_batch(batch, format).await
+    }
+
+    pub(super) async fn load_with_budget(
+        reader: Arc<dyn IndexReader>,
+        format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
+        uncompressed_bound: Option<u64>,
+    ) -> Result<Self> {
+        let Some(budget) = dict_budget else {
+            return Self::load(reader, format).await;
+        };
+        let file_bytes = reader.file_size_bytes().unwrap_or(0);
+        let est_uncompressed = uncompressed_bound.map_or(file_bytes, |b| file_bytes.max(b));
+        let transient_peak = usize::try_from(est_uncompressed)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        let reservation = budget.try_reserve(transient_peak)?;
+        let batch = reader.read_range(0..reader.num_rows(), None).await?;
+        let batch_peak = batch.get_array_memory_size().saturating_mul(2);
+        if batch_peak > transient_peak {
+            budget.check_additional(batch_peak - transient_peak)?;
+        }
+        let tokens = Self::decode_batch(batch, format).await?;
+        reservation.commit(tokens.deep_size_of())?;
+        Ok(tokens)
     }
 
     pub(in crate::scalar::inverted) async fn decode_batch(
@@ -267,6 +402,20 @@ impl TokenSet {
         token_path: &str,
         format: TokenSetFormat,
     ) -> Result<Arc<Self>> {
+        Self::load_partition_dictionary_with_budget(index_cache, store, token_path, format, None)
+            .await
+    }
+
+    /// Account for reading and decoding a partition dictionary, optionally
+    /// enforcing a shared `dict_budget` across partitions before and after
+    /// decoding.
+    pub(super) async fn load_partition_dictionary_with_budget(
+        index_cache: &LanceCache,
+        store: &dyn IndexStore,
+        token_path: &str,
+        format: TokenSetFormat,
+        dict_budget: Option<&Arc<DictionaryOpenBudget>>,
+    ) -> Result<Arc<Self>> {
         let reader = store.open_index_file(token_path).await?;
         if let Some(budget) = index_payload_budget(store) {
             if format != TokenSetFormat::Fst || reader.num_rows() != 1 {
@@ -282,9 +431,9 @@ impl TokenSet {
         let file_bytes = reader.file_size_bytes();
         // A one-row FST file can expose its logical value length using bounded
         // metadata reads. Zero-capacity caches (such as maintenance no_cache)
-        // use the available file size without any additional sizing reads.
+        // skip the sizing read unless a strict dictionary budget is active.
         let payload_bytes = if format == TokenSetFormat::Fst
-            && index_cache.capacity_bytes() != Some(0)
+            && (dict_budget.is_some() || index_cache.capacity_bytes() != Some(0))
             && reader.num_rows() == 1
         {
             match reader
@@ -297,24 +446,56 @@ impl TokenSet {
         } else {
             file_bytes
         };
+        let meta_uncompressed =
+            crate::scalar::lance_format::opened_index_file_uncompressed_bound_bytes(
+                store, token_path,
+            )
+            .flatten();
+        let preflight_base = match (payload_bytes, meta_uncompressed) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         // Conversion can keep the decoded Arrow input and resulting FST
         // live together. Compressed file size is only a fallback estimate.
-        let estimated_bytes = payload_bytes
+        let estimated_bytes = preflight_base
             .and_then(|bytes| usize::try_from(bytes).ok())
             .and_then(|bytes| bytes.checked_mul(2));
-        finish_started_dictionary_load(
+        let reserve_bytes = preflight_base.map_or(0, |bytes| {
+            usize::try_from(bytes)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(2)
+        });
+        let reservation = match dict_budget {
+            Some(budget) => Some(budget.try_reserve(reserve_bytes)?),
+            None => None,
+        };
+        let budget_for_decode = dict_budget.cloned();
+        let reserved_for_decode = reserve_bytes;
+        let tokens = finish_started_dictionary_load(
             index_cache.clone(),
             key,
             estimated_bytes,
             async move { reader.read_range(0..reader.num_rows(), None).await },
             move |batch| async move {
+                if let Some(budget) = budget_for_decode {
+                    let batch_peak = batch.get_array_memory_size().saturating_mul(2);
+                    if batch_peak > reserved_for_decode {
+                        budget.check_additional(batch_peak - reserved_for_decode)?;
+                    }
+                }
                 match format {
                     TokenSetFormat::Arrow => Self::decode_arrow_batch(batch).await,
                     TokenSetFormat::Fst => Self::decode_fst_batch(batch),
                 }
             },
         )
-        .await
+        .await?;
+        if let Some(reservation) = reservation {
+            reservation.commit(tokens.deep_size_of())?;
+        }
+        Ok(tokens)
     }
 
     async fn decode_arrow_batch(batch: RecordBatch) -> Result<Self> {
