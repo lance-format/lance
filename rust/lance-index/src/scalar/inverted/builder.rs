@@ -15,8 +15,9 @@ use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use crate::scalar::lance_format::{
     FtsDocumentColumns, LanceIndexStore, index_file_copy_memory_bound_bytes,
     index_file_copy_uses_native_local_copy, index_file_rewrite_may_expand_encoding,
-    index_file_write_unknown_covering_upload_bound_bytes, index_file_write_upload_bound_bytes,
-    index_file_write_uses_local_writer, opened_index_file_version,
+    index_file_rewrite_upload_bound_bytes, index_file_write_unknown_covering_upload_bound_bytes,
+    index_file_write_upload_bound_bytes, index_file_write_uses_local_writer,
+    opened_index_file_version,
 };
 use crate::scalar::{CreatedIndex, IndexFile, IndexReader, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
@@ -777,11 +778,21 @@ impl InvertedIndexBuilder {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());
             }
-            let partitions = match Arc::try_unwrap(index) {
-                Ok(owned) => Arc::unwrap_or_clone(owned.partitions),
-                Err(shared) => shared.partitions.as_ref().clone(),
+            let (partitions, index_exclusively_owned) = match Arc::try_unwrap(index) {
+                Ok(owned) => match Arc::try_unwrap(owned.partitions) {
+                    Ok(vec) => (vec, true),
+                    Err(shared) => (shared.as_ref().clone(), false),
+                },
+                Err(shared) => (shared.partitions.as_ref().clone(), false),
             };
+            let mut live_sibling_tokens_bytes: usize =
+                partitions.iter().map(|p| p.tokens.deep_size_of()).sum();
             for partition in partitions {
+                let this_tokens_bytes = partition.tokens.deep_size_of();
+                let this_uniquely_owned =
+                    index_exclusively_owned && Arc::strong_count(&partition) == 1;
+                let other_live_tokens_bytes =
+                    live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
                 let partition = Arc::unwrap_or_clone(partition);
                 let estimated_incoming = estimate_partition_decoded_bytes(&partition);
 
@@ -856,6 +867,10 @@ impl InvertedIndexBuilder {
                         }
                         if !copy_not_supported {
                             drop(partition);
+                            if this_uniquely_owned {
+                                live_sibling_tokens_bytes =
+                                    live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                            }
                             files.extend(copied_files);
                             self.new_partitions.push(new_id);
                             packed_partitions.insert(new_id);
@@ -901,7 +916,7 @@ impl InvertedIndexBuilder {
                             self.partition_id_allocator()
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                         });
-                        let stream_budget_bytes = if self.params.memory_limit_mb == Some(0) {
+                        let base_stream_budget_bytes = if self.params.memory_limit_mb == Some(0) {
                             1 << 20
                         } else {
                             finalize_budget_bytes(&self.params, policy.worker_memory_limit_bytes)
@@ -909,9 +924,19 @@ impl InvertedIndexBuilder {
                         let stream_strict_limit = policy.constrained_cgroup_limit.is_some()
                             || self.params.memory_limit_mb.is_some()
                             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
+                        if stream_strict_limit
+                            && other_live_tokens_bytes as u64 >= base_stream_budget_bytes
+                        {
+                            return Err(Error::backpressure(format!(
+                                "FTS filtered rewrite sibling dictionaries ({other_live_tokens_bytes} bytes) \
+                                 exceed strict memory budget of {base_stream_budget_bytes} bytes"
+                            )));
+                        }
+                        let stream_budget_bytes =
+                            base_stream_budget_bytes.saturating_sub(other_live_tokens_bytes as u64);
                         let (stream_dest_store, applied_stream_write_buffer) = {
-                            let explicit = self.params.memory_limit_mb.map(|mb| {
-                                let limit = (mb << 20).max(1 << 20);
+                            let explicit = self.params.memory_limit_mb.map(|_| {
+                                let limit = stream_budget_bytes.max(1);
                                 (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
                             });
                             let requested = match (policy.write_buffer_bytes, explicit) {
@@ -952,6 +977,10 @@ impl InvertedIndexBuilder {
                             packed_partitions.insert(new_id);
                             files.extend(rewritten_files);
                         }
+                        if this_uniquely_owned {
+                            live_sibling_tokens_bytes =
+                                live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                        }
                         processed += 1;
                         self.progress
                             .stage_progress("merge_fts_partitions", processed)
@@ -987,6 +1016,10 @@ impl InvertedIndexBuilder {
                 let mut partition_builder = partition
                     .into_builder_for_format(self.format_version)
                     .await?;
+                if this_uniquely_owned {
+                    live_sibling_tokens_bytes =
+                        live_sibling_tokens_bytes.saturating_sub(this_tokens_bytes);
+                }
                 if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
@@ -1853,19 +1886,25 @@ impl InvertedIndexBuilder {
                     let d_sz = known_doc_file_bytes
                         .map(|b| b as u64)
                         .or_else(|| doc_reader.file_size_bytes());
-                    let p_up = index_file_write_upload_bound_bytes(
+                    let p_up = index_file_rewrite_upload_bound_bytes(
+                        src_store.as_ref(),
+                        &posting_src,
+                        Some(posting_reader_raw.as_ref()),
                         write_store,
-                        (!posting_format_may_expand).then_some(p_sz).flatten(),
+                        p_sz,
+                        posting_format_may_expand,
                     );
-                    let t_up = index_file_write_upload_bound_bytes(
+                    let t_up = index_file_rewrite_upload_bound_bytes(
+                        src_store.as_ref(),
+                        &token_src,
+                        preopened_token_reader.as_deref(),
                         write_store,
-                        (!token_format_may_expand(preopened_token_reader.as_deref()))
-                            .then_some(t_sz.or_else(|| {
-                                existing_token_set
-                                    .as_ref()
-                                    .map(|_| tokens_file_bytes as u64)
-                            }))
-                            .flatten(),
+                        t_sz.or_else(|| {
+                            existing_token_set
+                                .as_ref()
+                                .map(|_| tokens_file_bytes as u64)
+                        }),
+                        token_format_may_expand(preopened_token_reader.as_deref()),
                     );
                     let d_up = if doc_format_may_expand {
                         index_file_write_upload_bound_bytes(write_store, None)
@@ -2509,23 +2548,25 @@ impl InvertedIndexBuilder {
                             .saturating_add(refined_token_writer_retained);
                         let (refined_posting_upload, refined_token_upload, refined_doc_upload) =
                             if need_upload_sizes {
-                                let p_up = index_file_write_upload_bound_bytes(
+                                let p_up = index_file_rewrite_upload_bound_bytes(
+                                    src_store.as_ref(),
+                                    &posting_src,
+                                    Some(posting_reader_raw.as_ref()),
                                     write_store,
-                                    (!posting_format_may_expand)
-                                        .then_some(refined_posting_bytes.map(|b| b as u64))
-                                        .flatten(),
+                                    refined_posting_bytes.map(|b| b as u64),
+                                    posting_format_may_expand,
                                 );
-                                let t_up = index_file_write_upload_bound_bytes(
+                                let t_up = index_file_rewrite_upload_bound_bytes(
+                                    src_store.as_ref(),
+                                    &token_src,
+                                    preopened_token_reader.as_deref(),
                                     write_store,
-                                    (!token_format_may_expand(preopened_token_reader.as_deref()))
-                                        .then_some(refined_tokens_opt.map(|b| b as u64).or_else(
-                                            || {
-                                                existing_token_set
-                                                    .as_ref()
-                                                    .map(|_| refined_tokens_bytes as u64)
-                                            },
-                                        ))
-                                        .flatten(),
+                                    refined_tokens_opt.map(|b| b as u64).or_else(|| {
+                                        existing_token_set
+                                            .as_ref()
+                                            .map(|_| refined_tokens_bytes as u64)
+                                    }),
+                                    token_format_may_expand(preopened_token_reader.as_deref()),
                                 );
                                 let d_up = estimate_doc_write_upload_bound(
                                     write_store,
@@ -2679,28 +2720,29 @@ impl InvertedIndexBuilder {
                     // surviving-doc scaling: skewed deletions (e.g. deleting
                     // empty rows while wide covering payloads or long postings
                     // survive) can leave nearly the entire source size intact.
-                    posting_upload_bound = index_file_write_upload_bound_bytes(
+                    posting_upload_bound = index_file_rewrite_upload_bound_bytes(
+                        src_store.as_ref(),
+                        &posting_src,
+                        Some(posting_reader_raw.as_ref()),
                         write_store,
-                        (!posting_format_may_expand)
-                            .then_some(posting_size_known)
-                            .flatten(),
+                        posting_size_known,
+                        posting_format_may_expand,
                     );
-                    let est_token_output =
-                        (!token_format_may_expand(preopened_token_reader.as_deref()))
-                            .then_some(
-                                token_size_known
-                                    .or_else(|| {
-                                        existing_token_set
-                                            .as_ref()
-                                            .map(|_| tokens_file_bytes as u64)
-                                    })
-                                    .or_else(|| {
-                                        (!need_upload_sizes).then_some(tokens_file_bytes as u64)
-                                    }),
-                            )
-                            .flatten();
-                    token_upload_bound =
-                        index_file_write_upload_bound_bytes(write_store, est_token_output);
+                    let est_token_output = token_size_known
+                        .or_else(|| {
+                            existing_token_set
+                                .as_ref()
+                                .map(|_| tokens_file_bytes as u64)
+                        })
+                        .or_else(|| (!need_upload_sizes).then_some(tokens_file_bytes as u64));
+                    token_upload_bound = index_file_rewrite_upload_bound_bytes(
+                        src_store.as_ref(),
+                        &token_src,
+                        preopened_token_reader.as_deref(),
+                        write_store,
+                        est_token_output,
+                        token_format_may_expand(preopened_token_reader.as_deref()),
+                    );
                     let doc_upload_bound = estimate_doc_write_upload_bound(
                         write_store,
                         &docs,

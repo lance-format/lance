@@ -3931,3 +3931,136 @@ async fn test_strict_budget_rejects_same_version_constant_covering_expansion_on_
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_strict_budget_rejects_same_version_constant_positional_expansion_on_remote_dest()
+-> Result<()> {
+    let mem_obj = Arc::new(Storage::memory());
+    let src_store = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("same_ver_v22_const_pos_src"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+
+    // Construct 48 distinct terms that all share identical large position lists
+    // (~140 KiB per term -> >6 MiB total decoded) so V2.2 can collapse the
+    // `positions` column into a single ConstantLayout page (~140 KiB on disk).
+    let mut inner = InnerBuilder::new_with_format_version_and_block_size(
+        0,
+        true,
+        TokenSetFormat::Fst,
+        InvertedListFormatVersion::V2,
+        128,
+    );
+    let num_docs = 512u32;
+    for d in 0..num_docs {
+        inner
+            .docs
+            .append(u64::from(RowAddress::new_from_parts(0, d)), 128);
+    }
+    // 128 positions with ~17-bit deltas (~272 B/doc * 512 docs ~= 139 KiB/term,
+    // 48 identical terms ~= 6.7 MiB decoded, collapsing to one ConstantLayout
+    // page in the default-buffer V2.2 source).
+    let shared_positions: Vec<u32> = (0..128u32).map(|p| p * 80_000 + (p * 37) % 1_009).collect();
+    for t in 0..48u32 {
+        inner.tokens.get_or_add(&format!("term{t:03}"));
+        let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
+            true,
+            InvertedListFormatVersion::V2.posting_tail_codec(),
+            128,
+        );
+        for d in 0..num_docs {
+            pb.add(d, PositionRecorder::Position(shared_positions.clone()));
+        }
+        inner.posting_lists.push(pb);
+    }
+    inner.write(src_store.as_ref()).await?;
+
+    let mut mapping: HashMap<u64, Option<u64>> = (0..num_docs)
+        .map(|d| {
+            let addr = u64::from(RowAddress::new_from_parts(0, d));
+            (addr, Some(addr))
+        })
+        .collect();
+    mapping.insert(u64::from(RowAddress::new_from_parts(0, 0)), None);
+    let partial_map = lance_core::utils::row_addr_remap::RowAddrRemap::direct(mapping);
+
+    // Same-version V2.2 -> V2.2 remap on `memory://` under a strict 4 MiB
+    // budget must detect the ConstantLayout expansion (> 6 MiB) and fail closed.
+    let dest_remap = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj.clone(),
+        lance_io::storage::Path::from("same_ver_v22_const_pos_dest_remap"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let mut remapper = InvertedIndexBuilder::from_existing_index(
+        InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .memory_limit_mb(4)
+            .format_version(InvertedListFormatVersion::V2),
+        Some(src_store.clone()),
+        vec![0],
+        TokenSetFormat::Fst,
+        None,
+        RoaringBitmap::new(),
+    );
+    let err = remapper
+        .remap(&partial_map, src_store.clone(), dest_remap.as_ref())
+        .await
+        .expect_err(
+            "same-version constant-encoded positional expansion on memory dest must fail under 4 MiB",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(dest_remap.list_files_with_sizes().await?.is_empty());
+
+    // Filtered rewrite (`stream_filter_rewrite_to_with_budget`) must also reject.
+    let filter_part = InvertedPartition::load(
+        src_store,
+        0,
+        None,
+        &LanceCache::no_cache(),
+        TokenSetFormat::Fst,
+    )
+    .await?;
+    let mut deleted_rows = lance_select::RowAddrTreeMap::new();
+    deleted_rows.insert(u64::from(RowAddress::new_from_parts(0, 0)));
+    let mut to_keep = RoaringBitmap::new();
+    to_keep.insert(0);
+    let filter = OldIndexDataFilter::RowAddresses {
+        to_keep,
+        to_remove: RoaringBitmap::new(),
+        deleted_rows,
+    };
+    let dest_filter = Arc::new(LanceIndexStore::with_format_version(
+        mem_obj,
+        lance_io::storage::Path::from("same_ver_v22_const_pos_dest_filter"),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let err = filter_part
+        .stream_filter_rewrite_to_with_budget(
+            dest_filter.as_ref(),
+            0,
+            &posting_file_path(0),
+            &token_file_path(0),
+            &doc_file_path(0),
+            InvertedListFormatVersion::V2,
+            Some(&filter),
+            256 << 10,
+            256,
+            64 << 10,
+            Some(4 << 20),
+            Some(512 << 10),
+            true,
+        )
+        .await
+        .expect_err(
+            "same-version constant-encoded positional filtered rewrite on memory dest must fail under 4 MiB",
+        );
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
+    assert!(dest_filter.list_files_with_sizes().await?.is_empty());
+
+    Ok(())
+}

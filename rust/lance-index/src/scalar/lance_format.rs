@@ -110,6 +110,177 @@ pub trait FtsDocumentColumns: std::fmt::Debug + Send + Sync {
 /// invalidating any inherited manifest hint after an unverified overwrite, rename, or delete.
 type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)>>>>;
 
+/// Summary of physical file format version and encoding-independent output
+/// upper bound observed when opening an index file through [`LanceIndexStore`].
+#[derive(Debug, Clone, Copy)]
+struct OpenedFileMetadataSummary {
+    version: ConcreteFileVersion,
+    /// Conservative upper bound on re-encoded output bytes derived from page
+    /// metadata (`None` if any page uses unbounded compression such as Zstd/LZ4,
+    /// variable-width dictionary, or variable-width RLE).
+    rewrite_output_bound_bytes: Option<u64>,
+}
+
+fn fixed_width_compression_bits(enc: Option<&CompressiveEncoding>) -> Option<u64> {
+    match enc.and_then(|e| e.compression.as_ref())? {
+        Compression::Flat(f) if f.bits_per_value > 0 => Some(f.bits_per_value),
+        Compression::InlineBitpacking(bp) if bp.uncompressed_bits_per_value > 0 => {
+            Some(bp.uncompressed_bits_per_value)
+        }
+        Compression::OutOfLineBitpacking(bp) if bp.uncompressed_bits_per_value > 0 => {
+            Some(bp.uncompressed_bits_per_value)
+        }
+        Compression::ByteStreamSplit(bss) => fixed_width_compression_bits(bss.values.as_deref()),
+        Compression::Rle(rle) => fixed_width_compression_bits(rle.values.as_deref()),
+        _ => None,
+    }
+}
+
+fn page_uncompressed_upper_bound(page: &PageInfo) -> Option<u64> {
+    let stored: u64 = page
+        .buffer_offsets_and_sizes
+        .iter()
+        .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
+    match &page.encoding {
+        PageEncoding::Legacy(_) => {
+            // V2.0 legacy pages have no `ConstantLayout`; same-version V2.0
+            // rewrites preserve page encoding characteristics, while cross-version
+            // rewrites are handled separately by `src_version != dest_version`.
+            Some(stored)
+        }
+        PageEncoding::Structural(layout) => match layout.layout.as_ref()? {
+            Layout::ConstantLayout(constant) => {
+                let items = page
+                    .num_rows
+                    .max(constant.num_rep_values)
+                    .max(constant.num_def_values);
+                let scalar_len = constant
+                    .inline_value
+                    .as_ref()
+                    .map_or(0u64, |v| v.len() as u64);
+                let expanded = items
+                    .saturating_mul(scalar_len)
+                    .saturating_add(items.saturating_mul(16));
+                Some(stored.max(expanded))
+            }
+            Layout::MiniBlockLayout(mb) => {
+                let items = page.num_rows.max(mb.num_items);
+                let overhead = items.saturating_mul(16);
+                if let Some(dict) = mb.dictionary.as_ref() {
+                    let bits = fixed_width_compression_bits(Some(dict))?;
+                    let width = bits.div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                if let Some(bits) = fixed_width_compression_bits(mb.value_compression.as_ref()) {
+                    let width = bits.div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                match mb
+                    .value_compression
+                    .as_ref()
+                    .and_then(|e| e.compression.as_ref())
+                {
+                    None => Some(stored.saturating_add(overhead)),
+                    Some(Compression::Variable(var)) if var.values.is_none() => {
+                        Some(stored.saturating_add(overhead))
+                    }
+                    Some(Compression::Fsst(fsst)) => {
+                        let inner_plain = matches!(
+                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
+                            Some(Compression::Variable(v)) if v.values.is_none()
+                        ) || matches!(
+                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
+                            Some(Compression::Flat(f)) if f.data.is_none()
+                        );
+                        inner_plain.then(|| stored.saturating_mul(8).saturating_add(overhead))
+                    }
+                    _ => None,
+                }
+            }
+            Layout::FullZipLayout(fz) => {
+                let items = page.num_rows.max(u64::from(fz.num_items));
+                let overhead = items.saturating_mul(16);
+                if let Some(Details::BitsPerValue(bits)) = fz.details {
+                    let width = u64::from(bits).div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                if let Some(bits) = fixed_width_compression_bits(fz.value_compression.as_ref()) {
+                    let width = bits.div_ceil(8).max(1);
+                    return Some(
+                        stored
+                            .max(items.saturating_mul(width))
+                            .saturating_add(overhead),
+                    );
+                }
+                match fz
+                    .value_compression
+                    .as_ref()
+                    .and_then(|e| e.compression.as_ref())
+                {
+                    None => Some(stored.saturating_add(overhead)),
+                    Some(Compression::Variable(var)) if var.values.is_none() => {
+                        Some(stored.saturating_add(overhead))
+                    }
+                    Some(Compression::Fsst(fsst)) => {
+                        let inner_plain = matches!(
+                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
+                            Some(Compression::Variable(v)) if v.values.is_none()
+                        ) || matches!(
+                            fsst.values.as_deref().and_then(|e| e.compression.as_ref()),
+                            Some(Compression::Flat(f)) if f.data.is_none()
+                        );
+                        inner_plain.then(|| stored.saturating_mul(8).saturating_add(overhead))
+                    }
+                    _ => None,
+                }
+            }
+            Layout::BlobLayout(_) => None,
+        },
+    }
+}
+
+fn summarize_file_metadata(metadata: &CachedFileMetadata) -> OpenedFileMetadataSummary {
+    let mut extra_expansion = 0u64;
+    let mut bounded = true;
+    for col in &metadata.column_infos {
+        for page in &col.page_infos {
+            let stored: u64 = page
+                .buffer_offsets_and_sizes
+                .iter()
+                .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
+            match page_uncompressed_upper_bound(page) {
+                Some(upper) => {
+                    extra_expansion = extra_expansion.saturating_add(upper.saturating_sub(stored));
+                }
+                None => {
+                    bounded = false;
+                    break;
+                }
+            }
+        }
+        if !bounded {
+            break;
+        }
+    }
+    OpenedFileMetadataSummary {
+        version: metadata.version(),
+        rewrite_output_bound_bytes: bounded
+            .then(|| metadata.file_size().saturating_add(extra_expansion)),
+    }
+}
+
 /// An index store that serializes scalar indices using the lance format
 ///
 /// Scalar indices are made up of named collections of record batches.  This
@@ -131,9 +302,10 @@ pub struct LanceIndexStore {
     /// Exact `(size_bytes, file_metadata_size_bytes)` recorded for files written, copied,
     /// or renamed through this store (shared across priority/buffer-size clones for the same dir).
     written_metadata_sizes: WrittenMetadataSizes,
-    /// Observed Lance file format versions for files opened through this store
-    /// (shared across priority/buffer-size clones for the same dir).
-    opened_file_versions: Arc<Mutex<HashMap<String, ConcreteFileVersion>>>,
+    /// Observed Lance file format versions and encoding expansion bounds for
+    /// files opened through this store (shared across priority/buffer-size clones
+    /// for the same dir).
+    opened_file_metadata: Arc<Mutex<HashMap<String, OpenedFileMetadataSummary>>>,
     format_version: ConcreteFileVersion,
     /// Base I/O priority for all requests this store submits to `scheduler`.
     io_priority: u64,
@@ -271,11 +443,11 @@ pub(crate) fn opened_index_file_version(
     store
         .as_any()
         .downcast_ref::<LanceIndexStore>()?
-        .opened_file_versions
+        .opened_file_metadata
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(name)
-        .copied()
+        .map(|s| s.version)
 }
 
 /// Returns `true` when rewriting `src_name` from `src_store` into `dest_store`
@@ -307,6 +479,53 @@ pub(crate) fn index_file_rewrite_may_expand_encoding(
                 && src_reader.is_some_and(|r| !r.guarantees_byte_splitting())
         }
     }
+}
+
+/// Upper bound on destination upload buffer memory when rewriting `src_name`
+/// from `src_store` into `dest_store`, accounting for both cross-version format
+/// changes and same-version page expansion (e.g. V2.2 `ConstantLayout` pages
+/// expanding across smaller destination writer caches).
+pub(crate) fn index_file_rewrite_upload_bound_bytes(
+    src_store: &dyn IndexStore,
+    src_name: &str,
+    src_reader: Option<&dyn IndexReader>,
+    dest_store: &dyn IndexStore,
+    known_file_bytes: Option<u64>,
+    format_may_expand: bool,
+) -> usize {
+    if index_file_write_uses_local_writer(dest_store) {
+        return index_file_write_upload_bound_bytes(dest_store, known_file_bytes);
+    }
+    if format_may_expand
+        || index_file_rewrite_may_expand_encoding(src_store, src_name, src_reader, dest_store)
+    {
+        return index_file_write_upload_bound_bytes(dest_store, None);
+    }
+    if let Some(summary) = src_store
+        .as_any()
+        .downcast_ref::<LanceIndexStore>()
+        .and_then(|s| {
+            s.opened_file_metadata
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(src_name)
+                .copied()
+        })
+    {
+        return match summary.rewrite_output_bound_bytes {
+            Some(meta_bound) => {
+                let effective = known_file_bytes
+                    .map(|k| k.max(meta_bound))
+                    .unwrap_or(meta_bound);
+                index_file_write_upload_bound_bytes(dest_store, Some(effective))
+            }
+            None => index_file_write_unknown_covering_upload_bound_bytes(
+                dest_store,
+                known_file_bytes.unwrap_or(0),
+            ),
+        };
+    }
+    index_file_write_upload_bound_bytes(dest_store, known_file_bytes)
 }
 
 /// Returns `true` when writing an index file to `dest_store` uses
@@ -688,7 +907,7 @@ impl LanceIndexStore {
             file_sizes: Arc::default(),
             file_metadata_sizes: Arc::default(),
             written_metadata_sizes: Arc::default(),
-            opened_file_versions: Arc::default(),
+            opened_file_metadata: Arc::default(),
             format_version,
             io_priority: 0,
             has_custom_io_budget: false,
@@ -756,7 +975,7 @@ impl LanceIndexStore {
             file_metadata_sizes: Arc::default(),
             admitted_file_roster: None,
             written_metadata_sizes: Arc::default(),
-            opened_file_versions: Arc::default(),
+            opened_file_metadata: Arc::default(),
             ..self.clone()
         }
     }
@@ -2154,11 +2373,11 @@ impl LanceIndexStore {
         )))
     }
 
-    fn record_opened_file_version(&self, name: &str, version: ConcreteFileVersion) {
-        self.opened_file_versions
+    fn record_opened_file_metadata(&self, name: &str, summary: OpenedFileMetadataSummary) {
+        self.opened_file_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), version);
+            .insert(name.to_string(), summary);
     }
 
     /// Speculatively open a current-format index file's metadata on an isolated
@@ -2179,7 +2398,7 @@ impl LanceIndexStore {
 
         // Fast path: metadata already cached -> zero I/O, no extra scheduler.
         if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
-            self.record_opened_file_version(name, metadata.version());
+            self.record_opened_file_metadata(name, summarize_file_metadata(metadata.as_ref()));
             let known_size = CachedFileSize::new(metadata.file_size());
             let base_file_scheduler = self
                 .scheduler
@@ -2242,7 +2461,7 @@ impl LanceIndexStore {
             OpenedFileReader::V1 { .. } => Ok(None),
             OpenedFileReader::Current(reader) => {
                 let metadata = reader.metadata().clone();
-                self.record_opened_file_version(name, metadata.version());
+                self.record_opened_file_metadata(name, summarize_file_metadata(metadata.as_ref()));
                 self.metadata_cache
                     .insert_with_key(&metadata_key, metadata.clone())
                     .await;
@@ -2310,7 +2529,7 @@ impl LanceIndexStore {
         if self.payload_read_budget.is_none()
             && let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await
         {
-            self.record_opened_file_version(name, metadata.version());
+            self.record_opened_file_metadata(name, summarize_file_metadata(metadata.as_ref()));
             let reader_scheduler = if bind_returned_reader {
                 open_file_scheduler
             } else {
@@ -2349,7 +2568,13 @@ impl LanceIndexStore {
                         "legacy index files cannot use admitted payload reads",
                     ));
                 }
-                self.record_opened_file_version(name, ConcreteFileVersion::V1);
+                self.record_opened_file_metadata(
+                    name,
+                    OpenedFileMetadataSummary {
+                        version: ConcreteFileVersion::V1,
+                        rewrite_output_bound_bytes: None,
+                    },
+                );
                 // Legacy files are not cached; they are opened through the v1
                 // reader which has its own (manifest-based) metadata handling.
                 let reader = V1FileReader::try_new_self_described(
@@ -2361,7 +2586,10 @@ impl LanceIndexStore {
                 Ok(OpenedIndexFile::Other(Arc::new(V1IndexReader(reader))))
             }
             OpenedFileReader::Current(reader) => {
-                self.record_opened_file_version(name, reader.metadata().version());
+                self.record_opened_file_metadata(
+                    name,
+                    summarize_file_metadata(reader.metadata().as_ref()),
+                );
                 if self.payload_read_budget.is_some() {
                     return Ok(OpenedIndexFile::Current(Arc::new(
                         CurrentIndexReader::from_reader(reader, &self.storage),
@@ -2445,7 +2673,7 @@ impl IndexStore for LanceIndexStore {
                 ..Default::default()
             },
         )?;
-        self.opened_file_versions
+        self.opened_file_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);
@@ -2561,23 +2789,23 @@ impl IndexStore for LanceIndexStore {
                         copied_hint.map(|meta_size| (actual_size, meta_size)),
                     );
                 }
-                let copied_version = self
-                    .opened_file_versions
+                let copied_summary = self
+                    .opened_file_metadata
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(name)
                     .copied();
                 {
-                    let mut dest_versions = dest_store
-                        .opened_file_versions
+                    let mut dest_meta = dest_store
+                        .opened_file_metadata
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    match copied_version {
-                        Some(version) => {
-                            dest_versions.insert(new_name.to_string(), version);
+                    match copied_summary {
+                        Some(summary) => {
+                            dest_meta.insert(new_name.to_string(), summary);
                         }
                         None => {
-                            dest_versions.remove(new_name);
+                            dest_meta.remove(new_name);
                         }
                     }
                 }
@@ -2626,14 +2854,14 @@ impl IndexStore for LanceIndexStore {
             );
         }
         {
-            let mut versions = self
-                .opened_file_versions
+            let mut meta = self
+                .opened_file_metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(version) = versions.remove(name) {
-                versions.insert(new_name.to_string(), version);
+            if let Some(summary) = meta.remove(name) {
+                meta.insert(new_name.to_string(), summary);
             } else if name != new_name {
-                versions.remove(new_name);
+                meta.remove(new_name);
             }
         }
         Ok(IndexFile {
@@ -2649,7 +2877,7 @@ impl IndexStore for LanceIndexStore {
             .lock()
             .expect("written_metadata_sizes lock poisoned")
             .insert(name.to_string(), None);
-        self.opened_file_versions
+        self.opened_file_metadata
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(name);

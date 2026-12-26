@@ -2285,9 +2285,11 @@ impl PartitionDocuments {
     /// Raw partition files are reusable only if maintenance needs neither
     /// address translation nor removal of any persisted document.
     ///
-    /// Streams identities in bounded 65,536-row windows when the full identity
-    /// column is not already resident, stopping on the first excluded row so
-    /// strict-memory filtered rewrites never spike RSS before admission.
+    /// Scans identities in explicit bounded 65,536-row `read_range` windows
+    /// (and slices resident addresses into the same windows) so fallback
+    /// readers inheriting `IndexReader::read_range_stream` never materialize
+    /// the entire identity column before strict-memory admission, stopping on
+    /// the first excluded row.
     pub(crate) async fn can_copy_unchanged(
         &self,
         filter: Option<&OldIndexDataFilter>,
@@ -2301,21 +2303,23 @@ impl PartitionDocuments {
         if self.num_docs == 0 {
             return Ok(true);
         }
+        const CAN_COPY_WINDOW_ROWS: usize = 65_536;
         if let Some(row_ids) = self.shared_addresses.load().upgrade() {
-            return Ok(filter.filter_row_ids(&row_ids).true_count() == self.num_docs);
+            for start in (0..row_ids.len()).step_by(CAN_COPY_WINDOW_ROWS) {
+                let len = (row_ids.len() - start).min(CAN_COPY_WINDOW_ROWS);
+                let window = row_ids.slice(start, len);
+                if filter.filter_row_ids(&window).true_count() != len {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
-        const CAN_COPY_STREAM_BATCH_ROWS: u64 = 65_536;
         let reader = self.reader().await?;
-        let mut stream = reader
-            .read_range_stream(
-                0..self.num_docs,
-                Some(&[self.identity_column]),
-                CAN_COPY_STREAM_BATCH_ROWS,
-                1,
-            )
-            .await?;
-        let mut seen = 0usize;
-        while let Some(batch) = futures::TryStreamExt::try_next(&mut stream).await? {
+        for start in (0..self.num_docs).step_by(CAN_COPY_WINDOW_ROWS) {
+            let end = (start + CAN_COPY_WINDOW_ROWS).min(self.num_docs);
+            let batch = reader
+                .read_range(start..end, Some(&[self.identity_column]))
+                .await?;
             let row_ids = required_u64_column(&batch, self.identity_column, &self.path)?;
             if row_ids.null_count() != 0 {
                 return Err(corrupt_docs(
@@ -2323,19 +2327,20 @@ impl PartitionDocuments {
                     format!("{} contains null values", self.identity_column),
                 ));
             }
-            if filter.filter_row_ids(row_ids).true_count() != row_ids.len() {
+            let expected = end - start;
+            if row_ids.len() != expected {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "{} returned {} rows for range {start}..{end}",
+                        self.identity_column,
+                        row_ids.len()
+                    ),
+                ));
+            }
+            if filter.filter_row_ids(row_ids).true_count() != expected {
                 return Ok(false);
             }
-            seen = seen.saturating_add(row_ids.len());
-        }
-        if seen != self.num_docs {
-            return Err(corrupt_docs(
-                &self.path,
-                format!(
-                    "{} has {seen} rows but the file footer reports {}",
-                    self.identity_column, self.num_docs
-                ),
-            ));
         }
         Ok(true)
     }

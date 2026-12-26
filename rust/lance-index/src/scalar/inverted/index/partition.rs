@@ -2184,18 +2184,23 @@ impl InvertedPartition {
                     .is_none()
                         && posting_file_may_expand);
                 posting_upload_bound =
-                    crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                    crate::scalar::lance_format::index_file_rewrite_upload_bound_bytes(
+                        self.store.as_ref(),
+                        &posting_src,
+                        Some(posting_reader_raw.as_ref()),
                         dest_store,
-                        (!posting_format_may_expand)
-                            .then_some(posting_size)
-                            .flatten(),
+                        posting_size,
+                        posting_format_may_expand,
                     );
-                let token_upload = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
-                    dest_store,
-                    (!token_format_may_expand)
-                        .then_some(token_size.or(Some(tokens_resident_bytes as u64)))
-                        .flatten(),
-                );
+                let token_upload =
+                    crate::scalar::lance_format::index_file_rewrite_upload_bound_bytes(
+                        self.store.as_ref(),
+                        &token_src,
+                        None,
+                        dest_store,
+                        token_size.or(Some(tokens_resident_bytes as u64)),
+                        token_format_may_expand,
+                    );
                 let doc_upload = crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
                     dest_store,
                     &docs,
