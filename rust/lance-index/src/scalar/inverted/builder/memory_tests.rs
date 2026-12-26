@@ -6376,45 +6376,102 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
 }
 
 #[test]
-fn test_remap_max_concurrency_bounds_constrained_cgroups() {
-    use super::remap::remap_max_concurrency;
+fn test_remap_concurrency_and_admission_bounds_constrained_cgroups() {
+    use super::remap::plan_remap_concurrency_and_admission;
+
     // Non-copyable (same-store) remaps always remain sequential.
     assert_eq!(
-        remap_max_concurrency(false, false, None, 512 << 20, 16, 32),
+        plan_remap_concurrency_and_admission(false, false, None, 512 << 20, 0, 16, 32)
+            .max_concurrency,
         1
     );
     assert_eq!(
-        remap_max_concurrency(false, true, Some(512 << 20), 128 << 20, 16, 32),
-        1
-    );
-
-    // Constrained cgroup tiers scale bounded concurrency with budget / 32 MiB
-    // up to 4 and degrade to 1 below 64 MiB.
-    assert_eq!(
-        remap_max_concurrency(true, true, Some(512 << 20), 128 << 20, 14, 32),
+        plan_remap_concurrency_and_admission(true, true, Some(512 << 20), 128 << 20, 0, 14, 32)
+            .max_concurrency,
         4
     );
     assert_eq!(
-        remap_max_concurrency(true, true, Some(256 << 20), 64 << 20, 14, 32),
+        plan_remap_concurrency_and_admission(false, true, Some(512 << 20), 128 << 20, 0, 16, 32)
+            .max_concurrency,
+        1
+    );
+
+    // Constrained cgroup tiers scale bounded concurrency up to 4 (512M) / 2
+    // (256M) when full quarter-limit budget is available, and degrade to 1
+    // below 64 MiB (128M cgroup or 1 MiB fallback).
+    assert_eq!(
+        plan_remap_concurrency_and_admission(true, true, Some(256 << 20), 64 << 20, 0, 14, 32)
+            .max_concurrency,
         2
     );
     assert_eq!(
-        remap_max_concurrency(true, true, Some(128 << 20), 32 << 20, 14, 32),
+        plan_remap_concurrency_and_admission(true, true, Some(128 << 20), 32 << 20, 0, 14, 32)
+            .max_concurrency,
         1
     );
     assert_eq!(
-        remap_max_concurrency(true, true, Some(512 << 20), 1 << 20, 14, 32),
+        plan_remap_concurrency_and_admission(true, true, Some(512 << 20), 1 << 20, 0, 14, 32)
+            .max_concurrency,
         1
     );
-    // An explicit memory_limit_mb exceeding the cgroup limit still caps
-    // concurrency by cgroup_limit / 4.
+
+    // Regression: explicit override (`memory_limit_mb(512)` or
+    // `LANCE_FTS_PARTITION_SIZE`) inside a 256 MiB cgroup must bound BOTH
+    // `max_concurrency` AND the concurrent admission pool (`partition_pool_bytes`
+    // / `budget_semaphore`) by `cgroup_limit / 4 - resident_open_bytes` (64 MiB),
+    // never admitting two 144 MiB DocSets concurrently (288 MiB > 256 MiB cgroup).
+    let override_plan =
+        plan_remap_concurrency_and_admission(true, true, Some(256 << 20), 512 << 20, 0, 2, 2);
+    assert_eq!(override_plan.max_concurrency, 2);
+    assert!(override_plan.parallel_available_budget_bytes <= (64 << 20));
+    assert!(override_plan.partition_pool_bytes <= (48 << 20));
+    assert!(override_plan.total_permits <= 48);
     assert_eq!(
-        remap_max_concurrency(true, true, Some(256 << 20), 512 << 20, 14, 32),
-        2
+        override_plan.exclusive_available_budget_bytes,
+        (512 << 20) - (64 << 10)
     );
-    // Unconstrained cgroups preserve full partition/CPU concurrency.
-    assert_eq!(
-        remap_max_concurrency(true, false, None, 1024 << 20, 20, 32),
-        20
+    let doc_load_144mib = 144 << 20;
+    assert!(
+        doc_load_144mib > override_plan.partition_pool_bytes,
+        "144 MiB partition must defer to exclusive retry instead of concurrent admission"
     );
+
+    // Aggregate semaphore admission across concurrent partitions cannot exceed
+    // the constrained pool: two 30 MiB partitions serialize while two 20 MiB
+    // partitions (40 MiB <= 47 MiB pool <= 64 MiB cgroup share) fit concurrently.
+    let sem = tokio::sync::Semaphore::new(override_plan.total_permits);
+    let p1 = sem
+        .try_acquire_many(30)
+        .expect("first 30 MiB partition fits in constrained pool");
+    assert!(
+        sem.try_acquire_many(30).is_err(),
+        "second 30 MiB partition must not admit concurrently past 64 MiB constrained share"
+    );
+    drop(p1);
+    let q1 = sem
+        .try_acquire_many(20)
+        .expect("first 20 MiB partition fits");
+    let q2 = sem
+        .try_acquire_many(20)
+        .expect("second 20 MiB partition fits within 47 MiB pool");
+    drop((q1, q2));
+
+    // Resident allocations deduct from the constrained cgroup share too:
+    // 40 MiB resident inside a 256 MiB cgroup leaves 24 MiB (< 64 MiB) -> serializes.
+    let resident_plan = plan_remap_concurrency_and_admission(
+        true,
+        true,
+        Some(256 << 20),
+        512 << 20,
+        40 << 20,
+        2,
+        2,
+    );
+    assert_eq!(resident_plan.max_concurrency, 1);
+
+    // Unconstrained cgroups preserve full partition/CPU concurrency and pool.
+    let unconstrained =
+        plan_remap_concurrency_and_admission(true, false, None, 1024 << 20, 0, 20, 32);
+    assert_eq!(unconstrained.max_concurrency, 20);
+    assert!(unconstrained.partition_pool_bytes > (900 << 20));
 }

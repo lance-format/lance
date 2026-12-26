@@ -8,34 +8,102 @@ use super::*;
 // partitions without over-reserving 256 MiB of read-window permits per partition.
 pub(super) const REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
 
-pub(super) fn remap_max_concurrency(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RemapConcurrencyPlan {
+    pub(super) max_concurrency: usize,
+    pub(super) initial_exclusive: bool,
+    pub(super) parallel_available_budget_bytes: usize,
+    pub(super) exclusive_available_budget_bytes: usize,
+    pub(super) oversized_headroom_bytes: usize,
+    pub(super) partition_pool_bytes: usize,
+    pub(super) total_permits: usize,
+    pub(super) multi_partition_write_buffer_bytes: Option<u64>,
+}
+
+pub(super) fn plan_remap_concurrency_and_admission(
     can_copy: bool,
     sequential_writes: bool,
     constrained_cgroup_limit: Option<u64>,
-    budget_after_tokens: usize,
+    raw_budget_bytes: usize,
+    resident_open_bytes: usize,
     partition_count: usize,
     compute_cpus: usize,
-) -> usize {
-    if !can_copy {
-        return 1;
-    }
-    let max_by_budget = (budget_after_tokens / (4 * 64 * 1024)).max(1);
-    let base_cap = compute_cpus.min(partition_count).min(max_by_budget).max(1);
-    if sequential_writes {
-        // Under constrained Linux cgroups (< 2 GiB), `budget_semaphore` still
-        // enforces the aggregate `raw_budget_bytes` ceiling across concurrent
-        // partitions. Allow bounded concurrency (~1 partition per 32 MiB of
-        // budget, capped at 4) so multi-partition cloud remaps overlap RTTs
-        // without exceeding tight cgroup limits, while degrading to 1 below
-        // 64 MiB (e.g. 128 MiB cgroups or tiny explicit budgets).
-        let effective_budget = constrained_cgroup_limit.map_or(budget_after_tokens, |limit| {
+) -> RemapConcurrencyPlan {
+    let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_open_bytes);
+    let exclusive_available_budget_bytes = budget_after_tokens.saturating_sub(64 * 1024);
+    // Under constrained Linux cgroups (< 2 GiB), cap both concurrency and the
+    // concurrent admission pool (`parallel_available_budget_bytes`,
+    // `partition_pool_bytes`, `budget_semaphore`) using the actual constrained
+    // cgroup share after resident allocations (`cgroup_limit / 4 -
+    // resident_open_bytes`). Explicit overrides (`memory_limit_mb`,
+    // `LANCE_FTS_PARTITION_SIZE`) above that share still run one partition at
+    // a time via exclusive fallback, but can never admit multiple large
+    // partitions concurrently past the cgroup limit.
+    let concurrent_budget_after_tokens = if sequential_writes {
+        constrained_cgroup_limit.map_or(budget_after_tokens, |limit| {
             let cgroup_share = usize::try_from(limit / 4).unwrap_or(usize::MAX);
-            budget_after_tokens.min(cgroup_share)
-        });
-        let constrained_cap = (effective_budget / (32 << 20)).clamp(1, 4);
-        base_cap.min(constrained_cap)
+            let cgroup_after_tokens = cgroup_share.saturating_sub(resident_open_bytes);
+            budget_after_tokens.min(cgroup_after_tokens)
+        })
     } else {
-        base_cap
+        budget_after_tokens
+    };
+
+    let max_concurrency = if !can_copy {
+        1
+    } else {
+        let max_by_budget = (concurrent_budget_after_tokens / (4 * 64 * 1024)).max(1);
+        let base_cap = compute_cpus.min(partition_count).min(max_by_budget).max(1);
+        if sequential_writes {
+            let constrained_cap = (concurrent_budget_after_tokens / (32 << 20)).clamp(1, 4);
+            base_cap.min(constrained_cap)
+        } else {
+            base_cap
+        }
+    };
+
+    let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
+    let parallel_available_budget_bytes =
+        concurrent_budget_after_tokens.saturating_sub(pre_open_overhead_bytes);
+    let initial_exclusive = max_concurrency <= 1 || !can_copy;
+    let initial_available_budget_bytes = if initial_exclusive {
+        exclusive_available_budget_bytes
+    } else {
+        parallel_available_budget_bytes
+    };
+    let oversized_headroom_bytes =
+        if partition_count > 1 && !initial_exclusive && initial_available_budget_bytes >= (4 << 20)
+        {
+            (initial_available_budget_bytes / 4).min(64 << 20)
+        } else {
+            0
+        };
+    let partition_pool_bytes = initial_available_budget_bytes
+        .saturating_sub(oversized_headroom_bytes)
+        .max(1);
+    let total_permits = (partition_pool_bytes >> 20).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+    let multi_partition_write_buffer_bytes = (max_concurrency > 1).then(|| {
+        let effective_raw = if sequential_writes {
+            constrained_cgroup_limit.map_or(raw_budget_bytes, |limit| {
+                raw_budget_bytes.min(usize::try_from(limit / 4).unwrap_or(usize::MAX))
+            })
+        } else {
+            raw_budget_bytes
+        };
+        let per_part =
+            (effective_raw / max_concurrency.saturating_mul(16).max(1)).clamp(256 << 10, 8 << 20);
+        u64::try_from(per_part).unwrap_or(8 << 20)
+    });
+
+    RemapConcurrencyPlan {
+        max_concurrency,
+        initial_exclusive,
+        parallel_available_budget_bytes,
+        exclusive_available_budget_bytes,
+        oversized_headroom_bytes,
+        partition_pool_bytes,
+        total_permits,
+        multi_partition_write_buffer_bytes,
     }
 }
 
@@ -427,25 +495,22 @@ impl InvertedIndexBuilder {
             .map(|tokens| tokens.deep_size_of())
             .sum::<usize>()
             .saturating_add(existing_partition_overhead_bytes);
-        let budget_after_tokens = raw_budget_bytes.saturating_sub(resident_open_bytes);
-        let max_concurrency = remap_max_concurrency(
+        let concurrency_plan = plan_remap_concurrency_and_admission(
             can_copy,
             policy.write_options.sequential_writes,
             policy.constrained_cgroup_limit,
-            budget_after_tokens,
+            raw_budget_bytes,
+            resident_open_bytes,
             self.partitions.len(),
             get_num_compute_intensive_cpus(),
         );
+        let max_concurrency = concurrency_plan.max_concurrency;
         let (write_store, applied_write_buffer_bytes) = {
             let explicit_write_buffer = self.params.memory_limit_mb.map(|mb| {
                 let limit = (mb << 20).max(1 << 20);
                 (limit / 8).clamp(64 << 10, 8 << 20).min(limit)
             });
-            let multi_partition_write_buffer = (max_concurrency > 1).then(|| {
-                let per_part = (raw_budget_bytes / max_concurrency.saturating_mul(16).max(1))
-                    .clamp(256 << 10, 8 << 20);
-                u64::try_from(per_part).unwrap_or(8 << 20)
-            });
+            let multi_partition_write_buffer = concurrency_plan.multi_partition_write_buffer_bytes;
             let requested_write_buffer = [
                 policy.write_buffer_bytes,
                 explicit_write_buffer,
@@ -483,29 +548,12 @@ impl InvertedIndexBuilder {
             self.params.block_size,
         );
 
-        let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
-        let parallel_available_budget_bytes =
-            budget_after_tokens.saturating_sub(pre_open_overhead_bytes);
-        let exclusive_available_budget_bytes = budget_after_tokens.saturating_sub(64 * 1024);
-        let initial_exclusive = max_concurrency <= 1 || !can_copy;
-        let available_budget_bytes = if initial_exclusive {
-            exclusive_available_budget_bytes
-        } else {
-            parallel_available_budget_bytes
-        };
-        let oversized_headroom_bytes = if self.partitions.len() > 1
-            && !initial_exclusive
-            && available_budget_bytes >= (4 << 20)
-        {
-            (available_budget_bytes / 4).min(64 << 20)
-        } else {
-            0
-        };
-        let partition_pool_bytes = available_budget_bytes
-            .saturating_sub(oversized_headroom_bytes)
-            .max(1);
-        let total_permits =
-            (partition_pool_bytes >> 20).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+        let initial_exclusive = concurrency_plan.initial_exclusive;
+        let parallel_available_budget_bytes = concurrency_plan.parallel_available_budget_bytes;
+        let exclusive_available_budget_bytes = concurrency_plan.exclusive_available_budget_bytes;
+        let oversized_headroom_bytes = concurrency_plan.oversized_headroom_bytes;
+        let partition_pool_bytes = concurrency_plan.partition_pool_bytes;
+        let total_permits = concurrency_plan.total_permits;
         let budget_semaphore = Arc::new(tokio::sync::Semaphore::new(total_permits));
         let oversized_gate = Arc::new(tokio::sync::Mutex::new(()));
         let cancel_siblings = Arc::new(std::sync::atomic::AtomicBool::new(false));
