@@ -2836,12 +2836,30 @@ impl PartitionDocuments {
                             self.shared_addresses.load().strong_count() > 0
                         }
                     } else if self.index_cache.is_enabled() {
-                        match fetch_active_warm_ram_entry(&self.index_cache, &row_ids_key).await {
-                            Some(actual) => {
-                                self.shared_addresses.store(Arc::downgrade(&actual.row_ids));
-                                true
+                        if self.index_cache.peek_resident_with_key(&row_ids_key).await {
+                            match self
+                                .index_cache
+                                .with_load_origin(CacheLoadOrigin::Warm)
+                                .get_resident_with_key(&row_ids_key)
+                                .await
+                            {
+                                Some(actual) => {
+                                    self.shared_addresses.store(Arc::downgrade(&actual.row_ids));
+                                    true
+                                }
+                                None => false,
                             }
-                            None => false,
+                        } else if self.shared_addresses.load().strong_count() > 0 {
+                            match fetch_active_warm_ram_entry(&self.index_cache, &row_ids_key).await
+                            {
+                                Some(actual) => {
+                                    self.shared_addresses.store(Arc::downgrade(&actual.row_ids));
+                                    true
+                                }
+                                None => false,
+                            }
+                        } else {
+                            false
                         }
                     } else {
                         self.shared_addresses.load().strong_count() > 0
@@ -4142,18 +4160,25 @@ impl PartitionDocuments {
                     let lengths = self.lengths_from_batch(&batch)?;
                     let raw = required_u64_column(&batch, identity, &self.path)?;
                     validate_document_identities(raw, self.num_docs, &self.path)?;
-                    // Never replace the array behind another reader's weak projection
-                    // when a demand read or another prewarm won the race.
                     let row_ids_owned = Arc::new(raw.clone());
-                    let cached_row_ids = warm_cache
-                        .get_or_insert_with_key(row_ids_key.clone(), || async move {
-                            Ok(CachedDocRowIds {
-                                row_ids: row_ids_owned,
+                    let row_ids = if cache_backed {
+                        // In physically-prefixed caches, never replace the array behind
+                        // another reader's weak projection when a demand read or another
+                        // prewarm won the race.
+                        let cached_row_ids = warm_cache
+                            .get_or_insert_with_key(row_ids_key.clone(), || async move {
+                                Ok(CachedDocRowIds {
+                                    row_ids: row_ids_owned,
+                                })
                             })
-                        })
-                        .await?;
-                    let row_ids = cached_row_ids.row_ids.clone();
-                    self.shared_addresses.store(Arc::downgrade(&row_ids));
+                            .await?;
+                        cached_row_ids.row_ids.clone()
+                    } else {
+                        row_ids_owned
+                    };
+                    if cache_backed {
+                        self.shared_addresses.store(Arc::downgrade(&row_ids));
+                    }
 
                     let projection = if let Some(remapping) = &self.batch_remapper {
                         // Tagged asynchronous path.
@@ -4190,6 +4215,15 @@ impl PartitionDocuments {
                             .await?;
                         self.shared_projection.store(Arc::downgrade(&cached_proj));
                     } else {
+                        warm_cache
+                            .insert_with_key(
+                                &row_ids_key,
+                                Arc::new(CachedDocRowIds {
+                                    row_ids: row_ids.clone(),
+                                }),
+                            )
+                            .await;
+                        self.shared_addresses.store(Arc::downgrade(&row_ids));
                         // A concurrent single-column request may win either OnceCell.
                         // Awaiting the accessors below joins that initialization without
                         // replacing the already-published value.
@@ -4268,23 +4302,23 @@ impl PartitionDocuments {
         let status = self.prewarm_status_async(false).await;
         if !status.projection_resident {
             if cache_backed
-                && fetch_active_warm_ram_entry(&warm_cache, &proj_key)
-                    .await
-                    .is_none()
                 && let Some(pinned) = self
                     .shared_projection
                     .load()
                     .upgrade()
                     .or_else(|| self.projection.get().cloned())
+                && fetch_active_warm_ram_entry(&warm_cache, &proj_key)
+                    .await
+                    .is_none()
             {
                 warm_cache.insert_with_key(&proj_key, pinned.clone()).await;
                 self.shared_projection.store(Arc::downgrade(&pinned));
             }
             if warm_cache.is_enabled()
+                && let Some(pinned_arr) = self.shared_addresses.load().upgrade()
                 && fetch_active_warm_ram_entry(&warm_cache, &row_ids_key)
                     .await
                     .is_none()
-                && let Some(pinned_arr) = self.shared_addresses.load().upgrade()
             {
                 warm_cache
                     .insert_with_key(

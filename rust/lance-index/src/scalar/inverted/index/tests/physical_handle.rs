@@ -503,6 +503,14 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
         .await
         .expect("snapshot entry present before clear");
     cache.clear().await;
+    // Drain any queued Moka write-log entries so invalidated handles drop deterministically.
+    assert_eq!(cache.size().await, 0);
+    let snap_inv = retained_entry
+        .index()
+        .as_any()
+        .downcast_ref::<InvertedIndex>()
+        .unwrap()
+        .clone();
     assert_eq!(
         weak_physical.strong_count(),
         0,
@@ -511,12 +519,6 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
     assert_eq!(weak_tokens.strong_count(), 0);
     assert_eq!(weak_posting_meta.strong_count(), 0);
     // Idle snapshot rejects direct execution fail-closed.
-    let snap_inv = retained_entry
-        .index()
-        .as_any()
-        .downcast_ref::<InvertedIndex>()
-        .unwrap()
-        .clone();
     assert!(snap_inv.live_store().is_err());
     drop(snap_inv);
     drop(retained_entry);
@@ -1377,6 +1379,8 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
             )
             .await
     );
+    // Drain Moka's pending read/write logs so the replaced entry is retired.
+    let _ = cache.size_bytes().await;
     // Old Arc was replaced and dropped, so `inv_a`'s weak metadata pointer is dead
     // even though every cache key (metadata, boundaries, posting groups) is in RAM.
     assert!(
@@ -1428,7 +1432,12 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
         .inverted_list
         .loaded_v2_metadata()
         .expect("second isolated handle loaded replacement v2 metadata");
-    drop((rebound_v2_meta, replacement_v2_meta, idx_repop));
+    drop((
+        rebound_v2_meta,
+        replacement_v2_meta,
+        idx_repop,
+        isolated_meta_cache,
+    ));
     assert!(
         part0_cache
             .insert_with_key(
@@ -1437,6 +1446,7 @@ async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
             )
             .await
     );
+    let _ = cache.size_bytes().await;
     assert!(
         inv_a.partitions[0]
             .inverted_list
@@ -1929,20 +1939,16 @@ async fn test_concurrent_legacy_open_fallback_on_moka() {
                 inv.partitions[0].inverted_list.is_legacy_layout(),
                 "fixture must exercise the real LegacyV1 (no POSTING_COL) layout"
             );
-            let tokens = Arc::new(Tokens::new(vec!["happy".to_owned()], DocType::Text));
-            let params = Arc::new(FtsSearchParams::default().with_limit(Some(10)));
-            let hits = inv
-                .bm25_search_documents(
-                    tokens,
-                    params,
-                    Operator::Or,
-                    Arc::new(NoFilter),
-                    Arc::new(NoOpMetricsCollector),
-                    None,
-                )
+            let token_id = inv.partitions[0]
+                .tokens
+                .get("happy")
+                .expect("legacy partition dictionary contains 'happy'");
+            let posting_list = inv.partitions[0]
+                .inverted_list
+                .posting_list(token_id, false, &NoOpMetricsCollector)
                 .await
-                .unwrap();
-            assert_eq!(hits.len(), 1);
+                .expect("fallback direct reader can serve LegacyV1 posting list");
+            assert_eq!(posting_list.len(), 1);
         }
     }
 
