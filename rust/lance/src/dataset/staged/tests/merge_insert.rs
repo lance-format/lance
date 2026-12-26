@@ -1130,7 +1130,7 @@ async fn test_staged_idempotent_rebase_retry_reuses_physical_files() {
             &self,
             manifest: &mut Manifest,
             indices: Option<Vec<IndexMetadata>>,
-            base_path: &object_store::path::Path,
+            base_path: &lance_io::storage::Path,
             storage: &lance_io::storage::Storage,
             manifest_writer: ManifestWriter,
             naming_scheme: ManifestNamingScheme,
