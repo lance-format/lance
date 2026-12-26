@@ -657,7 +657,7 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
 
     let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
     let declared = Field::from(field);
-    let src_type = expr
+    let mut src_type = expr
         .get_type(&df_schema)
         .map_err(box_error)
         .context(InvalidInputSnafu {})?;
@@ -666,18 +666,28 @@ fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str
     // out in the logical layout.
     let assigned = assignment_field(&declared, Some(&src_type), &field.name)?;
     let dest_type = assigned.data_type().clone();
+    // A `CASE` has the type of its first branch until optimization coerces all
+    // branches to one type, which is the type that is cast.
+    let coerced = planner
+        .optimize_expr(expr.clone())
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})?;
+    let coerced_type = coerced
+        .get_type(&df_schema)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})?;
     if has_json_fields(&assigned) {
-        // A `CASE` has the type of its first branch until optimization coerces all
-        // branches to one type, which is the type that is cast. Use it only for this
-        // check: coercion drops the markers of JSON fields.
-        let coerced_type = planner
-            .optimize_expr(expr.clone())
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?
-            .get_type(&df_schema)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
+        // Use it only for this check: coercion drops the markers of JSON fields.
         check_json_source(&assigned, &coerced_type, &field.name)?;
+    } else if src_type == dest_type
+        && dest_type == *declared.data_type()
+        && !coerced_type.equals_datatype(&dest_type)
+    {
+        // Such as `CASE WHEN x > 0 THEN x ELSE 0 END` on an `Int32` column, which
+        // is an `Int64` like the 0. Blob v2 fields are not assigned their declared
+        // type and are laid out by `apply_updates`.
+        expr = coerced;
+        src_type = coerced_type;
     }
     // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
     // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
@@ -1993,7 +2003,7 @@ mod tests {
     };
     use arrow_buffer::OffsetBuffer;
     use arrow_cast::display::array_value_to_string;
-    use arrow_schema::{Field, Schema as ArrowSchema};
+    use arrow_schema::{Field, Schema as ArrowSchema, TimeUnit};
     use arrow_select::concat::concat_batches;
     use futures::{TryStreamExt, future::try_join_all};
     use lance_arrow::ARROW_EXT_NAME_KEY;
@@ -2438,6 +2448,78 @@ mod tests {
         let actual = updated.scan().try_into_batch().await.unwrap();
         let expected = StringArray::from(vec![Some("a!"), None, Some("b!"), None]);
         assert_eq!(actual["name"].as_string::<i32>(), &expected);
+    }
+
+    /// A `CASE` that keeps the column in its first branch is cast to the column's
+    /// type when another branch, such as an integer literal, has a wider one.
+    #[rstest]
+    #[case::int32("i", "CASE WHEN i > 1 THEN i ELSE 0 END", &["0", "2", "0"])]
+    #[case::int32_nested(
+        "i",
+        "CASE WHEN i > 1 THEN i ELSE CASE WHEN i = 1 THEN 7 END END",
+        &["7", "2", ""]
+    )]
+    #[case::uint8("u", "CASE WHEN u > 1 THEN u ELSE 0 END", &["0", "2", "0"])]
+    #[case::float32("f", "CASE WHEN i > 1 THEN f ELSE 0.5 END", &["0.5", "2.5", "0.5"])]
+    #[case::decimal("d", "CASE WHEN i > 1 THEN d ELSE 0 END", &["0.00", "2.50", "0.00"])]
+    #[case::timestamp(
+        "t",
+        "CASE WHEN i > 1 THEN t ELSE timestamp '2024-01-02 00:00:00' END",
+        &["2024-01-02T00:00:00", "1970-01-01T00:00:02", "2024-01-02T00:00:00"]
+    )]
+    #[case::list("l", "CASE WHEN i > 1 THEN l ELSE [7] END", &["[7]", "[2]", "[7]"])]
+    #[tokio::test]
+    async fn test_update_case_casts_wider_branch(
+        #[case] column: &str,
+        #[case] value: &str,
+        #[case] expected: &[&str],
+    ) {
+        let integers = Int32Array::from(vec![Some(1), Some(2), None]);
+        let halves = Float64Array::from(vec![1.5, 2.5, 3.5]);
+        let cast =
+            |values: &dyn Array, data_type: DataType| arrow_cast::cast(values, &data_type).unwrap();
+        let list = ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some([Some(1)]),
+            Some([Some(2)]),
+            None,
+        ]);
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            ("i", Arc::new(integers.clone()) as ArrayRef, true),
+            ("u", cast(&integers, DataType::UInt8), true),
+            ("f", cast(&halves, DataType::Float32), true),
+            ("d", cast(&halves, DataType::Decimal128(10, 2)), true),
+            (
+                "t",
+                cast(
+                    &cast(&integers, DataType::Timestamp(TimeUnit::Second, None)),
+                    DataType::Timestamp(TimeUnit::Millisecond, None),
+                ),
+                true,
+            ),
+            ("l", Arc::new(list) as ArrayRef, true),
+        ])
+        .unwrap();
+        let dataset = InsertBuilder::new("memory://")
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+
+        let updated = UpdateBuilder::new(Arc::new(dataset))
+            .set(column, value)
+            .unwrap()
+            .build()
+            .unwrap()
+            .execute()
+            .await
+            .unwrap()
+            .new_dataset;
+
+        let actual = updated.scan().try_into_batch().await.unwrap();
+        assert_eq!(actual[column].data_type(), batch[column].data_type());
+        let values = (0..actual.num_rows())
+            .map(|row| array_value_to_string(&actual[column], row).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected);
     }
 
     #[rstest]
