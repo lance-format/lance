@@ -12,7 +12,9 @@ use arrow_array::{
     StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use datafusion::prelude::SessionContext;
+use datafusion::functions_aggregate::expr_fn::{array_agg, sum};
+use datafusion::logical_expr::ExprFunctionExt;
+use datafusion::prelude::{SessionContext, col, ident, lit};
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use datafusion_substrait::substrait::proto::{
     AggregateFunction, AggregateRel, Expression, FunctionArgument, Plan, PlanRel, Rel, RelRoot,
@@ -2201,6 +2203,42 @@ async fn aggregate_builder_column_names(#[case] column: &str, #[case] expected: 
         batch.column(0).as_primitive::<Int64Type>().values(),
         &[expected]
     );
+}
+
+/// The names in a DataFusion expression are final, also if another case exists.
+#[tokio::test]
+async fn aggregate_expressions_keep_their_column_names() {
+    let dataset = mixed_case_dataset().await;
+    for (group_by, aggregate) in [
+        (vec![], sum(col("\"USERID\""))),
+        (vec![], sum(ident("LOWER"))),
+        (vec![ident("USERID")], sum(col("lower"))),
+        (
+            vec![],
+            sum(col("lower"))
+                .filter(ident("USERID").gt(lit(0)))
+                .build()
+                .unwrap(),
+        ),
+        (
+            vec![],
+            array_agg(col("lower"))
+                .order_by(vec![ident("USERID").sort(true, true)])
+                .build()
+                .unwrap(),
+        ),
+    ] {
+        let mut scan = dataset.scan();
+        let result = match scan.aggregate(AggregateExpr::datafusion(group_by, vec![aggregate])) {
+            Ok(scan) => scan.try_into_batch().await,
+            Err(error) => Err(error),
+        };
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("USERID") || error.contains("LOWER"),
+            "{error}"
+        );
+    }
 }
 
 #[tokio::test]

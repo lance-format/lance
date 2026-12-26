@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
-use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRewriter};
+use datafusion::common::{Column, DFSchema, TableReference};
 use datafusion::functions::utils::make_scalar_function;
 use datafusion::functions_aggregate::{
     self,
@@ -24,7 +24,7 @@ use datafusion::functions_aggregate::{
     min_max::{Max, Min},
     sum::Sum,
 };
-use datafusion::logical_expr::{Expr, col, ident, lit};
+use datafusion::logical_expr::{Expr, lit};
 use datafusion::optimizer::analyzer::type_coercion::TypeCoercionRewriter;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode, PhysicalGroupBy};
@@ -98,9 +98,9 @@ impl AggregateExpr {
     /// Parse into a unified Aggregate structure.
     ///
     /// For Substrait, this parses the bytes into DataFusion expressions.
-    /// For DataFusion, this resolves the column names and wraps the expressions.
+    /// For DataFusion, this resolves the names from the builder and wraps the expressions.
     ///
-    /// The schema is used to resolve field references and column names.
+    /// The schema is used to resolve field references and names from the builder.
     pub(super) fn parse(self, schema: Arc<ArrowSchema>) -> Result<Aggregate> {
         match self {
             #[cfg(feature = "substrait")]
@@ -120,7 +120,7 @@ impl AggregateExpr {
                 let resolve = |exprs: Vec<Expr>| {
                     exprs
                         .into_iter()
-                        .map(|expr| resolve_columns(expr, &schema))
+                        .map(|expr| resolve_builder_columns(expr, &schema))
                         .collect::<Result<Vec<_>>>()
                 };
                 Ok(Aggregate::new(resolve(group_by)?, resolve(aggregates)?))
@@ -129,15 +129,35 @@ impl AggregateExpr {
     }
 }
 
-/// Keep a column name that `schema` has. Read any other name as a SQL
-/// identifier: lowercase, unless it is in double quotes.
-fn resolve_columns(expr: Expr, schema: &ArrowSchema) -> Result<Expr> {
+/// Marks a column whose name from the builder has not been compared with a schema.
+const UNRESOLVED: &str = "lance: unresolved builder column";
+
+/// Refer to a column by the name given to the builder. Without a schema, a name
+/// such as `UserId` can be the exact name or a SQL identifier for `userid`.
+fn builder_column(name: impl Into<String>) -> Expr {
+    let name = name.into();
+    let identifier = Column::from(name.as_str());
+    if identifier == Column::from_name(name.as_str()) {
+        Expr::Column(identifier)
+    } else {
+        Expr::Column(Column::new(Some(TableReference::bare(UNRESOLVED)), name))
+    }
+}
+
+/// Keep a name from the builder that `schema` has, and read any other as a SQL
+/// identifier. Columns of expressions that the caller made are already resolved.
+fn resolve_builder_columns(expr: Expr, schema: &ArrowSchema) -> Result<Expr> {
     Ok(expr
         .transform(|expr| match expr {
             Expr::Column(column)
-                if column.relation.is_none() && schema.field_with_name(&column.name).is_err() =>
+                if column.relation.as_ref().map(|r| r.table()) == Some(UNRESOLVED) =>
             {
-                Ok(Transformed::yes(col(column.name)))
+                let column = if schema.field_with_name(&column.name).is_ok() {
+                    Column::from_name(column.name)
+                } else {
+                    Column::from(column.name)
+                };
+                Ok(Transformed::yes(Expr::Column(column)))
             }
             _ => Ok(Transformed::no(expr)),
         })?
@@ -149,6 +169,9 @@ fn resolve_columns(expr: Expr, schema: &ArrowSchema) -> Result<Expr> {
 /// Pass a column name exactly as the dataset has it, such as `UserId`. A name the
 /// dataset does not have is read as a SQL identifier: lowercase, unless it is in
 /// double quotes.
+///
+/// An output column without an alias is named after the column that was read, such as
+/// `sum(UserId)`. Use `alias` to look up a result by a name of your own.
 ///
 /// The const generic `HAS_PENDING` tracks whether there's a pending aggregate that can be aliased.
 /// When `HAS_PENDING` is `true`, the last item in `aggregates` is the pending aggregate.
@@ -188,7 +211,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Multiple invocations will add to the list (not replace it).
     /// E.g. `.group_by("x").group_by("y")` will group by both `x` and `y`.
     pub fn group_by(mut self, column: impl Into<String>) -> AggregateExprBuilder<false> {
-        self.group_by.push(ident(column.into()));
+        self.group_by.push(builder_column(column));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -204,7 +227,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
         columns: impl IntoIterator<Item = impl Into<String>>,
     ) -> AggregateExprBuilder<false> {
         for column in columns {
-            self.group_by.push(ident(column.into()));
+            self.group_by.push(builder_column(column));
         }
         AggregateExprBuilder {
             group_by: self.group_by,
@@ -228,7 +251,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// is not NULL.
     pub fn count(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::count::count(ident(column.into())));
+            .push(functions_aggregate::count::count(builder_column(column)));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -238,7 +261,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add SUM(column) aggregate.
     pub fn sum(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::sum::sum(ident(column.into())));
+            .push(functions_aggregate::sum::sum(builder_column(column)));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -248,7 +271,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add AVG(column) aggregate.
     pub fn avg(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::average::avg(ident(column.into())));
+            .push(functions_aggregate::average::avg(builder_column(column)));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -258,7 +281,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add MIN(column) aggregate.
     pub fn min(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::min_max::min(ident(column.into())));
+            .push(functions_aggregate::min_max::min(builder_column(column)));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -268,7 +291,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
     /// Add MAX(column) aggregate.
     pub fn max(mut self, column: impl Into<String>) -> AggregateExprBuilder<true> {
         self.aggregates
-            .push(functions_aggregate::min_max::max(ident(column.into())));
+            .push(functions_aggregate::min_max::max(builder_column(column)));
         AggregateExprBuilder {
             group_by: self.group_by,
             aggregates: self.aggregates,
@@ -331,10 +354,7 @@ impl<const HAS_PENDING: bool> AggregateExprBuilder<HAS_PENDING> {
         self.aggregates
             .push(Expr::AggregateFunction(AggregateFunction::new_udf(
                 function,
-                columns
-                    .into_iter()
-                    .map(|column| ident(column.into()))
-                    .collect(),
+                columns.into_iter().map(builder_column).collect(),
                 true,
                 None,
                 vec![],
