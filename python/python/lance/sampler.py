@@ -196,6 +196,14 @@ def _matches_not_null_filter(identifier: str, filt: str) -> bool:
     )
 
 
+_SYSTEM_COLUMNS = (
+    "_rowid",
+    "_rowaddr",
+    "_row_last_updated_at_version",
+    "_row_created_at_version",
+)
+
+
 def _unquote_sql_root(segment: str) -> tuple[str, bool]:
     if len(segment) >= 2 and segment.startswith("`") and segment.endswith("`"):
         inner = segment[1:-1]
@@ -245,7 +253,10 @@ def _matches_partial_not_null_filter(
     )
     if schema is None:
         return False
-    names = schema.names
+    names = [
+        *schema.names,
+        *(col for col in _SYSTEM_COLUMNS if col not in schema.names),
+    ]
     resolved_col = (
         _resolve_root_name(col_name, names)
         if col_dot

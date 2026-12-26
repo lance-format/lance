@@ -3726,3 +3726,65 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
                     sibling_rev_view, 4, [col_name], batch_size=2, filt=filt_expr
                 )
             )
+
+    actual_sys = pa.Table.from_batches(
+        maybe_sample(
+            lower_ds, 4, ["_rowaddr"], batch_size=2, filt="_ROWADDR IS NOT NULL"
+        )
+    )
+    sys_vals = actual_sys["_rowaddr"].to_pylist()
+    assert len(sys_vals) == 4 and all(v is not None for v in sys_vals)
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                lower_ds, 4, ["_rowaddr"], batch_size=2, filt="`_ROWADDR` IS NOT NULL"
+            )
+        )
+
+    sys_collide_dir = tmp_path / "ds_sys_collide"
+    lance.write_dataset(
+        pa.table(
+            {
+                "id": list(range(40)),
+                "_ROWADDR": [None if i % 2 == 0 else i * 10 for i in range(40)],
+            }
+        ),
+        sys_collide_dir,
+    )
+    sys_collide_view = lance.dataset(
+        sys_collide_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    for bad_sys_filt in ("_ROWADDR IS NOT NULL", "_RowAddr IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    sys_collide_view,
+                    4,
+                    ["_rowaddr"],
+                    batch_size=2,
+                    filt=bad_sys_filt,
+                )
+            )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                sys_collide_view,
+                4,
+                ["_ROWADDR"],
+                batch_size=2,
+                filt="_rowaddr IS NOT NULL",
+            )
+        )
+    actual_stored_sys = pa.Table.from_batches(
+        maybe_sample(
+            sys_collide_view,
+            4,
+            ["_ROWADDR"],
+            batch_size=2,
+            filt="_RowAddr IS NOT NULL",
+        )
+    )
+    stored_sys_vals = actual_stored_sys["_ROWADDR"].to_pylist()
+    assert len(stored_sys_vals) == 4 and all(
+        v is not None and v % 20 == 10 for v in stored_sys_vals
+    )
