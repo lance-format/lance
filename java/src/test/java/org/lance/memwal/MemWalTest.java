@@ -481,7 +481,7 @@ public class MemWalTest {
     }
   }
 
-  private static final class CountingReader extends ArrowReader {
+  private static class CountingReader extends ArrowReader {
     private final String[] names;
     private int batchesRead;
     private boolean closed;
@@ -1232,6 +1232,73 @@ public class MemWalTest {
         }
       } finally {
         dataset.close();
+      }
+    }
+  }
+
+  @Test
+  void testShardWriterPutAndDeleteWithForeignRoot(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("base").toString();
+    try (BufferAllocator setup = new RootAllocator();
+        Dataset ds = writeLookupDataset(setup, path, new long[] {1, 2}, "base")) {
+      ds.initializeMemWal(new InitializeMemWalParams());
+    }
+
+    try (Dataset dataset = Dataset.open().uri(path).build();
+        ShardWriter writer = dataset.memWalWriter(UUID.randomUUID().toString(), durableConfig())) {
+      try (BufferAllocator callerAlloc = new RootAllocator()) {
+        try (VectorSchemaRoot putBatch = lookupRoot(callerAlloc, new long[] {3}, "writer");
+            ArrowReader reader = toReader(callerAlloc, putBatch)) {
+          writer.put(reader);
+        }
+        try (VectorSchemaRoot delBatch = keysRoot(callerAlloc, new long[] {2});
+            ArrowReader reader = toReader(callerAlloc, delBatch)) {
+          writer.delete(reader);
+        }
+
+        // Schema-init failure before export must still close the reader.
+        CountingReader broken =
+            new CountingReader(callerAlloc, "unused") {
+              @Override
+              protected Schema readSchema() {
+                throw new IllegalStateException("schema failed");
+              }
+            };
+        assertThrows(IllegalStateException.class, () -> writer.put(broken));
+        assertTrue(broken.closed);
+      }
+
+      // The rows are readable after the caller's allocator is closed.
+      writer.flush();
+      try (LsmScanner scanner = writer.lsmScanner();
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(Map.of(1L, "base_1", 3L, "writer_3"), readByName(reader));
+      }
+    }
+  }
+
+  @Test
+  void testShardingEvaluatorWithForeignRoot() throws Exception {
+    ShardingField field =
+        new ShardingField(
+            "name",
+            Collections.emptyList(),
+            "identity",
+            null,
+            "utf8",
+            Collections.singletonMap("column", "name"));
+    ShardingSpec spec = new ShardingSpec(1, Collections.singletonList(field));
+    try (BufferAllocator output = new RootAllocator()) {
+      ArrowReader reader;
+      try (BufferAllocator input = new RootAllocator();
+          VectorSchemaRoot root = appendOnlyRoot(input, new long[] {1, 2}, "eval")) {
+        reader = ShardingEvaluator.evaluate(output, root, spec);
+      }
+      // The result stays readable after the input and its allocator are closed.
+      try (ArrowReader result = reader) {
+        assertTrue(result.loadNextBatch());
+        assertEquals(
+            "eval_2", result.getVectorSchemaRoot().getVector("name").getObject(1).toString());
       }
     }
   }
