@@ -9,6 +9,184 @@ It's designed for high-performance text search with support for various scoring 
 %%% proto.message.InvertedIndexDetails %%%
 ```
 
+### Flattened JSON documents
+
+Suppose an order contains a white item in size 42 and a red item in size 41.
+A search for a red item in size 42 can return this order because the default
+`single_document` mode puts both items in one FTS document.
+With `json_tokenizer_mode = "flattened_sub_docs"`, the writer gives each
+array element its own sub-document. The reader can then check both conditions
+on the same item.
+
+#### Write the index
+
+A value can occur at any array position. To support both exact positions
+and wildcards, the writer indexes the value and its position separately.
+Consider two source rows with case-preserving raw tokenization.
+
+```text
+row 0  {"orders":[{"items":[{"color":"white","size":42},{"color":"red","size":41}]},
+                  {"coupons":[{"code":"VIP"}]}]}
+row 1  {"orders":[{"coupons":[{"code":"VIP"}],"items":[{"color":"red","size":42}]}]}
+```
+
+Start each row with an empty path and a root sub-document. Object fields
+stay in the current sub-document. Each array element starts a new one.
+The writer emits two kinds of tokens.
+
+1. **Path-value token** `path,type,value`. Append each escaped field name
+   with a separating dot if the path is nonempty. Replace each array subscript
+   with one dot. Thus `orders[0].items[1].color` becomes `orders..items..color`.
+   Emit one token per scalar on the current sub-document, or one per
+   lexical term for strings.
+2. **Array ordinal token** `path$idx,ordinal,i`. On entering element `i`,
+   emit its zero-based position on the new sub-document. Use the normalized
+   path to the array *before* appending the element's dot. The reserved type
+   `ordinal` distinguishes a position from a numeric field ending in `$idx`.
+
+Assign each indexed sub-document a partition-local **flattened doc ID**.
+Append that ID to the FTS posting list for each distinct token it contains.
+For example, the red item in row 0 contributes its ID, F2, to three lists.
+
+```text
+orders[0].items[1]      Token                            Doc ID
+  +-- color = "red"  -> orders..items..color,str,red  -> F2
+  +-- size = 41      -> orders..items..size,number,41 -> F2
+  +-- position = 1   -> orders..items$idx,ordinal,1   -> F2
+```
+
+To record which order owns each item or coupon, give every array element
+a nonzero **node ID** unique within its source row.
+Its parent is the nearest enclosing array element or the
+root (node 0, parent 0). Every element must have a document entry.
+Readers must not assume that IDs are consecutive or ordered.
+The flattened doc ID locates an entry in [`docs.lance`](#document-file-schema)
+with the source row address, token count, node ID and parent ID.
+A root with no tokens can be implicit.
+
+Writers must keep all sub-documents of a source row in the same partition,
+including during merges and compaction. This lets a reader follow every
+parent link within the partition that produced the hit.
+
+```text
+Sub-documents in one partition          docs.lance (token counts omitted)
+                             doc ID     row   node   parent
+row 0
+  +-- orders[0]                F0        0      1       0
+  |     +-- items[0]           F1        0      2       1
+  |     +-- items[1]           F2        0      3       1
+  +-- orders[1]                F3        0      4       0
+        +-- coupons[0]         F4        0      5       4
+row 1
+  +-- orders[0]                F5        1      1       0
+        +-- coupons[0]         F6        1      2       1
+        +-- items[0]           F7        1      3       1
+```
+
+Sibling arrays of lengths M and N add M + N nodes. Partition merges may
+renumber flattened doc IDs while preserving the row-local parent links.
+
+#### Read the index
+
+**One clause.** Split the `MatchQuery` text on unescaped semicolons. For each
+`path,type,value` clause, generate lookup tokens with the writer's path
+normalization and tokenizer. Look up each token's flattened doc IDs in FTS.
+Each fixed subscript adds an ordinal lookup at its own array level. `[*]`
+allows any position and skips that lookup while preserving each hit's identity.
+
+```text
+Clause                              Lookup token                   Posting list
+orders[*].items[*].color,str,red -> orders..items..color,str,red   [F2, F7]
+orders[*].items[0].color,str,red -> orders..items..color,str,red   [F2, F7]
+                                AND orders..items$idx,ordinal,0    [F1, F7]
+```
+
+The wildcard finds red items in both rows. For `items[0]`, intersect the two
+posting lists on flattened doc ID. Only F7 survives, which maps to row 1.
+A fixed outer subscript such as `orders[0]` requires checking
+`orders$idx,ordinal,0` on the parent order.
+
+**Preserving JSON context.** In a single `MatchQuery` with `AND`, clauses
+that share an array path must match the same element at that path. The
+deepest array step they share determines where to intersect their hits.
+Consider two ways to extend the wildcard query for a red item.
+
+- **Same item.** Add `orders[*].items[*].size,number,42`. Both paths share
+  `orders[*].items[*]`. Intersect the red items `[F2, F7]` with the size-42
+  items `[F1, F7]`. Only F7 satisfies both.
+- **Same order.** Add `orders[*].coupons[*].code,str,VIP` instead. The paths
+  diverge into sibling arrays at `orders[*]`. Items and coupons have different
+  flattened doc IDs, so follow their parent links and intersect on
+  `(row address, order node ID)`.
+
+```text
+Query prefix tree                   Postings    (row, node)     (row, parent)
+root
+  +-- orders[*]  AND
+        +-- items[*].color = red    [F2, F7] -> (0,3) (1,3) -> (0,1) (1,1)
+        +-- coupons[*].code = VIP   [F4, F6] -> (0,5) (1,2) -> (0,4) (1,1)
+
+AND on order identity -> (1,1) -> source row 1
+```
+
+Row 0 fails both queries. Its red item and size-42 item are different items,
+and its red item and VIP coupon belong to different orders. In either case,
+a Boolean AND of two separate `MatchQuery` instances would intersect by
+source row and return both rows.
+
+**General rule.** Build a prefix tree of the normalized array paths, rooted
+at the source row. Attach each value lookup to its innermost array step or
+to the root. Attach each ordinal lookup to its own step. Evaluate the tree
+from the leaves up independently in each partition.
+
+1. Resolve local flattened doc IDs through the partition's `docs.lance` to
+   `(row address, node ID)` pairs.
+2. For each child, follow one parent link per match and deduplicate the
+   resulting pairs. Each edge in the query tree represents one array step.
+3. Intersect the local and projected sets for `AND` or take their union
+   for `OR`. Apply fixed subscripts within each clause before taking a union.
+   Return the resulting pairs to the parent. At the root, return distinct rows.
+
+For `z[*].a[*].b[*].c = "x"` and `z[*].e = "y"`, the hit on `b` gives the
+ID of `a`. Find `(row address, a node ID)` in the same partition's
+`docs.lance` to recover its parent `z`, then intersect with the `e` hits on
+`(row address, z node ID)`. Combine the resulting rows across partitions.
+
+**Scoring.** BM25 uses indexed sub-documents for the corpus size, document
+frequency and average document length. Within a `MatchQuery`, sum matching
+clause scores at their shared node. For each array step, propagate only
+the highest matching child score to each parent. Rank distinct rows by
+their root scores before applying the result limit.
+
+#### Path and query escaping
+
+In `path,type,value`, the first unescaped comma ends the path and the next
+comma ends the type. In `MatchQuery` text, an unescaped semicolon separates
+clauses. In both field names and values, `\;` becomes a literal semicolon.
+
+- **Field names.** Encode `.`, `\`, `[`, `]` and `,` as `\.`, `\\`, `\[`,
+  `\]` and `\,`. Encode an empty name as `\e`. These escapes stay in the
+  lookup token. Reject unrecognized path escapes. Only unescaped bracketed
+  indices and wildcards denote array steps.
+- **Values.** Decode `\\` to one backslash before tokenization. Apart from
+  `\\` and `\;`, preserve backslashes literally, so `x\y` stays `x\y`.
+
+The table shows query text as received by Lance and stored tokens with
+the case-preserving `raw` tokenizer.
+
+| Case | JSON document | MatchQuery text | Stored value token |
+| --- | --- | --- | --- |
+| Array wildcard | `{"a":[{"b":1}]}` | `a[*].b,number,1` | `a..b,number,1` |
+| Dots in a key | `{"a..b":1}` | `a\.\.b,number,1` | `a\.\.b,number,1` |
+| Brackets in a key | `{"a[0]":1}` | `a\[0\],number,1` | `a\[0\],number,1` |
+| Backslash in a key | `{"a\\b":1}` | `a\\b,number,1` | `a\\b,number,1` |
+| Empty key | `{"":1}` | `\e,number,1` | `\e,number,1` |
+| Commas in a key | `{"a,str,x":1}` | `a\,str\,x,number,1` | `a\,str\,x,number,1` |
+| Commas in a value | `{"a":"x,number,1"}` | `a,str,x,number,1` | `a,str,x,number,1` |
+| Semicolons in a key and value | `{"b;c":"x;y"}` | `b\;c,str,x\;y` | `b;c,str,x;y` |
+| Backslash in a value | `{"a":"x\\y"}` | `a,str,x\\y` | `a,str,x\y` |
+| Unrecognized escape in a value | `{"a":"x\\y"}` | `a,str,x\y` | `a,str,x\y` |
+
 ## Storage Layout
 
 The FTS index consists of multiple files storing the token dictionary, document information, and posting lists:
@@ -20,7 +198,38 @@ The FTS index consists of multiple files storing the token dictionary, document 
 
 An FTS index may contain multiple partitions. Each partition has its own set of token, document, and posting list files, prefixed with the partition ID (e.g. `part_0_tokens.lance`, `part_0_docs.lance`, `part_0_invert.lance`). The `metadata.lance` file lists all partition IDs in the index. At query time, every partition must be searched and the results combined to produce the final ranked output. Fewer partitions generally means better query performance, since each partition requires its own token dictionary lookup and posting list scan. The number of partitions is controlled by the training configuration -- specifically `LANCE_FTS_TARGET_SIZE` determines how large each merged partition can grow (see [Training Process](#training-process) for details).
 
-From format version 4 onward, a segment stores a physical row address (`fragment_id << 32 | offset`) in `docs.lance._rowid` instead of the dataset's logical row id. A segment persisted before version 4 stores a row id there instead. The current implementation supports format versions 1 through 3; format version 4 is specified here but is not yet implemented.
+From `IndexMetadata.index_version` 4 onward, a segment stores the physical
+row address (`fragment_id << 32 | offset`) in `docs.lance._rowaddr`.
+Earlier versions store the dataset's logical row ID in `docs.lance._rowid`.
+`InvertedIndexDetails.posting_format_version` independently selects the
+posting list encoding.
+
+### Flattened JSON compatibility
+
+Flattened JSON is experimental and opt-in. A segment must set
+`FLAG_FLATTENED_JSON` (bit 0 of `IndexMetadata.index_feature_flags`) if and
+only if `InvertedIndexDetails.json_tokenizer_mode` is `FLATTENED_SUB_DOCS`.
+Flattened segments require `IndexMetadata.index_version >= 4`. Even on
+datasets without stable row IDs, writers must use the row-address layout
+and must not downgrade flattened segments to an earlier row-ID version.
+
+Any segment that declares a JSON mode in `InvertedIndexDetails` or
+`metadata.lance` must explicitly store `lance_tokenizer = "json"` in the
+`params` of `metadata.lance` and use `document_granularity = ROW`.
+Writers may infer the tokenizer from the Arrow field during the build.
+Readers must reject a declared mode if the stored tokenizer is absent or
+not `json`, or if the granularity is `LIST_ELEMENT`.
+
+For JSON, an absent mode defaults to `SINGLE_DOCUMENT`. The modes in the
+two locations must agree after applying defaults. Writers must reject
+incompatible options. Readers must reject unknown modes and inconsistent
+declarations before interpreting postings.
+
+The [index feature flag rules](../index.md#index-feature-flags) apply.
+A reader that understands the manifest flag but lacks the segment capability
+skips the segment. A client that lacks the manifest flag cannot open that
+snapshot. Single-document indices keep their existing version and leave
+the flattened JSON bit clear.
 
 ### Token Dictionary File Schema
 
@@ -31,11 +240,21 @@ From format version 4 onward, a segment stores a physical row address (`fragment
 
 ### Document File Schema
 
-| Column        | Type   | Nullable | Description                      |
-|---------------|--------|----------|----------------------------------|
-| `_rowid`      | UInt64 | false    | Document row ID (only if format version <= 3) |
-| `_rowaddr`    | UInt64 | false    | Physical row address (`fragment_id << 32 \| offset`) of the document (only if format version >= 4) |
-| `_num_tokens` | UInt32 | false    | Number of tokens in the document |
+Each document has one identity column selected by `IndexMetadata.index_version`.
+All columns are non-nullable. A dash indicates an absent column.
+
+| Column | Type | `ROW` (single document) | `LIST_ELEMENT` | `ROW` (flattened JSON) |
+| --- | --- | --- | --- | --- |
+| `_rowid` (`index_version <= 3`) | UInt64 | Logical row ID | Logical row ID | — |
+| `_rowaddr` (`index_version >= 4`) | UInt64 | Physical row address | Physical row address | Physical row address |
+| `_num_tokens` | UInt32 | Token count | Token count | Token count |
+| `_doc_index_0` | UInt32 | — | Outermost list ordinal | Node ID |
+| `_doc_index_1` | UInt32 | — | Nested list ordinal, if present | Parent node ID |
+| `_doc_index_N` (N ≥ 2) | UInt32 | — | Ordinal at list depth N + 1, if present | — |
+
+`LIST_ELEMENT` uses one zero-based ordinal per Arrow list level to identify
+the matching element. Flattened JSON uses two coordinates at any depth to
+follow parent links and returns distinct source rows.
 
 Partitioned `docs.lance` files may include the optional schema metadata key
 `total_tokens`. Its decimal `UInt64` value is the sum of `_num_tokens` in that
@@ -162,7 +381,8 @@ The metadata file contains JSON-serialized configuration and partition informati
 
 | Field                | Type           | Default            | Description                                                    |
 |----------------------|----------------|--------------------|----------------------------------------------------------------|
-| `lance_tokenizer`    | String?        | null               | Document-level tokenizer: `text` for string documents, `json` for JSON string documents. When absent, it is inferred from the Arrow field type during index build. |
+| `lance_tokenizer`    | String?        | null               | Document tokenizer (`text` or `json`). A declared JSON mode requires an explicit `json` value here, even if inferred at build time. |
+| `json_tokenizer_mode` | String?        | `single_document` | For JSON with `ROW` granularity only. The strings `single_document` and `flattened_sub_docs` correspond to the protobuf enum values. Rebuilds preserve the mode. |
 | `base_tokenizer`     | String         | "simple"           | Lexical tokenizer type (see Tokenizers section)                |
 | `language`           | String         | "English"          | Language for stemming and non-ICU built-in stop words           |
 | `with_position`      | Boolean        | false              | Store term positions for phrase queries (increases index size) |
@@ -298,17 +518,17 @@ San
 Francisco
 ```
 
-### Json Type
-Json is a nested structure, lance breaks down json document into tokens in triplet format `path,type,value`. The valid
-types are: str, number, bool, null.
+### JSON Type
 
-In scenarios where the triplet value is a str, the text value will be further tokenized using the base_tokenizer,
-resulting in multiple triplet tokens.
+A JSON value token has the form `path,type,value`. Scalar types are `str`,
+`number`, `bool` and `null`. The base tokenizer splits strings into terms.
+[Flattened JSON documents](#flattened-json-documents) also use `ordinal`
+tokens for array positions.
 
-During querying, the Json Tokenizer uses the triplet format instead of the json format, which simplifies the query
-syntax.
+In `single_document` mode, literal dots in field names and nested field
+separators have the same spelling. For example, the key `legal.age` below
+produces the same path as the nested field `age` under `legal`.
 
-The example below shows how the json document is tokenized. Assume we have the following json document:
 ```json
 {
   "name": "Lance",
@@ -320,7 +540,8 @@ The example below shows how the json document is tokenized. Assume we have the f
 }
 ```
 
-After parsing, the document will be tokenized into the following tokens:
+Splitting on whitespace and preserving case produces the following tokens.
+
 ```
 name,str,Lance
 legal.age,number,30
@@ -329,13 +550,8 @@ address.city,str,Francisco
 address.zip:us,number,94102
 ```
 
-Then we do full text search in triplet format. To search for "San Francisco," we can search with one of the triplets
-below:
-```
-address.city:San Francisco
-address.city:San
-address.city:Francisco
-```
+Use the same triplet format in a `MatchQuery`. For example,
+`address.city,str,San Francisco` generates the two city tokens above.
 
 ## Training Process
 
@@ -346,6 +562,10 @@ Building an FTS index is a multi-phase pipeline: the source column is scanned, d
 The input column is read as a stream of record batches and dispatched to a pool of tokenizer worker tasks. Each worker tokenizes documents independently, accumulating tokens, posting lists, and document metadata in memory.
 
 When a worker's accumulated data reaches the partition size limit or the document count hits `u32::MAX`, it flushes the data to disk as a set of part files (`part_<id>_tokens.lance`, `part_<id>_invert.lance`, `part_<id>_docs.lance`). A single worker may produce multiple part files if it processes enough data.
+
+For flattened JSON, flush only between source rows. If the remaining document
+IDs cannot accommodate the next row, start a new partition first. Reject a
+row that cannot fit in a single partition.
 
 ### Phase 2: Merge
 
