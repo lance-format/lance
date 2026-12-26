@@ -160,6 +160,47 @@ impl PostingList {
         self.len() == 0
     }
 
+    /// Estimate peak decoded heap bytes required by [`Self::into_builder`]
+    /// without decoding position streams.
+    pub(crate) fn estimated_builder_bytes(&self) -> usize {
+        match self {
+            Self::Plain(posting) => {
+                let base = posting.len().saturating_mul(16);
+                let pos_bytes = posting
+                    .positions
+                    .as_ref()
+                    .map_or(0, |p| p.values().len().saturating_mul(8));
+                base.saturating_add(pos_bytes)
+            }
+            Self::Compressed(posting) => {
+                let base = (posting.length as usize).saturating_mul(16);
+                if posting.positions.is_none() {
+                    return base;
+                }
+                let mut total_positions = 0usize;
+                let mut max_doc_positions = 0usize;
+                for (_, freq, _) in CompressedPostingListIterator::new(
+                    posting.length as usize,
+                    posting.blocks.clone(),
+                    posting.posting_tail_codec,
+                    None,
+                    posting.block_size,
+                ) {
+                    let f = freq as usize;
+                    total_positions = total_positions.saturating_add(f);
+                    max_doc_positions = max_doc_positions.max(f);
+                }
+                // `PostingListBuilder` stores `total_positions` u32s plus
+                // `positions_buf` holds up to `max_doc_positions` u32s.
+                base.saturating_add(
+                    total_positions
+                        .saturating_add(max_doc_positions)
+                        .saturating_mul(std::mem::size_of::<u32>()),
+                )
+            }
+        }
+    }
+
     pub fn into_builder(self, docs: &DocSet) -> PostingListBuilder {
         let posting_tail_codec = match &self {
             Self::Plain(_) => PostingTailCodec::Fixed32,

@@ -1523,6 +1523,7 @@ impl InvertedIndexBuilder {
             (partition_pool_bytes >> 20).clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
         let budget_semaphore = Arc::new(tokio::sync::Semaphore::new(total_permits));
         let oversized_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let cancel_siblings = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let strict_memory_limit = policy.constrained_cgroup_limit.is_some()
             || self.params.memory_limit_mb.is_some()
             || lance_core::memory::cgroup_memory_limit_bytes().is_some();
@@ -1554,6 +1555,7 @@ impl InvertedIndexBuilder {
             let src_store = src_store.clone();
             let budget_semaphore = budget_semaphore.clone();
             let oversized_gate = oversized_gate.clone();
+            let cancel_siblings = cancel_siblings.clone();
             let existing_token_set = existing_tokens.get(&part_id).cloned();
             let known_tokens_file_bytes = file_sizes
                 .get(&token_file_path(part_id))
@@ -1580,6 +1582,11 @@ impl InvertedIndexBuilder {
             });
 
             async move {
+                if cancel_siblings.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::internal(
+                        "FTS remap cancelled after sibling partition error".to_owned(),
+                    ));
+                }
                 let doc_src = doc_file_path(part_id);
                 let posting_src = posting_file_path(part_id);
                 let token_src = token_file_path(part_id);
@@ -1703,7 +1710,10 @@ impl InvertedIndexBuilder {
                 let removed_tokens_bytes = posting_rows.saturating_mul(4);
                 let mut token_phase_bytes = existing_token_set
                     .as_ref()
-                    .map(|t| t.deep_size_of().saturating_mul(2))
+                    .map(|t| {
+                        t.deep_size_of()
+                            .saturating_add(t.estimated_remapped_batch_bytes(token_set_format))
+                    })
                     .unwrap_or_else(|| tokens_file_bytes.saturating_mul(4))
                     .saturating_add(token_writer_retained_bytes);
                 let doc_write_phase_bytes =
@@ -2330,6 +2340,7 @@ impl InvertedIndexBuilder {
                 let mut preopened_token_reader: Option<Arc<dyn IndexReader>> = None;
                 let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
                 let mut posting_upload_bound = 0usize;
+                let mut token_upload_bound = 0usize;
                 if strict_memory_limit {
                     let need_upload_sizes = !index_file_write_uses_local_writer(write_store);
                     let mut posting_size_known = known_posting_file_bytes
@@ -2377,7 +2388,7 @@ impl InvertedIndexBuilder {
                                 .map(|_| tokens_file_bytes as u64)
                         })
                         .or_else(|| (!need_upload_sizes).then_some(tokens_file_bytes as u64));
-                    let token_upload_bound =
+                    token_upload_bound =
                         index_file_write_upload_bound_bytes(write_store, est_token_output);
                     let doc_upload_bound = estimate_doc_write_upload_bound(
                         write_store,
@@ -2599,6 +2610,30 @@ impl InvertedIndexBuilder {
                             Arc::new(TokenSet::load(token_reader, token_set_format).await?)
                         }
                     };
+                    if strict_memory_limit {
+                        let actual_token_phase = tokens_arc
+                            .deep_size_of()
+                            .saturating_add(
+                                tokens_arc.estimated_remapped_batch_bytes(token_set_format),
+                            )
+                            .saturating_add(token_writer_retained_bytes)
+                            .saturating_add(token_upload_bound);
+                        let token_stage_peak = doc_resident_bytes
+                            .saturating_add(removed_docs_bytes)
+                            .saturating_add(removed_tokens_bytes)
+                            .saturating_add(actual_token_phase)
+                            .saturating_add(scratch_overhead_bytes);
+                        if token_stage_peak > available_budget_bytes {
+                            return Err(Error::backpressure(format!(
+                                "FTS remap partition {part_id} token rewrite requires \
+                                 {token_stage_peak} bytes (tokens={}, remapped_batch={}, \
+                                 upload={token_upload_bound}), exceeding strict memory budget of \
+                                 {available_budget_bytes} bytes",
+                                tokens_arc.deep_size_of(),
+                                tokens_arc.estimated_remapped_batch_bytes(token_set_format),
+                            )));
+                        }
+                    }
                     let token_batch = spawn_cpu(move || {
                         tokens_arc.to_remapped_batch(&removed_token_ids, token_set_format)
                     })
@@ -2713,15 +2748,25 @@ impl InvertedIndexBuilder {
                 ))
                 .buffer_unordered(max_concurrency);
 
-            while let Some((idx, part_id, outcome)) = stream.try_next().await? {
-                match outcome {
-                    PartitionRemapResult::Done(part_files) => {
+            let mut first_err: Option<Error> = None;
+            while let Some(res) = stream.next().await {
+                match res {
+                    Ok((idx, part_id, PartitionRemapResult::Done(part_files))) => {
                         completed[idx] = Some(part_files);
                     }
-                    PartitionRemapResult::NeedsExclusiveRetry => {
+                    Ok((idx, part_id, PartitionRemapResult::NeedsExclusiveRetry)) => {
                         deferred_exclusive.push((idx, part_id));
                     }
+                    Err(err) => {
+                        cancel_siblings.store(true, std::sync::atomic::Ordering::Release);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
             }
         }
 

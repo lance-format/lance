@@ -171,6 +171,21 @@ impl TokenSet {
         self.token_map().len()
     }
 
+    /// Estimate the uncompressed Arrow `RecordBatch` bytes allocated by
+    /// [`Self::to_remapped_batch`] for `format`.
+    ///
+    /// For `TokenSetFormat::Arrow`, an FST-backed dictionary expands to
+    /// `self.total_length` raw UTF-8 bytes plus offsets and token IDs.
+    pub(crate) fn estimated_remapped_batch_bytes(&self, format: TokenSetFormat) -> usize {
+        match format {
+            TokenSetFormat::Fst => self.deep_size_of(),
+            TokenSetFormat::Arrow => self.total_length.saturating_add(
+                self.len()
+                    .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u32>()),
+            ),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

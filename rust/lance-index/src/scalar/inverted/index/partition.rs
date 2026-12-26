@@ -2117,37 +2117,46 @@ impl InvertedPartition {
         let removed_docs_bytes = removed.capacity().saturating_mul(4);
         let (_, doc_row_bytes) = self.docs.estimated_docset_load_bytes();
         let mut posting_upload_bound = 0usize;
-        if strict_memory_limit
-            && !crate::scalar::lance_format::index_file_write_uses_local_writer(dest_store)
-        {
-            let mut posting_size = self.inverted_list.reader.file_size_bytes();
-            let mut token_size = None;
-            if posting_size.is_none() {
-                let files = self.store.list_files_with_sizes().await?;
-                let sizes: HashMap<String, u64> =
-                    files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
-                posting_size = sizes.get(&posting_file_path(self.id)).copied();
-                token_size = sizes.get(&token_file_path(self.id)).copied();
-            }
-            posting_upload_bound = crate::scalar::lance_format::index_file_write_upload_bound_bytes(
-                dest_store,
-                posting_size,
-            );
-            let token_upload_bound =
-                crate::scalar::lance_format::index_file_write_upload_bound_bytes(
-                    dest_store,
-                    token_size.or(Some(tokens_resident_bytes as u64)),
-                );
-            let doc_upload_bound =
-                crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
-                    dest_store,
-                    &docs,
-                    doc_row_bytes,
-                    &[],
-                    None,
-                );
+        if strict_memory_limit {
+            let (token_upload_bound, doc_upload_bound) =
+                if !crate::scalar::lance_format::index_file_write_uses_local_writer(dest_store) {
+                    let mut posting_size = self.inverted_list.reader.file_size_bytes();
+                    let mut token_size = None;
+                    if posting_size.is_none() {
+                        let files = self.store.list_files_with_sizes().await?;
+                        let sizes: HashMap<String, u64> =
+                            files.into_iter().map(|f| (f.path, f.size_bytes)).collect();
+                        posting_size = sizes.get(&posting_file_path(self.id)).copied();
+                        token_size = sizes.get(&token_file_path(self.id)).copied();
+                    }
+                    posting_upload_bound =
+                        crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                            dest_store,
+                            posting_size,
+                        );
+                    let token_upload =
+                        crate::scalar::lance_format::index_file_write_upload_bound_bytes(
+                            dest_store,
+                            token_size.or(Some(tokens_resident_bytes as u64)),
+                        );
+                    let doc_upload =
+                        crate::scalar::inverted::builder::estimate_doc_write_upload_bound(
+                            dest_store,
+                            &docs,
+                            doc_row_bytes,
+                            &[],
+                            None,
+                        );
+                    (token_upload, doc_upload)
+                } else {
+                    (0, 0)
+                };
+            let remapped_token_batch_bytes = self
+                .tokens
+                .estimated_remapped_batch_bytes(self.token_set_format);
             let token_phase_peak = docs_resident_bytes
-                .saturating_add(tokens_resident_bytes.saturating_mul(2))
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(remapped_token_batch_bytes)
                 .saturating_add(writer_retained_bytes)
                 .saturating_add(token_upload_bound);
             let doc_phase_peak = docs_resident_bytes
@@ -2157,8 +2166,9 @@ impl InvertedPartition {
             if post_posting_peak > raw_budget {
                 return Err(Error::backpressure(format!(
                     "FTS filtered rewrite for partition {} post-posting write requires \
-                     {post_posting_peak} bytes (token_upload={token_upload_bound}, \
-                     doc_upload={doc_upload_bound}), exceeding strict budget {raw_budget} bytes",
+                     {post_posting_peak} bytes (token_batch={remapped_token_batch_bytes}, \
+                     token_upload={token_upload_bound}, doc_upload={doc_upload_bound}), \
+                     exceeding strict budget {raw_budget} bytes",
                     self.id
                 )));
             }
@@ -2168,7 +2178,8 @@ impl InvertedPartition {
                     .saturating_add(tokens_resident_bytes)
                     .saturating_add(removed_tokens_bytes)
                     .saturating_add(writer_retained_bytes)
-                    .saturating_add(posting_upload_bound);
+                    .saturating_add(posting_upload_bound)
+                    .saturating_add(usize::try_from(read_chunk_target_bytes).unwrap_or(usize::MAX));
                 if non_stream_posting_peak > raw_budget {
                     return Err(Error::backpressure(format!(
                         "FTS filtered rewrite for partition {} posting write requires \
@@ -2340,6 +2351,22 @@ impl InvertedPartition {
                     )
                     .await?;
                 for (token_id, posting_list) in chunk_postings {
+                    if strict_memory_limit {
+                        let token_builder_peak = docs_resident_bytes
+                            .saturating_add(removed_docs_bytes)
+                            .saturating_add(tokens_resident_bytes)
+                            .saturating_add(removed_tokens_bytes)
+                            .saturating_add(writer_retained_bytes)
+                            .saturating_add(posting_upload_bound)
+                            .saturating_add(posting_list.estimated_builder_bytes());
+                        if token_builder_peak > raw_budget {
+                            return Err(Error::backpressure(format!(
+                                "FTS filtered rewrite for partition {} token {token_id} requires \
+                                 {token_builder_peak} bytes, exceeding strict budget {raw_budget} bytes",
+                                self.id
+                            )));
+                        }
+                    }
                     let mut pb = posting_list.into_builder(&docs);
                     if !removed.is_empty() {
                         pb.remap(&removed);

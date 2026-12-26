@@ -1830,12 +1830,21 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
         .await?;
     let (tx, mut rx) = mpsc::channel::<WriterCommand>(config.write_queue_size.max(1));
 
+    struct AbortOnDrop<T>(Option<lance_core::utils::tokio::JoinHandle<T>>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.abort();
+            }
+        }
+    }
+
     // Async writer task: runs concurrently with producer; immediately drops `rx`
     // on write error so producer stops promptly and the primary write error
     // surfaces cleanly. Only finalizes (`writer.finish()`) upon receiving an
     // explicit `WriterCommand::Finish` — aborting without finalizing on errors
     // or `NeedsExclusiveRetry` so incomplete outputs are never published.
-    let writer_handle = lance_core::utils::tokio::spawn(async move {
+    let mut writer_handle = AbortOnDrop(Some(lance_core::utils::tokio::spawn(async move {
         let mut should_finish = false;
         while let Some(cmd) = rx.recv().await {
             match cmd {
@@ -1860,7 +1869,7 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
             drop(writer);
             Ok(None)
         }
-    });
+    })));
 
     // Worst-case compressed re-encoding expansion under deletions:
     // Every 128-delta PackedDelta source group can straddle at most 2 output
@@ -2678,6 +2687,9 @@ pub(in crate::scalar::inverted) async fn stream_remap_posting_file(
     // precedence over `NeedsExclusiveRetry` or producer send failures.
     drop(tx);
     let writer_res = writer_handle
+        .0
+        .take()
+        .expect("writer handle must be joined once")
         .await
         .map_err(|err| Error::internal(format!("FTS remap posting writer task panicked: {err}")))?;
 
