@@ -852,12 +852,11 @@ impl Branches<'_> {
         });
         let page = futures::stream::iter(branches)
             .map(|(name, path)| async move {
-                match BranchContents::from_path(&path, self.storage(), &name).await {
-                    Ok(contents) => Ok(Some((name, contents))),
-                    // A concurrent delete can remove a ref between LIST and GET.
-                    Err(Error::NotFound { .. }) => Ok(None),
-                    Err(error) => Err(error),
-                }
+                // A concurrent delete can remove a ref between LIST and GET.
+                let contents =
+                    read_listed_ref(|| BranchContents::from_path(&path, self.storage(), &name))
+                        .await?;
+                Ok::<_, Error>(contents.map(|contents| (name, contents)))
             })
             .buffer_unordered(10)
             .try_filter_map(futures::future::ok)
@@ -2333,6 +2332,51 @@ where
     T: DeserializeOwned,
 {
     parse_ref_json(path, &storage.read_one_all(path).await?)
+}
+
+/// Read a ref record found by a LIST. Returns `None` when a concurrent delete
+/// removed the record between the LIST and the read.
+pub(crate) async fn read_listed_ref<T, F, Fut>(read: F) -> Result<Option<T>>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    // On Windows, opening a file that another handle is deleting fails with
+    // "access denied" instead of "not found" until the delete completes.
+    #[cfg(windows)]
+    let mut retries = 0;
+    loop {
+        match read().await {
+            Ok(contents) => return Ok(Some(contents)),
+            Err(Error::NotFound { .. }) => return Ok(None),
+            #[cfg(windows)]
+            Err(error) if retries < 10 && is_access_denied(&error) => {
+                retries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_access_denied(error: &Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && io.kind() == ErrorKind::PermissionDenied
+        {
+            return true;
+        }
+        if matches!(
+            error.downcast_ref::<StorageError>(),
+            Some(StorageError::PermissionDenied { .. })
+        ) {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 fn parse_ref_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {

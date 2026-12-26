@@ -8,7 +8,10 @@ use futures::stream::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::storage::PathPart;
 
-use super::{TagContents, Tags, base_tags_path, select_ref_page, tag_name_from_selector, tag_path};
+use super::{
+    TagContents, Tags, base_tags_path, read_listed_ref, select_ref_page, tag_name_from_selector,
+    tag_path,
+};
 
 impl Tags<'_> {
     pub async fn fetch_tags(&self) -> Result<Vec<(String, TagContents)>> {
@@ -104,10 +107,13 @@ impl Tags<'_> {
         });
         let page = futures::stream::iter(tags)
             .map(|(name, path)| async move {
-                let contents = TagContents::from_path(&path, self.storage()).await?;
-                Ok::<_, Error>((name, contents))
+                // A concurrent delete can remove a tag between LIST and GET.
+                let contents =
+                    read_listed_ref(|| TagContents::from_path(&path, self.storage())).await?;
+                Ok::<_, Error>(contents.map(|contents| (name, contents)))
             })
             .buffer_unordered(10)
+            .try_filter_map(futures::future::ok)
             .try_collect::<Vec<_>>()
             .await?;
         Ok((page, next))
