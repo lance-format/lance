@@ -2662,6 +2662,7 @@ impl InvertedIndexBuilder {
                 let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
                 let mut posting_upload_bound = 0usize;
                 let mut token_upload_bound = 0usize;
+                let mut doc_upload_bound = 0usize;
                 if strict_memory_limit {
                     let need_upload_sizes = !index_file_write_uses_local_writer(write_store);
                     let mut posting_size_known = known_posting_file_bytes
@@ -2743,7 +2744,7 @@ impl InvertedIndexBuilder {
                         est_token_output,
                         token_format_may_expand(preopened_token_reader.as_deref()),
                     );
-                    let doc_upload_bound = estimate_doc_write_upload_bound(
+                    doc_upload_bound = estimate_doc_write_upload_bound(
                         write_store,
                         &docs,
                         Some(doc_reader.schema()),
@@ -2967,8 +2968,18 @@ impl InvertedIndexBuilder {
                         }
                     };
                     let tokens_arc_bytes = tokens_arc.deep_size_of();
+                    let rank_scratch_bytes = TokenSet::remapped_rank_scratch_bytes(
+                        removed_token_ids.len(),
+                        tokens_arc.len(),
+                    );
+                    let removed_ids_live_bytes = removed_tokens_bytes.max(
+                        removed_token_ids
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<u32>()),
+                    );
                     if strict_memory_limit {
                         let actual_token_phase = tokens_arc_bytes
+                            .saturating_add(rank_scratch_bytes)
                             .saturating_add(
                                 tokens_arc.estimated_remapped_batch_bytes(token_set_format),
                             )
@@ -2976,7 +2987,7 @@ impl InvertedIndexBuilder {
                             .saturating_add(token_upload_bound);
                         let token_stage_peak = doc_resident_bytes
                             .saturating_add(removed_docs_bytes)
-                            .saturating_add(removed_tokens_bytes)
+                            .saturating_add(removed_ids_live_bytes)
                             .saturating_add(actual_token_phase)
                             .saturating_add(scratch_overhead_bytes);
                         if token_stage_peak > exclusive_available_budget_bytes {
@@ -2992,22 +3003,52 @@ impl InvertedIndexBuilder {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
                     }
-                    let max_token_batch_bytes = strict_memory_limit.then(|| {
+                    // Cap rebuild output to this worker's own reservation in
+                    // parallel mode so concurrent workers cannot simultaneously
+                    // consume the exclusive segment budget; oversized parallel
+                    // rebuilds defer cleanly to exclusive retry.
+                    let active_token_budget = if exclusive_mode {
+                        exclusive_available_budget_bytes
+                    } else {
+                        reserve_bytes
+                    };
+                    let max_token_batch_bytes = if strict_memory_limit {
                         let build_fixed = doc_resident_bytes
                             .saturating_add(removed_docs_bytes)
-                            .saturating_add(removed_tokens_bytes)
+                            .saturating_add(removed_ids_live_bytes)
+                            .saturating_add(rank_scratch_bytes)
                             .saturating_add(tokens_arc_bytes)
                             .saturating_add(scratch_overhead_bytes);
-                        exclusive_available_budget_bytes.saturating_sub(build_fixed)
-                    });
-                    let token_batch = spawn_cpu(move || {
+                        if build_fixed > active_token_budget {
+                            if !exclusive_mode {
+                                return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                            }
+                            return Err(Error::backpressure(format!(
+                                "FTS remap partition {part_id} token rebuild fixed working set \
+                                 requires {build_fixed} bytes (tokens={tokens_arc_bytes}, \
+                                 rank_scratch={rank_scratch_bytes}), exceeding strict memory \
+                                 budget of {exclusive_available_budget_bytes} bytes"
+                            )));
+                        }
+                        Some(active_token_budget - build_fixed)
+                    } else {
+                        None
+                    };
+                    let token_batch = match spawn_cpu(move || {
                         tokens_arc.to_remapped_batch_with_budget(
                             &removed_token_ids,
                             token_set_format,
                             max_token_batch_bytes,
                         )
                     })
-                    .await?;
+                    .await
+                    {
+                        Ok(batch) => batch,
+                        Err(Error::Backpressure { .. }) if !exclusive_mode => {
+                            return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let mut serialize_token_and_doc_writes = serialize_token_and_doc_writes;
                     if strict_memory_limit {
                         let actual_batch_bytes = token_batch.get_array_memory_size();

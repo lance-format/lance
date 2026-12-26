@@ -2547,9 +2547,30 @@ impl InvertedPartition {
 
         let token_set_format = self.token_set_format;
         let tokens = self.tokens;
-        let max_token_batch_bytes = strict_memory_limit.then(|| {
-            raw_budget.saturating_sub(docs_resident_bytes.saturating_add(tokens_resident_bytes))
-        });
+        let max_token_batch_bytes = if strict_memory_limit {
+            let removed_ids_bytes = removed_token_ids
+                .capacity()
+                .saturating_mul(std::mem::size_of::<u32>());
+            let rank_scratch_bytes =
+                TokenSet::remapped_rank_scratch_bytes(removed_token_ids.len(), tokens.len());
+            let build_fixed = docs_resident_bytes
+                .saturating_add(tokens_resident_bytes)
+                .saturating_add(removed_ids_bytes)
+                .saturating_add(rank_scratch_bytes);
+            if build_fixed > raw_budget {
+                return Err(Error::backpressure(format!(
+                    "FTS filtered rewrite for partition {} token rebuild working set requires \
+                     {build_fixed} bytes (docs={docs_resident_bytes}, \
+                     tokens={tokens_resident_bytes}, removed_ids={removed_ids_bytes}, \
+                     rank_scratch={rank_scratch_bytes}), exceeding strict budget \
+                     {raw_budget} bytes",
+                    self.id
+                )));
+            }
+            Some(raw_budget - build_fixed)
+        } else {
+            None
+        };
         let token_batch = lance_core::utils::tokio::spawn_cpu(move || {
             tokens.to_remapped_batch_with_budget(
                 &removed_token_ids,

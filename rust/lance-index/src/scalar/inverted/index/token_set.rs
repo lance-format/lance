@@ -864,6 +864,15 @@ impl TokenSet {
     ///
     /// `removed_token_ids` must be strictly increasing (sorted and
     /// deduplicated).
+    pub(crate) fn remapped_rank_scratch_bytes(removed_len: usize, num_tokens: usize) -> usize {
+        if removed_len <= 64 {
+            0
+        } else {
+            let num_words = num_tokens.div_ceil(64);
+            num_words.saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<u32>())
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn to_remapped_batch(
         &self,
@@ -899,6 +908,11 @@ impl TokenSet {
         let retained_count = orig_count - removed_token_ids.len();
         if retained_count == 0 {
             return Self::empty_batch(format);
+        }
+        if let Some(0) = max_output_bytes {
+            return Err(Error::backpressure(
+                "remapped token batch has zero remaining strict memory budget",
+            ));
         }
 
         let rank = RemovedTokenRank::new(removed_token_ids, orig_count);

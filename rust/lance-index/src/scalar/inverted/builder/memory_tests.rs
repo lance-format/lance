@@ -4209,23 +4209,34 @@ async fn test_inverted_index_load_enforces_dictionary_open_budget_before_decodin
 
 #[tokio::test]
 async fn test_to_remapped_batch_with_budget_rejects_oversized_fst_expansion() -> Result<()> {
+    use arrow_array::cast::AsArray;
+
     let mut dict = TokenDictionary::default();
     for i in 0..2_000u32 {
-        dict.get_or_add(&format!("term_{i:05}"));
+        let mut z = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let h = z ^ (z >> 31);
+        dict.get_or_add(&format!("k{h:016x}"));
     }
     let token_set =
         TokenSet::decode_batch(dict.to_batch(TokenSetFormat::Fst)?, TokenSetFormat::Fst).await?;
-    // Non-contiguous removals break sequential FST value/state sharing.
+    // Non-contiguous removals rebuild the FST with new dense token IDs.
     let removed: Vec<u32> = (0..2_000u32).step_by(3).collect();
     let full = token_set.to_remapped_batch_with_budget(&removed, TokenSetFormat::Fst, None)?;
-    let full_bytes = full.get_array_memory_size();
+    let full_fst_len = full
+        .column_by_name(crate::scalar::inverted::index::TOKEN_FST_BYTES_COL)
+        .expect("fst bytes column")
+        .as_binary::<i64>()
+        .value(0)
+        .len();
     assert!(
-        full_bytes > 512,
-        "expected non-trivial FST, got {full_bytes}"
+        full_fst_len > 4096,
+        "expected non-trivial serialized FST (>4 KiB), got {full_fst_len}"
     );
 
     let err = token_set
-        .to_remapped_batch_with_budget(&removed, TokenSetFormat::Fst, Some(full_bytes / 4))
+        .to_remapped_batch_with_budget(&removed, TokenSetFormat::Fst, Some(full_fst_len / 4))
         .expect_err("rebuilt FST exceeding strict output cap must abort with Backpressure");
     assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
 
