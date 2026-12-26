@@ -8,15 +8,27 @@ import os
 import pickle
 import sqlite3
 from contextlib import closing, suppress
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Set,
+    Union,
+)
 
 import pyarrow as pa
 
+from .blob import BlobType
 from .dependencies import (
     _check_for_pandas,
 )
 from .dependencies import pandas as pd
 from .types import _coerce_reader, _rebase_nested_structs
+from .util import _whole_dataset
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -289,12 +301,77 @@ class BatchUDFCheckpoint:
             conn.commit()
 
 
+def _blob_kinds(field: pa.Field) -> Set[str]:
+    """The kinds of blobs, "legacy" and "v2", that a field of a dataset holds."""
+    data_type = field.type
+    if isinstance(data_type, BlobType):
+        return {"v2"}
+    if pa.types.is_struct(data_type):
+        children = [data_type.field(i) for i in range(data_type.num_fields)]
+    elif pa.types.is_map(data_type):
+        children = [data_type.key_field, data_type.item_field]
+    elif _is_list_like(data_type):
+        children = [data_type.value_field]
+    else:
+        return {"legacy"} if _is_legacy_blob(field) else set()
+    return set().union(*map(_blob_kinds, children))
+
+
+def _is_legacy_blob(field: pa.Field) -> bool:
+    return b"lance-encoding:blob" in (field.metadata or {}) and (
+        pa.types.is_binary(field.type) or pa.types.is_large_binary(field.type)
+    )
+
+
+def _with_blob_bytes(
+    column: pa.Array,
+    field: pa.Field,
+    path: str,
+    read_blob: Callable[[str], Optional[bytes]],
+    read_list: Optional[Callable[[str], pa.Array]],
+) -> pa.Array:
+    """Replace the descriptions of legacy blobs in a sampled row by their bytes.
+
+    ``field`` is the field of the dataset for ``column``, and ``path`` its name.
+    Without ``read_list``, blobs inside lists and maps keep their descriptions.
+    """
+    if "legacy" not in _blob_kinds(field):
+        return column
+    if _is_legacy_blob(field):
+        return pa.array([read_blob(path)], field.type)
+    if not pa.types.is_struct(field.type):
+        return read_list(path) if read_list else column
+    children, fields = [], []
+    for i in range(field.type.num_fields):
+        child = field.type.field(i)
+        array = _with_blob_bytes(
+            column.field(i),
+            child,
+            f"{path}.{_quoted(child.name)}",
+            read_blob,
+            read_list,
+        )
+        children.append(array)
+        fields.append(column.type.field(i).with_type(array.type))
+    return pa.StructArray.from_arrays(children, fields=fields, mask=column.is_null())
+
+
+def _quoted(name: str) -> str:
+    return f"`{name.replace('`', '``')}`"
+
+
 def normalize_transform(
     udf_like: Dict[str, str] | BatchUDF | ReaderLike,
     data_source: LanceDataset | LanceFragment,
     read_columns: Optional[List[str]] = None,
     reader_schema: Optional[pa.Schema] = None,
 ):
+    # A transform runs on every row and column, so infer its schema from the
+    # same batches and not through the dataset's default scan options.
+    options = getattr(data_source, "_default_scan_options", None) or {}
+    all_binary = options.get("blob_handling") == "all_binary"
+    data_source = _whole_dataset(data_source)
+
     filtered_read_columns = None
     with_row_id = False
     with_row_address = False
@@ -308,21 +385,66 @@ def normalize_transform(
             else:
                 filtered_read_columns.append(col)
 
+    def first_batch() -> pa.RecordBatch:
+        def sample(columns, **options):
+            return next(
+                iter(data_source.to_batches(columns=columns, limit=1, **options))
+            )
+
+        # A transform gets the bytes of legacy blobs, but the descriptions of
+        # Blob v2 columns. One scan can read only one of these for all columns.
+        source = {field.name: field for field in data_source.schema}
+        kinds = {name: _blob_kinds(field) for name, field in source.items()}
+        found = set().union(*kinds.values())
+        batch = sample(
+            filtered_read_columns,
+            with_row_id=with_row_id,
+            with_row_address=with_row_address,
+            blob_handling="all_binary" if found == {"legacy"} else None,
+        )
+        names = [n for n in batch.schema.names if "legacy" in kinds.get(n, ())]
+        if "v2" not in found or not names:
+            return batch
+
+        arrays = {}
+        legacy = [name for name in names if "v2" not in kinds[name]]
+        if legacy:
+            blobs = sample([_quoted(n) for n in legacy], blob_handling="all_binary")
+            arrays.update(zip(legacy, blobs.columns))
+        mixed = [name for name in names if "v2" in kinds[name]]
+        if mixed:
+            is_dataset = hasattr(data_source, "read_blobs")
+            dataset = data_source if is_dataset else data_source._ds
+            address = sample([], with_row_address=True).column(0).to_pylist()
+
+            def read_blob(path: str) -> Optional[bytes]:
+                return dataset.read_blobs(path, addresses=address)[0][1]
+
+            def read_list(path: str) -> pa.Array:
+                return sample([path], blob_handling="all_binary").column(0)
+
+            for name in mixed:
+                # Reading a list can also open the files of a Blob v2 in its
+                # column, so do that only if the caller asked for all bytes.
+                arrays[name] = _with_blob_bytes(
+                    batch[name],
+                    source[name],
+                    _quoted(name),
+                    read_blob,
+                    read_list if all_binary else None,
+                )
+        fields = [
+            f.with_type(arrays[f.name].type) if f.name in arrays else f
+            for f in batch.schema
+        ]
+        schema = pa.schema(fields, metadata=batch.schema.metadata)
+        columns = [arrays.get(f.name, c) for f, c in zip(fields, batch.columns)]
+        return pa.RecordBatch.from_arrays(columns, schema=schema)
+
     if isinstance(udf_like, BatchUDF):
         if udf_like.output_schema is None:
             # Infer the schema based on the first batch
-            sample_batch = udf_like(
-                next(
-                    iter(
-                        data_source.to_batches(
-                            limit=1,
-                            columns=filtered_read_columns,
-                            with_row_id=with_row_id,
-                            with_row_address=with_row_address,
-                        )
-                    )
-                )
-            )
+            sample_batch = udf_like(first_batch())
             if _check_for_pandas(sample_batch) and isinstance(
                 sample_batch, pd.DataFrame
             ):
@@ -346,18 +468,7 @@ def normalize_transform(
     # Is this a callable/function that is not a BatchUDF?  If so, wrap in a BatchUDF
     elif callable(udf_like):
         try:
-            sample_batch = udf_like(
-                next(
-                    iter(
-                        data_source.to_batches(
-                            limit=1,
-                            columns=filtered_read_columns,
-                            with_row_id=with_row_id,
-                            with_row_address=with_row_address,
-                        )
-                    )
-                )
-            )
+            sample_batch = udf_like(first_batch())
             if _check_for_pandas(sample_batch) and isinstance(
                 sample_batch, pd.DataFrame
             ):

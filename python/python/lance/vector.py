@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import copy
 import re
 import tempfile
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Tuple, Union
@@ -19,26 +18,18 @@ from .dependencies import (
 )
 from .dependencies import numpy as np
 from .log import LOGGER
-from .util import MetricType, _normalize_index_segment_ids, _normalize_metric_type
+from .util import (
+    MetricType,
+    _normalize_index_segment_ids,
+    _normalize_metric_type,
+    _whole_dataset,
+)
 
 if TYPE_CHECKING:
     import uuid
     from pathlib import Path
 
     from . import LanceDataset
-
-
-def _whole_dataset(dataset: LanceDataset) -> LanceDataset:
-    """The dataset without its default scan options.
-
-    An index covers every row, so reading through a saved filter, limit or
-    fragment selection would leave the other rows out of the index while it
-    still reports them as indexed.
-    """
-    if getattr(dataset, "_default_scan_options", None):
-        dataset = copy.copy(dataset)
-        dataset._default_scan_options = None
-    return dataset
 
 
 def _normalize_vectors(vectors, ndim):
