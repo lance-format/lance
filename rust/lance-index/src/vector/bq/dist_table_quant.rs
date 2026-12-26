@@ -42,13 +42,13 @@ type QuantizeU16Fn = unsafe fn(&[f32], f32, f32, &mut [MaybeUninit<u16>]);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DistTableDequant {
     /// Reconstruct each distance with the affine map
-    /// `q_sum * (qmax - qmin) / SCALE + num_tables * qmin`. Returned whenever
+    /// `q_sum * ((qmax - qmin) / SCALE) + num_tables * qmin`. Returned whenever
     /// that map is finite, including a zero/sub-resolution range — then the
     /// LUT is zeroed and every distance collapses to the constant
     /// `num_tables * qmin`.
     Affine { qmin: f32, qmax: f32 },
-    /// `num_tables * {qmin, qmax, qmax - qmin}` overflowed f32, so the affine
-    /// reconstruction would yield NaN/inf. The LUT is zeroed; the caller must
+    /// The affine bounds or reconstruction can overflow f32, including
+    /// after rounding the LUT step. The LUT is zeroed and the caller must
     /// compute exact distances directly from the f32 table.
     Exact,
 }
@@ -63,7 +63,7 @@ pub fn quantize_dist_table_into(
 ) -> DistTableDequant {
     debug_assert!(!dist_table.is_empty(), "dist table must be non-empty");
     let (qmin, qmax) = min_max(dist_table);
-    if dequant_overflows(dist_table.len(), qmin, qmax) {
+    if dequant_overflows(dist_table.len(), qmin, qmax, u8::MAX.into()) {
         // The caller's affine reconstruction would be non-finite; it computes
         // exact distances and ignores the LUT, but keep the buffer valid.
         quantized_dist_table.clear();
@@ -102,7 +102,7 @@ pub fn quantize_dist_table_u16_into(
 ) -> DistTableDequant {
     debug_assert!(!dist_table.is_empty(), "dist table must be non-empty");
     let (qmin, qmax) = min_max(dist_table);
-    if dequant_overflows(dist_table.len(), qmin, qmax) {
+    if dequant_overflows(dist_table.len(), qmin, qmax, u16::MAX) {
         quantized_dist_table.clear();
         quantized_dist_table.resize(dist_table.len(), 0);
         return DistTableDequant::Exact;
@@ -128,21 +128,20 @@ pub fn quantize_dist_table_u16_into(
     DistTableDequant::Affine { qmin, qmax }
 }
 
-/// Whether the caller's affine dequantization
-/// `q_sum * (qmax - qmin) / SCALE + num_tables * qmin` would overflow `f32`
-/// for some row. Each row's reconstructed binary IP lies in
-/// `[num_tables * qmin, num_tables * qmax]` and its quantized term is at most
-/// `num_tables * (qmax - qmin)`, so if any of those is non-finite the table
-/// must fall back to exact distances. The bound is scale-independent — the
-/// `1 / SCALE` factor and the `q_sum <= num_tables * SCALE` range cancel.
-/// Real dist tables are bounded sums of rotated-query components and never
-/// approach this; the guard exists so a pathological query degrades to exact
-/// distances instead of producing NaN.
-fn dequant_overflows(table_len: usize, qmin: f32, qmax: f32) -> bool {
-    let num_tables = (table_len / SEGMENT_NUM_CODES) as f32;
-    !(num_tables * qmin).is_finite()
+/// Check both the unquantized bounds and the largest reconstructed sum.
+/// FastScan rounds the step to f32 before multiplying by the integer sum.
+/// Cancelling `max_code` algebraically misses overflow when the step rounds up.
+fn dequant_overflows(table_len: usize, qmin: f32, qmax: f32, max_code: u16) -> bool {
+    let num_tables = table_len / SEGMENT_NUM_CODES;
+    let max_sum = (num_tables as u128 * u128::from(max_code)) as f32;
+    let num_tables = num_tables as f32;
+    let sum_min = num_tables * qmin;
+    let range = qmax - qmin;
+    let step = range / f32::from(max_code);
+    !sum_min.is_finite()
         || !(num_tables * qmax).is_finite()
-        || !(num_tables * (qmax - qmin)).is_finite()
+        || !(num_tables * range).is_finite()
+        || !(max_sum * step + sum_min).is_finite()
 }
 
 lance_core::dispatch! {
@@ -721,7 +720,7 @@ mod tests {
 
     fn reference_u8(values: &[f32]) -> (DistTableDequant, Vec<u8>) {
         let (qmin, qmax) = reference_min_max(values);
-        if dequant_overflows(values.len(), qmin, qmax) {
+        if dequant_overflows(values.len(), qmin, qmax, u8::MAX.into()) {
             return (DistTableDequant::Exact, vec![0; values.len()]);
         }
         let factor = u8::MAX as f32 / (qmax - qmin);
@@ -740,7 +739,7 @@ mod tests {
 
     fn reference_u16(values: &[f32]) -> (DistTableDequant, Vec<u16>) {
         let (qmin, qmax) = reference_min_max(values);
-        if dequant_overflows(values.len(), qmin, qmax) {
+        if dequant_overflows(values.len(), qmin, qmax, u16::MAX) {
             return (DistTableDequant::Exact, vec![0; values.len()]);
         }
         let factor = u16::MAX as f32 / (qmax - qmin);
@@ -808,9 +807,8 @@ mod tests {
 
             // The quantize kernels are only invoked on the populated path, so
             // mirror that guard before exercising them directly.
-            let overflows = dequant_overflows(values.len(), qmin, qmax);
             let factor_u8 = u8::MAX as f32 / (qmax - qmin);
-            if !overflows && factor_u8.is_finite() {
+            if expected_dequant_u8 != DistTableDequant::Exact && factor_u8.is_finite() {
                 let mut out_u8 = Vec::with_capacity(values.len());
                 quantize_u8_fn.call(
                     values,
@@ -824,7 +822,7 @@ mod tests {
             }
 
             let factor_u16 = u16::MAX as f32 / (qmax - qmin);
-            if !overflows && factor_u16.is_finite() {
+            if expected_dequant_u16 != DistTableDequant::Exact && factor_u16.is_finite() {
                 let mut out_u16 = Vec::with_capacity(values.len());
                 quantize_u16_fn.call(
                     values,
@@ -995,6 +993,26 @@ mod tests {
             }
         );
         assert_eq!(quantized_u8[1], u8::MAX);
+    }
+
+    #[test]
+    fn test_rounded_lut_step_overflow_is_scale_dependent() {
+        // Two maximum entries sum to f32::MAX. Only the u16 step rounds
+        // high enough to overflow when multiplied by the maximum code sum.
+        let qmax = f32::MAX / 2.0;
+        let values = [0.0, qmax].repeat(SEGMENT_NUM_CODES);
+        let mut u8_table = Vec::new();
+        let mut u16_table = Vec::new();
+        assert_eq!(
+            quantize_dist_table_into(&values, &mut u8_table),
+            DistTableDequant::Affine { qmin: 0.0, qmax }
+        );
+        assert_eq!(u8_table, [0, u8::MAX].repeat(SEGMENT_NUM_CODES));
+        assert_eq!(
+            quantize_dist_table_u16_into(&values, &mut u16_table),
+            DistTableDequant::Exact
+        );
+        assert_eq!(u16_table, vec![0; values.len()]);
     }
 
     /// `-0.0 == 0.0` must keep taking the zero-range path (zeroed LUT,

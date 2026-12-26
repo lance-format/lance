@@ -6467,6 +6467,41 @@ mod tests {
         }
     }
 
+    /// Each code selects the maximum in all 30 segments. The direct sum is
+    /// finite, but rounding the LUT step before multiplying by the code sum
+    /// overflows for both u8 and u16. Include one scalar tail row as well.
+    #[rstest]
+    fn test_rounded_lut_step_overflow(
+        #[values(ApproxMode::Normal, ApproxMode::Accurate)] approx_mode: ApproxMode,
+    ) {
+        let query = [f32::MAX / 30.0, 0.0, 0.0, 0.0].repeat(30);
+        let rows = BATCH_SIZE + 1;
+        let codes = vec![0xff; rows * rabit_binary_code_bytes(query.len())];
+        let calc = RabitDistCalculator::new(
+            query.len(),
+            1,
+            RabitQueryEstimator::RawQuery,
+            Cow::Owned(build_dist_table_direct::<Float32Type>(&query)),
+            Cow::Borrowed(&query),
+            query.iter().sum(),
+            &codes,
+            None,
+            0,
+            &[0.0; BATCH_SIZE + 1],
+            &[1.0; BATCH_SIZE + 1],
+            None,
+            None,
+            None,
+            None,
+            0.0,
+            0.0,
+            approx_mode,
+        );
+        let expected = calc.distance(0);
+        assert!(expected.is_finite());
+        assert_eq!(calc.distance_all(0), vec![expected; rows]);
+    }
+
     /// A dist table whose `num_tables`-scaled reconstruction overflows `f32`
     /// must fall back to exact distances rather than the affine dequant's
     /// `0 * inf = NaN`. Covers both the u8 (Normal) and u16 (Accurate) LUT
