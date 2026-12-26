@@ -299,6 +299,25 @@ impl Schema {
         }
     }
 
+    fn projection_lookup(&self, num_columns: usize) -> impl Fn(&str) -> Option<usize> + '_ {
+        // A linear scan of the fields per requested column is quadratic when
+        // most of a wide schema is requested, so index the names once. For a
+        // few columns, hashing every name would cost more than the scans.
+        // `or_insert` keeps the first of duplicate names, like the scan.
+        let name_index: Option<HashMap<&str, usize>> = (num_columns >= MIN_COLUMNS_FOR_NAME_INDEX)
+            .then(|| {
+                let mut index = HashMap::with_capacity(self.fields.len());
+                for (i, f) in self.fields.iter().enumerate() {
+                    index.entry(f.name.as_str()).or_insert(i);
+                }
+                index
+            });
+        move |name| match &name_index {
+            Some(index) => index.get(name).copied(),
+            None => self.fields.iter().position(|f| f.name == name),
+        }
+    }
+
     fn do_project<T: AsRef<str>>(
         &self,
         columns: &[T],
@@ -307,28 +326,13 @@ impl Schema {
         err_on_missing_nested: bool,
     ) -> Result<Self> {
         let mut candidates: Vec<Field> = vec![];
-        // A linear scan of the fields per requested column is quadratic when
-        // most of a wide schema is requested, so index the names once. For a
-        // few columns, hashing every name would cost more than the scans.
-        // `or_insert` keeps the first of duplicate names, like the scan.
-        let name_index: Option<HashMap<&str, usize>> =
-            (columns.len() >= MIN_COLUMNS_FOR_NAME_INDEX).then(|| {
-                let mut index = HashMap::with_capacity(self.fields.len());
-                for (i, f) in self.fields.iter().enumerate() {
-                    index.entry(f.name.as_str()).or_insert(i);
-                }
-                index
-            });
+        let lookup = self.projection_lookup(columns.len());
         // Top-level field index -> position of its projection in `candidates`.
         let mut candidate_pos: HashMap<usize, usize> = HashMap::new();
         for col in columns {
             let split = parse_field_path(col.as_ref())?;
             let first = split[0].as_str();
-            let field_idx = match &name_index {
-                Some(index) => index.get(first).copied(),
-                None => self.fields.iter().position(|f| f.name == first),
-            };
-            if let Some(field_idx) = field_idx {
+            if let Some(field_idx) = lookup(first) {
                 let split_refs: Vec<&str> = split[1..].iter().map(|s| s.as_str()).collect();
                 if err_on_missing_nested && self.fields[field_idx].sub_field(&split_refs).is_none()
                 {
@@ -693,7 +697,8 @@ impl Schema {
         on_type_mismatch: OnTypeMismatch,
     ) -> Result<Self> {
         let projection = projection.try_into()?;
-        let mut new_fields = vec![];
+        let lookup = self.projection_lookup(projection.fields.len());
+        let mut new_fields = Vec::with_capacity(projection.fields.len());
         for field in projection.fields.iter() {
             // Ensure the field is a top-level field (no dots in the name)
             if field.name.contains('.') {
@@ -704,8 +709,8 @@ impl Schema {
                 )));
             }
 
-            if let Some(self_field) = self.fields.iter().find(|f| f.name == field.name) {
-                new_fields.push(self_field.project_by_field(field, on_type_mismatch)?);
+            if let Some(field_idx) = lookup(&field.name) {
+                new_fields.push(self.fields[field_idx].project_by_field(field, on_type_mismatch)?);
             } else if matches!(on_missing, OnMissing::Error) {
                 return Err(Error::schema(format!("Field {} not found", field.name)));
             }
@@ -2982,6 +2987,38 @@ mod tests {
             .unwrap();
 
         assert_eq!(ArrowSchema::from(&projected), projection);
+    }
+
+    #[rstest]
+    #[case::scan(MIN_COLUMNS_FOR_NAME_INDEX - 1)]
+    #[case::index(MIN_COLUMNS_FOR_NAME_INDEX)]
+    fn test_project_by_schema_name_lookup(#[case] width: usize) {
+        let mut fields = (0..width)
+            .map(|i| ArrowField::new(format!("c{i}"), DataType::Int32, true))
+            .collect::<Vec<_>>();
+        let mut schema = Schema::try_from(&ArrowSchema::new(fields.clone())).unwrap();
+        // Leave two matches for c0 and none for the last column. Both lookup
+        // paths must use the first match and preserve the source field IDs.
+        schema.fields.last_mut().unwrap().name = "c0".into();
+        fields.reverse();
+        let projection = ArrowSchema::new(fields);
+        let mut expected_ids = schema.top_level_field_ids();
+        expected_ids.pop();
+        expected_ids.reverse();
+
+        let projected = schema
+            .project_by_schema(&projection, OnMissing::Ignore, OnTypeMismatch::Error)
+            .unwrap();
+        assert_eq!(projected.top_level_field_ids(), expected_ids);
+        let error = schema
+            .project_by_schema(&projection, OnMissing::Error, OnTypeMismatch::Error)
+            .unwrap_err();
+        assert!(matches!(error, Error::Schema { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Field c{} not found", width - 1))
+        );
     }
 
     #[test]
