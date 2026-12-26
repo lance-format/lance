@@ -15,6 +15,9 @@ use futures::{FutureExt, future::BoxFuture};
 use lance_arrow::DataTypeExt;
 use lance_core::{Error, Result};
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hash, Hasher};
+use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 use crate::array_encoding::logical::primitive::PrimitiveFieldDecoder;
 use crate::buffer::LanceBuffer;
@@ -358,48 +361,128 @@ impl DictionaryEncoder {
     }
 }
 
+#[derive(Clone, Copy)]
+struct IdentityBuildHasher;
+
+impl BuildHasher for IdentityBuildHasher {
+    type Hasher = IdentityHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        IdentityHasher(0)
+    }
+}
+
+struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("IdentityHasher is only used with prehashed HashedStr keys")
+    }
+
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HashedStr<'a> {
+    bytes: &'a [u8],
+    hash: u64,
+}
+
+impl PartialEq for HashedStr<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.bytes == other.bytes
+    }
+}
+
+impl Eq for HashedStr<'_> {}
+
+impl Hash for HashedStr<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+#[inline]
+fn intern_dict_item<'a>(
+    st: &'a str,
+    seed: u64,
+    arr_hashmap: &mut HashMap<HashedStr<'a>, u8, IdentityBuildHasher>,
+    dict_builder: &mut StringBuilder,
+) -> u8 {
+    let bytes = st.as_bytes();
+    let key = HashedStr {
+        bytes,
+        hash: xxh3_64_with_seed(bytes, seed),
+    };
+    *arr_hashmap.entry(key).or_insert_with(|| {
+        // Reserve 0 for nulls; dictionary items use indices 1..=255.
+        let assigned = u8::try_from(dict_builder.len() + 1)
+            .expect("DictionaryEncoder supports at most 255 distinct values");
+        dict_builder.append_value(st);
+        assigned
+    })
+}
+
 fn encode_dict_indices_and_items(string_array: &StringArray) -> (ArrayRef, ArrayRef) {
-    let mut arr_hashmap: HashMap<&str, u8> = HashMap::new();
-    // We start with a dict index of 1 because the value 0 is reserved for nulls
-    // The dict indices are adjusted by subtracting 1 later during decode
-    let mut curr_dict_index = 1;
-    let total_capacity = string_array.len();
+    let len = string_array.len();
+    let null_count = string_array.null_count();
+    let non_null = len - null_count;
 
-    let mut dict_indices = Vec::with_capacity(total_capacity);
-    let mut dict_builder = StringBuilder::new();
+    // If there is an empty dictionary (empty array or all nulls), create the
+    // dictionary with a single null element because decoding [] is not
+    // currently supported by the binary decoder. Avoid allocating the map.
+    if non_null == 0 {
+        let array_dict_indices = Arc::new(UInt8Array::from(vec![0u8; len])) as ArrayRef;
+        let array_dict_elements =
+            Arc::new(StringArray::from(vec![Option::<&str>::None])) as ArrayRef;
+        return (array_dict_indices, array_dict_elements);
+    }
 
-    for i in 0..string_array.len() {
-        if !string_array.is_valid(i) {
-            // null value
-            dict_indices.push(0);
-            continue;
+    // Dictionary indices are u8 with 0 reserved for nulls, so at most 255 distinct items.
+    let init_dict_cap = non_null.min(u8::MAX as usize);
+    let seed = RandomState::new().hash_one(0u64);
+    let mut arr_hashmap: HashMap<HashedStr<'_>, u8, IdentityBuildHasher> =
+        HashMap::with_capacity_and_hasher(init_dict_cap, IdentityBuildHasher);
+
+    let mut dict_indices = Vec::with_capacity(len);
+    let mut dict_builder = StringBuilder::with_capacity(init_dict_cap, 0);
+
+    if null_count == 0 {
+        for i in 0..len {
+            let idx = intern_dict_item(
+                string_array.value(i),
+                seed,
+                &mut arr_hashmap,
+                &mut dict_builder,
+            );
+            dict_indices.push(idx);
         }
-
-        let st = string_array.value(i);
-
-        let hashmap_entry = *arr_hashmap.entry(st).or_insert(curr_dict_index);
-        dict_indices.push(hashmap_entry);
-
-        // if item didn't exist in the hashmap, add it to the dictionary
-        // and increment the dictionary index
-        if hashmap_entry == curr_dict_index {
-            dict_builder.append_value(st);
-            curr_dict_index += 1;
+    } else {
+        for value in string_array.iter() {
+            match value {
+                None => dict_indices.push(0),
+                Some(st) => {
+                    let idx = intern_dict_item(st, seed, &mut arr_hashmap, &mut dict_builder);
+                    dict_indices.push(idx);
+                }
+            }
         }
     }
 
     let array_dict_indices = Arc::new(UInt8Array::from(dict_indices)) as ArrayRef;
-
-    // If there is an empty dictionary:
-    // Either there is an array of nulls or an empty array altogether
-    // In this case create the dictionary with a single null element
-    // Because decoding [] is not currently supported by the binary decoder
-    if dict_builder.is_empty() {
-        dict_builder.append_option(Option::<&str>::None);
-    }
-
-    let dict_elements = dict_builder.finish();
-    let array_dict_elements = arrow_cast::cast(&dict_elements, &DataType::Utf8).unwrap();
+    let array_dict_elements = Arc::new(dict_builder.finish()) as ArrayRef;
 
     (array_dict_indices, array_dict_elements)
 }
@@ -457,7 +540,7 @@ impl ArrayEncoder for DictionaryEncoder {
 #[cfg(test)]
 mod tests {
 
-    use arrow_array::{ArrayRef, DictionaryArray, StringArray, UInt8Array};
+    use arrow_array::{Array, ArrayRef, DictionaryArray, StringArray, UInt8Array};
     use arrow_schema::{DataType, Field};
     use std::{collections::HashMap, sync::Arc, vec};
 
@@ -529,5 +612,130 @@ mod tests {
             .with_indices(vec![2]);
         check_round_trip_encoding_of_data(vec![Arc::new(dict_array)], &test_cases, HashMap::new())
             .await;
+    }
+
+    #[test]
+    fn test_encode_dict_empty() {
+        let string_array = StringArray::from(Vec::<Option<&str>>::new());
+        let (dict_indices, dict_items) = encode_dict_indices_and_items(&string_array);
+
+        let expected_indices = Arc::new(UInt8Array::from(Vec::<u8>::new())) as ArrayRef;
+        let expected_items = Arc::new(StringArray::from(vec![Option::<&str>::None])) as ArrayRef;
+        assert_eq!(&dict_indices, &expected_indices);
+        assert_eq!(&dict_items, &expected_items);
+        assert_eq!(dict_items.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_encode_dict_all_nulls() {
+        let string_array = StringArray::from(vec![Option::<&str>::None; 5]);
+        let (dict_indices, dict_items) = encode_dict_indices_and_items(&string_array);
+
+        let expected_indices = Arc::new(UInt8Array::from(vec![0, 0, 0, 0, 0])) as ArrayRef;
+        let expected_items = Arc::new(StringArray::from(vec![Option::<&str>::None])) as ArrayRef;
+        assert_eq!(&dict_indices, &expected_indices);
+        assert_eq!(&dict_items, &expected_items);
+        assert_eq!(dict_items.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_encode_dict_no_nulls() {
+        let string_array = StringArray::from(vec!["beta", "alpha", "beta", "gamma", "alpha", ""]);
+        let (dict_indices, dict_items) = encode_dict_indices_and_items(&string_array);
+
+        let expected_indices = Arc::new(UInt8Array::from(vec![1, 2, 1, 3, 2, 4])) as ArrayRef;
+        let expected_items =
+            Arc::new(StringArray::from(vec!["beta", "alpha", "gamma", ""])) as ArrayRef;
+        assert_eq!(&dict_indices, &expected_indices);
+        assert_eq!(&dict_items, &expected_items);
+        assert_eq!(dict_items.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_encode_dict_sliced() {
+        let full_no_nulls = StringArray::from(vec!["skip", "b", "a", "b", "c", "skip2"]);
+        let sliced_no_nulls = full_no_nulls.slice(1, 4);
+        let (indices, items) = encode_dict_indices_and_items(&sliced_no_nulls);
+        assert_eq!(
+            &indices,
+            &(Arc::new(UInt8Array::from(vec![1, 2, 1, 3])) as ArrayRef)
+        );
+        assert_eq!(
+            &items,
+            &(Arc::new(StringArray::from(vec!["b", "a", "c"])) as ArrayRef)
+        );
+
+        let full_with_nulls = StringArray::from(vec![
+            Some("skip"),
+            None,
+            Some("x"),
+            Some("y"),
+            None,
+            Some("x"),
+            Some("skip2"),
+        ]);
+        let sliced_with_nulls = full_with_nulls.slice(1, 5);
+        let (indices, items) = encode_dict_indices_and_items(&sliced_with_nulls);
+        assert_eq!(
+            &indices,
+            &(Arc::new(UInt8Array::from(vec![0, 1, 2, 0, 1])) as ArrayRef)
+        );
+        assert_eq!(
+            &items,
+            &(Arc::new(StringArray::from(vec!["x", "y"])) as ArrayRef)
+        );
+    }
+
+    #[test]
+    fn test_encode_dict_mixed_unicode_and_long_strings() {
+        let string_array = StringArray::from(vec![
+            None,
+            Some("alpha"),
+            Some(""),
+            Some("café"),
+            Some("alpha"),
+            None,
+            Some("longer_string_over_16_bytes"),
+            Some("short"),
+            Some("café"),
+            Some("longer_string_over_16_bytes"),
+            Some(""),
+        ]);
+        let (dict_indices, dict_items) = encode_dict_indices_and_items(&string_array);
+
+        let expected_indices =
+            Arc::new(UInt8Array::from(vec![0, 1, 2, 3, 1, 0, 4, 5, 3, 4, 2])) as ArrayRef;
+        let expected_items = Arc::new(StringArray::from(vec![
+            "alpha",
+            "",
+            "café",
+            "longer_string_over_16_bytes",
+            "short",
+        ])) as ArrayRef;
+        assert_eq!(&dict_indices, &expected_indices);
+        assert_eq!(&dict_items, &expected_items);
+        assert_eq!(dict_items.data_type(), &DataType::Utf8);
+    }
+
+    #[test]
+    fn test_encode_dict_255_distinct_items() {
+        let values: Vec<String> = (0..255).map(|i| i.to_string()).collect();
+        let mut refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        refs.push("254");
+        let string_array = StringArray::from(refs);
+
+        let (dict_indices, dict_items) = encode_dict_indices_and_items(&string_array);
+
+        let mut expected: Vec<u8> = (1..=255).collect();
+        expected.push(255);
+        assert_eq!(
+            &dict_indices,
+            &(Arc::new(UInt8Array::from(expected)) as ArrayRef)
+        );
+        assert_eq!(
+            &dict_items,
+            &(Arc::new(StringArray::from(values)) as ArrayRef)
+        );
+        assert_eq!(dict_items.data_type(), &DataType::Utf8);
     }
 }
