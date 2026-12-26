@@ -206,8 +206,12 @@ def _matches_partial_not_null_filter(
     if not filt.lower().endswith(" is not null"):
         return False
     prefix = filt[: -len(" is not null")]
-    target = column.encode("utf-8").lower()
-    if prefix.encode("utf-8").lower() != target:
+    col_root, col_dot, col_rest = column.partition(".")
+    pref_root, pref_dot, pref_rest = prefix.partition(".")
+    if col_dot != pref_dot or col_rest != pref_rest:
+        return False
+    target = col_root.encode("utf-8").lower()
+    if pref_root.encode("utf-8").lower() != target:
         return False
     raw_ds = getattr(dataset, "_ds", None)
     schema = (
@@ -218,13 +222,13 @@ def _matches_partial_not_null_filter(
     if schema is None:
         return False
     names = schema.names
-    if prefix in names:
+    if pref_root in names:
         return False
     resolved = next(
         (name for name in names if name.encode("utf-8").lower() == target),
         None,
     )
-    return resolved == column
+    return resolved == col_root
 
 
 def _is_single_column_not_null_filter(
@@ -286,7 +290,7 @@ def _filtered_efficient_sample(
         drop_null = _matches_not_null_filter(source, filter)
     else:
         # Match quoted names strictly and bare names by Lance's exact-then-first
-        # ASCII case-insensitive resolution so sibling columns are not confused.
+        # ASCII case-insensitive root resolution so sibling columns are not confused.
         drop_null = len(columns) == 1 and _matches_partial_not_null_filter(
             columns[0], filter, dataset
         )

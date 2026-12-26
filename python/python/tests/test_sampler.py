@@ -3602,3 +3602,78 @@ def test_partial_maybe_sample_preserves_case_sensitive_filter_with_saved_columns
     assert len(upper_vals) == 4 and all(
         v is not None and v % 20 == 0 for v in upper_vals
     )
+
+    nested_dir = tmp_path / "ds_nested"
+    nested_struct = pa.StructArray.from_arrays(
+        [pa.array([None if i % 2 == 0 else i for i in range(40)], type=pa.int64())],
+        names=["a"],
+    )
+    lance.write_dataset(
+        pa.table({"id": list(range(40)), "st": nested_struct}), nested_dir
+    )
+    nested_view = lance.dataset(
+        nested_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    actual_nested = pa.Table.from_batches(
+        maybe_sample(nested_view, 4, ["st.a"], batch_size=2, filt="ST.a is not null")
+    )
+    nested_vals = actual_nested["st.a"].to_pylist()
+    assert len(nested_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in nested_vals
+    )
+    for bad_nested_filt in ("st.A is not null", "ST.A IS NOT NULL"):
+        with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+            list(
+                maybe_sample(
+                    nested_view,
+                    4,
+                    ["st.a"],
+                    batch_size=2,
+                    filt=bad_nested_filt,
+                )
+            )
+
+    sibling_dir = tmp_path / "ds_nested_sibling"
+    upper_struct = pa.StructArray.from_arrays(
+        [
+            pa.array(
+                [None if i % 2 == 1 else i * 10 for i in range(40)], type=pa.int64()
+            )
+        ],
+        names=["a"],
+    )
+    lance.write_dataset(
+        pa.table({"id": list(range(40)), "st": nested_struct, "ST": upper_struct}),
+        sibling_dir,
+    )
+    sibling_view = lance.dataset(
+        sibling_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                sibling_view, 4, ["st.a"], batch_size=2, filt="ST.a is not null"
+            )
+        )
+    actual_sibling = pa.Table.from_batches(
+        maybe_sample(sibling_view, 4, ["st.a"], batch_size=2, filt="St.a is not null")
+    )
+    sibling_vals = actual_sibling["st.a"].to_pylist()
+    assert len(sibling_vals) == 4 and all(
+        v is not None and v % 2 == 1 for v in sibling_vals
+    )
+
+    sibling_rev_dir = tmp_path / "ds_nested_sibling_rev"
+    lance.write_dataset(
+        pa.table({"id": list(range(40)), "ST": upper_struct, "st": nested_struct}),
+        sibling_rev_dir,
+    )
+    sibling_rev_view = lance.dataset(
+        sibling_rev_dir, default_scan_options={"columns": {"expr": "id + 1"}}
+    )
+    with pytest.raises(NotImplementedError, match="Can't yet run filter"):
+        list(
+            maybe_sample(
+                sibling_rev_view, 4, ["st.a"], batch_size=2, filt="St.a is not null"
+            )
+        )
