@@ -870,7 +870,9 @@ def scan_partial_state(
     Parameters
     ----------
     uri : str
-        URI of the table the state came from.
+        URI of the table the state came from. A state taken from a branch is
+        read with that branch's URI (:attr:`LanceDataset.uri` of the branch,
+        ``<table root>/tree/<branch>``), and the table root is rejected.
     state : bytes
         Bytes from :meth:`LanceDataset.serialize_partial_state`.
     columns : list of str

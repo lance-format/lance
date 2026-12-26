@@ -201,6 +201,9 @@ impl Dataset {
 ///   stable format.
 /// - The caller is responsible for sending the bytes to the table they were
 ///   created from, as with [`DatasetBuilder::with_serialized_manifest`].
+/// - A state taken from a branch is read with that branch's URI
+///   ([`Dataset::uri`] of the branch, `<table root>/tree/<branch>`), and the
+///   table root is rejected.
 /// - `_rowoffset` counts rows in fragments outside the state, so it is
 ///   rejected in `columns` and `filter` with [`Error::NotSupported`].
 ///
@@ -377,7 +380,7 @@ mod tests {
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
-    use lance_datagen::{array, gen_batch};
+    use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
     use lance_io::local::to_local_path;
@@ -568,6 +571,26 @@ mod tests {
                 source.uri()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn partial_scan_of_branch_state_needs_branch_uri() {
+        let (dir, mut dataset) = fixture(false).await;
+        let version = dataset.version().version;
+        let mut branch = dataset.create_branch("exp", version, None).await.unwrap();
+        let appended = gen_batch()
+            .col("id", array::step_custom::<Int32Type>(30, 1))
+            .col("score", array::step_custom::<Int32Type>(300, 10))
+            .into_reader_rows(RowCount::from(10), BatchCount::from(1));
+        branch.append(appended, None).await.unwrap();
+        let state = branch.serialize_partial_state(&slices(&branch)).unwrap();
+
+        let ids = scan_ids(DatasetBuilder::from_uri(branch.uri()), &state, None).await;
+        assert_eq!(ids, (0..40).filter(|id| *id != 12).collect::<Vec<_>>());
+
+        let error = scan_error(&dir, &state, &["id"], None).await;
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains("branch exp"), "{error}");
     }
 
     #[rstest]

@@ -487,7 +487,9 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    * }</pre>
    *
    * @param allocator allocator for the returned reader
-   * @param uri URI of the table the state came from
+   * @param uri URI of the table the state came from. A state taken from a branch is read with that
+   *     branch's URI ({@link Dataset#uri()} of the branch, {@code <table root>/tree/<branch>}), and
+   *     the table root is rejected.
    * @param state bytes from {@link Dataset#serializePartialState}
    * @param columns the planning scan's columns
    * @param filter the planning scan's SQL filter
