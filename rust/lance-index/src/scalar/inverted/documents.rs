@@ -2436,6 +2436,66 @@ impl PartitionDocuments {
         }
     }
 
+    /// Async RAM-only probe sibling of [`Self::prebind_from_cache`] so
+    /// async-only cache backends (such as Moka) also prebind resident document
+    /// metadata across address mappings without promoting from disk.
+    pub(crate) async fn prebind_from_cache_async(&self) {
+        if !self.use_physical_cache || !self.index_cache.is_enabled() {
+            return;
+        }
+        if self.shared_lengths.load().strong_count() == 0 {
+            let key = DocLengthsKey {
+                partition_id: self.partition_id,
+            };
+            let hit = self
+                .index_cache
+                .try_get_immediate_with_key(&key)
+                .or(self.index_cache.get_resident_with_key(&key).await);
+            if let Some(lengths) = hit {
+                self.shared_lengths.store(Arc::downgrade(&lengths));
+            }
+        }
+        if self.shared_projection.load().strong_count() == 0 {
+            let key = PartitionAddressProjectionKey {
+                mapping_id: self.mapping_id,
+                partition_id: self.partition_id,
+            };
+            let hit = self
+                .index_cache
+                .try_get_immediate_with_key(&key)
+                .or(self.index_cache.get_resident_with_key(&key).await);
+            if let Some(projection) = hit {
+                self.shared_projection.store(Arc::downgrade(&projection));
+            }
+        }
+        if self.shared_reverse_lookup.load().strong_count() == 0 {
+            let key = PartitionReverseLookupKey {
+                mapping_id: self.mapping_id,
+                partition_id: self.partition_id,
+            };
+            let hit = self
+                .index_cache
+                .try_get_immediate_with_key(&key)
+                .or(self.index_cache.get_resident_with_key(&key).await);
+            if let Some(lookup) = hit {
+                self.shared_reverse_lookup.store(Arc::downgrade(&lookup));
+            }
+        }
+        if self.shared_addresses.load().strong_count() == 0 {
+            let key = DocRowIdsKey {
+                partition_id: self.partition_id,
+            };
+            let hit = self
+                .index_cache
+                .try_get_immediate_with_key(&key)
+                .or(self.index_cache.get_resident_with_key(&key).await);
+            if let Some(row_ids) = hit {
+                self.shared_addresses
+                    .store(Arc::downgrade(&row_ids.row_ids));
+            }
+        }
+    }
+
     /// Additive sibling of [`Self::try_new`] for mappings that require
     /// asynchronous batch row-ID translation.
     pub(crate) fn try_new_with_remapping(
@@ -3030,29 +3090,42 @@ impl PartitionDocuments {
         index_cache: &WeakLanceCache,
         io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Arc<DocLengths>> {
-        if let Some(lengths) = self.lengths.get() {
-            return Ok(lengths.clone());
-        }
         if self.use_physical_cache && index_cache.is_enabled() {
             if let Some(lengths) = self.shared_lengths.load().upgrade() {
                 return Ok(lengths);
             }
+            let key = DocLengthsKey {
+                partition_id: self.partition_id,
+            };
+            if let Some(local_lengths) = self.lengths.get() {
+                // Promote a local OnceCell loaded while cache capacity was 0
+                // into the now-enabled cache with zero duplicate I/O.
+                let cached = match index_cache.get_resident_with_key(&key).await {
+                    Some(existing) => existing,
+                    None => {
+                        index_cache
+                            .insert_with_key(&key, local_lengths.clone())
+                            .await;
+                        local_lengths.clone()
+                    }
+                };
+                self.shared_lengths.store(Arc::downgrade(&cached));
+                return Ok(cached);
+            }
             let cached = index_cache
-                .get_or_insert_with_key(
-                    DocLengthsKey {
-                        partition_id: self.partition_id,
-                    },
-                    || async {
-                        let reader = self.reader_with_io_stats(io_stats).await?;
-                        let batch = reader
-                            .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
-                            .await?;
-                        self.lengths_from_batch(&batch)
-                    },
-                )
+                .get_or_insert_with_key(key, || async {
+                    let reader = self.reader_with_io_stats(io_stats).await?;
+                    let batch = reader
+                        .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
+                        .await?;
+                    self.lengths_from_batch(&batch)
+                })
                 .await?;
             self.shared_lengths.store(Arc::downgrade(&cached));
             return Ok(cached);
+        }
+        if let Some(lengths) = self.lengths.get() {
+            return Ok(lengths.clone());
         }
         self.lengths
             .get_or_try_init(|| async {
@@ -3239,11 +3312,19 @@ impl PartitionDocuments {
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     )> {
+        let cache_backed = self.use_physical_cache && index_cache.is_enabled();
         // Re-check residency using the ALREADY-ACQUIRED `pool_reservation` so a
         // cold-to-warm race never calls `try_grow` a second time on the same pool:
         // if another pool warmed the array, bind our existing reservation; if the
         // same pool warmed it, reuse its live reservation and drop our redundant one.
-        if let Some(projection) = self.current_projection() {
+        // When `cache_backed` is true, require `shared_projection` so a local
+        // `OnceCell` loaded while capacity was 0 is promoted into `index_cache`.
+        let fast_projection = if cache_backed {
+            self.shared_projection.load().upgrade()
+        } else {
+            self.current_projection()
+        };
+        if let Some(projection) = fast_projection {
             match &projection.addresses {
                 AddressValues::Owned(_) => {
                     if let Some(proj) = projection.resident_with_reservation(
@@ -3282,20 +3363,32 @@ impl PartitionDocuments {
         let (row_ids, chosen_reservation) = self
             .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation, io_stats)
             .await?;
-        let projection = if let Some(existing) = self.projection.get() {
-            existing.clone()
-        } else if self.use_physical_cache && index_cache.is_enabled() {
+        let projection = if cache_backed {
             if let Some(existing) = self.shared_projection.load().upgrade() {
                 existing
             } else {
-                let ordered_validation = Arc::clone(&self.ordered_validation);
-                let cached = index_cache
-                    .get_or_insert_with_key(
-                        PartitionAddressProjectionKey {
-                            mapping_id: self.mapping_id,
-                            partition_id: self.partition_id,
-                        },
-                        || async {
+                let key = PartitionAddressProjectionKey {
+                    mapping_id: self.mapping_id,
+                    partition_id: self.partition_id,
+                };
+                if let Some(local_proj) = self.projection.get() {
+                    // Promote a local OnceCell loaded while cache capacity was 0
+                    // into the now-enabled cache with zero duplicate work.
+                    let cached = match index_cache.get_resident_with_key(&key).await {
+                        Some(existing) => existing,
+                        None => {
+                            index_cache
+                                .insert_with_key(&key, local_proj.clone())
+                                .await;
+                            local_proj.clone()
+                        }
+                    };
+                    self.shared_projection.store(Arc::downgrade(&cached));
+                    cached
+                } else {
+                    let ordered_validation = Arc::clone(&self.ordered_validation);
+                    let cached = index_cache
+                        .get_or_insert_with_key(key, || async {
                             if let Some(remapping) = &self.batch_remapper {
                                 VersionAddressProjection::try_new_with_remapping(
                                     row_ids.as_ref(),
@@ -3314,12 +3407,14 @@ impl PartitionDocuments {
                                     ordered_validation,
                                 )
                             }
-                        },
-                    )
-                    .await?;
-                self.shared_projection.store(Arc::downgrade(&cached));
-                cached
+                        })
+                        .await?;
+                    self.shared_projection.store(Arc::downgrade(&cached));
+                    cached
+                }
             }
+        } else if let Some(existing) = self.projection.get() {
+            existing.clone()
         } else {
             let ordered_validation = Arc::clone(&self.ordered_validation);
             self.projection
@@ -4099,7 +4194,12 @@ impl PartitionDocuments {
                     }
                 }
                 None => {
-                    if let Some(pinned) = self.shared_lengths.load().upgrade() {
+                    if let Some(pinned) = self
+                        .shared_lengths
+                        .load()
+                        .upgrade()
+                        .or_else(|| self.lengths.get().cloned())
+                    {
                         if !pinned.scoring_ready() {
                             let to_norm = pinned.clone();
                             spawn_cpu(move || {
@@ -4108,7 +4208,8 @@ impl PartitionDocuments {
                             })
                             .await?;
                         }
-                        warm_cache.insert_with_key(&lengths_key, pinned).await;
+                        warm_cache.insert_with_key(&lengths_key, pinned.clone()).await;
+                        self.shared_lengths.store(Arc::downgrade(&pinned));
                     } else {
                         let reloaded = self.lengths_with_cache(&warm_cache, None).await?;
                         if !reloaded.scoring_ready() {
@@ -4129,9 +4230,14 @@ impl PartitionDocuments {
                 && fetch_active_warm_ram_entry(&warm_cache, &proj_key)
                     .await
                     .is_none()
-                && let Some(pinned) = self.shared_projection.load().upgrade()
+                && let Some(pinned) = self
+                    .shared_projection
+                    .load()
+                    .upgrade()
+                    .or_else(|| self.projection.get().cloned())
             {
-                warm_cache.insert_with_key(&proj_key, pinned).await;
+                warm_cache.insert_with_key(&proj_key, pinned.clone()).await;
+                self.shared_projection.store(Arc::downgrade(&pinned));
             }
             if warm_cache.is_enabled()
                 && fetch_active_warm_ram_entry(&warm_cache, &row_ids_key)
@@ -4631,7 +4737,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -4654,7 +4760,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::new())),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -4732,7 +4838,7 @@ mod tests {
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -4843,7 +4949,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2, 4]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -4888,7 +4994,13 @@ mod tests {
             mapping: HashMap::from([(10, Some(100)), (20, None), (30, Some(300))]),
         };
         let projection = Arc::new(
-            VersionAddressProjection::try_new(&raw, 4, Some(&remapper), "docs")
+            VersionAddressProjection::try_new(
+                &raw,
+                4,
+                Some(&remapper),
+                "docs",
+                Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+            )
                 .expect("valid projection"),
         );
         let projection = projection.resident(None).unwrap();
@@ -4939,7 +5051,7 @@ mod tests {
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -4973,7 +5085,13 @@ mod tests {
             mapping: HashMap::from([(10, Some(100)), (20, None), (30, Some(300))]),
         };
         let projection = Arc::new(
-            VersionAddressProjection::try_new(&raw, 4, Some(&remapper), "docs")
+            VersionAddressProjection::try_new(
+                &raw,
+                4,
+                Some(&remapper),
+                "docs",
+                Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
+            )
                 .expect("valid projection"),
         );
         let projection = projection.resident(None).unwrap();
@@ -5041,7 +5159,7 @@ mod tests {
             live_docs: None,
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -5092,7 +5210,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 1, 3]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -5113,7 +5231,7 @@ mod tests {
             live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
-            ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
+            ordered_validation: Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             materialized_candidate_cost: AtomicUsize::new(0),
             ordered_validation_visited_docs: AtomicUsize::new(0),
         });
@@ -5163,6 +5281,7 @@ mod tests {
                     .as_ref()
                     .map(|remapper| remapper as &dyn RowIdRemapper),
                 "docs",
+                Arc::new(AtomicU8::new(CachedRowAddressOrder::Unknown as u8)),
             )
             .expect("valid projection"),
         );

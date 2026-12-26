@@ -342,6 +342,15 @@ impl InvertedIndex {
         Ok(())
     }
 
+    pub(super) fn is_snapshot(&self) -> bool {
+        self.snapshot.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn physical_handle_ref(&self) -> Option<&Arc<PhysicalInvertedIndex>> {
+        self.physical_handle.as_ref()
+    }
+
     #[cfg(test)]
     pub(in crate::scalar::inverted) fn physical_handle_weak(
         &self,
@@ -425,7 +434,7 @@ impl InvertedIndex {
     }
 
     /// Inherit the opened segment's identity domain when rewriting it.
-    fn to_builder(&self) -> Result<InvertedIndexBuilder> {
+    pub(super) fn to_builder(&self) -> Result<InvertedIndexBuilder> {
         self.ensure_live()?;
         let builder = if self.is_legacy() {
             // for legacy format, we re-create the index in the new format
@@ -521,12 +530,20 @@ impl InvertedIndex {
 
     /// Returns the number of partitions in this inverted index.
     pub fn partition_count(&self) -> usize {
-        self.partitions.len()
+        if let Some(snap) = &self.snapshot {
+            snap.partitions.len()
+        } else {
+            self.partitions.len()
+        }
     }
 
     /// Returns the persistent physical partition IDs loaded in this index.
     pub fn partition_ids(&self) -> Vec<u64> {
-        self.partitions.iter().map(|part| part.id()).collect()
+        if let Some(snap) = &self.snapshot {
+            snap.partitions.iter().map(|part| part.id).collect()
+        } else {
+            self.partitions.iter().map(|part| part.id()).collect()
+        }
     }
     /// Returns the set of fragments which are contained in the index, but no longer in the dataset.
     ///
@@ -608,6 +625,9 @@ impl InvertedIndex {
                 "expected one old-data filter per inverted segment",
             ));
         }
+        for segment in segments {
+            segment.ensure_live()?;
+        }
         let total = segments
             .iter()
             .map(|index| index.partitions.len() as u64)
@@ -650,6 +670,7 @@ impl InvertedIndex {
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
             Error::invalid_input("cannot merge inverted index without at least one source segment")
         })?;
+        first.ensure_live()?;
         // Extract lightweight compatibility metadata up front so `first` does not
         // stay pinned across the entire merge stream (allowing `Arc::try_unwrap`
         // to consume its partitions without cloning and release them immediately).
@@ -659,6 +680,9 @@ impl InvertedIndex {
         let (second, can_update) =
             if first.partitions.len() == 1 && first.deleted_fragments.is_empty() {
                 let second = sources.try_next().await?;
+                if let Some((ref seg, _)) = second {
+                    seg.ensure_live()?;
+                }
                 let can_update = if second.is_none() {
                     match first.partitions[0].docs.modern() {
                         Some(docs) => docs.can_copy_unchanged(filter.as_ref()).await?,
@@ -687,6 +711,7 @@ impl InvertedIndex {
                 .chain(sources)
                 .map(move |source| {
                     let (segment, filter) = source?;
+                    segment.ensure_live()?;
                     compat_for_stream.check(&segment)?;
                     Ok((segment, filter))
                 });
@@ -1370,6 +1395,7 @@ impl InvertedIndex {
     /// bounded candidate set cannot establish global exactness.
     pub fn supports_wand_exactness_certificate(&self) -> bool {
         !self.is_legacy()
+            && self.snapshot.is_none()
             && self
                 .partitions
                 .iter()
@@ -1823,6 +1849,7 @@ impl InvertedIndex {
                         remapping,
                         None,
                     );
+                    docs.prebind_from_cache_async().await;
                     Result::Ok(Arc::new(InvertedPartition {
                         id: phys_part.id,
                         store: part_store,
@@ -2249,6 +2276,7 @@ impl Index for InvertedIndex {
     }
 
     fn statistics(&self) -> Result<serde_json::Value> {
+        self.ensure_live()?;
         let num_tokens = self
             .partitions
             .iter()

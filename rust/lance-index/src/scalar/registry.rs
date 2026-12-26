@@ -805,33 +805,25 @@ where
 {
     let unverified_store =
         crate::scalar::lance_format::physical_store_identity(index_store.as_ref()).is_none();
-    let mut load = load;
-    if unverified_store {
-        if let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await {
-            if is_fts_scalar_index(entry.index().as_ref()) {
-                return load.await;
-            }
-        } else {
-            // Cold miss on a store without verified physical identity: load
-            // before touching `cache` so any loaded `InvertedIndex` (independent
-            // of load mode, including direct-load closures and custom IndexStores)
-            // bypasses `ScalarIndexCacheKey` publication completely.
-            let index = load.await?;
-            if is_fts_scalar_index(index.as_ref()) {
-                return Ok(index);
-            }
-            load = Box::pin(async move { Ok(index) });
-        }
+    if unverified_store
+        && let Some(entry) = cache.get_unsized_with_key(&ScalarIndexCacheKey).await
+        && is_fts_scalar_index(entry.index().as_ref())
+    {
+        return load.await;
     }
+
+    const UNVERIFIED_FTS_BYPASS_SENTINEL: &str = "__lance_internal_unverified_fts_cache_bypass__";
 
     let pending_load = Arc::new(Mutex::new(Some(load)));
     let cache_load = pending_load.clone();
     let loaded_index = Arc::new(OnceLock::new());
     let cache_loaded_index = loaded_index.clone();
+    let unverified_fts_bypass = Arc::new(OnceLock::new());
+    let cache_unverified_fts_bypass = unverified_fts_bypass.clone();
     let cache_index_store = index_store.clone();
     let cache_handle = WeakLanceCache::from(cache);
     let cache_snapshot = &snapshot;
-    let entry = cache
+    let entry = match cache
         .get_or_insert_unsized_with_key(ScalarIndexCacheKey, move || async move {
             let load = take_scalar_index_load(&cache_load)?.ok_or_else(|| {
                 lance_core::Error::internal(
@@ -839,6 +831,12 @@ where
                 )
             })?;
             let index = load.await?;
+            if unverified_store && is_fts_scalar_index(index.as_ref()) {
+                // Keep non-FTS single-flight coalescing intact while guaranteeing
+                // an unverified FTS index is never inserted into `ScalarIndexCacheKey`.
+                let _ = cache_unverified_fts_bypass.set(index);
+                return Err(lance_core::Error::internal(UNVERIFIED_FTS_BYPASS_SENTINEL));
+            }
             cache_loaded_index.get_or_init(|| index.clone());
             let snapshot = cache_snapshot(index.as_ref())?;
             Ok(Arc::new(
@@ -850,7 +848,29 @@ where
                 ),
             ))
         })
-        .await?;
+        .await
+    {
+        Ok(entry) => {
+            if unverified_store && is_fts_scalar_index(entry.index().as_ref()) {
+                if let Some(load) = take_scalar_index_load(&pending_load)? {
+                    return load.await;
+                }
+            }
+            entry
+        }
+        Err(err) if unverified_store => {
+            if let Some(index) = unverified_fts_bypass.get() {
+                return Ok(index.clone());
+            }
+            if err.to_string().contains(UNVERIFIED_FTS_BYPASS_SENTINEL)
+                && let Some(load) = take_scalar_index_load(&pending_load)?
+            {
+                return load.await;
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
 
     // Another request can replace the shared slot after our load is published
     // but before this caller resumes. Keep the result of our own load so that
@@ -1601,6 +1621,154 @@ mod tests {
         assert!(
             entry.index_for_store(&store, &cache_b).is_none(),
             "index_for_store must enforce exact cache_handle identity across live sessions"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unverified_store_preserves_non_fts_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct DefaultUnverifiedWrapper;
+        impl lance_io::storage::BackendWrapper for DefaultUnverifiedWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn lance_io::storage::StorageBackend>,
+            ) -> Arc<dyn lance_io::storage::StorageBackend> {
+                original
+            }
+        }
+
+        #[derive(Debug)]
+        struct DummyNonFtsIndex;
+        impl DeepSizeOf for DummyNonFtsIndex {
+            fn deep_size_of_children(&self, _context: &mut lance_core::deepsize::Context) -> usize {
+                0
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::Index for DummyNonFtsIndex {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn as_index(self: Arc<Self>) -> Arc<dyn crate::Index> {
+                self
+            }
+            fn statistics(&self) -> Result<serde_json::Value> {
+                Ok(serde_json::json!({}))
+            }
+            async fn prewarm(&self) -> Result<()> {
+                Ok(())
+            }
+            fn index_type(&self) -> crate::IndexType {
+                crate::IndexType::Bitmap
+            }
+            async fn calculate_included_frags(&self) -> Result<roaring::RoaringBitmap> {
+                Ok(roaring::RoaringBitmap::new())
+            }
+        }
+        #[async_trait::async_trait]
+        impl ScalarIndex for DummyNonFtsIndex {
+            async fn search(
+                &self,
+                _query: &dyn crate::scalar::AnyQuery,
+                _metrics: &dyn crate::metrics::MetricsCollector,
+            ) -> Result<crate::scalar::SearchResult> {
+                unimplemented!()
+            }
+            async fn remap(
+                &self,
+                _mapping: &lance_core::utils::row_addr_remap::RowAddrRemap,
+                _dest_store: &dyn IndexStore,
+            ) -> Result<crate::scalar::CreatedIndex> {
+                unimplemented!()
+            }
+            async fn update(
+                &self,
+                _new_data: datafusion_execution::SendableRecordBatchStream,
+                _dest_store: &dyn IndexStore,
+                _old_data_filter: Option<crate::scalar::OldIndexDataFilter>,
+            ) -> Result<crate::scalar::CreatedIndex> {
+                unimplemented!()
+            }
+            fn update_criteria(&self) -> crate::scalar::UpdateCriteria {
+                unimplemented!()
+            }
+            fn derive_index_params(&self) -> Result<crate::scalar::ScalarIndexParams> {
+                unimplemented!()
+            }
+        }
+
+        let mut storage = Storage::memory();
+        storage.apply_wrapper(&DefaultUnverifiedWrapper);
+        assert!(storage.physical_store_id().is_none());
+        let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+            Arc::new(storage),
+            lance_io::storage::Path::from("non_fts_single_flight"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let non_fts: Arc<dyn ScalarIndex> = Arc::new(DummyNonFtsIndex);
+
+        let cache = LanceCache::with_capacity(1024 * 1024);
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let c1 = cache.clone();
+        let s1 = store.clone();
+        let idx1 = non_fts.clone();
+        let calls1 = load_calls.clone();
+        let started1 = started.clone();
+        let release1 = release.clone();
+        let leader = tokio::spawn(async move {
+            single_flight_store_bound_open_with_snapshot(
+                s1,
+                &c1,
+                async move {
+                    calls1.fetch_add(1, Ordering::SeqCst);
+                    started1.notify_one();
+                    release1.notified().await;
+                    Ok(idx1)
+                }
+                .boxed(),
+                |_| async { Ok(None) },
+                |_| Ok(None),
+            )
+            .await
+        });
+
+        started.notified().await;
+        let c2 = cache.clone();
+        let s2 = store.clone();
+        let idx2 = non_fts.clone();
+        let calls2 = load_calls.clone();
+        let waiter = tokio::spawn(async move {
+            single_flight_store_bound_open_with_snapshot(
+                s2,
+                &c2,
+                async move {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    Ok(idx2)
+                }
+                .boxed(),
+                |_| async { Ok(None) },
+                |_| Ok(None),
+            )
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let r1 = leader.await.unwrap().unwrap();
+        let r2 = waiter.await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&r1, &non_fts));
+        assert!(Arc::ptr_eq(&r2, &non_fts));
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent non-FTS opens on an unverified store must coalesce via single-flight"
         );
     }
 }

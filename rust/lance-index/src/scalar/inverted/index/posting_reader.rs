@@ -532,7 +532,7 @@ impl PostingListReader {
             }
         };
         let shared = shared_v2_metadata.unwrap_or_else(|| Arc::new(ArcSwapWeak::from(Weak::new())));
-        Ok(Self::from_physical_with_grouping(
+        let reader = Self::from_physical_with_grouping(
             store,
             path,
             partition_id,
@@ -549,7 +549,9 @@ impl PostingListReader {
             grouping,
             shared,
             WeakLanceCache::from(part_cache),
-        ))
+        );
+        reader.prebind_v2_metadata_from_cache_async().await;
+        Ok(reader)
     }
 
     /// Synchronous sibling of [`Self::from_physical`] used when rebinding an
@@ -621,6 +623,32 @@ impl PostingListReader {
             .index_cache
             .try_get_immediate_with_key(&PartitionPostingMetadataKey { partition_id })
         {
+            shared.store(Arc::downgrade(&loaded));
+        }
+    }
+
+    /// Async RAM-only probe sibling of [`Self::prebind_v2_metadata_from_cache`]
+    /// so async-only backends (such as Moka, where immediate sync lookup
+    /// returns `Deferred`) also prebind resident bulk V2 metadata across
+    /// address mappings without promoting from disk.
+    pub(super) async fn prebind_v2_metadata_from_cache_async(&self) {
+        if !self.use_physical_cache || self.is_empty() {
+            return;
+        }
+        let (Some(partition_id), PostingMetadata::V2 { shared, .. }) =
+            (self.partition_id, &self.metadata)
+        else {
+            return;
+        };
+        if shared.load().strong_count() > 0 {
+            return;
+        }
+        let key = PartitionPostingMetadataKey { partition_id };
+        if let Some(loaded) = self.index_cache.try_get_immediate_with_key(&key) {
+            shared.store(Arc::downgrade(&loaded));
+            return;
+        }
+        if let Some(loaded) = self.index_cache.get_resident_with_key(&key).await {
             shared.store(Arc::downgrade(&loaded));
         }
     }
@@ -1065,18 +1093,34 @@ impl PostingListReader {
         let PostingMetadata::V2 { local, shared } = &self.metadata else {
             return Ok(None);
         };
-        if let Some(loaded) = self.loaded_v2_metadata() {
-            return Ok(Some(loaded));
-        }
         if let Some(partition_id) = self.uses_cached_v2_metadata(&self.index_cache) {
+            if let Some(loaded) = shared.load().upgrade() {
+                return Ok(Some(loaded));
+            }
+            let key = PartitionPostingMetadataKey { partition_id };
+            if let Some(local_loaded) = local.get() {
+                // Promote a local OnceCell value loaded while cache capacity was 0
+                // into the now-enabled cache with zero duplicate I/O.
+                let cached = match self.index_cache.get_resident_with_key(&key).await {
+                    Some(existing) => existing,
+                    None => {
+                        self.index_cache
+                            .insert_with_key(&key, local_loaded.clone())
+                            .await;
+                        local_loaded.clone()
+                    }
+                };
+                shared.store(Arc::downgrade(&cached));
+                return Ok(Some(cached));
+            }
             let loaded = self
                 .index_cache
-                .get_or_insert_with_key(
-                    PartitionPostingMetadataKey { partition_id },
-                    || self.read_v2_bulk_metadata(),
-                )
+                .get_or_insert_with_key(key, || self.read_v2_bulk_metadata())
                 .await?;
             shared.store(Arc::downgrade(&loaded));
+            return Ok(Some(loaded));
+        }
+        if let Some(loaded) = self.loaded_v2_metadata() {
             return Ok(Some(loaded));
         }
         let loaded = local

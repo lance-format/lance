@@ -265,23 +265,26 @@ impl AwsStoreProvider {
             .with_region(region);
 
         let physical_store_id = {
-            let bucket = builder
-                .get_config_value(&AmazonS3ConfigKey::Bucket)
-                .unwrap_or_default();
+            let configured_bucket = builder.get_config_value(&AmazonS3ConfigKey::Bucket);
             let resolved_region = builder
                 .get_config_value(&AmazonS3ConfigKey::Region)
                 .unwrap_or_default();
             let virtual_hosted = builder
                 .get_config_value(&AmazonS3ConfigKey::VirtualHostedStyleRequest)
                 .is_some_and(|v| str_is_truthy(&v));
+            let use_dualstack = builder
+                .get_config_value(&AmazonS3ConfigKey::UseDualstackEndpoint)
+                .is_some_and(|v| str_is_truthy(&v));
             let endpoint = builder
                 .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
                 .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint));
             crate::storage::physical_id::aws_physical_store_id(
-                &bucket,
+                base_path,
+                configured_bucket.as_deref(),
                 &resolved_region,
                 is_s3_express,
                 virtual_hosted,
+                use_dualstack,
                 endpoint.as_deref(),
                 has_proxy,
             )

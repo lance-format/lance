@@ -190,22 +190,18 @@ impl AzureBlobStoreProvider {
         }
 
         let physical_store_id = {
-            let container = builder
-                .get_config_value(&AzureConfigKey::ContainerName)
-                .unwrap_or_default();
-            let account = builder
-                .get_config_value(&AzureConfigKey::AccountName)
-                .unwrap_or_default();
-            let use_fabric = builder
+            let configured_container = builder.get_config_value(&AzureConfigKey::ContainerName);
+            let configured_account = builder.get_config_value(&AzureConfigKey::AccountName);
+            let configured_use_fabric = builder
                 .get_config_value(&AzureConfigKey::UseFabricEndpoint)
                 .is_some_and(|v| str_is_truthy(&v));
-            let endpoint = builder.get_config_value(&AzureConfigKey::Endpoint);
+            let configured_endpoint = builder.get_config_value(&AzureConfigKey::Endpoint);
             crate::storage::physical_id::azure_physical_store_id(
                 base_path,
-                &container,
-                &account,
-                use_fabric,
-                endpoint.as_deref(),
+                configured_container.as_deref(),
+                configured_account.as_deref(),
+                configured_use_fabric,
+                configured_endpoint.as_deref(),
                 &azure_options,
                 &storage_options.0,
                 has_dynamic_provider,

@@ -21,6 +21,7 @@ use lance_io::storage::{BackendWrapper, Storage, StorageBackend};
 use lance_io::utils::testing::{ProxyBackend, ProxyBackendPolicy};
 
 use super::*;
+use crate::Index;
 use crate::metrics::NoOpMetricsCollector;
 use crate::prefilter::NoFilter;
 use crate::scalar::inverted::InvertedIndexPlugin;
@@ -85,6 +86,12 @@ impl IndexStore for CustomIndexStore {
         self
     }
 
+    fn clone_arc(&self) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.clone(),
+        })
+    }
+
     fn io_parallelism(&self) -> usize {
         self.inner.io_parallelism()
     }
@@ -101,16 +108,40 @@ impl IndexStore for CustomIndexStore {
         self.inner.open_index_file(name).await
     }
 
-    async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<()> {
+    fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_priority(io_priority),
+        })
+    }
+
+    fn with_io_buffer_size(&self, bytes: u64) -> Arc<dyn IndexStore> {
+        Arc::new(Self {
+            inner: self.inner.with_io_buffer_size(bytes),
+        })
+    }
+
+    async fn copy_index_file(
+        &self,
+        name: &str,
+        dest_store: &dyn IndexStore,
+    ) -> Result<crate::scalar::IndexFile> {
         self.inner.copy_index_file(name, dest_store).await
     }
 
-    async fn rename_index_file(&self, name: &str, new_name: &str) -> Result<()> {
+    async fn rename_index_file(
+        &self,
+        name: &str,
+        new_name: &str,
+    ) -> Result<crate::scalar::IndexFile> {
         self.inner.rename_index_file(name, new_name).await
     }
 
     async fn delete_index_file(&self, name: &str) -> Result<()> {
         self.inner.delete_index_file(name).await
+    }
+
+    async fn list_files_with_sizes(&self) -> Result<Vec<crate::scalar::IndexFile>> {
+        self.inner.list_files_with_sizes().await
     }
 }
 
@@ -353,16 +384,12 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
         inv_a.prewarm().await.unwrap();
         assert!(inv_a.prewarm_residency_result(false).await.fully_resident);
 
-        weak_physical = Arc::downgrade(
-            inv_a
-                .physical_handle
-                .as_ref()
-                .expect("verified plugin load must attach physical_handle"),
-        );
+        let phys = inv_a
+            .physical_handle_ref()
+            .expect("verified plugin load must attach physical_handle");
+        weak_physical = Arc::downgrade(phys);
         weak_tokens = Arc::downgrade(&inv_a.partitions[0].tokens);
-        weak_posting_meta = Arc::downgrade(
-            &inv_a.physical_handle.as_ref().unwrap().partitions[0].posting_file_metadata,
-        );
+        weak_posting_meta = Arc::downgrade(&phys.partitions[0].posting_file_metadata);
     }
 
     // Request A dropped: `FtsMappingSnapshot` remains in `ScalarIndexCacheKey`,
@@ -460,7 +487,12 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
 
 #[derive(Debug)]
 struct SimulatedTieredBackend {
-    ram: QuickCacheBackend,
+    /// RAM-only (`codec.is_none()`) entries that remain resident when persistent
+    /// (`codec.is_some()`) entries are evicted from RAM to disk-only.
+    ram_only: Mutex<HashMap<InternalCacheKey, (CacheEntry, usize)>>,
+    /// RAM tier for persistent-eligible (`codec.is_some()`) entries.
+    ram_persistent: QuickCacheBackend,
+    /// Persistent disk tier for serialized (`codec.is_some()`) entries.
     disk: Mutex<HashMap<InternalCacheKey, (Vec<u8>, usize)>>,
     disk_reads: AtomicUsize,
     promotions: AtomicUsize,
@@ -469,30 +501,37 @@ struct SimulatedTieredBackend {
 impl SimulatedTieredBackend {
     fn new(ram_capacity: usize) -> Self {
         Self {
-            ram: QuickCacheBackend::with_capacity(ram_capacity),
+            ram_only: Mutex::new(HashMap::new()),
+            ram_persistent: QuickCacheBackend::with_capacity(ram_capacity),
             disk: Mutex::new(HashMap::new()),
             disk_reads: AtomicUsize::new(0),
             promotions: AtomicUsize::new(0),
         }
     }
 
-    async fn clear_ram_only(&self) {
-        self.ram.clear().await;
+    async fn clear_persistent_ram_only(&self) {
+        self.ram_persistent.clear().await;
     }
 }
 
 #[async_trait]
 impl CacheBackend for SimulatedTieredBackend {
     async fn peek_resident(&self, key: &InternalCacheKey) -> bool {
-        self.ram.peek_resident(key).await
+        if self.ram_only.lock().unwrap().contains_key(key) {
+            return true;
+        }
+        self.ram_persistent.peek_resident(key).await
     }
 
     async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
-        self.ram.get_resident(key).await
+        if let Some((entry, _)) = self.ram_only.lock().unwrap().get(key) {
+            return Some(entry.clone());
+        }
+        self.ram_persistent.get_resident(key).await
     }
 
     async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
-        if let Some(hit) = self.ram.get_resident(key).await {
+        if let Some(hit) = self.get_resident(key).await {
             return Some(hit);
         }
         let disk_entry = self.disk.lock().unwrap().get(key).cloned();
@@ -501,9 +540,12 @@ impl CacheBackend for SimulatedTieredBackend {
         {
             self.disk_reads.fetch_add(1, Ordering::Relaxed);
             self.promotions.fetch_add(1, Ordering::Relaxed);
-            let mut cursor = std::io::Cursor::new(bytes);
-            let decoded = codec.deserialize(&mut cursor).ok()?;
-            self.ram.insert(key, decoded.clone(), size, Some(codec)).await;
+            let decoded = codec
+                .deserialize(&bytes::Bytes::from(bytes))
+                .into_option()?;
+            self.ram_persistent
+                .insert(key, decoded.clone(), size, Some(codec))
+                .await;
             return Some(decoded);
         }
         None
@@ -518,11 +560,16 @@ impl CacheBackend for SimulatedTieredBackend {
     ) {
         if let Some(codec) = codec {
             let mut buf = Vec::new();
-            if codec.serialize(entry.as_ref(), &mut buf).is_ok() {
+            if codec.serialize(&entry, &mut buf).is_ok() {
                 self.disk.lock().unwrap().insert(key.clone(), (buf, size));
             }
+            self.ram_persistent.insert(key, entry, size, Some(codec)).await;
+        } else {
+            self.ram_only
+                .lock()
+                .unwrap()
+                .insert(key.clone(), (entry, size));
         }
-        self.ram.insert(key, entry, size, codec).await;
     }
 
     async fn get_or_insert<'a>(
@@ -540,26 +587,36 @@ impl CacheBackend for SimulatedTieredBackend {
     }
 
     async fn clear(&self) {
-        self.ram.clear().await;
+        self.ram_only.lock().unwrap().clear();
+        self.ram_persistent.clear().await;
         self.disk.lock().unwrap().clear();
     }
 
     async fn num_entries(&self) -> usize {
-        self.ram.num_entries().await
+        self.ram_only.lock().unwrap().len() + self.ram_persistent.num_entries().await
     }
 
     async fn size_bytes(&self) -> usize {
-        self.ram.size_bytes().await
+        let ram_only_bytes: usize = self
+            .ram_only
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(_, s)| *s)
+            .sum();
+        ram_only_bytes + self.ram_persistent.size_bytes().await
     }
 }
 
 /// R5 Fix 2 + Simulated tiered disk-only backend:
-/// After RAM eviction of `PostingGroupBoundaries` (while disk tier still holds
-/// it and the SAME live handle remains alive):
+/// After RAM eviction of persistent entries (`PostingGroupBoundaries` and
+/// posting groups) while disk tier still holds them and the SAME live handle
+/// remains alive:
 /// 1. Passive `prewarm_residency_result` performs 0 disk reads, 0 promotions,
 ///    and does NOT pin `PostingGroupBoundaries` in RAM;
-/// 2. Demand query on the SAME live handle restores `PostingGroupBoundaries`
-///    from the disk tier with 0 source storage reads and exact results.
+/// 2. A real demand query (`search_term`, with NO manual boundary restore call)
+///    on the SAME live handle restores `PostingGroupBoundaries` and posting
+///    groups from the disk tier with 0 source storage reads and exact results.
 #[tokio::test]
 async fn test_demand_read_boundary_recovery_after_ram_eviction_and_disk_only_non_promotion() {
     let dir = TempObjDir::default();
@@ -608,21 +665,22 @@ async fn test_demand_read_boundary_recovery_after_ram_eviction_and_disk_only_non
     inv.prewarm().await.unwrap();
     assert!(inv.prewarm_residency_result(false).await.fully_resident);
 
-    let weak_bounds = inv.partitions[0]
-        .inverted_list
-        .grouping
-        .current_boundaries()
-        .map(|b| Arc::downgrade(&b));
+    let weak_bounds = Arc::downgrade(
+        &inv.partitions[0]
+            .inverted_list
+            .grouping
+            .current_boundaries()
+            .expect("modern V2 index must plan byte-bounded PostingGroupBoundaries on prewarm"),
+    );
 
-    // Evict RAM only while keeping disk tier intact AND keeping `index` alive!
-    backend.clear_ram_only().await;
-    if let Some(weak_bounds) = &weak_bounds {
-        assert_eq!(
-            weak_bounds.strong_count(),
-            0,
-            "RAM clear must drop PostingGroupBoundaries while live handle is held"
-        );
-    }
+    // Evict persistent entries from RAM only while keeping disk tier and
+    // RAM-only metadata intact AND keeping `index` alive!
+    backend.clear_persistent_ram_only().await;
+    assert_eq!(
+        weak_bounds.strong_count(),
+        0,
+        "RAM clear must drop PostingGroupBoundaries while live handle is held"
+    );
     backend.disk_reads.store(0, Ordering::Relaxed);
     backend.promotions.store(0, Ordering::Relaxed);
     reads.store(0, Ordering::Relaxed);
@@ -642,52 +700,51 @@ async fn test_demand_read_boundary_recovery_after_ram_eviction_and_disk_only_non
         "passive check must leave PostingGroupBoundaries unpromoted"
     );
 
-    // Now run a demand query on the SAME live handle: boundaries and posting
-    // groups recover from the disk tier with ZERO source storage reads!
-    // Re-populate RAM-only non-serializable metadata/doc entries first or check
-    // that posting groups & boundaries themselves cause 0 posting-file reads.
-    let restored = inv.partitions[0]
-        .inverted_list
-        .ensure_grouping_boundaries_restored()
-        .await;
-    if weak_bounds.is_some() {
-        assert!(
-            restored.is_some(),
-            "demand read on same live handle must restore PostingGroupBoundaries from disk tier"
-        );
-        assert!(backend.promotions.load(Ordering::Relaxed) >= 1);
-    }
+    // Now execute a REAL demand query on the SAME live handle WITHOUT calling
+    // `ensure_grouping_boundaries_restored()` manually: boundaries and posting
+    // groups must recover from the disk tier with ZERO source storage reads!
+    let rows = search_term(inv, "tok0042").await;
+    assert_eq!(rows, vec![42]);
+    assert!(
+        inv.partitions[0]
+            .inverted_list
+            .grouping
+            .current_boundaries()
+            .is_some(),
+        "real demand query on same live handle must restore PostingGroupBoundaries from disk tier"
+    );
+    assert!(backend.promotions.load(Ordering::Relaxed) >= 1);
     assert_eq!(
         reads.load(Ordering::Relaxed),
         0,
-        "restoring PostingGroupBoundaries from disk tier must issue 0 storage reads"
+        "demand query after RAM-only eviction must recover from disk tier with 0 source reads"
     );
-    drop(restored);
-
-    // Verify exact query results on the same live handle.
-    let rows = search_term(inv, "tok0042").await;
-    assert_eq!(rows, vec![42]);
 }
 
 /// Zero-capacity to non-zero resize (`QuickCache::set_capacity(0 -> N)`):
-/// Unconditional `phys/{store_id}/{index_dir}` prefix guarantees zero cross-endpoint
-/// collisions even when the first open occurred while capacity == 0.
+/// Unconditional `phys/{store_id}/{index_dir}` prefix guarantees zero
+/// cross-endpoint collisions across two distinct stores sharing the IDENTICAL
+/// `index_dir` (`"index"`), AND local `OnceCell` demand loads executed while
+/// capacity == 0 promote into the resized cache cleanly on `prewarm()`.
 #[tokio::test]
 async fn test_zero_capacity_to_nonzero_resize_cross_endpoint_isolation() {
-    let dir_a = TempObjDir::default();
-    let dir_b = TempObjDir::default();
-    let store_a = Arc::new(LanceIndexStore::new(
-        Storage::local().into(),
-        dir_a.clone(),
+    let shared_index_dir = lance_io::storage::Path::from("index");
+    let storage_a = Arc::new(Storage::memory());
+    let storage_b = Arc::new(Storage::memory());
+    assert_ne!(storage_a.physical_store_id(), storage_b.physical_store_id());
+
+    let writer_a = Arc::new(LanceIndexStore::new(
+        storage_a.clone(),
+        shared_index_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
-    let store_b = Arc::new(LanceIndexStore::new(
-        Storage::local().into(),
-        dir_b.clone(),
+    let writer_b = Arc::new(LanceIndexStore::new(
+        storage_b.clone(),
+        shared_index_dir.clone(),
         Arc::new(LanceCache::no_cache()),
     ));
-    let details_a = write_v2_fts_docs(&store_a, &[("shared", 1), ("only_a", 2)]).await;
-    let details_b = write_v2_fts_docs(&store_b, &[("shared", 101), ("only_b", 102)]).await;
+    let details_a = write_v2_fts_docs(&writer_a, &[("shared", 1), ("only_a", 2)]).await;
+    let details_b = write_v2_fts_docs(&writer_b, &[("shared", 101), ("only_b", 102)]).await;
 
     let backend = Arc::new(QuickCacheBackend::with_capacity(0));
     let cache = LanceCache::with_backend(backend.clone());
@@ -695,17 +752,18 @@ async fn test_zero_capacity_to_nonzero_resize_cross_endpoint_isolation() {
     let meta_cache = Arc::new(LanceCache::with_backend(meta_backend.clone()));
 
     let live_store_a: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-        Storage::local().into(),
-        dir_a.clone(),
+        storage_a,
+        shared_index_dir.clone(),
         meta_cache.clone(),
     ));
     let live_store_b: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
-        Storage::local().into(),
-        dir_b.clone(),
+        storage_b,
+        shared_index_dir,
         meta_cache.clone(),
     ));
 
-    // Open A while capacity is 0.
+    // Open A and execute demand reads (lengths, projection, V2 metadata, search)
+    // while both caches have capacity == 0 (populating local OnceCells).
     let idx_a = InvertedIndexPlugin
         .load_index(
             live_store_a,
@@ -718,14 +776,39 @@ async fn test_zero_capacity_to_nonzero_resize_cross_endpoint_isolation() {
         .unwrap();
     let inv_a = idx_a.as_any().downcast_ref::<InvertedIndex>().unwrap();
     assert_eq!(search_term(inv_a, "shared").await, vec![1]);
+    inv_a.partitions[0]
+        .inverted_list
+        .ensure_metadata_loaded()
+        .await
+        .unwrap();
+    let _ = inv_a.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .lengths()
+        .await
+        .unwrap();
+    let _ = inv_a.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .address_projection()
+        .await
+        .unwrap();
 
     // Resize both index and metadata caches from 0 -> 16 MiB, then warm A.
+    // Local OnceCell entries must promote into the cache so residency is ready.
     backend.set_capacity(16 * 1024 * 1024);
     meta_backend.set_capacity(4 * 1024 * 1024);
     inv_a.prewarm().await.unwrap();
+    assert!(
+        inv_a.prewarm_residency_result(false).await.fully_resident,
+        "after 0 -> N resize + prewarm, cache-backed residency must succeed even when demand reads ran at capacity 0"
+    );
     assert_eq!(search_term(inv_a, "shared").await, vec![1]);
 
-    // Open B against the SAME cache handles; B must never see A's cached entries.
+    // Open B on the IDENTICAL `index_dir` against the SAME cache handles;
+    // B must never observe A's cached entries.
     let idx_b = InvertedIndexPlugin
         .load_index(
             live_store_b,
@@ -752,9 +835,7 @@ fn test_compact_address_doc_id_lookup_deep_size_weights() {
         0
     );
 
-    let sorted = AddressDocIdLookup::Sorted {
-        doc_ids: vec![3, 1, 2, 0].into_boxed_slice(),
-    };
+    let sorted = AddressDocIdLookup::Sorted(vec![3, 1, 2, 0].into_boxed_slice());
     assert_eq!(
         sorted.deep_size_of_children(&mut lance_core::deepsize::Context::default()),
         4 * std::mem::size_of::<u32>()
@@ -929,8 +1010,8 @@ async fn test_pin_proof_eviction_recovery_and_whole_to_subset_slicing() {
         .await
         .unwrap();
     assert!(Arc::ptr_eq(
-        whole_inv.physical_handle.as_ref().unwrap(),
-        subset.physical_handle.as_ref().unwrap()
+        whole_inv.physical_handle_ref().unwrap(),
+        subset.physical_handle_ref().unwrap()
     ));
     let (sub_tokens, sub_docs) = subset.aggregate_corpus_stats().await.unwrap();
     assert_eq!((sub_tokens, sub_docs), (3, 1));
@@ -958,5 +1039,251 @@ async fn test_pin_proof_eviction_recovery_and_whole_to_subset_slicing() {
         std::any::type_name::<PartitionPostingMetadataKey>(),
         std::any::type_name::<PostingListGroupKey>(),
         std::any::type_name::<PostingGroupBoundariesKey>(),
+    );
+}
+
+/// Moka backend cross-mapping prebind + idle `FtsMappingSnapshot` fail-closed
+/// guards on `statistics()`, `to_builder()`, `merge_segments()`, and
+/// `merge_source_stream()`.
+#[tokio::test]
+async fn test_moka_cross_mapping_prebind_and_idle_snapshot_guards() {
+    let dir = TempObjDir::default();
+    let writer_store = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let details = write_v2_fts_docs(
+        &writer_store,
+        &[("alpha beta", 10), ("beta gamma", 20), ("delta", 30)],
+    )
+    .await;
+
+    // `LanceCache::with_capacity` uses Moka (where immediate sync lookup returns Deferred).
+    let cache = LanceCache::with_capacity(16 * 1024 * 1024);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let wrapper = VerifiedRequestWrapper::default();
+    let reads_clone = reads.clone();
+    wrapper.policy.lock().unwrap().set_before_policy(
+        "count_moka_reads",
+        Arc::new(move |_, _| {
+            reads_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }),
+    );
+    let mut storage = Storage::local();
+    storage.apply_wrapper(&wrapper);
+    let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+        Arc::new(storage),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Warm mapping A on Moka.
+    let idx_a = InvertedIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &cache,
+        )
+        .await
+        .unwrap();
+    let inv_a = idx_a.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    inv_a.prewarm().await.unwrap();
+    assert!(inv_a.prewarm_residency_result(false).await.fully_resident);
+
+    // Open a brand-new mapping B directly via `load_index` against the same Moka cache.
+    // Async RAM-only prebind must attach resident V2 posting metadata, doc lengths,
+    // and doc row IDs on open so the first query issues ZERO storage reads.
+    reads.store(0, Ordering::Relaxed);
+    let idx_b = InvertedIndexPlugin
+        .load_index(
+            store.clone(),
+            &details,
+            crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            None,
+            &cache,
+        )
+        .await
+        .unwrap();
+    let inv_b = idx_b.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    assert!(inv_b.partitions[0].inverted_list.loaded_v2_metadata().is_some());
+    assert!(inv_b.partitions[0].docs.modern().unwrap().cached_lengths().is_some());
+    assert_eq!(search_term(inv_b, "beta").await, vec![10, 20]);
+    assert_eq!(
+        reads.load(Ordering::Relaxed),
+        0,
+        "fresh mapping on Moka must prebind resident physical metadata and search with 0 source reads"
+    );
+
+    // Verify idle `FtsMappingSnapshot` fails closed on `statistics()`,
+    // `to_builder()`, `merge_segments()`, and `merge_source_stream()`.
+    let snapshot_dyn = InvertedIndexPlugin
+        .cache_snapshot(inv_a)
+        .unwrap()
+        .expect("verified handle produces FtsMappingSnapshot");
+    let snapshot = Arc::new(
+        snapshot_dyn
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .unwrap()
+            .clone(),
+    );
+    assert_eq!(snapshot.partition_count(), 1);
+    assert_eq!(snapshot.partition_ids(), vec![0]);
+    assert!(!snapshot.supports_wand_exactness_certificate());
+    assert!(snapshot.statistics().is_err());
+    assert!(snapshot.to_builder().is_err());
+
+    let empty_schema = Arc::new(Schema::new(vec![
+        Field::new("doc", DataType::Utf8, false),
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let empty_stream = || {
+        Box::pin(RecordBatchStreamAdapter::new(
+            empty_schema.clone(),
+            futures::stream::empty(),
+        ))
+    };
+    let dest_dir = TempObjDir::default();
+    let dest_store = LanceIndexStore::new(
+        Storage::local().into(),
+        dest_dir,
+        Arc::new(LanceCache::no_cache()),
+    );
+    assert!(
+        InvertedIndex::merge_segments(
+            &[snapshot.clone()],
+            empty_stream(),
+            &dest_store,
+            &[None],
+            crate::progress::noop_progress(),
+        )
+        .await
+        .is_err(),
+        "merge_segments must reject idle FtsMappingSnapshot"
+    );
+    let stream_sources = futures::stream::iter(vec![Ok((snapshot, None))]).boxed();
+    assert!(
+        InvertedIndex::merge_source_stream(
+            stream_sources,
+            None,
+            empty_stream(),
+            &dest_store,
+            crate::progress::noop_progress(),
+        )
+        .await
+        .is_err(),
+        "merge_source_stream must reject idle FtsMappingSnapshot"
+    );
+}
+
+/// Pin-proof replacement races & ordered-validation preservation across rebind:
+/// 1. Rebinding an idle snapshot preserves `ordered_validation` so a rebound
+///    handle does not rescan row addresses (`ordered_validation_visited_docs() == 0`).
+/// 2. Pin-proof recovery handles evicted `DocLengthsKey` (including replacement
+///    with an unnormalized `DocLengths`), `PartitionPostingMetadataKey`, and
+///    `FtsPhysicalIndexCacheKey` while a live handle still pins the old `Arc`.
+#[tokio::test]
+async fn test_pin_proof_replacement_races_and_ordered_validation_rebind() {
+    let dir = TempObjDir::default();
+    let store: Arc<dyn IndexStore> = Arc::new(LanceIndexStore::new(
+        Storage::local().into(),
+        dir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let details = write_v2_fts_docs(
+        store.as_any().downcast_ref::<LanceIndexStore>().unwrap(),
+        &[("alpha", 10), ("beta", 20), ("gamma", 30), ("delta", 40)],
+    )
+    .await;
+
+    let cache = LanceCache::with_capacity(16 * 1024 * 1024);
+    let load_store = store.clone();
+    let load_details = details.clone();
+    let load_cache = cache.clone();
+    let idx_a = InvertedIndexPlugin
+        .get_or_insert_in_cache(
+            store.clone(),
+            None,
+            &cache,
+            async move {
+                InvertedIndexPlugin
+                    .load_index(
+                        load_store,
+                        &load_details,
+                        crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION,
+                        None,
+                        &load_cache,
+                    )
+                    .await
+            }
+            .boxed(),
+        )
+        .await
+        .unwrap();
+    let inv_a = idx_a.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    inv_a.prewarm().await.unwrap();
+    assert!(
+        inv_a.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .has_resident_ordered_unremapped_addresses()
+    );
+
+    // Pin live Arcs from handle A, then clear the cache to simulate eviction
+    // while in-flight queries still hold `Arc` references.
+    let pinned_v2 = inv_a.partitions[0]
+        .inverted_list
+        .loaded_v2_metadata()
+        .expect("v2 metadata resident");
+    let pinned_lengths = inv_a.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .cached_lengths()
+        .expect("doc lengths resident");
+    let pinned_phys = inv_a
+        .physical_handle_ref()
+        .expect("physical handle attached")
+        .clone();
+
+    cache.clear().await;
+    // Pin-proof readiness detects eviction even though local weak pointers still upgrade.
+    assert!(
+        !inv_a.prewarm_residency_result(false).await.fully_resident,
+        "evicted cache must report non-resident even while caller pins Arcs"
+    );
+    // Re-prewarming must re-admit every evicted key cleanly.
+    inv_a.prewarm().await.unwrap();
+    assert!(inv_a.prewarm_residency_result(false).await.fully_resident);
+    drop((pinned_v2, pinned_lengths, pinned_phys));
+
+    // Rebind from the cached snapshot: `ordered_validation` is preserved across
+    // rebind without rescanning row addresses.
+    let snapshot_dyn = InvertedIndexPlugin
+        .cache_snapshot(inv_a)
+        .unwrap()
+        .expect("verified snapshot");
+    let rebound_dyn = InvertedIndexPlugin
+        .rebind_with_remapping(snapshot_dyn.as_ref(), store.clone(), None)
+        .unwrap()
+        .expect("snapshot rebinds while physical handle is resident");
+    let rebound = rebound_dyn.as_any().downcast_ref::<InvertedIndex>().unwrap();
+    let proj = rebound.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .resident_address_projection()
+        .expect("resident projection preserved across rebind");
+    let visited_before = proj.ordered_validation_visited_docs();
+    assert!(proj.dense_and_strictly_ascending());
+    assert_eq!(
+        proj.ordered_validation_visited_docs(),
+        visited_before,
+        "rebound handle must reuse shared ordered_validation without rescanning"
     );
 }

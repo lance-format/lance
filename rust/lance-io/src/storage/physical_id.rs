@@ -168,7 +168,9 @@ pub(crate) fn canonicalize_endpoint_url(raw: &str) -> Option<String> {
 /// (`headers.*`) or proxy routing options that can alter physical routing.
 pub(crate) fn has_custom_headers_or_proxy(options: &HashMap<String, String>) -> bool {
     options.keys().any(|key| {
-        (key.len() >= 8 && key[..8].eq_ignore_ascii_case("headers."))
+        key.as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"headers."))
             || matches!(
                 key.to_ascii_lowercase().as_str(),
                 "proxy_url"
@@ -212,15 +214,30 @@ pub(crate) fn shared_memory_physical_store_id(authority: &str) -> PhysicalStoreI
 }
 
 #[cfg(feature = "aws")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn aws_physical_store_id(
-    bucket: &str,
+    base_path: &Url,
+    configured_bucket: Option<&str>,
     region: &str,
     is_s3_express: bool,
     virtual_hosted_style_request: bool,
+    use_dualstack_endpoint: bool,
     endpoint: Option<&str>,
     has_proxy: bool,
 ) -> Option<PhysicalStoreId> {
-    if bucket.is_empty() || region.is_empty() || has_proxy {
+    if region.is_empty() || has_proxy {
+        return None;
+    }
+    // `object_store::aws::AmazonS3Builder::with_url` defers URL parsing until
+    // `build()`. Mirror its `parse_url` resolution for `s3://` / `s3a://` and
+    // fail closed if an explicit `Bucket` option disagrees with the URL host.
+    let url_bucket = match base_path.scheme() {
+        "s3" | "s3a" => base_path.host_str().filter(|h| !h.is_empty())?,
+        _ => return None,
+    };
+    if let Some(explicit) = configured_bucket.filter(|b| !b.is_empty())
+        && explicit != url_bucket
+    {
         return None;
     }
     let canonical_endpoint = match endpoint {
@@ -229,11 +246,12 @@ pub(crate) fn aws_physical_store_id(
     };
     Some(PhysicalStoreId::from_canonical_target(|h| {
         h.update_str(1, "aws");
-        h.update_str(2, bucket);
+        h.update_str(2, url_bucket);
         h.update_str(3, region);
         h.update_bool(4, is_s3_express);
         h.update_bool(5, virtual_hosted_style_request);
-        h.update_opt_str(6, canonical_endpoint.as_deref());
+        h.update_bool(6, use_dualstack_endpoint);
+        h.update_opt_str(7, canonical_endpoint.as_deref());
     }))
 }
 
@@ -244,6 +262,13 @@ pub(crate) fn gcs_physical_store_id(
     raw_options: &HashMap<String, String>,
 ) -> Option<PhysicalStoreId> {
     if bucket.is_empty() || has_custom_headers_or_proxy(raw_options) {
+        return None;
+    }
+    if let Some(explicit) = gcs_options
+        .get(&GoogleConfigKey::Bucket)
+        .filter(|b| !b.is_empty())
+        && explicit != bucket
+    {
         return None;
     }
     if gcs_options.keys().any(|k| {
@@ -305,21 +330,109 @@ fn is_pure_auth_azure_sas_key(key: &str) -> bool {
 }
 
 #[cfg(feature = "azure")]
+struct ParsedAzureUrlTarget {
+    container: Option<String>,
+    account: Option<String>,
+    endpoint: Option<String>,
+    use_fabric_endpoint: bool,
+}
+
+/// Mirror `object_store::azure::MicrosoftAzureBuilder::parse_url` (`0.14.3`),
+/// which defers URL parsing until `build()`. Returns `None` for unrecognized
+/// URLs so identity derivation fails closed.
+#[cfg(feature = "azure")]
+fn parse_azure_url_target(parsed: &Url) -> Option<ParsedAzureUrlTarget> {
+    let host = parsed.host_str()?;
+    let validate = |s: &str| (!s.is_empty() && !s.contains('.')).then(|| s.to_string());
+    let mut out = ParsedAzureUrlTarget {
+        container: None,
+        account: None,
+        endpoint: None,
+        use_fabric_endpoint: false,
+    };
+
+    match parsed.scheme() {
+        "adl" | "azure" => {
+            out.container = Some(validate(host)?);
+        }
+        "az" | "abfs" | "abfss" => {
+            if parsed.username().is_empty() {
+                out.container = Some(validate(host)?);
+            } else {
+                match host.split_once('.') {
+                    Some((workspaceid, rest))
+                        if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") =>
+                    {
+                        let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
+                        out.account = Some(format!("{workspaceid}.{zone}"));
+                        out.endpoint = Some(format!("https://{host}"));
+                        out.container = Some(validate(parsed.username())?);
+                        out.use_fabric_endpoint = true;
+                    }
+                    Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
+                        out.account = Some(validate(a)?);
+                        out.container = Some(validate(parsed.username())?);
+                    }
+                    Some((a, "dfs.fabric.microsoft.com"))
+                    | Some((a, "blob.fabric.microsoft.com")) => {
+                        out.account = Some(validate(a)?);
+                        out.container = Some(validate(parsed.username())?);
+                        out.use_fabric_endpoint = true;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        "https" => match host.split_once('.') {
+            Some((workspaceid, rest))
+                if rest.starts_with('z') && rest.ends_with("fabric.microsoft.com") =>
+            {
+                let (zone, _) = rest.split_once('.').unwrap_or((rest, ""));
+                out.account = Some(format!("{workspaceid}.{zone}"));
+                out.endpoint = Some(format!("https://{host}"));
+                let container = parsed.path_segments()?.next().unwrap_or("");
+                if !container.is_empty() {
+                    out.container = Some(validate(container)?);
+                }
+                out.use_fabric_endpoint = true;
+            }
+            Some((a, "dfs.core.windows.net")) | Some((a, "blob.core.windows.net")) => {
+                out.account = Some(validate(a)?);
+                let container = parsed.path_segments()?.next().unwrap_or("");
+                if !container.is_empty() {
+                    out.container = Some(validate(container)?);
+                }
+            }
+            Some((a, "dfs.fabric.microsoft.com")) | Some((a, "blob.fabric.microsoft.com")) => {
+                out.account = Some(validate(a)?);
+                let workspace = parsed.path_segments()?.next().unwrap_or("");
+                if !workspace.is_empty() {
+                    out.container = Some(workspace.to_string());
+                }
+                out.use_fabric_endpoint = true;
+            }
+            _ => return None,
+        },
+        _ => return None,
+    }
+
+    Some(out)
+}
+
+#[cfg(feature = "azure")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn azure_physical_store_id(
     base_path: &Url,
-    container: &str,
-    account: &str,
-    use_fabric_endpoint: bool,
-    endpoint: Option<&str>,
+    configured_container: Option<&str>,
+    configured_account: Option<&str>,
+    configured_use_fabric_endpoint: bool,
+    configured_endpoint: Option<&str>,
     azure_options: &HashMap<AzureConfigKey, String>,
     raw_options: &HashMap<String, String>,
     has_dynamic_provider: bool,
 ) -> Option<PhysicalStoreId> {
     if has_dynamic_provider
         || base_path.query().is_some()
-        || container.is_empty()
-        || account.is_empty()
         || has_custom_headers_or_proxy(raw_options)
     {
         return None;
@@ -345,9 +458,40 @@ pub(crate) fn azure_physical_store_id(
         }
     }
 
-    let canonical_endpoint = match endpoint {
-        Some(raw) if !raw.trim().is_empty() => Some(canonicalize_endpoint_url(raw)?),
-        _ => None,
+    let url_target = parse_azure_url_target(base_path)?;
+
+    let configured_container = configured_container.filter(|s| !s.is_empty());
+    let configured_account = configured_account.filter(|s| !s.is_empty());
+    let configured_endpoint = configured_endpoint.map(str::trim).filter(|s| !s.is_empty());
+
+    // Fail closed if explicit config options disagree with URL-derived routing.
+    if let (Some(url_c), Some(cfg_c)) = (&url_target.container, configured_container)
+        && url_c != cfg_c
+    {
+        return None;
+    }
+    if let (Some(url_a), Some(cfg_a)) = (&url_target.account, configured_account)
+        && url_a != cfg_a
+    {
+        return None;
+    }
+    if let (Some(url_ep), Some(cfg_ep)) = (&url_target.endpoint, configured_endpoint)
+        && canonicalize_endpoint_url(url_ep)? != canonicalize_endpoint_url(cfg_ep)?
+    {
+        return None;
+    }
+
+    let container = url_target
+        .container
+        .as_deref()
+        .or(configured_container)?;
+    let account = url_target.account.as_deref().or(configured_account)?;
+    let use_fabric_endpoint = url_target.use_fabric_endpoint || configured_use_fabric_endpoint;
+    let effective_endpoint = url_target.endpoint.as_deref().or(configured_endpoint);
+
+    let canonical_endpoint = match effective_endpoint {
+        Some(raw) => Some(canonicalize_endpoint_url(raw)?),
+        None => None,
     };
 
     let normalized_url_host = if base_path.authority().contains('@') {
@@ -613,7 +757,7 @@ mod tests {
         }
 
         let reg = Arc::new(StorageRegistry::empty());
-        reg.register("custom", Arc::new(DelegatingProvider));
+        reg.insert("custom", Arc::new(DelegatingProvider));
         let (store, _) = Storage::from_uri_and_params(
             reg,
             "custom:///tmp/test",
@@ -624,21 +768,35 @@ mod tests {
         assert!(store.physical_store_id().is_none());
     }
 
+    #[test]
+    fn test_custom_header_detection_handles_multibyte_utf8_keys() {
+        // Byte 8 falls inside the two-byte UTF-8 sequence for 'é'; must not panic.
+        let non_ascii = HashMap::from([("abcdefgé".to_string(), "v".to_string())]);
+        assert!(!has_custom_headers_or_proxy(&non_ascii));
+
+        let mixed_case_header =
+            HashMap::from([("HeAdErS.x-custom".to_string(), "1".to_string())]);
+        assert!(has_custom_headers_or_proxy(&mixed_case_header));
+    }
+
     #[cfg(feature = "aws")]
     #[tokio::test]
     async fn test_aws_physical_store_id_routing_and_guards() {
-        let make_s3 = |uri: &str, opts: HashMap<String, String>| async move {
-            let reg = Arc::new(StorageRegistry::default());
-            let params = StorageParams {
-                storage_options_accessor: Some(Arc::new(
-                    StorageOptionsAccessor::with_static_options(opts),
-                )),
-                ..Default::default()
-            };
-            Storage::from_uri_and_params(reg, uri, &params)
-                .await
-                .unwrap()
-                .0
+        let make_s3 = |uri: &str, opts: HashMap<String, String>| {
+            let uri = uri.to_string();
+            async move {
+                let reg = Arc::new(StorageRegistry::default());
+                let params = StorageParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(opts),
+                    )),
+                    ..Default::default()
+                };
+                Storage::from_uri_and_params(reg, &uri, &params)
+                    .await
+                    .unwrap()
+                    .0
+            }
         };
 
         let base_opts = |ep: &str, key: &str, token: &str| {
@@ -721,6 +879,39 @@ mod tests {
                 .is_none()
         );
 
+        // URI-only distinct buckets (no explicit aws_bucket option) -> distinct PhysicalStoreId
+        let s_other_bucket = make_s3(
+            "s3://other-bucket/idx",
+            base_opts("http://127.0.0.1:9000", "AK1", "TOK1"),
+        )
+        .await;
+        assert!(s_other_bucket.physical_store_id().is_some());
+        assert_ne!(s1.physical_store_id(), s_other_bucket.physical_store_id());
+
+        // Matching explicit aws_bucket -> identical PhysicalStoreId; conflicting -> None
+        let mut match_bucket_opts = base_opts("http://127.0.0.1:9000", "AK1", "TOK1");
+        match_bucket_opts.insert("aws_bucket".to_string(), "shared-bucket".to_string());
+        assert_eq!(
+            make_s3("s3://shared-bucket/idx", match_bucket_opts)
+                .await
+                .physical_store_id(),
+            s1.physical_store_id()
+        );
+        let mut conflict_bucket_opts = base_opts("http://127.0.0.1:9000", "AK1", "TOK1");
+        conflict_bucket_opts.insert("aws_bucket".to_string(), "other-bucket".to_string());
+        assert!(
+            make_s3("s3://shared-bucket/idx", conflict_bucket_opts)
+                .await
+                .physical_store_id()
+                .is_none()
+        );
+
+        // Dual-stack endpoint sensitivity
+        let mut ds_opts = base_opts("http://127.0.0.1:9000", "AK1", "TOK1");
+        ds_opts.insert("use_dualstack_endpoint".to_string(), "true".to_string());
+        let s1_ds = make_s3("s3://shared-bucket/idx", ds_opts).await;
+        assert_ne!(s1.physical_store_id(), s1_ds.physical_store_id());
+
         // PrefixWrapper clears identity
         let reg = Arc::new(StorageRegistry::default());
         let params = StorageParams {
@@ -752,13 +943,13 @@ mod tests {
             ])
         };
 
-        // Pure-auth SAS with rotated sig/se -> identical PhysicalStoreId
+        // Pure-auth SAS with rotated sig/se -> identical PhysicalStoreId (URI-only container)
         let sas1 = "sv=2022-11-02&ss=b&srt=o&sp=r&se=2027-01-01T00:00:00Z&sig=AAA";
         let sas2 = "sv=2022-11-02&ss=b&srt=o&sp=r&se=2028-01-01T00:00:00Z&sig=BBB";
         let id1 = azure_physical_store_id(
             &base,
-            "container",
-            "acct",
+            None,
+            Some("acct"),
             false,
             None,
             &make_opts(sas1),
@@ -767,8 +958,8 @@ mod tests {
         );
         let id2 = azure_physical_store_id(
             &base,
-            "container",
-            "acct",
+            None,
+            Some("acct"),
             false,
             None,
             &make_opts(sas2),
@@ -777,6 +968,50 @@ mod tests {
         );
         assert!(id1.is_some());
         assert_eq!(id1, id2);
+
+        // Distinct URI-only containers with no explicit container option -> distinct IDs
+        let other_container = Url::parse("az://other-container/path").unwrap();
+        let id_other_container = azure_physical_store_id(
+            &other_container,
+            None,
+            Some("acct"),
+            false,
+            None,
+            &make_opts(sas1),
+            &HashMap::new(),
+            false,
+        );
+        assert!(id_other_container.is_some());
+        assert_ne!(id1, id_other_container);
+
+        // Conflicting explicit container or account vs URL -> None (fail closed)
+        assert!(
+            azure_physical_store_id(
+                &base,
+                Some("other-container"),
+                Some("acct"),
+                false,
+                None,
+                &make_opts(sas1),
+                &HashMap::new(),
+                false,
+            )
+            .is_none()
+        );
+        let abfss_url = Url::parse("abfss://c@acct.dfs.core.windows.net/p").unwrap();
+        assert!(
+            azure_physical_store_id(
+                &abfss_url,
+                None,
+                Some("different-acct"),
+                false,
+                None,
+                &HashMap::new(),
+                &HashMap::new(),
+                false,
+            )
+            .is_none()
+        );
 
         // Non-auth SAS query params (raw AND percent-encoded) -> None
         for bad_sas in [
@@ -788,8 +1023,8 @@ mod tests {
         ] {
             let id = azure_physical_store_id(
                 &base,
-                "container",
-                "acct",
+                None,
+                Some("acct"),
                 false,
                 None,
                 &make_opts(bad_sas),
@@ -803,8 +1038,8 @@ mod tests {
         assert!(
             azure_physical_store_id(
                 &base,
-                "container",
-                "acct",
+                None,
+                Some("acct"),
                 false,
                 None,
                 &make_opts(sas1),
@@ -819,8 +1054,8 @@ mod tests {
         assert!(
             azure_physical_store_id(
                 &with_query,
-                "container",
-                "acct",
+                None,
+                Some("acct"),
                 false,
                 None,
                 &make_opts(sas1),
@@ -836,8 +1071,8 @@ mod tests {
         assert!(
             azure_physical_store_id(
                 &base,
-                "container",
-                "acct",
+                None,
+                Some("acct"),
                 false,
                 None,
                 &emu,
@@ -847,13 +1082,13 @@ mod tests {
             .is_none()
         );
 
-        // Distinct authority hosts (Fabric vs Blob) -> distinct IDs
+        // Distinct authority hosts (Fabric vs Blob) -> distinct IDs (derived from URL alone)
         let blob_url = Url::parse("az://c@acct.blob.core.windows.net/p").unwrap();
         let fabric_url = Url::parse("abfss://c@onelake.dfs.fabric.microsoft.com/p").unwrap();
         let blob_id = azure_physical_store_id(
             &blob_url,
-            "c",
-            "acct",
+            None,
+            None,
             false,
             None,
             &HashMap::new(),
@@ -862,9 +1097,9 @@ mod tests {
         );
         let fabric_id = azure_physical_store_id(
             &fabric_url,
-            "c",
-            "acct",
-            true,
+            None,
+            None,
+            false,
             None,
             &HashMap::new(),
             &HashMap::new(),
@@ -873,6 +1108,53 @@ mod tests {
         assert!(blob_id.is_some());
         assert!(fabric_id.is_some());
         assert_ne!(blob_id, fabric_id);
+    }
+
+    #[cfg(feature = "azure")]
+    #[tokio::test]
+    async fn test_azure_provider_uri_only_and_conflicting_options() {
+        let make_az = |uri: &str, opts: HashMap<String, String>| {
+            let uri = uri.to_string();
+            async move {
+                let reg = Arc::new(StorageRegistry::default());
+                let params = StorageParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(opts),
+                    )),
+                    ..Default::default()
+                };
+                Storage::from_uri_and_params(reg, &uri, &params)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+
+        let base_opts = |key: &str| {
+            HashMap::from([
+                ("azure_storage_account_name".to_string(), "acct".to_string()),
+                ("azure_storage_account_key".to_string(), key.to_string()),
+            ])
+        };
+
+        let a1 = make_az("az://container-a/idx", base_opts("a2V5MQ==")).await;
+        let a1_rot = make_az("az://container-a/idx", base_opts("a2V5Mg==")).await;
+        let a2 = make_az("az://container-b/idx", base_opts("a2V5MQ==")).await;
+        assert!(a1.physical_store_id().is_some());
+        assert_eq!(a1.physical_store_id(), a1_rot.physical_store_id());
+        assert_ne!(a1.physical_store_id(), a2.physical_store_id());
+
+        let mut conflict = base_opts("a2V5MQ==");
+        conflict.insert(
+            "azure_container_name".to_string(),
+            "container-b".to_string(),
+        );
+        assert!(
+            make_az("az://container-a/idx", conflict)
+                .await
+                .physical_store_id()
+                .is_none()
+        );
     }
 
     #[cfg(feature = "gcp")]

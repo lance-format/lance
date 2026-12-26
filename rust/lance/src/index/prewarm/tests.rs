@@ -1340,7 +1340,7 @@ mod concurrent_scoped_prewarm {
             FtsPrewarmOptions::default().with_mode(lance_index::FtsPrewarmMode::Strict),
         );
         let err = dataset
-            .prewarm_index_with_options("text_idx", strict_opts)
+            .prewarm_index_with_options("text_idx", &strict_opts)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::NotSupported { .. }), "{err}");
@@ -1351,7 +1351,7 @@ mod concurrent_scoped_prewarm {
             FtsPrewarmOptions::default().with_mode(lance_index::FtsPrewarmMode::BestEffort),
         );
         let res = dataset
-            .prewarm_index_with_options("text_idx", best_effort_opts.clone())
+            .prewarm_index_with_options_result("text_idx", &best_effort_opts)
             .await
             .unwrap();
         assert!(!res.fully_resident);
@@ -1364,7 +1364,7 @@ mod concurrent_scoped_prewarm {
 
         // 4. Non-FTS index with Fts options still returns InvalidInput.
         let err = dataset
-            .prewarm_index_with_options("id_idx", best_effort_opts)
+            .prewarm_index_with_options("id_idx", &best_effort_opts)
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
@@ -1483,6 +1483,12 @@ mod concurrent_scoped_prewarm {
         from_prefix: String,
         to_prefix: String,
         flipped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl std::fmt::Display for FlippingBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "FlippingBackend({})", self.inner)
+        }
     }
 
     impl FlippingBackend {
@@ -1647,10 +1653,24 @@ mod concurrent_scoped_prewarm {
             .unwrap()
             .uuid;
 
+        fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let ty = entry.file_type().unwrap();
+                let dst_path = dst.join(entry.file_name());
+                if ty.is_dir() {
+                    copy_dir_all(&entry.path(), &dst_path);
+                } else {
+                    std::fs::copy(entry.path(), dst_path).unwrap();
+                }
+            }
+        }
+
         // Copy dataset A to dir_b so both share the exact same relative layout
         // and index UUID, then overwrite dir_b's FTS index files in place with
         // a brand-new index containing "only_b" under the SAME UUID.
-        copy_test_data_to_tmp(dir_a.as_str(), dir_b.as_str());
+        copy_dir_all(std::path::Path::new(dir_a.as_str()), std::path::Path::new(dir_b.as_str()));
         let data_b = gen_batch()
             .col("id", array::step::<Int32Type>())
             .col("text", array::fill_utf8("only_b shared".to_string()))
@@ -1681,12 +1701,11 @@ mod concurrent_scoped_prewarm {
             .join("_indices")
             .join(uuid.to_string());
         std::fs::remove_dir_all(&dst_idx_dir).unwrap();
-        copy_test_data_to_tmp(
+        copy_dir_all(
             &std::path::Path::new(dir_b_tmp.as_str())
                 .join("_indices")
-                .join(uuid_b.to_string())
-                .to_string_lossy(),
-            &dst_idx_dir.to_string_lossy(),
+                .join(uuid_b.to_string()),
+            &dst_idx_dir,
         );
 
         let flipped = Arc::new(std::sync::atomic::AtomicBool::new(false));

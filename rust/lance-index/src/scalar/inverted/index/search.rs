@@ -564,7 +564,7 @@ impl InvertedIndex {
     ) -> Result<Option<LoadedTermStats>> {
         // Keep the legacy reader on its frozen asynchronous compatibility
         // path; this optimization targets current partitioned formats.
-        if self.is_legacy() || self.snapshot.is_some() {
+        if self.is_legacy() || self.is_snapshot() {
             return Ok(None);
         }
         let Some(&(total_tokens, num_docs)) = self.corpus_stats.get() else {
