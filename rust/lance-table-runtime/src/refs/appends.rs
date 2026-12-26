@@ -143,7 +143,7 @@ fn history(
 ) -> impl futures::Stream<Item = Result<(u64, Arc<Transaction>)>> {
     stream::iter(fork + 1..=table.manifest.version)
         .map(move |version| async move { Ok((version, transaction(table, version).await?)) })
-        .buffered(table.state.object_store.io_parallelism().clamp(1, 8))
+        .buffered(table.state.storage.io_parallelism().clamp(1, 8))
 }
 
 async fn plan<'a>(
@@ -329,7 +329,7 @@ async fn stage(
         )));
     }
 
-    let destination = &target.state.object_store;
+    let destination = &target.state.storage;
     let storage = source.state.to_storage();
     let mut artifacts = CommitArtifacts::new();
     let mut fragments = Vec::with_capacity(selected.len());
@@ -374,7 +374,7 @@ async fn stage_file(
     storage: &crate::TableStorage,
     file: &DataFile,
 ) -> Result<(DataFile, bool)> {
-    let destination = &target.state.object_store;
+    let destination = &target.state.storage;
     let (store, path) = storage
         .resolve_data_file_location(file, &source.manifest.base_paths)
         .await?;
@@ -423,11 +423,11 @@ async fn stage_file(
             Error::invalid_input(format!("source file {path} changed size"))
         }
         Ok(_) => return Ok((output, true)),
-        Err(err) => err,
+        Err(err) => Error::from(err),
     };
     // The copy may have written its destination before validation failed.
     // This fresh path has not yet been handed to CommitArtifacts.
-    if let Err(err) = destination.delete(&to).await
+    if let Err(err) = destination.delete(&to).await.map_err(Error::from)
         && !err.is_not_found()
     {
         log::warn!("Failed to remove unpublished branch copy {to}: {err}");

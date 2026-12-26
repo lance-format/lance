@@ -57,7 +57,9 @@ pub use transaction::{
 };
 pub use transactions::{TransactionReadSource, load_and_sort_new_transactions};
 #[doc(hidden)]
-pub(crate) use transactions::{read_rebase_parent_manifest, retained_transaction, same_read_snapshot};
+pub(crate) use transactions::{
+    read_rebase_parent_manifest, retained_transaction, same_read_snapshot,
+};
 
 #[cfg(feature = "dynamodb")]
 pub use lance_table::io::commit::dynamodb;

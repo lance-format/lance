@@ -304,7 +304,7 @@ pub async fn retained_transaction(table: &Table, version: u64) -> Result<Option<
     let state = &table.state;
     let location = state
         .commit_handler
-        .resolve_version_location(&state.base, version, &state.object_store)
+        .resolve_version_location(&state.base, version, &state.storage)
         .await?;
     if location.version != version {
         return Err(Error::corrupt_file(
@@ -447,8 +447,13 @@ pub(super) async fn load_checked_snapshot(
             format!("expected version {version}, found {}", location.version),
         ));
     }
-    let input =
-        load_transaction_input(source, &location, TransactionReadSource::Storage, true).await?;
+    let input = load_transaction_input(
+        source,
+        &location,
+        TransactionReadSource::Storage,
+        TransactionRead::ReadBase,
+    )
+    .await?;
     let (location, mut sections, reader) = match input {
         TransactionInput::Verified { sections, reader } => (location, *sections, reader),
         TransactionInput::GenerationFallback => {
