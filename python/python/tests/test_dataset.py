@@ -21,6 +21,7 @@ import uuid
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from decimal import Decimal
 from enum import Enum
 from functools import partial
 from pathlib import Path
@@ -17044,6 +17045,67 @@ def test_pylist_with_schema_ignores_extra_keys(tmp_path):
     schema = pa.schema([("score", pa.int32()), ("id", pa.int64())])
     ds = lance.write_dataset(rows, tmp_path, schema=schema)
     assert ds.to_table() == pa.Table.from_pylist(rows, schema=schema)
+
+
+@pytest.mark.parametrize("source", ["rows", "columns", "pandas"])
+@pytest.mark.parametrize(
+    "whole,fraction,dtype",
+    [
+        (2, 1.5, pa.int64()),
+        (2.0, np.float32(-1.5), pa.int8()),
+        (Decimal(2), Decimal("1.5"), pa.uint64()),
+        (None, 0.5, pa.int32()),
+        ([2, None], [2, 1.5], pa.list_(pa.int32())),
+        (np.array([2.0]), np.array([1.5]), pa.list_(pa.int8(), 1)),
+        ({"a": 2}, {"a": 1.5}, pa.struct([("a", pa.int64())])),
+        ({"k": 2}, [("k", 1.5)], pa.map_(pa.string(), pa.int64())),
+        (2, 1.5, pa.dictionary(pa.int8(), pa.int64())),
+    ],
+    ids=[
+        "float",
+        "numpy",
+        "decimal",
+        "null",
+        "list",
+        "vector",
+        "struct",
+        "map",
+        "dictionary",
+    ],
+)
+def test_write_python_values_keeps_fractions(tmp_path, source, whole, fraction, dtype):
+    schema = pa.schema([("id", pa.int64()), ("x", dtype)])
+
+    def data(value):
+        if source == "rows":
+            return [{"id": 1, "x": whole}, {"id": 2, "x": value}]
+        columns = {"id": [1, 2], "x": [whole, value]}
+        if source == "columns":
+            return columns
+        return pd.DataFrame(
+            {"id": columns["id"], "x": pd.Series(columns["x"], dtype=object)}
+        )
+
+    ds = lance.write_dataset(data(whole), tmp_path, schema=schema)
+    expected = pa.array([whole, whole], dtype)
+    assert ds.to_table()["x"].combine_chunks() == expected
+
+    # An Arrow table with these values cannot be cast to the schema either.
+    with pytest.raises(ValueError, match="1.5|0.5"):
+        lance.write_dataset(data(fraction), tmp_path, schema=schema, mode="append")
+    assert lance.dataset(tmp_path).to_table()["x"].combine_chunks() == expected
+
+
+def test_merge_insert_rows_keep_fractions(tmp_path):
+    schema = pa.schema([("id", pa.int64()), ("score", pa.int32())])
+    ds = lance.write_dataset(pa.table({"id": [1], "score": [7]}, schema), tmp_path)
+    merge = ds.merge_insert("id").when_matched_update_all()
+    with pytest.raises(ValueError, match="1.5.*score.*int32"):
+        merge.execute([{"id": 1, "score": 1.5}], schema=schema)
+    # The key 1.5 must not update the row with id 1.
+    with pytest.raises(ValueError, match="1.5.*id.*int64"):
+        merge.execute([{"id": 1.5, "score": 8}], schema=schema)
+    assert lance.dataset(tmp_path).to_table().to_pylist() == [{"id": 1, "score": 7}]
 
 
 @pytest.mark.parametrize(
