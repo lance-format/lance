@@ -46,6 +46,7 @@ mod planar;
 pub(crate) mod sparse;
 
 mod all_null;
+mod blob_layers;
 mod field;
 mod fullzip_decode;
 mod miniblock_decode;
