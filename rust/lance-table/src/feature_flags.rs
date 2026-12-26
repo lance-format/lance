@@ -1510,6 +1510,24 @@ mod tests {
     }
 
     #[test]
+    fn type_promotion_is_unsupported_even_after_the_last_entry_is_removed() {
+        const FLAG_TYPE_PROMOTION: u64 = 1 << 27;
+        let mut manifest = empty_manifest();
+        manifest.activate_non_reusable_field_ids();
+        manifest.reader_feature_flags = FLAG_TYPE_PROMOTION;
+        manifest.writer_feature_flags = FLAG_NON_REUSABLE_FIELD_IDS | FLAG_TYPE_PROMOTION;
+
+        for (result, message) in [
+            (ensure_can_read_manifest(&manifest), "cannot be read"),
+            (ensure_can_write_manifest(&manifest), "cannot be written"),
+        ] {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
     fn test_index_feature_flags_flag_is_reserved_and_paired() {
         assert_eq!(FLAG_INDEX_FEATURE_FLAGS, 1 << 24);
         assert!(!can_read_dataset(FLAG_INDEX_FEATURE_FLAGS));

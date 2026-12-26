@@ -42,6 +42,12 @@ message Manifest {
   // Schema metadata.
   map<string, bytes> schema_metadata = 5;
 
+  /* At most one entry per live field, in any order. An entry permits
+   * narrower types in existing data files and index segments until all
+   * use the current type. A nonempty list requires bit 27 in both feature words.
+   */
+  repeated FieldPromotion field_promotions = 28;
+
   // Fragments of the dataset.
   repeated DataFragment fragments = 2;
 
@@ -175,6 +181,9 @@ message Manifest {
    *   writers implement these logical types.
    * * 1 << 24: some index segment retained by this manifest sets
    *   IndexMetadata.index_feature_flags to a nonzero value.
+   * * 1 << 27: this snapshot or an ancestor promoted a field in place.
+   *   Readers must interpret field_promotions when reading data and indices.
+   *   Both feature words retain this bit, including on clone and restore.
    */
   uint64 reader_feature_flags = 9;
 
@@ -195,11 +204,13 @@ message Manifest {
    * * 1 << 23: paired with the reader bit for "decimal:32" and "decimal:64"
    *   fields.
    * * 1 << 24: paired with the reader bit for IndexMetadata.index_feature_flags.
-   *   A writer must preserve the word on every segment it carries forward, and
-   *   must leave alone every segment whose declared flags it does not
-   *   recognize.
+   *   A writer must preserve the word on every segment it carries forward
+   *   and follow the rules on IndexMetadata.index_feature_flags for flags
+   *   it does not recognize.
    * * 1 << 26: table_uuid is present. Writers must preserve the UUID across
    *   versions and branches. This bit must never be set in reader_feature_flags.
+   * * 1 << 27: paired with the reader bit for field_promotions. Requires
+   *   non-reusable field IDs. New data and index keys use the target type.
    */
   uint64 writer_feature_flags = 10;
 
@@ -344,6 +355,20 @@ message Manifest {
    */
   optional UUID table_uuid = 27;
 } // Manifest
+
+/* Snapshot state for one promoted field. Together with the file schema,
+ * this entry lets readers interpret existing values without reading the
+ * transaction that promoted the field.
+ */
+message FieldPromotion {
+  // Required live top-level field ID. Zero is valid, absence is invalid.
+  optional int32 field_id = 1;
+  /* Original type in the same encoding as lance.file.Field.logical_type.
+   * Together with the manifest field's current type it must form a supported
+   * pair. Further promotions preserve this original type.
+   */
+  string source_logical_type = 2;
+}
 
 // external dataset base path
 message BasePath {
@@ -514,9 +539,12 @@ message IndexMetadata {
    *
    * A client that does not recognize every set bit must not answer queries
    * from the segment, must not rewrite, merge, or remap it, and must not
-   * extend its fragment_bitmap. It may carry the segment forward unchanged, or
-   * drop it. A reader that skips a segment falls back to scanning the
-   * fragments the segment covers, exactly as for an unsupported index_version.
+   * extend its fragment_bitmap. It may carry the segment forward unchanged
+   * or drop it, subject to the type promotion rules. On promotion it may
+   * also withdraw all coverage by replacing only fragment_bitmap with a
+   * serialized empty Roaring bitmap. A reader that skips a segment falls
+   * back to scanning the fragments the segment covers, exactly as for an
+   * unsupported index_version.
    */
   uint64 index_feature_flags = 15;
 
