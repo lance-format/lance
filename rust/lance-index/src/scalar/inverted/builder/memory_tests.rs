@@ -5253,7 +5253,7 @@ async fn test_v22_lz4_dictionary_cloud_rewrite_upload_bound() -> Result<()> {
     // Deterministic incompressible 512 KiB blob (exceeds 256 KiB single-PUT cap).
     let mut rng_blob = vec![0u8; 512 << 10];
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
-    for chunk in rng_blob.chunks_exact_mut(8) {
+    for chunk in rng_blob.as_chunks_mut::<8>().0 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
