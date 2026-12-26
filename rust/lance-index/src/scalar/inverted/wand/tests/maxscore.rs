@@ -845,6 +845,135 @@ fn maxscore_first_required_keeps_winners_on_the_buffer() {
     assert!(wand.maxscore_single_essential_windows > 0);
 }
 
+#[rstest]
+#[case::driver_alone_can_win(9.5, false)]
+#[case::first_probe_required(12.5, false)]
+#[case::local_tie(10.0, false)]
+#[case::shared_tie(10.0, true)]
+fn maxscore_keeps_optional_frequencies_aligned_after_pruning(
+    #[case] floor: f32,
+    #[case] shared: bool,
+) {
+    // The two smaller bounds sum to six, so only term 0 drives. Term 2
+    // is probed first. Some rows fail with the remaining bound of two,
+    // others need term 1, and some can win without either optional.
+    let rows = [
+        [1, 2, 4],
+        [6, 2, 0],
+        [7, 2, 2],
+        [8, 2, 0],
+        [9, 0, 1],
+        [10, 0, 0],
+        [7, 0, 1],
+        [10, 1, 4],
+        [9, 2, 3],
+    ];
+    let n = 2 * MAX_POSTING_BLOCK_SIZE + 5;
+    let mut docs = DocSet::default();
+    for doc in 0..n {
+        docs.append(doc as u64, 16);
+    }
+    let postings = [10.0, 2.0, 4.0]
+        .into_iter()
+        .enumerate()
+        .map(|(term, bound)| {
+            let (ids, freqs) = (0..n)
+                .filter_map(|doc| {
+                    let freq = rows[doc % rows.len()][term];
+                    (freq != 0).then_some((doc as u32, freq))
+                })
+                .unzip();
+            PostingIterator::with_query_weight(
+                format!("t{term}"),
+                term as u32,
+                term as u32,
+                1.0,
+                generate_posting_list_with_freqs(ids, freqs, bound, None, true),
+                n,
+            )
+        });
+    let mut wand = Wand::new(Operator::Or, postings, &docs, UnitScorer);
+    if shared {
+        wand = wand.with_shared_threshold(Arc::new(AtomicU32::new(floor.to_bits())));
+    } else {
+        wand.threshold = floor;
+    }
+    let mut hits = wand
+        .maxscore_search(
+            &FtsSearchParams::default().with_limit(Some(n)),
+            &NoOpMetricsCollector,
+        )
+        .unwrap();
+    assert!(wand.maxscore_single_essential_windows > 0);
+    hits.sort_unstable_by_key(|hit| hit.document);
+    let mut hits = hits.into_iter();
+    for doc in 0..n {
+        let row = rows[doc % rows.len()];
+        let score = row.iter().sum::<u32>() as f32;
+        if score > floor || (shared && score == floor) {
+            let hit = hits.next().unwrap();
+            assert_eq!(hit.document, doc as u64);
+            assert_eq!(hit.score.to_bits(), score.to_bits());
+            let expected = row
+                .into_iter()
+                .enumerate()
+                .filter_map(|(term, freq)| (freq != 0).then_some((term as u32, freq)));
+            assert!(hit.freqs.iter().copied().eq(expected));
+        }
+    }
+    assert!(hits.next().is_none());
+}
+
+#[test]
+fn maxscore_reuses_scratch_as_optional_clauses_run_out() {
+    // The optional lists end at successive block boundaries. The first
+    // block raises the floor mid-batch. The next two reuse the same slots
+    // with one, then zero, optional frequencies.
+    let block = crate::scalar::inverted::LEGACY_BLOCK_SIZE;
+    let n = 3 * block;
+    let mut docs = DocSet::default();
+    for doc in 0..n {
+        docs.append(doc as u64, 20);
+    }
+    let mut driving = vec![1; n];
+    driving[0] = 7;
+    driving[1] = 8;
+    driving[block] = 12;
+    driving[2 * block] = 14;
+    let postings = [driving, vec![1; 2 * block], vec![3; block]]
+        .into_iter()
+        .enumerate()
+        .map(|(term, freqs)| {
+            let bound = *freqs.iter().max().unwrap() as f32;
+            let ids = (0..freqs.len() as u32).collect();
+            PostingIterator::with_query_weight(
+                format!("t{term}"),
+                term as u32,
+                term as u32,
+                1.0,
+                generate_posting_list_with_freqs(ids, freqs, bound, None, true),
+                n,
+            )
+        });
+    let mut wand = Wand::new(Operator::Or, postings, &docs, UnitScorer);
+    wand.threshold = 4.5;
+    let mut hits = wand
+        .maxscore_search(
+            &FtsSearchParams::default().with_limit(Some(2)),
+            &NoOpMetricsCollector,
+        )
+        .unwrap();
+    assert_eq!(wand.maxscore_single_essential_windows, 3);
+    hits.sort_unstable_by_key(|hit| hit.document);
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].document, block as u64);
+    assert_eq!(hits[0].score, 13.0);
+    assert_eq!(&hits[0].freqs[..], &[(0, 12), (1, 1)]);
+    assert_eq!(hits[1].document, 2 * block as u64);
+    assert_eq!(hits[1].score, 14.0);
+    assert_eq!(&hits[1].freqs[..], &[(0, 14)]);
+}
+
 /// Oracle: `maxscore_search` must publish the same top-k as an exhaustive
 /// fold over every document, scored in query order. The fold shares no code
 /// with MAXSCORE, so it pins the hit set, the order, and the k-th score
