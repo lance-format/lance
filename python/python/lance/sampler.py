@@ -5,13 +5,11 @@
 from __future__ import annotations
 
 import copy
-import functools
 import gc
 import math
 import operator
 import random
 import re
-import types
 from abc import ABC, abstractmethod
 from array import array
 from dataclasses import dataclass, field
@@ -50,89 +48,6 @@ __all__ = [
     "ShardedFragmentSampler",
     "ShardedBatchSampler",
 ]
-
-
-def _copy_dataset_with_scan_options(
-    dataset: lance.LanceDataset, default_scan_options: Dict[str, Any]
-) -> lance.LanceDataset:
-    """Shallow-copy a LanceDataset (including subclasses) with new scan defaults."""
-    cls = type(dataset)
-    snapshot = cls.__new__(cls)
-    if hasattr(dataset, "__dict__"):
-        snapshot.__dict__.update(dataset.__dict__)
-    for base in cls.__mro__:
-        slots = base.__dict__.get("__slots__", ())
-        if isinstance(slots, str):
-            slots = (slots,)
-        prefix = base.__name__.lstrip("_")
-        for slot in slots:
-            if slot in ("__dict__", "__weakref__"):
-                continue
-            attr = (
-                f"_{prefix}{slot}"
-                if prefix and slot.startswith("__") and not slot.endswith("__")
-                else slot
-            )
-            member = base.__dict__.get(attr)
-            if isinstance(member, types.MemberDescriptorType):
-                try:
-                    value = member.__get__(dataset, cls)
-                except AttributeError:
-                    continue
-                member.__set__(snapshot, value)
-    snapshot._ds = copy.copy(dataset._ds)
-    snapshot._read_params = (
-        dataset._read_params.copy() if dataset._read_params else None
-    )
-    snapshot._default_scan_options = default_scan_options
-    return snapshot
-
-
-def _instance_scanner_override(dataset: lance.LanceDataset) -> tuple[bool, Any]:
-    if hasattr(dataset, "__dict__") and "scanner" in dataset.__dict__:
-        return True, dataset.__dict__["scanner"]
-    for base in type(dataset).__mro__:
-        if isinstance(
-            base.__dict__.get("scanner"), types.MemberDescriptorType
-        ) and hasattr(dataset, "scanner"):
-            return True, getattr(dataset, "scanner")
-    return False, None
-
-
-def _rebind_scanner_override(
-    override: Any, dataset: lance.LanceDataset, snapshot: lance.LanceDataset
-) -> Any:
-    if isinstance(override, types.MethodType) and override.__self__ is dataset:
-        return types.MethodType(override.__func__, snapshot)
-    if isinstance(override, functools.partial):
-        if override.args and override.args[0] is dataset:
-            return functools.partial(
-                override.func, snapshot, *override.args[1:], **override.keywords
-            )
-        if (
-            isinstance(override.func, types.MethodType)
-            and override.func.__self__ is dataset
-        ):
-            return functools.partial(
-                types.MethodType(override.func.__func__, snapshot),
-                *override.args,
-                **override.keywords,
-            )
-    return None
-
-
-def _can_rebind_scanner_override(override: Any, dataset: lance.LanceDataset) -> bool:
-    if isinstance(override, types.MethodType) and override.__self__ is dataset:
-        return True
-    if isinstance(override, functools.partial):
-        if override.args and override.args[0] is dataset:
-            return True
-        if (
-            isinstance(override.func, types.MethodType)
-            and override.func.__self__ is dataset
-        ):
-            return True
-    return False
 
 
 def _efficient_sample(
@@ -541,91 +456,6 @@ def _take_columns(
     return [*columns, *extras]
 
 
-_SAVED_SEARCH_OPTIONS = (
-    "nearest",
-    "minhash_search",
-    "full_text_query",
-    "full_text_search",
-)
-
-_SEARCH_COMPUTED_COLUMNS = ("_distance", "_score", "query_index")
-_NARROW_SEARCH_ONLY_COLUMNS = frozenset(
-    (*_SEARCH_COMPUTED_COLUMNS, "_rowid", "_rowaddr", "_rowoffset")
-)
-_SYSTEM_COLUMN_NAMES = frozenset(
-    (
-        "_rowid",
-        "_rowaddr",
-        "_rowoffset",
-        "_row_created_at_version",
-        "_row_last_updated_at_version",
-    )
-)
-
-
-def _fields_compatible(src_field: pa.Field, target_field: pa.Field) -> bool:
-    return src_field.type.equals(target_field.type) and (src_field.metadata or {}) == (
-        target_field.metadata or {}
-    )
-
-
-def _unquote_single_ident(name: str) -> str:
-    if len(name) >= 2 and name.startswith("`") and name.endswith("`"):
-        inner = name[1:-1]
-        if "`" not in inner.replace("``", ""):
-            return inner.replace("``", "`")
-    return name
-
-
-def _plain_expr_reads_colliding_column(
-    plain_snapshot: lance.LanceDataset,
-    expr: str,
-    colliding_physical_names: set[str],
-    probe_alias: str,
-) -> bool:
-    """Return whether *expr* reads any colliding physical column via Lance's planner."""
-    try:
-        plan = plain_snapshot.scanner(
-            columns={probe_alias: expr},
-            with_row_id=True,
-            use_scalar_index=False,
-            blob_handling="all_binary",
-        ).explain_plan(verbose=False)
-    except (OSError, ValueError, pa.ArrowException):
-        return True
-    if plan.count("LanceRead:") != 1:
-        return True
-    tail = plan[plan.find("LanceRead:") :]
-    marker = ", projection=["
-    suffix = "], num_fragments="
-    if tail.count(marker) != 1 or tail.count(suffix) != 1:
-        return True
-    start = tail.find(marker)
-    end = tail.find(suffix)
-    if end < start + len(marker):
-        return True
-    proj = tail[start + len(marker) : end]
-    if not proj:
-        return False
-    return any(name in colliding_physical_names for name in proj.split(", "))
-
-
-def _sql_field_path_for_take(name: str, physical_names: set[str]) -> str:
-    if name in physical_names:
-        return _quoted(name)
-    if len(name) >= 2 and name.startswith("`") and name.endswith("`"):
-        return name
-    if "." in name:
-        return ".".join(_quoted(part) for part in name.split("."))
-    return _quoted(name)
-
-
-def _has_saved_search(dataset: lance.LanceDataset) -> bool:
-    """Whether the default scan options include a search query."""
-    defaults = getattr(dataset, "_default_scan_options", None) or {}
-    return any(defaults.get(key) is not None for key in _SAVED_SEARCH_OPTIONS)
-
-
 def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     """Whether the default scan options select a subset of the dataset's rows."""
     defaults = getattr(dataset, "_default_scan_options", None) or {}
@@ -639,7 +469,10 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
             "offset",
             "row_addr_allowlist",
             "row_addr_blocklist",
-            *_SAVED_SEARCH_OPTIONS,
+            "nearest",
+            "minhash_search",
+            "full_text_query",
+            "full_text_search",
         )
     )
 
@@ -969,7 +802,10 @@ class FragmentSampler(Sampler):
 _WHOLE_SCAN_OPTIONS = (
     "limit",
     "offset",
-    *_SAVED_SEARCH_OPTIONS,
+    "nearest",
+    "minhash_search",
+    "full_text_query",
+    "full_text_search",
 )
 
 
@@ -1110,13 +946,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
     bounded shuffle buffer. Each row stays on the same rank across epochs.
 
     If the dataset's ``default_scan_options`` select a subset of the rows and no
-    filter is passed, the batches cover that subset. For saved search queries,
-    each rank streams the search scan in order, keeping only its own batches so
-    search-computed columns such as ``_distance``, ``_score``, and
-    ``query_index`` are preserved without materializing the full result; setting
-    ``randomize=True`` shuffles batches within each rank using a bounded
-    shuffle buffer. For other saved selections, each rank stores the row IDs of
-    the subset in memory.
+    filter is passed, the batches cover that subset. Each rank then stores the
+    row IDs of the subset in memory.
 
     Set ``materialize_row_ids=True`` to collect the matching row IDs on each
     rank before fetching any batches. With ``randomize=True``, all ranks
@@ -1263,35 +1094,6 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             )
             yield last_batch
 
-    def _shuffle_batches(
-        self, batches: Iterable[pa.RecordBatch]
-    ) -> Generator[pa.RecordBatch, None, None]:
-        rng = random.Random(self._seed + self._epoch)
-        # A full Fisher-Yates shuffle would buffer the whole shard, so keep a
-        # bounded shuffle buffer instead. Each new batch replaces a uniformly
-        # chosen buffered batch, which is emitted. Fixed-range random
-        # priorities do not work here: the buffer fills with high priorities
-        # and later batches pass straight through in scan order.
-        #
-        # 256 batches is 32Ki rows with the default batch size. A larger
-        # buffer mixes more but needs more memory.
-        k = 256
-        buffer: list[pa.RecordBatch] = []
-        for batch in batches:
-            if len(buffer) < k:
-                buffer.append(batch)
-                batch = None
-            else:
-                slot = rng.randrange(k)
-                holder = [buffer[slot]]
-                buffer[slot] = batch
-                batch = None
-                yield holder.pop()
-        rng.shuffle(buffer)
-        buffer.reverse()
-        while buffer:
-            yield buffer.pop()
-
     def _sample_filtered(
         self,
         dataset: lance.LanceDataset,
@@ -1307,7 +1109,27 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if not self._randomize:
             yield from shard_scan
             return
-        yield from self._shuffle_batches(shard_scan)
+
+        rng = random.Random(self._seed + self._epoch)
+        # A full Fisher-Yates shuffle would buffer the whole shard, so keep a
+        # bounded shuffle buffer instead. Each new batch replaces a uniformly
+        # chosen buffered batch, which is emitted. Fixed-range random
+        # priorities do not work here: the buffer fills with high priorities
+        # and later batches pass straight through in scan order.
+        #
+        # 256 batches is 32Ki rows with the default batch size. A larger
+        # buffer mixes more but needs more memory.
+        k = 256
+        buffer = []
+        for batch in shard_scan:
+            if len(buffer) < k:
+                buffer.append(batch)
+            else:
+                slot = rng.randrange(k)
+                yield buffer[slot]
+                buffer[slot] = batch
+        rng.shuffle(buffer)
+        yield from buffer
 
     def _sample_by_row_id(
         self,
@@ -1354,623 +1176,6 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             random.Random(self._seed + self._epoch).shuffle(starts)
         return starts
 
-    @staticmethod
-    def _combine_batches(chunks: list[pa.RecordBatch]) -> list[pa.RecordBatch]:
-        if len(chunks) == 1:
-            return [chunks[0]]
-        if chunks[0].num_columns == 0:
-            total_rows = sum(chunk.num_rows for chunk in chunks)
-            batch = pa.RecordBatch.from_arrays(
-                [pa.nulls(total_rows)], names=["_"]
-            ).select([])
-            if chunks[0].schema.metadata:
-                batch = batch.replace_schema_metadata(chunks[0].schema.metadata)
-            return [batch]
-        return pa.Table.from_batches(chunks).combine_chunks().to_batches()
-
-    def _prepare_saved_search_scan(
-        self,
-        dataset: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        with_row_id: Optional[bool],
-    ) -> tuple[
-        lance.LanceDataset,
-        Optional[Union[List[str], Dict[str, str]]],
-        Dict[str, Any],
-    ]:
-        if batch_size <= 0:
-            raise ValueError(f"batch_size must be positive, got {batch_size}")
-        if isinstance(columns, (list, tuple)):
-            columns = list(dict.fromkeys(columns))
-        if with_row_id is not None:
-            with_row_id = bool(with_row_id)
-        scanner_kwargs: Dict[str, Any] = {}
-        if with_row_id is not None:
-            scanner_kwargs["with_row_id"] = with_row_id
-        defaults = getattr(dataset, "_default_scan_options", None) or {}
-        if columns is None and isinstance(defaults.get("columns"), dict):
-            columns = dict(defaults["columns"])
-        updated_defaults = dict(defaults)
-        changed = False
-        if updated_defaults:
-            if columns is not None and updated_defaults.get("columns") is not None:
-                del updated_defaults["columns"]
-                changed = True
-            elif columns is None and isinstance(
-                updated_defaults.get("columns"), (list, tuple)
-            ):
-                saved_cols = list(dict.fromkeys(updated_defaults["columns"]))
-                if saved_cols != updated_defaults["columns"]:
-                    updated_defaults["columns"] = saved_cols
-                    changed = True
-            for flag in ("with_row_id", "with_row_address"):
-                val = updated_defaults.get(flag)
-                if val is not None and not isinstance(val, bool):
-                    updated_defaults[flag] = bool(val)
-                    changed = True
-
-        has_override, override = (
-            _instance_scanner_override(dataset)
-            if isinstance(dataset, lance.LanceDataset)
-            else (False, None)
-        )
-        if isinstance(dataset, lance.LanceDataset) and not has_override:
-            if type(dataset) is lance.LanceDataset:
-                snapshot = copy.copy(dataset)
-                if changed:
-                    snapshot._default_scan_options = updated_defaults
-            elif changed:
-                snapshot = _copy_dataset_with_scan_options(dataset, updated_defaults)
-            else:
-                snapshot = dataset
-        elif isinstance(dataset, lance.LanceDataset) and has_override:
-            if changed and _can_rebind_scanner_override(override, dataset):
-                snapshot = _copy_dataset_with_scan_options(dataset, updated_defaults)
-                rebound = _rebind_scanner_override(override, dataset, snapshot)
-                object.__setattr__(snapshot, "scanner", rebound)
-            else:
-                snapshot = dataset
-                if defaults:
-                    if columns is None and isinstance(
-                        defaults.get("columns"), (list, tuple)
-                    ):
-                        columns = list(dict.fromkeys(defaults["columns"]))
-                    if (
-                        with_row_id is None
-                        and defaults.get("with_row_id") is not None
-                        and not isinstance(defaults["with_row_id"], bool)
-                    ):
-                        scanner_kwargs["with_row_id"] = bool(defaults["with_row_id"])
-                    if defaults.get("with_row_address") is not None and not isinstance(
-                        defaults["with_row_address"], bool
-                    ):
-                        scanner_kwargs["with_row_address"] = bool(
-                            defaults["with_row_address"]
-                        )
-        else:
-            snapshot = dataset
-            if defaults:
-                if columns is None and isinstance(
-                    defaults.get("columns"), (list, tuple)
-                ):
-                    columns = list(dict.fromkeys(defaults["columns"]))
-                if (
-                    with_row_id is None
-                    and defaults.get("with_row_id") is not None
-                    and not isinstance(defaults["with_row_id"], bool)
-                ):
-                    scanner_kwargs["with_row_id"] = bool(defaults["with_row_id"])
-                if defaults.get("with_row_address") is not None and not isinstance(
-                    defaults["with_row_address"], bool
-                ):
-                    scanner_kwargs["with_row_address"] = bool(
-                        defaults["with_row_address"]
-                    )
-        return snapshot, columns, scanner_kwargs
-
-    def _plan_saved_search_narrow(
-        self,
-        snapshot: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        batch_readahead: int,
-        scanner_kwargs: Dict[str, Any],
-    ) -> Optional[
-        tuple[
-            lance.LanceDataset,
-            pa.Schema,
-            lance.LanceScanner,
-            Optional[Union[List[str], Dict[str, str]]],
-            List[tuple[str, str, str]],
-        ]
-    ]:
-        # Build target_scanner only to inspect the projected schema (no I/O).
-        target_scanner = snapshot.scanner(
-            columns=columns,
-            batch_size=batch_size,
-            scan_in_order=True,
-            batch_readahead=batch_readahead,
-            include_deleted_rows=False,
-            **scanner_kwargs,
-        )
-        target_schema = target_scanner.projected_schema
-
-        plain_snapshot = copy.copy(snapshot)
-        plain_snapshot._default_scan_options = None
-        narrow_snapshot = copy.copy(snapshot)
-        narrow_defaults = getattr(narrow_snapshot, "_default_scan_options", None)
-        if isinstance(narrow_defaults, dict) and "columns" in narrow_defaults:
-            narrow_snapshot._default_scan_options = {
-                key: value for key, value in narrow_defaults.items() if key != "columns"
-            }
-        try:
-            physical_names = set(
-                plain_snapshot.scanner(
-                    blob_handling="all_binary"
-                ).projected_schema.names
-            )
-        except (OSError, ValueError, pa.ArrowException):
-            return None
-
-        try:
-            base_narrow_names = set(
-                narrow_snapshot.scanner(
-                    columns=[],
-                    with_row_id=True,
-                    disable_scoring_autoprojection=False,
-                    include_deleted_rows=False,
-                ).projected_schema.names
-            )
-        except (OSError, ValueError, pa.ArrowException):
-            return None
-        active_search_cols = tuple(
-            name for name in _SEARCH_COMPUTED_COLUMNS if name in base_narrow_names
-        )
-        narrow_only = set(active_search_cols) | {"_rowid", "_rowaddr", "_rowoffset"}
-
-        need_row_addr = False
-        take_columns: Optional[Union[List[str], Dict[str, str]]] = None
-        narrow_columns: Union[List[str], Dict[str, str]]
-        source_by_name: Dict[str, tuple[str, str]] = {}
-
-        if isinstance(columns, dict):
-            active_search_lower = {name.lower() for name in active_search_cols}
-            colliding_physical_names = {
-                name for name in physical_names if name.lower() in active_search_lower
-            }
-            reserved_aliases = (
-                set(target_schema.names)
-                | physical_names
-                | set(_SEARCH_COMPUTED_COLUMNS)
-                | _SYSTEM_COLUMN_NAMES
-            )
-            take_dict: Dict[str, str] = {}
-            narrow_dict: Dict[str, str] = {}
-            alias_idx = 0
-            while True:
-                probe_alias = f"__lance_sampler_probe_{alias_idx}"
-                alias_idx += 1
-                if probe_alias not in reserved_aliases:
-                    reserved_aliases.add(probe_alias)
-                    break
-            for out_name, expr in columns.items():
-                if out_name not in target_schema.names:
-                    return None
-                target_field = target_schema.field(out_name)
-                use_take = False
-                if not (
-                    colliding_physical_names
-                    and _plain_expr_reads_colliding_column(
-                        plain_snapshot,
-                        expr,
-                        colliding_physical_names,
-                        probe_alias,
-                    )
-                ):
-                    try:
-                        dry_schema = plain_snapshot.take_row_ids(
-                            [], columns={out_name: expr}
-                        ).schema
-                    except (OSError, ValueError, pa.ArrowException):
-                        dry_schema = None
-                    if (
-                        dry_schema is not None
-                        and dry_schema.names == [out_name]
-                        and _fields_compatible(dry_schema.field(out_name), target_field)
-                    ):
-                        use_take = True
-                if use_take:
-                    take_dict[out_name] = expr
-                    source_by_name[out_name] = ("take", out_name)
-                else:
-                    # Allocate a fresh alias so expressions targeting _rowid or
-                    # score names never overwrite the join key or auto-projected
-                    # search metadata columns.
-                    while True:
-                        alias = f"__lance_sampler_narrow_{alias_idx}"
-                        alias_idx += 1
-                        if alias not in reserved_aliases:
-                            reserved_aliases.add(alias)
-                            break
-                    narrow_dict[alias] = expr
-                    source_by_name[out_name] = ("narrow", alias)
-
-            for name in target_schema.names:
-                if name in source_by_name:
-                    continue
-                if name == "_rowaddr":
-                    need_row_addr = True
-                source_by_name[name] = ("narrow", name)
-
-            narrow_columns = narrow_dict if narrow_dict else []
-            take_columns = take_dict if take_dict else None
-        else:
-            narrow_cols: List[str] = []
-            take_names: List[str] = []
-            effective_columns = (
-                columns
-                if columns is not None
-                else (getattr(snapshot, "_default_scan_options", None) or {}).get(
-                    "columns"
-                )
-            )
-            explicit_list_cols = (
-                set(effective_columns)
-                if isinstance(effective_columns, (list, tuple))
-                else set()
-            )
-            for name in target_schema.names:
-                bare = name if name in physical_names else _unquote_single_ident(name)
-                if bare in narrow_only:
-                    source_by_name[name] = ("narrow", name)
-                    if bare == "_rowaddr":
-                        if name == "_rowaddr" and name not in explicit_list_cols:
-                            need_row_addr = True
-                        else:
-                            narrow_cols.append(name)
-                    elif bare == "_rowid":
-                        if name != "_rowid":
-                            narrow_cols.append(name)
-                    elif bare == "_rowoffset":
-                        narrow_cols.append(name)
-                    elif name in explicit_list_cols:
-                        narrow_cols.append(name)
-                else:
-                    take_names.append(name)
-                    source_by_name[name] = ("take", name)
-
-            if take_names:
-                if all(
-                    name in physical_names and "." not in name and "`" not in name
-                    for name in take_names
-                ):
-                    take_columns = take_names
-                else:
-                    take_columns = {
-                        name: _sql_field_path_for_take(name, physical_names)
-                        for name in take_names
-                    }
-                # Always dry-run against plain take_row_ids so incompatible
-                # storage/scan projections (e.g. blob_handling="all_binary")
-                # fall back cleanly to streaming without crashing or mismatching.
-                try:
-                    dry_schema = plain_snapshot.take_row_ids(
-                        [], columns=take_columns
-                    ).schema
-                except (OSError, ValueError, pa.ArrowException):
-                    return None
-                if dry_schema.names != take_names or any(
-                    not _fields_compatible(
-                        dry_schema.field(name), target_schema.field(name)
-                    )
-                    for name in take_names
-                ):
-                    return None
-            narrow_columns = narrow_cols
-
-        column_sources: List[tuple[str, str, str]] = [
-            (name, source_by_name[name][0], source_by_name[name][1])
-            for name in target_schema.names
-        ]
-        try:
-            narrow_scanner = narrow_snapshot.scanner(
-                columns=narrow_columns,
-                batch_size=batch_size,
-                scan_in_order=True,
-                batch_readahead=batch_readahead,
-                include_deleted_rows=False,
-                with_row_id=True,
-                with_row_address=need_row_addr,
-            )
-        except (OSError, ValueError, pa.ArrowException):
-            return None
-
-        narrow_schema = narrow_scanner.projected_schema
-        if "_rowid" not in narrow_schema.names or not narrow_schema.field(
-            "_rowid"
-        ).type.equals(pa.uint64()):
-            return None
-        for target_name, kind, src_name in column_sources:
-            if kind != "narrow":
-                continue
-            if src_name not in narrow_schema.names or not _fields_compatible(
-                narrow_schema.field(src_name), target_schema.field(target_name)
-            ):
-                return None
-
-        return (
-            plain_snapshot,
-            target_schema,
-            narrow_scanner,
-            take_columns,
-            column_sources,
-        )
-
-    def _iter_saved_search_narrow(
-        self,
-        plain_snapshot: lance.LanceDataset,
-        target_schema: pa.Schema,
-        narrow_scanner: lance.LanceScanner,
-        take_columns: Optional[Union[List[str], Dict[str, str]]],
-        column_sources: List[tuple[str, str, str]],
-        batch_size: int,
-    ) -> Generator[pa.RecordBatch, None, None]:
-        # Indexed FTS can emit the entire hit set in one native batch regardless
-        # of batch_size, so scan only row IDs, scores, and score-dependent
-        # expressions upfront, then take payloads per assigned rank batch.
-        narrow_table = narrow_scanner.to_table()
-        if narrow_table.num_rows == 0:
-            return
-        narrow_table = narrow_table.combine_chunks()
-        total = narrow_table.num_rows
-        for start in self._batch_starts(total, batch_size):
-            length = min(batch_size, total - start)
-            narrow_slice = narrow_table.slice(start, length)
-            if take_columns is None:
-                if len(target_schema) == 0:
-                    out_batch = pa.RecordBatch.from_arrays(
-                        [pa.nulls(length)], names=["_"]
-                    ).select([])
-                    if target_schema.metadata:
-                        out_batch = out_batch.replace_schema_metadata(
-                            target_schema.metadata
-                        )
-                else:
-                    arrays = [
-                        narrow_slice.column(src).combine_chunks()
-                        for _, _, src in column_sources
-                    ]
-                    out_batch = pa.RecordBatch.from_arrays(arrays, schema=target_schema)
-                    arrays = None
-                narrow_slice = None
-                holder = [out_batch]
-                out_batch = None
-                yield holder.pop()
-                continue
-
-            ids = narrow_slice.column("_rowid")
-            taken = plain_snapshot.take_row_ids(
-                ids, columns=take_columns, missing_row_policy="error"
-            )
-            ids = None
-            taken_batches = taken.combine_chunks().to_batches()
-            taken = None
-            if not self._even_batches and len(taken_batches) > 1:
-                taken_batches = None
-                narrow_slice = None
-                raise ValueError(
-                    "Logical batch exceeds single RecordBatch capacity "
-                    "and cannot preserve equal batch counts with "
-                    "even_batches=False; reduce batch_size or use "
-                    "large_binary/large_string columns."
-                )
-            sub_offset = 0
-            for tb in taken_batches:
-                tb_len = tb.num_rows
-                sub_narrow = narrow_slice.slice(sub_offset, tb_len)
-                arrays = [
-                    tb.column(src)
-                    if kind == "take"
-                    else sub_narrow.column(src).combine_chunks()
-                    for _, kind, src in column_sources
-                ]
-                out_batch = pa.RecordBatch.from_arrays(arrays, schema=target_schema)
-                arrays = None
-                sub_narrow = None
-                tb = None
-                sub_offset += tb_len
-                holder = [out_batch]
-                out_batch = None
-                yield holder.pop()
-            taken_batches = None
-            narrow_slice = None
-
-    def _iter_saved_search_batches(
-        self,
-        dataset: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        batch_readahead: int,
-        with_row_id: Optional[bool],
-        *,
-        _prepared: Optional[
-            tuple[
-                lance.LanceDataset,
-                Optional[Union[List[str], Dict[str, str]]],
-                Dict[str, Any],
-            ]
-        ] = None,
-    ) -> Generator[pa.RecordBatch, None, None]:
-        # Streaming fallback for subclasses, replaced-scanner instances, and
-        # saved-search projections that cannot split into narrow scan + take.
-        if _prepared is None:
-            snapshot, columns, scanner_kwargs = self._prepare_saved_search_scan(
-                dataset, batch_size, columns, with_row_id
-            )
-        else:
-            snapshot, columns, scanner_kwargs = _prepared
-        scanner = snapshot.scanner(
-            columns=columns,
-            batch_size=batch_size,
-            scan_in_order=True,
-            batch_readahead=batch_readahead,
-            include_deleted_rows=False,
-            **scanner_kwargs,
-        )
-
-        batch_idx = 0
-        batch_pos = 0
-        current_chunks: list[pa.RecordBatch] = []
-        last_rank = self._world_size - 1
-        if self._even_batches:
-            for raw_batch in scanner.to_batches():
-                num_rows = raw_batch.num_rows
-                offset = 0
-                while offset < num_rows:
-                    take = min(batch_size - batch_pos, num_rows - offset)
-                    is_mine = batch_idx % self._world_size == self._rank
-                    if is_mine:
-                        chunk = (
-                            raw_batch
-                            if offset == 0 and take == num_rows
-                            else raw_batch.slice(offset, take)
-                        )
-                        current_chunks.append(chunk)
-                        chunk = None
-
-                    offset += take
-                    if offset == num_rows:
-                        raw_batch = None
-                    batch_pos += take
-                    if batch_pos == batch_size:
-                        if is_mine:
-                            combined = self._combine_batches(current_chunks)
-                            current_chunks = []
-                            combined.reverse()
-                            while combined:
-                                yield combined.pop()
-                        batch_idx += 1
-                        batch_pos = 0
-                raw_batch = None
-
-            if current_chunks:
-                combined = self._combine_batches(current_chunks)
-                current_chunks = []
-                combined.reverse()
-                while combined:
-                    yield combined.pop()
-        else:
-            my_round_batch: Optional[pa.RecordBatch] = None
-            round_split = False
-            for raw_batch in scanner.to_batches():
-                num_rows = raw_batch.num_rows
-                offset = 0
-                while offset < num_rows:
-                    take = min(batch_size - batch_pos, num_rows - offset)
-                    slot_rank = batch_idx % self._world_size
-                    is_mine = slot_rank == self._rank
-                    chunk = (
-                        raw_batch
-                        if offset == 0 and take == num_rows
-                        else raw_batch.slice(offset, take)
-                    )
-                    current_chunks.append(chunk)
-                    chunk = None
-
-                    offset += take
-                    if offset == num_rows:
-                        raw_batch = None
-                    batch_pos += take
-                    if batch_pos == batch_size:
-                        combined = self._combine_batches(current_chunks)
-                        current_chunks = []
-                        if len(combined) > 1:
-                            round_split = True
-                        elif is_mine:
-                            my_round_batch = combined[0]
-                        combined = None
-                        if slot_rank == last_rank:
-                            if round_split:
-                                my_round_batch = None
-                                raise ValueError(
-                                    "Logical batch exceeds single RecordBatch capacity "
-                                    "and cannot preserve equal batch counts with "
-                                    "even_batches=False; reduce batch_size or use "
-                                    "large_binary/large_string columns."
-                                )
-                            holder = [my_round_batch]
-                            my_round_batch = None
-                            round_split = False
-                            yield holder.pop()
-                        batch_idx += 1
-                        batch_pos = 0
-                raw_batch = None
-
-            if current_chunks and batch_idx % self._world_size == last_rank:
-                combined = self._combine_batches(current_chunks)
-                current_chunks = []
-                if len(combined) > 1:
-                    round_split = True
-                elif self._rank == last_rank:
-                    my_round_batch = combined[0]
-                combined = None
-                if round_split:
-                    my_round_batch = None
-                    raise ValueError(
-                        "Logical batch exceeds single RecordBatch capacity "
-                        "and cannot preserve equal batch counts with "
-                        "even_batches=False; reduce batch_size or use "
-                        "large_binary/large_string columns."
-                    )
-                holder = [my_round_batch]
-                my_round_batch = None
-                yield holder.pop()
-            else:
-                my_round_batch = None
-                current_chunks = []
-
-    def _sample_saved_search(
-        self,
-        dataset: lance.LanceDataset,
-        batch_size: int,
-        columns: Optional[Union[List[str], Dict[str, str]]],
-        batch_readahead: int,
-        with_row_id: Optional[bool],
-    ) -> Generator[pa.RecordBatch, None, None]:
-        prepared = self._prepare_saved_search_scan(
-            dataset, batch_size, columns, with_row_id
-        )
-        snapshot, norm_columns, scanner_kwargs = prepared
-        defaults = getattr(dataset, "_default_scan_options", None) or {}
-        has_custom_override = isinstance(dataset, lance.LanceDataset) and (
-            _instance_scanner_override(dataset)[0] or "take_row_ids" in vars(dataset)
-        )
-        if (
-            type(dataset) is lance.LanceDataset
-            and not has_custom_override
-            and defaults.get("substrait_aggregate") is None
-        ):
-            plan = self._plan_saved_search_narrow(
-                snapshot, batch_size, norm_columns, batch_readahead, scanner_kwargs
-            )
-            if plan is not None:
-                yield from self._iter_saved_search_narrow(*plan, batch_size=batch_size)
-                return
-
-        batches = self._iter_saved_search_batches(
-            dataset,
-            batch_size,
-            columns,
-            batch_readahead,
-            with_row_id,
-            _prepared=prepared,
-        )
-        if self._randomize:
-            yield from self._shuffle_batches(batches)
-        else:
-            yield from batches
-
     def _sample_saved_selection(
         self,
         dataset: lance.LanceDataset,
@@ -1981,16 +1186,94 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         # Offsets passed to take and take_scan address the whole dataset, not the
         # saved scan, so resolve the selected rows once and take them by ID.
         snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
-            columns=[],
+        defaults = getattr(snapshot, "_default_scan_options", None)
+        if isinstance(defaults, dict) and "columns" in defaults:
+            snapshot._default_scan_options = {
+                k: v for k, v in defaults.items() if k != "columns"
+            }
+
+        def take_names(
+            column: Union[List[str], Dict[str, str]],
+        ) -> Optional[List[str]]:
+            try:
+                return snapshot.take_row_ids([], columns=column).schema.names
+            except (OSError, ValueError, pa.ArrowException):
+                return None
+
+        # A take cannot compute search columns such as `_score`. Read them, and
+        # any expression that uses them, in this scan next to the row IDs.
+        # Stored `_score` or `_distance` columns win over computed ones, as before.
+        scanned: Union[List[str], Dict[str, str]] = []
+        names: List[str] = []
+        metadata: List[str] = []
+        rowid_alias: Optional[str] = None
+        if isinstance(columns, dict):
+            scanned = {}
+            take_dict: Dict[str, str] = {}
+            for name, expr in columns.items():
+                names.append(name)
+                if take_names({name: expr}) is None:
+                    scanned[name] = expr
+                else:
+                    take_dict[name] = expr
+            columns = take_dict
+            if "_rowid" in scanned:
+                rowid_alias = "__lance_sampler_rowid"
+                while rowid_alias in scanned or rowid_alias in columns:
+                    rowid_alias += "_"
+                scanned = {
+                    (rowid_alias if n == "_rowid" else n): e for n, e in scanned.items()
+                }
+        elif columns is not None:
+            take_list: List[str] = []
+            for name in columns:
+                resolved = take_names([name])
+                if resolved is None:
+                    scanned.append(name)
+                    names.append(name)
+                else:
+                    take_list.append(name)
+                    names.extend(resolved)
+            columns = take_list
+        while names and names[-1] in ("_rowid", "_rowaddr"):
+            metadata.insert(0, names.pop())
+        selected = snapshot.to_table(
+            columns=scanned or [],
             with_row_id=True,
             scan_in_order=True,
             batch_readahead=batch_readahead,
             include_deleted_rows=False,
-        )["_rowid"].combine_chunks()
-        for start in self._batch_starts(len(row_ids), batch_size):
-            ids = row_ids.slice(start, batch_size)
-            yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+        )
+        if selected.column_names == ["_rowid"]:
+            row_ids = selected["_rowid"].combine_chunks()
+            for start in self._batch_starts(len(row_ids), batch_size):
+                ids = row_ids.slice(start, batch_size)
+                yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+            return
+        for start in self._batch_starts(len(selected), batch_size):
+            rows = selected.take(
+                list(range(start, min(start + batch_size, len(selected))))
+            )
+            batch = rows.drop_columns(["_rowid"])
+            if rowid_alias is not None:
+                batch = batch.rename_columns(
+                    [
+                        "_rowid" if name == rowid_alias else name
+                        for name in batch.column_names
+                    ]
+                )
+            if columns or columns is None:
+                ids = rows["_rowid"].combine_chunks()
+                taken = pa.table(snapshot.take_row_ids(ids, columns=columns))
+                for field in batch.schema:
+                    if field.name not in taken.column_names:
+                        taken = taken.append_column(field, batch[field.name])
+                batch = taken
+            # Same column order as the scan: request, search columns, row metadata.
+            order = [n for n in names if n in batch.column_names]
+            order += [n for n in batch.column_names if n not in names + metadata]
+            order = [*dict.fromkeys(order), *metadata]
+            yield from batch.select(order).combine_chunks().to_batches()
 
     def _sample_all(
         self,
@@ -2040,10 +1323,6 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         if filter is not None and not self._materialize_row_ids:
             return self._sample_filtered(
                 dataset, batch_size, columns, batch_readahead, filter, with_row_id
-            )
-        if filter is None and _has_saved_search(dataset):
-            return self._sample_saved_search(
-                dataset, batch_size, columns, batch_readahead, with_row_id
             )
 
         columns = _take_columns(dataset, columns, with_row_id)
