@@ -488,7 +488,8 @@ pub(in crate::dataset) struct MergeInsertParams {
     pub(in crate::dataset) on: Vec<String>,
     // If true, then update all columns of the old data to the new data when there is a match
     when_matched: WhenMatched,
-    matched_delete_if: Option<MatchedDeleteCondition>,
+    // Keep DataFusion expressions from inflating every merge-insert future.
+    matched_delete_if: Option<Box<MatchedDeleteCondition>>,
     // If true, then insert all columns of the new data when there is no match in the old data
     insert_not_matched: bool,
     // Controls whether data that is not matched by the source is deleted or not

@@ -142,7 +142,7 @@ pub fn parse_matched_condition(
     schema: &arrow_schema::Schema,
 ) -> Result<Option<Expr>> {
     use super::MatchedDeleteCondition;
-    match (&params.when_matched, &params.matched_delete_if) {
+    match (&params.when_matched, params.matched_delete_if.as_deref()) {
         (WhenMatched::UpdateIf(condition_str), _)
         | (_, Some(MatchedDeleteCondition::Sql(condition_str))) => {
             let planner = lance_datafusion::planner::Planner::new(Arc::new(schema.clone()))

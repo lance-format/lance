@@ -151,7 +151,9 @@ impl MergeInsertBuilder {
     /// ```
     pub fn when_matched_delete_if(&mut self, condition: impl Into<String>) -> &mut Self {
         self.params.when_matched = WhenMatched::Delete;
-        self.params.matched_delete_if = Some(super::MatchedDeleteCondition::Sql(condition.into()));
+        self.params.matched_delete_if = Some(Box::new(super::MatchedDeleteCondition::Sql(
+            condition.into(),
+        )));
         self
     }
 
@@ -166,7 +168,8 @@ impl MergeInsertBuilder {
     /// ```
     pub fn when_matched_delete_if_expr(&mut self, condition: datafusion_expr::Expr) -> &mut Self {
         self.params.when_matched = WhenMatched::Delete;
-        self.params.matched_delete_if = Some(super::MatchedDeleteCondition::Expr(condition));
+        self.params.matched_delete_if =
+            Some(Box::new(super::MatchedDeleteCondition::Expr(condition)));
         self
     }
 

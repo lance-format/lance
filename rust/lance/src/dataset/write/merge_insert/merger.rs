@@ -770,7 +770,7 @@ impl MergerCondition {
         source: &Schema,
     ) -> Result<Option<Self>> {
         use super::MatchedDeleteCondition;
-        let expr = match (&params.when_matched, &params.matched_delete_if) {
+        let expr = match (&params.when_matched, params.matched_delete_if.as_deref()) {
             (WhenMatched::UpdateIf(condition), _)
             | (_, Some(MatchedDeleteCondition::Sql(condition))) => {
                 let parse_schema = condition_parse_schema(source, &Schema::from(dataset_schema));

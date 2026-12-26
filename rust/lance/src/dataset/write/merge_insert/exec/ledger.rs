@@ -581,6 +581,7 @@ mod tests {
     const UPDATE: u8 = Action::UpdateAll as u8;
     const INSERT: u8 = Action::Insert as u8;
     const DELETE: u8 = Action::Delete as u8;
+    const KEEP: u8 = Action::KeepMatched as u8;
     const FAIL: u8 = Action::Fail as u8;
 
     fn on() -> Vec<String> {
@@ -804,6 +805,54 @@ mod tests {
             counts,
             MergeCounts {
                 updated_rows: 1,
+                skipped_duplicates: 1,
+                ..Default::default()
+            }
+        );
+        assert!(outcome.removed_row_addrs.is_empty());
+    }
+
+    #[rstest]
+    #[case::rewrite_fail(
+        MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::Fail, false, metrics()),
+        true
+    )]
+    #[case::rewrite_first_seen(
+        MergeLedger::rewrite_rows(on(), SourceDedupeBehavior::FirstSeen, false, metrics()),
+        false
+    )]
+    #[case::delete_only_fail(
+        MergeLedger::delete_only(on(), SourceDedupeBehavior::Fail, metrics()),
+        true
+    )]
+    #[case::delete_only_first_seen(
+        MergeLedger::delete_only(on(), SourceDedupeBehavior::FirstSeen, metrics()),
+        false
+    )]
+    fn rejected_matched_delete_still_deduplicates(
+        #[case] mut ledger: MergeLedger,
+        #[case] should_fail: bool,
+    ) {
+        let batch = record_batch!(
+            ("key", Int32, [1, 1]),
+            (ROW_ADDR, UInt64, [Some(10), Some(10)]),
+            (ROW_ID, UInt64, [Some(10), Some(10)]),
+            (MERGE_ACTION_COLUMN, UInt8, [KEEP, DELETE])
+        )
+        .unwrap();
+
+        let result = apply(&mut ledger, &batch);
+        if should_fail {
+            assert_duplicate_error(result.unwrap_err(), "key = 1");
+            return;
+        }
+
+        assert_eq!(result.unwrap(), RowSelection::default());
+        let counts = counts(&ledger);
+        let outcome = ledger.finish();
+        assert_eq!(
+            counts,
+            MergeCounts {
                 skipped_duplicates: 1,
                 ..Default::default()
             }

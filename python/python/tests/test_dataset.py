@@ -10829,6 +10829,35 @@ def test_merge_insert_when_matched_delete(tmp_path: Path):
     assert remaining == expected
 
 
+def test_merge_insert_when_matched_delete_if(tmp_path: Path):
+    data = pa.table({"id": [1, 2, 3, 4], "val": [10, 20, None, 40]})
+    ds = lance.write_dataset(data, tmp_path / "dataset")
+    version = ds.version
+    source = pa.table({"id": [1, 2, 3, 4], "val": [11, 19, 15, 40]})
+
+    result = (
+        ds.merge_insert("id")
+        .when_matched_delete("source.val > target.val")
+        .execute(source)
+    )
+    assert result["num_deleted_rows"] == 1
+    assert ds.to_table().sort_by("id") == pa.table(
+        {"id": [2, 3, 4], "val": [20, None, 40]}
+    )
+
+    # A later unconditional delete replaces the condition.
+    ds = lance.dataset(tmp_path / "dataset", version=version)
+    ds.restore()
+    result = (
+        ds.merge_insert("id")
+        .when_matched_delete("source.val > target.val")
+        .when_matched_delete()
+        .execute(source)
+    )
+    assert result["num_deleted_rows"] == 4
+    assert ds.count_rows() == 0
+
+
 def test_merge_insert_large():
     # Doing subcolumns update with merge insert triggers this error.
     # Data needs to be large enough to make DataFusion create multiple batches

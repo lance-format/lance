@@ -30,6 +30,7 @@ public class MergeInsertParams {
 
   private WhenMatched whenMatched = WhenMatched.DoNothing;
   private Optional<String> whenMatchedUpdateExpr = Optional.empty();
+  private Optional<String> whenMatchedDeleteExpr = Optional.empty();
 
   private WhenNotMatched whenNotMatched = WhenNotMatched.InsertAll;
 
@@ -65,6 +66,7 @@ public class MergeInsertParams {
    */
   public MergeInsertParams withMatchedUpdateAll() {
     this.whenMatched = WhenMatched.UpdateAll;
+    this.whenMatchedDeleteExpr = Optional.empty();
     return this;
   }
 
@@ -78,6 +80,7 @@ public class MergeInsertParams {
    */
   public MergeInsertParams withMatchedDoNothing() {
     this.whenMatched = WhenMatched.DoNothing;
+    this.whenMatchedDeleteExpr = Optional.empty();
     return this;
   }
 
@@ -91,6 +94,25 @@ public class MergeInsertParams {
    */
   public MergeInsertParams withMatchedDelete() {
     this.whenMatched = WhenMatched.Delete;
+    this.whenMatchedDeleteExpr = Optional.empty();
+    return this;
+  }
+
+  /**
+   * Specify that when a row in the source table matches a row in the target table and the
+   * expression evaluates to true, the row in the target table is deleted.
+   *
+   * <p>False and NULL conditions keep the matched target row unchanged. The expression can
+   * reference source tables' columns with <code>source.</code> and target tables' columns with
+   * <code>target.</code>, for example <code>source.last_update &gt; target.last_update</code>.
+   *
+   * @param expr The expression to evaluate on the rows in the source table and target table.
+   * @return This MergeInsertParams instance
+   */
+  public MergeInsertParams withMatchedDeleteIf(String expr) {
+    Preconditions.checkNotNull(expr);
+    this.whenMatched = WhenMatched.Delete;
+    this.whenMatchedDeleteExpr = Optional.of(expr);
     return this;
   }
 
@@ -116,6 +138,7 @@ public class MergeInsertParams {
     Preconditions.checkNotNull(expr);
     this.whenMatched = WhenMatched.UpdateIf;
     this.whenMatchedUpdateExpr = Optional.of(expr);
+    this.whenMatchedDeleteExpr = Optional.empty();
     return this;
   }
 
@@ -129,6 +152,7 @@ public class MergeInsertParams {
    */
   public MergeInsertParams withMatchedFail() {
     this.whenMatched = WhenMatched.Fail;
+    this.whenMatchedDeleteExpr = Optional.empty();
     return this;
   }
 
@@ -379,6 +403,10 @@ public class MergeInsertParams {
     return whenMatchedUpdateExpr;
   }
 
+  public Optional<String> whenMatchedDeleteExpr() {
+    return whenMatchedDeleteExpr;
+  }
+
   public WhenNotMatched whenNotMatched() {
     return whenNotMatched;
   }
@@ -446,6 +474,7 @@ public class MergeInsertParams {
         .add("on", on)
         .add("whenMatched", whenMatched)
         .add("whenMatchedUpdateExpr", whenMatchedUpdateExpr.orElse(null))
+        .add("whenMatchedDeleteExpr", whenMatchedDeleteExpr.orElse(null))
         .add("whenNotMatched", whenNotMatched)
         .add("whenNotMatchedBySource", whenNotMatchedBySource)
         .add("whenNotMatchedBySourceDeleteExpr", whenNotMatchedBySourceDeleteExpr.orElse(null))

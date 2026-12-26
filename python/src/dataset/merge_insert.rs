@@ -101,8 +101,16 @@ impl MergeInsertBuilder {
         Ok(slf)
     }
 
-    pub fn when_matched_delete(mut slf: PyRefMut<Self>) -> PyResult<PyRefMut<Self>> {
-        slf.builder.when_matched(WhenMatched::Delete);
+    #[pyo3(signature=(condition=None))]
+    pub fn when_matched_delete<'a>(
+        mut slf: PyRefMut<'a, Self>,
+        condition: Option<&str>,
+    ) -> PyResult<PyRefMut<'a, Self>> {
+        if let Some(condition) = condition {
+            slf.builder.when_matched_delete_if(condition);
+        } else {
+            slf.builder.when_matched(WhenMatched::Delete);
+        }
         Ok(slf)
     }
 

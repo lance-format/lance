@@ -847,3 +847,254 @@ async fn delete_if_over_json_target_column() {
     assert_eq!(stats.num_deleted_rows, 1);
     assert_eq!(sorted_keys(&updated, None).await, [1, 2]);
 }
+
+async fn matched_delete_dataset(indexed: bool) -> Arc<Dataset> {
+    let target = record_batch!(
+        ("key", Int32, [1, 2, 3, 4]),
+        ("version", Int32, [Some(10), Some(20), None, Some(40)])
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(target.clone())], target.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.fragments().len(), 2);
+    if indexed {
+        ds.create_index(
+            &["key"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    Arc::new(ds)
+}
+
+fn matched_delete_source(keys: Vec<i32>, versions: Vec<Option<i32>>) -> RecordBatch {
+    record_batch!(("key", Int32, keys), ("version", Int32, versions)).unwrap()
+}
+
+#[rstest]
+#[case::sql_plan(false, false)]
+#[case::expr_plan(true, false)]
+#[case::sql_indexed_legacy(false, true)]
+#[case::expr_indexed_legacy(true, true)]
+#[tokio::test]
+async fn matched_delete_if_sql_and_expr_on_both_engines(
+    #[case] use_expr: bool,
+    #[case] indexed: bool,
+) {
+    let ds = matched_delete_dataset(indexed).await;
+    let source = matched_delete_source(
+        vec![1, 2, 3, 4],
+        vec![Some(11), Some(19), Some(15), Some(40)],
+    );
+    let mut builder = builder(&ds);
+    if use_expr {
+        builder.when_matched_delete_if_expr(
+            logical_expr::col("source.version").gt(logical_expr::col("target.version")),
+        );
+    } else {
+        builder.when_matched_delete_if("source.version > target.version");
+    }
+
+    let (updated, stats) = run(builder.try_build().unwrap(), &source).await;
+    assert_eq!(stats.num_deleted_rows, 1);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(sorted_keys(&updated, None).await, [2, 3, 4]);
+}
+
+#[rstest]
+#[case::fail_plan(SourceDedupeBehavior::Fail, false)]
+#[case::fail_indexed_legacy(SourceDedupeBehavior::Fail, true)]
+#[case::first_seen_plan(SourceDedupeBehavior::FirstSeen, false)]
+#[case::first_seen_indexed_legacy(SourceDedupeBehavior::FirstSeen, true)]
+#[tokio::test]
+async fn matched_delete_if_rejected_first_row_still_deduplicates(
+    #[case] behavior: SourceDedupeBehavior,
+    #[case] indexed: bool,
+) {
+    let ds = matched_delete_dataset(indexed).await;
+    // The first row keeps key 1; the second would delete it if the rejected
+    // first match did not claim the target for duplicate detection.
+    let source = matched_delete_source(vec![1, 1], vec![Some(9), Some(11)]);
+    let reader = RecordBatchIterator::new([Ok(source.clone())], source.schema());
+    let result = builder(&ds)
+        .when_matched_delete_if("source.version > target.version")
+        .source_dedupe_behavior(behavior)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(reader))
+        .await;
+
+    if behavior == SourceDedupeBehavior::Fail {
+        let error = result.unwrap_err();
+        assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+        let message = error.to_string();
+        assert!(
+            message.contains("Ambiguous merge inserts") && message.contains("key = 1"),
+            "{message}"
+        );
+        return;
+    }
+
+    let (updated, stats) = result.unwrap();
+    assert_eq!(stats.num_deleted_rows, 0);
+    assert_eq!(stats.num_skipped_duplicates, 1);
+    assert_eq!(sorted_keys(&updated, None).await, [1, 2, 3, 4]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn matched_delete_if_rejects_non_boolean_conditions(#[values(false, true)] indexed: bool) {
+    let ds = matched_delete_dataset(indexed).await;
+    let source = matched_delete_source(vec![1], vec![Some(11)]);
+    let error = builder(&ds)
+        .when_matched_delete_if("source.version + target.version")
+        .try_build()
+        .unwrap()
+        .execute_reader(RecordBatchIterator::new(
+            [Ok(source.clone())],
+            source.schema(),
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(
+        message.contains("when matched delete if")
+            && message.contains("return a boolean value")
+            && message.contains("Int32"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn matched_delete_if_source_only_condition_uses_plan_with_index() {
+    let ds = matched_delete_dataset(true).await;
+    let source = record_batch!(
+        ("key", Int32, [1, 2, 3]),
+        ("incoming_version", Int32, [11, 9, 15])
+    )
+    .unwrap();
+    let job = builder(&ds)
+        .when_matched_delete_if("source.incoming_version > 10")
+        .try_build()
+        .unwrap();
+    let plan = explain(&job, &source).await;
+    assert!(
+        plan.contains("DeleteOnlyMergeInsert: on=[key], when_matched=DeleteIf(MergeCondition)"),
+        "the source-only condition must stay on the plan engine despite the index: {plan}"
+    );
+    let (updated, stats) = run(job, &source).await;
+    assert_eq!(stats.num_deleted_rows, 2);
+    assert_eq!(sorted_keys(&updated, None).await, [2, 4]);
+}
+
+#[tokio::test]
+async fn matched_delete_if_distinguishes_matched_from_target_only_rows() {
+    let ds = matched_delete_dataset(false).await;
+    let source = matched_delete_source(vec![1, 2, 5], vec![Some(11), Some(19), Some(50)]);
+    let job = builder(&ds)
+        .when_matched_delete_if("source.version > target.version")
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .when_not_matched_by_source(WhenNotMatchedBySource::Delete)
+        .try_build()
+        .unwrap();
+    let (updated, stats) = run(job, &source).await;
+    assert_eq!(stats.num_deleted_rows, 3);
+    assert_eq!(stats.num_inserted_rows, 1);
+    // Key 2 is a rejected matched delete, not a target-only row to remove.
+    assert_eq!(sorted_keys(&updated, None).await, [2, 5]);
+}
+
+#[tokio::test]
+async fn unconditional_matched_delete_replaces_conditional_delete() {
+    let ds = matched_delete_dataset(false).await;
+    let source = matched_delete_source(vec![1, 2], vec![Some(0), Some(0)]);
+    let job = builder(&ds)
+        .when_matched_delete_if("source.version > target.version")
+        .when_matched(WhenMatched::Delete)
+        .try_build()
+        .unwrap();
+    let (updated, stats) = run(job, &source).await;
+    assert_eq!(stats.num_deleted_rows, 2);
+    assert_eq!(sorted_keys(&updated, None).await, [3, 4]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn matched_delete_if_plan_labels_and_indexed_unconditional_control(
+    #[values(false, true)] indexed: bool,
+) {
+    let ds = matched_delete_dataset(indexed).await;
+    let source = matched_delete_source(vec![1, 2], vec![Some(11), Some(19)]);
+    let conditional = builder(&ds)
+        .when_matched_delete_if("source.version > target.version")
+        .try_build()
+        .unwrap();
+    let unconditional = builder(&ds)
+        .when_matched(WhenMatched::Delete)
+        .try_build()
+        .unwrap();
+
+    if indexed {
+        let conditional = conditional
+            .analyze_plan_report_batches(vec![source.clone()])
+            .await
+            .unwrap();
+        assert_eq!(conditional.index_used, Some(true));
+        assert_eq!(conditional.stats.as_ref().unwrap().num_deleted_rows, 1);
+        let unconditional = unconditional
+            .analyze_plan_report_batches(vec![source])
+            .await
+            .unwrap();
+        assert_eq!(unconditional.index_used, Some(true));
+        assert_eq!(unconditional.stats.as_ref().unwrap().num_deleted_rows, 2);
+        // Indexed analysis reports its probe/join subplans, not the legacy sink.
+        return;
+    }
+
+    let conditional_plan = explain(&conditional, &source).await;
+    let unconditional_plan = explain(&unconditional, &source).await;
+    assert!(
+        conditional_plan
+            .contains("DeleteOnlyMergeInsert: on=[key], when_matched=DeleteIf(MergeCondition)")
+            && conditional_plan.contains("MergeCondition: matched_delete_if="),
+        "{conditional_plan}"
+    );
+    assert!(
+        unconditional_plan.contains(
+            "DeleteOnlyMergeInsert: on=[key], when_matched=Delete, when_not_matched=DoNothing"
+        ) && !unconditional_plan.contains("matched_delete_if="),
+        "{unconditional_plan}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn matched_delete_if_output_fences_target_condition_columns(
+    #[values(false, true)] indexed: bool,
+) {
+    let ds = matched_delete_dataset(indexed).await;
+    let source = matched_delete_source(vec![1, 2], vec![Some(11), Some(19)]);
+    let output = builder(&ds)
+        .when_matched_delete_if("source.version > target.version")
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_output_batches(vec![source])
+        .await
+        .unwrap();
+
+    assert_eq!(output.stats.num_deleted_rows, 1);
+    assert_eq!(output.condition_target_columns, ["version"]);
+}
