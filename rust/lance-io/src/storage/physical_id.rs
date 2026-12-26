@@ -125,6 +125,18 @@ impl PhysicalStoreIdHasher {
 ///
 /// Rejects empty strings, non-HTTP(S) schemes, missing hosts, userinfo, query
 /// parameters, and fragments conservatively by returning `None`.
+#[cfg_attr(
+    not(any(
+        feature = "aws",
+        feature = "gcp",
+        feature = "azure",
+        feature = "oss",
+        feature = "tencent",
+        feature = "huggingface",
+        test
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn canonicalize_endpoint_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -592,9 +604,11 @@ pub(crate) fn opendal_physical_store_id(
 mod tests {
     use super::*;
     use crate::storage::{
-        BackendWrapper, Storage, StorageBackend, StorageOptionsAccessor, StorageParams,
-        StorageProvider, StorageRegistry, providers::BackendConfig,
+        BackendWrapper, Storage, StorageBackend, StorageParams, StorageProvider, StorageRegistry,
+        providers::BackendConfig,
     };
+    #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+    use crate::storage::StorageOptionsAccessor;
     use crate::utils::tracking_store::IOTracker;
     use std::sync::Arc;
 

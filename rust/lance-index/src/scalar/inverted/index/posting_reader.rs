@@ -861,6 +861,7 @@ impl PostingListReader {
     }
 
     /// Whether every posting length can be read synchronously without I/O.
+    #[cfg(test)]
     pub(crate) fn posting_lengths_loaded(&self) -> bool {
         match &self.metadata {
             PostingMetadata::LegacyV1 { .. } => true,
@@ -1166,6 +1167,7 @@ impl PostingListReader {
     /// Force the v2 bulk metadata (`max_scores`, `lengths`) into
     /// memory. Cheap to call repeatedly; no-op for legacy v1 indexes whose
     /// metadata is already populated from schema metadata at `try_new` time.
+    #[cfg(test)]
     pub(crate) async fn ensure_metadata_loaded(&self) -> Result<()> {
         let _ = self.ensure_v2_metadata_pinned().await?;
         Ok(())
@@ -1548,6 +1550,7 @@ impl PostingListReader {
     /// when grouping is not available so the caller falls back to the per-token
     /// path. In v2 the token id is the row offset, so the group range is also
     /// the physical row range.
+    #[cfg(test)]
     pub(super) fn group_range_for_token(&self, token_id: u32) -> Option<(u32, u32)> {
         self.grouping.range_for_token(token_id, self.len())
     }

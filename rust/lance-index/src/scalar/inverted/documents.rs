@@ -717,7 +717,7 @@ impl SharedAddressReservations {
 /// Concurrent wrapper around [`SharedAddressReservations`] with a lock-free
 /// empty fast path for unpooled readers (`memory_pool == None`).
 #[derive(Debug, Default)]
-struct SharedAddressReservationTable {
+pub(super) struct SharedAddressReservationTable {
     has_entries: AtomicBool,
     inner: std::sync::Mutex<SharedAddressReservations>,
 }
@@ -1987,6 +1987,7 @@ impl PartitionDocumentStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn prewarm_status(&self) -> FtsPrewarmDocumentStatus {
         match self {
             Self::Legacy(_) => FtsPrewarmDocumentStatus {
@@ -2787,6 +2788,7 @@ impl PartitionDocuments {
         self.prewarm_status().query_ready()
     }
 
+    #[cfg(test)]
     pub(crate) fn prewarm_status(&self) -> FtsPrewarmDocumentStatus {
         FtsPrewarmDocumentStatus {
             prewarm_complete: self.prewarm_complete.initialized(),
@@ -3110,6 +3112,7 @@ impl PartitionDocuments {
             })
     }
 
+    #[cfg(test)]
     pub(crate) async fn lengths(&self) -> Result<Arc<DocLengths>> {
         self.lengths_with_io_stats(None).await
     }
