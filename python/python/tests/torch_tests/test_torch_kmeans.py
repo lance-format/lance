@@ -195,6 +195,36 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("budget", [64, 63], ids=["memory", "disk"])
+def test_ivf_training_sample_cache(tmp_path, monkeypatch, budget):
+    import lance.torch.data as data
+
+    # Sampling eight of nine rows after dropping the null selects every
+    # non-null vector in random order. The sample occupies exactly 64 bytes.
+    vectors = pa.array(
+        [None, [np.nan, 0]] + [[i, 0] for i in range(1, 8)],
+        type=pa.list_(pa.float32(), 2),
+    )
+    ds = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path, max_rows_per_file=4
+    )
+    sample = Mock(wraps=data.maybe_sample)
+    disk_cache = Mock(wraps=data.CachedDataset)
+    monkeypatch.setattr(data, "maybe_sample", sample)
+    monkeypatch.setattr(data, "CachedDataset", disk_cache)
+    monkeypatch.setattr("lance.vector._IVF_SAMPLE_CACHE_BYTES", budget)
+
+    centroids, _ = train_ivf_centroids_on_accelerator(
+        ds, "vector", 1, "l2", torch.device("cpu"), sample_rate=8, max_iters=3
+    )
+    np.testing.assert_allclose(centroids, [[4, 0]])
+    if budget == 64:
+        sample.assert_called_once()
+        disk_cache.assert_not_called()
+    else:
+        disk_cache.assert_called_once()
+
+
 @pytest.mark.parametrize("column", ["my vector", "vector-1", "my`vector"])
 def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
     values = np.random.default_rng(0).standard_normal(600 * 8).astype(np.float32)
