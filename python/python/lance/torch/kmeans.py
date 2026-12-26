@@ -102,8 +102,11 @@ class KMeans:
             # ``values`` ignores the array offset and length, so slice explicitly.
             dim = data.type.list_size
             values = data.values.slice(data.offset * dim, len(data) * dim)
-            np_tensor = values.to_numpy(zero_copy_only=False).reshape(-1, dim)
-            data = torch.from_numpy(np_tensor)
+            if _is_bfloat16_type(values.type):
+                data = _bf16_to_tensor(values).reshape(-1, dim)
+            else:
+                np_tensor = values.to_numpy(zero_copy_only=False).reshape(-1, dim)
+                data = torch.from_numpy(np_tensor)
         elif _check_for_numpy(data) and isinstance(data, np.ndarray):
             data = _from_numpy(data)
         elif isinstance(data, torch.Tensor):

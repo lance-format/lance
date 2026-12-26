@@ -490,29 +490,36 @@ def test_kmeans_transform_with_inference_centroids(metric):
 
 
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
-def test_kmeans_transform_masked_vectors(metric):
+@pytest.mark.parametrize("bfloat16", [False, True])
+def test_kmeans_transform_masked_vectors(metric, bfloat16):
     # The child values under a null list can still be valid embeddings.
+    values = [1, 0, 0, 1, 1, 0, 0, 1]
     vectors = pa.FixedSizeListArray.from_arrays(
-        pa.array([1, 0, 0, 1, 1, 0, 0, 1], type=pa.float32()),
+        bfloat16_array(values) if bfloat16 else pa.array(values, pa.float32()),
         2,
         mask=pa.array([False, True, True, False]),
     )
-    model = KMeans(2, metric=metric, centroids=torch.eye(2), device="cpu")
+    centroids = torch.eye(2).to(torch.bfloat16 if bfloat16 else torch.float32)
+    model = KMeans(2, metric=metric, centroids=centroids, device="cpu")
 
     assert model.transform(vectors.slice(1)).tolist() == [-1, -1, 1]
     assert model.transform(vectors.slice(1, 2)).tolist() == [-1, -1]
 
 
 @pytest.mark.parametrize("as_tensor", [False, True])
-def test_kmeans_transform_sliced_arrow_vectors(as_tensor):
+@pytest.mark.parametrize("bfloat16", [False, True])
+def test_kmeans_transform_sliced_arrow_vectors(as_tensor, bfloat16):
     data = np.arange(80, dtype=np.float32).reshape(10, 8)
+    flat = data.reshape(-1)
+    values = bfloat16_array(flat.tolist()) if bfloat16 else pa.array(flat)
+    vectors = pa.FixedSizeListArray.from_arrays(values, 8)
     if as_tensor:
-        vectors = pa.FixedShapeTensorArray.from_numpy_ndarray(data)
-    else:
-        vectors = pa.FixedSizeListArray.from_arrays(pa.array(data.reshape(-1)), 8)
-    kmeans = KMeans(3, centroids=torch.from_numpy(data[[0, 4, 8]]), device="cpu")
+        dtype = pa.fixed_shape_tensor(values.type, [8])
+        vectors = pa.ExtensionArray.from_storage(dtype, vectors)
+    rows = torch.from_numpy(data).to(torch.bfloat16 if bfloat16 else torch.float32)
+    kmeans = KMeans(3, centroids=rows[[0, 4, 8]], device="cpu")
 
-    expected = kmeans.transform(torch.from_numpy(data[4:7]))
+    expected = kmeans.transform(rows[4:7])
     assert len(expected) == 3
     assert torch.equal(kmeans.transform(vectors.slice(4, 3)), expected)
 
