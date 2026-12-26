@@ -129,6 +129,53 @@ _SHARD_UINT_BITS = array("I").itemsize * 8
 
 # The path of a nested field with every name quoted, such as "`item`.`vector`".
 _QUOTED_PATH = re.compile(r"`(?:[^`]|``)+`(?:\.`(?:[^`]|``)+`)+")
+# Unquoted SQL keywords that sqlparser-0.62.0 / Lance does not parse as a
+# column identifier before `IS NOT NULL`.
+_SQL_EXPRESSION_KEYWORDS = frozenset(
+    {
+        "current_date",
+        "current_time",
+        "current_timestamp",
+        "exists",
+        "false",
+        "interval",
+        "not",
+        "null",
+        "trim",
+        "true",
+    }
+)
+
+
+def _is_unquoted_sql_identifier(
+    name: str, filt: str, dataset: Optional[lance.LanceDataset]
+) -> bool:
+    """Whether *name* parses as an unquoted column identifier in Lance SQL."""
+    if not name or name.lower() in _SQL_EXPRESSION_KEYWORDS:
+        return False
+    first = name[0]
+    if first.isascii():
+        if not (first.isalpha() or first in ("_", "#", "@")):
+            return False
+    elif first.isspace():
+        return False
+    for ch in name[1:]:
+        if ch.isascii():
+            if not (ch.isalnum() or ch in ("_", "$", "#", "@")):
+                return False
+        elif ch.isspace():
+            return False
+    if name.isascii():
+        return True
+    if dataset is not None and hasattr(dataset, "_ds"):
+        try:
+            dataset._ds.scanner(
+                columns=[], filter=filt, use_scalar_index=False
+            ).explain_plan(verbose=False)
+        except (ValueError, OSError):
+            return False
+        return True
+    return True
 
 
 def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
@@ -140,6 +187,48 @@ def _shuffled_filtered_shards(num_shards: int) -> Union[list[int], array[int]]:
         shards = array(typecode, range(num_shards))
     random.shuffle(shards)
     return shards
+
+
+def _matches_not_null_filter(identifier: str, filt: str) -> bool:
+    return (
+        filt.startswith(identifier)
+        and filt[len(identifier) :].lower() == " is not null"
+    )
+
+
+def _is_single_column_not_null_filter(
+    columns: Optional[Union[List[str], Dict[str, str]]],
+    filt: Optional[str],
+    dataset: Optional[lance.LanceDataset] = None,
+) -> bool:
+    if not isinstance(filt, str) or columns is None or len(columns) != 1:
+        return False
+    filt = filt.lstrip(" \t\r\n").rstrip("; \t\r\n")
+    if isinstance(columns, dict):
+        source = next(iter(columns.values()))
+        if not isinstance(source, str) or not _QUOTED_PATH.fullmatch(source):
+            return False
+        return _matches_not_null_filter(source, filt)
+    try:
+        column = columns[0]
+    except TypeError:
+        return False
+    if not isinstance(column, str):
+        return False
+    if _matches_not_null_filter(_quoted(column), filt):
+        return True
+    return _is_unquoted_sql_identifier(
+        column, filt, dataset
+    ) and _matches_not_null_filter(column, filt)
+
+
+def _drop_null_batches(
+    batches: Generator[pa.RecordBatch, None, None], column: str
+) -> Generator[pa.RecordBatch, None, None]:
+    for batch in batches:
+        filtered = batch.filter(pc.is_valid(batch.column(column)))
+        if filtered.num_rows > 0:
+            yield filtered
 
 
 def _filtered_efficient_sample(
@@ -485,6 +574,47 @@ def _has_saved_row_selection(dataset: lance.LanceDataset) -> bool:
     )
 
 
+def _unwrap_expr_filter(filt: Any) -> Any:
+    """Extract the expression filter from saved ScannerBuilder dict wrappers."""
+    seen: set[int] = set()
+    while isinstance(filt, dict):
+        if id(filt) in seen:
+            return None
+        seen.add(id(filt))
+        if "expr_filter" in filt or "search_filter" in filt:
+            filt = filt.get("expr_filter")
+        elif "filter" in filt:
+            filt = filt.get("filter")
+        else:
+            return None
+    return filt
+
+
+def _combine_filters(saved_filter: Any, scan_filter: Any) -> Any:
+    """Combine a saved filter with an explicit scan filter without replacing it."""
+    if scan_filter is None:
+        return None
+    saved_expr = _unwrap_expr_filter(saved_filter)
+    if saved_expr is None:
+        return scan_filter
+    if isinstance(scan_filter, dict) and (
+        "expr_filter" in scan_filter or "search_filter" in scan_filter
+    ):
+        if scan_filter.get("expr_filter") is None:
+            return scan_filter
+        return {
+            **scan_filter,
+            "expr_filter": _combine_filters(saved_expr, scan_filter["expr_filter"]),
+        }
+    if isinstance(scan_filter, str) and isinstance(saved_expr, str):
+        # A trailing ";" is valid SQL on its own, but not inside brackets.
+        lhs, rhs = (sql.rstrip("; \t\r\n") for sql in (saved_expr, scan_filter))
+        return f"({lhs}\n) AND ({rhs}\n)"
+    if isinstance(scan_filter, pc.Expression) and isinstance(saved_expr, pc.Expression):
+        return saved_expr & scan_filter
+    return scan_filter
+
+
 def maybe_sample(
     dataset: Union[str, Path, lance.LanceDataset],
     n: int,
@@ -569,12 +699,41 @@ def maybe_sample(
         include_deleted or _has_saved_row_selection(dataset)
     )
     if full_scan or scoped_sample:
+        drop_null_in_memory = _is_single_column_not_null_filter(
+            columns, filt, dataset
+        ) and (include_deleted or _has_saved_row_selection(dataset))
+        if defaults.get("substrait_aggregate") is not None or (
+            defaults.get("prefilter")
+            and any(
+                defaults.get(key) is not None
+                for key in (
+                    "nearest",
+                    "minhash_search",
+                    "full_text_query",
+                    "full_text_search",
+                )
+            )
+        ):
+            # Prefiltered searches and substrait_aggregate need the filter in
+            # the scan so candidates are selected and aliased aggregate schemas
+            # are matched by DataFusion rather than dropped after scanning.
+            drop_null_in_memory = False
+        scan_filter = (
+            None
+            if drop_null_in_memory
+            else _combine_filters(defaults.get("filter"), filt)
+        )
         batches = dataset.to_batches(
             columns=columns,
             batch_size=batch_size,
-            filter=filt,
+            filter=scan_filter,
             **({} if with_row_id is None else {"with_row_id": with_row_id}),
         )
+        if drop_null_in_memory:
+            target_col = (
+                next(iter(columns)) if isinstance(columns, dict) else columns[0]
+            )
+            batches = _drop_null_batches(batches, target_col)
         # A scan including deleted rows can exceed the live row count even
         # when the requested sample covers every live row.
         if full_scan and (
