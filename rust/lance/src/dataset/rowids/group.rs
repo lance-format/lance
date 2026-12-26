@@ -23,6 +23,9 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, RowIdMeta};
 use lance_table::rowids::RowIdSequence;
+use lance_table::rowids::prepared::{
+    FragmentSpan, RowIdBatch, RowIdMatches, duplicate_live_row_id,
+};
 use rayon::prelude::*;
 
 use crate::session::index_caches::{
@@ -34,7 +37,7 @@ use super::cache::{
     deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
 };
 use super::read_row_id_sequence;
-use super::resolve::{FragmentSpan, INLINE_PREPARE_BYTES, resolve_fragments};
+use super::resolve::{INLINE_PREPARE_BYTES, resolve_fragments};
 
 /// Overlap depth above which a shared source-merged lookup beats probing
 /// individual fragments (matches `lance_table::rowids::index::MAX_PROBE_DEPTH`).
@@ -849,16 +852,8 @@ async fn resolve_with_route(
     }
 
     // General path: group hits + snapshot deletion filtering + uncovered delta fragments.
-    let mut sorted: Vec<_> = row_ids
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, id)| *id < next_row_id)
-        .map(|(position, id)| (id, position))
-        .collect();
-    sorted.sort_unstable_by_key(|&(id, _)| id);
-    let mut unique_ids: Vec<u64> = sorted.iter().map(|&(id, _)| id).collect();
-    unique_ids.dedup();
+    let batch = RowIdBatch::new(row_ids, next_row_id);
+    let unique_ids = batch.ids();
 
     enum Candidate<'a> {
         None,
@@ -876,7 +871,7 @@ async fn resolve_with_route(
 
     match &group.lookup {
         GroupLookup::Dense { addrs, overflow } => {
-            for &id in &unique_ids {
+            for &id in unique_ids {
                 let val = usize::try_from(id)
                     .ok()
                     .and_then(|i| addrs.get(i))
@@ -902,7 +897,7 @@ async fn resolve_with_route(
             addrs,
             overflow,
         } => {
-            for &id in &unique_ids {
+            for &id in unique_ids {
                 if let Ok(pos) = ids.binary_search(&id) {
                     let raw = addrs[pos];
                     if raw != MULTI_SLOT {
@@ -948,25 +943,21 @@ async fn resolve_with_route(
             .is_none_or(|dv| !dv.contains(addr.row_offset()))
     };
 
-    let mut found = vec![None; unique_ids.len()];
-    for ((slot, &id), cand) in found.iter_mut().zip(&unique_ids).zip(candidates) {
-        match cand {
+    let mut matches = RowIdMatches::new(&batch);
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        match candidate {
             Candidate::None => {}
-            Candidate::Single(addr) => {
-                if is_visible(addr) {
-                    *slot = Some(addr);
+            Candidate::Single(address) => {
+                if is_visible(address) {
+                    matches.record(index, address)?;
                 }
             }
-            Candidate::Multi(cands) => {
-                let mut live: Option<RowAddress> = None;
-                for &addr in cands {
-                    if is_visible(addr) && live.replace(addr).is_some() {
-                        return Err(Error::internal(format!(
-                            "row id index corrupt: stable row id {id} is live in multiple fragments"
-                        )));
+            Candidate::Multi(addresses) => {
+                for &address in addresses {
+                    if is_visible(address) {
+                        matches.record(index, address)?;
                     }
                 }
-                *slot = live;
             }
         }
     }
@@ -980,7 +971,7 @@ async fn resolve_with_route(
                 .iter()
                 .map(|&idx| &dataset.manifest.fragments[idx])
                 .collect();
-            resolve_fragments(dataset, &uncovered, &unique_ids, &mut found).await?
+            resolve_fragments(dataset, &uncovered, unique_ids, &mut matches).await?
         };
 
     tracing::debug!(
@@ -998,22 +989,12 @@ async fn resolve_with_route(
         "resolved row ids with shared source group"
     );
 
-    let mut result = vec![None; row_ids.len()];
-    let mut unique_position = 0;
-    for (id, original_position) in sorted {
-        if unique_ids[unique_position] != id {
-            unique_position += 1;
-        }
-        result[original_position] = found[unique_position];
-    }
-    Ok(result)
+    Ok(matches.finish())
 }
 
 fn single_live_no_deletions(id: u64, cands: &[RowAddress]) -> Result<Option<RowAddress>> {
     if cands.len() > 1 {
-        return Err(Error::internal(format!(
-            "row id index corrupt: stable row id {id} is live in multiple fragments"
-        )));
+        return Err(duplicate_live_row_id(id));
     }
     Ok(cands.first().copied())
 }
