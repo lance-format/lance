@@ -624,6 +624,30 @@ impl LeafPositions {
         }
     }
 
+    /// Number of materialized leaf entries strictly before `slot`.
+    fn rank(&self, slot: u64) -> u64 {
+        match self {
+            Self::Set(set) => set.rank(slot),
+            Self::Bitmap(bitmap) => bitmap.rank(slot),
+            Self::Runs(runs) => {
+                let idx = runs.partition_point(|(run, _)| run.end <= slot);
+                match runs.get(idx) {
+                    Some((run, ordinal)) if slot > run.start => ordinal + (slot - run.start),
+                    Some((_, ordinal)) => *ordinal,
+                    None => self.len(),
+                }
+            }
+            Self::Masked(runs) => {
+                let idx = runs.partition_point(|run| run.output.end <= slot);
+                match runs.get(idx) {
+                    Some(run) if slot > run.output.start => run.ordinal_at(slot),
+                    Some(run) => run.ordinal,
+                    None => self.len(),
+                }
+            }
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -1230,6 +1254,7 @@ pub(in crate::encodings::logical::primitive) struct PlanarSparseScheduler {
     layers: Vec<SparseLayerDecompressors>,
     structural_buffers: Vec<Range<u64>>,
     values: ValueStorage,
+    allow_chunked_sharding: bool,
     compact_chunk_items: Option<u64>,
     rows: u64,
     row_scale: u64,
@@ -1327,7 +1352,11 @@ impl PlanarSparseScheduler {
                     }
                     compact_chunk_items = Some(v.num_items);
                 }
-                ValueStorage::Chunked(MiniBlockScheduler::try_new(
+                // Keep implicit inner MiniBlock sharding disabled so any
+                // fallback path loads as a single request without hidden
+                // bypass reads; eligibility is gated explicitly by the outer
+                // scheduler.
+                let scheduler = MiniBlockScheduler::try_new(
                     buffers,
                     page.priority,
                     None,
@@ -1336,7 +1365,8 @@ impl PlanarSparseScheduler {
                         compact_chunk_items.unwrap_or(leaf_slots),
                     )?,
                     decompressors,
-                )?)
+                )?;
+                ValueStorage::Chunked(scheduler)
             }
             pb23::value_plane::Codec::Zipped(v) => {
                 if v.levels.is_some()
@@ -1412,11 +1442,14 @@ impl PlanarSparseScheduler {
             .iter()
             .map(|&(p, s)| checked_buffer_range(p, s, "planar structure"))
             .collect::<Result<Vec<_>>>()?;
+        let allow_chunked_sharding = matches!(values, ValueStorage::Chunked(_))
+            && MiniBlockScheduler::can_shard_for(&field.data_type());
         Ok(Self {
             layers,
             structural_projection: None,
             structural_buffers,
             values,
+            allow_chunked_sharding,
             compact_chunk_items,
             rows,
             row_scale,
@@ -1680,6 +1713,29 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
         io: &Arc<dyn EncodingsIo>,
         context: super::super::PageSchedulingContext<'_>,
     ) -> Result<Vec<PageLoadTask>> {
+        let (load_bytes, split_threshold_bytes) =
+            super::super::simple_page_load_policy(super::super::cached_cgroup_memory_limit_bytes());
+        self.schedule_ranges_with_policy(
+            ranges,
+            io,
+            context,
+            load_bytes,
+            split_threshold_bytes,
+            None,
+        )
+    }
+}
+
+impl PlanarSparseScheduler {
+    fn schedule_ranges_with_policy(
+        &self,
+        ranges: &[Range<u64>],
+        io: &Arc<dyn EncodingsIo>,
+        context: super::super::PageSchedulingContext<'_>,
+        load_bytes: u64,
+        split_threshold_bytes: u64,
+        follow_bytes_override: Option<u64>,
+    ) -> Result<Vec<PageLoadTask>> {
         let tile_fill_budget = context.tile_fill_budget;
         let state = self
             .state
@@ -1716,6 +1772,25 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
                 .select(&selection.leaf_ranges, self.leaf_slots, "planar value")?
                 .ordinal_ranges
         };
+        if let ValueStorage::Chunked(chunked) = &self.values
+            && self.allow_chunked_sharding
+            && context.fsl_depth == 0
+            && num_rows > self.row_scale
+            && !ordinal_ranges.is_empty()
+            && chunked.buffers.chunk_data.1 > split_threshold_bytes
+        {
+            return self.schedule_chunked_shards(
+                chunked,
+                state,
+                ranges,
+                ordinal_ranges,
+                num_rows / self.row_scale,
+                io,
+                load_bytes,
+                follow_bytes_override
+                    .unwrap_or_else(|| chunked.sparse_follow_up_bytes(io, load_bytes)),
+            );
+        }
         let tasks = if ordinal_ranges.is_empty() {
             vec![]
         } else {
@@ -1768,6 +1843,386 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
             }
             .boxed(),
         }])
+    }
+}
+
+fn leaf_slot_before(plan: &SparseStructuralPlan, mut slot: u64) -> Result<u64> {
+    for layer in &plan.layers {
+        match layer {
+            SparseStructuralLayerPlan::Validity { .. } => {}
+            SparseStructuralLayerPlan::FixedSizeList { dimension, .. } => {
+                slot = slot
+                    .checked_mul(*dimension)
+                    .ok_or_else(|| Error::invalid_input("Sparse structural leaf slot overflows"))?;
+            }
+            SparseStructuralLayerPlan::List {
+                non_empty_positions,
+                counts,
+                ..
+            } => {
+                let ordinal = non_empty_positions.rank(slot);
+                slot = match counts {
+                    SparseCountPlan::Empty => 0,
+                    SparseCountPlan::Constant { value, .. } => {
+                        ordinal.checked_mul(*value).ok_or_else(|| {
+                            Error::invalid_input("Sparse structural leaf slot overflows")
+                        })?
+                    }
+                    SparseCountPlan::Explicit { offsets, .. } => {
+                        let idx = usize_from_u64(ordinal, "sparse count offset index")?;
+                        offsets.get(idx).copied().ok_or_else(|| {
+                            Error::invalid_input("Sparse structural count offset out of bounds")
+                        })?
+                    }
+                };
+            }
+        }
+    }
+    Ok(slot)
+}
+
+fn outer_slot_to_ordinal(state: &CachedPlanarSparse, outer_row: u64) -> Result<u64> {
+    let leaf_slot = leaf_slot_before(&state.plan, outer_row)?;
+    Ok(state.positions.rank(leaf_slot))
+}
+
+fn slice_outer_ranges(
+    ranges: &[Range<u64>],
+    start: (usize, u64),
+    end: (usize, u64),
+) -> Vec<Range<u64>> {
+    let (i0, p0) = start;
+    let (i1, p1) = end;
+    if i0 == i1 {
+        return if p0 < p1 { vec![p0..p1] } else { Vec::new() };
+    }
+    let mut out = Vec::with_capacity(i1.saturating_sub(i0) + 1);
+    if p0 < ranges[i0].end {
+        out.push(p0..ranges[i0].end);
+    }
+    for r in &ranges[i0 + 1..i1] {
+        out.push(r.clone());
+    }
+    if i1 < ranges.len() && p1 > ranges[i1].start {
+        out.push(ranges[i1].start..p1);
+    }
+    out
+}
+
+impl PlanarSparseScheduler {
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_chunked_shards(
+        &self,
+        chunked: &MiniBlockScheduler,
+        state: Arc<CachedPlanarSparse>,
+        ranges: Vec<Range<u64>>,
+        ordinal_ranges: Vec<Range<u64>>,
+        total_outer_rows: u64,
+        io: &Arc<dyn EncodingsIo>,
+        load_bytes: u64,
+        follow_bytes: u64,
+    ) -> Result<Vec<PageLoadTask>> {
+        let (total_ords, all_instructions) =
+            chunked.prepare_sparse_instructions(&ordinal_ranges)?;
+        drop(ordinal_ranges);
+
+        let all_instructions = Arc::new(all_instructions);
+        let shared_ranges = Arc::new(ranges);
+        let mut boundary: Option<(usize, super::super::miniblock_decode::Boundary)> = None;
+        let mut issued_first_io = false;
+        let has_dictionary_values = chunked.buffers.dictionary.is_some();
+        let mut tasks: Vec<PageLoadTask> = Vec::new();
+
+        // Partition `shared_ranges` in a single forward pass using only cursor
+        // spans over `shared_ranges` and `all_instructions` (no per-shard range
+        // or instruction copies during planning). Keep `load_bytes` active
+        // until a shard actually carries values so leading empty/null rows
+        // never jump the first value-bearing read up to `follow_bytes`.
+        let mut cursor = (0usize, shared_ranges[0].start);
+        let mut cursor_ord_start = outer_slot_to_ordinal(&state, cursor.1)?;
+        let mut cursor_ord_end = outer_slot_to_ordinal(&state, shared_ranges[0].end)?;
+        let mut consumed_ords = 0u64;
+        let mut consumed_outer_rows = 0u64;
+        let mut ci_idx = 0usize;
+        let mut ci_skip = 0u64;
+        let mut boundary_chunk: Option<usize> = None;
+        let mut target = load_bytes;
+        let end_cursor = (shared_ranges.len(), 0u64);
+
+        let advance_range = |idx: &mut usize,
+                             pos: &mut u64,
+                             ord_start: &mut u64,
+                             ord_end: &mut u64|
+         -> Result<()> {
+            *idx += 1;
+            if *idx < shared_ranges.len() {
+                *pos = shared_ranges[*idx].start;
+                *ord_start = outer_slot_to_ordinal(&state, *pos)?;
+                *ord_end = outer_slot_to_ordinal(&state, shared_ranges[*idx].end)?;
+            }
+            Ok(())
+        };
+
+        let mut push_task =
+            |span_start: (usize, u64),
+             span_end: (usize, u64),
+             outer_rows: u64,
+             emitted_ords: u64,
+             ci_span: Option<super::super::miniblock_decode::SparseInstructionSpan>,
+             shares_last: bool|
+             -> Result<()> {
+                let shard_num_rows = outer_rows
+                    .checked_mul(self.row_scale)
+                    .ok_or_else(|| Error::invalid_input("Planar row domain overflows"))?;
+                let inner_task = match ci_span {
+                    None => None,
+                    Some(span) => {
+                        let first_chunk = span.first_chunk(&all_instructions)?;
+                        let last_chunk = span.last_chunk(&all_instructions);
+                        let mut shard_boundary = boundary
+                            .take()
+                            .filter(|(c, _)| *c == first_chunk)
+                            .map(|(_, b)| b);
+                        let is_first = !issued_first_io;
+                        issued_first_io = true;
+                        let task = chunked.schedule_sparse_shard_span(
+                            emitted_ords,
+                            all_instructions.clone(),
+                            span,
+                            shares_last,
+                            io,
+                            is_first,
+                            &mut shard_boundary,
+                        )?;
+                        if shares_last {
+                            boundary = shard_boundary.map(|b| (last_chunk, b));
+                        }
+                        Some(task)
+                    }
+                };
+                let shared_ranges = shared_ranges.clone();
+                let state = state.clone();
+                let structural_projection = self.structural_projection.clone();
+                let data_type = self.data_type.clone();
+                let row_scale = self.row_scale;
+                let rows = self.rows;
+                tasks.push(PageLoadTask {
+                    num_rows: shard_num_rows,
+                    decoder_fut: async move {
+                        let mut decoders = VecDeque::new();
+                        if let Some(task) = inner_task {
+                            decoders.push_back((task.decoder_fut.await?, task.num_rows));
+                        }
+                        let outer_ranges = slice_outer_ranges(&shared_ranges, span_start, span_end);
+                        Ok(Box::new(PlanarSparseDecoder {
+                            has_no_values: false,
+                            structural_projection,
+                            ranges: outer_ranges.into(),
+                            range_offset: 0,
+                            rows,
+                            row_scale,
+                            num_rows: shard_num_rows,
+                            state,
+                            decoders,
+                            scalar: None,
+                            data_type,
+                            has_dictionary_values,
+                        }) as Box<dyn StructuralPageDecoder>)
+                    }
+                    .boxed(),
+                });
+                Ok(())
+            };
+
+        while cursor.0 < shared_ranges.len() {
+            let start_ci = (ci_idx, ci_skip);
+            let Some(cut_rel_ord) = chunked.next_sparse_cut_ordinal(
+                &all_instructions,
+                ci_idx,
+                ci_skip,
+                boundary_chunk,
+                target,
+            )?
+            else {
+                let remaining_ords = total_ords.saturating_sub(consumed_ords);
+                let remaining_outer_rows = total_outer_rows.saturating_sub(consumed_outer_rows);
+                let ci_span = if remaining_ords > 0 {
+                    MiniBlockScheduler::advance_sparse_cursor(
+                        &all_instructions,
+                        &mut ci_idx,
+                        &mut ci_skip,
+                        remaining_ords,
+                    )?;
+                    Some(super::super::miniblock_decode::SparseInstructionSpan {
+                        start_idx: start_ci.0,
+                        start_skip: start_ci.1,
+                        end_idx: ci_idx,
+                        end_skip: ci_skip,
+                    })
+                } else {
+                    None
+                };
+                if remaining_outer_rows > 0 {
+                    push_task(
+                        cursor,
+                        end_cursor,
+                        remaining_outer_rows,
+                        remaining_ords,
+                        ci_span,
+                        false,
+                    )?;
+                }
+                break;
+            };
+
+            // Advance from `cursor` to the largest outer row whose cumulative
+            // ordinals stay <= `cut_rel_ord`. If a single value-bearing outer
+            // row exceeds `target`, advance past that row so we cut immediately
+            // after it rather than emitting an empty shard and widening target.
+            let mut next_idx = cursor.0;
+            let mut next_pos = cursor.1;
+            let mut next_emitted = 0u64;
+            let mut shard_outer_rows = 0u64;
+            let mut next_ord_start = cursor_ord_start;
+            let mut next_ord_end = cursor_ord_end;
+            while next_idx < shared_ranges.len() {
+                let avail = next_ord_end.saturating_sub(next_ord_start);
+                if next_emitted + avail <= cut_rel_ord {
+                    next_emitted += avail;
+                    shard_outer_rows += shared_ranges[next_idx].end - next_pos;
+                    advance_range(
+                        &mut next_idx,
+                        &mut next_pos,
+                        &mut next_ord_start,
+                        &mut next_ord_end,
+                    )?;
+                    continue;
+                }
+                let goal_ord = next_ord_start + (cut_rel_ord - next_emitted);
+                let mut lo = next_pos;
+                let mut hi = shared_ranges[next_idx].end;
+                while lo < hi {
+                    let mid = lo + (hi - lo).div_ceil(2);
+                    if outer_slot_to_ordinal(&state, mid)? <= goal_ord {
+                        lo = mid;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                // `lo` is the last outer row whose prefix stays <= `goal_ord`;
+                // if that prefix carries no values yet, advance across the
+                // oversized outer row at `lo` and cut immediately after it.
+                let prefix_ords = outer_slot_to_ordinal(&state, lo)?.saturating_sub(next_ord_start);
+                if next_emitted + prefix_ords == 0 && lo < shared_ranges[next_idx].end {
+                    lo += 1;
+                }
+                let split_ord = outer_slot_to_ordinal(&state, lo)?;
+                next_emitted += split_ord.saturating_sub(next_ord_start);
+                shard_outer_rows += lo - next_pos;
+                next_ord_start = split_ord;
+                next_pos = lo;
+                if next_pos == shared_ranges[next_idx].end {
+                    advance_range(
+                        &mut next_idx,
+                        &mut next_pos,
+                        &mut next_ord_start,
+                        &mut next_ord_end,
+                    )?;
+                }
+                break;
+            }
+
+            if next_emitted > 0 {
+                MiniBlockScheduler::advance_sparse_cursor(
+                    &all_instructions,
+                    &mut ci_idx,
+                    &mut ci_skip,
+                    next_emitted,
+                )?;
+            }
+
+            // Never emit a middle shard strictly inside the already-shared
+            // boundary chunk while the next shard also needs it (which would
+            // produce empty `chunk_ranges` with `shares_last = true`).
+            if let Some(bc) = boundary_chunk
+                && next_emitted > 0
+                && {
+                    let cur_span = super::super::miniblock_decode::SparseInstructionSpan {
+                        start_idx: start_ci.0,
+                        start_skip: start_ci.1,
+                        end_idx: ci_idx,
+                        end_skip: ci_skip,
+                    };
+                    cur_span.last_chunk(&all_instructions) == bc
+                }
+                && all_instructions
+                    .get(ci_idx)
+                    .is_some_and(|ci| ci.chunk_idx == bc)
+                && next_idx < shared_ranges.len()
+            {
+                let extra_end = outer_slot_to_ordinal(&state, next_pos + 1)?;
+                let extra = extra_end.saturating_sub(next_ord_start);
+                next_pos += 1;
+                shard_outer_rows += 1;
+                next_ord_start = extra_end;
+                if next_pos == shared_ranges[next_idx].end {
+                    advance_range(
+                        &mut next_idx,
+                        &mut next_pos,
+                        &mut next_ord_start,
+                        &mut next_ord_end,
+                    )?;
+                }
+                if extra > 0 {
+                    MiniBlockScheduler::advance_sparse_cursor(
+                        &all_instructions,
+                        &mut ci_idx,
+                        &mut ci_skip,
+                        extra,
+                    )?;
+                    next_emitted += extra;
+                }
+            }
+
+            let ci_span = if next_emitted > 0 {
+                let span = super::super::miniblock_decode::SparseInstructionSpan {
+                    start_idx: start_ci.0,
+                    start_skip: start_ci.1,
+                    end_idx: ci_idx,
+                    end_skip: ci_skip,
+                };
+                let last_chunk = span.last_chunk(&all_instructions);
+                let shares_last = all_instructions
+                    .get(ci_idx)
+                    .is_some_and(|ci| ci.chunk_idx == last_chunk);
+                boundary_chunk = shares_last.then_some(last_chunk);
+                Some((span, shares_last))
+            } else {
+                None
+            };
+            if shard_outer_rows > 0 {
+                push_task(
+                    cursor,
+                    (next_idx, next_pos),
+                    shard_outer_rows,
+                    next_emitted,
+                    ci_span.map(|(s, _)| s),
+                    ci_span.is_some_and(|(_, share)| share),
+                )?;
+            }
+            consumed_ords += next_emitted;
+            consumed_outer_rows += shard_outer_rows;
+            if next_emitted > 0 {
+                target = follow_bytes;
+            }
+            if (next_idx, next_pos) == cursor {
+                break;
+            }
+            cursor = (next_idx, next_pos);
+            cursor_ord_start = next_ord_start;
+            cursor_ord_end = next_ord_end;
+        }
+        Ok(tasks)
     }
 }
 
@@ -5509,5 +5964,523 @@ mod tests {
         let refs: Vec<&dyn Array> = expected_pages.iter().map(|a| a.as_ref()).collect();
         let expected_concat = arrow_select::concat::concat(&refs).unwrap();
         assert_eq!(&actual, &expected_concat);
+    }
+
+    #[test]
+    fn test_leaf_positions_rank_matches_select() {
+        let slots = 64u64;
+        let cases = [
+            // Set (all / arithmetic / explicit)
+            LeafPositions::Set(SparsePositionPlan::all(slots)),
+            LeafPositions::Set(
+                position_segments_to_set(vec![2..6, 10..20, 40..55], slots, "test").unwrap(),
+            ),
+            // Runs
+            LeafPositions::from_ranges(vec![0..10, 12..25, 28..40, 45..52, 55..63], slots).unwrap(),
+            // Masked
+            LeafPositions::Masked(vec![MaskedRun {
+                output: 0..32,
+                source: 0,
+                ordinal: 0,
+                nulls: SparsePositionPlan::Explicit(vec![1, 4, 7]),
+                width: 4,
+            }]),
+            // Bitmap
+            {
+                let mut bits = arrow_buffer::BooleanBufferBuilder::new(slots as usize);
+                for i in 0..slots {
+                    bits.append(i % 3 != 0 && i % 7 != 1);
+                }
+                LeafPositions::Bitmap(Arc::new(RankedBitmap::new(bits.finish())))
+            },
+        ];
+        for positions in &cases {
+            for end in 0..=slots {
+                let expected = if end == 0 {
+                    0
+                } else {
+                    positions
+                        .select(&[0..end], slots, "rank check")
+                        .unwrap()
+                        .positions
+                        .len()
+                };
+                assert_eq!(
+                    positions.rank(end),
+                    expected,
+                    "mismatch at end={end} for {positions:?}"
+                );
+            }
+        }
+    }
+
+    type BypassCalls = Arc<Mutex<Vec<(Vec<Range<u64>>, bool)>>>;
+    #[derive(Debug)]
+    struct BypassIo(Bytes, BypassCalls, bool);
+    impl BypassIo {
+        fn pair(data: Bytes) -> (Arc<dyn EncodingsIo>, BypassCalls) {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            (Arc::new(Self(data, calls.clone(), false)), calls)
+        }
+    }
+    impl EncodingsIo for BypassIo {
+        fn submit_request(
+            &self,
+            ranges: Vec<Range<u64>>,
+            _priority: u64,
+        ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+            self.1.lock().unwrap().push((ranges.clone(), self.2));
+            let result = ranges
+                .into_iter()
+                .map(|r| self.0.slice(r.start as usize..r.end as usize))
+                .collect();
+            std::future::ready(Ok(result)).boxed()
+        }
+        fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+            Some(Arc::new(Self(self.0.clone(), self.1.clone(), true)))
+        }
+    }
+
+    fn build_chunked_sparse_page(
+        values: Vec<i64>,
+        plan: SparseStructuralPlan,
+        num_rows: u64,
+    ) -> (PageInfo, Bytes) {
+        use arrow_array::Int64Array;
+        let non_null_field =
+            Arc::new(Field::try_from(&ArrowField::new("v", DataType::Int64, false)).unwrap());
+        let strategy =
+            test_compression_strategy(TestEncoding::StructuralSparse, Default::default());
+        let count = values.len() as u64;
+        let mut block = DataBlock::from_array(Int64Array::from(values));
+        block.compute_stat();
+        let super::super::structural_encoder::DensePageEncoding::Encoded(encoded) =
+            PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
+                0,
+                non_null_field,
+                strategy,
+                block,
+                crate::repdef::SerializedRepDefs::empty(vec![
+                    crate::repdef::DefinitionInterpretation::AllValidItem,
+                ]),
+                0,
+                None,
+                count,
+                super::super::structural_encoder::MiniblockChunkSize::U32,
+                None,
+            )
+            .unwrap()
+        else {
+            panic!("expected synchronous miniblock page");
+        };
+        let page = finalize_sparse_page(encoded, &plan, num_rows).unwrap();
+        let mut blob = Vec::new();
+        let buf_meta: Vec<(u64, u64)> = page
+            .data
+            .iter()
+            .map(|b| {
+                let start = blob.len() as u64;
+                blob.extend_from_slice(b);
+                (start, b.len() as u64)
+            })
+            .collect();
+        (
+            PageInfo {
+                num_rows,
+                priority: 0,
+                encoding: page.description,
+                buffer_offsets_and_sizes: buf_meta.into(),
+            },
+            Bytes::from(blob),
+        )
+    }
+
+    fn assert_disjoint_fetches(calls: &[(Vec<Range<u64>>, bool)]) {
+        let mut seen: Vec<Range<u64>> = calls.iter().flat_map(|(r, _)| r.iter().cloned()).collect();
+        seen.sort_by_key(|r| (r.start, r.end));
+        for pair in seen.windows(2) {
+            assert!(pair[0].end <= pair[1].start, "overlap: {pair:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_chunked_sparse_planar_streaming_shards() {
+        use arrow_array::Int64Array;
+        let n = 4096usize;
+        let vals: Vec<i64> = (0..n)
+            .filter(|i| i % 7 != 0)
+            .map(|i| i as i64 * 13 - 5)
+            .collect();
+        let plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::Validity {
+                num_slots: n as u64,
+                validity: SparseValiditySet {
+                    meaning: SparseValidityMeaning::NullPositions,
+                    positions: SparsePositionPlan::Explicit(
+                        (0..n as u64).filter(|i| i % 7 == 0).collect(),
+                    ),
+                },
+            }],
+            num_visible_items: n as u64,
+        };
+        let (page_info, raw_bytes) = build_chunked_sparse_page(vals, plan, n as u64);
+        let arrow_field = Arc::new(ArrowField::new("v", DataType::Int64, true));
+        let (init_io, _) = BypassIo::pair(raw_bytes.clone());
+        let mut sched =
+            scheduler(&page_info, &Field::try_from(arrow_field.as_ref()).unwrap()).unwrap();
+        let _cached = initialize(&mut sched, &init_io).await.unwrap();
+        let ValueStorage::Chunked(chunked) = &sched.values else {
+            panic!("expected ValueStorage::Chunked");
+        };
+        let num_chunks = chunked.num_chunks_for_test();
+        assert!(sched.allow_chunked_sharding && num_chunks >= 2);
+        // Inner MiniBlock sharding must remain disabled so fallback paths
+        // never emit hidden bypass reads inside a single outer PageLoadTask.
+        assert!(!chunked.allow_sharding);
+
+        let chunk_bytes = chunked.buffers.chunk_data.1;
+        let target = (chunk_bytes / num_chunks as u64).max(1);
+        let full = vec![0..n as u64];
+        let ords = full_ranges(sched.state.as_ref().unwrap().positions.len());
+
+        // Exercise the production `schedule_ranges_with_policy` threshold with
+        // `fsl_depth > 0` (eligible to split!) and verify 1 task, 0 bypass reads.
+        let (io_fsl, fsl_calls) = BypassIo::pair(raw_bytes.clone());
+        let fsl_ctx = super::super::PageSchedulingContext {
+            fsl_depth: 1,
+            ..Default::default()
+        };
+        let fsl_tasks = sched
+            .schedule_ranges_with_policy(&full, &io_fsl, fsl_ctx, target, 1, Some(target))
+            .unwrap();
+        assert_eq!(fsl_tasks.len(), 1);
+        let _ = fsl_tasks
+            .into_iter()
+            .next()
+            .unwrap()
+            .decoder_fut
+            .await
+            .unwrap();
+        assert!(
+            fsl_calls.lock().unwrap().iter().all(|(_, bypass)| !*bypass),
+            "fsl_depth fallback must not emit bypass reads"
+        );
+        let (io_inner, inner_calls) = BypassIo::pair(raw_bytes.clone());
+        let inner_tasks = chunked
+            .schedule_ranges_with_policy(&ords, &io_inner, 0, target, target)
+            .unwrap();
+        assert_eq!(inner_tasks.len(), 1);
+        let _ = inner_tasks
+            .into_iter()
+            .next()
+            .unwrap()
+            .decoder_fut
+            .await
+            .unwrap();
+        assert!(
+            inner_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, bypass)| !*bypass),
+            "inner Chunked MiniBlock must stay unsharded with zero bypass reads"
+        );
+
+        let (io, calls) = BypassIo::pair(raw_bytes.clone());
+        let tasks = sched
+            .schedule_ranges_with_policy(&full, &io, Default::default(), target, 1, Some(target))
+            .unwrap();
+        assert!(tasks.len() >= 2);
+        let mut parts = Vec::new();
+        for task in tasks {
+            let dec = task.decoder_fut.await.unwrap();
+            let rows = dec.num_rows();
+            let mut field_dec =
+                super::super::field::StructuralPrimitiveFieldDecoder::new(&arrow_field, true);
+            field_dec
+                .accept_page(crate::decoder::LoadedPageShard {
+                    decoder: dec,
+                    path: std::collections::VecDeque::new(),
+                })
+                .unwrap();
+            parts.push(field_dec.drain(rows).unwrap().decode().unwrap().array);
+        }
+        let recorded = calls.lock().unwrap().clone();
+        assert!(!recorded[0].1 && recorded.iter().skip(1).all(|(_, b)| *b));
+        assert_disjoint_fetches(&recorded);
+        let expected =
+            Int64Array::from_iter((0..n).map(|i| (i % 7 != 0).then_some(i as i64 * 13 - 5)));
+        let actual =
+            arrow_select::concat::concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+                .unwrap();
+        assert_eq!(actual.to_data(), expected.to_data());
+
+        let (early_io, early_calls) = BypassIo::pair(raw_bytes);
+        let mut early = sched
+            .schedule_ranges_with_policy(
+                &full,
+                &early_io,
+                Default::default(),
+                target,
+                1,
+                Some(target),
+            )
+            .unwrap()
+            .into_iter();
+        let _ = early.next().unwrap().decoder_fut.await.unwrap();
+        drop(early);
+        let early_bytes: u64 = early_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(r, _)| r.iter())
+            .map(|r| r.end - r.start)
+            .sum();
+        assert!(early_bytes < chunk_bytes);
+    }
+
+    #[tokio::test]
+    async fn test_chunked_sparse_planar_list_boundary_sharing() {
+        use arrow_array::{Int64Array, ListArray};
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        let lengths = [
+            0usize, 0, 150, 300, 1900, 0, 275, 425, 0, 1200, 200, 350, 0, 0,
+        ];
+        let valid = [
+            false, true, true, true, true, false, true, true, true, true, true, true, true, false,
+        ];
+        let total_items: usize = lengths.iter().sum();
+        let vals: Vec<i64> = (0..total_items as i64).map(|i| i * 31 - 17).collect();
+        let item_field = Arc::new(ArrowField::new("item", DataType::Int64, false));
+        let list_arr = ListArray::new(
+            item_field.clone(),
+            OffsetBuffer::from_lengths(lengths),
+            Arc::new(Int64Array::from(vals.clone())),
+            Some(NullBuffer::from_iter(valid)),
+        );
+        let counts: Vec<u64> = lengths
+            .iter()
+            .copied()
+            .filter(|&l| l > 0)
+            .map(|l| l as u64)
+            .collect();
+        let mut offsets = vec![0u64];
+        for &c in &counts {
+            offsets.push(offsets.last().unwrap() + c);
+        }
+        let n_rows = lengths.len() as u64;
+        let plan = SparseStructuralPlan {
+            layers: vec![
+                SparseStructuralLayerPlan::List {
+                    num_slots: n_rows,
+                    num_child_slots: total_items as u64,
+                    non_empty_positions: SparsePositionPlan::Explicit(
+                        lengths
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, &l)| (l > 0).then_some(i as u64))
+                            .collect(),
+                    ),
+                    counts: SparseCountPlan::Explicit {
+                        counts: counts.into(),
+                        offsets: offsets.into(),
+                    },
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::Explicit(
+                            valid
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, &ok)| (!ok).then_some(i as u64))
+                                .collect(),
+                        ),
+                    },
+                },
+                SparseStructuralLayerPlan::Validity {
+                    num_slots: total_items as u64,
+                    validity: SparseValiditySet {
+                        meaning: SparseValidityMeaning::NullPositions,
+                        positions: SparsePositionPlan::Empty,
+                    },
+                },
+            ],
+            num_visible_items: total_items as u64,
+        };
+        let (page_info, raw_bytes) = build_chunked_sparse_page(vals, plan, n_rows);
+        let (init_io, _) = BypassIo::pair(raw_bytes.clone());
+        let mut sched =
+            scheduler(&page_info, &Field::try_from(item_field.as_ref()).unwrap()).unwrap();
+        let _cached = initialize(&mut sched, &init_io).await.unwrap();
+        let ValueStorage::Chunked(chunked) = &sched.values else {
+            panic!("expected ValueStorage::Chunked");
+        };
+        let num_chunks = chunked.num_chunks_for_test();
+        assert!(num_chunks >= 2);
+        let target = (chunked.buffers.chunk_data.1 / num_chunks as u64).max(1);
+        for (ranges, req_target, req_follow) in [
+            (vec![0..n_rows], target, target),
+            (vec![0..4, 6..11, 12..14], target, target),
+            (vec![0..n_rows], 1, 1),
+        ] {
+            let (io, calls) = BypassIo::pair(raw_bytes.clone());
+            let tasks = sched
+                .schedule_ranges_with_policy(
+                    &ranges,
+                    &io,
+                    Default::default(),
+                    req_target,
+                    1,
+                    Some(req_follow),
+                )
+                .unwrap();
+            assert!(tasks.len() >= 2);
+            let mut parts = Vec::new();
+            for task in tasks {
+                let dec = task.decoder_fut.await.unwrap();
+                let rows = dec.num_rows();
+                let mut list_dec = crate::encodings::logical::list::StructuralListDecoder::new(
+                    Box::new(super::super::field::StructuralPrimitiveFieldDecoder::new(
+                        &item_field,
+                        true,
+                    )),
+                    list_arr.data_type().clone(),
+                );
+                list_dec
+                    .accept_page(crate::decoder::LoadedPageShard {
+                        decoder: dec,
+                        path: std::collections::VecDeque::new(),
+                    })
+                    .unwrap();
+                parts.push(list_dec.drain(rows).unwrap().decode().unwrap().array);
+            }
+            assert_disjoint_fetches(&calls.lock().unwrap());
+            let exp_parts: Vec<ArrayRef> = ranges
+                .iter()
+                .map(|r| {
+                    Arc::new(list_arr.slice(r.start as usize, (r.end - r.start) as usize))
+                        as ArrayRef
+                })
+                .collect();
+            let expected = arrow_select::concat::concat(
+                &exp_parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let actual =
+                arrow_select::concat::concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+                    .unwrap();
+            assert_eq!(actual.to_data(), expected.to_data());
+        }
+
+        // Regression: leading empty list + first value-bearing row exceeding
+        // `load_bytes` must cut immediately after that row using `load_bytes`,
+        // not widen shard 0 to `follow_bytes`.
+        let (lead_io, lead_calls) = BypassIo::pair(raw_bytes);
+        let wide_follow = chunked.buffers.chunk_data.1;
+        let lead_tasks = sched
+            .schedule_ranges_with_policy(
+                &[0..n_rows],
+                &lead_io,
+                Default::default(),
+                target,
+                1,
+                Some(wide_follow),
+            )
+            .unwrap();
+        assert!(
+            lead_tasks.len() >= 2,
+            "expected leading empty + oversized row to cut before follow_bytes"
+        );
+        let first_rows = lead_tasks[0].num_rows;
+        assert!(
+            first_rows < n_rows,
+            "first shard must stop before trailing rows"
+        );
+        let _ = lead_tasks
+            .into_iter()
+            .next()
+            .unwrap()
+            .decoder_fut
+            .await
+            .unwrap();
+        let lead_bytes: u64 = lead_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(r, _)| r.iter())
+            .map(|r| r.end - r.start)
+            .sum();
+        assert!(
+            lead_bytes < wide_follow,
+            "first value-bearing shard read {lead_bytes} bytes, expected < {wide_follow}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_chunked_sparse_planar_oversized_chunks_singletons() {
+        use arrow_array::Int64Array;
+        // Construct a multi-chunk page where every chunk is oversized relative
+        // to both `load_bytes` and `follow_bytes`, then select every other item
+        // as individual singleton outer ranges (R3 P1 adversarial pattern).
+        let n = 16_384usize;
+        let vals: Vec<i64> = (0..n as i64).map(|i| i * 17 + 3).collect();
+        let plan = SparseStructuralPlan {
+            layers: vec![SparseStructuralLayerPlan::Validity {
+                num_slots: n as u64,
+                validity: SparseValiditySet {
+                    meaning: SparseValidityMeaning::NullPositions,
+                    positions: SparsePositionPlan::Empty,
+                },
+            }],
+            num_visible_items: n as u64,
+        };
+        let (page_info, raw_bytes) = build_chunked_sparse_page(vals.clone(), plan, n as u64);
+        let arrow_field = Arc::new(ArrowField::new("v", DataType::Int64, true));
+        let (init_io, _) = BypassIo::pair(raw_bytes.clone());
+        let mut sched =
+            scheduler(&page_info, &Field::try_from(arrow_field.as_ref()).unwrap()).unwrap();
+        let _cached = initialize(&mut sched, &init_io).await.unwrap();
+        let ValueStorage::Chunked(chunked) = &sched.values else {
+            panic!("expected ValueStorage::Chunked");
+        };
+        let num_chunks = chunked.num_chunks_for_test();
+        assert!(num_chunks >= 4, "expected >= 4 chunks, got {num_chunks}");
+
+        // Every-other-item singleton ranges (8,192 ranges across >= 4 chunks).
+        let ranges: Vec<Range<u64>> = (0..n as u64).step_by(2).map(|i| i..i + 1).collect();
+        // Set both first and follow-up byte targets strictly below every chunk.
+        let (io, calls) = BypassIo::pair(raw_bytes);
+        let tasks = sched
+            .schedule_ranges_with_policy(&ranges, &io, Default::default(), 1, 1, Some(1))
+            .unwrap();
+        assert_eq!(
+            tasks.len(),
+            num_chunks,
+            "oversized chunks must emit at most one shard per chunk, got {} for {num_chunks} chunks",
+            tasks.len()
+        );
+
+        let mut parts = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let dec = task.decoder_fut.await.unwrap();
+            let rows = dec.num_rows();
+            let mut field_dec =
+                super::super::field::StructuralPrimitiveFieldDecoder::new(&arrow_field, true);
+            field_dec
+                .accept_page(crate::decoder::LoadedPageShard {
+                    decoder: dec,
+                    path: std::collections::VecDeque::new(),
+                })
+                .unwrap();
+            parts.push(field_dec.drain(rows).unwrap().decode().unwrap().array);
+        }
+        let recorded = calls.lock().unwrap().clone();
+        assert!(!recorded[0].1 && recorded.iter().skip(1).all(|(_, b)| *b));
+        assert_disjoint_fetches(&recorded);
+
+        let expected = Int64Array::from_iter((0..n).step_by(2).map(|i| vals[i]));
+        let actual =
+            arrow_select::concat::concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+                .unwrap();
+        assert_eq!(actual.to_data(), expected.to_data());
     }
 }

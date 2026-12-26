@@ -205,7 +205,7 @@ impl CachedPageData for MiniBlockCacheableState {
 #[derive(Debug)]
 pub struct MiniBlockScheduler {
     // Blob descriptors and sparse item streams are consumed as a unit by their wrapper.
-    pub(super) allow_sharding: bool,
+    pub(in super::super) allow_sharding: bool,
     pub(in super::super) structural_projection: Option<StructuralProjection>,
     pub(super) structural_cache: Option<WeakLanceCache>,
     // These come from the protobuf
@@ -416,10 +416,74 @@ pub(super) enum PreambleAction {
 //   rows_to_skip: 0
 //   rows_to_take: 3 (a, b, c)
 //   take_trailer: false
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct SparseInstructionSpan {
+    pub(in super::super) start_idx: usize,
+    pub(in super::super) start_skip: u64,
+    pub(in super::super) end_idx: usize,
+    pub(in super::super) end_skip: u64,
+}
+
+impl SparseInstructionSpan {
+    pub(in super::super) fn slice_end(self) -> usize {
+        self.end_idx + usize::from(self.end_skip > 0)
+    }
+
+    pub(in super::super) fn first_chunk(self, all: &[ChunkInstructions]) -> Result<usize> {
+        all.get(self.start_idx)
+            .map(|ci| ci.chunk_idx)
+            .ok_or_else(|| Error::internal("Non-empty sparse shard has no chunk instructions"))
+    }
+
+    pub(in super::super) fn last_chunk(self, all: &[ChunkInstructions]) -> usize {
+        let last_idx = if self.end_skip > 0 {
+            self.end_idx
+        } else {
+            self.end_idx - 1
+        };
+        all[last_idx].chunk_idx
+    }
+
+    pub(super) fn materialize(self, all: &[ChunkInstructions]) -> VecDeque<ChunkInstructions> {
+        let slice_end = self.slice_end();
+        let mut out = VecDeque::with_capacity(slice_end.saturating_sub(self.start_idx));
+        for (idx, ci) in all[self.start_idx..slice_end]
+            .iter()
+            .enumerate()
+            .map(|(offset, ci)| (self.start_idx + offset, ci))
+        {
+            let skip = if idx == self.start_idx {
+                self.start_skip
+            } else {
+                0
+            };
+            let take_end = if idx == self.end_idx && self.end_skip > 0 {
+                self.end_skip
+            } else {
+                ci.rows_to_take
+            };
+            let rows_to_take = take_end.saturating_sub(skip);
+            let preamble = if skip > 0 && ci.preamble == PreambleAction::Take {
+                PreambleAction::Skip
+            } else {
+                ci.preamble
+            };
+            out.push_back(ChunkInstructions {
+                chunk_idx: ci.chunk_idx,
+                preamble,
+                rows_to_skip: ci.rows_to_skip + skip,
+                rows_to_take,
+                take_trailer: ci.take_trailer && take_end == ci.rows_to_take,
+            });
+        }
+        out
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ChunkInstructions {
+pub(in super::super) struct ChunkInstructions {
     // The index of the chunk to read
-    pub(super) chunk_idx: usize,
+    pub(in super::super) chunk_idx: usize,
     // A "preamble" is when a chunk begins with a continuation of the previous chunk's list.  If there
     // is no repetition index there is never a preamble.
     //
@@ -1147,7 +1211,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 }
 
 impl MiniBlockScheduler {
-    pub(in super::super) fn enable_sharding_for(&mut self, mut leaf: &arrow_schema::DataType) {
+    pub(in super::super) fn can_shard_for(mut leaf: &arrow_schema::DataType) -> bool {
         let mut inside_fixed_size_list = false;
         // A physical fixed-size list is one item in the chunk index, so its
         // dimension does not affect where a page can be split.
@@ -1155,25 +1219,200 @@ impl MiniBlockScheduler {
             inside_fixed_size_list = true;
             leaf = item.data_type();
         }
-        let is_fixed_width = leaf.primitive_width().is_some()
-            || matches!(
-                leaf,
-                arrow_schema::DataType::Boolean | arrow_schema::DataType::FixedSizeBinary(1..)
-            );
-        let is_variable_width = matches!(
+        let is_fixed_width = |dt: &arrow_schema::DataType| {
+            dt.primitive_width().is_some()
+                || matches!(
+                    dt,
+                    arrow_schema::DataType::Boolean | arrow_schema::DataType::FixedSizeBinary(1..)
+                )
+        };
+        let is_variable_width = |dt: &arrow_schema::DataType| {
+            matches!(
+                dt,
+                arrow_schema::DataType::Utf8
+                    | arrow_schema::DataType::LargeUtf8
+                    | arrow_schema::DataType::Binary
+                    | arrow_schema::DataType::LargeBinary
+            )
+        };
+        let is_shardable_dictionary = matches!(
             leaf,
-            arrow_schema::DataType::Utf8
-                | arrow_schema::DataType::LargeUtf8
-                | arrow_schema::DataType::Binary
-                | arrow_schema::DataType::LargeBinary
+            arrow_schema::DataType::Dictionary(key, value)
+                if key.is_integer() && (is_fixed_width(value) || is_variable_width(value))
         );
-        // Variable-width leaves shard only when not wrapped in a FixedSizeList.
-        // Dictionary, View, Struct, and zero-width FixedSizeList/FixedSizeBinary
-        // stay in a single decoder.
-        self.allow_sharding = is_fixed_width || (!inside_fixed_size_list && is_variable_width);
+        // Variable-width and Dictionary leaves shard only when not wrapped in a
+        // FixedSizeList. View, Struct, composite Dictionary values, and
+        // zero-width FixedSizeList/FixedSizeBinary stay in a single decoder.
+        is_fixed_width(leaf)
+            || (!inside_fixed_size_list && (is_variable_width(leaf) || is_shardable_dictionary))
     }
 
-    pub(super) fn schedule_ranges_with_policy(
+    pub(in super::super) fn enable_sharding_for(&mut self, leaf: &arrow_schema::DataType) {
+        self.allow_sharding = Self::can_shard_for(leaf);
+    }
+
+    /// Returns the follow-up load byte target for a sparse planar `Chunked`
+    /// value plane, matching dense MiniBlock policy.
+    pub(in super::super) fn sparse_follow_up_bytes(
+        &self,
+        io: &Arc<dyn EncodingsIo>,
+        load_bytes: u64,
+    ) -> u64 {
+        load::follow_up_bytes(self.buffers.chunk_data.1, io.io_buffer_size(), load_bytes)
+    }
+
+    /// Builds and validates `ChunkInstructions` once for all selected sparse
+    /// value ordinals.
+    pub(in super::super) fn prepare_sparse_instructions(
+        &self,
+        ordinal_ranges: &[Range<u64>],
+    ) -> Result<(u64, Vec<ChunkInstructions>)> {
+        let page_meta = self.page_meta.as_ref().ok_or_else(|| {
+            Error::internal("Mini-block page was scheduled before its metadata was loaded")
+        })?;
+        let num_items = ordinal_ranges.iter().try_fold(0u64, |total, range| {
+            range
+                .end
+                .checked_sub(range.start)
+                .and_then(|len| total.checked_add(len))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!("Invalid requested ordinal range {range:?}"))
+                })
+        })?;
+        let instructions =
+            ChunkInstructions::schedule_instructions(&page_meta.chunk_index, ordinal_ranges);
+        ensure_scheduled_rows(num_items, &instructions)?;
+        Ok((num_items, instructions))
+    }
+
+    /// Scans forward from `(ci_idx, ci_skip)` over prebuilt `instructions` and
+    /// returns the cumulative ordinal cut once unique newly-fetched chunk bytes
+    /// exceed `target_bytes`. Returns `None` when all remaining instructions
+    /// fit within a single shard.
+    ///
+    /// When the first newly-fetched chunk already exceeds `target_bytes`, all
+    /// consecutive instructions sharing that chunk are consumed before cutting
+    /// so callers advance past oversized chunks in a single pass.
+    pub(in super::super) fn next_sparse_cut_ordinal(
+        &self,
+        instructions: &[ChunkInstructions],
+        ci_idx: usize,
+        ci_skip: u64,
+        boundary_chunk: Option<usize>,
+        target_bytes: u64,
+    ) -> Result<Option<u64>> {
+        let page_meta = self.page_meta.as_ref().ok_or_else(|| {
+            Error::internal("Mini-block page was scheduled before its metadata was loaded")
+        })?;
+        let mut bytes = 0u64;
+        let mut prev_chunk: Option<usize> = None;
+        let mut cum_ords = 0u64;
+        let mut last_cut: Option<u64> = None;
+        let mut saw_new_chunk = false;
+        let mut scan_idx = ci_idx;
+        let mut scan_skip = ci_skip;
+        while scan_idx < instructions.len() {
+            let ci = &instructions[scan_idx];
+            let avail = ci.rows_to_take.saturating_sub(scan_skip);
+            if prev_chunk != Some(ci.chunk_idx) {
+                if prev_chunk.is_some() {
+                    if bytes > target_bytes {
+                        return Ok(Some(cum_ords));
+                    }
+                    if saw_new_chunk {
+                        last_cut = Some(cum_ords);
+                    }
+                }
+                if boundary_chunk != Some(ci.chunk_idx) {
+                    let range = page_meta.chunk_index.byte_range(ci.chunk_idx);
+                    bytes = bytes.saturating_add(range.end - range.start);
+                    saw_new_chunk = true;
+                }
+                prev_chunk = Some(ci.chunk_idx);
+                if bytes > target_bytes
+                    && let Some(cut) = last_cut
+                {
+                    return Ok(Some(cut));
+                }
+            }
+            cum_ords += avail;
+            scan_idx += 1;
+            scan_skip = 0;
+        }
+        Ok(None)
+    }
+
+    /// Advances `(*ci_idx, *ci_skip)` forward by exactly `need` ordinals over
+    /// `all` without allocating or copying instructions.
+    pub(in super::super) fn advance_sparse_cursor(
+        all: &[ChunkInstructions],
+        ci_idx: &mut usize,
+        ci_skip: &mut u64,
+        mut need: u64,
+    ) -> Result<()> {
+        while need > 0 {
+            let ci = all.get(*ci_idx).ok_or_else(|| {
+                Error::internal("Sparse shard cursor exceeded chunk instructions")
+            })?;
+            let avail = ci.rows_to_take.saturating_sub(*ci_skip);
+            if avail == 0 {
+                *ci_idx += 1;
+                *ci_skip = 0;
+                continue;
+            }
+            let take = avail.min(need);
+            need -= take;
+            if take == avail {
+                *ci_idx += 1;
+                *ci_skip = 0;
+            } else {
+                *ci_skip += take;
+            }
+        }
+        Ok(())
+    }
+
+    /// Schedules a single shard load over a span of a shared
+    /// `Arc<Vec<ChunkInstructions>>`, reusing the same backpressure-bypass and
+    /// boundary-sharing logic as dense pages without copying instructions.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn schedule_sparse_shard_span(
+        &self,
+        rows: u64,
+        all_instructions: Arc<Vec<ChunkInstructions>>,
+        span: SparseInstructionSpan,
+        shares_last: bool,
+        io: &Arc<dyn EncodingsIo>,
+        first: bool,
+        boundary: &mut Option<load::Boundary>,
+    ) -> Result<PageLoadTask> {
+        let page_meta = self.page_meta.as_ref().ok_or_else(|| {
+            Error::internal("Mini-block page was scheduled before its metadata was loaded")
+        })?;
+        Ok(self.schedule_load_inner(
+            page_meta,
+            rows,
+            load::LoadInstructions::Shared {
+                all: all_instructions,
+                span,
+            },
+            shares_last,
+            io,
+            first,
+            boundary,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn num_chunks_for_test(&self) -> usize {
+        self.page_meta
+            .as_ref()
+            .expect("page initialized")
+            .chunk_index
+            .num_chunks()
+    }
+
+    pub(in super::super) fn schedule_ranges_with_policy(
         &self,
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
@@ -1244,14 +1483,32 @@ impl MiniBlockScheduler {
         first: bool,
         boundary: &mut Option<load::Boundary>,
     ) -> PageLoadTask {
-        let num_rows = load.rows;
-        let chunk_instructions = load.instructions;
-        let mut chunks_needed = Vec::with_capacity(
-            chunk_instructions
-                .len()
-                .min(page_meta.chunk_index.num_chunks()),
-        );
-        for ci in &chunk_instructions {
+        self.schedule_load_inner(
+            page_meta,
+            load.rows,
+            load::LoadInstructions::Owned(load.instructions),
+            load.shares_last,
+            io,
+            first,
+            boundary,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_load_inner(
+        &self,
+        page_meta: &Arc<MiniBlockCacheableState>,
+        num_rows: u64,
+        load_instructions: load::LoadInstructions,
+        shares_last: bool,
+        io: &Arc<dyn EncodingsIo>,
+        first: bool,
+        boundary: &mut Option<load::Boundary>,
+    ) -> PageLoadTask {
+        let chunk_slice = load_instructions.as_slice();
+        let mut chunks_needed =
+            Vec::with_capacity(chunk_slice.len().min(page_meta.chunk_index.num_chunks()));
+        for ci in chunk_slice {
             if chunks_needed.last().copied() != Some(ci.chunk_idx) {
                 chunks_needed.push(ci.chunk_idx);
             }
@@ -1286,7 +1543,7 @@ impl MiniBlockScheduler {
             let priority = self.priority;
             async move { io.submit_request(chunk_ranges, priority).await }.boxed()
         };
-        let loaded_chunk_data = if load.shares_last {
+        let loaded_chunk_data = if shares_last {
             let (read, last) = load::share_last(loaded_chunk_data);
             *boundary = Some(last);
             read
@@ -1331,7 +1588,7 @@ impl MiniBlockScheduler {
                 value_decompressor,
                 def_meaning,
                 loaded_chunks,
-                instructions: VecDeque::from(chunk_instructions),
+                instructions: load_instructions.into_deque(),
                 offset_in_current_chunk: 0,
                 dictionary: page_meta.dictionary.clone(),
                 num_rows,

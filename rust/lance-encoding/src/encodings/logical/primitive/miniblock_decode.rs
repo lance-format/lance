@@ -41,10 +41,10 @@ mod single_fixed;
 mod structure;
 
 use decoder::MiniBlockDecoder;
+pub(super) use load::Boundary;
 use repdef_cursor::ChunkRepDefCursor;
-use scheduler::{
-    ChunkDrainInstructions, ChunkInstructions, PreambleAction, Words, build_chunk_index,
-};
+use scheduler::{ChunkDrainInstructions, PreambleAction, Words, build_chunk_index};
+pub(super) use scheduler::{ChunkInstructions, SparseInstructionSpan};
 pub use scheduler::{MiniBlockBuffers, MiniBlockScheduler};
 #[cfg(test)]
 use scheduler::{MiniBlockCacheableState, MiniBlockSchedulerDictionary, ensure_scheduled_rows};

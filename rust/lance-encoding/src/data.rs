@@ -2919,11 +2919,45 @@ fn concat_keys_of_equal_dictionaries(arrays: &[&dyn Array]) -> Option<ArrayRef> 
 /// whose dictionaries fit the key type together can still report an overflow.
 /// On overflow the dictionaries are merged exactly instead.  A null stored as a
 /// dictionary value (the 2.0 layout) becomes a null key in the merged array.
+fn try_concat_shared_dictionary(arrays: &[&dyn Array]) -> Result<Option<ArrayRef>> {
+    let DataType::Dictionary(key_type, _) = arrays[0].data_type() else {
+        return Ok(None);
+    };
+    if arrays
+        .iter()
+        .any(|array| array.data_type() != arrays[0].data_type())
+        || !shares_one_dictionary(arrays)
+    {
+        return Ok(None);
+    }
+    let first_values = arrays[0].as_any_dictionary().values();
+    let keys = arrays
+        .iter()
+        .map(|array| array.as_any_dictionary().keys())
+        .collect::<Vec<_>>();
+    // All inputs reference the exact same dictionary value buffers (e.g.
+    // shards of one MiniBlock page). Concatenate keys only without copying or
+    // re-hashing dictionary values.
+    let merged_keys = arrow_select::concat::concat(&keys)?;
+    Ok(Some(
+        make_dictionary_array(merged_keys, first_values.clone()).ok_or_else(|| {
+            Error::internal(format!(
+                "Failed to rebuild shared dictionary array with {key_type} keys"
+            ))
+        })?,
+    ))
+}
+
 pub(crate) fn concat_decoded_arrays(arrays: &[&dyn Array]) -> Result<ArrayRef> {
     // A host can supply the destination buffer for large fixed-size-list batches, see
     // `crate::output_pool`.
     if arrays.len() > 1
         && let Some(array) = crate::output_pool::try_pooled_concat(arrays)
+    {
+        return Ok(array);
+    }
+    if arrays.len() > 1
+        && let Some(array) = try_concat_shared_dictionary(arrays)?
     {
         return Ok(array);
     }
@@ -5525,5 +5559,74 @@ mod tests {
             })),
         });
         assert!(nullable_dict.is_nullable());
+    }
+
+    #[test]
+    fn test_concat_shared_dictionary_fast_path_and_fallback() {
+        use arrow_array::{DictionaryArray, StringArray, UInt8Array};
+
+        // 1. Shared dictionary with 256 UInt8 entries: naive concat would
+        //    overflow u8 keys, while the shared-dict fast path concatenates
+        //    keys only and reuses the exact values buffer pointer.
+        let values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..256).map(|i| format!("entry_{i:03}")),
+        ));
+        let keys_a = UInt8Array::from_iter((0..128).map(|i| (i % 11 != 0).then_some(i as u8)));
+        let keys_b = UInt8Array::from_iter((128..256).map(|i| (i % 13 != 0).then_some(i as u8)));
+        let dict_a = DictionaryArray::try_new(keys_a, values.clone()).unwrap();
+        let dict_b = DictionaryArray::try_new(keys_b, values.clone()).unwrap();
+        let merged = concat_decoded_arrays(&[&dict_a, &dict_b]).unwrap();
+        let merged_dict = merged
+            .as_any()
+            .downcast_ref::<DictionaryArray<arrow_array::types::UInt8Type>>()
+            .unwrap();
+        assert_eq!(merged_dict.len(), 256);
+        assert_eq!(
+            merged_dict.values().to_data().buffers()[0].as_ptr(),
+            values.to_data().buffers()[0].as_ptr()
+        );
+        for i in 0..256usize {
+            let expected_null = if i < 128 { i % 11 == 0 } else { i % 13 == 0 };
+            assert_eq!(merged_dict.is_null(i), expected_null);
+            if !expected_null {
+                assert_eq!(merged_dict.keys().value(i), i as u8);
+            }
+        }
+
+        // 2. Distinct backing allocations still fall back cleanly with exact
+        //    logical equality.
+        let other_values: ArrayRef = Arc::new(StringArray::from_iter_values(
+            (0..256).map(|i| format!("entry_{i:03}")),
+        ));
+        let dict_c =
+            DictionaryArray::try_new(UInt8Array::from_iter_values([0, 5, 255]), other_values)
+                .unwrap();
+        let dict_d =
+            DictionaryArray::try_new(UInt8Array::from_iter_values([1, 2, 254]), values).unwrap();
+        let fallback = concat_decoded_arrays(&[&dict_d, &dict_c]).unwrap();
+        let fallback_dict = fallback
+            .as_any()
+            .downcast_ref::<DictionaryArray<arrow_array::types::UInt8Type>>()
+            .unwrap();
+        assert_eq!(fallback_dict.len(), 6);
+        let fallback_vals = fallback_dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let actual: Vec<&str> = (0..6)
+            .map(|i| fallback_vals.value(fallback_dict.keys().value(i) as usize))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                "entry_001",
+                "entry_002",
+                "entry_254",
+                "entry_000",
+                "entry_005",
+                "entry_255"
+            ]
+        );
     }
 }
