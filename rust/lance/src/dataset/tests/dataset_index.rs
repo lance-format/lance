@@ -2540,6 +2540,68 @@ async fn test_label_list_index_on_int32_items() {
     }
 }
 
+/// DataFusion has no common type for UInt64 items and the Int64 of a literal, which
+/// must not stop `array_has` from planning, with or without a LabelList index.
+#[tokio::test]
+async fn test_array_has_on_uint64_items() {
+    let labels = ListArray::from_iter_primitive::<UInt64Type, _, _>(vec![
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(u64::MAX)]),
+        Some(vec![None, Some(2)]),
+        None,
+        Some(vec![]),
+    ]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("labels", labels.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])),
+            Arc::new(labels),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+    for is_indexed in [false, true] {
+        if is_indexed {
+            dataset
+                .create_index(
+                    &["labels"],
+                    IndexType::LabelList,
+                    Some("labels_idx".to_owned()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        for (filter, expected_ids) in [
+            ("array_has(labels, 2)", vec![0, 2]),
+            ("array_contains(labels, 2)", vec![0, 2]),
+            ("NOT array_has(labels, 2)", vec![1, 4]),
+            ("array_has(labels, 18446744073709551615)", vec![1]),
+            ("array_has(labels, -1)", vec![]),
+            ("NOT array_has(labels, -1)", vec![0, 1, 2, 4]),
+        ] {
+            let mut scanner = dataset.scan();
+            scanner.project(&["id"]).unwrap().filter(filter).unwrap();
+            let batch = scanner.try_into_batch().await.unwrap();
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{filter}, indexed: {is_indexed}");
+        }
+
+        let mut scanner = dataset.scan();
+        scanner.filter("array_has(labels, 2)").unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("ScalarIndexQuery"), is_indexed, "{plan}");
+    }
+}
+
 #[tokio::test]
 async fn test_nested_index_sibling_projection() {
     let nested = StructArray::from(vec![

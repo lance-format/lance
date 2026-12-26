@@ -16,7 +16,8 @@ use arrow_schema::{DECIMAL128_MAX_PRECISION, DataType};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::error::Result as DFResult;
-use datafusion::logical_expr::expr::InList;
+use datafusion::logical_expr::expr::{InList, ScalarFunction};
+use datafusion::logical_expr::type_coercion::functions::fields_with_udf;
 use datafusion::logical_expr::{Between, BinaryExpr, ExprSchemable, Operator};
 use datafusion::prelude::{Expr, lit};
 use datafusion::scalar::ScalarValue;
@@ -175,8 +176,17 @@ fn is_decimal(data_type: &DataType) -> bool {
 }
 
 fn lower(column: &Expr, op: Operator, operand: &Expr, schema: &dyn ColumnTypes) -> Option<Lowered> {
+    lower_to_type(column, op, operand, resolve_column_type(column, schema)?)
+}
+
+/// Lowers a comparison of `column`, whose values are of type `data_type`.
+fn lower_to_type(
+    column: &Expr,
+    op: Operator,
+    operand: &Expr,
+    data_type: DataType,
+) -> Option<Lowered> {
     use Operator::*;
-    let data_type = resolve_column_type(column, schema)?;
     if is_decimal(&data_type) {
         return lower_decimal(column, op, operand, data_type);
     }
@@ -521,6 +531,71 @@ pub fn rewrite(expr: &Expr, schema: &dyn ColumnTypes) -> Option<Expr> {
     }
 }
 
+/// Most significant digits of a decimal number that a double always keeps.
+const DOUBLE_DIGITS: usize = 15;
+
+/// Converts the number in every `array_has(list, number)` to the item type of the
+/// list when DataFusion rejects a call with these types: `array_has(ids, 1)` compares
+/// `UInt64` items with an `Int64`.
+pub fn coerce_array_has_numbers(expr: Expr, schema: &DFSchema) -> DFResult<Expr> {
+    Ok(expr
+        .transform_up(|node| {
+            Ok(match array_has_in_item_type(&node, schema) {
+                Some(rewritten) => Transformed::yes(rewritten),
+                None => Transformed::no(node),
+            })
+        })?
+        .data)
+}
+
+fn array_has_in_item_type(expr: &Expr, schema: &DFSchema) -> Option<Expr> {
+    let Expr::ScalarFunction(ScalarFunction { func, args }) = expr else {
+        return None;
+    };
+    let [list, element] = args.as_slice() else {
+        return None;
+    };
+    if func.name() != "array_has" {
+        return None;
+    }
+    let number = extract_literal(element)?;
+    if number.is_null() || !number.data_type().is_numeric() {
+        return None;
+    }
+    let list_field = list.to_field(schema).ok()?.1;
+    let item_type = match list_field.data_type() {
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            item.data_type().clone()
+        }
+        _ => return None,
+    };
+    let element_field = element.to_field(schema).ok()?.1;
+    if fields_with_udf(&[list_field, element_field], func.as_ref()).is_ok() {
+        return None;
+    }
+    // DataFusion parsed the number, so a longer one may have been rounded to this
+    // double. Leave it to be rejected rather than look for another number.
+    if let ScalarValue::Float64(Some(double)) = number {
+        let digits = format!("{double:e}")
+            .chars()
+            .take_while(|c| *c != 'e')
+            .filter(char::is_ascii_digit)
+            .count();
+        if digits > DOUBLE_DIGITS {
+            return None;
+        }
+    }
+    let lowered = lower_to_type(list, Operator::Eq, element, item_type)?;
+    Some(match lowered.comparison {
+        Comparison::Literal(_, value) => Expr::ScalarFunction(ScalarFunction::new_udf(
+            func.clone(),
+            vec![list.clone(), lit(value)],
+        )),
+        // No item can equal the number: false, or NULL for a NULL list.
+        Comparison::Constant(_) => list.clone().is_null().and(lit(ScalarValue::Boolean(None))),
+    })
+}
+
 /// Most integers rounding to one value of an `IN` list that are listed
 /// individually: the spacing of doubles up to 2^57, or of Float32 up to 2^28.
 const MAX_LISTED_INTEGERS: i128 = 16;
@@ -827,9 +902,11 @@ mod tests {
     use crate::planner::Planner;
     use arrow_array::{
         ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Decimal256Array,
-        Float32Array, Int64Array, RecordBatch, UInt64Array, cast::AsArray, record_batch,
+        Float32Array, Int64Array, ListArray, RecordBatch, UInt64Array, cast::AsArray, record_batch,
     };
+    use arrow_buffer::OffsetBuffer;
     use arrow_cast::display::array_value_to_string;
+    use arrow_schema::Field;
     use datafusion::optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext};
     use datafusion::prelude::col;
     use datafusion_common::tree_node::TreeNodeRecursion;
@@ -1498,6 +1575,71 @@ mod tests {
         let result = result.evaluate(batch).unwrap();
         let result = result.into_array(batch.num_rows()).unwrap();
         (expr, result.as_boolean().clone())
+    }
+
+    /// The literal of `array_has` is found in items of a type that DataFusion does
+    /// not compare with it. The lists are `[1, NULL]`, `[2]`, `[]` and NULL.
+    #[rstest]
+    #[case::present("1", true)]
+    #[case::absent("7", false)]
+    #[case::negative("-1", false)]
+    fn array_has_number_of_another_type(
+        #[values(
+            DataType::UInt64,
+            DataType::Decimal128(10, 2),
+            DataType::Decimal128(38, 0),
+            DataType::Decimal256(40, 2)
+        )]
+        item_type: DataType,
+        #[case] number: &str,
+        #[case] is_present: bool,
+        #[values(false, true)] is_large: bool,
+    ) {
+        let batch = list_batch(&item_type, is_large);
+        for function in ["array_has", "array_contains", "list_has"] {
+            let sql = format!("{function}(l, {number})");
+            let expected = [Some(is_present), Some(false), Some(false), None];
+            let (_, result) = evaluate(&batch, &sql);
+            assert_eq!(result, BooleanArray::from(expected.to_vec()), "{sql}");
+
+            let (_, result) = evaluate(&batch, &format!("NOT {sql}"));
+            let negated = expected.map(|value| value.map(|value| !value));
+            assert_eq!(result, BooleanArray::from(negated.to_vec()), "NOT {sql}");
+        }
+    }
+
+    /// A number that the items cannot hold is in no list, and one that they can
+    /// hold is not rounded on the way.
+    #[rstest]
+    #[case::fraction("array_has(l, 1.0)", true)]
+    #[case::exponent("array_has(l, 1e0)", true)]
+    #[case::too_many_decimals("array_has(l, 1.001)", false)]
+    #[case::too_large("array_has(l, 1e30)", false)]
+    #[case::in_function("coalesce(array_has(l, 1), false)", true)]
+    #[case::in_comparison("array_has(l, 1.0) = true", true)]
+    fn array_has_number_in_decimals(#[case] sql: &str, #[case] expected: bool) {
+        let batch = list_batch(&DataType::Decimal128(10, 2), false);
+        let (_, result) = evaluate(&batch, sql);
+        assert_eq!(result.value(0), expected, "{sql}");
+        assert!(!result.value(1), "{sql}");
+    }
+
+    fn list_batch(item_type: &DataType, is_large: bool) -> RecordBatch {
+        let items = Int64Array::from(vec![Some(1), None, Some(2)]);
+        let items = arrow_cast::cast(&items, item_type).unwrap();
+        let lists = ListArray::new(
+            Arc::new(Field::new("item", item_type.clone(), true)),
+            OffsetBuffer::new(vec![0, 2, 3, 3, 3].into()),
+            items,
+            Some(vec![true, true, true, false].into()),
+        );
+        let lists: ArrayRef = if is_large {
+            let item = Arc::new(Field::new("item", item_type.clone(), true));
+            arrow_cast::cast(&lists, &DataType::LargeList(item)).unwrap()
+        } else {
+            Arc::new(lists)
+        };
+        RecordBatch::try_from_iter_with_nullable([("l", lists, true)]).unwrap()
     }
 
     fn integers(data_type: &DataType) -> ArrayRef {
