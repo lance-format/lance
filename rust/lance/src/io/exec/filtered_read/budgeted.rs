@@ -382,7 +382,8 @@ impl BudgetedRowBatchState {
         Ok(())
     }
 
-    /// Takes up to `rows` rows from the front of `pending_input`.
+    /// Takes up to `rows` rows from the front of `pending_input`, fewer when no
+    /// single batch can represent them (see [`concat_or_split`]).
     fn take_pending(&mut self, rows: usize) -> DataFusionResult<Option<RecordBatch>> {
         if self.pending_rows == 0 || rows == 0 {
             return Ok(None);
@@ -407,14 +408,17 @@ impl BudgetedRowBatchState {
                 parts.push(head);
             }
         }
-        if parts.is_empty() {
-            Ok(None)
-        } else if parts.len() == 1 {
-            Ok(parts.pop())
-        } else {
-            let schema = parts[0].schema();
-            Ok(Some(arrow::compute::concat_batches(&schema, &parts)?))
+        let Some(schema) = parts.first().map(|part| part.schema()) else {
+            return Ok(None);
+        };
+        let mut merged = VecDeque::with_capacity(1);
+        concat_or_split(&schema, &parts, &mut merged)?;
+        let batch = merged.pop_front();
+        for rest in merged.into_iter().rev() {
+            self.pending_rows += rest.num_rows();
+            self.pending_input.push_front(rest);
         }
+        Ok(batch)
     }
 
     fn compute_target_rows(

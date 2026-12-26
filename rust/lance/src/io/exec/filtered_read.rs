@@ -16,7 +16,7 @@ use physical_windows::PhysicalReadWindows;
 pub(crate) use row_stream::GatherProbe;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
@@ -29,7 +29,7 @@ use std::{
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt32Array};
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{ArrowError, Schema as ArrowSchema, SchemaRef};
 use datafusion::catalog::Session;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::stats::Precision;
@@ -569,9 +569,39 @@ fn consolidated_stream(
     builder.build()
 }
 
+/// Append the concatenation of `batches` to `output`, in order.
+///
+/// Usually that is one batch. Batches of several data files can hold more
+/// dictionary values than the key type addresses, or more bytes than 32-bit
+/// offsets do, and no single array can represent those. The batches are then
+/// halved until each part fits.
+fn concat_or_split(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    output: &mut VecDeque<RecordBatch>,
+) -> DataFusionResult<()> {
+    if let [batch] = batches {
+        output.push_back(batch.clone());
+        return Ok(());
+    }
+    match arrow::compute::concat_batches(schema, batches) {
+        Ok(batch) => {
+            output.push_back(batch);
+            Ok(())
+        }
+        Err(ArrowError::DictionaryKeyOverflowError | ArrowError::OffsetOverflowError(_)) => {
+            let (first, second) = batches.split_at(batches.len() / 2);
+            concat_or_split(schema, first, output)?;
+            concat_or_split(schema, second, output)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Merge consecutive batches while the merged batch stays within `target`
 /// rows; a batch already at or above the target passes through whole (never
-/// split). Order is preserved.
+/// split). Batches that one array cannot represent together stay apart. Order
+/// is preserved.
 pub fn coalesce_batches(
     input: SendableRecordBatchStream,
     target: usize,
@@ -582,12 +612,14 @@ pub fn coalesce_batches(
         target: usize,
         buffered: Vec<RecordBatch>,
         buffered_rows: usize,
+        /// Merged batches that have not been returned yet
+        merged: VecDeque<RecordBatch>,
         exhausted: bool,
     }
 
     impl Coalescer {
-        fn ready_to_emit(&self) -> bool {
-            self.buffered_rows >= self.target || (self.exhausted && !self.buffered.is_empty())
+        fn ready_to_merge(&self) -> bool {
+            !self.buffered.is_empty() && (self.exhausted || self.buffered_rows >= self.target)
         }
 
         fn buffer(&mut self, batch: RecordBatch) {
@@ -595,19 +627,10 @@ pub fn coalesce_batches(
             self.buffered.push(batch);
         }
 
-        fn emit(&mut self) -> DataFusionResult<RecordBatch> {
+        fn merge_buffered(&mut self) -> DataFusionResult<()> {
             self.buffered_rows = 0;
-            if self.buffered.len() > 1 {
-                let batch = arrow::compute::concat_batches(&self.schema, self.buffered.iter())?;
-                self.buffered.clear();
-                Ok(batch)
-            } else {
-                self.buffered.pop().ok_or_else(|| {
-                    DataFusionError::Internal(
-                        "coalesce_batches emitted with an empty buffer".to_string(),
-                    )
-                })
-            }
+            let buffered = std::mem::take(&mut self.buffered);
+            concat_or_split(&self.schema, &buffered, &mut self.merged)
         }
     }
 
@@ -618,12 +641,17 @@ pub fn coalesce_batches(
         target,
         buffered: Vec::new(),
         buffered_rows: 0,
+        merged: VecDeque::new(),
         exhausted: false,
     };
     futures::stream::try_unfold(coalescer, |mut this| async move {
         loop {
-            if this.ready_to_emit() {
-                return Ok(Some((this.emit()?, this)));
+            if let Some(batch) = this.merged.pop_front() {
+                return Ok(Some((batch, this)));
+            }
+            if this.ready_to_merge() {
+                this.merge_buffered()?;
+                continue;
             }
             if this.exhausted {
                 return Ok::<_, DataFusionError>(None);
@@ -633,12 +661,11 @@ pub fn coalesce_batches(
                     if !this.buffered.is_empty()
                         && this.buffered_rows + batch.num_rows() > this.target =>
                 {
-                    // Emit the partial buffer on its own so merging never
+                    // Merge the partial buffer on its own so merging never
                     // overshoots the target; a batch already at the target
-                    // then passes through whole on the next iteration
-                    let out = this.emit()?;
+                    // then passes through whole afterwards
+                    this.merge_buffered()?;
                     this.buffer(batch);
-                    return Ok(Some((out, this)));
                 }
                 Some(batch) if batch.num_rows() > 0 => this.buffer(batch),
                 Some(_) => {}
