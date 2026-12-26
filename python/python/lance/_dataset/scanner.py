@@ -1507,6 +1507,9 @@ class ScannerBuilder:
 
     def apply_defaults(self, default_opts: Dict[str, Any]) -> ScannerBuilder:
         for key, value in default_opts.items():
+            if key == "columns":
+                self.columns(value)
+                continue
             if key == "fragments":
                 self.with_fragments(value)
                 continue
@@ -1530,7 +1533,7 @@ class ScannerBuilder:
             if (
                 key == "filter"
                 and isinstance(value, dict)
-                and ("expr_filter" in value or "search_filter" in value)
+                and (not value or "expr_filter" in value or "search_filter" in value)
             ):
                 setter(value)
                 continue
@@ -1635,12 +1638,12 @@ class ScannerBuilder:
     def columns(
         self, cols: Optional[Union[List[str], Dict[str, str]]] = None
     ) -> ScannerBuilder:
-        if cols is None:
-            self._columns = None
-        elif isinstance(cols, dict):
-            self._columns_with_transform = list(cols.items())
-        elif isinstance(cols, list):
+        if cols is None or isinstance(cols, list):
             self._columns = cols
+            self._columns_with_transform = None
+        elif isinstance(cols, dict):
+            self._columns = None
+            self._columns_with_transform = list(cols.items())
         else:
             raise TypeError(
                 f"columns must be a list or dict[name, expression], got {type(cols)}"
@@ -1679,8 +1682,10 @@ class ScannerBuilder:
             )
         elif isinstance(filter, str):
             self._filter = filter
+            self._substrait_filter = None
         elif isinstance(filter, pa.compute.Expression):
             self._substrait_filter = _serialize_expression(filter, self.ds._ds.schema)
+            self._filter = None
         else:
             if index_name is not None and filter.get("index_name") is not None:
                 raise ValueError("index_name must be supplied only once")

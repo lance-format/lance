@@ -14145,6 +14145,87 @@ def test_default_scan_options(tmp_path: Path):
     assert dataset.schema.names == ["a", "b", "_rowaddr"]
 
 
+@pytest.mark.parametrize(
+    "columns", [None, ["id"], {"doubled": "id * 2"}], ids=["all", "list", "expressions"]
+)
+@pytest.mark.parametrize(
+    "filter",
+    [None, {}, {"expr_filter": "id >= 2"}, {"expr_filter": pc.field("id") >= 2}],
+    ids=["none", "empty", "sql", "arrow"],
+)
+def test_default_scan_options_mappings(tmp_path: Path, columns, filter):
+    dataset = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3]}), tmp_path, max_rows_per_file=2
+    )
+    options = {"columns": columns}
+    if filter is not None:
+        options["filter"] = filter
+    expected = dataset.scanner(**options).to_table()
+    ids = [2, 3] if filter else [0, 1, 2, 3]
+    assert expected.to_pydict() == (
+        {"doubled": [value * 2 for value in ids]}
+        if isinstance(columns, dict)
+        else {"id": ids}
+    )
+
+    scoped = lance.dataset(tmp_path, default_scan_options=options)
+    assert scoped.schema == expected.schema
+    assert scoped.to_table() == expected
+    assert scoped.to_table() == expected
+
+
+@pytest.mark.parametrize(
+    "default_columns", [["id"], {"doubled": "id * 2"}], ids=["list", "expressions"]
+)
+@pytest.mark.parametrize(
+    "columns",
+    [None, [], ["id"], {"tripled": "id * 3"}],
+    ids=["default", "empty", "list", "expressions"],
+)
+def test_default_scan_options_projection_override(
+    tmp_path: Path, default_columns, columns
+):
+    dataset = lance.write_dataset(
+        pa.table({"id": [0, 1, 2, 3]}), tmp_path, max_rows_per_file=2
+    )
+    scoped = lance.dataset(tmp_path, default_scan_options={"columns": default_columns})
+    effective_columns = default_columns if columns is None else columns
+    expected = dataset.to_table(columns=effective_columns)
+    assert scoped.to_table(columns=columns) == expected
+    assert scoped.to_table() == dataset.to_table(columns=default_columns)
+
+
+@pytest.mark.parametrize(
+    "default_filter",
+    [
+        "id >= 2",
+        pc.field("id") >= 2,
+        {"expr_filter": "id >= 2"},
+        {"expr_filter": pc.field("id") >= 2},
+    ],
+    ids=["sql", "arrow", "sql-mapping", "arrow-mapping"],
+)
+@pytest.mark.parametrize(
+    "filter",
+    [
+        "id < 2",
+        pc.field("id") < 2,
+        {"expr_filter": "id < 2"},
+        {"expr_filter": pc.field("id") < 2},
+    ],
+    ids=["sql", "arrow", "sql-mapping", "arrow-mapping"],
+)
+def test_default_scan_options_filter_override(tmp_path: Path, default_filter, filter):
+    lance.write_dataset(pa.table({"id": [0, 1, 2, 3]}), tmp_path, max_rows_per_file=2)
+    scoped = lance.dataset(tmp_path, default_scan_options={"filter": default_filter})
+    scanner = scoped.scanner(filter=filter)
+    assert scanner.to_table().to_pydict() == {"id": [0, 1]}
+    assert scanner.count_rows() == 2
+    if isinstance(filter, (str, pc.Expression)):
+        assert scoped.count_rows(filter=filter) == 2
+    assert scoped.to_table().to_pydict() == {"id": [2, 3]}
+
+
 @pytest.mark.parametrize("selection_form", ["list", "iterator", "mapping"])
 def test_default_scan_options_fragments(tmp_path: Path, selection_form: str):
     data = pa.table({"id": [0, 1, 2, 3]})
