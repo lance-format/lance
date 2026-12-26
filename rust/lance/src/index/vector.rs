@@ -1267,7 +1267,16 @@ async fn prepare_vector_segment_build(
             } else {
                 num_rows
             };
-            recommended_num_partitions(num_vectors, target_partition_size)
+            let partitions = recommended_num_partitions(num_vectors, target_partition_size);
+            let uncapped = num_vectors / target_partition_size;
+            if uncapped > partitions {
+                log::warn!(
+                    "Capping IVF partition count from {uncapped} to {partitions} for \
+                     {num_vectors} vectors with target_partition_size={target_partition_size}. \
+                     Partitions may be larger than requested."
+                );
+            }
+            partitions
         }
     };
     let mut ivf_params = ivf_params0.clone();

@@ -2642,10 +2642,40 @@ def test_create_ivf_pq_with_target_partition_size(dataset, tmp_path):
     assert ann_ds.stats.index_stats("vector_idx")["indices"][0]["num_partitions"] == 2
 
 
-def test_target_partition_size_to_num_partitions_clamps():
+def test_target_partition_size_to_num_partitions_clamps(caplog):
+    caplog.set_level(logging.WARNING, logger="pylance")
     assert _target_partition_size_to_num_partitions(1000, 1000) == 1
     assert _target_partition_size_to_num_partitions(1000, 500) == 2
-    assert _target_partition_size_to_num_partitions(8192 * 5000, 8192) == 4096
+    assert _target_partition_size_to_num_partitions(8192 * 4097 - 1, None) == 4096
+    assert not caplog.records
+
+    assert _target_partition_size_to_num_partitions(1000 * 4097, 1000) == 4096
+    assert len(caplog.records) == 1
+    assert "4097" in caplog.text and "4096" in caplog.text
+    assert "target_partition_size=1000" in caplog.text
+
+
+@pytest.mark.parametrize("target", [0, -1])
+@pytest.mark.parametrize("accelerator", ["cuda", "cuvs"])
+def test_accelerator_rejects_invalid_target_partition_size(
+    tmp_path, monkeypatch, target, accelerator
+):
+    ds = lance.write_dataset(
+        vec_to_table(np.ones((4, 8), dtype=np.float32)), tmp_path, max_rows_per_file=2
+    )
+    trainer = Mock(side_effect=AssertionError("training should not start"))
+    monkeypatch.setattr("lance.vector.one_pass_train_ivf_pq_on_accelerator", trainer)
+    with pytest.raises(
+        ValueError, match="target_partition_size must be greater than zero"
+    ):
+        ds.create_index(
+            "vector",
+            "IVF_PQ",
+            num_sub_vectors=2,
+            accelerator=accelerator,
+            target_partition_size=target,
+        )
+    trainer.assert_not_called()
 
 
 def test_index_size_stats(tmp_path: Path):

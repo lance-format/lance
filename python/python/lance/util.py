@@ -24,6 +24,7 @@ from .dependencies import _PANDAS_AVAILABLE, _check_for_numpy, _check_for_pandas
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .lance import _Hnsw, _KMeans, _parse_field_path
+from .log import LOGGER
 
 if TYPE_CHECKING:
     from pandas.api.typing import NaTType
@@ -422,4 +423,14 @@ def _target_partition_size_to_num_partitions(
     if target_partition_size is None:
         target_partition_size = 8192
     num_partitions = num_rows // target_partition_size
-    return min(max(1, num_partitions), 4096)
+    max_partitions = 4096
+    if num_partitions > max_partitions:
+        LOGGER.warning(
+            "Capping IVF partition count from %d to %d for %d vectors with "
+            "target_partition_size=%d. Partitions may be larger than requested.",
+            num_partitions,
+            max_partitions,
+            num_rows,
+            target_partition_size,
+        )
+    return min(max(1, num_partitions), max_partitions)
