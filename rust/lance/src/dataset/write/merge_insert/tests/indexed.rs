@@ -4377,3 +4377,73 @@ async fn test_indexed_merge_reduces_remote_io_and_probe_overhead() {
         }
     }
 }
+
+/// `FirstSeen` keeps the first source row of a key even when the update
+/// condition rejects it, so a later duplicate must not update the row in its
+/// place. An index on the key must not change that.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_first_seen_ignores_duplicates_of_a_rejected_row(
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] partial: bool,
+) {
+    let initial = record_batch!(
+        ("id", Int32, [1, 2, 3]),
+        ("value", Int32, [10, 20, 30]),
+        ("note", Utf8, ["a", "b", "c"])
+    )
+    .unwrap();
+    let schema = initial.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(initial)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    if indexed {
+        ds.create_index(
+            &["id"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    // The first row of id 1 fails the condition, the first row of id 2 passes.
+    let mut source = record_batch!(
+        ("id", Int32, [1, 2, 1, 2]),
+        ("value", Int32, [5, 21, 11, 22]),
+        ("note", Utf8, ["a", "b", "a", "b"])
+    )
+    .unwrap();
+    if partial {
+        source = source.project(&[0, 1]).unwrap();
+    }
+    let source_schema = source.schema();
+    let (ds, stats) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateIf(
+            "source.value > target.value".to_string(),
+        ))
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(source)],
+            source_schema,
+        )))
+        .await
+        .unwrap();
+
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_skipped_duplicates, 2);
+    let batch = ds.scan().try_into_batch().await.unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    assert_eq!(values, [10, 21, 30]);
+}

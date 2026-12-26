@@ -154,6 +154,9 @@ pub(super) struct Merger {
     enable_stable_row_ids: bool,
     /// Set to track processed row IDs to detect duplicates
     processed_row_ids: Arc<Mutex<RoaringTreemap>>,
+    /// Target rows whose first source row was already seen, before the update
+    /// condition is applied. Only used by FirstSeen mode with a condition.
+    seen_row_ids: Arc<Mutex<RoaringTreemap>>,
     /// Set to track non-null keys of rows inserted by FirstSeen mode
     processed_insert_keys: Arc<Mutex<InsertedKeyTracker>>,
     /// Inserted keys for declared primary-key conflict detection; absent otherwise.
@@ -291,6 +294,7 @@ impl Merger {
             output_schema,
             enable_stable_row_ids,
             processed_row_ids: Arc::new(Mutex::new(RoaringTreemap::new())),
+            seen_row_ids: Arc::new(Mutex::new(RoaringTreemap::new())),
             processed_insert_keys: Arc::new(Mutex::new(InsertedKeyTracker::default())),
             inserted_rows_filter: Arc::new(Mutex::new(inserted_rows_filter)),
             target_struct_checks: target_struct_checks.into(),
@@ -451,6 +455,26 @@ impl Merger {
             }
             WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {
                 let mut matched = arrow::compute::filter_record_batch(&batch, &in_both)?;
+
+                // `FirstSeen` keeps the first source row of each key whether or
+                // not it passes the condition, so drop the later ones before the
+                // condition could let one of them through. `Fail` only rejects
+                // duplicates that would both update the row, so it checks after.
+                if match_filter.is_some()
+                    && self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen
+                {
+                    let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
+                    let mut seen_row_ids = self.seen_row_ids.lock().unwrap();
+                    let is_first = BooleanArray::from_iter(
+                        row_ids
+                            .values()
+                            .iter()
+                            .map(|&row_id| Some(seen_row_ids.insert(row_id))),
+                    );
+                    drop(seen_row_ids);
+                    merge_statistics.num_skipped_duplicates += is_first.false_count() as u64;
+                    matched = arrow::compute::filter_record_batch(&matched, &is_first)?;
+                }
 
                 if let Some(match_filter) = match_filter {
                     let unzipped = unzip_batch(&matched, &match_filter.schema)?;
