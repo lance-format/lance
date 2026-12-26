@@ -41,9 +41,7 @@ use roaring::RoaringBitmap;
 use snafu::Snafu;
 
 use lance_arrow::RecordBatchExt;
-use lance_core::datatypes::{
-    NullabilityComparison, Schema, Schema as LanceSchema, SchemaCompareOptions,
-};
+use lance_core::datatypes::{NullabilityComparison, Schema, SchemaCompareOptions};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR};
 use lance_file::version::ConcreteFileVersion;
@@ -571,16 +569,18 @@ impl OverlayWriter {
                 .cloned()
                 .collect::<Vec<_>>(),
         );
-        let expected = ArrowSchema::new(
-            positions
+        // The relaxed projection fields would make a declared primary key nullable.
+        let expected = Schema {
+            fields: positions
                 .iter()
-                .map(|&position| self.arrow_fields[position].clone())
-                .collect::<Vec<_>>(),
-        );
-        LanceSchema::try_from(&staged)
+                .map(|&position| self.schema.fields[position].clone())
+                .collect(),
+            ..Default::default()
+        };
+        Schema::try_from_arrow_without_primary_key_validation(&staged)
             .and_then(|staged| {
                 staged.check_compatible(
-                    &LanceSchema::try_from(&expected)?,
+                    &expected,
                     &SchemaCompareOptions {
                         compare_nullability: NullabilityComparison::Ignore,
                         ignore_field_order: true,
