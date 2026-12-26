@@ -35,6 +35,7 @@ import pyarrow as pa
 import pytest
 from lance.namespace import LanceNamespace
 from lance_namespace import (
+    AlterTableAlterColumnsRequest,
     AlterTransactionRequest,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
@@ -101,7 +102,7 @@ from lance_namespace.errors import (
     TableNotFoundError,
     ThrottlingError,
 )
-from lance_namespace_urllib3_client import VersionRange
+from lance_namespace_urllib3_client import AlterColumnsEntry, VersionRange
 
 
 class CustomNamespace(LanceNamespace):
@@ -729,6 +730,35 @@ class _RaisingNamespace(LanceNamespace):
 
     def describe_table(self, request: DescribeTableRequest) -> DescribeTableResponse:
         raise self._exc
+
+
+def test_alter_columns_data_type(tmp_path):
+    """The type of a column is a JSON Arrow type object, as in a table schema."""
+    client = connect("dir", {"root": str(tmp_path)})
+    data = pa.table(
+        {
+            "id": pa.array([1, 2], pa.int32()),
+            "vector": pa.array([[1.0, 2.0], [3.0, 4.0]], pa.list_(pa.float32())),
+        }
+    )
+    client.create_table(CreateTableRequest(id=["t"]), table_to_ipc_bytes(data))
+
+    item = {"name": "item", "nullable": True, "type": {"type": "float32"}}
+    vector_type = {"type": "fixed_size_list", "length": 2, "fields": [item]}
+    client.alter_table_alter_columns(
+        AlterTableAlterColumnsRequest(
+            id=["t"],
+            alterations=[
+                AlterColumnsEntry(path="id", data_type={"type": "int64"}),
+                AlterColumnsEntry(path="vector", data_type=vector_type),
+            ],
+        )
+    )
+
+    actual = lance.dataset(namespace_client=client, table_id=["t"]).to_table()
+    assert actual.schema.field("id").type == pa.int64()
+    assert actual.schema.field("vector").type == pa.list_(pa.float32(), 2)
+    assert actual.to_pylist() == data.to_pylist()
 
 
 class TestPythonNamespaceErrorMapping:
