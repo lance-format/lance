@@ -817,32 +817,91 @@ impl FlatIndex {
         Self::remap_batch(batch, &resolved)
     }
 
+    fn collect_remapped<I: Copy>(
+        old_ids: &[u64],
+        mapping: &RowAddrRemap,
+        cast: impl Fn(usize) -> I,
+    ) -> (Option<Vec<I>>, Vec<u64>) {
+        let mut new_ids = Vec::new();
+        let mut take_indices: Option<Vec<I>> = None;
+        for (idx, &old_id) in old_ids.iter().enumerate() {
+            match mapping.get(old_id).unwrap_or(Some(old_id)) {
+                Some(new_id) => {
+                    if let Some(indices) = &mut take_indices {
+                        indices.push(cast(idx));
+                    }
+                    new_ids.push(new_id);
+                }
+                None => {
+                    if take_indices.is_none() {
+                        let mut indices = Vec::with_capacity(idx);
+                        indices.extend((0..idx).map(&cast));
+                        take_indices = Some(indices);
+                    }
+                }
+            }
+        }
+        (take_indices, new_ids)
+    }
+
+    fn empty_batch_with_schema(
+        schema: arrow_schema::SchemaRef,
+        values_type: &DataType,
+    ) -> Result<RecordBatch> {
+        let new_vals = arrow_array::new_empty_array(values_type);
+        let new_ids = Arc::new(UInt64Array::from(Vec::<u64>::new()));
+        Ok(RecordBatch::try_new(schema, vec![new_vals, new_ids])?)
+    }
+
+    /// Remap row addresses in `batch` according to `mapping`, dropping deleted rows.
+    ///
+    /// When all rows are retained, the values column is reused zero-copy
+    /// (preserving the input column's backing buffers).
     pub fn remap_batch(batch: RecordBatch, mapping: &RowAddrRemap) -> Result<RecordBatch> {
+        let vals_col = batch.column(VALUES_COL_IDX);
         let row_ids = batch.column(IDS_COL_IDX).as_primitive::<UInt64Type>();
-        let val_idx_and_new_id = row_ids
-            .values()
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, old_id)| {
-                mapping
-                    .get(*old_id)
-                    .unwrap_or(Some(*old_id))
-                    .map(|new_id| (idx, new_id))
-            })
-            .collect::<Vec<_>>();
-        let new_ids = Arc::new(UInt64Array::from_iter_values(
-            val_idx_and_new_id.iter().copied().map(|(_, new_id)| new_id),
-        ));
-        let new_val_indices = UInt64Array::from_iter_values(
-            val_idx_and_new_id
-                .into_iter()
-                .map(|(val_idx, _)| val_idx as u64),
-        );
-        let new_vals =
-            arrow_select::take::take(batch.column(VALUES_COL_IDX), &new_val_indices, None)?;
+        let old_ids = row_ids.values();
+        let num_rows = old_ids.len();
+
+        if num_rows == 0 {
+            return Self::empty_batch_with_schema(batch.schema(), vals_col.data_type());
+        }
+
+        let (new_vals, new_ids) = if u32::try_from(num_rows).is_ok() {
+            let (take_indices, new_ids) =
+                Self::collect_remapped(old_ids, mapping, |idx| idx as u32);
+            if new_ids.is_empty() {
+                return Self::empty_batch_with_schema(batch.schema(), vals_col.data_type());
+            }
+            let new_vals = match take_indices {
+                None => vals_col.clone(),
+                Some(indices) => {
+                    let new_val_indices = UInt32Array::from(indices);
+                    arrow_select::take::take(vals_col, &new_val_indices, None)?
+                }
+            };
+            (new_vals, new_ids)
+        } else {
+            let (take_indices, new_ids) =
+                Self::collect_remapped(old_ids, mapping, |idx| idx as u64);
+            if new_ids.is_empty() {
+                return Self::empty_batch_with_schema(batch.schema(), vals_col.data_type());
+            }
+            let new_vals = match take_indices {
+                None => vals_col.clone(),
+                Some(indices) => {
+                    let new_val_indices = UInt64Array::from(indices);
+                    arrow_select::take::take(vals_col, &new_val_indices, None)?
+                }
+            };
+            (new_vals, new_ids)
+        };
+
+        let new_ids_col: ArrayRef = Arc::new(UInt64Array::from(new_ids));
+
         Ok(RecordBatch::try_new(
             batch.schema(),
-            vec![new_vals, new_ids],
+            vec![new_vals, new_ids_col],
         )?)
     }
 
@@ -1778,5 +1837,156 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 3, 5, 9]
         );
+    }
+
+    fn remap_batch_baseline(batch: &RecordBatch, mapping: &RowAddrRemap) -> RecordBatch {
+        let row_ids = batch.column(IDS_COL_IDX).as_primitive::<UInt64Type>();
+        let val_idx_and_new_id = row_ids
+            .values()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, old_id)| {
+                mapping
+                    .get(*old_id)
+                    .unwrap_or(Some(*old_id))
+                    .map(|new_id| (idx, new_id))
+            })
+            .collect::<Vec<_>>();
+        let new_ids = Arc::new(UInt64Array::from_iter_values(
+            val_idx_and_new_id.iter().copied().map(|(_, new_id)| new_id),
+        ));
+        let new_val_indices = UInt64Array::from_iter_values(
+            val_idx_and_new_id
+                .into_iter()
+                .map(|(val_idx, _)| val_idx as u64),
+        );
+        let new_vals =
+            arrow_select::take::take(batch.column(VALUES_COL_IDX), &new_val_indices, None).unwrap();
+        RecordBatch::try_new(batch.schema(), vec![new_vals, new_ids]).unwrap()
+    }
+
+    fn assert_remap_parity(batch: RecordBatch, mapping: &RowAddrRemap) -> RecordBatch {
+        let expected = remap_batch_baseline(&batch, mapping);
+        let actual = FlatIndex::remap_batch(batch, mapping).unwrap();
+        assert_eq!(actual.schema(), expected.schema());
+        assert_eq!(actual, expected);
+        actual
+    }
+
+    #[test]
+    fn test_remap_batch_edge_cases_and_parity() {
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{Field, Schema};
+
+        let i64_schema = Arc::new(Schema::new(vec![
+            Field::new(BTREE_VALUES_COLUMN, DataType::Int64, true),
+            Field::new(BTREE_IDS_COLUMN, DataType::UInt64, false),
+        ]));
+        let utf8_schema = Arc::new(Schema::new(vec![
+            Field::new(BTREE_VALUES_COLUMN, DataType::Utf8, true),
+            Field::new(BTREE_IDS_COLUMN, DataType::UInt64, false),
+        ]));
+
+        // Empty batch
+        let empty_i64 = RecordBatch::try_new(
+            i64_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(Vec::<Option<i64>>::new())),
+                Arc::new(UInt64Array::from(Vec::<u64>::new())),
+            ],
+        )
+        .unwrap();
+        let out = assert_remap_parity(empty_i64, &RowAddrRemap::empty());
+        assert_eq!(out.num_rows(), 0);
+
+        let i64_batch = RecordBatch::try_new(
+            i64_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(10),
+                    Some(20),
+                    None,
+                    Some(40),
+                ])),
+                Arc::new(UInt64Array::from(vec![100, 101, 102, 103, 104])),
+            ],
+        )
+        .unwrap();
+        let utf8_batch = RecordBatch::try_new(
+            utf8_schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("alpha"),
+                    None,
+                    Some("gamma"),
+                    None,
+                    Some("epsilon"),
+                ])),
+                Arc::new(UInt64Array::from(vec![100, 101, 102, 103, 104])),
+            ],
+        )
+        .unwrap();
+
+        let mappings = [
+            // No deletions, unchanged IDs
+            RowAddrRemap::empty(),
+            // No deletions, all IDs remapped
+            RowAddrRemap::direct(
+                [
+                    (100, Some(200)),
+                    (101, Some(201)),
+                    (102, Some(202)),
+                    (103, Some(203)),
+                    (104, Some(204)),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            // Delete beginning
+            RowAddrRemap::direct([(100, None), (102, Some(302))].into_iter().collect()),
+            // Delete middle
+            RowAddrRemap::direct([(102, None)].into_iter().collect()),
+            // Delete end
+            RowAddrRemap::direct([(104, None), (100, Some(300))].into_iter().collect()),
+            // All deleted
+            RowAddrRemap::direct((100u64..=104).map(|id| (id, None)).collect()),
+        ];
+
+        for (i, mapping) in mappings.iter().enumerate() {
+            let i64_out = assert_remap_parity(i64_batch.clone(), mapping);
+            let utf8_out = assert_remap_parity(utf8_batch.clone(), mapping);
+            if i == 0 || i == 1 {
+                // Zero-copy values reuse when no rows are deleted
+                assert!(Arc::ptr_eq(
+                    i64_out.column(VALUES_COL_IDX),
+                    i64_batch.column(VALUES_COL_IDX)
+                ));
+                assert!(Arc::ptr_eq(
+                    utf8_out.column(VALUES_COL_IDX),
+                    utf8_batch.column(VALUES_COL_IDX)
+                ));
+                assert!(!Arc::ptr_eq(
+                    i64_out.column(IDS_COL_IDX),
+                    i64_batch.column(IDS_COL_IDX)
+                ));
+            }
+        }
+
+        // Verify nullable row_ids with nulls matches baseline (non-null output ids)
+        let nullable_ids_schema = Arc::new(Schema::new(vec![
+            Field::new(BTREE_VALUES_COLUMN, DataType::Int64, true),
+            Field::new(BTREE_IDS_COLUMN, DataType::UInt64, true),
+        ]));
+        let nullable_ids_batch = RecordBatch::try_new(
+            nullable_ids_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+                Arc::new(UInt64Array::from(vec![Some(10), None])),
+            ],
+        )
+        .unwrap();
+        let out = assert_remap_parity(nullable_ids_batch, &RowAddrRemap::empty());
+        assert_eq!(out.column(IDS_COL_IDX).null_count(), 0);
     }
 }
