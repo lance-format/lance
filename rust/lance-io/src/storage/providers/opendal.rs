@@ -99,7 +99,7 @@ impl HttpTransport for IdentityEncodingTransport {
         let response = self.inner.fetch(req).await?;
         if validate_resp && response.status().is_success() {
             if let Some(etag) = if_match.as_ref()
-                && response.headers().get(ETAG) != Some(etag)
+                && response.headers().get(ETAG).map(unquoted_etag) != Some(unquoted_etag(etag))
             {
                 return Err(snapshot_error(
                     "snapshot response did not match its requested ETag",
@@ -139,6 +139,15 @@ impl HttpTransport for IdentityEncodingTransport {
             HttpBody::new(futures::stream::empty::<opendal::Result<Buffer>>(), Some(0)),
         ))
     }
+}
+
+/// OpenDAL's GCS reader strips the quotes some emulators put around ETags before
+/// sending them back in `If-Match`, so compare the two without quotes.
+fn unquoted_etag(etag: &HeaderValue) -> &[u8] {
+    let etag = etag.as_bytes();
+    etag.strip_prefix(b"\"")
+        .and_then(|etag| etag.strip_suffix(b"\""))
+        .unwrap_or(etag)
 }
 
 fn snapshot_error(message: &str) -> Error {
@@ -284,7 +293,8 @@ mod tests {
     #[cfg(feature = "aws")]
     use opendal::services::S3;
     use opendal::{
-        Buffer, Capability, Error, ErrorKind, Metadata, MetadataBuilder, OperationContext, Result,
+        Buffer, Capability, Error, ErrorKind, Hints, Metadata, MetadataBuilder, OperationContext,
+        Result,
     };
     use rstest::rstest;
     #[cfg(feature = "aws")]
@@ -405,12 +415,14 @@ mod tests {
         }
 
         fn capability(&self) -> Capability {
-            Capability {
-                stat: true,
-                write: true,
-                write_can_multi: true,
-                ..Default::default()
-            }
+            Capability::new()
+                .with_stat(true)
+                .with_write(true)
+                .with_write_can_multi(true)
+        }
+
+        fn hints(&self) -> Hints {
+            Hints::new()
         }
 
         async fn create_dir(

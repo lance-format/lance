@@ -3367,6 +3367,7 @@ impl Storage {
     }
 
     /// Recursively list files under `prefix`, or the entire store for `None`.
+    /// Directories and folder markers are not returned, on any backend.
     ///
     /// Retries transient failures before the first file. After that, retries
     /// require offsets that preserve listing order. Unordered stores and OpenDAL
