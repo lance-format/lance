@@ -12,7 +12,9 @@ use arrow_array::{
     StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use datafusion::prelude::SessionContext;
+use datafusion::functions_aggregate::expr_fn::{array_agg, sum};
+use datafusion::logical_expr::ExprFunctionExt;
+use datafusion::prelude::{SessionContext, col, ident, lit};
 use datafusion_substrait::logical_plan::producer::to_substrait_plan;
 use datafusion_substrait::substrait::proto::{
     AggregateFunction, AggregateRel, Expression, FunctionArgument, Plan, PlanRel, Rel, RelRoot,
@@ -2280,4 +2282,128 @@ async fn test_scanner_count_rows_with_vector_search_and_filter() {
 
     // Only ~1/3 of the top 50 results should be in category_a
     assert!(count > 0 && count <= 50);
+}
+
+/// `UserId` and `userid` differ only in case. SQL reads the last two names as another
+/// column.
+async fn mixed_case_dataset() -> Dataset {
+    let batch = record_batch!(
+        ("UserId", Int64, [1, 1, 2]),
+        ("userid", Int64, [7, 8, 9]),
+        ("Amount", Int64, [10, 10, 30]),
+        ("lower", Int64, [1, 2, 3]),
+        ("\"UserId\"", Int64, [100, 100, 100]),
+        (" lower", Int64, [200, 200, 200])
+    )
+    .unwrap();
+    let schema = batch.schema();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[rstest]
+#[case::exact("UserId", 4)]
+#[case::exact_lowercase("userid", 24)]
+#[case::only_mixed_case("Amount", 50)]
+// These names are read as SQL identifiers.
+#[case::quoted("\"UserId\"", 4)]
+#[case::quotes_in_name("\"\"\"UserId\"\"\"", 300)]
+#[case::other_case("LOWER", 6)]
+#[case::space(" lower", 6)]
+#[case::quoted_space("\" lower\"", 600)]
+#[tokio::test]
+async fn aggregate_builder_column_names(#[case] column: &str, #[case] expected: i64) {
+    let mut scan = mixed_case_dataset().await.scan();
+    scan.aggregate(AggregateExpr::builder().sum(column).build())
+        .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        batch.column(0).as_primitive::<Int64Type>().values(),
+        &[expected]
+    );
+}
+
+/// The names in a DataFusion expression are final, also if another case exists.
+#[tokio::test]
+async fn aggregate_expressions_keep_their_column_names() {
+    let dataset = mixed_case_dataset().await;
+    for (group_by, aggregate) in [
+        (vec![], sum(col("\"USERID\""))),
+        (vec![], sum(ident("LOWER"))),
+        (vec![ident("USERID")], sum(col("lower"))),
+        (
+            vec![],
+            sum(col("lower"))
+                .filter(ident("USERID").gt(lit(0)))
+                .build()
+                .unwrap(),
+        ),
+        (
+            vec![],
+            array_agg(col("lower"))
+                .order_by(vec![ident("USERID").sort(true, true)])
+                .build()
+                .unwrap(),
+        ),
+    ] {
+        let mut scan = dataset.scan();
+        let result = match scan.aggregate(AggregateExpr::datafusion(group_by, vec![aggregate])) {
+            Ok(scan) => scan.try_into_batch().await,
+            Err(error) => Err(error),
+        };
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("USERID") || error.contains("LOWER"),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn aggregate_builder_methods_keep_column_case() {
+    let mut scan = mixed_case_dataset().await.scan();
+    scan.aggregate(
+        AggregateExpr::builder()
+            .group_by("UserId")
+            .group_by_columns(["Amount"])
+            .count("Amount")
+            .sum("Amount")
+            .avg("Amount")
+            .min("Amount")
+            .max("Amount")
+            .count_distinct("Amount")
+            .count_distinct_columns("UserId", "Amount", [])
+            .sum_distinct("Amount")
+            .avg_distinct("Amount")
+            .min_distinct("Amount")
+            .max_distinct("Amount")
+            .build(),
+    )
+    .unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut rows = (0..batch.num_rows())
+        .map(|row| {
+            batch
+                .columns()
+                .iter()
+                .map(|column| {
+                    let column = arrow_cast::cast(column, &DataType::Int64).unwrap();
+                    column.as_primitive::<Int64Type>().value(row)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            [1, 10, 2, 20, 10, 10, 10, 1, 1, 10, 10, 10, 10],
+            [2, 30, 1, 30, 30, 30, 30, 1, 1, 30, 30, 30, 30],
+        ]
+    );
 }
