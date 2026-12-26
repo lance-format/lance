@@ -41,7 +41,9 @@ use lance_arrow::{RecordBatchExt, SchemaExt, interleave_batches};
 use lance_core::utils::address::RowAddress;
 use lance_core::{
     Error, ROW_ADDR, ROW_ID, Result,
-    datatypes::{Field as LanceField, OnMissing, OnTypeMismatch, format_field_path_minimal},
+    datatypes::{
+        BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, format_field_path_minimal,
+    },
 };
 use lance_datafusion::{
     chunker::chunk_stream,
@@ -653,13 +655,21 @@ impl MergeInsertJob {
                         .into_iter()
                         .map(|name| format_field_path_minimal(&[name]))
                         .collect::<Vec<_>>();
+                    // The updater reads whole top-level columns, so a struct that is
+                    // only partly supplied brings its other children along. They
+                    // are dropped again below, so read blobs among them as
+                    // descriptors: a Blob v2 field cannot be read as the value a
+                    // writer takes, and no payload is needed.
+                    let blob_handling =
+                        (!write_schema.fields_pre_order().any(|field| field.is_blob()))
+                            .then_some(BlobHandling::BlobsDescriptions);
                     let existing_files_len = metadata.files.len();
                     let mut updater = fragment
                         .updater_with_version(
                             Some(&read_columns),
                             Some((write_schema, dataset.schema().clone())),
                             None,
-                            None,
+                            blob_handling,
                             write_version,
                         )
                         .await?;
