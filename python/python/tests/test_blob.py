@@ -1626,7 +1626,10 @@ def test_scan_blob(tmp_path, dataset_with_blobs):
 
 def test_blob_extension_write_inline(tmp_path):
     batch = pa.record_batch([pa.array([1, 2])], names=["feature"])
-    table = pa.table({"blob": lance.blob_array([b"foo", batch.serialize()])})
+    payload = bytes(range(256)) * 20
+    view = memoryview(payload)[1:-1]
+    table = pa.table({"blob": lance.blob_array([b"foo", batch.serialize(), view])})
+    view.release()
     ds = lance.write_dataset(
         table,
         tmp_path / "test_ds_v2",
@@ -1637,11 +1640,13 @@ def test_blob_extension_write_inline(tmp_path):
     desc = ds.to_table(columns=["blob"]).column("blob").chunk(0)
     assert pa.types.is_struct(desc.type)
 
-    blobs = ds.take_blobs("blob", indices=[0, 1])
+    blobs = ds.take_blobs("blob", indices=[0, 1, 2])
     with blobs[0] as f:
         assert f.read() == b"foo"
     with blobs[1] as f:
         assert pa.ipc.read_record_batch(f, batch.schema) == batch
+    with blobs[2] as f:
+        assert f.read() == payload[1:-1]
 
 
 def test_complete_blob_schema_survives_create(tmp_path):
