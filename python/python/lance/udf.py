@@ -402,10 +402,9 @@ def normalize_transform(
         # the field ``x``. A scan returns a column ``s.x``, so sample all of ``s``.
         selected = [] if read_columns is None else list(read_columns)
         paths: Dict[str, List[List[str]]] = {}
-        names = data_source.schema.names
         for col in selected:
             if col not in ("_rowid", "_rowaddr"):
-                name, *path = [col] if col in names else _parse_field_path(col)
+                name, *path = _parse_field_path(col)
                 paths.setdefault(name, []).append(path)
         batch = sample_columns(
             None if read_columns is None else list(paths),
@@ -437,10 +436,27 @@ def normalize_transform(
         # A transform gets the bytes of legacy blobs, but the descriptions of
         # Blob v2 columns. One scan can read only one of these for all columns.
         source = {field.name: field for field in data_source.schema}
+        lower_names = {name.lower() for name in source}
+
+        def column_expr(name: str) -> str:
+            # Literal column names bypass SQL quoting (avoiding backtick-named
+            # sibling collisions) except "*", which SQL treats as a wildcard.
+            if name in source and name != "*":
+                return name
+            expr = _quoted(name)
+            while expr.lower() in lower_names:
+                expr = f"({expr})"
+            return expr
+
         kinds = {name: _blob_kinds(field) for name, field in source.items()}
         found = set().union(*kinds.values())
+        projected = (
+            None
+            if read_columns is None
+            else {name: column_expr(name) for name in read_columns}
+        )
         batch = sample(
-            read_columns,
+            projected,
             **row_ids,
             blob_handling="all_binary" if found == {"legacy"} else None,
         )
@@ -451,7 +467,9 @@ def normalize_transform(
         arrays = {}
         legacy = [name for name in names if "v2" not in kinds[name]]
         if legacy:
-            blobs = sample([_quoted(n) for n in legacy], blob_handling="all_binary")
+            blobs = sample(
+                {n: column_expr(n) for n in legacy}, blob_handling="all_binary"
+            )
             arrays.update(zip(legacy, blobs.columns))
         mixed = [name for name in names if "v2" in kinds[name]]
         if mixed:
@@ -463,7 +481,11 @@ def normalize_transform(
                 return dataset.read_blobs(path, addresses=address)[0][1]
 
             def read_list(path: str) -> pa.Array:
-                return sample([path], blob_handling="all_binary").column(0)
+                expr = path
+                while expr.lower() in lower_names:
+                    expr = f"({expr})"
+                columns = [path] if expr == path else {path: expr}
+                return sample(columns, blob_handling="all_binary").column(0)
 
             for name in mixed:
                 # Reading a list can also open the files of a Blob v2 in its
