@@ -14,6 +14,7 @@ use lance::dataset::mem_wal::memtable::batch_store::BatchStore;
 use lance::dataset::mem_wal::scanner::{
     InMemoryMemTableRef, LsmDataSourceCollector, LsmFtsSearchPlanner,
 };
+use lance::dataset::scanner::{MetadataRequest, TrackTotalHits};
 use lance::dataset::{WriteParams, optimize::compact_files};
 use lance::index::DatasetIndexExt;
 use lance::{Dataset, Error, Result};
@@ -91,6 +92,25 @@ async fn search(ds: &Dataset, term: &str) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+async fn exact_hits(ds: &Dataset, filter: Option<&str>) -> u64 {
+    let mut scan = ds.scan();
+    scan.full_text_search(FullTextSearchQuery::new("shared".into()))
+        .unwrap();
+    if let Some(filter) = filter {
+        scan.filter(filter).unwrap().prefilter(true);
+    }
+    let metadata = scan
+        .try_into_stream_with_metadata(
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+        )
+        .await
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    metadata.total_hits.unwrap().value
+}
+
 #[rstest]
 #[case(false)]
 #[case(true)]
@@ -116,6 +136,7 @@ async fn snapshot_lifecycle(#[case] stable: bool) {
     let indexed = ds.version_id();
     ds = Dataset::open(uri).await.unwrap();
     assert_eq!(search(&ds, "first").await.unwrap(), ["a"]);
+    assert_eq!(exact_hits(&ds, None).await, 2);
     let old = ds.snapshot_identity().unwrap();
     ds.append(batch(vec!["c"]), None).await.unwrap();
     let err = ds
@@ -132,16 +153,22 @@ async fn snapshot_lifecycle(#[case] stable: bool) {
     assert!(err.to_string().contains("missing FTS source"), "{err}");
     ds = bind(ds);
     assert_eq!(search(&ds, "shared").await.unwrap(), ["a", "b", "c"]);
+    assert_eq!(exact_hits(&ds, None).await, 3);
     ds.optimize_indices(&options).await.unwrap();
     ds = Dataset::open(uri).await.unwrap();
     assert_eq!(search(&ds, "third").await.unwrap(), ["c"]);
+    // The second fragment's physical address differs from its stable ID.
+    assert_eq!(exact_hits(&ds, Some("id = 'c'")).await, 1);
     ds.delete("id = 'a'").await.unwrap();
+    // A merge can reorder partitions, requiring a flat count for distinctness.
+    assert_eq!(exact_hits(&bind(ds.clone()), None).await, 2);
     assert_eq!(search(&ds, "shared").await.unwrap(), ["b", "c"]);
     let stats = compact_files(&mut ds, Default::default(), None)
         .await
         .unwrap();
     assert!(stats.fragments_removed >= 2, "{stats:?}");
     ds = Dataset::open(uri).await.unwrap();
+    assert_eq!(exact_hits(&ds, Some("id = 'b'")).await, 1);
     assert_eq!(search(&ds, "second").await.unwrap(), ["b"]);
     assert_eq!(search(&ds, "third").await.unwrap(), ["c"]);
     assert!(search(&ds, "first").await.unwrap().is_empty());

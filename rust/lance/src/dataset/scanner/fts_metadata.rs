@@ -10,7 +10,7 @@ use arrow_schema::DataType;
 use datafusion::execution::TaskContext;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_arrow::iter_str_array;
-use lance_core::ROW_ID;
+use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_datafusion::exec::execute_plan_with_context;
@@ -183,11 +183,14 @@ impl Scanner {
         let mut residual: RoaringBitmap = targets.iter().map(|f| f.id as u32).collect();
         // Ambiguous, overlay-affected and legacy fragments are verified against
         // visible values, so there is no cross-segment set of visited row IDs.
-        if !self.dataset.manifest.uses_stable_row_ids()
-            && !segments.is_empty()
-            && segments
-                .iter()
-                .all(|segment| segment.fragment_bitmap.is_some())
+        // Modern inverted segments store physical addresses even on tables
+        // with stable row IDs. Only use address masks when every segment is
+        // in that domain. Older logical-ID segments still need the flat path.
+        let stable = self.dataset.manifest.uses_stable_row_ids();
+        if !segments.is_empty()
+            && segments.iter().all(|segment| {
+                segment.fragment_bitmap.is_some() && (!stable || segment.results_are_row_addrs())
+            })
         {
             let refs = segments.iter().collect::<Vec<_>>();
             let coverages = resolve_query_segment_coverages(&self.dataset, &refs).await?;
@@ -303,7 +306,7 @@ impl Scanner {
                                         .cloned()
                                         .collect(),
                                 );
-                                predicate.empty_project()?.with_row_id();
+                                predicate.empty_project()?.with_row_address();
                                 let plan = predicate.create_plan().await?;
                                 let mut stream = execute_plan_with_context(
                                     plan,
@@ -312,8 +315,8 @@ impl Scanner {
                                 )?;
                                 let mut allowed = RowAddrTreeMap::new();
                                 while let Some(batch) = stream.try_next().await? {
-                                    let rows = batch.column_by_name(ROW_ID).ok_or_else(|| {
-                                        Error::internal("missing lexical prefilter row IDs")
+                                    let rows = batch.column_by_name(ROW_ADDR).ok_or_else(|| {
+                                        Error::internal("missing lexical prefilter row addresses")
                                     })?;
                                     allowed.extend(
                                         rows.as_primitive::<UInt64Type>().values().iter().copied(),
