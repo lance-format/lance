@@ -90,6 +90,14 @@ fn ops(rows: &[(i32, Option<&str>)]) -> Vec<Op> {
 /// flush them as the shard's next generation, `generation`. Tests read the
 /// SSTable the MemWAL itself writes, not one built to resemble it.
 async fn flush(base: &Dataset, shard_id: Uuid, generation: u64, ops: Vec<Op>) -> SsTable {
+    let recorded = flush_recorded(base, shard_id, generation, ops).await;
+    // Unmeasured, so batching follows the key counts the tests state.
+    SsTable::unmeasured(generation, recorded.path)
+}
+
+/// [`flush`], returning the SSTable as the MemWAL records it, with its sizes:
+/// a pass whose SSTables record them can let the tasks resolve the batch.
+async fn flush_recorded(base: &Dataset, shard_id: Uuid, generation: u64, ops: Vec<Op>) -> SsTable {
     let config =
         ShardWriterConfig::new(shard_id).with_max_wal_flush_interval(Duration::from_millis(5));
     let writer = base.mem_wal_writer(shard_id, config).await.unwrap();
@@ -104,13 +112,12 @@ async fn flush(base: &Dataset, shard_id: Uuid, generation: u64, ops: Vec<Op>) ->
     fence.wait().await.unwrap();
     let manifest = writer.manifest().await.unwrap().unwrap();
     writer.close().await.unwrap();
-    let flushed = manifest
+    manifest
         .sstables
         .iter()
         .find(|sstable| sstable.generation == generation)
-        .unwrap();
-    // Unmeasured, so batching follows the key counts the tests state.
-    SsTable::unmeasured(generation, flushed.path.clone())
+        .unwrap()
+        .clone()
 }
 
 async fn write(uri: &str, batch: RecordBatch, params: Option<WriteParams>) -> Dataset {
@@ -128,9 +135,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(base_ids: &[i32]) -> Self {
+        Self::new_with(base_ids, None).await
+    }
+
+    async fn new_with(base_ids: &[i32], params: Option<WriteParams>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base_uri = format!("{}/base", dir.path().to_str().unwrap());
-        let mut base = write(&base_uri, base_batch(base_ids, "base"), None).await;
+        let mut base = write(&base_uri, base_batch(base_ids, "base"), params).await;
         base.initialize_mem_wal().execute().await.unwrap();
         let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
         Self {
@@ -145,6 +156,12 @@ impl Fixture {
     async fn sstable(&self, generation: u64, rows: &[(i32, Option<&str>)]) -> SsTable {
         let base = self.base().await;
         flush(&base, self.shard_id, generation, ops(rows)).await
+    }
+
+    /// [`Self::sstable`], with the sizes the MemWAL records.
+    async fn recorded_sstable(&self, generation: u64, rows: &[(i32, Option<&str>)]) -> SsTable {
+        let base = self.base().await;
+        flush_recorded(&base, self.shard_id, generation, ops(rows)).await
     }
 
     async fn base(&self) -> Arc<Dataset> {
@@ -2544,12 +2561,20 @@ async fn test_merge_insert_compaction_reads_sstables_from_the_storage_base() {
     assert_eq!(fixture.lsm_rows(None).await, expected);
 }
 
+/// Recorded sizes let the tasks resolve the batch; unmeasured SSTables are
+/// resolved by the plan.
+#[rstest::rstest]
+#[case::committer(false)]
+#[case::tasks(true)]
 #[tokio::test]
-async fn test_compaction_by_reference_adopts_from_the_storage_base() {
+async fn test_compaction_by_reference_adopts_from_the_storage_base(#[case] recorded: bool) {
     let fixture = StorageBaseFixture::new(&[1, 2, 3]).await;
-    let gen1 = fixture
-        .sstable(1, &[(2, Some("gen1_2")), (3, None), (8, Some("gen1_8"))])
-        .await;
+    let rows = [(2, Some("gen1_2")), (3, None), (8, Some("gen1_8"))];
+    let gen1 = if recorded {
+        flush_recorded(&*fixture.base().await, fixture.shard_id, 1, ops(&rows)).await
+    } else {
+        fixture.sstable(1, &rows).await
+    };
     let location = fixture.location().await;
     let outcome = CompactSsTablesByReference::new(
         fixture.base().await,
@@ -2560,7 +2585,15 @@ async fn test_compaction_by_reference_adopts_from_the_storage_base() {
     .execute()
     .await
     .unwrap();
-    assert!(matches!(outcome, CompactByReferenceOutcome::Committed(_)));
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    let expected_work = if recorded {
+        ByReferenceCommitWork::Tasks
+    } else {
+        ByReferenceCommitWork::Committer
+    };
+    assert_eq!(stats.commit_work, expected_work);
 
     let base = fixture.base().await;
     let adopted: Vec<_> = base
@@ -2636,7 +2669,28 @@ async fn test_takeover_replays_the_wal_from_the_storage_base() {
 /// appended fragment (201-250) that no index segment covers. Generation 1 puts
 /// keys in indexed fragments, the overlaid key 60, a key of the unindexed
 /// fragment and a new key, and tombstones a live and a deleted key.
+/// Generation 1 of the overlaid fixture: upserts in an indexed, an overlaid
+/// and an unindexed fragment, deletes of a live and an already deleted row,
+/// and a new key.
+const OVERLAID_GEN1: &[(i32, Option<&str>)] = &[
+    (3, Some("gen1_3")),
+    (5, None),
+    (60, Some("gen1_60")),
+    (120, Some("gen1_120")),
+    (150, None),
+    (230, Some("gen1_230")),
+    (999, Some("gen1_999")),
+];
+
 async fn overlaid_fixture() -> (Fixture, SsTable) {
+    let fixture = overlaid_base().await;
+    let gen1 = fixture.sstable(1, OVERLAID_GEN1).await;
+    (fixture, gen1)
+}
+
+/// A base of four indexed fragments of 50 rows, with a deleted row and an
+/// overlay on fragment 1, and a fifth fragment no index covers.
+async fn overlaid_base() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = format!("{}/base", dir.path().to_str().unwrap());
     let params = WriteParams {
@@ -2701,21 +2755,7 @@ async fn overlaid_fixture() -> (Fixture, SsTable) {
     fixture
         .append_unindexed(&(201..=250).collect::<Vec<_>>())
         .await;
-    let gen1 = fixture
-        .sstable(
-            1,
-            &[
-                (3, Some("gen1_3")),
-                (5, None),
-                (60, Some("gen1_60")),
-                (120, Some("gen1_120")),
-                (150, None),
-                (230, Some("gen1_230")),
-                (999, Some("gen1_999")),
-            ],
-        )
-        .await;
-    (fixture, gen1)
+    fixture
 }
 
 /// Join and commit the overlaid fixture's batch with `strategy`, returning the
@@ -2826,4 +2866,747 @@ async fn test_join_strategy_overrides_the_cost_model() {
     }
     assert_eq!(deleted[0].len(), 13);
     assert!(deleted.iter().all(|rows| *rows == deleted[0]));
+}
+
+/// Run every task of `plan` on a fresh handle, the plan, tasks and results
+/// crossing processes as JSON.
+async fn run_as_json(
+    fixture: &Fixture,
+    plan: &ByReferenceCompactionPlan,
+) -> Vec<ByReferenceTaskResult> {
+    let plan: ByReferenceCompactionPlan =
+        serde_json::from_str(&serde_json::to_string(plan).unwrap()).unwrap();
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    let mut results = Vec::new();
+    for task in plan.tasks() {
+        let task: ByReferenceCompactionTask =
+            serde_json::from_str(&serde_json::to_string(task).unwrap()).unwrap();
+        let result = task.execute(&worker).await.unwrap();
+        results.push(serde_json::from_str(&serde_json::to_string(&result).unwrap()).unwrap());
+    }
+    results
+}
+
+fn committed(outcome: CompactByReferenceOutcome) -> CompactByReferenceStats {
+    match outcome {
+        CompactByReferenceOutcome::Committed(stats) => *stats,
+        outcome => panic!("expected a commit, got {outcome:?}"),
+    }
+}
+
+async fn plan_shard(
+    fixture: &Fixture,
+    shard_id: Uuid,
+    sstables: Vec<SsTable>,
+    commit_work: ByReferenceCommitWork,
+) -> ByReferenceCompactionPlan {
+    CompactSsTablesByReference::new(fixture.base().await, &fixture.dir_id, shard_id, sstables)
+        .split_rows(30)
+        .commit_work(commit_work)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Plan, run and commit `sstables` of `shard_id` as a coordinator does,
+/// registering the bases after the tasks ran.
+async fn compact_with(
+    fixture: &Fixture,
+    shard_id: Uuid,
+    sstables: Vec<SsTable>,
+    commit_work: ByReferenceCommitWork,
+) -> CompactByReferenceStats {
+    let plan = plan_shard(fixture, shard_id, sstables, commit_work).await;
+    let results = run_as_json(fixture, &plan).await;
+    plan.register_bases(fixture.base().await.as_ref())
+        .await
+        .unwrap();
+    committed(
+        commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap(),
+    )
+}
+
+/// The ids a filtered scan returns, sorted.
+async fn filtered_ids(base: &Dataset, filter: &str) -> Vec<i32> {
+    let mut scan = base.scan();
+    scan.filter(filter).unwrap();
+    let batch = scan.try_into_batch().await.unwrap();
+    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort();
+    ids
+}
+
+/// Every lookup of an id in `ids` or a name in `names` returns the rows of
+/// `rows` holding it.
+async fn assert_lookups(
+    base: &Dataset,
+    rows: &[(i32, Option<String>)],
+    ids: &[i32],
+    names: &[String],
+) {
+    for id in ids {
+        let expected: Vec<i32> = rows.iter().map(|(i, _)| *i).filter(|i| i == id).collect();
+        assert_eq!(filtered_ids(base, &format!("id = {id}")).await, expected);
+    }
+    for name in names {
+        let expected: Vec<i32> = rows
+            .iter()
+            .filter(|(_, n)| n.as_deref() == Some(name.as_str()))
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(
+            filtered_ids(base, &format!("name = '{name}'")).await,
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Batch {
+    InsertsOnly,
+    UpsertsAndTombstones,
+    SupersededByANewerGeneration,
+    OverlaidAndUnindexed,
+    RemovesABaseFragment,
+    SsTableWithItsOwnDeletions,
+}
+
+/// The base and the generations of `batch`: four fragments of 25 rows with
+/// `name` indexed and maintained, or the overlaid base.
+async fn equivalence_case(batch: Batch) -> (Fixture, Vec<Vec<(i32, Option<&'static str>)>>) {
+    let generations: Vec<Vec<(i32, Option<&'static str>)>> = match batch {
+        Batch::InsertsOnly => vec![
+            vec![(101, Some("gen1_101")), (102, Some("gen1_102"))],
+            vec![(103, Some("gen2_103"))],
+        ],
+        Batch::UpsertsAndTombstones => vec![vec![
+            (2, Some("gen1_2")),
+            (50, None),
+            (99, Some("gen1_99")),
+            (150, Some("gen1_150")),
+            (151, None),
+        ]],
+        Batch::SupersededByANewerGeneration => vec![
+            vec![
+                (1, Some("gen1_1")),
+                (2, Some("gen1_2")),
+                (3, None),
+                (106, Some("gen1_106")),
+            ],
+            vec![(2, Some("gen2_2")), (106, None), (107, Some("gen2_107"))],
+            vec![(1, None), (107, Some("gen3_107"))],
+        ],
+        Batch::OverlaidAndUnindexed => vec![OVERLAID_GEN1.to_vec()],
+        Batch::RemovesABaseFragment => {
+            vec![vec![(201, None), (202, None), (5, Some("gen1_5"))]]
+        }
+        // The flush hides the older row of key 2 with the SSTable's own
+        // deletion vector.
+        Batch::SsTableWithItsOwnDeletions => {
+            vec![vec![(2, Some("gen1_2a")), (7, None), (2, Some("gen1_2b"))]]
+        }
+    };
+    if matches!(batch, Batch::OverlaidAndUnindexed) {
+        return (overlaid_base().await, generations);
+    }
+    let params = WriteParams {
+        max_rows_per_file: 25,
+        ..Default::default()
+    };
+    let fixture = Fixture::new_with(&(1..=100).collect::<Vec<_>>(), Some(params)).await;
+    fixture.index_names().await;
+    if matches!(batch, Batch::RemovesABaseFragment) {
+        let mut late = fixture.append_unindexed(&[201, 202]).await;
+        late.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+    }
+    (fixture, generations)
+}
+
+/// The tasks' pass adopts, deletes and indexes exactly what the committer's
+/// pass does.
+#[rstest::rstest]
+#[case::inserts_only(Batch::InsertsOnly)]
+#[case::upserts_and_tombstones(Batch::UpsertsAndTombstones)]
+#[case::superseded_by_a_newer_generation(Batch::SupersededByANewerGeneration)]
+#[case::overlaid_and_unindexed(Batch::OverlaidAndUnindexed)]
+#[case::removes_a_base_fragment(Batch::RemovesABaseFragment)]
+#[case::sstable_with_its_own_deletions(Batch::SsTableWithItsOwnDeletions)]
+#[tokio::test]
+async fn test_tasks_match_the_committer(#[case] batch: Batch) {
+    let mut outcomes = Vec::new();
+    for commit_work in [
+        ByReferenceCommitWork::Committer,
+        ByReferenceCommitWork::Tasks,
+    ] {
+        let (fixture, generations) = equivalence_case(batch).await;
+        let before = fixture.rows().await;
+        let last_fragment = fixture.base().await.manifest().fragments.last().unwrap().id;
+        let mut sstables = Vec::new();
+        for (index, rows) in generations.iter().enumerate() {
+            sstables.push(fixture.recorded_sstable(index as u64 + 1, rows).await);
+        }
+        let stats = compact_with(&fixture, fixture.shard_id, sstables, commit_work).await;
+        assert_eq!(stats.commit_work, commit_work);
+        assert!(!stats.committer_fallback);
+        assert!(!stats.bases_registered_in_commit);
+        assert_eq!(stats.attempts, 1);
+        let base = fixture.base().await;
+        let rows = fixture.rows().await;
+        let mut names: Vec<String> = before
+            .iter()
+            .chain(&rows)
+            .filter_map(|(_, name)| name.clone())
+            .chain(
+                generations
+                    .iter()
+                    .flatten()
+                    .filter_map(|(_, n)| n.map(String::from)),
+            )
+            .collect();
+        names.sort();
+        names.dedup();
+        let ids: Vec<i32> = before.iter().chain(&rows).map(|(id, _)| *id).collect();
+        assert_lookups(&base, &rows, &ids, &names).await;
+        if matches!(batch, Batch::RemovesABaseFragment) {
+            // Every row of the appended fragment is deleted: it is removed.
+            assert!(
+                base.manifest()
+                    .fragments
+                    .iter()
+                    .all(|fragment| fragment.id != last_fragment)
+            );
+        }
+        if commit_work == ByReferenceCommitWork::Tasks && stats.adopted_index_segments > 0 {
+            // Adopted unchanged, reading the SSTable's fragment id as the
+            // adopted fragment's.
+            let segments = base.load_indices().await.unwrap();
+            assert!(
+                segments
+                    .iter()
+                    .any(|segment| !segment.local_fragment_aliases.is_empty()),
+                "{batch:?}"
+            );
+        }
+        outcomes.push((
+            rows,
+            base.count_rows(None).await.unwrap(),
+            (
+                stats.compacted_generation,
+                stats.batch_keys,
+                stats.adopted_fragments,
+                stats.adopted_rows,
+                stats.deleted_base_rows,
+                stats.deleted_sstable_rows,
+                stats.adopted_index_segments,
+            ),
+        ));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// Several shards' batches compacted into one base give the same table with
+/// either path.
+#[tokio::test]
+async fn test_tasks_match_the_committer_across_shards() {
+    let mut outcomes = Vec::new();
+    for commit_work in [
+        ByReferenceCommitWork::Committer,
+        ByReferenceCommitWork::Tasks,
+    ] {
+        let params = WriteParams {
+            max_rows_per_file: 25,
+            ..Default::default()
+        };
+        let fixture = Fixture::new_with(&(1..=100).collect::<Vec<_>>(), Some(params)).await;
+        fixture.index_names().await;
+        let base = fixture.base().await;
+        let mut passes = Vec::new();
+        for (index, shard) in [fixture.shard_id, Uuid::new_v4(), Uuid::new_v4()]
+            .into_iter()
+            .enumerate()
+        {
+            let first = index as i32 * 30;
+            let named: Vec<(i32, Option<String>)> = (first + 1..=first + 3)
+                .map(|id| (id, Some(format!("s{index}_{id}"))))
+                .chain([
+                    (first + 10, None),
+                    (200 + first, Some(format!("s{index}_new"))),
+                ])
+                .collect();
+            let rows: Vec<(i32, Option<&str>)> = named
+                .iter()
+                .map(|(id, name)| (*id, name.as_deref()))
+                .collect();
+            passes.push((shard, flush_recorded(&base, shard, 1, ops(&rows)).await));
+        }
+        for (shard, sstable) in passes {
+            let stats = compact_with(&fixture, shard, vec![sstable], commit_work).await;
+            assert_eq!(stats.commit_work, commit_work);
+            assert_eq!(stats.attempts, 1);
+        }
+        let rows = fixture.rows().await;
+        assert_eq!(rows.len(), 100 - 3 + 3);
+        let names: Vec<String> = rows.iter().filter_map(|(_, name)| name.clone()).collect();
+        let ids: Vec<i32> = rows.iter().map(|(id, _)| *id).collect();
+        assert_lookups(fixture.base().await.as_ref(), &rows, &ids, &names).await;
+        outcomes.push(rows);
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+#[tokio::test]
+async fn test_tasks_match_the_committer_without_a_primary_key() {
+    let mut outcomes = Vec::new();
+    for commit_work in [
+        ByReferenceCommitWork::Committer,
+        ByReferenceCommitWork::Tasks,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "v",
+            DataType::Int32,
+            true,
+        )]));
+        let values = |values: &[i32]| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(Int32Array::from(values.to_vec()))],
+            )
+            .unwrap()
+        };
+        let mut base = write(&base_uri, values(&[1, 2]), None).await;
+        base.initialize_mem_wal().execute().await.unwrap();
+        let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+        let shard_id = Uuid::new_v4();
+        let gen1 = flush_recorded(&base, shard_id, 1, vec![Op::Put(values(&[2, 3]))]).await;
+        let gen2 = flush_recorded(&base, shard_id, 2, vec![Op::Put(values(&[4]))]).await;
+        let stats = committed(
+            CompactSsTablesByReference::new(Arc::new(base), dir_id, shard_id, vec![gen1, gen2])
+                .commit_work(commit_work)
+                .execute()
+                .await
+                .unwrap(),
+        );
+        assert_eq!(stats.commit_work, commit_work);
+        assert_eq!((stats.adopted_rows, stats.deleted_base_rows), (3, 0));
+        let batch = Dataset::open(&base_uri)
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut values = batch["v"].as_primitive::<Int32Type>().values().to_vec();
+        values.sort();
+        outcomes.push(values);
+    }
+    assert_eq!(outcomes[0], vec![1, 2, 2, 3, 4]);
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// Two shards' passes delete rows of one base fragment. The pass committing
+/// second, whose bases were registered while its tasks ran and after another
+/// pass committed, rebases: Lance merges its deletion vector with the other
+/// pass's, and nothing is joined or written again.
+#[tokio::test]
+async fn test_concurrent_passes_merge_deletions_in_one_fragment() {
+    let fixture = Fixture::new(&(1..=10).collect::<Vec<_>>()).await;
+    let other = Uuid::new_v4();
+    let base = fixture.base().await;
+    let gen_a = flush_recorded(
+        &base,
+        fixture.shard_id,
+        1,
+        ops(&[(2, Some("a_2")), (3, Some("a_3"))]),
+    )
+    .await;
+    let gen_b = flush_recorded(&base, other, 1, ops(&[(7, Some("b_7")), (8, None)])).await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let plan_a = plan_shard(&fixture, fixture.shard_id, vec![gen_a], tasks).await;
+    let plan_b = plan_shard(&fixture, other, vec![gen_b], tasks).await;
+    let results_a = run_as_json(&fixture, &plan_a).await;
+    let results_b = run_as_json(&fixture, &plan_b).await;
+    plan_a
+        .register_bases(fixture.base().await.as_ref())
+        .await
+        .unwrap();
+    // B's caller leaves its bases to the commit.
+    let stats_b = committed(
+        commit_compaction_by_reference(fixture.base().await, plan_b, results_b)
+            .await
+            .unwrap(),
+    );
+    let stats_a = committed(
+        commit_compaction_by_reference(fixture.base().await, plan_a, results_a)
+            .await
+            .unwrap(),
+    );
+    assert!(stats_b.bases_registered_in_commit);
+    assert!(!stats_a.bases_registered_in_commit);
+    for stats in [&stats_a, &stats_b] {
+        assert_eq!(stats.attempts, 1);
+        assert!(!stats.committer_fallback);
+        assert_eq!(stats.deleted_base_rows, 2);
+    }
+    assert_eq!(
+        fixture.rows().await,
+        named(&[
+            (1, "base_1"),
+            (2, "a_2"),
+            (3, "a_3"),
+            (4, "base_4"),
+            (5, "base_5"),
+            (6, "base_6"),
+            (7, "b_7"),
+            (9, "base_9"),
+            (10, "base_10"),
+        ])
+    );
+    let base = fixture.base().await;
+    let deleted = base
+        .get_fragment(0)
+        .unwrap()
+        .get_deletion_vector()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(deleted.len(), 4);
+}
+
+/// A pass that deletes a row a concurrent pass replaced is a retryable
+/// conflict; planned again, it replaces the newer row.
+#[tokio::test]
+async fn test_a_concurrent_pass_over_the_same_row_is_a_retryable_conflict() {
+    let fixture = Fixture::new(&[1, 2, 3]).await;
+    let other = Uuid::new_v4();
+    let base = fixture.base().await;
+    let gen_a = flush_recorded(&base, fixture.shard_id, 1, ops(&[(2, Some("a_2"))])).await;
+    let gen_b = flush_recorded(&base, other, 1, ops(&[(2, Some("b_2"))])).await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let plan_a = plan_shard(&fixture, fixture.shard_id, vec![gen_a.clone()], tasks).await;
+    let results_a = run_as_json(&fixture, &plan_a).await;
+    compact_with(&fixture, other, vec![gen_b], tasks).await;
+
+    let error = commit_compaction_by_reference(fixture.base().await, plan_a, results_a)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "{error}"
+    );
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "b_2"), (3, "base_3")])
+    );
+    compact_with(&fixture, fixture.shard_id, vec![gen_a], tasks).await;
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "a_2"), (3, "base_3")])
+    );
+}
+
+/// A base row a concurrent append adds after the tasks ran is joined by the
+/// committer, which then writes the pass's deletion vectors itself.
+#[tokio::test]
+async fn test_a_retried_task_pass_falls_back_to_the_committer() {
+    let fixture = Fixture::new(&[1]).await;
+    let gen1 = fixture
+        .recorded_sstable(1, &[(1, Some("gen1_1")), (2, Some("gen1_2"))])
+        .await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let plan = plan_shard(&fixture, fixture.shard_id, vec![gen1], tasks).await;
+    let results = run_as_json(&fixture, &plan).await;
+    let mut base = (*fixture.base().await).clone();
+    base.append(
+        RecordBatchIterator::new(vec![Ok(base_batch(&[2, 3], "late"))], base_schema()),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let stats = committed(
+        commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stats.attempts, 2);
+    assert!(stats.committer_fallback);
+    assert_eq!(stats.deleted_base_rows, 2);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "gen1_1"), (2, "gen1_2"), (3, "late_3")])
+    );
+}
+
+/// A failed task leaves the table as it was, and the pass, run again,
+/// commits.
+#[tokio::test]
+async fn test_a_failed_task_commits_nothing() {
+    let fixture = Fixture::new(&[1, 2, 3]).await;
+    let gen1 = fixture
+        .recorded_sstable(1, &[(2, Some("gen1_2")), (3, None)])
+        .await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let plan = plan_shard(&fixture, fixture.shard_id, vec![gen1.clone()], tasks).await;
+    let version = fixture.base().await.manifest().version;
+    let mut task = plan.tasks()[0].clone();
+    task.sstable_uris[0] = format!("{}/missing", fixture.base_uri);
+    let worker = Dataset::open(&fixture.base_uri).await.unwrap();
+    assert!(task.execute(&worker).await.is_err());
+    assert_eq!(fixture.base().await.manifest().version, version);
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "base_2"), (3, "base_3")])
+    );
+
+    compact_with(&fixture, fixture.shard_id, vec![gen1], tasks).await;
+    assert_eq!(fixture.rows().await, named(&[(1, "base_1"), (2, "gen1_2")]));
+}
+
+/// Paths of every file under `dir`, recursively.
+fn files_under(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut files = std::collections::BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(files_under(&path));
+        } else {
+            files.insert(path.to_string_lossy().to_string());
+        }
+    }
+    files
+}
+
+/// A pass another compactor overtook is skipped, and cleanup removes the
+/// deletion vectors and index files its tasks wrote.
+#[tokio::test]
+async fn test_cleanup_removes_the_files_of_an_overtaken_pass() {
+    let fixture = Fixture::new(&[1, 2, 3]).await;
+    fixture.index_names().await;
+    let gen1 = fixture
+        .recorded_sstable(1, &[(2, Some("gen1_2")), (3, Some("gen1_3")), (9, None)])
+        .await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let plan = plan_shard(&fixture, fixture.shard_id, vec![gen1.clone()], tasks).await;
+    let root = std::path::PathBuf::from(&fixture.base_uri);
+    let before = files_under(&root);
+    let results = run_as_json(&fixture, &plan).await;
+    let work = results[0].work.as_ref().unwrap();
+    assert_eq!(work.updated_fragments.len(), 1);
+    assert_eq!(work.sstables[0].segments.len(), 1);
+    let written: Vec<String> = files_under(&root).difference(&before).cloned().collect();
+    assert!(
+        written.iter().any(|path| path.contains("_indices")),
+        "{written:?}"
+    );
+
+    compact_with(&fixture, fixture.shard_id, vec![gen1], tasks).await;
+    let outcome = commit_compaction_by_reference(fixture.base().await, plan, results)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            CompactByReferenceOutcome::Skipped {
+                compacted_generation: 1
+            }
+        ),
+        "{outcome:?}"
+    );
+    fixture.clean().await;
+    let remaining = files_under(&root);
+    for path in &written {
+        assert!(!remaining.contains(path), "{path}");
+    }
+    assert_indexed_once(
+        fixture.base().await.as_ref(),
+        &[(1, "base_1"), (2, "gen1_2"), (3, "gen1_3")],
+    )
+    .await;
+}
+
+/// The commit refuses task work that disagrees on the batch, or is missing.
+#[tokio::test]
+async fn test_task_work_that_disagrees_is_refused() {
+    let params = WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    };
+    let fixture = Fixture::new_with(&[1, 2, 3, 4], Some(params)).await;
+    let gen1 = fixture
+        .recorded_sstable(1, &[(2, Some("gen1_2")), (3, Some("gen1_3"))])
+        .await;
+    let plan = plan_for(&fixture, fixture.base().await, vec![gen1])
+        .split_rows(2)
+        .plan()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.tasks().len(), 2);
+    let results = run_as_json(&fixture, &plan).await;
+    // Each task hashes the keys of its own partition only.
+    assert_eq!(
+        results
+            .iter()
+            .map(|result| result.stats().hashed_keys)
+            .sum::<u64>(),
+        2
+    );
+
+    let mut tampered = results.clone();
+    tampered[1].work.as_mut().unwrap().resolution ^= 1;
+    let mut missing = results.clone();
+    missing[1].work = None;
+    for results in [tampered, missing] {
+        let error = commit_compaction_by_reference(fixture.base().await, plan.clone(), results)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    }
+    committed(
+        commit_compaction_by_reference(fixture.base().await, plan, results)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        fixture.rows().await,
+        named(&[(1, "base_1"), (2, "gen1_2"), (3, "gen1_3"), (4, "base_4")])
+    );
+}
+
+/// The tasks adopt each SSTable's segment unchanged, reading the SSTable's
+/// fragment id as the adopted fragment's; lookups skip the rows the adopted
+/// fragments' deletion vectors hide, and index maintenance consolidates the
+/// segments, through `optimize_indices` or by merging the segments directly
+/// (an off-path consolidator).
+#[rstest::rstest]
+#[case::optimize(false)]
+#[case::merge_segments(true)]
+#[tokio::test]
+async fn test_aliased_segments_answer_lookups_and_consolidate(#[case] merge_segments: bool) {
+    let fixture = Fixture::new(&[1, 2]).await;
+    fixture.index_names().await;
+    let gen1 = fixture
+        .recorded_sstable(1, &[(3, Some("gen1_3")), (4, Some("gen1_4"))])
+        .await;
+    let gen2 = fixture
+        .recorded_sstable(2, &[(4, Some("gen2_4")), (5, Some("gen2_5")), (1, None)])
+        .await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let stats = compact_with(&fixture, fixture.shard_id, vec![gen1, gen2], tasks).await;
+    assert_eq!(stats.adopted_index_segments, 2);
+    assert_eq!(
+        stats.index_adoption,
+        IndexAdoptionOutcomes {
+            adopted: 1,
+            ..Default::default()
+        }
+    );
+    let base = fixture.base().await;
+    let segments = base.load_indices_by_name("name_idx").await.unwrap();
+    assert_eq!(segments.len(), 3);
+    let aliased: Vec<_> = segments
+        .iter()
+        .filter(|segment| !segment.local_fragment_aliases.is_empty())
+        .collect();
+    assert_eq!(aliased.len(), 2);
+    for segment in aliased {
+        let bitmap = segment.fragment_bitmap.clone().unwrap();
+        let committed: Vec<u32> = segment.local_fragment_aliases.values().copied().collect();
+        assert_eq!(committed, bitmap.iter().collect::<Vec<_>>());
+    }
+    let expected = [(2, "base_2"), (3, "gen1_3"), (4, "gen2_4"), (5, "gen2_5")];
+    assert_indexed_once(&base, &expected).await;
+    for hidden in ["base_1", "gen1_4"] {
+        assert!(
+            filtered_ids(&base, &format!("name = '{hidden}'"))
+                .await
+                .is_empty()
+        );
+    }
+
+    let mut base = (*base).clone();
+    if merge_segments {
+        let merged = base
+            .merge_existing_index_segments(segments.clone())
+            .await
+            .unwrap();
+        let transaction = Transaction::new(
+            base.manifest().version,
+            Operation::CreateIndex {
+                new_indices: vec![merged],
+                removed_indices: segments,
+            },
+            None,
+        );
+        base = CommitBuilder::new(Arc::new(base.clone()))
+            .execute(transaction)
+            .await
+            .unwrap();
+    } else {
+        base.optimize_indices(&OptimizeOptions::merge(3))
+            .await
+            .unwrap();
+    }
+    let segments = base.load_indices_by_name("name_idx").await.unwrap();
+    assert_eq!(segments.len(), 1, "{segments:?}");
+    assert!(segments[0].local_fragment_aliases.is_empty());
+    assert_indexed_once(&base, &expected).await;
+}
+
+/// Full-text segments adopted by the tasks answer queries as the committer's
+/// remapped segments do.
+#[tokio::test]
+async fn test_tasks_adopt_full_text_segments() {
+    for commit_work in [
+        ByReferenceCommitWork::Committer,
+        ByReferenceCommitWork::Tasks,
+    ] {
+        let fixture = text_fixture().await;
+        let gen1 = fixture
+            .recorded_sstable(1, &[(3, Some("gen1_3")), (2, Some("gen1_2"))])
+            .await;
+        let stats = compact_with(&fixture, fixture.shard_id, vec![gen1], commit_work).await;
+        assert_eq!(stats.commit_work, commit_work);
+        assert_eq!(stats.index_adoption.adopted, 2, "{commit_work:?}");
+        let base = fixture.base().await;
+        assert_text_indexed_once(&base, &[1, 2, 3, 5, 6]).await;
+        assert_indexed_once(
+            &base,
+            &[
+                (1, "base_1"),
+                (2, "gen1_2"),
+                (3, "gen1_3"),
+                (5, "late_5"),
+                (6, "late_6"),
+            ],
+        )
+        .await;
+    }
+}
+
+#[test]
+fn test_base64_round_trips() {
+    for length in 0..10 {
+        let bytes: Vec<u8> = (0..length).map(|i| (i * 37 + 250) as u8).collect();
+        let text = base64_text::encode(&bytes);
+        assert_eq!(text.len() % 4, 0);
+        assert_eq!(base64_text::decode(&text), Some(bytes));
+    }
+    assert_eq!(base64_text::encode(b"Man"), "TWFu");
+    assert_eq!(base64_text::encode(b"Ma"), "TWE=");
+    assert_eq!(base64_text::decode("TWE="), Some(b"Ma".to_vec()));
+    for invalid in ["TWE", "TW=u", "T===", "TWE=TWFu", "TW!u"] {
+        assert_eq!(base64_text::decode(invalid), None, "{invalid}");
+    }
 }

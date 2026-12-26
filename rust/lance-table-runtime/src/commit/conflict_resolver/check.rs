@@ -436,10 +436,12 @@ impl<'a> TransactionRebase<'a> {
                         // Check for intersection. If the bloom filter configs don't match
                         // (e.g., different number_of_items or probability), intersects() returns
                         // an error and we treat it as a conflict to be safe.
+                        let check_started = std::time::Instant::now();
                         let intersects = self_keys.intersects(other_keys);
                         crate::commit::conflict_log::record(serde_json::json!({
                             "event": "inserted_rows_filter",
                             "other_version": other_version,
+                            "ms": check_started.elapsed().as_millis() as u64,
                             "result": format!("{intersects:?}"),
                             "self_fill": crate::commit::conflict_log::bloom_fill(self_keys),
                             "other_fill": crate::commit::conflict_log::bloom_fill(other_keys),

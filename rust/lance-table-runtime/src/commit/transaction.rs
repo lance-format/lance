@@ -663,8 +663,29 @@ async fn check_commit_window<'a>(
     } else {
         TransactionReadSource::SessionCache
     };
+    let load_started = Instant::now();
     let (dataset, other_transactions, latest_location) =
         load_and_sort_new_transactions_with_location(dataset, source, registered).await?;
+    if !other_transactions.is_empty() {
+        let filter_keys: usize = other_transactions
+            .iter()
+            .map(|(_, other)| match &other.operation {
+                Operation::Update {
+                    inserted_rows_filter: Some(filter),
+                    ..
+                } => crate::commit::conflict_log::exact_keys(filter).unwrap_or(0),
+                _ => 0,
+            })
+            .sum();
+        crate::commit::conflict_log::record(serde_json::json!({
+            "event": "commit_window",
+            "op": transaction.operation.to_string(),
+            "read_version": read_version,
+            "transactions": other_transactions.len(),
+            "filter_keys": filter_keys,
+            "load_ms": load_started.elapsed().as_millis() as u64,
+        }));
+    }
 
     ensure_can_write_manifest(&dataset.manifest)?;
 

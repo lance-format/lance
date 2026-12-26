@@ -103,6 +103,7 @@ impl<'a> TransactionRebase<'a> {
             .any(|(_, (_, needs_rewrite))| *needs_rewrite)
         {
             if let Some(affected_rows) = self.affected_rows {
+                let started = std::time::Instant::now();
                 // Then we do the rebase
 
                 // 1. Load the deletion files that need a rewrite.
@@ -228,6 +229,16 @@ impl<'a> TransactionRebase<'a> {
                     // TODO: also cleanup the old deletion file.
                     new_deletion_files.insert(*fragment_id, new_deletion_file);
                 }
+                crate::commit::conflict_log::record(serde_json::json!({
+                    "event": "rebase_deletions",
+                    "op": self.transaction.operation.to_string(),
+                    "read_version": self.transaction.read_version,
+                    "rebased_onto": dataset.manifest.version,
+                    "fragments": fragments_ids_to_rewrite.len(),
+                    "written": new_deletion_files.len(),
+                    "removed": new_deleted_frag_ids.len(),
+                    "ms": started.elapsed().as_millis() as u64,
+                }));
 
                 match &mut self.transaction.operation {
                     Operation::Update {

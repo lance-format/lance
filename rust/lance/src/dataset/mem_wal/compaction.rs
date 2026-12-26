@@ -32,16 +32,31 @@
 //! always fits one worker's memory as the broadcast side of the join.
 //!
 //! ```text
-//! plan ── batch keys, UpdateBases ──► ByReferenceCompactionPlan { tasks: base splits }
-//!                                          │ serializable; run tasks anywhere
+//! plan ── SSTables, recorded sizes ──► ByReferenceCompactionPlan { tasks }
+//!          (no key read, no commit)        │ serializable; run tasks anywhere
 //!            ┌─────────────────────────────┼─────────────────────────────┐
 //!            ▼                             ▼                             ▼
-//!  task 0: read batch keys,      task 1: read batch keys,      task N-1: ...
-//!  scan split's key column  ──►  probe ──► {fragment: offsets to delete}
+//!  task 0: read and resolve      task 1: ...                    task N-1: ...
+//!  the batch's keys; join its base split; write the split's deletion vectors
+//!  and those of the SSTables it owns; copy their index segments; hash its
+//!  share of the keys  ──►  {fragments, deletion files, segments, key hashes}
 //!            └─────────────────────────────┼─────────────────────────────┘
 //!                                          ▼
-//! commit_compaction_by_reference ── Update (one commit) ── CreateIndex (adopted segments)
+//! commit_compaction_by_reference ── Update (manifest only) ── CreateIndex (aliased segments)
 //! ```
+//!
+//! With [`ByReferenceCommitWork::Tasks`], the default, the commit only
+//! writes manifests, and the per-key and per-fragment work divides among the
+//! tasks; [`ByReferenceCompactionPlan::register_bases`] registers the batch's
+//! generation bases while the tasks run. The adoption commits at the tasks'
+//! read version, so deletion vectors other passes wrote since are merged with
+//! the pass's own when it rebases. Adopted index segments keep the SSTable's
+//! files and read the SSTable's fragment id as the adopted fragment's through
+//! local fragment aliases; index maintenance consolidates them. With
+//! [`ByReferenceCommitWork::Committer`], the plan reads and resolves the
+//! batch's keys and registers the bases, and the committer reads the keys
+//! again, writes every deletion vector, and remaps and merges the adopted
+//! segments.
 //!
 //! A task finds the replaced rows of its split by looking the batch's keys up
 //! in the key column's scalar index, or by scanning the split's key column
@@ -49,10 +64,9 @@
 //! one by a cost model, or forces either.
 //!
 //! A pass commits up to three times: `UpdateBases` registers the batch's
-//! generation bases when it is planned, `Update` adopts the files and deletes
-//! replaced rows, and, best effort, `CreateIndex` adopts the SSTables'
-//! compatible index segments, merged into one segment per index. Every other
-//! index catches up through `optimize_indices`.
+//! generation bases, `Update` adopts the files and deletes replaced rows, and,
+//! best effort, `CreateIndex` adopts the SSTables' compatible index segments.
+//! Every other index catches up through `optimize_indices`.
 //!
 //! Each generation's base is flagged `remove_when_unreferenced`: the commit
 //! that drops its last reference removes it, whether that is a later pass
@@ -61,6 +75,7 @@
 //! watermark covers its generation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -87,15 +102,17 @@ use lance_table::format::key_existence::{
 };
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::format::overlay::staleness::{collect_overlay_stale_frags, overlaid_fragments};
-use lance_table::format::{BasePath, DataFile, Fragment, IndexMetadata};
+use lance_table::format::{BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, pb};
 use lance_table::io::deletion::{relative_deletion_file_path, write_deletion_file};
 pub use lance_table::system_index::mem_wal::{
     MEM_WAL_BASE_NAME_PREFIX, is_mem_wal_base, mem_wal_base_name,
 };
 use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use log::{info, warn};
+use object_store::path::Path;
+use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -178,6 +195,15 @@ pub struct CompactByReferenceStats {
     pub removed_bases: usize,
     /// Commit attempts, counting the one that succeeded.
     pub attempts: u32,
+    /// Which process did the pass's per-key and per-fragment work.
+    pub commit_work: ByReferenceCommitWork,
+    /// [`ByReferenceCommitWork::Tasks`]: a commit retried after a concurrent
+    /// rewrite, so the committer joined the rewritten fragments again and
+    /// wrote the pass's deletion vectors itself.
+    pub committer_fallback: bool,
+    /// [`ByReferenceCommitWork::Tasks`]: the commit registered a base path the
+    /// plan's caller had not, instead of finding them all registered.
+    pub bases_registered_in_commit: bool,
     /// Wall-clock time of each step of the pass.
     pub timings: CompactByReferenceTimings,
 }
@@ -210,9 +236,11 @@ pub struct IndexAdoptionOutcomes {
 /// conflict sum over the attempts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactByReferenceTimings {
-    /// Choosing the batch and reading its keys, resolved newest-first.
+    /// Choosing the batch: reading its keys, resolved newest-first, or, when
+    /// the tasks resolve it, opening its SSTables.
     pub read_keys_ms: u64,
-    /// Registering the generations' base paths (`UpdateBases`).
+    /// Registering the generations' base paths (`UpdateBases`) in the plan, or
+    /// in the commit when the plan's caller left them unregistered.
     pub register_bases_ms: u64,
     /// Joining the batch's keys with the base: the join tasks' wall-clock
     /// time when the pass runs them, plus the joins of fragments that changed
@@ -220,7 +248,8 @@ pub struct CompactByReferenceTimings {
     pub lookup_ms: u64,
     /// Writing deletion vectors and committing the `Update`.
     pub commit_ms: u64,
-    /// Merging and committing the adopted index segments.
+    /// Merging and committing the adopted index segments; with
+    /// [`ByReferenceCommitWork::Tasks`], only committing them.
     pub adopt_indexes_ms: u64,
     /// Measurements of each join task the pass ran or was given.
     #[serde(default)]
@@ -255,6 +284,24 @@ pub enum ByReferenceJoinStrategy {
     /// Scan the task's fragments and match their keys against the batch's key
     /// set: a broadcast hash join whose work divides with the split.
     Scan,
+}
+
+/// Which process does a pass's per-key and per-fragment work.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ByReferenceCommitWork {
+    /// The join tasks do it. Every task resolves the batch newest-first from
+    /// the keys it reads anyway, writes the deletion vectors of the base
+    /// fragments and SSTables it owns, copies those SSTables' index segments,
+    /// and hashes its share of the commit's key set. The plan reads no key,
+    /// and the commit writes only the manifest: it adopts the copied segments
+    /// through local fragment aliases instead of rewriting them.
+    #[default]
+    Tasks,
+    /// The plan resolves the batch and reads its keys; the committer reads
+    /// them again, writes every deletion vector, and remaps and merges the
+    /// adopted index segments.
+    Committer,
 }
 
 /// Measurements of one join task.
@@ -296,6 +343,23 @@ pub struct ByReferenceTaskStats {
     pub wall_ms: u64,
     pub start_unix_us: u64,
     pub end_unix_us: u64,
+    /// [`ByReferenceCommitWork::Tasks`]: resolving the batch newest-first
+    /// once its keys are read.
+    pub resolve_ms: u64,
+    /// Writing the deletion vectors of the base fragments the task owns.
+    pub base_deletions_ms: u64,
+    /// Base fragments that gained a deletion vector or were removed.
+    pub base_deletion_fragments: usize,
+    /// SSTables the task owns.
+    pub owned_sstables: usize,
+    /// Writing the deletion vectors of the SSTables the task owns.
+    pub sstable_deletions_ms: u64,
+    /// Copying the owned SSTables' compatible index segments.
+    pub index_copy_ms: u64,
+    /// Index segments the task copied.
+    pub index_segments_copied: usize,
+    /// Keys the task hashed for the commit's key set.
+    pub hashed_keys: u64,
 }
 
 /// Result of [`CompactSsTablesByReference::execute`] and
@@ -381,6 +445,7 @@ pub struct CompactSsTablesByReference {
     split_rows: u64,
     split_concurrency: usize,
     join_strategy: ByReferenceJoinStrategy,
+    commit_work: ByReferenceCommitWork,
     retry_timeout: Duration,
 }
 
@@ -471,8 +536,12 @@ struct PlannedSsTable {
     masked: RoaringBitmap,
     /// Rows the pass hides: superseded rows and tombstones.
     hidden_rows: u64,
-    /// The generation's base, `None` when no row is adopted.
+    /// The generation's base, `None` when no row is adopted, or, when the
+    /// tasks resolve the batch, until the commit looks it up.
     base_id: Option<u32>,
+    /// Whether the SSTable stores Managed blobs, so its base binds its root.
+    #[serde(default)]
+    managed: bool,
 }
 
 impl PlannedSsTable {
@@ -493,7 +562,9 @@ impl PlannedSsTable {
 ///
 /// Serializable, like its tasks and their results: a plan, its tasks and the
 /// results may cross processes as JSON. The plan does not carry the batch's
-/// keys; each task reads them from the SSTables.
+/// keys; each task reads them from the SSTables. With
+/// [`ByReferenceCommitWork::Tasks`] the plan registers no base: call
+/// [`Self::register_bases`] while the tasks run, or leave it to the commit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ByReferenceCompactionPlan {
     plan_id: Uuid,
@@ -511,6 +582,8 @@ pub struct ByReferenceCompactionPlan {
     split_concurrency: usize,
     #[serde(default)]
     join_strategy: ByReferenceJoinStrategy,
+    #[serde(default)]
+    commit_work: ByReferenceCommitWork,
     retry_timeout_ms: u64,
     timings: CompactByReferenceTimings,
 }
@@ -568,6 +641,40 @@ impl ByReferenceCompactionPlan {
             return Ok(Vec::new());
         }
         let dataset = dataset.checkout_version(self.read_version).await?;
+        if self.commit_work == ByReferenceCommitWork::Tasks {
+            let dataset = Arc::new(dataset);
+            let partitions: Vec<usize> = tasks.iter().map(|task| task.task_index).collect();
+            let resolved = Arc::new(
+                resolve_batch(
+                    &dataset,
+                    &self.sstable_uris(),
+                    &self.key_field_ids,
+                    self.tasks.len(),
+                    &partitions,
+                )
+                .await?,
+            );
+            let mut results: Vec<ByReferenceTaskResult> = futures::stream::iter(tasks.to_vec())
+                .map(|task| {
+                    let dataset = dataset.clone();
+                    let resolved = resolved.clone();
+                    tokio::spawn(async move { task.run(&dataset, &resolved).await })
+                })
+                .buffer_unordered(concurrency.max(1))
+                .map(|ran| {
+                    ran.map_err(|error| Error::internal(format!("join task failed: {error}")))?
+                })
+                .try_collect()
+                .await?;
+            for result in &mut results {
+                result.stats.keys_source = KeysSource::Call;
+            }
+            if let Some(first) = results.first_mut() {
+                first.stats.keys_io_ms = resolved.io_ms;
+                first.stats.resolve_ms = resolved.resolve_ms;
+            }
+            return Ok(results);
+        }
         let keys =
             read_batch_keys(&dataset, &self.sstable_uris(), &self.key_field_ids, false).await?;
         let (keys_io_ms, keys_build_ms) = (keys.io_ms, keys.build_ms);
@@ -588,12 +695,52 @@ impl ByReferenceCompactionPlan {
         Ok(results)
     }
 
+    /// Register the base paths the plan's SSTables are adopted through, unless
+    /// they are registered already. A [`ByReferenceCommitWork::Tasks`] plan
+    /// registers none, so its caller can run this while the tasks run; the
+    /// commit registers whatever is still missing. `dataset` is the table, at
+    /// any version.
+    pub async fn register_bases(&self, dataset: &Dataset) -> Result<()> {
+        let mut latest = dataset.clone();
+        latest.checkout_latest().await?;
+        ensure_bases(
+            &mut latest,
+            &self.wanted_bases(),
+            Duration::from_millis(self.retry_timeout_ms),
+        )
+        .await
+        .map_err(|error| in_step("registering base paths", error))?;
+        Ok(())
+    }
+
+    /// Name, root and Managed-blob flag of the base each SSTable with a row to
+    /// adopt needs.
+    fn wanted_bases(&self) -> Vec<Option<WantedBase>> {
+        self.sstables
+            .iter()
+            .map(|sstable| {
+                (sstable.visible_rows() > 0).then(|| WantedBase {
+                    name: mem_wal_base_name(&self.dir_id, &self.shard_id, &sstable.sstable.path),
+                    root: sstable.uri.trim_end_matches('/').to_string(),
+                    managed: sstable.managed,
+                })
+            })
+            .collect()
+    }
+
     fn sstable_uris(&self) -> Vec<String> {
         self.sstables
             .iter()
             .map(|sstable| sstable.uri.clone())
             .collect()
     }
+}
+
+/// A base path an adopted SSTable needs.
+struct WantedBase {
+    name: String,
+    root: String,
+    managed: bool,
 }
 
 /// One join task: a contiguous range of the base's fragments, balanced by
@@ -608,6 +755,73 @@ pub struct ByReferenceCompactionTask {
     sstable_uris: Vec<String>,
     #[serde(default)]
     join_strategy: ByReferenceJoinStrategy,
+    #[serde(default)]
+    commit_work: ByReferenceCommitWork,
+    /// [`ByReferenceCommitWork::Tasks`]: the SSTables whose deletion vectors
+    /// and index segments this task writes.
+    #[serde(default)]
+    owned_sstables: Vec<OwnedSsTable>,
+    /// Tasks of the plan; the task hashes the batch keys of its partition.
+    #[serde(default)]
+    task_count: usize,
+    #[serde(default)]
+    adopt_indexes: bool,
+}
+
+/// An SSTable a task owns: the plan's SSTable at `index`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct OwnedSsTable {
+    index: usize,
+    physical_rows: u64,
+    /// The fragment id the SSTable's own files store.
+    fragment_id: u64,
+    /// Offsets the SSTable's own deletion vector hides.
+    #[serde(with = "roaring_bitmap_bytes")]
+    masked: RoaringBitmap,
+}
+
+/// What a [`ByReferenceCommitWork::Tasks`] task prepared for the commit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct TaskWork {
+    /// The task's base fragments that gained rows to delete, carrying their
+    /// new deletion files.
+    updated_fragments: Vec<Fragment>,
+    /// The task's base fragments whose every row is now deleted.
+    removed_fragment_ids: Vec<u64>,
+    sstables: Vec<OwnedResult>,
+    /// Hashes of the batch keys in the task's partition, for the commit's
+    /// exact key set.
+    #[serde(with = "u64s_base64")]
+    key_hashes: Vec<u64>,
+    /// Distinct keys of the batch, as the task resolved it.
+    batch_keys: u64,
+    /// Digest of the task's resolution, which every task of a plan must share.
+    resolution: u64,
+}
+
+/// One owned SSTable, ready to adopt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct OwnedResult {
+    index: usize,
+    /// The adopted fragment's deletion vector, `None` when it hides no row.
+    deletion_file: Option<DeletionFile>,
+    /// Rows the adopted fragment shows; 0 when the SSTable is not adopted.
+    visible_rows: u64,
+    /// Rows the pass hides: superseded rows and tombstones.
+    hidden_rows: u64,
+    segments: Vec<StagedSegment>,
+}
+
+/// An SSTable index segment copied under the table's `_indices/`, whose files
+/// still store the SSTable's fragment id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct StagedSegment {
+    stored_fragment_id: u32,
+    /// The segment's metadata, protobuf-encoded.
+    #[serde(with = "bytes_base64")]
+    metadata: Vec<u8>,
 }
 
 /// The base rows one join task found holding a key of the batch.
@@ -622,6 +836,8 @@ pub struct ByReferenceTaskResult {
     join_ms: u64,
     #[serde(default)]
     stats: ByReferenceTaskStats,
+    #[serde(default)]
+    work: Option<TaskWork>,
 }
 
 impl ByReferenceTaskResult {
@@ -663,6 +879,25 @@ impl ByReferenceCompactionTask {
             dataset.checkout_version(self.read_version).await?
         });
         let checkout_ms = elapsed_ms(started);
+        if self.commit_work == ByReferenceCommitWork::Tasks {
+            let resolved = resolve_batch(
+                &dataset,
+                &self.sstable_uris,
+                &self.key_field_ids,
+                self.task_count,
+                &[self.task_index],
+            )
+            .await?;
+            let mut result = self.run(&dataset, &resolved).await?;
+            result.join_ms = elapsed_ms(started);
+            result.stats.keys_source = KeysSource::Task;
+            result.stats.keys_io_ms = resolved.io_ms;
+            result.stats.resolve_ms = resolved.resolve_ms;
+            result.stats.checkout_ms = checkout_ms;
+            result.stats.wall_ms = result.join_ms;
+            result.stats.start_unix_us = start_unix_us;
+            return Ok(result);
+        }
         let keys =
             read_batch_keys(&dataset, &self.sstable_uris, &self.key_field_ids, false).await?;
         let mut result = self.join(&dataset, &keys).await?;
@@ -756,8 +991,206 @@ impl ByReferenceCompactionTask {
             scanned_rows,
             join_ms,
             stats,
+            work: None,
         })
     }
+
+    /// The whole task of a [`ByReferenceCommitWork::Tasks`] plan, with the
+    /// batch already resolved: join the task's fragments, write their deletion
+    /// vectors, prepare the SSTables it owns, and hash its share of the keys.
+    async fn run(
+        &self,
+        dataset: &Arc<Dataset>,
+        resolved: &ResolvedBatch,
+    ) -> Result<ByReferenceTaskResult> {
+        let started = Instant::now();
+        let start_unix_us = unix_us();
+        let mut result = if self.key_field_ids.is_empty() || self.fragment_ids.is_empty() {
+            ByReferenceTaskResult {
+                plan_id: self.plan_id,
+                task_index: self.task_index,
+                read_version: self.read_version,
+                deleted_rows: RoaringTreemap::new(),
+                scanned_rows: 0,
+                join_ms: 0,
+                stats: ByReferenceTaskStats {
+                    task_index: self.task_index,
+                    join_strategy: self.join_strategy,
+                    start_unix_us,
+                    ..Default::default()
+                },
+                work: None,
+            }
+        } else {
+            self.join(dataset, &resolved.keys).await?
+        };
+
+        let step = Instant::now();
+        let applied = if result.deleted_rows.is_empty() {
+            AppliedDeletions::default()
+        } else {
+            apply_deletions(dataset.table_view(), &result.deleted_rows).await?
+        };
+        result.stats.base_deletions_ms = elapsed_ms(step);
+        result.stats.base_deletion_fragments =
+            applied.updated_fragments.len() + applied.removed_fragment_ids.len();
+
+        let base_indices = if self.adopt_indexes && !self.owned_sstables.is_empty() {
+            dataset.load_indices().await?
+        } else {
+            Arc::new(Vec::new())
+        };
+        let mut sstables = Vec::with_capacity(self.owned_sstables.len());
+        for owned in &self.owned_sstables {
+            let hidden = resolved.hidden.get(owned.index).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "join task {} owns SSTable {}, which the plan does not have",
+                    self.task_index, owned.index
+                ))
+            })?;
+            let masked = &owned.masked | hidden;
+            let visible_rows = owned.physical_rows - masked.len();
+            let mut prepared = OwnedResult {
+                index: owned.index,
+                visible_rows,
+                hidden_rows: hidden.len(),
+                ..Default::default()
+            };
+            if visible_rows > 0 {
+                let step = Instant::now();
+                prepared.deletion_file = adopted_deletion_file(dataset, &masked).await?;
+                result.stats.sstable_deletions_ms += elapsed_ms(step);
+                if self.adopt_indexes {
+                    let step = Instant::now();
+                    let stored = u32::try_from(owned.fragment_id).map_err(|_| {
+                        Error::invalid_input(format!(
+                            "SSTable fragment id {} does not fit a row address",
+                            owned.fragment_id
+                        ))
+                    })?;
+                    prepared.segments = copy_index_segments(
+                        dataset,
+                        &base_indices,
+                        &resolved.sstables[owned.index],
+                        stored,
+                    )
+                    .await?;
+                    result.stats.index_copy_ms += elapsed_ms(step);
+                    result.stats.index_segments_copied += prepared.segments.len();
+                }
+            }
+            sstables.push(prepared);
+        }
+        let key_hashes = resolved
+            .hashes
+            .get(&self.task_index)
+            .cloned()
+            .unwrap_or_default();
+        result.stats.owned_sstables = sstables.len();
+        result.stats.hashed_keys = key_hashes.len() as u64;
+        result.stats.wall_ms = elapsed_ms(started);
+        result.stats.end_unix_us = unix_us();
+        result.work = Some(TaskWork {
+            updated_fragments: applied.updated_fragments,
+            removed_fragment_ids: applied.removed_fragment_ids,
+            sstables,
+            key_hashes,
+            batch_keys: resolved.keys.keys.len() as u64,
+            resolution: resolved.digest,
+        });
+        Ok(result)
+    }
+}
+
+/// Copy each index segment of `sstable` that is compatible with a segment of
+/// the same name in `base_indices` -- same fields, type, details and version
+/// -- under the table's own `_indices/`, unchanged. The files keep the
+/// SSTable's fragment id; the commit maps it to the adopted fragment's id
+/// through the segment's local fragment aliases, so nothing is rewritten.
+///
+/// Written with no base_id, so no index segment references a generation's
+/// base: its data file stays the base's only reference. Vector segments are
+/// never compatible: an SSTable holds a one-partition IVF model, not the base
+/// index's trained centroids. Neither is a segment of a type that cannot read
+/// through aliases, nor one storing row ids on a table with stable row ids.
+async fn copy_index_segments(
+    dataset: &Dataset,
+    base_indices: &[IndexMetadata],
+    sstable: &Dataset,
+    stored_fragment_id: u32,
+) -> Result<Vec<StagedSegment>> {
+    let stable_row_ids = dataset.manifest().uses_stable_row_ids();
+    let mut staged = Vec::new();
+    for segment in sstable.load_indices().await?.iter() {
+        let aliasable = segment.index_details.as_ref().is_some_and(|details| {
+            let details = IndexDetails(details.clone());
+            !details.is_vector()
+                && details
+                    .get_plugin()
+                    .is_ok_and(|plugin| plugin.supports_batch_row_id_remapping())
+        }) && (!stable_row_ids || segment.results_are_row_addrs());
+        if !aliasable
+            || !base_indices.iter().any(|base| {
+                base.name == segment.name
+                    && base.fields == segment.fields
+                    && base.index_version == segment.index_version
+                    && base.index_details == segment.index_details
+            })
+        {
+            continue;
+        }
+        let source = sstable
+            .indice_files_dir(segment)?
+            .join(segment.uuid.to_string());
+        let files = match &segment.files {
+            Some(files) => files.iter().map(|file| file.path.clone()).collect(),
+            None => {
+                sstable
+                    .table_state
+                    .object_store
+                    .read_dir(source.clone())
+                    .await?
+            }
+        };
+        let uuid = Uuid::new_v4();
+        let target = dataset.indices_dir().join(uuid.to_string());
+        let source_store = sstable.table_state.object_store.clone();
+        let target_store = dataset.table_state.object_store.clone();
+        futures::stream::iter(files)
+            .map(|file| {
+                let (from, to) = (child_path(&source, &file), child_path(&target, &file));
+                let (source_store, target_store) = (source_store.clone(), target_store.clone());
+                async move {
+                    source_store
+                        .copy_via_stream(&from, target_store.as_ref(), &to)
+                        .await
+                }
+            })
+            .buffer_unordered(target_store.io_parallelism())
+            .try_collect::<Vec<_>>()
+            .await?;
+        let copied = IndexMetadata {
+            uuid,
+            dataset_version: dataset.manifest().version,
+            fragment_bitmap: None,
+            created_at: Some(Utc::now()),
+            base_id: None,
+            local_fragment_aliases: Default::default(),
+            ..segment.clone()
+        };
+        staged.push(StagedSegment {
+            stored_fragment_id,
+            metadata: pb::IndexMetadata::from(&copied).encode_to_vec(),
+        });
+    }
+    Ok(staged)
+}
+
+/// `dir` joined with the relative path `file`, which may hold `/`.
+fn child_path(dir: &Path, file: &str) -> Path {
+    file.split('/')
+        .filter(|part| !part.is_empty())
+        .fold(dir.clone(), |path, part| path.join(part))
 }
 
 /// A plan, or the watermark that already covers every requested generation.
@@ -789,6 +1222,7 @@ impl CompactSsTablesByReference {
             split_rows: DEFAULT_SPLIT_ROWS,
             split_concurrency: get_num_compute_intensive_cpus(),
             join_strategy: ByReferenceJoinStrategy::Auto,
+            commit_work: ByReferenceCommitWork::Tasks,
             retry_timeout: Duration::from_secs(300),
         }
     }
@@ -844,6 +1278,16 @@ impl CompactSsTablesByReference {
         self
     }
 
+    /// Whether the join tasks or the plan and committer do the pass's per-key
+    /// and per-fragment work. Default [`ByReferenceCommitWork::Tasks`]. A
+    /// keyed batch with an SSTable that does not record its key bytes is
+    /// planned with [`ByReferenceCommitWork::Committer`], since only reading
+    /// its keys bounds the batch.
+    pub fn commit_work(mut self, commit_work: ByReferenceCommitWork) -> Self {
+        self.commit_work = commit_work;
+        self
+    }
+
     /// Wall-clock budget for the pass to rebase and retry its conflicting
     /// commits: registering base paths, the adoption itself, and adopting
     /// index segments. Default 300 seconds.
@@ -867,6 +1311,16 @@ impl CompactSsTablesByReference {
             let remaining_sstables = plan.remaining_sstables;
             let step = Instant::now();
             let results = match &keys {
+                // The tasks read the keys themselves; register the bases while
+                // they run.
+                _ if plan.commit_work == ByReferenceCommitWork::Tasks => {
+                    let (registered, results) = futures::join!(
+                        plan.register_bases(&self.dataset),
+                        plan.execute_tasks(&self.dataset, &plan.tasks, self.split_concurrency),
+                    );
+                    registered?;
+                    results?
+                }
                 Some(keys) if !plan.tasks.is_empty() => {
                     let dataset = Arc::new(self.dataset.checkout_version(plan.read_version).await?);
                     join_in_process(
@@ -913,8 +1367,9 @@ impl CompactSsTablesByReference {
         }
     }
 
-    /// Plan the oldest batch: choose it, read its keys, register its bases and
-    /// split the base into join tasks. `None` when another compactor already
+    /// Plan the oldest batch: choose it and split the base into join tasks.
+    /// With [`ByReferenceCommitWork::Committer`], also read its keys and
+    /// register its bases. `None` when another compactor already
     /// compacted every requested generation.
     pub async fn plan(self) -> Result<Option<ByReferenceCompactionPlan>> {
         Ok(match self.plan_batch(false).await? {
@@ -963,6 +1418,23 @@ impl CompactSsTablesByReference {
             .map(|field| field.id)
             .collect();
         let mut timings = CompactByReferenceTimings::default();
+        if self.commit_work == ByReferenceCommitWork::Tasks
+            && let Some(batch) = self.choose_recorded(&sstables, !pk_ids.is_empty())
+        {
+            let loaded = self.load_batch(&dataset, &location, batch, &pk_ids).await?;
+            let remaining_sstables = sstables.len() - loaded.len();
+            timings.read_keys_ms = elapsed_ms(started);
+            let plan = self.tasks_plan(
+                &dataset,
+                watermark,
+                pk_ids,
+                loaded,
+                remaining_sstables,
+                timings,
+                started,
+            );
+            return Ok(Some(Planned::Plan(Box::new(plan), None)));
+        }
         let (loaded, keys) = self
             .choose_batch(&dataset, &location, &sstables, &pk_ids)
             .await?;
@@ -972,13 +1444,13 @@ impl CompactSsTablesByReference {
         // After every SSTable is known to be adoptable, so a pass that falls
         // back to rewriting leaves no base path behind.
         let step = Instant::now();
-        let base_ids = match self
-            .ensure_bases(
-                &mut dataset,
-                &loaded,
-                self.retry_timeout.saturating_sub(started.elapsed()),
-            )
-            .await
+        let wanted = self.wanted_bases(&loaded);
+        let base_ids = match ensure_bases(
+            &mut dataset,
+            &wanted,
+            self.retry_timeout.saturating_sub(started.elapsed()),
+        )
+        .await
         {
             Ok(base_ids) => base_ids,
             Err(error) => {
@@ -1012,6 +1484,10 @@ impl CompactSsTablesByReference {
                     key_field_ids: pk_ids.clone(),
                     sstable_uris: sstable_uris.clone(),
                     join_strategy: self.join_strategy,
+                    commit_work: ByReferenceCommitWork::Committer,
+                    owned_sstables: Vec::new(),
+                    task_count: 0,
+                    adopt_indexes: false,
                 })
                 .collect(),
             None => Vec::new(),
@@ -1032,6 +1508,7 @@ impl CompactSsTablesByReference {
                     masked,
                     hidden_rows: sstable.hidden.len(),
                     base_id,
+                    managed: sstable.dataset.manifest().has_managed_blobs(),
                 }
             })
             .collect();
@@ -1050,6 +1527,7 @@ impl CompactSsTablesByReference {
             split_rows: self.split_rows,
             split_concurrency: self.split_concurrency,
             join_strategy: self.join_strategy,
+            commit_work: ByReferenceCommitWork::Committer,
             retry_timeout_ms: self
                 .retry_timeout
                 .saturating_sub(started.elapsed())
@@ -1130,87 +1608,174 @@ impl CompactSsTablesByReference {
         mem_wal_details(dataset, &self.dir_id).await
     }
 
-    /// Register a base path for every SSTable the pass adopts, unless an
-    /// earlier attempt already did: its `data/` directory, or its root as a
-    /// dataset root when it stores Managed blobs, so their descriptors resolve
-    /// under its own `_blobs/`. Returns the base id of each SSTable in
-    /// `loaded`, `None` for one with no row to adopt.
-    async fn ensure_bases(
-        &self,
-        dataset: &mut Dataset,
-        loaded: &[LoadedSsTable],
-        retry_timeout: Duration,
-    ) -> Result<Vec<Option<u32>>> {
-        let wanted = loaded
+    /// The base each SSTable of `loaded` with a row to adopt needs: its
+    /// `data/` directory, or its root as a dataset root when it stores Managed
+    /// blobs, so their descriptors resolve under its own `_blobs/`.
+    fn wanted_bases(&self, loaded: &[LoadedSsTable]) -> Vec<Option<WantedBase>> {
+        loaded
             .iter()
             .map(|sstable| {
-                (!sstable.visible().is_empty()).then(|| {
-                    (
-                        mem_wal_base_name(&self.dir_id, &self.shard_id, &sstable.sstable.path),
-                        sstable.dataset.uri().trim_end_matches('/').to_string(),
-                        sstable.dataset.manifest().has_managed_blobs(),
-                    )
+                (!sstable.visible().is_empty()).then(|| WantedBase {
+                    name: mem_wal_base_name(&self.dir_id, &self.shard_id, &sstable.sstable.path),
+                    root: sstable.dataset.uri().trim_end_matches('/').to_string(),
+                    managed: sstable.dataset.manifest().has_managed_blobs(),
                 })
             })
-            .collect::<Vec<_>>();
-        let missing = |dataset: &Dataset| -> Result<Vec<BasePath>> {
-            let mut missing = Vec::new();
-            for (name, path, managed) in wanted.iter().flatten() {
-                if find_base(dataset, name, path, *managed)?.is_none() {
-                    let bound = if *managed {
-                        path.clone()
-                    } else {
-                        format!("{path}/{DATA_DIR}")
-                    };
-                    // Removed by the commit that drops its last reference,
-                    // once a later pass, rewrite or delete supersedes the
-                    // generation's rows. A rewrite that keeps Managed
-                    // descriptors naming it lists it in `managed_base_ids`.
-                    missing.push(
-                        BasePath::new(0, bound, Some(name.clone()), *managed)
-                            .removed_when_unreferenced(),
-                    );
-                }
-            }
-            Ok(missing)
-        };
-        let new_bases = missing(dataset)?;
-        if !new_bases.is_empty() {
-            let transaction = Transaction::new(
-                dataset.manifest().version,
-                Operation::UpdateBases { new_bases },
-                None,
-            );
-            // Other shards' passes and index catch-up commit to the same
-            // base, so registering the bases waits out contention like the pass.
-            match CommitBuilder::new(Arc::new(dataset.clone()))
-                .with_retry_timeout(retry_timeout)
-                .with_skip_auto_cleanup(true)
-                .execute(transaction)
-                .await
+            .collect()
+    }
+
+    /// The oldest SSTables whose recorded rows and key bytes fit the batch
+    /// limits, without reading them. `None` when a keyed SSTable within reach
+    /// does not record them, so only reading its keys can bound the batch. A
+    /// first SSTable over a limit is a batch alone.
+    fn choose_recorded(&self, sstables: &[SsTable], keyed: bool) -> Option<Vec<SsTable>> {
+        let mut batch = Vec::new();
+        let (mut rows, mut key_bytes) = (0u64, 0u64);
+        for sstable in sstables.iter().take(self.max_batch_sstables) {
+            let (sstable_rows, sstable_key_bytes) = if keyed {
+                (sstable.physical_rows?, sstable.primary_key_bytes?)
+            } else {
+                (0, 0)
+            };
+            if !batch.is_empty()
+                && keyed
+                && (rows + sstable_rows > self.max_batch_keys
+                    || key_bytes + sstable_key_bytes > self.max_batch_key_bytes)
             {
-                Ok(committed) => *dataset = committed,
-                // A concurrent compactor of the same shard may have registered
-                // them first.
-                Err(error) => {
-                    dataset.checkout_latest().await?;
-                    if !missing(dataset)?.is_empty() {
-                        return Err(error);
-                    }
-                }
+                break;
+            }
+            rows += sstable_rows;
+            key_bytes += sstable_key_bytes;
+            batch.push(sstable.clone());
+        }
+        Some(batch)
+    }
+
+    /// Open `batch` concurrently. The batch ends before an SSTable it cannot
+    /// adopt; the pass that reaches it first reports why.
+    async fn load_batch(
+        &self,
+        base: &Dataset,
+        location: &MemWalLocation,
+        batch: Vec<SsTable>,
+        pk_ids: &[i32],
+    ) -> Result<Vec<LoadedSsTable>> {
+        let parallelism = base.table_state.object_store.io_parallelism().max(1);
+        let opened: Vec<Result<LoadedSsTable>> = futures::stream::iter(batch)
+            .map(|sstable| self.load(base, location, sstable, pk_ids))
+            .buffered(parallelism)
+            .collect()
+            .await;
+        let mut loaded = Vec::with_capacity(opened.len());
+        for (index, sstable) in opened.into_iter().enumerate() {
+            match sstable {
+                Ok(sstable) => loaded.push(sstable),
+                Err(error) if index == 0 => return Err(error),
+                Err(_) => break,
             }
         }
-        wanted
+        Ok(loaded)
+    }
+
+    /// The plan of a batch the tasks resolve: base splits for the join, and
+    /// each SSTable assigned to one task, which writes its deletion vector and
+    /// copies its index segments. No key is read and nothing is committed.
+    #[allow(clippy::too_many_arguments)]
+    fn tasks_plan(
+        &self,
+        dataset: &Dataset,
+        watermark: Option<u64>,
+        pk_ids: Vec<i32>,
+        loaded: Vec<LoadedSsTable>,
+        remaining_sstables: usize,
+        timings: CompactByReferenceTimings,
+        started: Instant,
+    ) -> ByReferenceCompactionPlan {
+        let plan_id = Uuid::new_v4();
+        let read_version = dataset.manifest().version;
+        let sstable_uris: Vec<String> = loaded
             .iter()
-            .map(|wanted| match wanted {
-                Some((name, path, managed)) => find_base(dataset, name, path, *managed)?
-                    .map(Some)
-                    .ok_or_else(|| {
-                        Error::internal(format!("base path {name:?} was not registered"))
-                    }),
-                None => Ok(None),
+            .map(|sstable| sstable.dataset.uri().to_string())
+            .collect();
+        let planned: Vec<PlannedSsTable> = loaded
+            .iter()
+            .map(|sstable| {
+                let mut masked = RoaringBitmap::new();
+                masked.insert_range(0..sstable.physical_rows as u32);
+                masked -= &sstable.live;
+                PlannedSsTable {
+                    sstable: sstable.sstable.clone(),
+                    uri: sstable.dataset.uri().to_string(),
+                    fragment: sstable.fragment.clone(),
+                    data_file: sstable.data_file.clone(),
+                    physical_rows: sstable.physical_rows,
+                    masked,
+                    hidden_rows: 0,
+                    base_id: None,
+                    managed: sstable.dataset.manifest().has_managed_blobs(),
+                }
             })
-            .collect()
+            .collect();
+        let mut splits = if pk_ids.is_empty() {
+            Vec::new()
+        } else {
+            split_fragments(&dataset.manifest().fragments, self.split_rows)
+        };
+        if splits.is_empty() && !planned.is_empty() {
+            splits.push(Vec::new());
+        }
+        let task_count = splits.len();
+        let mut owned = vec![Vec::new(); task_count];
+        for (index, sstable) in planned.iter().enumerate() {
+            owned[index % task_count].push(OwnedSsTable {
+                index,
+                physical_rows: sstable.physical_rows,
+                fragment_id: sstable.fragment.id,
+                masked: sstable.masked.clone(),
+            });
+        }
+        let tasks = splits
+            .into_iter()
+            .zip(owned)
+            .enumerate()
+            .map(
+                |(task_index, (fragment_ids, owned_sstables))| ByReferenceCompactionTask {
+                    plan_id,
+                    task_index,
+                    read_version,
+                    fragment_ids,
+                    key_field_ids: pk_ids.clone(),
+                    sstable_uris: sstable_uris.clone(),
+                    join_strategy: self.join_strategy,
+                    commit_work: ByReferenceCommitWork::Tasks,
+                    owned_sstables,
+                    task_count,
+                    adopt_indexes: self.adopt_indexes,
+                },
+            )
+            .collect();
+        ByReferenceCompactionPlan {
+            plan_id,
+            read_version,
+            dir_id: self.dir_id.clone(),
+            shard_id: self.shard_id,
+            start_watermark: watermark,
+            key_field_ids: pk_ids,
+            sstables: planned,
+            remaining_sstables,
+            batch_keys: 0,
+            tasks,
+            adopt_indexes: self.adopt_indexes,
+            split_rows: self.split_rows,
+            split_concurrency: self.split_concurrency,
+            join_strategy: self.join_strategy,
+            commit_work: ByReferenceCommitWork::Tasks,
+            retry_timeout_ms: self
+                .retry_timeout
+                .saturating_sub(started.elapsed())
+                .as_millis() as u64,
+            timings,
+        }
     }
 
     async fn load(
@@ -1341,6 +1906,74 @@ fn check_consecutive(sstables: &[SsTable], watermark: Option<u64>) -> Result<()>
 /// dataset root, or, unless the SSTable stores Managed blobs, which only a
 /// root binding resolves, its `data/` directory. A base of that name bound
 /// elsewhere is an error rather than a place to adopt into.
+/// Register a base path for every `wanted` base, unless an earlier attempt or
+/// a concurrent compactor already did: an SSTable's `data/` directory, or its
+/// root as a dataset root when it stores Managed blobs, so their descriptors
+/// resolve under its own `_blobs/`. Returns the base id of each entry, `None`
+/// for an SSTable with no row to adopt.
+async fn ensure_bases(
+    dataset: &mut Dataset,
+    wanted: &[Option<WantedBase>],
+    retry_timeout: Duration,
+) -> Result<Vec<Option<u32>>> {
+    let missing = |dataset: &Dataset| -> Result<Vec<BasePath>> {
+        let mut missing = Vec::new();
+        for base in wanted.iter().flatten() {
+            if find_base(dataset, &base.name, &base.root, base.managed)?.is_none() {
+                let bound = if base.managed {
+                    base.root.clone()
+                } else {
+                    format!("{}/{DATA_DIR}", base.root)
+                };
+                // Removed by the commit that drops its last reference, once a
+                // later pass, rewrite or delete supersedes the generation's
+                // rows. A rewrite that keeps Managed descriptors naming it
+                // lists it in `managed_base_ids`.
+                missing.push(
+                    BasePath::new(0, bound, Some(base.name.clone()), base.managed)
+                        .removed_when_unreferenced(),
+                );
+            }
+        }
+        Ok(missing)
+    };
+    let new_bases = missing(dataset)?;
+    if !new_bases.is_empty() {
+        let transaction = Transaction::new(
+            dataset.manifest().version,
+            Operation::UpdateBases { new_bases },
+            None,
+        );
+        // Other shards' passes and index catch-up commit to the same table,
+        // so registering the bases waits out contention like the pass.
+        match CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_retry_timeout(retry_timeout)
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await
+        {
+            Ok(committed) => *dataset = committed,
+            Err(error) => {
+                dataset.checkout_latest().await?;
+                if !missing(dataset)?.is_empty() {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    wanted
+        .iter()
+        .map(|wanted| match wanted {
+            Some(base) => find_base(dataset, &base.name, &base.root, base.managed)?
+                .map(Some)
+                .ok_or_else(|| {
+                    Error::internal(format!("base path {:?} was not registered", base.name))
+                }),
+            None => Ok(None),
+        })
+        .collect()
+}
+
 fn find_base(dataset: &Dataset, name: &str, root: &str, managed: bool) -> Result<Option<u32>> {
     let Some(base) = dataset
         .manifest()
@@ -1458,7 +2091,7 @@ pub async fn commit_compaction_by_reference(
 
 async fn commit_plan(
     dataset: Arc<Dataset>,
-    plan: ByReferenceCompactionPlan,
+    mut plan: ByReferenceCompactionPlan,
     results: Vec<ByReferenceTaskResult>,
     keys: Option<Arc<BatchKeys>>,
     join_ms: u64,
@@ -1469,6 +2102,7 @@ async fn commit_plan(
     let mut scanned_base_rows = 0u64;
     let mut seen = vec![false; plan.tasks.len()];
     let mut join_tasks = Vec::new();
+    let mut task_work = Vec::new();
     for result in results {
         if result.plan_id != plan.plan_id
             || result.read_version != plan.read_version
@@ -1484,12 +2118,27 @@ async fn commit_plan(
         replaced |= &result.deleted_rows;
         scanned_base_rows += result.scanned_rows;
         join_tasks.push(result.stats.clone());
+        if plan.commit_work == ByReferenceCommitWork::Tasks {
+            task_work.push((
+                result.task_index,
+                result.work.ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "join task result {} carries no task work, which its plan expects",
+                        result.task_index
+                    ))
+                })?,
+            ));
+        }
     }
     if let Some(missing) = seen.iter().position(|seen| !seen) {
         return Err(Error::invalid_input(format!(
             "the result of join task {missing} is missing"
         )));
     }
+    let mut prepared = match plan.commit_work {
+        ByReferenceCommitWork::Tasks => Some(PreparedTaskWork::collect(&mut plan, task_work)?),
+        ByReferenceCommitWork::Committer => None,
+    };
 
     let mut timings = plan.timings.clone();
     timings.lookup_ms += join_ms;
@@ -1499,25 +2148,67 @@ async fn commit_plan(
     } else {
         dataset.checkout_version(plan.read_version).await?
     };
-    let keys = match keys {
+    // The tasks' plan registers no base: look each up at the latest version,
+    // registering any its caller left unregistered. The adoption still
+    // commits at the tasks' read version, so concurrent deletions rebase.
+    let mut bases_registered_in_commit = false;
+    if let Some(prepared) = &prepared {
+        let step = Instant::now();
+        let mut latest = dataset.clone();
+        latest.checkout_latest().await?;
+        let wanted = prepared.wanted_bases(&plan);
+        for base in wanted.iter().flatten() {
+            if find_base(&latest, &base.name, &base.root, base.managed)?.is_none() {
+                bases_registered_in_commit = true;
+            }
+        }
+        let base_ids = ensure_bases(
+            &mut latest,
+            &wanted,
+            retry_timeout.saturating_sub(started.elapsed()),
+        )
+        .await
+        .map_err(|error| in_step("registering base paths", error))?;
+        for (sstable, base_id) in plan.sstables.iter_mut().zip(base_ids) {
+            sstable.base_id = base_id;
+        }
+        timings.register_bases_ms += elapsed_ms(step);
+    }
+    let mut keys = match keys {
         Some(keys) => Some(keys),
-        None if !plan.key_field_ids.is_empty() => Some(Arc::new(
+        None if prepared.is_none() && !plan.key_field_ids.is_empty() => Some(Arc::new(
             read_batch_keys(&dataset, &plan.sstable_uris(), &plan.key_field_ids, true).await?,
         )),
         None => None,
     };
-    let filter = keys.as_ref().map(|keys| keys.filter(&plan.key_field_ids));
+    let filter = match &prepared {
+        Some(prepared) => prepared.filter.clone(),
+        None => keys.as_ref().map(|keys| keys.filter(&plan.key_field_ids)),
+    };
     let last = plan.compacted_generation();
 
     let mut attempts = 0u32;
+    let mut committer_fallback = false;
     loop {
         attempts += 1;
         let step = Instant::now();
-        let (new_fragments, adopted_rows) = adopted_fragments(&dataset, &plan.sstables).await?;
+        let (new_fragments, adopted_rows) = match &prepared {
+            Some(prepared) => prepared.adopted_fragments(&plan),
+            None => adopted_fragments(&dataset, &plan.sstables).await?,
+        };
         let AppliedDeletions {
             updated_fragments,
             removed_fragment_ids,
-        } = apply_deletions(dataset.table_view(), &replaced).await?;
+        } = match prepared
+            .as_mut()
+            .and_then(|prepared| prepared.base_deletions.take())
+        {
+            Some(applied) => applied,
+            None => {
+                committer_fallback = prepared.is_some();
+                apply_deletions(dataset.table_view(), &replaced).await?
+            }
+        };
         let operation = Operation::Update {
             removed_fragment_ids,
             updated_fragments,
@@ -1571,6 +2262,9 @@ async fn commit_plan(
                     index_adoption: IndexAdoptionOutcomes::default(),
                     removed_bases,
                     attempts,
+                    commit_work: plan.commit_work,
+                    committer_fallback,
+                    bases_registered_in_commit,
                     timings: timings.clone(),
                 };
                 info!(
@@ -1588,15 +2282,30 @@ async fn commit_plan(
                     let step = Instant::now();
                     let adopted: Vec<usize> = new_fragments.iter().map(|(i, _)| *i).collect();
                     let outcomes = &mut stats.index_adoption;
-                    match adopt_index_segments(
-                        committed,
-                        &plan.sstables,
-                        &adopted,
-                        remaining,
-                        outcomes,
-                    )
-                    .await
-                    {
+                    let adoption = match &prepared {
+                        Some(prepared) => {
+                            adopt_staged_segments(
+                                committed,
+                                &plan.sstables,
+                                &prepared.sstables,
+                                &adopted,
+                                remaining,
+                                outcomes,
+                            )
+                            .await
+                        }
+                        None => {
+                            adopt_index_segments(
+                                committed,
+                                &plan.sstables,
+                                &adopted,
+                                remaining,
+                                outcomes,
+                            )
+                            .await
+                        }
+                    };
+                    match adoption {
                         Ok(Some((count, version))) => {
                             stats.adopted_index_segments = count;
                             stats.index_version = Some(version);
@@ -1656,6 +2365,15 @@ async fn commit_plan(
             let start = u64::from(RowAddress::new_from_parts(id as u32, 0));
             replaced.remove_range(start..start + (1 << 32));
         }
+        // The tasks' keys stay with them: read the batch's keys once to join
+        // the changed fragments here.
+        if keys.is_none() && !changed.is_empty() && !plan.key_field_ids.is_empty() {
+            let step = Instant::now();
+            keys = Some(Arc::new(
+                read_batch_keys(&latest, &plan.sstable_uris(), &plan.key_field_ids, false).await?,
+            ));
+            timings.lookup_ms += elapsed_ms(step);
+        }
         if let Some(keys) = &keys
             && !changed.is_empty()
         {
@@ -1679,6 +2397,10 @@ async fn commit_plan(
                     key_field_ids: plan.key_field_ids.clone(),
                     sstable_uris: Vec::new(),
                     join_strategy: plan.join_strategy,
+                    commit_work: ByReferenceCommitWork::Committer,
+                    owned_sstables: Vec::new(),
+                    task_count: 0,
+                    adopt_indexes: false,
                 })
                 .collect();
             let joined = join_in_process(
@@ -1700,6 +2422,128 @@ async fn commit_plan(
             latest.manifest().version
         );
         dataset = latest;
+    }
+}
+
+/// What the tasks of a [`ByReferenceCommitWork::Tasks`] plan prepared for its
+/// commit.
+struct PreparedTaskWork {
+    /// The base deletion vectors the tasks wrote at the plan's read version,
+    /// until a retried commit writes them itself.
+    base_deletions: Option<AppliedDeletions>,
+    /// Per SSTable of the plan.
+    sstables: Vec<OwnedResult>,
+    filter: Option<KeyExistenceFilter>,
+}
+
+impl PreparedTaskWork {
+    /// Merge the work of every task, checking that the tasks resolved the
+    /// batch alike, wrote disjoint fragments and covered every SSTable once.
+    /// Records the resolution in `plan`.
+    fn collect(plan: &mut ByReferenceCompactionPlan, work: Vec<(usize, TaskWork)>) -> Result<Self> {
+        let mut sstables: Vec<Option<OwnedResult>> = vec![None; plan.sstables.len()];
+        let mut applied = AppliedDeletions::default();
+        let mut fragments = HashSet::new();
+        let mut hashes = HashSet::with_capacity(work.iter().map(|(_, w)| w.key_hashes.len()).sum());
+        let mut resolution = None;
+        for (task_index, work) in work {
+            if *resolution.get_or_insert((work.resolution, work.batch_keys))
+                != (work.resolution, work.batch_keys)
+            {
+                return Err(Error::invalid_input(format!(
+                    "join task {task_index} resolved the batch differently from another task"
+                )));
+            }
+            for id in work
+                .updated_fragments
+                .iter()
+                .map(|fragment| fragment.id)
+                .chain(work.removed_fragment_ids.iter().copied())
+            {
+                if !fragments.insert(id) {
+                    return Err(Error::invalid_input(format!(
+                        "join task {task_index} wrote fragment {id}, which another task wrote"
+                    )));
+                }
+            }
+            applied.updated_fragments.extend(work.updated_fragments);
+            applied
+                .removed_fragment_ids
+                .extend(work.removed_fragment_ids);
+            hashes.extend(work.key_hashes);
+            for owned in work.sstables {
+                match sstables.get_mut(owned.index) {
+                    Some(slot @ None) => *slot = Some(owned),
+                    _ => {
+                        return Err(Error::invalid_input(format!(
+                            "join task {task_index} returned SSTable {}, which the plan does not \
+                             have or another task returned",
+                            owned.index
+                        )));
+                    }
+                }
+            }
+        }
+        let sstables = sstables
+            .into_iter()
+            .enumerate()
+            .map(|(index, owned)| {
+                owned.ok_or_else(|| {
+                    Error::invalid_input(format!("no join task returned SSTable {index}"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        applied
+            .updated_fragments
+            .sort_by_key(|fragment| fragment.id);
+        applied.removed_fragment_ids.sort_unstable();
+        for (planned, owned) in plan.sstables.iter_mut().zip(&sstables) {
+            planned.hidden_rows = owned.hidden_rows;
+            planned.base_id = None;
+        }
+        plan.batch_keys = resolution.map_or(0, |(_, keys)| keys);
+        let filter = (!plan.key_field_ids.is_empty()).then(|| KeyExistenceFilter {
+            field_ids: plan.key_field_ids.clone(),
+            filter: FilterType::Xxh64Set(hashes),
+        });
+        Ok(Self {
+            base_deletions: Some(applied),
+            sstables,
+            filter,
+        })
+    }
+
+    /// The base each SSTable with a row to adopt needs.
+    fn wanted_bases(&self, plan: &ByReferenceCompactionPlan) -> Vec<Option<WantedBase>> {
+        plan.sstables
+            .iter()
+            .zip(&self.sstables)
+            .map(|(sstable, owned)| {
+                (owned.visible_rows > 0).then(|| WantedBase {
+                    name: mem_wal_base_name(&plan.dir_id, &plan.shard_id, &sstable.sstable.path),
+                    root: sstable.uri.trim_end_matches('/').to_string(),
+                    managed: sstable.managed,
+                })
+            })
+            .collect()
+    }
+
+    /// The fragments the plan adds, with the deletion vectors the tasks wrote,
+    /// each with the index of its SSTable, and the live rows they contribute.
+    fn adopted_fragments(&self, plan: &ByReferenceCompactionPlan) -> (Vec<(usize, Fragment)>, u64) {
+        let mut fragments = Vec::new();
+        let mut rows = 0u64;
+        for (index, (sstable, owned)) in plan.sstables.iter().zip(&self.sstables).enumerate() {
+            let Some(base_id) = sstable.base_id else {
+                continue;
+            };
+            rows += owned.visible_rows;
+            fragments.push((
+                index,
+                adopted_fragment(sstable, base_id, owned.deletion_file.clone()),
+            ));
+        }
+        (fragments, rows)
     }
 }
 
@@ -2061,11 +2905,24 @@ fn insert_key_hash(
     row: usize,
     key_names: &[String],
 ) -> Result<()> {
+    hashes.insert(key_hash(batch, row, key_names)?);
+    Ok(())
+}
+
+/// The hash the commit's exact key set carries for the key of `row`.
+fn key_hash(batch: &RecordBatch, row: usize, key_names: &[String]) -> Result<u64> {
     let key = extract_key_value_from_batch(batch, row, key_names).ok_or_else(|| {
         Error::invalid_input("a primary key of the batch is null or of an unsupported type")
     })?;
-    hashes.insert(key.xxh64());
-    Ok(())
+    Ok(key.xxh64())
+}
+
+/// The task, of `partitions`, that hashes the row-format `key` for the
+/// commit's key set. Stable across processes.
+fn key_partition(key: &[u8], partitions: u64) -> usize {
+    let mut hasher = FxHasher::default();
+    hasher.write(key);
+    (hasher.finish() % partitions.max(1)) as usize
 }
 
 /// Names of the first `count` columns of `batch`: its key columns.
@@ -2133,6 +2990,175 @@ async fn resolve_incoming(
     Ok(keys)
 }
 
+/// A batch as each [`ByReferenceCommitWork::Tasks`] task resolves it from the
+/// keys it reads for its join.
+struct ResolvedBatch {
+    /// Every key the batch carries, tombstoned ones included.
+    keys: BatchKeys,
+    /// Per SSTable of the plan, the offsets the pass hides: superseded rows
+    /// and tombstones.
+    hidden: Vec<RoaringBitmap>,
+    /// The plan's SSTables, opened.
+    sstables: Vec<Arc<Dataset>>,
+    /// Per requested key partition, the hashes of its keys.
+    hashes: HashMap<usize, Vec<u64>>,
+    /// Digest of the resolution, equal for every task of a plan.
+    digest: u64,
+    io_ms: u64,
+    resolve_ms: u64,
+}
+
+/// Read the keys and tombstones of the SSTables at `uris`, all at once, then
+/// resolve them newest generation first like [`resolve_incoming`]. Hashes the
+/// keys of the `wanted` partitions, of `partitions`, for the commit's exact
+/// key set.
+async fn resolve_batch(
+    base: &Dataset,
+    uris: &[String],
+    pk_ids: &[i32],
+    partitions: usize,
+    wanted: &[usize],
+) -> Result<ResolvedBatch> {
+    let started = Instant::now();
+    let params = sstable_store_params(base).await?;
+    let parallelism = base.table_state.object_store.io_parallelism().max(1);
+    // Owned URIs keep the read futures `Send` for every caller lifetime.
+    let read: Vec<(Arc<Dataset>, Vec<RecordBatch>, bool)> = futures::stream::iter(uris.to_vec())
+        .map(|uri: String| {
+            let params = params.clone();
+            async move {
+                let sstable = open_sstable(base, params.as_ref(), &uri).await?;
+                if pk_ids.is_empty() {
+                    return Ok((sstable, Vec::new(), false));
+                }
+                let schema = sstable.schema();
+                let mut columns = pk_ids
+                    .iter()
+                    .map(|id| schema.field_path(*id))
+                    .collect::<Result<Vec<_>>>()?;
+                let has_tombstone = schema.field(TOMBSTONE).is_some();
+                if has_tombstone {
+                    columns.push(TOMBSTONE.to_string());
+                }
+                let mut scanner = sstable.scan();
+                scanner.project(&columns)?;
+                scanner.with_row_address();
+                let batches: Vec<RecordBatch> =
+                    scanner.try_into_stream().await?.try_collect().await?;
+                Ok::<_, Error>((sstable, batches, has_tombstone))
+            }
+        })
+        .buffered(parallelism)
+        .try_collect()
+        .await?;
+    let io_ms = elapsed_ms(started);
+
+    let step = Instant::now();
+    let mut keys = BatchKeys::new(base, pk_ids)?;
+    let mut hidden = vec![RoaringBitmap::new(); read.len()];
+    let mut hashes: HashMap<usize, Vec<u64>> = wanted
+        .iter()
+        .map(|partition| (*partition, Vec::new()))
+        .collect();
+    for (index, (_, batches, has_tombstone)) in read.iter().enumerate().rev() {
+        for batch in batches {
+            let key_columns: Vec<ArrayRef> =
+                (0..pk_ids.len()).map(|i| batch.column(i).clone()).collect();
+            let rows = keys.converter.convert_columns(&key_columns)?;
+            let tombstones = has_tombstone.then(|| batch.column(pk_ids.len()).as_boolean().clone());
+            let names = key_names(batch, pk_ids.len());
+            for (row, offset) in row_offsets(batch)?.into_iter().enumerate() {
+                let key = rows.row(row);
+                let key: &[u8] = key.as_ref();
+                if keys.keys.contains(key) {
+                    hidden[index].insert(offset);
+                    continue;
+                }
+                if tombstones
+                    .as_ref()
+                    .is_some_and(|t| t.is_valid(row) && t.value(row))
+                {
+                    hidden[index].insert(offset);
+                }
+                if let Some(partition) = hashes.get_mut(&key_partition(key, partitions as u64)) {
+                    partition.push(key_hash(batch, row, &names)?);
+                }
+                keys.keys.insert(key.into());
+            }
+        }
+    }
+    let mut digest = blake3::Hasher::new();
+    digest.update(&(keys.keys.len() as u64).to_le_bytes());
+    for bitmap in &hidden {
+        let mut bytes = Vec::with_capacity(bitmap.serialized_size());
+        bitmap
+            .serialize_into(&mut bytes)
+            .map_err(|error| Error::internal(format!("serializing a bitmap: {error}")))?;
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(&bytes);
+    }
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest.finalize().as_bytes()[..8]);
+    keys.io_ms = io_ms;
+    keys.build_ms = elapsed_ms(step);
+    Ok(ResolvedBatch {
+        resolve_ms: keys.build_ms,
+        keys,
+        hidden,
+        sstables: read.into_iter().map(|(sstable, _, _)| sstable).collect(),
+        hashes,
+        digest: u64::from_le_bytes(first),
+        io_ms,
+    })
+}
+
+/// The deletion file of an adopted fragment that hides `masked`, named for a
+/// fragment id the commit assigns. `None` when it hides nothing.
+async fn adopted_deletion_file(
+    dataset: &Dataset,
+    masked: &RoaringBitmap,
+) -> Result<Option<DeletionFile>> {
+    if masked.is_empty() {
+        return Ok(None);
+    }
+    let file = write_deletion_file(
+        &dataset.table_state.base,
+        UNASSIGNED_FRAGMENT_ID,
+        dataset.manifest().version,
+        &DeletionVector::from(masked.clone()),
+        dataset.table_state.object_store.as_ref(),
+        dataset.inline_deletions_max_bytes()?,
+    )
+    .await?;
+    Ok(file.map(|mut file| {
+        if file.inline.is_none() && file.path.is_none() {
+            file.path = Some(relative_deletion_file_path(UNASSIGNED_FRAGMENT_ID, &file));
+        }
+        file
+    }))
+}
+
+/// The fragment that adopts `sstable` through base `base_id`.
+fn adopted_fragment(
+    sstable: &PlannedSsTable,
+    base_id: u32,
+    deletion_file: Option<DeletionFile>,
+) -> Fragment {
+    let mut data_file = sstable.data_file.clone();
+    data_file.base_id = Some(base_id);
+    Fragment {
+        id: 0,
+        files: vec![data_file],
+        overlays: vec![],
+        deletion_file,
+        row_id_meta: None,
+        physical_rows: Some(sstable.physical_rows as usize),
+        last_updated_at_version_meta: None,
+        created_at_version_meta: None,
+        ..sstable.fragment.clone()
+    }
+}
+
 /// The fragments a plan adds, each with the index of its SSTable in
 /// `sstables`, and the live rows they contribute.
 async fn adopted_fragments(
@@ -2146,39 +3172,8 @@ async fn adopted_fragments(
             continue;
         };
         adopted_rows += sstable.visible_rows();
-        let deletion_file = if sstable.masked.is_empty() {
-            None
-        } else {
-            let file = write_deletion_file(
-                &dataset.table_state.base,
-                UNASSIGNED_FRAGMENT_ID,
-                dataset.manifest().version,
-                &DeletionVector::from(sstable.masked.clone()),
-                dataset.table_state.object_store.as_ref(),
-                dataset.inline_deletions_max_bytes()?,
-            )
-            .await?;
-            file.map(|mut file| {
-                if file.inline.is_none() && file.path.is_none() {
-                    file.path = Some(relative_deletion_file_path(UNASSIGNED_FRAGMENT_ID, &file));
-                }
-                file
-            })
-        };
-        let mut data_file = sstable.data_file.clone();
-        data_file.base_id = Some(base_id);
-        let fragment = Fragment {
-            id: 0,
-            files: vec![data_file],
-            overlays: vec![],
-            deletion_file,
-            row_id_meta: None,
-            physical_rows: Some(sstable.physical_rows as usize),
-            last_updated_at_version_meta: None,
-            created_at_version_meta: None,
-            ..sstable.fragment.clone()
-        };
-        fragments.push((index, fragment));
+        let deletion_file = adopted_deletion_file(dataset, &sstable.masked).await?;
+        fragments.push((index, adopted_fragment(sstable, base_id, deletion_file)));
     }
     Ok((fragments, adopted_rows))
 }
@@ -2303,6 +3298,103 @@ mod roaring_treemap_bytes {
     ) -> Result<RoaringTreemap, D::Error> {
         let bytes = Vec::<u8>::deserialize(deserializer)?;
         RoaringTreemap::deserialize_from(&bytes[..]).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Standard base64 with padding, so large binary fields of a task result stay
+/// compact in JSON.
+mod base64_text {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn encode(bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            let n = (u32::from(chunk[0]) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    text.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+                } else {
+                    text.push('=');
+                }
+            }
+        }
+        text
+    }
+
+    pub fn decode(text: &str) -> Option<Vec<u8>> {
+        let text = text.as_bytes();
+        if !text.len().is_multiple_of(4) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(text.len() / 4 * 3);
+        for (number, chunk) in text.chunks(4).enumerate() {
+            let last = number + 1 == text.len() / 4;
+            let mut n = 0u32;
+            let mut pad = 0usize;
+            for (i, &c) in chunk.iter().enumerate() {
+                let value = match c {
+                    b'A'..=b'Z' => c - b'A',
+                    b'a'..=b'z' => c - b'a' + 26,
+                    b'0'..=b'9' => c - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    b'=' if last && i >= 2 => {
+                        pad += 1;
+                        0
+                    }
+                    _ => return None,
+                };
+                if pad > 0 && c != b'=' {
+                    return None;
+                }
+                n = (n << 6) | u32::from(value);
+            }
+            bytes.extend_from_slice(&[(n >> 16) as u8, (n >> 8) as u8, n as u8][..3 - pad]);
+        }
+        Some(bytes)
+    }
+}
+
+mod bytes_base64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::base64_text::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        super::base64_text::decode(&text).ok_or_else(|| serde::de::Error::custom("invalid base64"))
+    }
+}
+
+/// A list of `u64`, as the base64 of their little-endian bytes.
+mod u64s_base64 {
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(values: &[u64], serializer: S) -> Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        super::bytes_base64::serialize(&bytes, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u64>, D::Error> {
+        let bytes = super::bytes_base64::deserialize(deserializer)?;
+        if !bytes.len().is_multiple_of(8) {
+            return Err(serde::de::Error::custom(
+                "u64 list is not a multiple of 8 bytes",
+            ));
+        }
+        Ok(bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect())
     }
 }
 
@@ -2445,40 +3537,9 @@ async fn adopt_index_segments(
         // shares a fragment with a segment committed since would index that
         // fragment's rows twice.
         let latest_indices = dataset.load_indices().await?;
-        let fragments: RoaringBitmap = dataset
-            .manifest()
-            .fragments
-            .iter()
-            .filter_map(|fragment| u32::try_from(fragment.id).ok())
-            .collect();
+        let fragments = fragment_ids(&dataset);
         pending.retain(|name, (_, segments)| {
-            let covered = segments
-                .iter()
-                .filter_map(|segment| segment.fragment_bitmap.as_ref())
-                .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
-            let existing: Vec<_> = latest_indices
-                .iter()
-                .filter(|index| index.name == *name)
-                .collect();
-            if existing.is_empty()
-                || existing
-                    .iter()
-                    .any(|index| index.fields != segments[0].fields)
-                || !covered.is_subset(&fragments)
-            {
-                outcomes.skipped_stale += 1;
-                return false;
-            }
-            if existing.iter().any(|index| {
-                index
-                    .fragment_bitmap
-                    .as_ref()
-                    .is_none_or(|bitmap| !bitmap.is_disjoint(&covered))
-            }) {
-                outcomes.skipped_overlap += 1;
-                return false;
-            }
-            true
+            keep_adoptable(&latest_indices, &fragments, name, segments, outcomes)
         });
         if pending.is_empty() {
             return Ok(None);
@@ -2533,6 +3594,135 @@ async fn adopt_index_segments(
                 if outcomes.retries == 0 {
                     outcomes.merged_segments = 0;
                 }
+                outcomes.retries += 1;
+                dataset.checkout_latest().await?;
+            }
+            Err(error) => {
+                outcomes.failed += pending.len();
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Ids of `dataset`'s fragments.
+fn fragment_ids(dataset: &Dataset) -> RoaringBitmap {
+    dataset
+        .manifest()
+        .fragments
+        .iter()
+        .filter_map(|fragment| u32::try_from(fragment.id).ok())
+        .collect()
+}
+
+/// Whether index `name` can still adopt `segments`: it exists with the same
+/// fields, every adopted fragment is still present, and no committed segment
+/// already covers one of them. Counts a skipped index in `outcomes`.
+fn keep_adoptable(
+    latest_indices: &[IndexMetadata],
+    fragments: &RoaringBitmap,
+    name: &str,
+    segments: &[IndexMetadata],
+    outcomes: &mut IndexAdoptionOutcomes,
+) -> bool {
+    let covered = segments
+        .iter()
+        .filter_map(|segment| segment.fragment_bitmap.as_ref())
+        .fold(RoaringBitmap::new(), |acc, bitmap| acc | bitmap);
+    let existing: Vec<_> = latest_indices
+        .iter()
+        .filter(|index| index.name == name)
+        .collect();
+    if existing.is_empty()
+        || existing
+            .iter()
+            .any(|index| index.fields != segments[0].fields)
+        || !covered.is_subset(fragments)
+    {
+        outcomes.skipped_stale += 1;
+        return false;
+    }
+    if existing.iter().any(|index| {
+        index
+            .fragment_bitmap
+            .as_ref()
+            .is_none_or(|bitmap| !bitmap.is_disjoint(&covered))
+    }) {
+        outcomes.skipped_overlap += 1;
+        return false;
+    }
+    true
+}
+
+/// Commit the index segments the tasks copied, unchanged: each covers its
+/// adopted fragment and reads the SSTable's fragment id as the adopted one
+/// through its local fragment aliases. Nothing is merged, so an index gains
+/// one segment per SSTable until index maintenance consolidates them. Returns
+/// the number of segments committed and the version that committed them.
+async fn adopt_staged_segments(
+    mut dataset: Dataset,
+    sstables: &[PlannedSsTable],
+    owned: &[OwnedResult],
+    adopted: &[usize],
+    retry_timeout: Duration,
+    outcomes: &mut IndexAdoptionOutcomes,
+) -> Result<Option<(usize, u64)>> {
+    let started = Instant::now();
+    let mut pending: BTreeMap<String, Vec<IndexMetadata>> = BTreeMap::new();
+    for index in adopted {
+        let sstable = &sstables[*index];
+        let Some(fragment_id) = sstable
+            .base_id
+            .and_then(|base_id| adopted_fragment_id(&dataset, &sstable.data_file, base_id))
+        else {
+            continue;
+        };
+        for staged in &owned[*index].segments {
+            let proto = pb::IndexMetadata::decode(staged.metadata.as_slice()).map_err(|error| {
+                Error::invalid_input(format!("decoding a staged index segment: {error}"))
+            })?;
+            let mut segment = IndexMetadata::try_from(proto)?;
+            segment.dataset_version = dataset.manifest().version;
+            segment.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment_id]));
+            if staged.stored_fragment_id != fragment_id {
+                segment.local_fragment_aliases =
+                    BTreeMap::from([(staged.stored_fragment_id, fragment_id)]);
+            }
+            pending
+                .entry(segment.name.clone())
+                .or_default()
+                .push(segment);
+        }
+    }
+    loop {
+        let latest_indices = dataset.load_indices().await?;
+        let fragments = fragment_ids(&dataset);
+        pending.retain(|name, segments| {
+            keep_adoptable(&latest_indices, &fragments, name, segments, outcomes)
+        });
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        let transaction = Transaction::new(
+            dataset.manifest().version,
+            Operation::CreateIndex {
+                new_indices: pending.values().flatten().cloned().collect(),
+                removed_indices: vec![],
+            },
+            None,
+        );
+        let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_retry_timeout(retry_timeout.saturating_sub(started.elapsed()))
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await;
+        match committed {
+            Ok(committed) => {
+                outcomes.adopted += pending.len();
+                let count = pending.values().map(Vec::len).sum();
+                return Ok(Some((count, committed.manifest().version)));
+            }
+            Err(error) if is_conflict(&error) && outcomes.retries < MAX_INDEX_ADOPTION_RETRIES => {
                 outcomes.retries += 1;
                 dataset.checkout_latest().await?;
             }
