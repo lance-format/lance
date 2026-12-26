@@ -97,7 +97,7 @@ pub struct UpdateBuilder {
     /// The dataset snapshot to update.
     dataset: Arc<Dataset>,
     /// The condition to apply to find matching rows to update. If None, all rows are updated.
-    condition: Option<Expr>,
+    condition: Option<UpdateCondition>,
     /// Original SQL assignments by the resolved names of the assigned field's
     /// path, replanned against each attempt's schema. No path is a prefix of
     /// another.
@@ -108,6 +108,33 @@ pub struct UpdateBuilder {
     retry_timeout: Duration,
     data_storage_version: Option<LanceFileVersion>,
     transaction_properties: Option<Arc<HashMap<String, String>>>,
+}
+
+/// The row filter of an update as the caller gave it, planned again against each
+/// attempt's schema. Planning bakes in the column types of one schema: on an
+/// `Int32` column, `x < 3000000000` becomes a check that accepts every value,
+/// which would match the wrong rows once a concurrent change makes `x` an `Int64`.
+#[derive(Debug, Clone)]
+enum UpdateCondition {
+    Sql(String),
+    Expr(Expr),
+}
+
+impl UpdateCondition {
+    fn plan(&self, schema: &LanceSchema) -> Result<Expr> {
+        let planner = Planner::new(Arc::new(UpdateBuilder::filterable_schema(schema)));
+        let expr = match self {
+            Self::Sql(filter) => planner
+                .parse_filter(filter)
+                .map_err(box_error)
+                .context(InvalidInputSnafu {})?,
+            Self::Expr(expr) => expr.clone(),
+        };
+        planner
+            .optimize_expr(expr)
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})
+    }
 }
 
 impl UpdateBuilder {
@@ -127,8 +154,12 @@ impl UpdateBuilder {
         &self.dataset
     }
 
-    pub(crate) fn condition(&self) -> Option<&Expr> {
-        self.condition.as_ref()
+    /// The condition planned against the builder's dataset.
+    pub(crate) fn planned_condition(&self) -> Result<Option<Expr>> {
+        self.condition
+            .as_ref()
+            .map(|condition| condition.plan(self.dataset.schema()))
+            .transpose()
     }
 
     fn filterable_schema(dataset_schema: &lance_core::datatypes::Schema) -> ArrowSchema {
@@ -144,13 +175,7 @@ impl UpdateBuilder {
     }
 
     pub fn update_where(self, filter: &str) -> Result<Self> {
-        let filter_schema = Self::filterable_schema(self.dataset.schema());
-        let planner = Planner::new(Arc::new(filter_schema));
-        let expr = planner
-            .parse_filter(filter)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
-        self.update_where_expr(expr)
+        self.with_condition(UpdateCondition::Sql(filter.to_owned()))
     }
 
     /// Set the row filter from a DataFusion expression.
@@ -169,15 +194,14 @@ impl UpdateBuilder {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn update_where_expr(mut self, expr: Expr) -> Result<Self> {
-        let filter_schema = Self::filterable_schema(self.dataset.schema());
-        let planner = Planner::new(Arc::new(filter_schema));
-        self.condition = Some(
-            planner
-                .optimize_expr(expr)
-                .map_err(box_error)
-                .context(InvalidInputSnafu {})?,
-        );
+    pub fn update_where_expr(self, expr: Expr) -> Result<Self> {
+        self.with_condition(UpdateCondition::Expr(expr))
+    }
+
+    /// Validates `condition` eagerly, but keeps it as given for each attempt to plan.
+    fn with_condition(mut self, condition: UpdateCondition) -> Result<Self> {
+        condition.plan(self.dataset.schema())?;
+        self.condition = Some(condition);
         Ok(self)
     }
 
@@ -434,7 +458,7 @@ fn encode_created_at_meta(created_at: &RowDatasetVersionSequence) -> Result<RowD
 #[derive(Debug, Clone)]
 pub struct UpdateJob {
     dataset: Arc<Dataset>,
-    condition: Option<Expr>,
+    condition: Option<UpdateCondition>,
     updates: Arc<HashMap<Vec<String>, String>>,
     conflict_retries: u32,
     retry_timeout: Duration,
@@ -970,8 +994,8 @@ impl UpdateJob {
         }
         scanner.project_with_schema(&projection)?;
 
-        if let Some(expr) = &self.condition {
-            scanner.filter_expr(expr.clone());
+        if let Some(condition) = &self.condition {
+            scanner.filter_expr(condition.plan(self.dataset.schema())?);
         }
 
         let stream = scanner
@@ -5944,6 +5968,67 @@ mod tests {
             actual["x"].as_primitive::<Int64Type>(),
             &Int64Array::from(expected)
         );
+    }
+
+    /// A retry after a concurrent cast selects the rows the condition selects in
+    /// the new schema, not those it selected with the old column type.
+    #[rstest]
+    #[case::less_than("x < 3000000000", vec![1, 2, 3])]
+    #[case::between("x BETWEEN 1 AND 3000000000", vec![1, 2, 3])]
+    #[case::equal("x = 1 OR x = 5000000000", vec![1, 4])]
+    #[case::in_list("x IN (1, 5000000000)", vec![1, 4])]
+    #[tokio::test]
+    async fn update_condition_retries_after_column_cast(
+        #[case] condition: &str,
+        #[case] expected: Vec<i64>,
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let batch = record_batch!(
+            ("id", Int64, [1, 2]),
+            ("x", Int32, [1, 2]),
+            ("updated", Boolean, [false, false])
+        )
+        .unwrap();
+        let mut ds = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        let job = UpdateBuilder::new(Arc::new(ds.clone()))
+            .update_where(condition)
+            .unwrap()
+            .set("updated", "true")
+            .unwrap()
+            .build()
+            .unwrap();
+
+        ds.alter_columns(&[ColumnAlteration::new("x".into()).cast_to(DataType::Int64)])
+            .await
+            .unwrap();
+        let batch = record_batch!(
+            ("id", Int64, [3, 4]),
+            ("x", Int64, [5, 5_000_000_000]),
+            ("updated", Boolean, [false, false])
+        )
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let result = job.execute().await.unwrap();
+        assert_eq!(result.rows_updated, expected.len() as u64);
+        let mut scanner = result.new_dataset.scan();
+        scanner.filter("updated").unwrap();
+        let actual = scanner.try_into_batch().await.unwrap();
+        let mut ids = actual["id"].as_primitive::<Int64Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
     }
 
     /// Assigning every column of a blob v2 table from literals scans only row ids.

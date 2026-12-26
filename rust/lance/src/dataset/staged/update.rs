@@ -61,8 +61,8 @@ impl<'a> StagedUpdateBuilder<'a> {
         let target = Arc::clone(self.builder.dataset());
         let predicate_pins_base = self
             .builder
-            .condition()
-            .is_some_and(|expr| super::predicate_fence_fields(target.schema(), expr).1);
+            .planned_condition()?
+            .is_some_and(|expr| super::predicate_fence_fields(target.schema(), &expr).1);
         let read_field_ids: Vec<i32> = target
             .schema()
             .fields
