@@ -20,8 +20,8 @@ use std::{collections::HashMap, ptr::NonNull};
 
 use arrow_array::{
     Array, ArrayRef, ArrowNumericType, FixedSizeBinaryArray, FixedSizeListArray, GenericListArray,
-    LargeListArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch, StructArray,
-    UInt8Array, UInt32Array, cast::AsArray,
+    LargeListArray, ListArray, MapArray, OffsetSizeTrait, PrimitiveArray, RecordBatch,
+    RecordBatchOptions, StructArray, UInt8Array, UInt32Array, cast::AsArray,
 };
 use arrow_array::{
     Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, new_null_array,
@@ -614,6 +614,8 @@ pub trait RecordBatchExt {
 
     /// Drop one column specified with the name and return the new [`RecordBatch`].
     ///
+    /// The row count and schema metadata are preserved, even if no columns remain.
+    ///
     /// If the named column does not exist, it returns a copy of this [`RecordBatch`].
     fn drop_column(&self, name: &str) -> Result<RecordBatch>;
 
@@ -723,12 +725,13 @@ impl RecordBatchExt for RecordBatch {
                 columns.push(self.column(i).clone());
             }
         }
-        Self::try_new(
+        Self::try_new_with_options(
             Arc::new(Schema::new_with_metadata(
                 fields,
                 self.schema().metadata().clone(),
             )),
             columns,
+            &RecordBatchOptions::new().with_row_count(Some(self.num_rows())),
         )
     }
 
@@ -4516,6 +4519,29 @@ mod tests {
             panic!("expected an error for non-binary array");
         };
         assert!(error.to_string().contains("Expecting a binary type"));
+    }
+
+    #[rstest::rstest]
+    #[case::empty(0)]
+    #[case::nonempty(2)]
+    fn test_drop_column(#[case] num_rows: usize) {
+        let metadata = HashMap::from([("key".to_string(), "value".to_string())]);
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2]), ("value", Int32, [3, 4]))
+            .unwrap()
+            .slice(0, num_rows)
+            .with_metadata(metadata.clone())
+            .unwrap();
+
+        assert_eq!(batch.drop_column("missing").unwrap(), batch);
+        let dropped = batch.drop_column("value").unwrap();
+        assert_eq!(dropped, batch.project(&[0]).unwrap());
+
+        let dropped = dropped.drop_column("id").unwrap();
+        assert_eq!(dropped.num_rows(), num_rows);
+        assert_eq!(dropped.num_columns(), 0);
+        assert!(dropped.schema().fields().is_empty());
+        assert_eq!(dropped.schema().metadata(), &metadata);
+        assert_eq!(dropped.drop_column("missing").unwrap(), dropped);
     }
 
     #[test]
