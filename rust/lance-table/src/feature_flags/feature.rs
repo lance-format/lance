@@ -1,0 +1,568 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! The table features this build knows, and the set of them a manifest records.
+
+use lance_core::{Error, Result};
+
+use super::data_overlay_files_enabled;
+#[cfg(doc)]
+use super::{CoveringContract, ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV, INDEX_MINOR_VERSIONS_KEY};
+
+/// Defines [`Feature`] and [`Feature::KNOWN`] from one list, so a variant cannot
+/// be missing from `KNOWN`.
+macro_rules! define_features {
+    ($($(#[$meta:meta])* $variant:ident = $bit:literal,)+) => {
+        /// A table feature that a manifest's feature flags can require of the
+        /// clients that read or write the table.
+        ///
+        /// Each discriminant is the bit position the format assigns to the feature.
+        /// Bits are permanent: never renumber or reuse one. Reserved and deprecated
+        /// features are listed too, so knowing a feature does not imply supporting
+        /// it; see [`Feature::is_supported`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        #[repr(u8)]
+        pub enum Feature {
+            $($(#[$meta])* $variant = $bit,)+
+        }
+
+        impl Feature {
+            /// Every feature this build knows, in bit order.
+            pub(crate) const KNOWN: &'static [Self] = &[$(Self::$variant,)+];
+        }
+    };
+}
+
+define_features! {
+    /// Fragments may contain deletion files, which record the tombstones of
+    /// soft-deleted rows.
+    DeletionFiles = 0,
+    /// Row ids are stable for both moves and updates. Fragments contain an index
+    /// mapping row ids to row addresses.
+    StableRowIds = 1,
+    /// Files are written with the new v2 format (this flag is no longer used)
+    UseV2FormatDeprecated = 2,
+    /// Table config is present
+    TableConfig = 3,
+    /// Dataset uses multiple base paths (for shallow clones or multi-base datasets)
+    BasePaths = 4,
+    /// Disable writing transaction file under _transaction/, this flag is set when we only want to write inline transaction in manifest
+    DisableTransactionFile = 5,
+    /// Fragments contain data overlay files, which supply new values for a subset of
+    /// cells without rewriting base data files. A reader that does not understand
+    /// overlays must refuse the dataset, since ignoring an overlay would silently
+    /// return stale base values.
+    ///
+    /// Data overlay files are not yet a released feature: in release builds this flag
+    /// is treated as unknown (so a release reader/writer refuses an overlay dataset)
+    /// unless [`ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV`] is set, which lets benchmarks opt in.
+    /// Debug builds always understand it so tests exercise the path.
+    UnstableDataOverlayFiles = 6,
+    /// Some index declares covering columns: `IndexMetadata.covering_fields` names
+    /// columns the index carries values for, whether or not it is also keyed on
+    /// them.
+    ///
+    /// Without [`Feature::IndependentCoveringFields`], the carried columns form the
+    /// trailing suffix of `fields` in emission order. A reader without this bit still selects
+    /// a vector index by testing membership of `fields`, so it would answer a query
+    /// on a merely-carried column with an index keyed on a different column and
+    /// return wrong neighbours with no error. A writer without it would maintain the
+    /// index as though every entry of `fields` were keyed. Both must refuse the table.
+    ///
+    /// This takes the bit reclaimed from the retired MemWAL index-catchup flag
+    /// (<https://github.com/lance-format/lance/pull/8680>), which is the boundary the
+    /// current released build treats as unknown -- so that build refuses a covering
+    /// dataset without needing a change of its own. Builds from the window where the
+    /// bit was allocated to index catch-up (v11.0.0-beta.4 through beta.17) still
+    /// count it as supported and will open a covering dataset rather than refuse it;
+    /// that exposure comes with the reclamation and is inherited by whichever flag
+    /// takes the bit.
+    CoveredIndexMetadata = 7,
+    /// A dataset may reference recognized V2 data files with different exact
+    /// versions. Readers and writers must both understand the per-file version
+    /// contract before either can safely access the dataset.
+    MixedDataFileVersions = 8,
+    /// The table uses stable row ids and carries a fragment reuse index.
+    FragReuseWithStableRowIds = 9,
+    /// Tagged FRI requires a reader that interprets its mappings and a writer that
+    /// preserves them during maintenance. Legacy-only FRI does not set this bit.
+    /// Bit 9 is taken by the stable-row-id FRI compatibility flag.
+    FragmentReuseIndex = 10,
+    /// Some fragment stores a row lineage sequence -- its row ids, or its
+    /// created-at or last-updated-at versions -- as a hidden column of a data file
+    /// rather than inline in the manifest (`RowIdMeta::Column`,
+    /// `RowDatasetVersionMeta::Column`).
+    ///
+    /// A reader without this bit sees an unset `row_id_sequence` oneof and would
+    /// take the fragment to have no row ids at all, on a table whose manifest says
+    /// every fragment has them; a writer without it would carry the fragment
+    /// forward and drop the sequence. Both must refuse the table.
+    ///
+    /// Supported in every build. Table configuration controls whether a writer
+    /// spills sequences; readers must understand existing spilled sequences even
+    /// when spilling is disabled for subsequent writes.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::Feature;
+    ///
+    /// assert!(Feature::SpilledRowLineage.is_supported());
+    /// ```
+    SpilledRowLineage = 11,
+    /// Reserved for fragment trees. Readers and writers reject it until implemented.
+    ///
+    /// Bit 11 is spilled row lineage, so this takes the next free bit.
+    FragmentTree = 12,
+    /// Index key fields and covering fields are declared independently.
+    ///
+    /// When this flag is set, `IndexMetadata.fields` contains only the columns the
+    /// index is keyed on and `IndexMetadata.covering_fields` separately contains
+    /// the columns whose values the index carries. A field may occur in both lists.
+    /// The flag requires [`Feature::CoveredIndexMetadata`] in both feature words, and
+    /// the two are retained together while the independent bit is set.
+    ///
+    /// A reader decodes the index section under [`CoveringContract::Independent`]
+    /// when this bit is set. A commit sets it only while some index
+    /// [`requires_independent_contract`](crate::format::IndexMetadata::requires_independent_contract).
+    IndependentCoveringFields = 13,
+    /// Blob v2 descriptors may independently address Lance-owned objects. Readers
+    /// must resolve their explicit bases and writers/GC must preserve those references.
+    /// This capability is sticky, including across restore, and requires both words.
+    ManagedBlobs = 14,
+    /// Field IDs are allocated from a persistent high-water mark and are never reused.
+    /// Writers must understand this allocation contract. It does not change how
+    /// readers interpret the schema or data files.
+    NonReusableFieldIds = 15,
+    /// Required for data files containing version 1 zone-level statistics seeds.
+    /// Their min/max exclude NaNs, which are counted separately by sign. Set in
+    /// both reader and writer feature flags and preserve across commits.
+    ZoneWriteSeeds = 16,
+    /// Writer-only protection for clustering definitions, ID allocation, references,
+    /// and generic fragment/index segment metadata maintenance.
+    /// Set whenever a manifest carries any of them; a writer that does not preserve
+    /// them must refuse the dataset. Ordinary readers can ignore this metadata; all
+    /// covered features share this one bit.
+    ObjectMetadata = 17,
+    /// A stable-row-ID table contains an index that stores physical row addresses.
+    /// Older writers may treat its entries as stable row IDs and extend coverage to
+    /// rewritten fragments without indexing them, silently losing query results.
+    /// Readers can still skip an unsupported index version and scan the data.
+    /// This writer-only flag is cleared when the last row-address index is removed.
+    RowAddrIndices = 18,
+    /// Some fragment stores its deletion vector in the manifest
+    /// (`DeletionFile.inline`) rather than in a file under `_deletions/`. A reader
+    /// without this flag would look for a file that does not exist.
+    InlineDeletions = 19,
+    /// Local fragment aliases (`IndexMetadata.local_fragment_aliases`).
+    /// Both reader and writer bits are required while any retained index segment
+    /// has aliases. The flag is non-sticky and currently supported for scalar
+    /// indexes that implement batch row-id remapping.
+    LocalFragmentAliases = 20,
+    /// Some fragment sets `DeletionFile.path` instead of deriving the path from `fragment_id`.
+    /// The reader bit is set while any fragment sets `path`, and the writer bit remains set
+    /// on subsequent versions so cleanup preserves files referenced by retained versions.
+    DeletionFilePaths = 21,
+    /// Keeps released writers away from BTree segments whose `BTreeIndexDetails`
+    /// sets `key_layout`.
+    ///
+    /// Writer-only. The
+    /// [key layout writer rules](https://lance.org/format/index/scalar/btree/#key-layout-writer-rules)
+    /// say when a writer sets this bit and how it treats a `key_layout` segment
+    /// from a manifest that lacks it.
+    ///
+    /// Reserved ahead of its implementation. This build does not support
+    /// the feature, so it refuses to write a table that sets the bit.
+    BtreeKeyLayout = 22,
+    /// The schema contains, or a snapshot this one derives from contained, a
+    /// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Released
+    /// builds cannot parse these logical types, and this bit makes them refuse the
+    /// table instead of failing on the schema or appending rows that leave the
+    /// fields null. Paired and sticky.
+    Decimal32AndDecimal64 = 23,
+    /// Some index segment retained by the manifest declares a nonzero
+    /// `IndexMetadata.index_feature_flags`, the segment-level word naming the
+    /// capabilities a client needs to use that segment.
+    ///
+    /// A client that predates the field ignores it, so it would answer queries from
+    /// a segment whose requirements it cannot honor. Both feature words carry this
+    /// bit while any retained segment declares flags, and both are cleared when
+    /// none do. A client that knows this bit refuses only the individual segments
+    /// whose declared flags it does not recognize, falling back to a scan of the
+    /// fragments they cover.
+    ///
+    /// Reserved ahead of its implementation. This build does not support
+    /// the feature, so it refuses to read or write a table that sets the bit.
+    IndexFeatureFlags = 24,
+    /// The table records `IndexMetadata.minor_version`; set only on request
+    /// ([`INDEX_MINOR_VERSIONS_KEY`]), never cleared. Writer-only: writers that do
+    /// not record minor versions would drop or misstate them.
+    IndexMinorVersions = 25,
+    /// The manifest has a persistent table UUID. Older writers would discard it.
+    TableUuid = 26,
+}
+
+// `FLAG_UNKNOWN` is derived from the length of `KNOWN`, which is only the first
+// unassigned bit while the assigned bits have no gaps.
+const _: () = {
+    let mut position = 0;
+    while position < Feature::KNOWN.len() {
+        assert!(
+            Feature::KNOWN[position] as usize == position,
+            "features must be listed in bit order without gaps"
+        );
+        position += 1;
+    }
+};
+
+/// Which clients must understand a feature to use a table that has it.
+///
+/// There is no readers-only scope: a writer that does not understand a feature
+/// readers depend on could break it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeatureScope {
+    ReadersAndWriters,
+    WritersOnly,
+}
+
+impl Feature {
+    /// The stable, public name of the feature.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::Feature;
+    ///
+    /// assert_eq!(Feature::DeletionFiles.name(), "deletion_files");
+    /// ```
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DeletionFiles => "deletion_files",
+            Self::StableRowIds => "stable_row_ids",
+            Self::UseV2FormatDeprecated => "use_v2_format_deprecated",
+            Self::TableConfig => "table_config",
+            Self::BasePaths => "base_paths",
+            Self::DisableTransactionFile => "disable_transaction_file",
+            Self::UnstableDataOverlayFiles => "unstable_data_overlay_files",
+            Self::CoveredIndexMetadata => "covered_index_metadata",
+            Self::MixedDataFileVersions => "mixed_data_file_versions",
+            Self::FragReuseWithStableRowIds => "frag_reuse_with_stable_row_ids",
+            Self::FragmentReuseIndex => "fragment_reuse_index",
+            Self::SpilledRowLineage => "spilled_row_lineage",
+            Self::FragmentTree => "fragment_tree",
+            Self::IndependentCoveringFields => "independent_covering_fields",
+            Self::ManagedBlobs => "managed_blobs",
+            Self::NonReusableFieldIds => "non_reusable_field_ids",
+            Self::ZoneWriteSeeds => "zone_write_seeds",
+            Self::ObjectMetadata => "object_metadata",
+            Self::RowAddrIndices => "row_addr_indices",
+            Self::InlineDeletions => "inline_deletions",
+            Self::LocalFragmentAliases => "local_fragment_aliases",
+            Self::DeletionFilePaths => "deletion_file_paths",
+            Self::BtreeKeyLayout => "btree_key_layout",
+            Self::Decimal32AndDecimal64 => "decimal32_and_decimal64",
+            Self::IndexFeatureFlags => "index_feature_flags",
+            Self::IndexMinorVersions => "index_minor_versions",
+            Self::TableUuid => "table_uuid",
+        }
+    }
+
+    /// Whether this build can use tables that have the feature.
+    ///
+    /// False for features that are only reserved. Data overlay files are
+    /// supported in debug builds, and in release builds only when
+    /// [`ENABLE_UNSTABLE_DATA_OVERLAY_FILES_ENV`] is set.
+    ///
+    /// ```
+    /// use lance_table::feature_flags::Feature;
+    ///
+    /// assert!(Feature::StableRowIds.is_supported());
+    /// assert!(!Feature::FragmentTree.is_supported());
+    /// ```
+    pub fn is_supported(self) -> bool {
+        self.is_supported_when(data_overlay_files_enabled())
+    }
+
+    /// [`Self::is_supported`] with the overlay opt-in passed in, so the
+    /// release-build policy is testable from a debug build.
+    pub(super) const fn is_supported_when(self, overlay_enabled: bool) -> bool {
+        match self {
+            Self::UnstableDataOverlayFiles => overlay_enabled,
+            // Reserved, not implemented: see the variants' doc comments.
+            Self::FragmentTree | Self::BtreeKeyLayout | Self::IndexFeatureFlags => false,
+            _ => true,
+        }
+    }
+
+    pub(crate) const fn mask(self) -> u64 {
+        1 << self as u8
+    }
+
+    const fn scope(self) -> FeatureScope {
+        match self {
+            Self::DeletionFiles
+            | Self::StableRowIds
+            | Self::BasePaths
+            | Self::UnstableDataOverlayFiles
+            | Self::CoveredIndexMetadata
+            | Self::MixedDataFileVersions
+            | Self::FragReuseWithStableRowIds
+            | Self::FragmentReuseIndex
+            | Self::SpilledRowLineage
+            | Self::FragmentTree
+            | Self::IndependentCoveringFields
+            | Self::ManagedBlobs
+            | Self::ZoneWriteSeeds
+            | Self::InlineDeletions
+            | Self::LocalFragmentAliases
+            | Self::DeletionFilePaths
+            | Self::Decimal32AndDecimal64
+            | Self::IndexFeatureFlags => FeatureScope::ReadersAndWriters,
+            // Bit 2 is no longer written; only the writer word was ever consulted.
+            Self::UseV2FormatDeprecated
+            | Self::TableConfig
+            | Self::DisableTransactionFile
+            | Self::NonReusableFieldIds
+            | Self::ObjectMetadata
+            | Self::RowAddrIndices
+            | Self::BtreeKeyLayout
+            | Self::IndexMinorVersions
+            | Self::TableUuid => FeatureScope::WritersOnly,
+        }
+    }
+
+    /// The features that must accompany this one. Lists only what
+    /// [`FeatureSet::parse`] enforces, since adding an entry makes it reject
+    /// tables that open today.
+    const fn requires(self) -> &'static [Self] {
+        match self {
+            Self::IndependentCoveringFields => &[Self::CoveredIndexMetadata],
+            _ => &[],
+        }
+    }
+}
+
+/// Features whose reader and writer bits must agree, with the name errors use.
+/// Other features that need both bits are not checked, so a manifest that sets
+/// only one of their bits still opens.
+const PAIRED_FEATURES: &[(Feature, &str)] = &[
+    (Feature::MixedDataFileVersions, "mixed data-file-version"),
+    (Feature::ManagedBlobs, "Managed Blob"),
+    (Feature::ZoneWriteSeeds, "zone write seed"),
+    (Feature::LocalFragmentAliases, "local fragment aliases"),
+    (Feature::Decimal32AndDecimal64, "Decimal32/Decimal64"),
+    (Feature::IndexFeatureFlags, "index segment feature flag"),
+];
+
+/// The features a manifest records in its reader and writer feature flags.
+///
+/// Holding one means the two flag words are consistent with each other. It does
+/// not mean this build supports every feature in them: bits this build does not
+/// know are kept, so that a client can still refuse the table because of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureSet {
+    reader: u64,
+    writer: u64,
+}
+
+impl FeatureSet {
+    /// Parse a manifest's flag words, refusing a combination that has no defined
+    /// meaning.
+    ///
+    /// One bit of a pair set and the other not would let a legacy reader or
+    /// writer through on a table where the other half is enforcing. The commit
+    /// path never produces that, so it means something else wrote the manifest.
+    pub(crate) fn parse(reader: u64, writer: u64) -> Result<Self> {
+        let is_half_set = |feature: Feature| (reader ^ writer) & feature.mask() != 0;
+
+        if is_half_set(Feature::FragmentReuseIndex) {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "FRI requires both reader and writer feature flags",
+            ));
+        }
+        for feature in Feature::KNOWN {
+            for required in feature.requires() {
+                let both = feature.mask() | required.mask();
+                if (reader | writer) & feature.mask() != 0 && reader & writer & both != both {
+                    let mut name = feature.name().replace('_', " ");
+                    name[..1].make_ascii_uppercase();
+                    return Err(Error::corrupt_file_named(
+                        "manifest",
+                        format!(
+                            "{name} require their bit and the {} bit in both reader and writer \
+                             feature flags",
+                            required.name().replace('_', " ")
+                        ),
+                    ));
+                }
+            }
+        }
+        for (feature, name) in PAIRED_FEATURES {
+            if is_half_set(*feature) {
+                return Err(Error::corrupt_file_named(
+                    "manifest",
+                    format!(
+                        "Manifest has only one of the {name} reader and writer feature bits set, so its semantics are undefined"
+                    ),
+                ));
+            }
+        }
+        // The writer bit alone is valid: it outlives the last file with a path.
+        if reader & !writer & Feature::DeletionFilePaths.mask() != 0 {
+            return Err(Error::corrupt_file_named(
+                "manifest",
+                "Manifest has the deletion file paths reader feature bit set without the writer feature bit",
+            ));
+        }
+        Ok(Self { reader, writer })
+    }
+
+    /// Whether the table has `feature`.
+    ///
+    /// Reads the word that governs the feature: the writer word when only
+    /// writers must understand it, and the reader word otherwise.
+    pub fn contains(&self, feature: Feature) -> bool {
+        let word = match feature.scope() {
+            FeatureScope::ReadersAndWriters => self.reader,
+            FeatureScope::WritersOnly => self.writer,
+        };
+        word & feature.mask() != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bits and names are part of the format, so changing one must be deliberate.
+    #[test]
+    fn test_feature_bits_and_names_are_stable() {
+        let assigned = Feature::KNOWN
+            .iter()
+            .map(|feature| (feature.mask(), feature.name()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            assigned,
+            [
+                (1 << 0, "deletion_files"),
+                (1 << 1, "stable_row_ids"),
+                (1 << 2, "use_v2_format_deprecated"),
+                (1 << 3, "table_config"),
+                (1 << 4, "base_paths"),
+                (1 << 5, "disable_transaction_file"),
+                (1 << 6, "unstable_data_overlay_files"),
+                (1 << 7, "covered_index_metadata"),
+                (1 << 8, "mixed_data_file_versions"),
+                (1 << 9, "frag_reuse_with_stable_row_ids"),
+                (1 << 10, "fragment_reuse_index"),
+                (1 << 11, "spilled_row_lineage"),
+                (1 << 12, "fragment_tree"),
+                (1 << 13, "independent_covering_fields"),
+                (1 << 14, "managed_blobs"),
+                (1 << 15, "non_reusable_field_ids"),
+                (1 << 16, "zone_write_seeds"),
+                (1 << 17, "object_metadata"),
+                (1 << 18, "row_addr_indices"),
+                (1 << 19, "inline_deletions"),
+                (1 << 20, "local_fragment_aliases"),
+                (1 << 21, "deletion_file_paths"),
+                (1 << 22, "btree_key_layout"),
+                (1 << 23, "decimal32_and_decimal64"),
+                (1 << 24, "index_feature_flags"),
+                (1 << 25, "index_minor_versions"),
+                (1 << 26, "table_uuid"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_reserved_features_are_known_but_unsupported() {
+        let unsupported = |overlay_enabled| {
+            Feature::KNOWN
+                .iter()
+                .copied()
+                .filter(|feature| !feature.is_supported_when(overlay_enabled))
+                .collect::<Vec<_>>()
+        };
+        let reserved = [
+            Feature::FragmentTree,
+            Feature::BtreeKeyLayout,
+            Feature::IndexFeatureFlags,
+        ];
+        assert_eq!(unsupported(true), reserved);
+        let mut without_overlays = vec![Feature::UnstableDataOverlayFiles];
+        without_overlays.extend(reserved);
+        assert_eq!(unsupported(false), without_overlays);
+    }
+
+    #[rstest::rstest]
+    #[case::reader_word(Feature::StableRowIds, true, false)]
+    #[case::writer_word(Feature::IndexMinorVersions, false, true)]
+    #[case::sticky_writer_bit(Feature::DeletionFilePaths, true, false)]
+    fn test_contains_reads_the_word_of_the_feature_scope(
+        #[case] feature: Feature,
+        #[case] in_reader_word: bool,
+        #[case] in_writer_word: bool,
+    ) {
+        let reader_only = FeatureSet {
+            reader: feature.mask(),
+            writer: 0,
+        };
+        let writer_only = FeatureSet {
+            reader: 0,
+            writer: feature.mask(),
+        };
+        assert_eq!(reader_only.contains(feature), in_reader_word);
+        assert_eq!(writer_only.contains(feature), in_writer_word);
+    }
+
+    #[test]
+    fn test_parse_keeps_unknown_bits() {
+        let unknown = 1 << 63;
+        let features = FeatureSet::parse(unknown, unknown).unwrap();
+        assert_eq!((features.reader, features.writer), (unknown, unknown));
+    }
+
+    /// Which half-set features are refused is existing behavior: refusing
+    /// another one would stop tables that open today from opening.
+    #[test]
+    fn test_parse_refuses_only_the_checked_pairs() {
+        let refused = |reader_only: bool| {
+            Feature::KNOWN
+                .iter()
+                .copied()
+                .filter(|feature| {
+                    // Set along with its requirements, so only the pairing differs.
+                    let mask = feature.mask();
+                    let base = feature
+                        .requires()
+                        .iter()
+                        .fold(0, |bits, required| bits | required.mask());
+                    let (reader, writer) = if reader_only {
+                        (base | mask, base)
+                    } else {
+                        (base, base | mask)
+                    };
+                    FeatureSet::parse(base | mask, base | mask).unwrap();
+                    match FeatureSet::parse(reader, writer) {
+                        Ok(_) => false,
+                        Err(Error::CorruptFile { .. }) => true,
+                        Err(error) => panic!("unexpected error: {error:?}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let paired = [
+            Feature::MixedDataFileVersions,
+            Feature::FragmentReuseIndex,
+            Feature::IndependentCoveringFields,
+            Feature::ManagedBlobs,
+            Feature::ZoneWriteSeeds,
+            Feature::LocalFragmentAliases,
+            Feature::Decimal32AndDecimal64,
+            Feature::IndexFeatureFlags,
+        ];
+        assert_eq!(refused(false), paired);
+        let mut with_reader_only = paired.to_vec();
+        with_reader_only.insert(6, Feature::DeletionFilePaths);
+        assert_eq!(refused(true), with_reader_only);
+    }
+}
