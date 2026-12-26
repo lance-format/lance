@@ -1679,6 +1679,54 @@ async fn decide_partial_composition(
     })
 }
 
+/// Check an explicit, snapshot-pinned replacement for zone maintenance.
+pub async fn validate_tagged_repair_coverage(
+    dataset: &Dataset,
+    existing: &[IndexMetadata],
+    incoming: &[IndexMetadata],
+    removed: &[IndexMetadata],
+) -> Result<()> {
+    let name = incoming.first().map_or("", |index| index.name.as_str());
+    let incoming_fragments = validate_segment_metadata(name, incoming)?;
+    validate_segment_index_details(name, incoming)?;
+    crate::index::segment::validate_segment_params_compatible(existing, incoming)?;
+    let mut history = frag_reuse::TaggedHistory::find(dataset)
+        .await?
+        .ok_or_else(|| Error::internal("Tagged history disappeared during index repair"))?;
+    let planner = history.planner(dataset).await?;
+    let published: Vec<_> = existing
+        .iter()
+        .filter(|segment| removed.iter().all(|old| old.uuid != segment.uuid))
+        .chain(incoming)
+        .collect();
+    planner.classify(dataset, &published).await;
+    for (segment, coverage) in published.iter().zip(planner.coverage(&published)) {
+        if incoming.iter().any(|new| new.uuid == segment.uuid)
+            && segment
+                .fragment_bitmap
+                .as_ref()
+                .is_none_or(|stored| !stored.is_subset(&coverage))
+        {
+            return Err(Error::index(format!(
+                "New maintenance segment {} does not serve its complete fragment scope",
+                segment.uuid
+            )));
+        }
+    }
+    decide_partial_composition(
+        dataset,
+        &mut history,
+        name,
+        existing,
+        incoming,
+        removed,
+        &HashSet::new(),
+        &incoming_fragments,
+    )
+    .await?;
+    Ok(())
+}
+
 /// A vector merge keeps its sources' row addresses. Only publication knows
 /// which of those sources could be restored through the reuse history.
 fn dropped_vector_sources(
@@ -2856,6 +2904,21 @@ impl DatasetIndexExt for Dataset {
             plan_stage.complete();
 
             let build_stage = stages.start("build_segments");
+            if let [task] = plan.tasks.as_slice()
+                && let Some(combined) = Box::pin(
+                    crate::dataset::optimize::remapping::stage_zonemap_repair_and_append(
+                        self, &indices, task, &options,
+                    ),
+                )
+                .await?
+            {
+                build_stage.complete();
+                let commit_stage = stages.start("commit");
+                combined.commit(self, &options).await?;
+                commit_stage.complete();
+                scope.finish();
+                return Ok(());
+            }
             let mut built = Vec::with_capacity(plan.tasks.len());
             for task in &plan.tasks {
                 built.extend(

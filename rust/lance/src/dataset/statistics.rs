@@ -48,7 +48,7 @@ use super::{Dataset, fragment::FileFragment, versions};
 use crate::index::{
     DatasetIndexExt,
     loading::{DatasetIndexInternalExt, load_all_indices},
-    scalar::{open_scalar_index_for_pruning, open_scalar_index_for_pruning_admitted},
+    scalar::{open_scalar_index_for_pruning, open_scalar_index_from_metadata_admitted},
 };
 
 impl Dataset {
@@ -1585,13 +1585,14 @@ where
             let idx = segments[i];
             let field_path = resolve_field_path(idx)?;
 
-            let (opened, _guard) = open_scalar_index_for_pruning_admitted(
+            let (opened, _guard) = open_scalar_index_from_metadata_admitted(
                 dataset,
                 &field_path,
                 idx,
                 stored,
                 None,
                 Some(schedulers),
+                &NoOpMetricsCollector,
                 || async move {
                     let file_bytes = zonemap_file_size_bytes(idx);
                     // Strict lock hierarchy: acquire the constrained concurrency slot

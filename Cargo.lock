@@ -4736,6 +4736,7 @@ dependencies = [
  "lance-testing",
  "lance-tokenizer",
  "libc",
+ "libm",
  "log",
  "lzma-sys",
  "metrics",

@@ -38,6 +38,7 @@ lance-tokenizer = { workspace = true }
 lance-table = { workspace = true }
 lance-table-runtime = { workspace = true }
 lance-bitpacking = { workspace = true }
+libm.workspace = true
 blake3 = { workspace = true }
 arrow-arith = { workspace = true }
 arrow-array = { workspace = true }

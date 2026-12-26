@@ -57,6 +57,7 @@ pub use create::{CreateIndexBuilder, IndexSegmentBuilder};
 pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+pub(crate) use lifecycle::validate_tagged_repair_coverage;
 pub use scan_statistics::{
     IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage, IndexScanEntryCount,
     IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanIvfStatistics, IndexScanScalarStatistics,
