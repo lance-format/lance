@@ -18,7 +18,6 @@ use std::sync::Arc;
 use arrow::array::{ArrayBuilder, AsArray, Float32Builder, ListBuilder, UInt32Builder};
 use arrow::datatypes::{Float32Type, UInt32Type};
 use arrow_array::{Array, ListArray, PrimitiveArray, RecordBatch};
-use itertools::Itertools;
 use lance_core::{Error, Result};
 use rayon::prelude::*;
 
@@ -156,7 +155,7 @@ pub fn remap_graph_batch(graph: &RecordBatch, new_ids: &[Option<u32>]) -> Result
     level_offsets.push(0);
     // First surviving node of each level, to replace a removed entry point.
     let mut level_first_node = Vec::with_capacity(metadata.level_offsets.len());
-    for (&start, &end) in metadata.level_offsets.iter().tuple_windows() {
+    for &[start, end] in metadata.level_offsets.array_windows() {
         if start > end || end > num_rows {
             return Err(Error::index(format!(
                 "HNSW level range {start}..{end} is invalid for a batch of {num_rows} rows"
@@ -273,7 +272,7 @@ fn parse_graph(graph: &RecordBatch, new_ids: &[Option<u32>]) -> Result<ParsedGra
     let d_offsets = distances.value_offsets();
     let has_nulls = neighbors.null_count() > 0;
     let mut levels = Vec::with_capacity(metadata.level_offsets.len().saturating_sub(1));
-    for (&start, &end) in metadata.level_offsets.iter().tuple_windows() {
+    for &[start, end] in metadata.level_offsets.array_windows() {
         if start > end || end > num_rows {
             return Err(Error::index(format!(
                 "HNSW level range {start}..{end} is invalid for a batch of {num_rows} rows"
@@ -1046,9 +1045,9 @@ mod tests {
         // Every level keeps exactly its surviving members, renumbered in order.
         let old_ids = batch[VECTOR_ID_COL].as_primitive::<UInt32Type>();
         let new_ids_col = remapped[VECTOR_ID_COL].as_primitive::<UInt32Type>();
-        let old_levels = old_metadata.level_offsets.iter().tuple_windows::<(_, _)>();
-        let new_levels = new_metadata.level_offsets.iter().tuple_windows::<(_, _)>();
-        for (level, ((old_start, old_end), (new_start, new_end))) in
+        let old_levels = old_metadata.level_offsets.array_windows::<2>();
+        let new_levels = new_metadata.level_offsets.array_windows::<2>();
+        for (level, ([old_start, old_end], [new_start, new_end])) in
             old_levels.zip(new_levels).enumerate()
         {
             let expected = (*old_start..*old_end)
@@ -1156,9 +1155,8 @@ mod tests {
         let neighbors = batch[NEIGHBORS_COL].as_list::<i32>();
         let levels = old_metadata
             .level_offsets
-            .iter()
-            .tuple_windows()
-            .map(|(&start, &end)| (start..end).map(|row| ids.value(row)).collect::<Vec<_>>())
+            .array_windows()
+            .map(|&[start, end]| (start..end).map(|row| ids.value(row)).collect::<Vec<_>>())
             .collect::<Vec<_>>();
         let entry_neighbors = (0..batch.num_rows())
             .filter(|&row| ids.value(row) == entry_point)
@@ -1354,7 +1352,7 @@ mod tests {
         let new_id = |old_id: u32| new_ids.get(old_id as usize).copied().flatten();
         let num_rows = graph.num_rows();
         let mut levels = Vec::new();
-        for (&start, &end) in decoded.metadata.level_offsets.iter().tuple_windows() {
+        for &[start, end] in decoded.metadata.level_offsets.array_windows() {
             if start > end || end > num_rows {
                 return Err(Error::index(format!(
                     "HNSW level range {start}..{end} is invalid for a batch of {num_rows} rows"

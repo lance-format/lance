@@ -63,10 +63,10 @@ io-uring.workspace = true
 io-uring = { workspace = true, features = ["bindgen"] }
 
 [target.'cfg(target_family = "unix")'.dependencies]
-nix = { version = "0.31.3", default-features = false, features = ["fs"] }
+nix = { version = "0.32", default-features = false, features = ["fs"] }
 
 [target.'cfg(target_family = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 serde_json.workspace = true

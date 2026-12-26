@@ -1981,9 +1981,8 @@ impl IvfSubIndex for HNSW {
         // Slice the concatenated batch into one (zero-copy) view per level.
         let level_batches: Vec<RecordBatch> = hnsw_metadata
             .level_offsets
-            .iter()
-            .tuple_windows()
-            .map(|(start, end)| data.slice(*start, end - start))
+            .array_windows()
+            .map(|&[start, end]| data.slice(start, end - start))
             .collect();
 
         let level_count = level_batches

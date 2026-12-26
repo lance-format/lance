@@ -171,7 +171,7 @@ fn files_only_listing(body: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error 
     let mut writer = Writer::new(Vec::with_capacity(body.len()));
     loop {
         match reader.read_event()? {
-            Event::Start(start) if start.local_name().as_ref() == b"Contents" => {
+            Event::Start(start) if start.local_name().as_ref() == "Contents" => {
                 let mut contents = Writer::new(Vec::new());
                 contents.write_event(Event::Start(start))?;
                 loop {
@@ -179,7 +179,7 @@ fn files_only_listing(body: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error 
                     if matches!(event, Event::Eof) {
                         return Err("unterminated Contents in object listing".into());
                     }
-                    let is_end = matches!(&event, Event::End(end) if end.local_name().as_ref() == b"Contents");
+                    let is_end = matches!(&event, Event::End(end) if end.local_name().as_ref() == "Contents");
                     contents.write_event(event)?;
                     if is_end {
                         break;

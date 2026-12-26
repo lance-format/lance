@@ -165,7 +165,7 @@ impl Display for TimestampTz {
         let offset = self.offset.clamp(MIN_TZ_OFFSET_SECS, MAX_TZ_OFFSET_SECS);
         let tz_offset = Offset::from_seconds(offset).unwrap();
         let tz = tz_offset.to_time_zone();
-        let zoned = ts.to_zoned(tz);
+        let zoned = ts.to_zoned_datetime(tz);
 
         write!(
             f,
