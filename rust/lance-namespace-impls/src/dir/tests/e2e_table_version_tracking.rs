@@ -3376,6 +3376,88 @@ async fn test_query_table_multi_vector_on_multivector_column() {
     );
 }
 
+/// Request vectors are always `f32`, and uint8 and int8 vector columns are searched with
+/// integer queries.
+#[rstest]
+#[case::uint8(arrow::datatypes::DataType::UInt8, None, vec![255.0, 1.0], vec![(3, 0.0), (1, 8.0)])]
+#[case::int8(arrow::datatypes::DataType::Int8, Some("l2"), vec![-3.0, 1.0], vec![(2, 1.0), (1, 9.0)])]
+#[tokio::test]
+async fn test_query_table_searches_integer_vectors(
+    #[case] element_type: arrow::datatypes::DataType,
+    #[case] distance_type: Option<&str>,
+    #[case] query: Vec<f32>,
+    #[case] expected: Vec<(i32, f32)>,
+) {
+    use arrow::array::{AsArray, Int8Array, UInt8Array};
+    use arrow::datatypes::{DataType, Field, Int32Type};
+
+    // uint8 rows: [0, 1], [1, 254], [255, 1]. int8 rows: [0, 1], [-3, 2], [100, -128].
+    let values: ArrayRef = match element_type {
+        DataType::UInt8 => Arc::new(UInt8Array::from(vec![0, 1, 1, 254, 255, 1])),
+        _ => Arc::new(Int8Array::from(vec![0, 1, -3, 2, 100, -128])),
+    };
+    let vectors = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", element_type, true)),
+        2,
+        values,
+        None,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+        ("vector", Arc::new(vectors) as ArrayRef),
+    ])
+    .unwrap();
+
+    let (namespace, temp_dir) = create_test_namespace().await;
+    let table_uri = format!("{}/ints.lance", temp_dir.to_str().unwrap());
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    Dataset::write(reader, &table_uri, None).await.unwrap();
+
+    let request = |single_vector, multi_vector| QueryTableRequest {
+        id: Some(vec!["ints".to_string()]),
+        k: 2,
+        vector: Box::new(QueryTableRequestVector {
+            single_vector,
+            multi_vector,
+        }),
+        distance_type: distance_type.map(str::to_string),
+        ..Default::default()
+    };
+    let hits = async |request: QueryTableRequest| {
+        let bytes = namespace.query_table(request).await.unwrap();
+        let reader = FileReader::try_new(Cursor::new(bytes.to_vec()), None).unwrap();
+        let mut hits = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let ids = batch["id"].as_primitive::<Int32Type>();
+            let distances = batch["_distance"].as_primitive::<Float32Type>();
+            hits.extend(
+                ids.values()
+                    .iter()
+                    .copied()
+                    .zip(distances.values().iter().copied()),
+            );
+        }
+        hits
+    };
+
+    assert_eq!(hits(request(Some(query.clone()), None)).await, expected);
+    let batch_hits = hits(request(None, Some(vec![query.clone(), query]))).await;
+    assert_eq!(batch_hits, [expected.clone(), expected].concat());
+
+    // Rounding or wrapping these would search for a different vector.
+    for invalid in [0.5, 256.0, -129.0, f32::NAN] {
+        let err = namespace
+            .query_table(request(Some(vec![invalid, 1.0]), None))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("query value"), "{err}");
+        assert_eq!(mutation_error_code(err), ErrorCode::InvalidInput);
+    }
+}
+
 #[rstest]
 #[case::ragged_rows(
     None,

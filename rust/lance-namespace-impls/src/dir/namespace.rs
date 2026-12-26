@@ -2019,7 +2019,7 @@ impl LanceNamespace for DirectoryNamespace {
         let verbose = request.verbose.unwrap_or(false);
 
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(&mut scanner, &request.query)?;
+        Self::apply_query_params_to_scanner(&mut scanner, dataset.schema(), &request.query)?;
 
         scanner.explain_plan(verbose).await.map_err(|e| {
             Error::namespace_source(
@@ -2049,7 +2049,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         let query = query_request_for_analysis(request);
         let mut scanner = dataset.scan();
-        Self::apply_query_params_to_scanner(&mut scanner, &query)?;
+        Self::apply_query_params_to_scanner(&mut scanner, dataset.schema(), &query)?;
 
         scanner.analyze_plan().await.map_err(|e| {
             Error::namespace_source(
@@ -2358,7 +2358,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         let mut scanner = dataset.scan();
 
-        Self::apply_query_params_to_scanner(&mut scanner, &request)?;
+        Self::apply_query_params_to_scanner(&mut scanner, dataset.schema(), &request)?;
 
         // Execute the scan and collect results
         let batch = scanner

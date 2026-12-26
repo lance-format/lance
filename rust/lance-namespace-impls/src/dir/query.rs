@@ -3,9 +3,11 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
+use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array, Int8Array, UInt8Array};
 use arrow::datatypes::{DataType, Field as ArrowField};
 use lance::dataset::scanner::Scanner;
+use lance::index::vector::utils::get_vector_type;
+use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
@@ -110,10 +112,51 @@ fn apply_probe_bounds(
     Ok(())
 }
 
+/// Convert `values`, which a request always carries as `f32`, to the integer element type of
+/// the searched column. A value that type cannot hold exactly is an error.
+fn integer_query_values<T: TryFrom<i32>>(
+    values: &[f32],
+    element_type: &DataType,
+) -> std::result::Result<Vec<T>, String> {
+    values
+        .iter()
+        .map(|&value| {
+            // The cast saturates, and only for values that `T` cannot hold either.
+            (value.fract() == 0.0)
+                .then_some(value as i32)
+                .and_then(|value| T::try_from(value).ok())
+                .ok_or_else(|| format!("query value {value} is not a valid {element_type} value"))
+        })
+        .collect()
+}
+
+/// Build the query array for a column of `element_type`. The scanner converts `Float32`
+/// queries to other float types itself.
+fn query_values(
+    values: Vec<f32>,
+    element_type: &DataType,
+) -> std::result::Result<ArrayRef, String> {
+    let array: ArrayRef = match element_type {
+        DataType::UInt8 => Arc::new(UInt8Array::from(integer_query_values::<u8>(
+            &values,
+            element_type,
+        )?)),
+        DataType::Int8 => Arc::new(Int8Array::from(integer_query_values::<i8>(
+            &values,
+            element_type,
+        )?)),
+        _ => Arc::new(Float32Array::from(values)),
+    };
+    Ok(array)
+}
+
 impl DirectoryNamespace {
     /// Convert a request's query vector(s) into the array passed to `Scanner::nearest`.
     ///
-    /// `single_vector` becomes a `Float32Array`. `multi_vector` becomes a
+    /// Values take `element_type`, the element type of the searched column, when it is an
+    /// integer type, and stay `Float32` otherwise.
+    ///
+    /// `single_vector` becomes a flat array. `multi_vector` becomes a
     /// `FixedSizeListArray` with one row per vector, which the scanner runs as a
     /// batch search against a fixed-size-list column. For a multivector column,
     /// the rows form one multivector query while retaining the same encoding.
@@ -122,6 +165,7 @@ impl DirectoryNamespace {
     fn query_vector_array(
         vector: &QueryTableRequestVector,
         offset: Option<i32>,
+        element_type: &DataType,
     ) -> std::result::Result<Option<ArrayRef>, String> {
         let single = vector.single_vector.as_ref().filter(|v| !v.is_empty());
         let multi = vector.multi_vector.as_ref().filter(|mv| !mv.is_empty());
@@ -129,7 +173,7 @@ impl DirectoryNamespace {
             (Some(_), Some(_)) => {
                 return Err("provide either single_vector or multi_vector, not both".to_string());
             }
-            (Some(single), None) => return Ok(Some(Arc::new(Float32Array::from(single.clone())))),
+            (Some(single), None) => return query_values(single.clone(), element_type).map(Some),
             (None, Some(rows)) => rows,
             (None, None) => return Ok(None),
         };
@@ -162,11 +206,11 @@ impl DirectoryNamespace {
         })?;
         let mut flat = Vec::with_capacity(total_values);
         rows.iter().for_each(|row| flat.extend_from_slice(row));
-        let values = Float32Array::from(flat);
+        let values = query_values(flat, element_type)?;
         let list = FixedSizeListArray::try_new(
-            Arc::new(ArrowField::new("item", DataType::Float32, true)),
+            Arc::new(ArrowField::new("item", values.data_type().clone(), true)),
             dim_i32,
-            Arc::new(values),
+            values,
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -176,13 +220,16 @@ impl DirectoryNamespace {
     /// Configure the scanner used to execute, explain, or analyze a namespace query.
     pub(super) fn apply_query_params_to_scanner(
         scanner: &mut Scanner,
+        schema: &Schema,
         request: &QueryTableRequest,
     ) -> Result<()> {
-        let query_array =
-            Self::query_vector_array(&request.vector, request.offset).map_err(|e| {
-                NamespaceError::InvalidInput {
-                    message: format!("Invalid vector search: {}", e),
-                }
+        let vector_column = request.vector_column.as_deref().unwrap_or("vector");
+        // `nearest` below reports a missing or unsuitable column.
+        let element_type = get_vector_type(schema, vector_column)
+            .map_or(DataType::Float32, |(_, element_type)| element_type);
+        let query_array = Self::query_vector_array(&request.vector, request.offset, &element_type)
+            .map_err(|e| NamespaceError::InvalidInput {
+                message: format!("Invalid vector search: {}", e),
             })?;
         let has_vector_query = query_array.is_some();
 
@@ -192,8 +239,6 @@ impl DirectoryNamespace {
         }
 
         if let Some(query_array) = query_array {
-            let vector_column = request.vector_column.as_deref().unwrap_or("vector");
-
             let k = if request.k > 0 {
                 request.k as usize
             } else {
