@@ -2887,7 +2887,7 @@ pub(super) fn remap_concurrency(
         .max(1)
 }
 
-pub(super) struct RemappedColumns<'a> {
+pub(in crate::scalar::inverted) struct RemappedColumns<'a> {
     reader: Arc<dyn crate::scalar::IndexReader>,
     src_store: &'a dyn IndexStore,
     doc_path: &'a str,

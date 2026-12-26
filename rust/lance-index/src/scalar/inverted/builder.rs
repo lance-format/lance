@@ -58,11 +58,13 @@ use remap::{
     REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES, StreamRemapKnobInputs, plan_stream_remap_knobs,
     remap_concurrency,
 };
+pub(super) use remap::{
+    RemappedColumns, estimate_doc_write_batch_bytes, estimate_doc_write_upload_bound,
+};
 use remap::{
-    RemappedColumns, document_columns, fixed_data_type_width, refresh_covering_documents,
+    document_columns, fixed_data_type_width, refresh_covering_documents,
     validate_remapped_docs_read_budget, write_remapped_docs,
 };
-pub(super) use remap::{estimate_doc_write_batch_bytes, estimate_doc_write_upload_bound};
 use roaring::RoaringBitmap;
 use smallvec::SmallVec;
 use std::collections::{BTreeSet, HashMap};
