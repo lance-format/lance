@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -1122,7 +1123,7 @@ enum LocalWriteState {
 }
 
 struct WritingState {
-    writer: tokio::io::BufWriter<tokio::fs::File>,
+    writer: LocalFileSink,
     cursor: usize,
     /// Temp path that auto-deletes on drop. Set to `None` after `persist()`.
     temp_path: tempfile::TempPath,
@@ -1137,6 +1138,267 @@ struct WritingState {
 /// alignment padding into fewer `spawn_blocking` `write(2)` syscalls.
 const LOCAL_WRITER_BUFFER_CAPACITY: usize = 256 * 1024;
 
+/// Experiment: `LANCE_LOCAL_WRITER_THREAD=1` hands buffers to a dedicated thread that issues the
+/// `write(2)` calls, instead of tokio's per-chunk `spawn_blocking` file writes.
+fn local_writer_thread_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LANCE_LOCAL_WRITER_THREAD").is_ok_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+/// Locks a mutex, ignoring poisoning: the guarded data is plain state that stays valid even if
+/// a holder panicked.
+fn lock_ignore_poison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+enum LocalFileSink {
+    Tokio(tokio::io::BufWriter<tokio::fs::File>),
+    Threaded(Box<ThreadedFile>),
+}
+
+impl LocalFileSink {
+    fn new(file: tokio::fs::File, threaded: bool) -> Self {
+        if threaded {
+            match file.try_into_std() {
+                Ok(std_file) => match ThreadedFile::new(std_file) {
+                    Ok(t) => return Self::Threaded(Box::new(t)),
+                    Err(std_file) => {
+                        return Self::tokio(tokio::fs::File::from_std(std_file));
+                    }
+                },
+                Err(file) => return Self::tokio(file),
+            }
+        }
+        Self::tokio(file)
+    }
+
+    fn tokio(file: tokio::fs::File) -> Self {
+        Self::Tokio(tokio::io::BufWriter::with_capacity(
+            LOCAL_WRITER_BUFFER_CAPACITY,
+            file,
+        ))
+    }
+
+    /// The underlying file once the sink has been shut down.
+    fn into_inner(self) -> io::Result<tokio::fs::File> {
+        match self {
+            Self::Tokio(w) => Ok(w.into_inner()),
+            Self::Threaded(t) => t
+                .finished
+                .map(tokio::fs::File::from_std)
+                .ok_or_else(|| io::Error::other("local writer sink was not shut down")),
+        }
+    }
+}
+
+impl AsyncWrite for LocalFileSink {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_write(cx, buf),
+            Self::Threaded(t) => t.poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_write_vectored(cx, bufs),
+            Self::Threaded(t) => {
+                let first = bufs
+                    .iter()
+                    .find(|b| !b.is_empty())
+                    .map_or(&[][..], |b| &**b);
+                t.poll_write(cx, first)
+            }
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tokio(w) => w.is_write_vectored(),
+            Self::Threaded(_) => false,
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_flush(cx),
+            Self::Threaded(t) => t.poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Tokio(w) => Pin::new(w).poll_shutdown(cx),
+            Self::Threaded(t) => t.poll_shutdown(cx),
+        }
+    }
+}
+
+/// Number of chunks that may be queued for the writer thread. Together with the recycled
+/// buffers this bounds the memory held by a writer to a few multiples of the chunk size.
+const THREADED_CHANNEL_DEPTH: usize = 8;
+
+/// A write failure recorded by the writer thread. `io::Error` is not `Clone`, so keep the kind
+/// and message and rebuild an error for every later call.
+type ThreadError = Option<(io::ErrorKind, String)>;
+
+/// Writes buffers to a file on a dedicated thread, so the async caller only copies each
+/// buffer into a recycled `Vec` and sends it through a bounded channel.
+///
+/// `poll_flush` only guarantees the data has been handed to the thread. `poll_shutdown` waits for
+/// the thread to write everything and return the file, so a later `sync_all` covers all data.
+/// Dropping the sink without shutting it down closes the channel; the thread discards nothing
+/// already queued, then exits and closes the file.
+struct ThreadedFile {
+    tx: tokio_util::sync::PollSender<Vec<u8>>,
+    pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    error: Arc<std::sync::Mutex<ThreadError>>,
+    buf: Vec<u8>,
+    done: Option<tokio::sync::oneshot::Receiver<std::fs::File>>,
+    finished: Option<std::fs::File>,
+}
+
+impl ThreadedFile {
+    /// Starts the writer thread. On failure to start it, gives the file back.
+    fn new(file: std::fs::File) -> std::result::Result<Self, std::fs::File> {
+        // The thread owns `file`; keep a duplicate so it can be handed back if spawning fails.
+        let Ok(spare) = file.try_clone() else {
+            return Err(file);
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(THREADED_CHANNEL_DEPTH);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let pool: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let error: Arc<std::sync::Mutex<ThreadError>> = Arc::default();
+        let (thread_pool, thread_error) = (pool.clone(), error.clone());
+        let spawned = std::thread::Builder::new()
+            .name("lance-local-writer".into())
+            .spawn(move || {
+                use std::io::Write;
+                let mut file = file;
+                let mut failed = false;
+                while let Some(mut chunk) = rx.blocking_recv() {
+                    if !failed && let Err(e) = file.write_all(&chunk) {
+                        *lock_ignore_poison(&thread_error) = Some((e.kind(), e.to_string()));
+                        failed = true;
+                    }
+                    chunk.clear();
+                    let mut pool = lock_ignore_poison(&thread_pool);
+                    if pool.len() < 2 * THREADED_CHANNEL_DEPTH {
+                        pool.push(chunk);
+                    }
+                }
+                let _ = done_tx.send(file);
+            });
+        if spawned.is_err() {
+            return Err(spare);
+        }
+        drop(spare);
+        Ok(Self {
+            tx: tokio_util::sync::PollSender::new(tx),
+            pool,
+            error,
+            buf: Vec::new(),
+            done: Some(done_rx),
+            finished: None,
+        })
+    }
+
+    fn check_error(&self) -> io::Result<()> {
+        match lock_ignore_poison(&self.error).as_ref() {
+            Some((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn take_vec(&self) -> Vec<u8> {
+        lock_ignore_poison(&self.pool).pop().unwrap_or_default()
+    }
+
+    fn stopped_err(&self) -> io::Error {
+        self.check_error()
+            .err()
+            .unwrap_or_else(|| io::Error::other("local writer thread stopped"))
+    }
+
+    /// Sends the coalescing buffer to the writer thread, waiting for a free channel slot.
+    fn poll_send_buf(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.check_error()?;
+        if self.buf.is_empty() {
+            return Poll::Ready(Ok(()));
+        }
+        match self.tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => return Poll::Ready(Err(self.stopped_err())),
+            Poll::Ready(Ok(())) => {}
+        }
+        let next = self.take_vec();
+        let chunk = std::mem::replace(&mut self.buf, next);
+        if self.tx.send_item(chunk).is_err() {
+            return Poll::Ready(Err(self.stopped_err()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_write(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        // Send a full buffer first. Waiting here is what bounds the memory: `buf` never
+        // holds more than one chunk plus a single caller write.
+        if self.buf.len() >= LOCAL_WRITER_BUFFER_CAPACITY {
+            match self.poll_send_buf(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        } else {
+            self.check_error()?;
+        }
+        self.buf.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_send_buf(cx)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>> {
+        match self.poll_send_buf(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
+        self.tx.close();
+        if let Some(done) = self.done.as_mut() {
+            match Pin::new(done).poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(file)) => {
+                    self.finished = Some(file);
+                    self.done = None;
+                }
+                Poll::Ready(Err(_)) => {
+                    return Poll::Ready(Err(io::Error::other("local writer thread panicked")));
+                }
+            }
+        }
+        Poll::Ready(self.check_error())
+    }
+}
+
 impl LocalWriter {
     pub fn new(
         file: tokio::fs::File,
@@ -1144,11 +1406,27 @@ impl LocalWriter {
         temp_path: tempfile::TempPath,
         io_tracker: Arc<IOTracker>,
     ) -> Self {
+        Self::new_with_thread(
+            file,
+            path,
+            temp_path,
+            io_tracker,
+            local_writer_thread_enabled(),
+        )
+    }
+
+    fn new_with_thread(
+        file: tokio::fs::File,
+        path: Path,
+        temp_path: tempfile::TempPath,
+        io_tracker: Arc<IOTracker>,
+        threaded: bool,
+    ) -> Self {
         Self {
             path,
             fsync: false,
             state: LocalWriteState::Writing(Box::new(WritingState {
-                writer: tokio::io::BufWriter::with_capacity(LOCAL_WRITER_BUFFER_CAPACITY, file),
+                writer: LocalFileSink::new(file, threaded),
                 cursor: 0,
                 temp_path,
                 metrics: io_tracker.begin_io("put"),
@@ -1342,10 +1620,14 @@ impl AsyncWrite for LocalWriter {
                         unreachable!()
                     };
                     let size = state.cursor;
+                    let file = match state.writer.into_inner() {
+                        Ok(file) => file,
+                        Err(err) => return Poll::Ready(Err(err)),
+                    };
                     mut_self.state = LocalWriteState::Finishing {
                         size,
                         future: Box::pin(Self::persist(
-                            state.writer.into_inner(),
+                            file,
                             state.temp_path,
                             mut_self.path.clone(),
                             size,
@@ -2762,5 +3044,130 @@ mod tests {
                 .to_string()
                 .contains("injected deferred upload failure")
         );
+    }
+
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn local_writer_in(dir: &std::path::Path, threaded: bool) -> (LocalWriter, std::path::PathBuf) {
+        let temp = tempfile::NamedTempFile::new_in(dir).unwrap();
+        let final_path = dir.join("out.bin");
+        let path = Path::from_absolute_path(&final_path).unwrap();
+        let (file, temp_path) = temp.into_parts();
+        let writer = LocalWriter::new_with_thread(
+            tokio::fs::File::from_std(file),
+            path,
+            temp_path,
+            Arc::default(),
+            threaded,
+        );
+        (writer, final_path)
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_local_writer_sink_roundtrip(#[values(false, true)] threaded: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, final_path) = local_writer_in(dir.path(), threaded);
+
+        // Mix tiny writes, writes around the coalescing capacity, and multi-chunk writes.
+        let sizes = [
+            0,
+            1,
+            7,
+            LOCAL_WRITER_BUFFER_CAPACITY - 1,
+            LOCAL_WRITER_BUFFER_CAPACITY,
+            LOCAL_WRITER_BUFFER_CAPACITY + 1,
+            5 * LOCAL_WRITER_BUFFER_CAPACITY + 3,
+            3,
+        ];
+        let mut expected = Vec::new();
+        for size in sizes {
+            let data = pattern(size);
+            writer.write_all(&data).await.unwrap();
+            expected.extend_from_slice(&data);
+            // `tell` counts every accepted byte, even if still queued for the thread.
+            assert_eq!(writer.tell().await.unwrap(), expected.len());
+        }
+        // Many small writes exercise coalescing.
+        for i in 0..2000usize {
+            let data = [(i % 251) as u8; 13];
+            writer.write_all(&data).await.unwrap();
+            expected.extend_from_slice(&data);
+        }
+        writer.flush().await.unwrap();
+        assert_eq!(writer.tell().await.unwrap(), expected.len());
+        Writer::shutdown(&mut writer).await.unwrap();
+
+        assert_eq!(std::fs::read(&final_path).unwrap(), expected);
+        assert_eq!(writer.tell().await.unwrap(), expected.len());
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_thread_vectored_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, final_path) = local_writer_in(dir.path(), true);
+        let (a, b) = (pattern(10), pattern(20));
+        let mut expected = Vec::new();
+        for bufs in [[&a[..], &b[..]], [&[][..], &a[..]]] {
+            let slices = [io::IoSlice::new(bufs[0]), io::IoSlice::new(bufs[1])];
+            let n = writer.write_vectored(&slices).await.unwrap();
+            let mut joined = bufs[0].to_vec();
+            joined.extend_from_slice(bufs[1]);
+            expected.extend_from_slice(&joined[..n]);
+            assert_eq!(writer.tell().await.unwrap(), expected.len());
+        }
+        Writer::shutdown(&mut writer).await.unwrap();
+        assert_eq!(std::fs::read(&final_path).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn test_local_writer_thread_propagates_write_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let (_file, temp_path) = temp.into_parts();
+        // A read-only handle makes every write(2) fail with EBADF.
+        let read_only = std::fs::File::open(&temp_path).unwrap();
+        let path = Path::from_absolute_path(dir.path().join("out.bin")).unwrap();
+        let mut writer = LocalWriter::new_with_thread(
+            tokio::fs::File::from_std(read_only),
+            path,
+            temp_path,
+            Arc::default(),
+            true,
+        );
+
+        // The failure happens on the writer thread, so it surfaces on a later call at the
+        // latest on shutdown. It must never be swallowed.
+        let data = pattern(2 * LOCAL_WRITER_BUFFER_CAPACITY);
+        let mut failed = false;
+        for _ in 0..64 {
+            if writer.write_all(&data).await.is_err() {
+                failed = true;
+                break;
+            }
+        }
+        let shutdown = Writer::shutdown(&mut writer).await;
+        assert!(failed || shutdown.is_err());
+        assert!(!dir.path().join("out.bin").exists());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_local_writer_drop_before_persist_removes_temp_file(
+        #[values(false, true)] threaded: bool,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut writer, final_path) = local_writer_in(dir.path(), threaded);
+        writer
+            .write_all(&pattern(3 * LOCAL_WRITER_BUFFER_CAPACITY))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        drop(writer);
+
+        assert!(!final_path.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
