@@ -1651,6 +1651,70 @@ async fn test_merge_insert_source_with_both_float_zeros(
     }
 }
 
+/// `-0.0` and `+0.0` are one key in a composite key too, wherever the zeros
+/// sort among the values of the other key column. An index on every key column
+/// must not change which rows match.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_merge_insert_on_composite_float_zero_key(
+    #[values(true, false)] use_index: bool,
+    #[values(WhenMatched::UpdateAll, WhenMatched::Delete)] when_matched: WhenMatched,
+) {
+    let target = record_batch!(
+        ("lat", Float64, [0.0, -0.0, 0.0, 5.0]),
+        ("lon", Float64, [1.0, 2.0, 3.0, 0.0]),
+        ("value", Int32, [10, 20, 30, 40])
+    )
+    .unwrap();
+    let schema = target.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(target)], schema.clone());
+    let mut ds = Dataset::write(reader, "memory://", None).await.unwrap();
+    for column in ["lat", "lon"] {
+        ds.create_index(
+            &[column],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Every source key equals one target key.
+    let source = record_batch!(
+        ("lat", Float64, [-0.0, 0.0, -0.0, 5.0]),
+        ("lon", Float64, [1.0, 2.0, 3.0, -0.0]),
+        ("value", Int32, [11, 21, 31, 41])
+    )
+    .unwrap();
+    let source = Box::new(RecordBatchIterator::new(vec![Ok(source)], schema));
+    let is_delete = when_matched == WhenMatched::Delete;
+    let (ds, stats) =
+        MergeInsertBuilder::try_new(Arc::new(ds), vec!["lat".to_string(), "lon".to_string()])
+            .unwrap()
+            .when_matched(when_matched)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .try_build()
+            .unwrap()
+            .execute_reader(source)
+            .await
+            .unwrap();
+
+    assert_eq!(stats.num_inserted_rows, 0);
+    let batch = ds.scan().try_into_batch().await.unwrap();
+    let mut values = batch["value"].as_primitive::<Int32Type>().values().to_vec();
+    values.sort_unstable();
+    if is_delete {
+        assert_eq!(stats.num_deleted_rows, 4);
+        assert!(values.is_empty(), "{values:?}");
+    } else {
+        assert_eq!(stats.num_updated_rows, 4);
+        assert_eq!(values, [11, 21, 31, 41]);
+    }
+}
+
 /// `try_build` refuses write parameters a merge insert sets on its own
 /// builder or cannot honor.
 #[tokio::test]
