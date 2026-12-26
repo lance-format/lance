@@ -2523,62 +2523,57 @@ impl InvertedPartition {
                 .saturating_add(posting_upload_bound);
             let budget = raw_budget.saturating_sub(fixed_resident_bytes);
 
-            let mut target_chunk_bytes = usize::try_from(read_chunk_target_bytes)
+            let target_chunk_bytes = usize::try_from(read_chunk_target_bytes)
                 .unwrap_or(POSTING_READ_CHUNK_TARGET_BYTES as usize)
                 .max(16 << 10);
-            let mut batch_bytes = posting_batch_bytes.max(1);
-            let mut batch_rows = posting_batch_rows.max(1);
-            let mut max_chunk_tokens =
-                POSTING_READ_MAX_CHUNK_TOKENS.min(self.tokens.len().max(256));
+            let batch_bytes = posting_batch_bytes.max(1);
+            let batch_rows = posting_batch_rows.max(1);
+            let max_chunk_tokens = POSTING_READ_MAX_CHUNK_TOKENS.min(self.tokens.len().max(256));
 
-            let mut pipeline_bytes = compute_stream_pipeline(
+            let shrink_stream_pipeline = |target_budget: usize,
+                                          mut chunk_b: usize,
+                                          mut batch_b: usize,
+                                          mut batch_r: usize,
+                                          mut max_toks: usize|
+             -> (usize, usize, usize, usize, usize) {
+                let mut pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                if pipe > target_budget {
+                    while pipe > target_budget && chunk_b > (16 << 10) {
+                        chunk_b = (chunk_b / 2).max(16 << 10);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                    while pipe > target_budget && batch_b > (32 << 10) {
+                        batch_b = (batch_b / 2).max(32 << 10);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                    while pipe > target_budget && max_toks > 256 {
+                        max_toks = (max_toks / 2).max(256);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                    while pipe > target_budget && batch_r > 64 {
+                        batch_r = (batch_r / 2).max(64);
+                        pipe = compute_stream_pipeline(chunk_b, batch_b, batch_r, max_toks);
+                    }
+                }
+                (chunk_b, batch_b, batch_r, max_toks, pipe)
+            };
+
+            let (
+                mut target_chunk_bytes,
+                mut batch_bytes,
+                mut batch_rows,
+                mut max_chunk_tokens,
+                pipeline_bytes,
+            ) = shrink_stream_pipeline(
+                budget,
                 target_chunk_bytes,
                 batch_bytes,
                 batch_rows,
                 max_chunk_tokens,
             );
-            if pipeline_bytes > budget {
-                while pipeline_bytes > budget && target_chunk_bytes > (16 << 10) {
-                    target_chunk_bytes = (target_chunk_bytes / 2).max(16 << 10);
-                    pipeline_bytes = compute_stream_pipeline(
-                        target_chunk_bytes,
-                        batch_bytes,
-                        batch_rows,
-                        max_chunk_tokens,
-                    );
-                }
-                while pipeline_bytes > budget && batch_bytes > (32 << 10) {
-                    batch_bytes = (batch_bytes / 2).max(32 << 10);
-                    pipeline_bytes = compute_stream_pipeline(
-                        target_chunk_bytes,
-                        batch_bytes,
-                        batch_rows,
-                        max_chunk_tokens,
-                    );
-                }
-                while pipeline_bytes > budget && max_chunk_tokens > 256 {
-                    max_chunk_tokens = (max_chunk_tokens / 2).max(256);
-                    pipeline_bytes = compute_stream_pipeline(
-                        target_chunk_bytes,
-                        batch_bytes,
-                        batch_rows,
-                        max_chunk_tokens,
-                    );
-                }
-                while pipeline_bytes > budget && batch_rows > 64 {
-                    batch_rows = (batch_rows / 2).max(64);
-                    pipeline_bytes = compute_stream_pipeline(
-                        target_chunk_bytes,
-                        batch_bytes,
-                        batch_rows,
-                        max_chunk_tokens,
-                    );
-                }
-            }
-            let stream_non_upload_base = fixed_resident_bytes
-                .saturating_sub(posting_upload_bound)
-                .saturating_add(pipeline_bytes);
-            let max_stream_upload_cap = if strict_memory_limit {
+            let stream_fixed_base = fixed_resident_bytes.saturating_sub(posting_upload_bound);
+            let stream_non_upload_base = stream_fixed_base.saturating_add(pipeline_bytes);
+            let mut max_stream_upload_cap = if strict_memory_limit {
                 let Some(cap) = crate::scalar::lance_format::exclusive_runtime_upload_cap(
                     dest_store,
                     posting_upload_bound,
@@ -2606,6 +2601,16 @@ impl InvertedPartition {
                 && crate::scalar::lance_format::index_file_write_uses_growing_cloud_parts(
                     dest_store,
                 );
+            let max_reclaimable_stream_upload_cap = if growing_cloud {
+                crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                    dest_store,
+                    posting_upload_bound,
+                    raw_budget.saturating_sub(stream_fixed_base),
+                )
+                .unwrap_or(max_stream_upload_cap)
+            } else {
+                max_stream_upload_cap
+            };
             let mut effective_posting_upload_cap =
                 if growing_cloud && posting_upload_bound > max_stream_upload_cap {
                     posting_upload_bound
@@ -2698,6 +2703,58 @@ impl InvertedPartition {
                         {
                             effective_posting_upload_cap = next_cap;
                             continue;
+                        }
+                        // Reclaim streaming read/batch pipeline buffers by
+                        // replanning against the next higher upload tier before
+                        // rejecting with Backpressure.
+                        if let Some(candidate_cap) =
+                            crate::scalar::lance_format::next_growing_cloud_upload_cap(
+                                dest_store,
+                                effective_posting_upload_cap,
+                                max_reclaimable_stream_upload_cap,
+                            )
+                        {
+                            let target_pipe_budget = raw_budget
+                                .saturating_sub(stream_fixed_base.saturating_add(candidate_cap));
+                            let (new_chunk_b, new_batch_b, new_batch_r, new_max_toks, new_pipe) =
+                                shrink_stream_pipeline(
+                                    target_pipe_budget,
+                                    target_chunk_bytes,
+                                    batch_bytes,
+                                    batch_rows,
+                                    max_chunk_tokens,
+                                );
+                            let replan_non_upload = stream_fixed_base.saturating_add(new_pipe);
+                            let replan_max_upload_cap =
+                                crate::scalar::lance_format::exclusive_runtime_upload_cap(
+                                    dest_store,
+                                    posting_upload_bound,
+                                    raw_budget.saturating_sub(replan_non_upload),
+                                )
+                                .unwrap_or(0);
+                            let chosen_cap = if replan_non_upload.saturating_add(candidate_cap)
+                                <= raw_budget
+                                && candidate_cap <= replan_max_upload_cap
+                            {
+                                Some(candidate_cap)
+                            } else {
+                                crate::scalar::lance_format::next_growing_cloud_upload_cap(
+                                    dest_store,
+                                    effective_posting_upload_cap,
+                                    replan_max_upload_cap,
+                                )
+                            };
+                            if let Some(next_cap) = chosen_cap
+                                && replan_non_upload.saturating_add(next_cap) <= raw_budget
+                            {
+                                target_chunk_bytes = new_chunk_b;
+                                batch_bytes = new_batch_b;
+                                batch_rows = new_batch_r;
+                                max_chunk_tokens = new_max_toks;
+                                max_stream_upload_cap = replan_max_upload_cap;
+                                effective_posting_upload_cap = next_cap;
+                                continue;
+                            }
                         }
                         return Err(err);
                     }

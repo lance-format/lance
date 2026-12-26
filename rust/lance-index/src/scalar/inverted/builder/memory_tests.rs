@@ -6208,7 +6208,7 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         ConcreteFileVersion::V2_2,
     ));
     let dest_store = Arc::new(LanceIndexStore::with_format_version(
-        cloud_storage,
+        cloud_storage.clone(),
         lance_io::storage::Path::from("r52_const_pos_dest"),
         Arc::new(LanceCache::no_cache()),
         ConcreteFileVersion::V2_2,
@@ -6283,7 +6283,12 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         RoaringBitmap::new(),
     );
     remapper
-        .remap_with((&partial_map).into(), src_store, dest_store.as_ref(), &[])
+        .remap_with(
+            (&partial_map).into(),
+            src_store.clone(),
+            dest_store.as_ref(),
+            &[],
+        )
         .await?;
 
     let dest_posting_size = dest_store
@@ -6304,6 +6309,67 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
     assert!(
         hits.iter()
             .all(|(addr, _)| RowAddress::from(*addr).fragment_id() == 4)
+    );
+
+    // R53 regression subcase: `stream_filter_rewrite_to_with_budget` on the
+    // same 48-term V2.2 ConstantLayout positional fixture with growing-part
+    // cloud destination, 17 MiB strict budget, 2.125 MiB writer buffer, 2 MiB
+    // posting batch / 4096 rows must also replan pipeline buffers when upload
+    // cap escalates and succeed end-to-end.
+    let filter_part = InvertedPartition::load(
+        src_store,
+        0,
+        None,
+        &LanceCache::no_cache(),
+        TokenSetFormat::Fst,
+    )
+    .await?;
+    let mut deleted_rows = lance_select::RowAddrTreeMap::new();
+    deleted_rows.insert(u64::from(RowAddress::new_from_parts(0, 0)));
+    let mut to_keep = RoaringBitmap::new();
+    to_keep.insert(0);
+    let filter = OldIndexDataFilter::RowAddresses {
+        to_keep,
+        to_remove: RoaringBitmap::new(),
+        deleted_rows,
+    };
+    let dest_filter = Arc::new(LanceIndexStore::with_format_version(
+        cloud_storage,
+        lance_io::storage::Path::from("r53_const_pos_dest_filter"),
+        Arc::new(LanceCache::no_cache()),
+        ConcreteFileVersion::V2_2,
+    ));
+    let dest_filter_bounded = dest_filter.with_write_buffer_size(512 << 10)?;
+    let rewritten_files = filter_part
+        .stream_filter_rewrite_to_with_budget(
+            dest_filter_bounded.as_ref(),
+            0,
+            &posting_file_path(0),
+            &token_file_path(0),
+            &doc_file_path(0),
+            InvertedListFormatVersion::V2,
+            Some(&filter),
+            2 << 20,
+            4096,
+            2 << 20,
+            Some(17 << 20),
+            Some(2_176 << 10),
+            true,
+        )
+        .await?;
+    assert!(rewritten_files.is_some());
+    let filter_docs = dest_filter.open_index_file(&doc_file_path(0)).await?;
+    assert_eq!(filter_docs.num_rows(), (num_docs - 1) as usize);
+    let filter_posting_size = dest_filter
+        .list_files_with_sizes()
+        .await?
+        .into_iter()
+        .find(|f| f.path == posting_file_path(0))
+        .expect("filtered posting file")
+        .size_bytes;
+    assert!(
+        filter_posting_size > src_posting_size.saturating_mul(4),
+        "filtered posting file ({filter_posting_size}) should expand past compressed ConstantLayout source ({src_posting_size})"
     );
 
     Ok(())
