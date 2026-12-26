@@ -656,7 +656,7 @@ pub struct IvfIndexBuilder<S: IvfSubIndex, Q: Quantization> {
     dataset: Option<Dataset>,
     shuffler: Option<Arc<dyn Shuffler>>,
     ivf_params: Option<IvfBuildParams>,
-    quantizer_params: Option<Q::BuildParams>,
+    quantizer_params: Option<Arc<Q::BuildParams>>,
     sub_index_params: Option<S::BuildParams>,
 
     // fields will be set during build
@@ -937,7 +937,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             dataset: Some(dataset),
             shuffler: Some(shuffler.into()),
             ivf_params,
-            quantizer_params,
+            quantizer_params: quantizer_params.map(Arc::new),
             sub_index_params: Some(sub_index_params),
             // fields will be set during build
             ivf: None,
@@ -1047,7 +1047,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         pipeline::build_ivf_index(&guard.builder.build_options(), &mut guard.input, sources).await
     }
 
-    fn build_options(&self) -> pipeline::BuildOptions<'_, S, Q> {
+    fn build_options(&self) -> pipeline::BuildOptions<S, Q> {
         pipeline::BuildOptions {
             dataset: self.dataset.clone(),
             column: self.column.clone(),
@@ -1056,7 +1056,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
             distance_type: self.distance_type,
             shuffler: self.shuffler.clone(),
             ivf_params: self.ivf_params.clone(),
-            quantizer_params: self.quantizer_params.as_ref(),
+            quantizer_params: self.quantizer_params.clone(),
             sub_index_params: self.sub_index_params.clone(),
             fragment_filter: self.fragment_filter.clone(),
             format_version: self.format_version,

@@ -34,7 +34,7 @@ use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{AnyQuery, LabelListQuery, SargableQuery};
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::MetricType;
-use lance_select::RowSetOps;
+use lance_select::{MaskDomain, RowSetOps};
 use lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX;
 use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
 use lance_table::format::{DataFile, IndexMetadata, ROW_ID_FIELD_ID, RowIdMeta};
@@ -64,7 +64,7 @@ use crate::dataset::{
 };
 use crate::index::frag_reuse_reader::tests::{persist_fixture, prepare_partition};
 use crate::index::optimize::{OptimizeIndexTask, commit_optimize_indices, plan_optimize_indices};
-use crate::index::vector::VectorIndexParams;
+use crate::index::vector::{VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, VectorIndexParams};
 use crate::index::{CreateIndexBuilder, DatasetIndexExt, loading::DatasetIndexInternalExt};
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode,
@@ -1610,7 +1610,7 @@ fn vec_query() -> Vec<f32> {
 
 /// 64-row two-fragment vector dataset with a single-partition IVF_FLAT index and no overlay.
 /// id=35 equals the query; every other base vector is orthogonal to and far from the query.
-async fn create_vector_index_dataset(stable_row_ids: bool) -> Dataset {
+async fn create_vector_index_dataset(stable_row_ids: bool, domain: MaskDomain) -> Dataset {
     let query = vec_query();
 
     let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(64);
@@ -1653,6 +1653,12 @@ async fn create_vector_index_dataset(stable_row_ids: bool) -> Dataset {
         .await
         .unwrap();
 
+    if domain == MaskDomain::RowAddress {
+        dataset
+            .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+            .await
+            .unwrap();
+    }
     // Single-partition IVF_FLAT: the ANN searches every indexed row with exact distances.
     let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
     dataset
@@ -1667,12 +1673,14 @@ async fn create_vector_index_dataset(stable_row_ids: bool) -> Dataset {
 /// overlay, the index still believes id=35 is the query and has never seen id=40 near it.
 ///
 /// Overlaying fragment 1 (ids 32..64) is deliberate: a physical address diverges from the
-/// stable row id there, so both the ANN prefilter block and the flat re-score take must operate
-/// in the row-id domain when `stable_row_ids` is enabled.
-async fn create_vector_overlay_dataset(stable_row_ids: bool) -> Dataset {
+/// stable row id there, so mixing up the two domains would leak a stale hit.
+pub(in crate::dataset) async fn create_vector_overlay_dataset(
+    stable_row_ids: bool,
+    domain: MaskDomain,
+) -> Dataset {
     let query = vec_query();
     let far = vec![0.0_f32, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let dataset = create_vector_index_dataset(stable_row_ids).await;
+    let dataset = create_vector_index_dataset(stable_row_ids, domain).await;
 
     commit_overlay(
         dataset,
@@ -1719,7 +1727,7 @@ async fn test_vector_merge_preserves_indexed_overlays(
     #[values(false, true)] stable_row_ids: bool,
     #[values(false, true)] refresh_old: bool,
 ) {
-    let mut dataset = create_vector_index_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_index_dataset(stable_row_ids, MaskDomain::RowId).await;
     dataset.drop_index("vec_idx").await.unwrap();
     // Both sources must use the same trained model for a physical merge.
     let mut ivf = lance_index::vector::ivf::IvfBuildParams::new(1);
@@ -1831,7 +1839,7 @@ async fn test_vector_overlay_optimize_preserves_append_and_rebalancing(
     #[values(false, true)] stable_row_ids: bool,
     #[values(false, true)] overlay_on_new_fragment: bool,
 ) {
-    let mut dataset = create_vector_index_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_index_dataset(stable_row_ids, MaskDomain::RowId).await;
     dataset.drop_index("vec_idx").await.unwrap();
     let params = VectorIndexParams::with_ivf_flat_params(
         MetricType::L2,
@@ -1962,16 +1970,18 @@ async fn test_vector_overlay_optimize_preserves_append_and_rebalancing(
 
 /// A vector index masks overlays: a row whose vector was moved (by a newer overlay) away
 /// from the query is dropped from results, and a row moved *onto* the query is found by
-/// re-scoring its current vector on the flat path — even though the index never saw it.
-///
-/// Parametrized over `stable_row_ids` to cover the row-id domain for both block and re-score.
+/// re-scoring its current vector on the flat path, even though the index never saw it.
 #[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_ids(true, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
 async fn test_vector_index_rescore_on_overlay(
-    #[values(false, true)] stable_row_ids: bool,
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
     #[values(false, true)] has_deletion_hole: bool,
 ) {
-    let mut dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     if has_deletion_hole {
         dataset.delete("id = 34").await.unwrap();
     }
@@ -1998,12 +2008,16 @@ async fn test_vector_index_rescore_on_overlay(
 }
 
 #[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_ids(true, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
 async fn test_vector_refine_with_overlaid_scalar_prefilter(
-    #[values(false, true)] stable_row_ids: bool,
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
     #[values(false, true)] has_external_mask: bool,
 ) {
-    let mut dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let mut dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     dataset
         .create_index(
             &["id"],
@@ -2027,12 +2041,14 @@ async fn test_vector_refine_with_overlaid_scalar_prefilter(
     for use_index in [false, true] {
         let mut scan = dataset.scan();
         if has_external_mask {
-            let row_id = if stable_row_ids {
-                40
+            // Block one live ANN candidate and one row that would re-enter
+            // through the flat re-score of the overlay.
+            let blocked = if stable_row_ids {
+                [32, 40]
             } else {
-                u64::from(RowAddress::new_from_parts(1, 8))
+                [0, 8].map(|offset| u64::from(RowAddress::new_from_parts(1, offset)))
             };
-            scan.with_row_id_prefilter(RowAddrMask::from_block([row_id].into_iter().collect()));
+            scan.with_row_id_prefilter(RowAddrMask::from_block(blocked.into_iter().collect()));
         }
         scan.nearest("vec", &arrow_array::Float32Array::from(vec_query()), 3)
             .unwrap()
@@ -2052,6 +2068,7 @@ async fn test_vector_refine_with_overlaid_scalar_prefilter(
         let ids = ids_from_batches(std::slice::from_ref(&batch));
         assert!(!ids.contains(&400));
         assert!(!ids.contains(&35));
+        assert_eq!(ids.contains(&32), !has_external_mask);
         answers.push((
             ids,
             batch["_distance"]
@@ -2073,7 +2090,7 @@ async fn test_vector_refine_with_overlaid_scalar_prefilter(
 #[rstest]
 #[tokio::test]
 async fn test_ranked_visibility_snapshots(#[values(false, true)] stable_row_ids: bool) {
-    let original = create_vector_index_dataset(stable_row_ids).await;
+    let original = create_vector_index_dataset(stable_row_ids, MaskDomain::RowId).await;
     let updated = commit_overlay(
         original.clone(),
         "snapshot_vector",
@@ -2117,20 +2134,97 @@ async fn test_ranked_visibility_snapshots(#[values(false, true)] stable_row_ids:
 /// be dropped, while id=40 (moved onto the query) is intentionally not re-scored — the same
 /// recall tradeoff `fast_search` already makes for unindexed data. A regression that moved the
 /// `overlay_block` computation inside the `!fast_search` guard would leak id=35's stale vector.
+#[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
-async fn test_vector_overlay_stale_dropped_under_fast_search() {
-    let dataset = create_vector_overlay_dataset(false).await;
+async fn test_vector_overlay_stale_dropped_under_fast_search(
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
+) {
+    let dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     let ids = vector_query_ids(&dataset, 3, true).await;
 
-    // Correctness: the stale index hit is dropped even though the re-score is skipped.
-    assert!(
-        !ids.contains(&35),
-        "stale vector for id=35 must be dropped under fast_search, got {ids:?}"
-    );
-    // Recall tradeoff: fast_search skips the flat re-score, so the moved-on match is not surfaced.
-    assert!(
-        !ids.contains(&40),
-        "fast_search skips re-score, so id=40 should be absent, got {ids:?}"
+    // The stale hit and its replacement are both absent. All three
+    // nearest unaffected rows still have to make it through the mask.
+    assert_eq!(ids, [0, 1, 2]);
+}
+
+#[tokio::test]
+async fn test_warp_overlay_and_external_mask_domains() {
+    // One token per document. The closest two to [1, 0, ...] are in fragment 1.
+    let documents = |slopes: &[f32]| -> ArrayRef {
+        let tokens = fsl(
+            slopes
+                .iter()
+                .map(|&slope| {
+                    let mut token = vec_query();
+                    token[1] = slope;
+                    token
+                })
+                .collect(),
+            VEC_DIM,
+        );
+        Arc::new(arrow_array::ListArray::new(
+            Arc::new(ArrowField::new("item", tokens.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::from_lengths(std::iter::repeat_n(1, slopes.len())),
+            tokens,
+            None,
+        ))
+    };
+    let batch = RecordBatch::try_from_iter([
+        ("id", i32_array((0..8).map(Some))),
+        ("vec", documents(&[1., 2., 3., 4., 0.5, 0., 5., 6.])),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .update_config([(VECTOR_INDEX_ROW_ADDR_DOMAIN_CONFIG_KEY, "true")])
+        .await
+        .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            None,
+            &VectorIndexParams::ivf_flat(1, MetricType::Cosine),
+            true,
+        )
+        .await
+        .unwrap();
+    // The overlay masks physical offset 1, the caller blocks stable ID 4.
+    let dataset = commit_overlay(
+        dataset,
+        "warp_overlay",
+        1,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![documents(&[7.])],
+    )
+    .await;
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &arrow_array::Float32Array::from(vec_query()), 3)
+        .unwrap()
+        .nprobes(1)
+        .fast_search()
+        .with_row_id_prefilter(RowAddrMask::from_block([4].into_iter().collect()))
+        .project(&["id"])
+        .unwrap();
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(plan.contains("Warp:"), "{plan}");
+    assert_eq!(
+        ids_from_batches(&[scan.try_into_batch().await.unwrap()]),
+        [0, 1, 2]
     );
 }
 
@@ -2146,9 +2240,11 @@ async fn test_vector_overlay_stale_dropped_under_fast_search() {
 #[tokio::test]
 async fn test_vector_overlay_fragment_search(
     #[case] mode: &str,
-    #[values(false, true)] stable_row_ids: bool,
+    #[values((false, MaskDomain::RowId), (true, MaskDomain::RowId), (true, MaskDomain::RowAddress))]
+    index: (bool, MaskDomain),
 ) {
-    let mut dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let (stable_row_ids, domain) = index;
+    let mut dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     let mut near = vec_query();
     near[1] = 1.0;
     let mut far = vec_query();
@@ -2382,13 +2478,19 @@ async fn test_vector_overlay_fragment_search(
 /// The no-overlay control confirms the shared-scan node *is* chosen otherwise (nprobes is
 /// pinned so no other gate fires), so the fallback is attributable to the overlay alone.
 #[rstest]
+#[case::physical(false, MaskDomain::RowId)]
+#[case::stable_ids(true, MaskDomain::RowId)]
+#[case::stable_addresses(true, MaskDomain::RowAddress)]
 #[tokio::test]
-async fn test_vector_batch_falls_back_on_overlay(#[values(false, true)] stable_row_ids: bool) {
+async fn test_vector_batch_falls_back_on_overlay(
+    #[case] stable_row_ids: bool,
+    #[case] domain: MaskDomain,
+) {
     // Two copies of the standard query, packed as a batch (multi-vector) nearest input.
     let queries = fsl(vec![vec_query(), vec_query()], VEC_DIM);
 
     // Control: without an overlay the shared-scan batch node handles the batch query.
-    let base = create_vector_index_dataset(stable_row_ids).await;
+    let base = create_vector_index_dataset(stable_row_ids, domain).await;
     let mut scanner = base.scan();
     scanner
         .nearest("vec", queries.as_ref(), 3)
@@ -2404,7 +2506,7 @@ async fn test_vector_batch_falls_back_on_overlay(#[values(false, true)] stable_r
     );
 
     // With an overlay on indexed vector rows the gate must fall back to the per-query loop.
-    let dataset = create_vector_overlay_dataset(stable_row_ids).await;
+    let dataset = create_vector_overlay_dataset(stable_row_ids, domain).await;
     let mut scanner = dataset.scan();
     scanner
         .nearest("vec", queries.as_ref(), 3)
@@ -3022,6 +3124,190 @@ async fn substring_index_hits(dataset: &Dataset, pattern: &str) -> u64 {
     scalar_index_hits(dataset, "text", "text_idx", &query).await
 }
 
+#[rstest]
+#[case::one_live_fragment(false, None, false)]
+#[case::multiple_builds(true, None, false)]
+#[case::multiple_outputs(true, Some(2), false)]
+#[case::incremental_sibling(true, None, true)]
+#[tokio::test]
+async fn test_ngram_overlay_refresh_rebuilds_retired_coverage(
+    #[case] keep_middle: bool,
+    #[case] segment_limit: Option<u64>,
+    #[case] sibling: bool,
+    #[values(false, true)] stable: bool,
+) {
+    let batch = record_batch!(
+        ("id", Int32, [0, 1, 2, 3, 4, 5]),
+        ("text", Utf8, ["elm", "oak", "fir", "nut", "fig", "ash"])
+    )
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            enable_stable_row_ids: stable,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+    let groups = if sibling {
+        vec![vec![0, 2], vec![1]]
+    } else {
+        vec![vec![0, 1, 2]]
+    };
+    let mut sources = Vec::new();
+    for fragments in groups {
+        sources.push(
+            dataset
+                .create_index_builder(&["text"], IndexType::NGram, &params)
+                .name("text_idx".into())
+                .fragments(fragments)
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+        );
+    }
+    dataset
+        .commit_existing_index_segments("text_idx", "text", sources.clone())
+        .await
+        .unwrap();
+    dataset
+        .delete(if keep_middle { "id >= 4" } else { "id >= 2" })
+        .await
+        .unwrap();
+    let mut dataset = commit_overlay(
+        dataset,
+        "text",
+        0,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["yew"]))],
+    )
+    .await;
+    if sibling {
+        dataset = commit_overlay(
+            dataset,
+            "sibling",
+            1,
+            &[1],
+            OverlayCoverage::dense([1].into_iter().collect()),
+            vec![Arc::new(StringArray::from(vec!["yam"]))],
+        )
+        .await;
+    }
+    assert!(
+        dataset
+            .open_frag_reuse_index(&NoOpMetricsCollector)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let snapshot = dataset.version_id();
+    let options = OptimizeOptions::default()
+        .max_rows_per_task(Some(1))
+        .max_rows_per_segment(segment_limit);
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    if sibling {
+        let partial = plan.merges[0]
+            .execute(&dataset, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial.replaces, [sources[1].uuid]);
+        assert_eq!(
+            partial.segment.fragment_bitmap,
+            Some([1].into_iter().collect())
+        );
+    }
+    let mut built = Vec::new();
+    for task in &plan.tasks {
+        built.extend(task.execute(&dataset).await.unwrap());
+    }
+    let mut results = Vec::new();
+    for merge in &plan.merges {
+        results.extend(merge.execute(&dataset, &built).await.unwrap());
+    }
+    commit_optimize_indices(&mut dataset, results, &options)
+        .await
+        .unwrap();
+
+    let live = if keep_middle { vec![0, 1] } else { vec![0] };
+    let rebuilt = if sibling { &[0][..] } else { &live };
+    assert_eq!(
+        plan.tasks
+            .iter()
+            .map(|task| task.fragments.clone())
+            .collect::<Vec<_>>(),
+        rebuilt.iter().map(|id| vec![*id]).collect::<Vec<_>>()
+    );
+    assert!(
+        plan.tasks
+            .iter()
+            .all(|task| task.rebuild && task.old_segments.is_empty())
+    );
+    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
+    assert_eq!(
+        segments.len(),
+        if segment_limit.is_some() {
+            live.len()
+        } else {
+            1
+        }
+    );
+    let coverage = segments.iter().fold(RoaringBitmap::new(), |acc, segment| {
+        assert!(sources.iter().all(|source| source.uuid != segment.uuid));
+        assert_eq!(segment.dataset_version, snapshot);
+        acc | segment.fragment_bitmap.as_ref().unwrap()
+    });
+    assert_eq!(coverage, live.into_iter().collect());
+    let stats = dataset
+        .index_scan_statistics("text_idx", Default::default())
+        .await
+        .unwrap()
+        .coverage
+        .unwrap();
+    assert_eq!(stats.overlay_stale_row_slots, 0);
+    assert!(stats.uncovered_fragment_ids.is_empty());
+    // Search the files as well: scanner fallback masks stale and retired postings.
+    for (term, expected) in [
+        ("elm", vec![0]),
+        ("yew", vec![1]),
+        ("oak", vec![]),
+        ("fig", vec![]),
+        ("ash", vec![]),
+        ("fir", if keep_middle { vec![2] } else { vec![] }),
+        ("yam", if sibling { vec![3] } else { vec![] }),
+    ] {
+        let mut stored = Vec::new();
+        for segment in &segments {
+            let index = dataset
+                .open_scalar_index("text", &segment.uuid, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+            let hits = index
+                .search(
+                    &TextQuery::StringContains(term.to_owned()),
+                    &NoOpMetricsCollector,
+                )
+                .await
+                .unwrap();
+            stored.extend(hits.row_addrs().true_rows().row_addrs().unwrap());
+        }
+        let addresses = expected
+            .iter()
+            .map(|&id| RowAddress::new_from_parts(id as u32 / 2, id as u32 % 2))
+            .collect::<Vec<_>>();
+        assert_eq!(stored, addresses, "{term}");
+        assert_ids_match_oracle(&dataset, &format!("contains(text, '{term}')"), &expected).await;
+    }
+    let refreshed = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+    assert_eq!(dataset.version_id(), refreshed);
+}
+
 /// Incremental substring merges replace stale row matches with post-overlay matches.
 #[rstest]
 #[case::ngram(IndexType::NGram)]
@@ -3578,6 +3864,112 @@ async fn test_remapping_merge_leaves_unselected_stale_segment_alone() {
     assert_ids_match_oracle(&dataset, "age = 20", &[2]).await;
 }
 
+/// Partial publication must leave the other owner available to a new plan.
+#[rstest]
+#[tokio::test]
+async fn test_overlay_only_refresh_partial_commit(#[values(false, true)] stable: bool) {
+    let mut dataset = create_base_dataset_with(stable).await;
+    commit_single_fragment_segments(&mut dataset, "age", IndexType::BTree, "age_idx").await;
+    let options = OptimizeOptions::default().max_rows_per_segment(Some(6));
+    let dataset = commit_overlay(
+        dataset,
+        "unrelated",
+        0,
+        &[0],
+        OverlayCoverage::dense([0].into_iter().collect()),
+        vec![i32_array([Some(0)])],
+    )
+    .await;
+    let idle = plan_optimize_indices(&dataset, &options).await.unwrap();
+    assert!(idle.tasks.is_empty() && idle.merges.is_empty());
+    let dataset = overlay_age(dataset, "first", 0, &[(1, Some(999))]).await;
+    // Both segments cover six rows. A size tier can leave the stale first
+    // segment alone or select both, even though only the first has an overlay.
+    let by_size = OptimizeOptions::default().max_rows_per_task(Some(6));
+    let idle = plan_optimize_indices(&dataset, &by_size.clone().segment_size_ratio(Some(0.5)))
+        .await
+        .unwrap();
+    assert!(idle.tasks.is_empty() && idle.merges.is_empty());
+    let pair = plan_optimize_indices(&dataset, &by_size.segment_size_ratio(Some(1.0)))
+        .await
+        .unwrap();
+    assert!(pair.tasks.is_empty());
+    assert_eq!(pair.merges.len(), 1);
+    assert_eq!(pair.merges[0].old_segments.len(), 2);
+    let mut dataset = overlay_age(dataset, "second", 1, &[(1, Some(888))]).await;
+    for explicit in [OptimizeOptions::append(), OptimizeOptions::merge(1)] {
+        let idle = plan_optimize_indices(&dataset, &explicit).await.unwrap();
+        assert!(idle.tasks.is_empty() && idle.merges.is_empty());
+    }
+    let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let plan: crate::index::optimize::OptimizeIndicesPlan =
+        serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+    assert!(plan.tasks.is_empty());
+    let [first, second] = plan.merges.as_slice() else {
+        panic!("expected two standalone owners")
+    };
+    let [source] = first.old_segments.as_slice() else {
+        panic!("expected one source")
+    };
+    let [remaining] = second.old_segments.as_slice() else {
+        panic!("expected one source")
+    };
+    assert_ne!(source.uuid, remaining.uuid);
+    assert_eq!(source.fragment_bitmap, Some([0].into_iter().collect()));
+    assert_eq!(remaining.fragment_bitmap, Some([1].into_iter().collect()));
+    let result = first.execute(&dataset, &[]).await.unwrap().unwrap();
+    let retry = first.execute(&dataset, &[]).await.unwrap().unwrap();
+    assert_eq!(result.replaces, [source.uuid]);
+    assert_eq!(result.segment.fragment_bitmap, source.fragment_bitmap);
+    assert_eq!(result.segment.dataset_version, plan.read_version);
+    assert_eq!(retry.replaces, result.replaces);
+    commit_optimize_indices(&mut dataset, vec![result], &options)
+        .await
+        .unwrap();
+    let partial = dataset.version_id();
+    assert!(
+        commit_optimize_indices(&mut dataset, vec![retry], &options)
+            .await
+            .is_err()
+    );
+    dataset.checkout_latest().await.unwrap();
+    assert_eq!(dataset.version_id(), partial);
+    let next = plan_optimize_indices(&dataset, &options).await.unwrap();
+    let [merge] = next.merges.as_slice() else {
+        panic!("expected the remaining owner")
+    };
+    assert!(next.tasks.is_empty());
+    assert_eq!(merge.old_segments[0].uuid, remaining.uuid);
+    assert_eq!(age_hits(&dataset, 999).await, 1);
+    assert_eq!(age_hits(&dataset, 888).await, 0);
+    let result = merge.execute(&dataset, &[]).await.unwrap().unwrap();
+    assert_eq!(result.replaces, [remaining.uuid]);
+    assert_eq!(result.segment.fragment_bitmap, remaining.fragment_bitmap);
+    assert_eq!(result.segment.dataset_version, partial);
+    commit_optimize_indices(&mut dataset, vec![result], &options)
+        .await
+        .unwrap();
+    let coverage = dataset
+        .index_scan_statistics(
+            "age_idx",
+            crate::index::IndexScanStatisticsOptions::default().with_segment_stats(true),
+        )
+        .await
+        .unwrap()
+        .coverage
+        .unwrap();
+    assert_eq!(coverage.overlay_stale_row_slots, 0);
+    assert!(coverage.uncovered_fragment_ids.is_empty());
+    assert_eq!(coverage.covered_fragment_count, 2);
+    for (age, ids) in [(10, vec![]), (70, vec![]), (888, vec![7]), (999, vec![1])] {
+        assert_eq!(age_hits(&dataset, age).await, ids.len() as u64);
+        assert_ids_match_oracle(&dataset, &format!("age = {age}"), &ids).await;
+    }
+    let version = dataset.version_id();
+    dataset.optimize_indices(&options).await.unwrap();
+    assert_eq!(dataset.version_id(), version);
+}
+
 /// `id` = 0..rows and `age` = id * 10 in ONE v2.1 fragment, so the `age` column spans
 /// several mini-block chunks (at most 4096 values each).
 async fn create_wide_age_dataset(rows: i32) -> Dataset {
@@ -3608,8 +4000,9 @@ async fn create_wide_age_dataset(rows: i32) -> Dataset {
 
 /// One overlaid row in a fragment whose indexed column spans ~10 chunks: the merge reads a
 /// fraction of its file, and the appended fragment in full.
+#[rstest]
 #[tokio::test]
-async fn test_remapping_merge_reads_only_overlaid_rows() {
+async fn test_remapping_merge_reads_only_overlaid_rows(#[values(false, true)] append: bool) {
     let mut dataset = create_wide_age_dataset(40_000).await;
     dataset
         .create_index(
@@ -3624,7 +4017,9 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
 
     // Fragment 0 offset 20_000 (id 20000): 200000 -> 999, committed after the index.
     let mut dataset = overlay_age(dataset, "age_wide", 0, &[(20_000, Some(999))]).await;
-    append_age_fragment(&mut dataset, 40_000..40_006).await;
+    if append {
+        append_age_fragment(&mut dataset, 40_000..40_006).await;
+    }
 
     let base_file = dataset.get_fragment(0).unwrap().metadata().files[0].clone();
     let base_size = base_file
@@ -3632,9 +4027,16 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
         .get()
         .expect("the writer records the data file size")
         .get();
-    let appended_file = dataset.get_fragment(1).unwrap().metadata().files[0].clone();
+    let appended_file = dataset
+        .get_fragment(1)
+        .map(|f| f.metadata().files[0].clone());
     dataset.table_state.storage.as_ref().io_stats_incremental(); // Reset
-    optimize_into_one_segment(&mut dataset, "age_idx", &OptimizeOptions::merge(2), &[0, 1]).await;
+    if append {
+        optimize_into_one_segment(&mut dataset, "age_idx", &OptimizeOptions::merge(2), &[0, 1])
+            .await;
+    } else {
+        optimize_into_one_segment(&mut dataset, "age_idx", &OptimizeOptions::default(), &[0]).await;
+    }
     let requests = dataset
         .table_state
         .storage
@@ -3663,12 +4065,13 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
          requests: {base_reads:?}",
         base_reads.len()
     );
-    assert!(
-        requests
-            .iter()
-            .any(|request| request.path.as_ref().ends_with(appended_file.path.as_str())),
-        "the appended fragment must be scanned: {requests:?}"
-    );
+    if let Some(appended_file) = appended_file {
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.path.as_ref().ends_with(appended_file.path.as_str()))
+        );
+    }
 
     assert_eq!(age_hits(&dataset, 999).await, 1);
     assert_eq!(age_hits(&dataset, 200_000).await, 0);
@@ -3676,7 +4079,9 @@ async fn test_remapping_merge_reads_only_overlaid_rows() {
     assert_ids_match_oracle(&dataset, "age = 999", &[20_000]).await;
     assert_ids_match_oracle(&dataset, "age = 200000", &[]).await;
     assert_ids_match_oracle(&dataset, "age = 199990", &[19_999]).await;
-    assert_ids_match_oracle(&dataset, "age = 400050", &[40_005]).await;
+    if append {
+        assert_ids_match_oracle(&dataset, "age = 400050", &[40_005]).await;
+    }
 }
 
 #[rstest]
@@ -4308,6 +4713,52 @@ async fn test_fts_combines_indexed_overlay_stale_and_unindexed_rows(
         fts_phrase_ids_matching(&dataset, "cherry mango").await,
         vec![1, 12]
     );
+}
+
+#[rstest]
+#[case::match_query(|terms: &str| FullTextSearchQuery::new(terms.to_owned()))]
+#[case::phrase(|terms: &str| FullTextSearchQuery::new_query(FtsQuery::Phrase(
+    PhraseQuery::new(terms.to_owned()).with_column(Some("text".to_owned())),
+)))]
+#[case::combined_fields(|terms: &str| combined_fields_query(terms, &["text"]))]
+#[tokio::test]
+async fn test_fts_overlay_in_later_fragment_with_external_ids(
+    #[case] query: fn(&str) -> FullTextSearchQuery,
+    #[values(false, true)] fast_search: bool,
+) {
+    let mut dataset = create_text_dataset(true).await;
+    build_text_fts_index_with_positions(&mut dataset).await;
+    dataset.delete("id = 6").await.unwrap();
+    // Row 7 is at offset 1 in fragment 1 even after the preceding deletion.
+    // Its old text is "pear tart". Row 0 also has the new text but is masked out.
+    let dataset = commit_overlay(
+        dataset,
+        "fts_later_fragment",
+        1,
+        &[1],
+        OverlayCoverage::dense([1].into_iter().collect()),
+        vec![Arc::new(StringArray::from(vec!["apple pie"]))],
+    )
+    .await;
+    let search = async |terms: &str| {
+        let mut scan = dataset.scan();
+        scan.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([
+            6, 7, 8,
+        ])))
+        .full_text_search(query(terms))
+        .unwrap()
+        .project(&["id"])
+        .unwrap();
+        if fast_search {
+            scan.fast_search();
+        }
+        ids_from_batches(&[scan.try_into_batch().await.unwrap()])
+    };
+    assert!(search("mango sorbet").await.is_empty());
+    assert!(search("pear tart").await.is_empty());
+    assert_eq!(search("lemon curd").await, vec![8]);
+    let expected = if fast_search { vec![] } else { vec![7] };
+    assert_eq!(search("apple pie").await, expected);
 }
 
 #[rstest]
@@ -6139,16 +6590,19 @@ async fn test_optimize_preserves_scalar_overlay_masking(
 }
 
 #[rstest]
-#[case::indexed_field(0, 1, Some(999), true)]
-#[case::null_value(0, 1, None, true)]
-#[case::unrelated_field(0, 0, Some(999), false)]
-#[case::unindexed_fragment(2, 1, Some(999), true)]
+#[case::indexed_field(0, 1, Some(999), true, true)]
+#[case::null_value(0, 1, None, true, true)]
+#[case::unrelated_field(0, 0, Some(999), false, true)]
+#[case::unindexed_fragment(2, 1, Some(999), true, true)]
+#[case::overlay_only_indexed(0, 1, Some(999), true, false)]
+#[case::overlay_only_unrelated(0, 0, Some(999), false, false)]
 #[tokio::test]
 async fn test_optimize_racing_overlay(
     #[case] fragment_id: u64,
     #[case] field_id: i32,
     #[case] value: Option<i32>,
     #[case] expects_conflict: bool,
+    #[case] append: bool,
     #[values(false, true)] has_stable_row_ids: bool,
 ) {
     let mut dataset = create_base_dataset_with(has_stable_row_ids).await;
@@ -6162,7 +6616,11 @@ async fn test_optimize_racing_overlay(
         )
         .await
         .unwrap();
-    append_age_fragment(&mut dataset, 12..14).await;
+    if append {
+        append_age_fragment(&mut dataset, 12..14).await;
+    } else {
+        dataset = overlay_age(dataset, "initial", 0, &[(2, Some(777))]).await;
+    }
     let mut stale = dataset.clone();
     let mut current = commit_overlay(
         dataset,
@@ -6195,13 +6653,17 @@ async fn test_optimize_racing_overlay(
         stale
     };
 
-    assert_eq!(optimized.count_rows(None).await.unwrap(), 14);
+    assert_eq!(
+        optimized.count_rows(None).await.unwrap(),
+        if append { 14 } else { 12 }
+    );
     for filter in [
         "age = 10",
         "age = 20",
         "age = 999",
         "age IS NULL",
         "age = 130",
+        "age = 777",
     ] {
         let indexed = optimized
             .scan()
@@ -7031,14 +7493,16 @@ async fn test_fts_overlay_merge_reads_only_live_rows_of_unindexed_fragment() {
 /// FTS: after an overlay replaces a row's text and the index is optimized, searching for the old
 /// terms must not return the stale row, and the new terms must find it.
 #[rstest]
-#[case::merge_without_stable_ids(false, false, false)]
-#[case::bounded_merge(false, false, true)]
-#[case::merge_with_stable_ids(true, false, false)]
-#[case::append_with_stable_ids(true, true, false)]
+#[case::merge_without_stable_ids(false, Some(10), false)]
+#[case::bounded_merge(false, Some(10), true)]
+#[case::merge_with_stable_ids(true, Some(10), false)]
+#[case::append_with_stable_ids(true, Some(0), false)]
+#[case::default_overlay_only(false, None, false)]
+#[case::bounded_overlay_only(false, None, true)]
 #[tokio::test]
 async fn test_optimize_preserves_fts_overlay_masking(
     #[case] stable_row_ids: bool,
-    #[case] append_only: bool,
+    #[case] merge_count: Option<usize>,
     #[case] bounded: bool,
 ) {
     let mut dataset = create_text_dataset(stable_row_ids).await;
@@ -7059,11 +7523,10 @@ async fn test_optimize_preserves_fts_overlay_masking(
     assert_eq!(fts_ids_matching(&dataset, "banana").await, vec![3]);
     assert_eq!(fts_ids_matching(&dataset, "apple").await, vec![0]);
 
-    let options = if append_only {
-        // The overlay alone must schedule a replacement when no fragments
-        // were appended.
-        OptimizeOptions::append()
-    } else {
+    let mut options = OptimizeOptions::default().max_rows_per_task(bounded.then_some(6));
+    options.num_indices_to_merge = merge_count;
+    let append_rows = merge_count.is_some_and(|count| count > 0);
+    if append_rows {
         let batch = record_batch!(
             ("id", Int32, [12, 13, 14, 15, 16, 17]),
             (
@@ -7078,8 +7541,7 @@ async fn test_optimize_preserves_fts_overlay_masking(
             .append(RecordBatchIterator::new([Ok(batch)], schema), None)
             .await
             .unwrap();
-        OptimizeOptions::merge(10).max_rows_per_task(bounded.then_some(6))
-    };
+    }
     let read_snapshot = dataset.clone();
     dataset.optimize_indices(&options).await.unwrap();
     let dataset = read_snapshot
@@ -7110,14 +7572,14 @@ async fn test_optimize_preserves_fts_overlay_masking(
             expected
         );
     }
-    if !append_only {
+    if append_rows {
         assert_eq!(
             fast_fts_ids(&dataset, FullTextSearchQuery::new("kiwi".into())).await,
             [12]
         );
     }
 
-    if append_only {
+    if !append_rows {
         let mut dataset = commit_overlay(
             dataset,
             "text_opt_unrelated",
@@ -7284,7 +7746,7 @@ async fn test_optimize_preserves_vector_overlay_masking() {
     use lance_index::optimize::OptimizeOptions;
 
     // Overlay on fragment 1 moves id=35 away from the query and id=40 onto it.
-    let mut dataset = create_vector_overlay_dataset(false).await;
+    let mut dataset = create_vector_overlay_dataset(false, MaskDomain::RowId).await;
 
     // Masking works before optimize.
     let before = vector_query_ids(&dataset, 3, false).await;
@@ -7424,6 +7886,7 @@ async fn minhash_ids(dataset: &Dataset, text: &str, fast_search: bool) -> crate:
 }
 
 #[rstest]
+#[case::overlay_only(2, 0)]
 #[case::single_task(2, 1)]
 #[case::multiple_tasks(1, 2)]
 #[tokio::test]
@@ -7507,26 +7970,31 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
         vec![8]
     );
 
-    let schema = Arc::new(ArrowSchema::from(dataset.schema()));
-    let added = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from(vec![12, 13])),
-            Arc::new(StringArray::from(vec!["olive brine", "papaya lime"])),
-        ],
-    )
-    .unwrap();
-    dataset
-        .append(
-            RecordBatchIterator::new(vec![Ok(added)], schema),
-            Some(WriteParams {
-                max_rows_per_file: 1,
-                ..Default::default()
-            }),
+    let options = if task_count == 0 {
+        OptimizeOptions::default()
+    } else {
+        let schema = Arc::new(ArrowSchema::from(dataset.schema()));
+        let added = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![12, 13])),
+                Arc::new(StringArray::from(vec!["olive brine", "papaya lime"])),
+            ],
         )
-        .await
         .unwrap();
-    let options = OptimizeOptions::merge(1).max_rows_per_task(Some(task_limit));
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(added)], schema),
+                Some(WriteParams {
+                    max_rows_per_file: 1,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        OptimizeOptions::merge(1)
+    }
+    .max_rows_per_task(Some(task_limit));
     let plan = crate::index::optimize::plan_optimize_indices(&dataset, &options)
         .await
         .unwrap();
@@ -7540,6 +8008,7 @@ async fn test_minhash_overlay_rows_are_rescored_unless_fast_search(
     assert!(!ids.contains(&1), "{ids:?}");
     let hits = minhash_ids(&dataset, "cherry mango", true).await.unwrap();
     assert_eq!(hits.first(), Some(&1), "{hits:?}");
+    assert_eq!(hits.iter().filter(|&&id| id == 1).count(), 1);
 }
 
 #[tokio::test]

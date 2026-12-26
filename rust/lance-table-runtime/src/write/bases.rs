@@ -16,9 +16,10 @@ use crate::blob::{ExternalBaseCandidate, ExternalBaseResolver};
 use crate::{Table, TableSession};
 
 /// Reserved base id that refers to the dataset's primary storage in
-/// [`WriteParams::target_bases`]. Real base ids are assigned starting from 1,
-/// so 0 is never a registered base. Files written through a primary slot
-/// carry no base id, exactly like a write without target bases.
+/// [`WriteParams::target_bases`]. Added bases are assigned ids starting from 1,
+/// but shallow clones and branches can register their source as base 0, so that
+/// base cannot be a write target. Files written through a primary slot carry no
+/// base id, exactly like a write without target bases.
 pub const PRIMARY_BASE_ID: u32 = 0;
 
 /// Validate initial base uniqueness and assign IDs to bases whose ID is zero.
@@ -255,6 +256,15 @@ pub async fn validate_and_resolve_target_bases<S: AsRef<TableSession> + Clone>(
                     target_base_id
                 ))
             })?;
+            // The writer would record these files as primary storage, where no
+            // reader finds them.
+            if target_base_id == PRIMARY_BASE_ID {
+                return Err(Error::invalid_input(format!(
+                    "Target base '{}' has ID 0, the source this dataset was cloned or branched from, \
+                     and cannot be written to. Write to primary storage or another base.",
+                    base_path.path
+                )));
+            }
 
             let store_params = write_store_params_for_base(params, base_path)?;
             let (target_storage, extracted_path) = Storage::from_uri_and_params(

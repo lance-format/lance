@@ -263,6 +263,12 @@ pub const DEFAULT_INDEX_CACHE_SIZE: usize = 6 * 1024 * 1024 * 1024;
 // smaller.
 pub use lance_table_runtime::session::DEFAULT_METADATA_CACHE_SIZE;
 
+struct DeepClonePlan {
+    /// Destination-relative key, source key and source base ID.
+    paths: Vec<(Path, Path, Option<u32>)>,
+    indices: Vec<IndexMetadata>,
+}
+
 /// Lance Dataset
 ///
 /// The manifest and refs are available directly on a checked-out handle.
@@ -601,7 +607,9 @@ impl Dataset {
         }
     }
 
-    pub(crate) fn table_view(&self) -> TableView<'_> {
+    /// Borrow the checked-out table for bindings.
+    #[doc(hidden)]
+    pub fn table_view(&self) -> TableView<'_> {
         TableView::new(&self.table_state, &self.manifest, &self.refs)
     }
 
@@ -736,9 +744,22 @@ impl Dataset {
         store_params: Option<StorageParams>,
         metadata: HashMap<String, String>,
     ) -> Result<Self> {
+        self.create_branch_from_ref(branch, Some(version.into()), store_params, metadata)
+            .await
+    }
+
+    /// Create a branch from the checkout when the binding omits the selector.
+    #[doc(hidden)]
+    pub async fn create_branch_from_ref(
+        &mut self,
+        branch: &str,
+        version: Option<refs::Ref>,
+        store_params: Option<StorageParams>,
+        metadata: HashMap<String, String>,
+    ) -> Result<Self> {
         let reservation = self
             .table_view()
-            .reserve_branch_with_metadata(branch, version, metadata)
+            .reserve_branch_from_ref(branch, version, metadata)
             .await?;
         self.complete_branch(reservation, store_params).await
     }
@@ -1253,8 +1274,8 @@ impl Dataset {
     /// Read the transaction (if any) and commit timestamp of a version of the
     /// dataset. `version` is a version number on this dataset's current branch.
     ///
-    /// On the main branch, the held version uses the in-memory manifest without
-    /// looking up its location. On a named branch, even the held version is
+    /// On the main branch, a stored manifest with a strong ETag can serve
+    /// the held version directly. On a named branch, even the held version is
     /// resolved again. A manifest cached with that location's ETag can be reused.
     /// On a cache miss the manifest is read transiently. A lookup constructs no
     /// `Dataset`, decodes no `IndexSection`, and writes no session cache entries.
@@ -1267,7 +1288,8 @@ impl Dataset {
     /// describe the same publication. Recreating the branch invalidates these reads.
     ///
     /// Returns an error if the version does not exist (for example, if it has
-    /// been cleaned up) or the handle's branch has been deleted and recreated.
+    /// been cleaned up), its table UUID differs, or the branch was recreated.
+    /// Without table UUIDs, earlier versions lack this replacement check.
     ///
     /// # Example
     ///
@@ -1536,7 +1558,18 @@ impl Dataset {
     /// The returned operation can be explained without deleting files, or
     /// executed to re-evaluate the current dataset state and remove files.
     /// Both return an invalid-input error when this dataset is checked out at a
-    /// detached version.
+    /// detached version. The checked-out commit must still exist. Without a
+    /// transaction file, a main table UUID or a stored record identity, cleanup
+    /// requires a stored manifest with an unchanged strong ETag. Reopen
+    /// the dataset if the handle lacks that token. On stores without strong ETags,
+    /// run cleanup from a commit written with transaction files enabled.
+    ///
+    /// Serialize same-path drop and recreation with cleanup and version expiry.
+    /// Checking the snapshot cannot fence a replacement during deletion.
+    ///
+    /// Custom commit handlers must keep cleanup resolution read-only; see the
+    /// [object store guide](https://lance.org/guide/object_store/) for handler
+    /// authors.
     pub fn cleanup(&self, policy: CleanupPolicy) -> CleanupOperation<'_> {
         CleanupOperation::new(self, policy)
     }
@@ -2038,32 +2071,16 @@ impl Dataset {
             .await
     }
 
-    /// Scan every row of this dataset with its blob v2 columns as values another
+    /// Scan every row of this dataset with its blobs as values another
     /// dataset can be written from: the payload bytes of every blob this dataset
     /// stores, and an External blob's absolute URI and byte range, at any depth.
     ///
-    /// Each batch holds the payloads of its blobs in memory.
+    /// Give the other dataset storage options that find the same stores: this does not
+    /// check that an External blob's URI means the same object there.
+    /// [`Scanner::try_into_logical_blob_stream`] refuses External blobs, and it can copy
+    /// part of the dataset.
     pub async fn scan_blobs_as_logical(self: &Arc<Self>) -> Result<DatasetRecordBatchStream> {
-        let mut scan = self.scan();
-        scan.with_row_address();
-        let batches = scan.try_into_stream().await?;
-        let plan = Arc::new(blob::BlobV2BatchRewritePlan::try_new(
-            self.schema(),
-            lance_io::stream::RecordBatchStream::schema(&batches).as_ref(),
-            false,
-            false,
-        )?);
-        let schema = plan.output_schema().clone();
-        let dataset = self.clone();
-        let batches = batches
-            .and_then(move |batch| {
-                let (plan, dataset) = (plan.clone(), dataset.clone());
-                async move { plan.transform_batch(&dataset, batch).await }
-            })
-            .map_err(|err| datafusion::error::DataFusionError::External(Box::new(err)));
-        Ok(DatasetRecordBatchStream::new(Box::pin(
-            datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, batches),
-        )))
+        self.scan().logical_blob_stream(false).await
     }
 
     /// Take [BlobFile] by row indices (offsets in the dataset).
@@ -2933,7 +2950,7 @@ impl Dataset {
     /// Every manifest in the history is read. Use [`Self::versions_with_options`] to
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
-        self.table_state.versions().await
+        self.versions_with_options(0, None, false).await
     }
 
     /// Return the highest retained version ID on the current branch whose commit
@@ -3041,7 +3058,7 @@ impl Dataset {
         limit: Option<usize>,
         descending: bool,
     ) -> Result<Vec<Version>> {
-        self.table_state
+        self.table_view()
             .versions_with_options(offset, limit, descending)
             .await
     }
@@ -3085,7 +3102,7 @@ impl Dataset {
     /// Unlike [`Self::versions`], this only enumerates manifest locations and does not read or
     /// deserialize every manifest.
     pub async fn count_versions(&self) -> Result<u64> {
-        self.table_state.count_versions().await
+        self.table_view().count_versions().await
     }
 
     /// List lightweight references to all attached versions in the current branch's history.
@@ -3096,7 +3113,7 @@ impl Dataset {
     ///
     /// Use [`Self::latest_version_id`] instead when only the latest version is needed.
     pub async fn version_refs(&self) -> Result<Vec<VersionRef>> {
-        self.table_state.version_refs().await
+        self.table_view().version_refs().await
     }
 
     /// List all detached manifest locations.
@@ -3737,13 +3754,24 @@ impl Dataset {
         }
     }
 
+    async fn checkout_clone_source(&self, version: impl Into<refs::Ref>) -> Result<Self> {
+        let source = self.checkout_version(version).await?;
+        refs::ensure_clone_source_attached(source.manifest.version)?;
+        self.table_view()
+            .validate_clone_source(source.table_view())
+            .await?;
+        ensure_can_write_manifest(&source.manifest)?;
+        Ok(source)
+    }
+
     /// Shallow clone the target version into a new dataset at target_path.
     /// 'target_path': the uri string to clone the dataset into.
     /// 'version': the version cloned from, could be a version number or tag.
     /// 'store_params': the object store params to use for the new dataset.
     /// The source cannot be a detached version: it is not part of the dataset's history.
     /// Restore it first to clone or branch from it.
-    /// A stale handle cannot clone a replacement of its own branch.
+    /// A stale handle cannot clone a replacement of its own branch. A change in
+    /// table UUID or in the held snapshot returns [`Error::RefConflict`].
     ///
     /// The returned handle retains the source's store parameters for shared files.
     /// When reopening a clone across stores, supply the source parameters with
@@ -3754,9 +3782,8 @@ impl Dataset {
         version: impl Into<refs::Ref>,
         store_params: Option<StorageParams>,
     ) -> Result<Self> {
-        let source = self.checkout_version(version).await?;
+        let source = self.checkout_clone_source(version).await?;
         let version_number = source.manifest.version;
-        refs::ensure_clone_source_attached(version_number)?;
 
         let store_params = match store_params {
             Some(params) => params,
@@ -3829,6 +3856,7 @@ impl Dataset {
     }
 
     /// Deep clone the target version into a new dataset at target_path.
+    /// The source must pass the same identity checks as [`Self::shallow_clone`].
     /// This copies all relevant dataset files (data files, deletion files, and
     /// index files) into the target dataset with bounded memory use.
     ///
@@ -3880,11 +3908,7 @@ impl Dataset {
     ) -> Result<Self> {
         use futures::StreamExt;
 
-        // Resolve source dataset and its manifest using checkout_version
-        let src_ds = self.checkout_version(version).await?;
-        // Before any file is copied into the target.
-        refs::ensure_clone_source_attached(src_ds.manifest.version)?;
-        ensure_can_write_manifest(&src_ds.manifest)?;
+        let src_ds = self.checkout_clone_source(version).await?;
         let store_params = store_params.unwrap_or_default();
         let (target_store, target_base) =
             Storage::from_uri_and_params(self.session.store_registry(), target_path, &store_params)
@@ -3909,7 +3933,7 @@ impl Dataset {
         };
         // Resolve file keys for both backends and validate the tagged FRI
         // history before copying anything into the target.
-        let src_paths = src_ds.collect_paths(&target_store).await?;
+        let plan = src_ds.plan_deep_clone(&target_store).await?;
 
         // Prevent cloning into an existing target dataset. Only a definitive
         // "no dataset here" permits the clone; see
@@ -3950,7 +3974,8 @@ impl Dataset {
         } else {
             io_parallelism
         };
-        let copy_futures = src_paths
+        let copy_futures = plan
+            .paths
             .iter()
             .map(|(relative_path, source_path, base_id)| {
                 let source = &src_ds;
@@ -3999,26 +4024,18 @@ impl Dataset {
         let builder = CommitBuilder::new(WriteDestination::Uri(target_path))
             .with_store_params(store_params)
             .with_storage(target_store)
-            .with_source_store(src_ds.table_state.storage.clone())
             .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
-            .with_deep_clone_files_copied();
-        let managed_blob_source = src_ds
-            .manifest
-            .has_managed_blobs()
-            .then(|| src_ds.table_view().to_table());
+            .with_deep_clone_indices(&plan.indices);
+        let source_table = src_ds.table_view().to_table();
         let resume_guard = if resume {
             initial_history_lock.clone()
         } else {
             None
         };
         let mut new_ds = builder
-            .execute_with_initial_history_lock(
-                txn,
-                initial_history_lock,
-                managed_blob_source.as_ref(),
-            )
+            .execute_with_initial_history_lock(txn, initial_history_lock, Some(&source_table))
             .await?;
         if let Some(guard) = resume_guard
             && let Err(error) = guard.finish_clone_resume().await
@@ -4040,16 +4057,13 @@ impl Dataset {
         Ok(new_ds)
     }
 
-    /// Collect the destination-relative key, source key and source base ID.
-    async fn collect_paths(
-        &self,
-        target_store: &Storage,
-    ) -> Result<Vec<(Path, Path, Option<u32>)>> {
+    async fn plan_deep_clone(&self, target_store: &Storage) -> Result<DeepClonePlan> {
         let view = self.table_view();
         let target_data_dir = Path::from(DATA_DIR);
         let mut file_paths = Vec::new();
         let mut blob_dirs = HashSet::new();
-        for fragment in self.manifest.fragments.iter() {
+        let fragments = view.load_all_fragments().await?;
+        for fragment in fragments.iter() {
             for data_file in fragment.referenced_lance_files() {
                 let data_dir = view.data_file_dir_for_base(data_file.base_id)?;
                 let store = view.storage(data_file.base_id).await?;
@@ -4075,7 +4089,7 @@ impl Dataset {
                 let relative_blob_dir = format!("{DATA_DIR}/{data_file_key}");
                 let blob_dir = data_dir.join(data_file_key);
                 if blob_dirs.insert((data_file.base_id, blob_dir.clone())) {
-                    let mut stream = store.read_dir_all(&blob_dir, None);
+                    let mut stream = store.list(Some(&blob_dir));
                     while let Some(meta) = stream.next().await.transpose()? {
                         if let Some(filename) = meta.location.filename() {
                             file_paths.push((
@@ -4128,7 +4142,7 @@ impl Dataset {
             let index_dir = view.indice_files_dir(index)?;
             let index_root = index_dir.join(index.uuid.to_string());
             let store = view.storage(index.base_id).await?;
-            let mut stream = store.read_dir_all(&index_root, None);
+            let mut stream = store.list(Some(&index_root));
             while let Some(meta) = stream.next().await.transpose()? {
                 if let Some(filename) = meta.location.filename() {
                     file_paths.push((
@@ -4153,7 +4167,10 @@ impl Dataset {
                 )));
             }
         }
-        Ok(file_paths)
+        Ok(DeepClonePlan {
+            paths: file_paths,
+            indices,
+        })
     }
 
     /// Run a SQL query against the dataset.
@@ -4187,6 +4204,21 @@ pub(crate) use lance_table_runtime::commit::TransactionReadSource;
 /// when no other write operations are being run.
 impl Dataset {
     /// Append new columns to the dataset.
+    ///
+    /// A reader, a UDF or a SQL expression can also add a child to a stored
+    /// `list<struct>` column. The new lists must have the same length as the
+    /// stored lists in every row. If all stored lists or all new lists of a
+    /// fragment are null, the others can have items only if the null side has no
+    /// required (non-nullable) field in them.
+    ///
+    /// A child can be added to a stored struct as well. In a row where the stored
+    /// struct is null and the new one is not, a required field of the stored struct
+    /// would have no value, so the new struct has to be null there too. The same
+    /// holds the other way round for a required new field, and for a struct in a
+    /// list. Making the required field nullable with [`Self::alter_columns`] before
+    /// the child is added lifts the limit.
+    ///
+    /// Otherwise this returns an invalid input error and nothing is committed.
     pub async fn add_columns(
         &mut self,
         transforms: NewColumnTransform,
@@ -4227,7 +4259,8 @@ impl Dataset {
     /// [cleanup::cleanup_old_versions()] on the dataset.
     ///
     /// A field under a column with an Arrow extension type cannot be renamed,
-    /// because the extension type fixes the column's storage layout.
+    /// because the extension type fixes the column's storage layout. A map
+    /// column's `entries` and `key` fields must stay non-nullable.
     pub async fn alter_columns(&mut self, alterations: &[ColumnAlteration]) -> Result<()> {
         self.alter_columns_with_transaction_properties(alterations, None)
             .await
@@ -4256,7 +4289,9 @@ impl Dataset {
     ///
     /// A field under a column with an Arrow extension type cannot be dropped
     /// while the column stays, because the extension type fixes the column's
-    /// storage layout. Drop the whole column instead.
+    /// storage layout. Drop the whole column instead. Likewise, dropping a map
+    /// column's `key`, `value`, or the only field of a key or value struct is
+    /// rejected while the map stays; drop the whole map or `entries` instead.
     ///
     /// [`Self::drop_columns`] also checks the MemWAL index before committing.
     /// It refuses to drop primary keys or columns used for sharding.
@@ -4736,7 +4771,7 @@ pub async fn validate_dataset_root_for_drop(storage: &Storage, base: &Path) -> R
 /// Returns on the first manifest that reads, so a real dataset costs one listing plus one
 /// manifest read no matter how many versions it has.
 async fn holds_readable_manifest(storage: &Storage, base: &Path) -> Result<bool> {
-    let mut entries = storage.list(Some(base.clone().join(VERSIONS_DIR)));
+    let mut entries = storage.list(Some(&base.clone().join(VERSIONS_DIR)));
     loop {
         let meta = match entries.try_next().await {
             Ok(Some(meta)) => meta,

@@ -10,10 +10,11 @@ use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{CreatedIndex, ScalarIndex};
-use lance_table::format::{IndexDetailsType, IndexMetadata};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
 use prost::Message;
+use roaring::RoaringBitmap;
 
-use super::merge::RowMergePlan;
+use super::merge::{RefreshScope, RowMergePlan};
 use super::segment_merge::empty_value_row_addr_stream;
 use super::{TrainingRows, TrainingScanOptions, scan_training_data};
 use crate::index::frag_reuse::{OpenPurpose, StagedRemappingPlans};
@@ -25,7 +26,8 @@ pub(in crate::index) async fn needs_type_rebuild(
     dataset: &Dataset,
     field_path: &str,
     index: &dyn ScalarIndex,
-    rows: TrainingRows,
+    fragments: &[Fragment],
+    overlay_sources: &[&IndexMetadata],
 ) -> Result<bool> {
     let Some(json) = index
         .as_any()
@@ -33,6 +35,20 @@ pub(in crate::index) async fn needs_type_rebuild(
         .filter(|json| json.needs_type_inference())
     else {
         return Ok(false);
+    };
+    let rows = if overlay_sources.is_empty() {
+        TrainingRows::Fragments(fragments.to_vec())
+    } else {
+        // An overlay may supply the first non-null value of this path.
+        let live =
+            crate::index::append::tagged_segment_coverage(dataset, overlay_sources, None).await?;
+        RefreshScope::from_segments(
+            dataset,
+            overlay_sources,
+            live.as_ref(),
+            RoaringBitmap::new(),
+        )?
+        .training_rows(dataset, fragments)
     };
     let data = scan_training_data(
         dataset,

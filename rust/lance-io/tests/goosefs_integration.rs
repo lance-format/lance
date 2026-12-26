@@ -126,7 +126,7 @@ async fn test_lance_storage_list() {
     store.put_payload(&file_a, "aaa".into()).await.unwrap();
     store.put_payload(&file_b, "bbb".into()).await.unwrap();
 
-    let entries: Vec<_> = store.list_objects(None).try_collect().await.unwrap();
+    let entries: Vec<_> = store.list(None).try_collect().await.unwrap();
     eprintln!("Listed {} entries", entries.len());
     assert!(
         entries.len() >= 2,

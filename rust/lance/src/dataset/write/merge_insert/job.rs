@@ -25,6 +25,7 @@ use super::{
 };
 use super::{analysis, row_ids};
 use crate::dataset::scanner::{BATCH_SIZE_FALLBACK, DEFAULT_IO_BUFFER_SIZE, bound_sort_input};
+use crate::dataset::utils::trim_source_dictionaries;
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
 use crate::dataset::write::{CommitArtifacts, CommitBuilder, write_fragments_internal_impl};
@@ -59,7 +60,7 @@ use datafusion::{
         runtime_env::RuntimeEnv,
         session_state::SessionStateBuilder,
     },
-    logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
+    logical_expr::{self, Expr, ExpressionPlacement, Extension, JoinType, LogicalPlan},
     optimizer::simplify_expressions::{ExprSimplifier, SimplifyContext},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
@@ -76,6 +77,7 @@ use futures::{
     StreamExt, TryStreamExt,
     stream::{self},
 };
+use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_arrow::{RecordBatchExt, SchemaExt};
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{
@@ -89,7 +91,7 @@ use lance_datafusion::{
         analyze_plan_report_with_error, analyze_plan_with_context, new_session_context,
         new_session_context_with_memory_tracking, provider_to_stream,
     },
-    membership::protect_memberships,
+    planner::Planner,
     spill::materialize_stream,
     utils::{StreamingWriteSource, from_datafusion_stream},
 };
@@ -221,7 +223,7 @@ impl MergeInsertJob {
                 .dataset
                 .load_scalar_index(
                     IndexCriteria::default()
-                        .for_column(col)
+                        .for_column(&format_field_path(&[col.as_str()]))
                         // Unclear if this would work if the index does not support exact equality
                         .supports_exact_equality(),
                 )
@@ -256,13 +258,18 @@ impl MergeInsertJob {
         &self,
         indexed_keys: &[(String, IndexMetadata)],
     ) -> Result<IndexVisibility> {
+        let paths = indexed_keys
+            .iter()
+            .map(|(column, _)| format_field_path(&[column.as_str()]))
+            .collect::<Vec<_>>();
         IndexVisibility::for_scalar_indices(
             self.dataset.clone(),
             &indexed_keys
                 .iter()
-                .map(|(column, index)| (column.as_str(), index.name.as_str()))
+                .zip(&paths)
+                .map(|((_, index), path)| (path.as_str(), index.name.as_str()))
                 .collect::<Vec<_>>(),
-            self.dataset.fragments(),
+            self.dataset.fragments().as_slice(),
             None,
         )
         .await
@@ -390,7 +397,9 @@ impl MergeInsertJob {
 
         let lookups = indexed_keys
             .iter()
-            .map(|(col, idx)| IndexLookup::new(col.clone(), idx.name.clone()))
+            .map(|(col, idx)| {
+                IndexLookup::new(format_field_path(&[col.as_str()]), idx.name.clone())
+            })
             .collect::<Vec<_>>();
         let storage_version = self
             .dataset
@@ -688,12 +697,8 @@ impl MergeInsertJob {
             .fields()
             .iter()
             .map(|f| {
-                // Need to "quote" the column name so it gets interpreted case-sensitively
-                logical_expr::col(format!("\"{}\"", f.name())).alias(format!(
-                    "{}{}",
-                    prefix,
-                    f.name()
-                ))
+                // `ident` keeps the name as it is: `col` would parse it as SQL
+                logical_expr::ident(f.name()).alias(format!("{}{}", prefix, f.name()))
             })
             .collect::<Vec<_>>();
         df.select(columns).unwrap()
@@ -756,14 +761,14 @@ impl MergeInsertJob {
             .params
             .on // columns to join on
             .iter()
-            .map(|c| format!("\"{}\"", c))
+            .map(|c| quoted_join_column(c))
             .collect::<Vec<_>>();
         let join_cols = join_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let target_cols = self
             .params
             .on
             .iter()
-            .map(|c| format!("\"target_{}\"", c))
+            .map(|c| quoted_join_column(&format!("target_{c}")))
             .collect::<Vec<_>>();
         let target_cols = target_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
 
@@ -833,6 +838,12 @@ impl MergeInsertJob {
     /// final join cannot observe different source snapshots. The provider's
     /// reported statistics (e.g. from a [`MemTable`] or file source) also let
     /// DataFusion optimize non-indexed merge joins.
+    ///
+    /// The provider's batches are used as they are. If a dictionary in them holds
+    /// more entries than its key type addresses (129 or more under `Int8`), the
+    /// merge can panic in arrow. [`Self::execute`] and [`Self::execute_batches`]
+    /// drop such entries, as does
+    /// [`trim_batch_dictionaries`].
     ///
     /// [`MemTable`]: datafusion::datasource::MemTable
     pub async fn execute_provider(
@@ -963,7 +974,8 @@ impl MergeInsertJob {
 
     /// Like [`Self::execute_uncommitted_batches`] for a re-scannable provider.
     ///
-    /// See [`Self::execute_uncommitted_dataset`] for a compiling example.
+    /// See [`Self::execute_uncommitted_dataset`] for a compiling example, and
+    /// [`Self::execute_provider`] for what the provider's dictionaries may hold.
     pub async fn execute_uncommitted_provider(
         self,
         provider: Arc<dyn TableProvider>,
@@ -978,6 +990,10 @@ impl MergeInsertJob {
             .first()
             .map(|batch| batch.schema())
             .unwrap_or_else(|| Arc::new(Schema::from(self.dataset.schema())));
+        let batches = batches
+            .into_iter()
+            .map(trim_batch_dictionaries)
+            .collect::<Vec<_>>();
         // FirstSeen needs a defined encounter order. Keep materialized batches in
         // their caller-provided order; other modes retain parallel source scans.
         let partitions = if self.params.source_dedupe_behavior == SourceDedupeBehavior::FirstSeen {
@@ -1032,6 +1048,7 @@ impl MergeInsertJob {
             } else {
                 100 * 1024 * 1024
             };
+            let source = trim_source_dictionaries(source);
             let provider =
                 analysis::replay(source, memory_limit, &self.spill_session_context).await?;
             Ok((provider, SourceProviderMode::RetryReplay))
@@ -1292,7 +1309,7 @@ impl MergeInsertJob {
             .params
             .on
             .iter()
-            .map(|name| format!("\"{}\"", name))
+            .map(|name| quoted_join_column(name))
             .collect::<Vec<_>>();
         let on_cols_refs = on_cols.iter().map(|s| s.as_str()).collect::<Vec<_>>();
         let source_skipped_duplicates = inputs.source_skipped_duplicates.clone();
@@ -1339,8 +1356,8 @@ impl MergeInsertJob {
             }
             condition => (condition, None),
         };
-        let (update_condition, deferred_update_if) = split(inputs.update_condition.clone());
-        let (delete_condition, deferred_delete_if) = split(inputs.delete_condition.clone());
+        let (update_condition, mut deferred_update_if) = split(inputs.update_condition.clone());
+        let (delete_condition, mut deferred_delete_if) = split(inputs.delete_condition.clone());
         let delete_unmatched = join_type == JoinType::RightAnti;
         let mut df = if budget.build_side == BuildSide::Source {
             source_df_aliased.join(scan_aliased, join_type, &on_cols_refs, &on_cols_refs, None)?
@@ -1359,31 +1376,39 @@ impl MergeInsertJob {
             df.select_columns(&[ROW_ADDR])?
         } else {
             // The session optimizer below simplifies the conditions folded into
-            // the action. It folds `now()` to this session's start time, so the
-            // lists have to be combined with that value in place too.
+            // the action, without the steps Lance adds to keep a filter exact.
+            // A condition it would change is evaluated after the join instead.
+            // So is one on a struct field, which the optimizer turns into a
+            // column before it simplifies the condition again.
             let (state, plan) = df.into_parts();
-            let schema = plan.schema().clone();
-            let simplifier = ExprSimplifier::new(
-                SimplifyContext::builder()
-                    .with_schema(schema.clone())
-                    .with_config_options(state.config_options().clone())
-                    .with_query_execution_start_time(
-                        state.execution_props().query_execution_start_time,
-                    )
-                    .build(),
-            );
-            let protect = |condition: Option<Expr>| {
-                condition
-                    .map(|condition| {
-                        let condition = simplifier.coerce(condition, &schema)?;
-                        protect_memberships(condition, &schema, &|part| simplifier.simplify(part))
-                    })
-                    .transpose()
-            };
+            let simplify_context = SimplifyContext::builder()
+                .with_schema(plan.schema().clone())
+                .with_config_options(state.config_options().clone())
+                .with_query_execution_start_time(state.execution_props().query_execution_start_time)
+                .build();
+            let simplifier = ExprSimplifier::new(simplify_context.clone());
+            let prepare =
+                |condition: Option<Expr>, deferred: &mut Option<Expr>| -> Result<Option<Expr>> {
+                    let Some(condition) = condition else {
+                        return Ok(None);
+                    };
+                    let optimized = Planner::optimize_expr_with_context(
+                        condition.clone(),
+                        simplify_context.clone(),
+                    )?;
+                    let has_struct_field = optimized.exists(|expr| {
+                        Ok(expr.placement() == ExpressionPlacement::MoveTowardsLeafNodes)
+                    })?;
+                    if !has_struct_field && simplifier.simplify(optimized.clone())? == optimized {
+                        return Ok(Some(optimized));
+                    }
+                    *deferred = Some(condition);
+                    Ok(None)
+                };
             let action = merge_insert_action(
                 &self.params,
-                protect(update_condition)?,
-                protect(delete_condition)?,
+                prepare(update_condition, &mut deferred_update_if)?,
+                prepare(delete_condition, &mut deferred_delete_if)?,
             )?;
             DataFrame::new(state, plan).with_column(MERGE_ACTION_COLUMN, action)?
         };
@@ -2247,7 +2272,8 @@ impl MergeInsertJob {
         self.analyze_report(AnalysisSource::Batches(batches)).await
     }
 
-    /// [`Self::analyze_plan_report`] for a re-scannable provider.
+    /// [`Self::analyze_plan_report`] for a re-scannable provider. See
+    /// [`Self::execute_provider`] for what its dictionaries may hold.
     ///
     /// Supports current-format plan execution and scalar-index joins with all join
     /// columns indexed and `when_not_matched_by_source=Keep`. Existing text analysis
@@ -2614,7 +2640,8 @@ impl MergeInsertJob {
     /// schema the caller supplied. For a provider built from an empty batch list
     /// that schema is the dataset's, so a source whose declared schema the dataset
     /// does not have is reported rather than rejected. `execute_batches` builds its
-    /// provider the same way, so the two agree.
+    /// provider the same way, so the two agree. See [`Self::execute_provider`] for
+    /// what its dictionaries may hold.
     ///
     /// # Errors
     ///
@@ -2963,6 +2990,12 @@ impl TargetScanBudget {
             batch_rows: target_scan_batch_rows(&job.dataset, scan_bytes / decode_fan_out),
         }
     }
+}
+
+/// A column name as `DataFrame::join` reads it. It parses names as SQL, which
+/// lowercases them and splits them at dots unless they are quoted.
+fn quoted_join_column(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// The session a merge plans and executes in: the job's session with

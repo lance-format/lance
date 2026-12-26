@@ -29,6 +29,7 @@ use lance::dataset::mem_wal::{
     evaluate_sharding_spec,
 };
 use lance::dataset::scanner::{ColumnOrdering, DatasetRecordBatchStream};
+use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_index::mem_wal::{
     CompactedSsTable as LanceCompactedSsTable, ShardingField, ShardingSpec,
 };
@@ -45,7 +46,7 @@ use crate::dataset::Dataset as PyDataset;
 use crate::reader::LanceReader;
 use crate::rt;
 use crate::scanner::PyFullTextQuery;
-use crate::schema::LanceSchema as PyLanceSchema;
+use crate::schema::{LanceSchema as PyLanceSchema, logical_arrow_schema};
 use crate::utils::{PyLance, parse_distance_type};
 
 /// Evaluate a MemWAL sharding spec against one PyArrow RecordBatch.
@@ -679,7 +680,7 @@ impl PyExecutionPlan {
 impl PyExecutionPlan {
     #[getter]
     fn schema<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        self.plan.schema().to_pyarrow(py)
+        logical_arrow_schema(self.plan.schema().as_ref()).to_pyarrow(py)
     }
 
     #[getter]
@@ -692,15 +693,8 @@ impl PyExecutionPlan {
     }
 
     fn to_batches<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let plan = self.plan.clone();
-        let batches = rt()
-            .block_on(Some(py), async move {
-                let ctx = SessionContext::new();
-                collect(plan, ctx.task_ctx()).await
-            })?
-            .map_err(|e| PyIOError::new_err(format!("Plan execution failed: {}", e)))?;
-
-        let py_batches: Vec<Bound<'py, PyAny>> = batches
+        let py_batches: Vec<Bound<'py, PyAny>> = self
+            .collect_logical(py)?
             .into_iter()
             .map(|batch| {
                 PyArrowType(batch)
@@ -713,6 +707,20 @@ impl PyExecutionPlan {
     }
 
     fn to_reader<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let batches = self.collect_logical(py)?;
+        let schema = Arc::new(logical_arrow_schema(self.plan.schema().as_ref()));
+        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
+            batches.into_iter().map(Ok),
+            schema,
+        ));
+        reader.into_pyarrow(py)
+    }
+}
+
+impl PyExecutionPlan {
+    /// Run the plan and return its batches with Lance JSON columns as Arrow
+    /// JSON, as dataset scans and `LsmScanner` return them.
+    fn collect_logical(&self, py: Python<'_>) -> PyResult<Vec<RecordBatch>> {
         let plan = self.plan.clone();
         let batches = rt()
             .block_on(Some(py), async move {
@@ -720,13 +728,12 @@ impl PyExecutionPlan {
                 collect(plan, ctx.task_ctx()).await
             })?
             .map_err(|e| PyIOError::new_err(format!("Plan execution failed: {}", e)))?;
-
-        let schema = self.plan.schema().clone();
-        let reader: Box<dyn RecordBatchReader + Send> = Box::new(RecordBatchIterator::new(
-            batches.into_iter().map(Ok),
-            schema,
-        ));
-        reader.into_pyarrow(py)
+        batches
+            .iter()
+            .map(|batch| {
+                convert_lance_json_to_arrow(batch).map_err(|e| PyIOError::new_err(e.to_string()))
+            })
+            .collect()
     }
 }
 

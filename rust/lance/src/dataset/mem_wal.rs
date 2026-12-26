@@ -78,8 +78,10 @@ use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 /// SSTables — it is deliberately kept out of the base table (hard
 /// delete), so it is **not** a virtual [`is_system_column`](lance_core::is_system_column).
 /// A row with `_tombstone = true` is a delete sentinel: the newest value for
-/// its primary key, carrying null in every non-PK column, that wins
-/// newest-per-PK resolution and is then silently dropped from query results.
+/// its primary key that wins newest-per-PK resolution and is then silently
+/// dropped from query results. Its non-PK columns are null, except that struct
+/// columns hold placeholder values in SSTables of file version 2.0, which
+/// cannot store null structs.
 ///
 /// The column is owned end-to-end by lance: callers pass the logical schema and
 /// lance injects the column on the write path ([`write::ShardWriter::put`] /

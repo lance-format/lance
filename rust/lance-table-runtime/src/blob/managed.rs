@@ -1632,8 +1632,10 @@ mod tests {
         let root = table.view().blob_base_path(Some(base_id)).unwrap();
         let store = table.storage(Some(base_id)).await.unwrap();
         let path = super::super::locate::join_base_and_relative_path(&root, uri).unwrap();
-        let range = usize::try_from(position).unwrap()..usize::try_from(position + size).unwrap();
-        store.read_one_range(&path, range).await.unwrap()
+        store
+            .read_range(&path, position..position + size)
+            .await
+            .unwrap()
     }
 
     #[derive(Debug)]

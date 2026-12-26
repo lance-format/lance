@@ -1047,7 +1047,7 @@ async fn test_posting_admission_preserves_ranked_hits(#[case] slop: Option<u32>)
     let probe: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1 << 24));
     let accounting = FtsSearchMemory::for_pool(&probe).unwrap();
     let mut sizes = Vec::with_capacity(index.partitions.len());
-    for part in &index.partitions {
+    for part in index.partitions.iter() {
         let _permit = accounting.admit_partition().await;
         let postings = part
             .fetch_posting_lists(
@@ -3716,7 +3716,7 @@ async fn direct_whole_positions_match_committed_arrow_streams() -> Result<()> {
         InvertedIndexParams::default().with_position(true),
     )
     .await;
-    for partition in &index.partitions {
+    for partition in index.partitions.iter() {
         let inverted = &partition.inverted_list;
         let PositionsLayout::SharedStream(codec) = inverted.positions_layout else {
             panic!("fixture must use current shared position streams");

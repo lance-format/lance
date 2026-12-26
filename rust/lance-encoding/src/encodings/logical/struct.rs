@@ -528,10 +528,10 @@ impl StructuralStructDecoder {
                 let nullable = field.is_nullable() || parent_nullable;
                 let child_decoder =
                     Self::field_to_decoder(child_field, should_validate, nullable, nullable)?;
-                Ok(Box::new(StructuralFixedSizeListDecoder::new(
-                    child_decoder,
-                    field.data_type().clone(),
-                )))
+                Ok(Box::new(
+                    StructuralFixedSizeListDecoder::new(child_decoder, field.data_type().clone())
+                        .with_in_nullable_fsl(in_nullable_fsl),
+                ))
             }
             DataType::Map(entries_field, keys_sorted) => {
                 if *keys_sorted {
@@ -756,7 +756,7 @@ impl StructuralDecodeArrayTask for RepDefStructDecodeTask {
             repdef.ensure_exhausted()?;
             None
         } else {
-            let validity = repdef.unravel_validity(length)?;
+            let validity = repdef.unravel_validity_in_fsl(length, self.in_nullable_fsl)?;
             // A null fixed-size list keeps its items, and a required child can be null
             // in those hidden slots: its dense page marks them null once the page holds
             // a null struct. The struct validity comes from the pages of one child,

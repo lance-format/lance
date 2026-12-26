@@ -3,6 +3,8 @@
 
 //! MemTable flush to persistent storage.
 
+mod v2_0_tombstone;
+
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -37,7 +39,7 @@ use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
-use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types};
+use crate::dataset::mem_wal::scanner::exec::{PkHashBatch, validate_pk_types};
 use crate::dataset::mem_wal::util::{
     MEM_WAL_BLOB_BASE_ID, base_blobs_uri, derived_store_params, generate_random_hash, sstable_path,
 };
@@ -64,8 +66,13 @@ fn compute_dedup_deletions(batches: &[RecordBatch], pk_indices: &[usize]) -> Roa
     let mut latest: HashMap<u64, u32> = HashMap::new();
     let mut offset: u32 = 0;
     for batch in batches {
-        for row in 0..batch.num_rows() {
-            let pk_hash = compute_pk_hash(batch, pk_indices, row);
+        let num_rows = batch.num_rows();
+        if num_rows == 0 {
+            continue;
+        }
+        let pk_hasher = PkHashBatch::new(batch, pk_indices);
+        for row in 0..num_rows {
+            let pk_hash = pk_hasher.hash_row(row);
             if let Some(previous) = latest.insert(pk_hash, offset) {
                 // An earlier (older) occurrence of this PK is now superseded.
                 deleted.insert(previous);
@@ -448,6 +455,12 @@ impl MemTableFlusher {
                 })
                 .collect::<Result<Vec<usize>>>()?;
             compute_dedup_deletions(&batches, &pk_indices)
+        };
+
+        let batches = if storage_version == ConcreteFileVersion::V2_0 {
+            v2_0_tombstone::repair_v2_0_tombstone_structs(batches)?
+        } else {
+            batches
         };
 
         let uri = self.path_to_uri(path);

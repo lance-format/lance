@@ -14,6 +14,7 @@ use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer}
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
 use lance_arrow::deepcopy::deep_copy_nulls;
+use lance_arrow::dictionary::trim_dictionaries;
 use lance_core::{Error, Result};
 
 use crate::{
@@ -73,7 +74,9 @@ impl FieldEncoder for FixedSizeListStructuralEncoder {
             if needs_garbage_filtering(values.data_type()) {
                 let is_garbage =
                     expand_garbage_mask(&fsl_validity_to_garbage_mask(fsl_validity), dimension);
-                filter_fsl_child_garbage(values, &is_garbage)
+                // This takes from the values of lists and maps, which arrow cannot do
+                // when a dictionary there has entries no key addresses.
+                filter_fsl_child_garbage(trim_dictionaries(&values), &is_garbage)
             } else {
                 values
             }
@@ -361,11 +364,22 @@ impl StructuralSchedulingJob for StructuralFixedSizeListSchedulingJob<'_> {
 pub struct StructuralFixedSizeListDecoder {
     child: Box<dyn StructuralFieldDecoder>,
     data_type: DataType,
+    // The list sits in the items of another fixed-size list that can be null.
+    in_nullable_fsl: bool,
 }
 
 impl StructuralFixedSizeListDecoder {
     pub fn new(child: Box<dyn StructuralFieldDecoder>, data_type: DataType) -> Self {
-        Self { child, data_type }
+        Self {
+            child,
+            data_type,
+            in_nullable_fsl: false,
+        }
+    }
+
+    pub(crate) fn with_in_nullable_fsl(mut self, in_nullable_fsl: bool) -> Self {
+        self.in_nullable_fsl = in_nullable_fsl;
+        self
     }
 }
 
@@ -439,6 +453,7 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
         Ok(Box::new(StructuralFixedSizeListDecodeTask::new(
             child_task,
             self.data_type.clone(),
+            self.in_nullable_fsl,
         )))
     }
 
@@ -517,13 +532,19 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
 struct StructuralFixedSizeListDecodeTask {
     child_task: Box<dyn StructuralDecodeArrayTask>,
     data_type: DataType,
+    in_nullable_fsl: bool,
 }
 
 impl StructuralFixedSizeListDecodeTask {
-    fn new(child_task: Box<dyn StructuralDecodeArrayTask>, data_type: DataType) -> Self {
+    fn new(
+        child_task: Box<dyn StructuralDecodeArrayTask>,
+        data_type: DataType,
+        in_nullable_fsl: bool,
+    ) -> Self {
         Self {
             child_task,
             data_type,
+            in_nullable_fsl,
         }
     }
 }
@@ -548,7 +569,28 @@ impl StructuralDecodeArrayTask for StructuralFixedSizeListDecodeTask {
                 // A surrounding variable list can contain a different number
                 // of FSL values than the top-level rows requested by the scan.
                 let num_rows = array.len() / dimension;
-                let validity = repdef.unravel_fsl_validity(num_rows, dimension)?;
+                let validity = repdef.unravel_nested_fsl_validity(
+                    num_rows,
+                    dimension,
+                    self.in_nullable_fsl,
+                )?;
+                // A required item can be null in a slot that a null outer list hides.
+                // See `RepDefStructDecodeTask`, which does the same for its children:
+                // Arrow accepts such an item only if this list is null there too.
+                let validity = match array.nulls() {
+                    Some(items)
+                        if self.in_nullable_fsl
+                            && !child_field.is_nullable()
+                            && items.null_count() > 0
+                            && validity.as_ref().is_none_or(|v| v.len() == num_rows) =>
+                    {
+                        let without_null_items = (0..num_rows)
+                            .map(|row| items.slice(row * dimension, dimension).null_count() == 0)
+                            .collect::<NullBuffer>();
+                        NullBuffer::union(validity.as_ref(), Some(&without_null_items))
+                    }
+                    _ => validity,
+                };
                 let fsl_array = arrow_array::FixedSizeListArray::try_new(
                     child_field.clone(),
                     dimension as i32,

@@ -1106,34 +1106,35 @@ async fn indexed_fts_state_overlay_and_masks(
         )))
         .full_text_search(FullTextSearchQuery::new_query(query))
         .unwrap();
-    let native = scanner.create_plan().await.unwrap();
+    let exported = scanner.create_plan().await.unwrap();
+    let stale_ids = RowAddrTreeMap::from_iter([row_id(2, is_stable)]);
     let mut checked = false;
-    native
+    exported
         .apply(|node| {
             let state = if let Some(exec) = node.downcast_ref::<MatchQueryExec>() {
                 Some((
-                    exec.overlay_block().is_some(),
+                    exec.overlay_block().and_then(RowAddrMask::block_list),
                     exec.external_mask().is_some(),
                     matches!(exec.prefilter_source(), PreFilterSource::None),
                 ))
             } else {
                 node.downcast_ref::<PhraseQueryExec>().map(|exec| {
                     (
-                        exec.overlay_block().is_some(),
+                        exec.overlay_block().and_then(RowAddrMask::block_list),
                         exec.external_mask().is_some(),
                         matches!(exec.prefilter_source(), PreFilterSource::None),
                     )
                 })
             };
             if let Some(state) = state {
-                assert_eq!(state, (true, true, false));
+                assert_eq!(state, (Some(&stale_ids), true, false));
                 checked = true;
             }
             Ok(TreeNodeRecursion::Continue)
         })
         .unwrap();
     assert!(checked);
-    let expected = results(native).await;
+    let expected = results(exported).await;
     let actual = results(restore_plan(scanner.create_plan().await.unwrap())).await;
     assert_eq!(actual, expected);
     let mut ids = actual

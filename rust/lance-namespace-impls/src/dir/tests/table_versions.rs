@@ -463,7 +463,7 @@ async fn test_create_table_version() {
         .storage(None)
         .await
         .unwrap()
-        .list(Some(versions_path))
+        .list(Some(&versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -582,7 +582,7 @@ async fn test_create_table_version_idempotent() {
         .storage(None)
         .await
         .unwrap()
-        .list(Some(versions_path))
+        .list(Some(&versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -693,7 +693,7 @@ async fn test_create_table_version_conflict() {
         .storage(None)
         .await
         .unwrap()
-        .list(Some(versions_path))
+        .list(Some(&versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -830,7 +830,7 @@ async fn test_create_table_version_cas_rejects_gap() {
         .storage(None)
         .await
         .unwrap()
-        .list(Some(versions_path))
+        .list(Some(&versions_path))
         .try_collect()
         .await
         .unwrap();
@@ -892,11 +892,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
     let branch_ds = main.create_branch("exp", fork_version, None).await.unwrap();
     let versions_dir = branch_ds.versions_dir();
     let store = branch_ds.storage(None).await.unwrap();
-    let manifests: Vec<_> = store
-        .list_objects(Some(&versions_dir))
-        .try_collect()
-        .await
-        .unwrap();
+    let manifests: Vec<_> = store.list(Some(&versions_dir)).try_collect().await.unwrap();
     for meta in &manifests {
         if meta
             .location
@@ -909,7 +905,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
     // Confirm the branch object-store chain is empty (do not open the dataset:
     // with no manifests, Dataset::open would fail).
     let remaining_manifests = store
-        .list_objects(Some(&versions_dir))
+        .list(Some(&versions_dir))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()
@@ -930,7 +926,7 @@ async fn test_create_table_version_branch_cas_requires_parent_version() {
     let main_versions = main_ds.versions_dir();
     let main_store = main_ds.storage(None).await.unwrap();
     let source_meta = main_store
-        .list(Some(main_versions))
+        .list(Some(&main_versions))
         .try_collect::<Vec<_>>()
         .await
         .unwrap()

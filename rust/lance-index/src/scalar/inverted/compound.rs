@@ -17,7 +17,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
 use lance_core::{Error, Result};
 use lance_select::RowAddrMask;
-use rayon::prelude::*;
 
 use super::{
     InvertedIndex, PreparedBm25Query,
@@ -5264,6 +5263,42 @@ async fn compound_search_impl(
     .await
 }
 
+fn score_compound_partition_chunk(
+    partitions: Vec<LoadedPartition>,
+    plan: &CompoundScorerPlan,
+    mask: &RowAddrMask,
+    metrics: &dyn MetricsCollector,
+    limit: usize,
+    shared_score: Arc<CompetitiveScore>,
+    bulk: Option<reqopt_bulk::Eligible>,
+) -> Result<Vec<SinglePartitionOutcome>> {
+    partitions
+        .into_iter()
+        .map(|partition| {
+            if partition.stable_row_id.is_some() {
+                collect_stable_partition(
+                    partition,
+                    plan,
+                    mask,
+                    metrics,
+                    limit,
+                    Arc::clone(&shared_score),
+                )
+            } else {
+                collect_single_partition(
+                    partition,
+                    plan,
+                    mask,
+                    metrics,
+                    limit,
+                    Arc::clone(&shared_score),
+                    bulk,
+                )
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compound_search_with_scorer_plan(
     indices: &[Arc<InvertedIndex>],
@@ -5290,6 +5325,7 @@ pub(super) async fn compound_search_with_scorer_plan(
         prepared_leaves,
     )
     .await?;
+    let plan = Arc::new(plan);
     let bulk = if params.limit.is_some() && initial_score_floor.is_none() && stable_order.is_none()
     {
         reqopt_bulk::query_eligibility(query, &leaves)
@@ -5335,50 +5371,68 @@ pub(super) async fn compound_search_with_scorer_plan(
             .flatten()
             .collect::<Vec<_>>();
         while !partitions.is_empty() {
-            let cpu_plan = plan.clone();
-            let cpu_mask = mask.clone();
-            let cpu_metrics = metrics.clone();
             let shared_score = collector.competitive_score.clone();
-            let cpu_limit = limit;
-            // Score all loaded partitions in parallel across CPU cores while
-            // sharing one atomic `CompetitiveScore` floor so later blocks prune
-            // against the global top-k threshold.
-            let outcomes: Vec<SinglePartitionOutcome> = spawn_cpu(move || {
-                let collect = |partition: LoadedPartition| {
-                    if partition.stable_row_id.is_some() {
-                        collect_stable_partition(
-                            partition,
+            // Scope concurrency tracking strictly to the CPU scoring dispatch
+            // (excluding partition I/O and deferred-row resolution) so waiting
+            // I/O queries do not inflate active CPU pressure.
+            let outcomes: Vec<SinglePartitionOutcome> = {
+                let search_guard = super::index::scheduling::MODERN_SEARCHES.enter();
+                let workers = get_num_compute_intensive_cpus().max(1);
+                let (chunk_size, max_in_flight) =
+                    search_guard.compound_scheduling(partitions.len(), workers);
+                if chunk_size >= partitions.len() {
+                    let cpu_plan = Arc::clone(&plan);
+                    let cpu_mask = mask.clone();
+                    let cpu_metrics = metrics.clone();
+                    spawn_cpu(move || {
+                        score_compound_partition_chunk(
+                            partitions,
                             &cpu_plan,
                             cpu_mask.as_ref(),
                             cpu_metrics.as_ref(),
-                            cpu_limit,
-                            shared_score.clone(),
-                        )
-                    } else {
-                        collect_single_partition(
-                            partition,
-                            &cpu_plan,
-                            cpu_mask.as_ref(),
-                            cpu_metrics.as_ref(),
-                            cpu_limit,
-                            shared_score.clone(),
+                            limit,
+                            shared_score,
                             bulk,
                         )
-                    }
-                };
-                if partitions.len() > 1 {
-                    partitions
-                        .into_par_iter()
-                        .map(collect)
-                        .collect::<Result<Vec<_>>>()
+                    })
+                    .await?
                 } else {
-                    partitions
+                    let mut iter = partitions.into_iter();
+                    let chunks = std::iter::from_fn(move || {
+                        (iter.len() > 0).then(|| iter.by_ref().take(chunk_size).collect::<Vec<_>>())
+                    });
+                    // Dispatch chunks lazily via `buffer_unordered(max_in_flight)` so
+                    // `with_compute_concurrency`, >16-partition indexes, and small
+                    // `LANCE_FTS_SEARCH_CHUNK` values never oversubscribe `lance-cpu`.
+                    stream::iter(chunks)
+                        .map(|chunk| {
+                            let cpu_plan = Arc::clone(&plan);
+                            let cpu_mask = mask.clone();
+                            let cpu_metrics = metrics.clone();
+                            let chunk_score = Arc::clone(&shared_score);
+                            async move {
+                                spawn_cpu(move || {
+                                    score_compound_partition_chunk(
+                                        chunk,
+                                        &cpu_plan,
+                                        cpu_mask.as_ref(),
+                                        cpu_metrics.as_ref(),
+                                        limit,
+                                        chunk_score,
+                                        bulk,
+                                    )
+                                })
+                                .await
+                            }
+                        })
+                        .buffer_unordered(max_in_flight)
+                        .try_collect::<Vec<_>>()
+                        .await?
                         .into_iter()
-                        .map(collect)
-                        .collect::<Result<Vec<_>>>()
+                        .flatten()
+                        .collect()
                 }
-            })
-            .await?;
+            };
 
             let mut deferred_list = Vec::new();
             let mut overflow_list = Vec::new();

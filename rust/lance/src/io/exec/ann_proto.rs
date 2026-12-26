@@ -311,7 +311,7 @@ pub async fn ann_ivf_partition_exec_from_proto(
 pub async fn ann_ivf_sub_index_exec_to_proto(
     exec: &ANNIvfSubIndexExec,
 ) -> Result<pb::AnnIvfSubIndexExecProto> {
-    if exec.overlay_block().is_some() || exec.external_mask().is_some() {
+    if exec.has_masks() {
         return Err(Error::not_supported(
             "ANNIvfSubIndexExec with overlay_block or external_mask cannot be serialized to proto without losing mask restrictions",
         ));

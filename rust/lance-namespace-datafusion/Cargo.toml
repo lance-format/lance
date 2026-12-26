@@ -16,6 +16,7 @@ lance-derive.workspace = true
 dashmap.workspace = true
 datafusion.workspace = true
 lance.workspace = true
+lance-datafusion.workspace = true
 lance-namespace.workspace = true
 
 [dev-dependencies]
