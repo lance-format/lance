@@ -1194,16 +1194,94 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         # Offsets passed to take and take_scan address the whole dataset, not the
         # saved scan, so resolve the selected rows once and take them by ID.
         snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
-            columns=[],
+        defaults = getattr(snapshot, "_default_scan_options", None)
+        if isinstance(defaults, dict) and "columns" in defaults:
+            snapshot._default_scan_options = {
+                k: v for k, v in defaults.items() if k != "columns"
+            }
+
+        def take_names(
+            column: Union[List[str], Dict[str, str]],
+        ) -> Optional[List[str]]:
+            try:
+                return snapshot.take_row_ids([], columns=column).schema.names
+            except (OSError, ValueError, pa.ArrowException):
+                return None
+
+        # A take cannot compute search columns such as `_score`. Read them, and
+        # any expression that uses them, in this scan next to the row IDs.
+        # Stored `_score` or `_distance` columns win over computed ones, as before.
+        scanned: Union[List[str], Dict[str, str]] = []
+        names: List[str] = []
+        metadata: List[str] = []
+        rowid_alias: Optional[str] = None
+        if isinstance(columns, dict):
+            scanned = {}
+            take_dict: Dict[str, str] = {}
+            for name, expr in columns.items():
+                names.append(name)
+                if take_names({name: expr}) is None:
+                    scanned[name] = expr
+                else:
+                    take_dict[name] = expr
+            columns = take_dict
+            if "_rowid" in scanned:
+                rowid_alias = "__lance_sampler_rowid"
+                while rowid_alias in scanned or rowid_alias in columns:
+                    rowid_alias += "_"
+                scanned = {
+                    (rowid_alias if n == "_rowid" else n): e for n, e in scanned.items()
+                }
+        elif columns is not None:
+            take_list: List[str] = []
+            for name in columns:
+                resolved = take_names([name])
+                if resolved is None:
+                    scanned.append(name)
+                    names.append(name)
+                else:
+                    take_list.append(name)
+                    names.extend(resolved)
+            columns = take_list
+        while names and names[-1] in ("_rowid", "_rowaddr"):
+            metadata.insert(0, names.pop())
+        selected = snapshot.to_table(
+            columns=scanned or [],
             with_row_id=True,
             scan_in_order=True,
             batch_readahead=batch_readahead,
             include_deleted_rows=False,
-        )["_rowid"].combine_chunks()
-        for start in self._batch_starts(len(row_ids), batch_size):
-            ids = row_ids.slice(start, batch_size)
-            yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+        )
+        if selected.column_names == ["_rowid"]:
+            row_ids = selected["_rowid"].combine_chunks()
+            for start in self._batch_starts(len(row_ids), batch_size):
+                ids = row_ids.slice(start, batch_size)
+                yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+            return
+        for start in self._batch_starts(len(selected), batch_size):
+            rows = selected.take(
+                list(range(start, min(start + batch_size, len(selected))))
+            )
+            batch = rows.drop_columns(["_rowid"])
+            if rowid_alias is not None:
+                batch = batch.rename_columns(
+                    [
+                        "_rowid" if name == rowid_alias else name
+                        for name in batch.column_names
+                    ]
+                )
+            if columns or columns is None:
+                ids = rows["_rowid"].combine_chunks()
+                taken = pa.table(snapshot.take_row_ids(ids, columns=columns))
+                for field in batch.schema:
+                    if field.name not in taken.column_names:
+                        taken = taken.append_column(field, batch[field.name])
+                batch = taken
+            # Same column order as the scan: request, search columns, row metadata.
+            order = [n for n in names if n in batch.column_names]
+            order += [n for n in batch.column_names if n not in names + metadata]
+            order = [*dict.fromkeys(order), *metadata]
+            yield from batch.select(order).combine_chunks().to_batches()
 
     def _sample_all(
         self,

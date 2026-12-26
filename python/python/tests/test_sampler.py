@@ -716,6 +716,210 @@ def test_sharded_batch_sampler_filter_one_row_fragments(tmp_path: Path):
     assert sorted(i for ids in shards.values() for i in ids) == list(range(8))
 
 
+def test_sharded_batch_sampler_preserves_saved_search_scores(tmp_path: Path):
+    uri = tmp_path / "search.lance"
+    data = pa.table(
+        {
+            "id": pa.array(range(5), type=pa.int64()),
+            "name": [f"n{i}" for i in range(5)],
+            "text": [f"hello item {i}" for i in range(5)],
+            "s": pa.array([{"a": i, "b": i * 10} for i in range(5)]),
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(np.arange(20, dtype=np.float32)), 4
+            ),
+        }
+    )
+    ds = lance.write_dataset(data, uri, max_rows_per_file=2)
+    ds.create_scalar_index("text", index_type="INVERTED")
+
+    def collect(view, columns=None, batch_size=2, with_row_id=None, **sampler_kwargs):
+        batches = [
+            batch
+            for rank in range(2)
+            for batch in ShardedBatchSampler(rank=rank, world_size=2, **sampler_kwargs)(
+                view, columns=columns, batch_size=batch_size, with_row_id=with_row_id
+            )
+        ]
+        return batches, (pa.Table.from_batches(batches) if batches else None)
+
+    nearest_opts = {"nearest": {"column": "vec", "q": [0, 1, 2, 3], "k": 5}}
+    nearest_view = lance.dataset(uri, default_scan_options=nearest_opts)
+    for cols in (None, ["id"], ["id", "_distance"], ["_distance"]):
+        _, got = collect(nearest_view, columns=cols)
+        exp = nearest_view.to_table(columns=cols)
+        key = "id" if "id" in got.column_names else got.schema.names[0]
+        assert got.schema.names == exp.schema.names
+        assert got.sort_by(key).equals(exp.sort_by(key))
+
+    fts_opts = {"full_text_query": "hello"}
+    fts_view = lance.dataset(uri, default_scan_options=fts_opts)
+    for cols, wr in (
+        (None, None),
+        (["id"], None),
+        (["_score"], None),
+        ({"id": "id", "scaled": "_score * 2"}, None),
+        ({"id": "id", "scaled": "_score * 2"}, True),
+        ({"_rowid": "_score * 2", "id": "id"}, False),
+        ({"_rowid": "cast(_score as bigint)", "id": "id"}, False),
+    ):
+        _, got = collect(fts_view, columns=cols, with_row_id=wr)
+        exp = fts_view.to_table(columns=cols, with_row_id=bool(wr))
+        key = "id" if "id" in got.column_names else got.schema.names[0]
+        assert got.schema.names == exp.schema.names
+        assert got.sort_by(key).equals(exp.sort_by(key))
+
+    saved_list_view = lance.dataset(
+        uri, default_scan_options={**fts_opts, "columns": ["id"]}
+    )
+    _, got_expr = collect(saved_list_view, columns={"scaled": "_score * 2", "id": "id"})
+    assert got_expr.sort_by("id").equals(
+        fts_view.to_table(columns={"scaled": "_score * 2", "id": "id"}).sort_by("id")
+    )
+    saved_dict_view = lance.dataset(
+        uri, default_scan_options={**fts_opts, "columns": {"twice": "id * 2"}}
+    )
+    _, got_saved = collect(saved_dict_view)
+    assert got_saved.sort_by("twice").equals(
+        fts_view.to_table(columns={"twice": "id * 2"}).sort_by("twice")
+    )
+    _, got_override = collect(saved_dict_view, columns=["id"])
+    assert got_override.sort_by("id").equals(
+        fts_view.to_table(columns=["id"]).sort_by("id")
+    )
+
+    for noauto in (False, True):
+        multi_view = lance.dataset(
+            uri,
+            default_scan_options={
+                "nearest": {"column": "vec", "q": [[0, 1, 2, 3], [4, 5, 6, 7]], "k": 3},
+                "disable_scoring_autoprojection": noauto,
+            },
+        )
+        _, got_multi = collect(multi_view, columns=["id"])
+        exp_multi = multi_view.to_table(columns=["id"])
+        assert set(got_multi.schema.names) == set(exp_multi.schema.names)
+        assert got_multi.num_rows == exp_multi.num_rows == 6
+        assert (
+            got_multi.select(exp_multi.schema.names)
+            .sort_by([("query_index", "ascending"), ("id", "ascending")])
+            .equals(
+                exp_multi.sort_by([("query_index", "ascending"), ("id", "ascending")])
+            )
+        )
+
+    addr_view = lance.dataset(
+        uri, default_scan_options={**fts_opts, "with_row_address": True}
+    )
+    _, got_addr = collect(addr_view, columns=["id"], with_row_id=True)
+    exp_addr = addr_view.to_table(columns=["id"], with_row_id=True)
+    assert got_addr.schema.names == exp_addr.schema.names
+    assert got_addr.sort_by("id").equals(exp_addr.sort_by("id"))
+
+    zero_view = lance.dataset(
+        uri, default_scan_options={**fts_opts, "disable_scoring_autoprojection": True}
+    )
+    zero_batches, zero_table = collect(zero_view, columns=[], batch_size=2)
+    assert zero_table.column_names == []
+    assert sorted(batch.num_rows for batch in zero_batches) == [1, 2, 2]
+
+    empty_view = lance.dataset(
+        uri, default_scan_options={"full_text_query": "nomatchxyz"}
+    )
+    empty_batches, empty_table = collect(empty_view, columns=["id"])
+    assert empty_batches == [] and empty_table is None
+
+    even_counts = [
+        len(
+            list(
+                ShardedBatchSampler(rank=rank, world_size=2, even_batches=False)(
+                    fts_view, columns=["id"], batch_size=2
+                )
+            )
+        )
+        for rank in range(2)
+    ]
+    assert even_counts == [1, 1]
+
+    _, rand_table = collect(fts_view, columns=["id"], randomize=True, seed=7)
+    assert sorted(rand_table["id"].to_pylist()) == [0, 1, 2, 3, 4]
+
+    # Preserve column order for quoted and nested names across selections.
+    frags = ds.get_fragments()
+    for opts, suffix in (
+        ({"filter": "id >= 0"}, []),
+        ({"offset": 0}, []),
+        ({"limit": 5}, []),
+        ({"fragments": frags}, []),
+        (fts_opts, ["_score"]),
+    ):
+        view = lance.dataset(uri, default_scan_options=opts)
+        _, got_quoted = collect(view, columns=["`name`", "id"])
+        assert got_quoted.schema.names == ["name", "id", *suffix]
+        _, got_nested = collect(view, columns=["s.b", "id"])
+        assert got_nested.schema.names == ["s", "id", *suffix]
+
+
+@pytest.mark.parametrize("storage_version", ["2.2", "2.0"])
+def test_sharded_batch_sampler_saved_fts_bounds_payload_memory(
+    tmp_path: Path, storage_version: str
+):
+    n_rows = 2000
+    payload_bytes = 4096
+    uri = tmp_path / f"fts_mem_{storage_version}.lance"
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(n_rows), type=pa.int64()),
+                "text": pa.array([f"hello token {i}" for i in range(n_rows)]),
+                "payload": pa.array(
+                    [b"p" * payload_bytes for _ in range(n_rows)], type=pa.binary()
+                ),
+            }
+        ),
+        uri,
+        data_storage_version=storage_version,
+    )
+    ds.create_scalar_index("text", index_type="INVERTED")
+    view = lance.dataset(uri, default_scan_options={"full_text_query": "hello"})
+
+    full_bytes = next(
+        view.scanner(batch_size=32, scan_in_order=True).to_batches()
+    ).get_total_buffer_size()
+    max_batch_bytes = 0
+    batches = []
+    for rank in range(2):
+        for batch in ShardedBatchSampler(rank=rank, world_size=2)(view, batch_size=32):
+            max_batch_bytes = max(max_batch_bytes, batch.get_total_buffer_size())
+            batches.append(batch)
+
+    assert max_batch_bytes < full_bytes * 0.10
+    got = pa.Table.from_batches(batches)
+    exp = view.to_table()
+    assert got.schema.names == exp.schema.names
+    assert got.sort_by("id").equals(exp.sort_by("id"))
+
+    mixed_cols = {
+        "picked": "CASE WHEN _score > 0 THEN payload ELSE NULL END",
+        "id": "id",
+    }
+    gen = ShardedBatchSampler(rank=0, world_size=2)(
+        view, columns=mixed_cols, batch_size=32
+    )
+    first_batch = next(gen)
+    gen.close()
+    assert first_batch.get_total_buffer_size() < full_bytes * 0.10
+    mixed_got = pa.Table.from_batches(
+        b
+        for rank in range(2)
+        for b in ShardedBatchSampler(rank=rank, world_size=2)(
+            view, columns=mixed_cols, batch_size=32
+        )
+    )
+    mixed_exp = view.to_table(columns=mixed_cols)
+    assert mixed_got.schema.names == mixed_exp.schema.names
+    assert mixed_got.sort_by("id").equals(mixed_exp.sort_by("id"))
+
+
 def test_edge_cases():
     """Validate handling of partial batches and data boundaries."""
 
