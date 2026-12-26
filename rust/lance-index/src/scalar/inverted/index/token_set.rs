@@ -171,20 +171,38 @@ impl TokenSet {
         self.token_map().len()
     }
 
-    /// Estimate the uncompressed Arrow `RecordBatch` bytes allocated by
-    /// [`Self::to_remapped_batch`] for `format`.
+    /// Estimate the uncompressed Arrow `RecordBatch` bytes and temporary
+    /// builder workspace allocated by [`Self::to_remapped_batch`] for `format`.
     ///
     /// For `TokenSetFormat::Arrow`, an FST-backed dictionary expands to
     /// `self.total_length` raw UTF-8 bytes plus offsets and token IDs.
-    pub(crate) fn estimated_remapped_batch_bytes(&self, format: TokenSetFormat) -> usize {
+    /// For `TokenSetFormat::Fst`, rebuilding an FST allocates `fst 0.4.7`'s
+    /// 20,000-cell builder registry (~960 KiB, charged as 1 MiB) unless the
+    /// dictionary is already an FST and no tokens can be removed.
+    pub(crate) fn estimated_remapped_batch_bytes(
+        &self,
+        format: TokenSetFormat,
+        may_remove_tokens: bool,
+    ) -> usize {
         match format {
-            TokenSetFormat::Fst => self.deep_size_of(),
+            TokenSetFormat::Fst => {
+                if !may_remove_tokens && matches!(self.token_map(), TokenMap::Fst(_)) {
+                    self.deep_size_of()
+                } else {
+                    self.deep_size_of()
+                        .saturating_add(Self::FST_BUILDER_REGISTRY_BYTES)
+                }
+            }
             TokenSetFormat::Arrow => self.total_length.saturating_add(
                 self.len()
                     .saturating_mul(std::mem::size_of::<i32>() + std::mem::size_of::<u32>()),
             ),
         }
     }
+
+    /// Conservative upper bound for `fst 0.4.7`'s `MapBuilder::memory()`
+    /// 20,000-cell node registry (~960 KiB on 64-bit hosts).
+    pub(crate) const FST_BUILDER_REGISTRY_BYTES: usize = 1 << 20;
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -640,6 +658,13 @@ impl TokenSet {
         match self.token_map() {
             TokenMap::Fst(map) => match format {
                 TokenSetFormat::Fst => {
+                    if removed_token_ids.is_empty() {
+                        return fst_bytes_token_batch(
+                            map.as_fst().as_bytes(),
+                            self.next_id,
+                            self.total_length,
+                        );
+                    }
                     let mut builder = fst::MapBuilder::memory();
                     let mut stream = map.stream();
                     let mut retained = 0usize;
@@ -860,7 +885,10 @@ fn fst_token_batch(
     total_length: usize,
 ) -> Result<RecordBatch> {
     let bytes = fst_map.into_fst().into_inner();
+    fst_bytes_token_batch(&bytes, next_id, total_length)
+}
 
+fn fst_bytes_token_batch(bytes: &[u8], next_id: u32, total_length: usize) -> Result<RecordBatch> {
     let mut fst_builder = LargeBinaryBuilder::with_capacity(1, bytes.len());
     fst_builder.append_value(bytes);
     let fst_col = fst_builder.finish();
