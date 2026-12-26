@@ -296,6 +296,42 @@ def test_timestamp_filters_with_finer_literals(tmp_path: Path, unit: str):
     assert dataset.to_table()["id"].to_pylist() == [0]
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+@pytest.mark.parametrize("indexed", [False, True])
+def test_timestamp_filters_with_late_strings(tmp_path: Path, indexed: bool, unit: str):
+    """DataFusion reads the strings in nanoseconds, which end in 2262. The column can
+    hold a later time, such as 9999-12-31 for "no end"."""
+    times = [datetime(1, 1, 1), datetime(2024, 6, 15), datetime(9999, 12, 31), None]
+    table = pa.table({"id": range(4), "ts": pa.array(times, pa.timestamp(unit))})
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=3)
+    if indexed:
+        ds.create_scalar_index("ts", "BTREE")
+
+    def run_sql(where: str) -> list[int]:
+        query = ds.sql(f"SELECT id FROM dataset WHERE {where}").build()
+        return sorted(pa.Table.from_batches(query.to_batch_records())["id"].to_pylist())
+
+    ts = pc.field("ts")
+    start, end = datetime(2024, 1, 1), datetime(9999, 12, 31)
+    start_or_end = pa.array([start, end], pa.timestamp(unit))
+    for sql, expr in [
+        ("ts = '9999-12-31'", ts == end),
+        ("ts < '9999-12-31 00:00:00'", ts < end),
+        ("ts > '0001-01-01'", ts > datetime(1, 1, 1)),
+        ("ts IN ('9999-12-31', '2024-01-01')", ts.isin(start_or_end)),
+        ("ts BETWEEN '2024-01-01' AND '9999-12-31'", (ts >= start) & (ts <= end)),
+    ]:
+        expected = table.filter(expr)["id"].to_pylist()
+        assert sorted(ds.to_table(filter=sql)["id"].to_pylist()) == expected, sql
+        assert ds.count_rows(sql) == len(expected), sql
+        assert run_sql(sql) == expected, sql
+    # Dataset.sql plans a typed literal as a cast of a string.
+    assert run_sql("ts = TIMESTAMP '9999-12-31 00:00:00'") == [2]
+
+    ds.delete("ts = '9999-12-31'")
+    assert sorted(ds.to_table()["id"].to_pylist()) == [0, 1, 3]
+
+
 def test_sql_current_date(tmp_path: Path):
     table = pa.table(
         {"date": pa.array([date(2020, 1, 1), date(2020, 1, 2)], type=pa.date32())}

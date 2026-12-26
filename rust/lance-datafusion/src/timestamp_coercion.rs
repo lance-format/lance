@@ -12,7 +12,14 @@
 //! before the simplifier and compares such a column in its own unit instead,
 //! rounding the operand down and adjusting the operator where it falls between
 //! two of the column's values.
+//!
+//! DataFusion reads a string compared with a timestamp column, as in
+//! `ts < '9999-12-31'`, in nanoseconds whatever the unit of the column. Those
+//! end in 2262, so folding such a string can fail although the column can hold
+//! its value. The string is parsed here instead.
 
+use arrow_array::timezone::Tz;
+use arrow_cast::parse::string_to_datetime;
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::common::DFSchema;
 use datafusion::common::tree_node::{Transformed, TreeNode};
@@ -50,12 +57,13 @@ struct WidenedTimestamp<'a> {
     widened_type: DataType,
     /// Units of the widened type per unit of the column, such as 1000 from
     /// seconds to milliseconds.
-    factor: i64,
+    factor: i128,
 }
 
 impl WidenedTimestamp<'_> {
     /// A value of the column's type, `units` in the column's unit.
-    fn scalar(&self, units: Option<i64>) -> Option<ScalarValue> {
+    fn scalar(&self, units: Option<i128>) -> Option<ScalarValue> {
+        let units = units.map(i64::try_from).transpose().ok()?;
         let DataType::Timestamp(unit, tz) = &self.inner_type else {
             return None;
         };
@@ -70,13 +78,13 @@ impl WidenedTimestamp<'_> {
 
     /// The column's value equal to `value`, an operand in the widened unit, if
     /// there is one.
-    fn exact(&self, value: i64) -> Option<i64> {
+    fn exact(&self, value: i128) -> Option<i128> {
         (value.rem_euclid(self.factor) == 0).then(|| value.div_euclid(self.factor))
     }
 
     /// The largest value of the column below `value`, an operand in the
     /// widened unit that is not one of the column's values.
-    fn floor(&self, value: i64) -> Option<ScalarValue> {
+    fn floor(&self, value: i128) -> Option<ScalarValue> {
         self.scalar(Some(value.div_euclid(self.factor)))
     }
 }
@@ -156,8 +164,37 @@ fn widened_timestamp<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<WidenedTim
         inner,
         inner_type: inner_type.clone(),
         widened_type: widened_type.clone(),
-        factor,
+        factor: i128::from(factor),
     })
+}
+
+/// The value of a string literal cast to `data_type`, a timestamp type, in its
+/// unit. Unlike folding the cast, this does not fail for a value outside the
+/// range of the type.
+fn string_units(expr: &Expr, data_type: &DataType) -> Option<i128> {
+    let (Expr::Cast(cast), DataType::Timestamp(unit, tz)) = (expr, data_type) else {
+        return None;
+    };
+    if cast.field.data_type() != data_type {
+        return None;
+    }
+    let Expr::Literal(
+        ScalarValue::Utf8(Some(value))
+        | ScalarValue::LargeUtf8(Some(value))
+        | ScalarValue::Utf8View(Some(value)),
+        _,
+    ) = cast.expr.as_ref()
+    else {
+        return None;
+    };
+    // As Arrow's cast does, read a string without an offset as local time in the
+    // zone of the type, and round down to its unit.
+    let tz: Tz = tz.as_deref().unwrap_or("+00:00").parse().ok()?;
+    let time = string_to_datetime(&tz, value).ok()?;
+    let nanos_per_second = i128::from(units_per_second(&TimeUnit::Nanosecond));
+    let nanos =
+        i128::from(time.timestamp()) * nanos_per_second + i128::from(time.timestamp_subsec_nanos());
+    Some(nanos.div_euclid(nanos_per_second / i128::from(units_per_second(unit))))
 }
 
 /// The value of an operand of the widened type, in its unit, once folded to a
@@ -170,7 +207,10 @@ fn widened_value(
     operand: &Expr,
     widened_type: &DataType,
     simplify: &dyn Fn(Expr) -> DFResult<Expr>,
-) -> DFResult<Option<Option<i64>>> {
+) -> DFResult<Option<Option<i128>>> {
+    if let Some(units) = string_units(operand, widened_type) {
+        return Ok(Some(Some(units)));
+    }
     let folded;
     let operand = if matches!(operand, Expr::Literal(..)) {
         operand
@@ -188,14 +228,18 @@ fn widened_value(
         ScalarValue::TimestampSecond(value, _)
         | ScalarValue::TimestampMillisecond(value, _)
         | ScalarValue::TimestampMicrosecond(value, _)
-        | ScalarValue::TimestampNanosecond(value, _) => Some(value),
+        | ScalarValue::TimestampNanosecond(value, _) => Some(value.map(i128::from)),
         _ => None,
     })
 }
 
 /// `column op value` on the column's own unit, where `op` is one of
 /// [`COMPARISONS`] and `value` an operand in the widened unit.
-fn unwrap_comparison(widened: &WidenedTimestamp, op: Operator, value: Option<i64>) -> Option<Expr> {
+fn unwrap_comparison(
+    widened: &WidenedTimestamp,
+    op: Operator,
+    value: Option<i128>,
+) -> Option<Expr> {
     use Operator::*;
     let units = match value {
         None => None,
@@ -550,6 +594,70 @@ mod tests {
             expected.map(Some).to_vec(),
             "{filter}"
         );
+    }
+
+    /// Strings with times that nanoseconds cannot hold, compared with a
+    /// column that can. The rows are 0001-01-01, 2024-06-15 12:00, the last
+    /// second of 9999 and NULL.
+    #[rstest]
+    #[case::eq("ts = '9999-12-31 23:59:59'", [false, false, true])]
+    #[case::not_eq("ts != '9999-12-31 23:59:59'", [true, true, false])]
+    #[case::lt_date_only("ts < '9999-12-31'", [true, true, false])]
+    #[case::gt_eq("ts >= '9999-12-31T23:59:59Z'", [false, false, true])]
+    #[case::reversed("'9999-12-31' > ts", [true, true, false])]
+    #[case::first_year("ts > '0001-01-01'", [false, true, true])]
+    #[case::rounds_down("ts <= '9999-12-31 23:59:58.999999999'", [true, true, false])]
+    #[case::rounds_last_day("ts <= '9999-12-31 23:59:59.999999999'", [true, true, true])]
+    #[case::between_units("ts = '9999-12-31 23:59:59.999999999'", [false, false, false])]
+    #[case::offset("ts = '9999-12-31 18:59:59-05:00'", [false, false, true])]
+    #[case::between("ts BETWEEN '2024-01-01' AND '9999-12-31'", [false, true, false])]
+    #[case::not_between("ts NOT BETWEEN '2024-01-01' AND '9999-12-31'", [true, false, true])]
+    #[case::in_list("ts IN ('9999-12-31 23:59:59', '2024-06-15 12:00:00')", [false, true, true])]
+    #[case::not_in("ts NOT IN ('9999-12-31 23:59:59')", [true, true, false])]
+    fn strings_outside_the_nanosecond_range(
+        #[case] filter: &str,
+        #[case] expected: [bool; 3],
+        #[values(TimeUnit::Second, TimeUnit::Millisecond, TimeUnit::Microsecond)] unit: TimeUnit,
+        #[values(None, Some("UTC"))] tz: Option<&str>,
+    ) {
+        let scale = 1_000_000_000 / nanos_per_unit(unit);
+        let rows = [
+            Some(-62_135_596_800 * scale),
+            Some(1_718_452_800 * scale),
+            Some(253_402_300_799 * scale),
+            None,
+        ];
+        let batch =
+            RecordBatch::try_from_iter(vec![("ts", timestamp_array(unit, rows.to_vec(), tz))])
+                .unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        let mut expected = expected.map(Some).to_vec();
+        expected.push(None);
+        assert_eq!(evaluate(&planner, &batch, expr), expected, "{filter}");
+    }
+
+    /// A string without an offset is local time in the zone of the column.
+    #[test]
+    fn late_strings_use_the_zone_of_the_column() {
+        // 9999-12-31 00:00:00 in New York, which is five hours behind UTC.
+        let midnight = 253_402_232_400;
+        let ts = TimestampSecondArray::from(vec![midnight - 1, midnight])
+            .with_timezone("America/New_York");
+        let batch = RecordBatch::try_from_iter(vec![("ts", Arc::new(ts) as ArrayRef)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        for (filter, expected) in [
+            ("ts = '9999-12-31'", [false, true]),
+            ("ts < '9999-12-31'", [true, false]),
+            ("ts >= '9999-12-31T05:00:00Z'", [false, true]),
+        ] {
+            let expr = planner.parse_filter(filter).unwrap();
+            assert_eq!(
+                evaluate(&planner, &batch, expr),
+                expected.map(Some),
+                "{filter}"
+            );
+        }
     }
 
     #[rstest]
