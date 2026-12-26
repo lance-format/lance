@@ -32,12 +32,15 @@ use lance_index::scalar::inverted::{
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
+use crate::dataset::index::frag_reuse::cleanup_frag_reuse_index;
+use crate::dataset::optimize::remapping::remap_column_index;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{
     Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
 };
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::{load_segments, open_inverted_index_partitions};
+use crate::io::exec::fts::tests::metric_value;
 use crate::io::exec::{AddRowIdExec, PreFilterSource};
 
 #[tokio::test]
@@ -2328,6 +2331,233 @@ async fn index_text_per_fragment(dataset: &mut Dataset, params: &InvertedIndexPa
         .commit_existing_index_segments("text_idx", "text", segments)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn bounded_address_tie_retry_matches_exhaustive_after_remap() {
+    let batch = record_batch!(
+        ("id", Int32, (0..2_048).collect::<Vec<_>>()),
+        (
+            "text",
+            Utf8,
+            (0..2_048)
+                .map(|i| {
+                    if i < 1_800 {
+                        "quick fox".to_owned()
+                    } else {
+                        format!("quick fox longer {i}")
+                    }
+                })
+                .collect::<Vec<_>>()
+        )
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            max_rows_per_file: 512,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    let extra = record_batch!(
+        ("id", Int32, (2_048..2_560).collect::<Vec<_>>()),
+        ("text", Utf8, vec!["quick fox"; 512])
+    )
+    .unwrap();
+    dataset
+        .append(
+            RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    dataset.delete("id < 100 OR id % 17 = 0").await.unwrap();
+    let compaction = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 10_000,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(compaction.fragments_removed > 0);
+    assert!(
+        !dataset
+            .frag_reuse_index()
+            .await
+            .unwrap()
+            .unwrap()
+            .details
+            .versions
+            .is_empty()
+    );
+    let live = Arc::new(dataset.clone());
+    remap_column_index(&mut dataset, &["text"], None)
+        .await
+        .unwrap();
+    cleanup_frag_reuse_index(&mut dataset).await.unwrap();
+    let after = Arc::new(dataset);
+
+    for dataset in [live, after] {
+        let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(segments.len() >= 2);
+        for (terms, operator) in [
+            ("quick", Operator::Or),
+            ("quick fox", Operator::And),
+            ("quick quick", Operator::Or),
+        ] {
+            let query = MatchQuery::new(terms.to_owned())
+                .with_column(Some("text".into()))
+                .with_operator(operator)
+                .with_document_granularity(DocumentGranularity::Row);
+            let plan = |limit| {
+                Arc::new(
+                    MatchQueryExec::new_with_segments(
+                        dataset.clone(),
+                        query.clone(),
+                        FtsSearchParams::default().with_limit(limit),
+                        PreFilterSource::None,
+                        segments.clone(),
+                    )
+                    .unwrap(),
+                )
+            };
+            let mut exhaustive = run_exec(plan(None)).await.unwrap();
+            sort_final_order(&mut exhaustive);
+            assert!(exhaustive.len() > 148);
+            assert_eq!(exhaustive[19].1.to_bits(), exhaustive[147].1.to_bits());
+            let bounded = plan(Some(20));
+            let found = run_exec(bounded.clone()).await.unwrap();
+            let by_bits = |docs: &[(u64, f32)]| {
+                docs.iter()
+                    .map(|&(addr, score)| (addr, score.to_bits()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(by_bits(&found), by_bits(&exhaustive[..20]));
+            assert_eq!(
+                metric_value(bounded.as_ref(), "fts_bounded_address_retries"),
+                1
+            );
+            assert_eq!(
+                metric_value(bounded.as_ref(), "fts_bounded_address_retry_fallbacks"),
+                0
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bounded_address_tie_retry_falls_back_under_memory_pressure() {
+    const DOCUMENTS: usize = 65_536;
+    let batch = record_batch!((
+        "text",
+        Utf8,
+        (0..DOCUMENTS)
+            .map(|i| if i % 300 == 0 {
+                "quick fox"
+            } else {
+                "ordinary document"
+            })
+            .collect::<Vec<_>>()
+    ))
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default()
+                .num_workers(1)
+                .memory_limit_mb(64),
+            true,
+        )
+        .await
+        .unwrap();
+    let dataset = Arc::new(dataset);
+    let search = |limit| {
+        Arc::new(
+            MatchQueryExec::new(
+                dataset.clone(),
+                MatchQuery::new("quick".to_owned())
+                    .with_column(Some("text".into()))
+                    .with_document_granularity(DocumentGranularity::Row),
+                FtsSearchParams::default().with_limit(limit),
+                PreFilterSource::None,
+            )
+            .unwrap(),
+        )
+    };
+    let mut expected = run_exec(search(None)).await.unwrap();
+    sort_final_order(&mut expected);
+    assert_eq!(expected.len(), DOCUMENTS.div_ceil(300));
+    assert_eq!(expected[19].1.to_bits(), expected[147].1.to_bits());
+    dataset.index_cache.clear().await;
+
+    // A cold projection of all addresses costs 512 KiB, even when just over
+    // the tie budget matches. The sparse exhaustive path can succeed here.
+    let pool = Arc::new(GreedyMemoryPool::new(480 << 10));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .build_arc()
+        .unwrap();
+    let plan = search(Some(20));
+    let batches = collect(
+        plan.clone(),
+        Arc::new(TaskContext::default().with_runtime(runtime)),
+    )
+    .await
+    .unwrap();
+    let bits = |docs: &[(u64, f32)]| {
+        docs.iter()
+            .map(|&(address, score)| (address, score.to_bits()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(&extract_scored_rows(&batches)), bits(&expected[..20]));
+    assert_eq!(
+        metric_value(plan.as_ref(), "fts_bounded_address_retries"),
+        1
+    );
+    assert_eq!(
+        metric_value(plan.as_ref(), "fts_bounded_address_retry_fallbacks"),
+        1
+    );
+    drop(batches);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]
