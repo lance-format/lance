@@ -58,6 +58,9 @@ use crate::statistics::{ComputeStat, GetStat, Stat};
 use crate::utils::accumulation::AccumulationQueue;
 use crate::utils::bytepack::BytepackedIntegerEncoder;
 
+use super::streaming_dict::{
+    MIN_STREAMING_DICT_CACHE_BYTES, PreEncodedPage, StreamingDictAccumulator, StreamingDictConfig,
+};
 use super::wide_value_split::wide_value_page_counts;
 use super::{
     DEFAULT_DICT_DIVISOR, DEFAULT_DICT_MAX_CARDINALITY, DEFAULT_DICT_MAX_SIZE_BYTES,
@@ -125,6 +128,10 @@ pub(super) enum DictionaryEncodingPolicy {
 }
 
 pub(super) trait PrimitivePageEncodingBehavior: Send + Sync + Debug {
+    fn allows_dictionary(&self) -> bool {
+        false
+    }
+
     fn validate_field(&self, _field: &Field, _metadata: &HashMap<String, String>) -> Result<()> {
         Ok(())
     }
@@ -138,6 +145,18 @@ pub(super) trait PrimitivePageEncodingBehavior: Send + Sync + Debug {
         _num_rows: u64,
         _num_values: u64,
     ) -> Result<Option<Vec<PrimitivePageData>>> {
+        Ok(None)
+    }
+
+    fn try_plan_pre_encoded_page(
+        &self,
+        _ctx: &PrimitivePlanContext<'_>,
+        _pre_encoded: &mut Option<PreEncodedPage>,
+        _normalized: &NormalizedStructuralPlan,
+        _row_number: u64,
+        _num_rows: u64,
+        _num_values: u64,
+    ) -> Result<Option<PrimitivePageData>> {
         Ok(None)
     }
 
@@ -221,6 +240,8 @@ struct DenseU32PrimitiveEncoding {
 pub struct PrimitiveStructuralEncoder {
     // Accumulates arrays until we have enough data to justify a disk page
     accumulation_queue: AccumulationQueue,
+    allows_dictionary: bool,
+    streaming_dict: Option<StreamingDictAccumulator>,
 
     max_page_bytes: u64,
     keep_original_array: bool,
@@ -505,6 +526,8 @@ pub(super) enum PrimitivePageStructure {
 pub(super) struct PrimitivePageData {
     // Arrow leaf arrays that contain this page's visible values.
     pub(super) arrays: Vec<ArrayRef>,
+    // Pre-encoded page built during streaming dictionary accumulation, if any.
+    pub(super) pre_encoded: Option<PreEncodedPage>,
     // Structural representation aligned to this page.
     pub(super) structure: PrimitivePageStructure,
     // Top-level row number of the first row in this page.
@@ -662,12 +685,17 @@ impl PrimitiveStructuralEncoder {
                 .behavior
                 .validate_field(&field, &encoding_metadata)?;
         }
+        let allows_dictionary = page_encodings
+            .iter()
+            .any(|page_encoding| page_encoding.behavior.allows_dictionary());
         Ok(Self {
             accumulation_queue: AccumulationQueue::new(
                 options.cache_bytes_per_column,
                 column_index,
                 options.keep_original_array,
             ),
+            allows_dictionary,
+            streaming_dict: None,
             max_page_bytes: options.max_page_bytes,
             keep_original_array: options.keep_original_array,
             buffer_alignment: options.buffer_alignment,
@@ -684,10 +712,19 @@ impl PrimitiveStructuralEncoder {
     fn should_encode_inline(page: &PrimitivePageData) -> bool {
         // Avoid rayon task-spawn and channel wakeup overhead when encoding
         // genuinely small dense pages (e.g., wide tables with many tiny
-        // columns), while accounting for structural rep/def stream sizes so
-        // empty-leaf pages with huge rep/def streams stay off the caller thread.
+        // columns), while accounting for structural rep/def stream sizes and
+        // pre-encoded dictionary buffers so large pages stay off the caller thread.
         const INLINE_ENCODE_BYTE_THRESHOLD: usize = 16 * 1024;
         let array_bytes: usize = page.arrays.iter().map(|a| a.get_array_memory_size()).sum();
+        let pre_encoded_bytes: usize = match &page.pre_encoded {
+            Some(PreEncodedPage::Dictionary(pre)) => usize::try_from(
+                pre.indices
+                    .data_size()
+                    .saturating_add(pre.dictionary.data_size()),
+            )
+            .unwrap_or(usize::MAX),
+            _ => 0,
+        };
         let structural_bytes = match &page.structure {
             PrimitivePageStructure::Dense { repdef, .. } => {
                 let rep_bytes = repdef
@@ -702,7 +739,10 @@ impl PrimitiveStructuralEncoder {
             }
             PrimitivePageStructure::Sparse { .. } => return false,
         };
-        array_bytes.saturating_add(structural_bytes) < INLINE_ENCODE_BYTE_THRESHOLD
+        array_bytes
+            .saturating_add(pre_encoded_bytes)
+            .saturating_add(structural_bytes)
+            < INLINE_ENCODE_BYTE_THRESHOLD
     }
 
     fn encode_page_async(
@@ -2536,11 +2576,95 @@ impl PrimitiveStructuralEncoder {
             .min(max_cardinality)
     }
 
-    pub(super) fn dictionary_min_values() -> u64 {
+    pub(super) fn explicit_dictionary_min_values() -> Option<u64> {
         env::var("LANCE_ENCODING_DICT_TOO_SMALL")
             .ok()
             .and_then(|val| val.parse().ok())
-            .unwrap_or(100)
+    }
+
+    pub(super) fn dictionary_min_values() -> u64 {
+        Self::explicit_dictionary_min_values().unwrap_or(100)
+    }
+
+    fn resolve_streaming_dict_config(&self) -> Option<StreamingDictConfig> {
+        if !self.allows_dictionary {
+            return None;
+        }
+        if self.accumulation_queue.cache_bytes() < MIN_STREAMING_DICT_CACHE_BYTES {
+            return None;
+        }
+        let data_type = self.field.data_type();
+        let bits_per_offset = match data_type {
+            DataType::Utf8 | DataType::Binary => 32,
+            DataType::LargeUtf8 | DataType::LargeBinary => 64,
+            _ => return None,
+        };
+        if self
+            .field
+            .metadata
+            .get(COMPRESSION_META_KEY)
+            .is_some_and(|scheme| scheme == PCODEC_COMPRESSION)
+        {
+            return None;
+        }
+        if self
+            .encoding_metadata
+            .get(STRUCTURAL_ENCODING_META_KEY)
+            .is_some_and(|requested| requested.eq_ignore_ascii_case(STRUCTURAL_ENCODING_SPARSE))
+        {
+            return None;
+        }
+        let divisor: u64 = self
+            .field
+            .metadata
+            .get(DICT_DIVISOR_META_KEY)
+            .and_then(|val| val.parse().ok())
+            .or_else(|| {
+                env::var("LANCE_ENCODING_DICT_DIVISOR")
+                    .ok()
+                    .and_then(|val| val.parse().ok())
+            })
+            .unwrap_or(DEFAULT_DICT_DIVISOR);
+        let max_cardinality: u64 = env::var("LANCE_ENCODING_DICT_MAX_CARDINALITY")
+            .ok()
+            .and_then(|val| val.parse().ok())
+            .unwrap_or(DEFAULT_DICT_MAX_CARDINALITY);
+        let threshold_ratio = self
+            .field
+            .metadata
+            .get(DICT_SIZE_RATIO_META_KEY)
+            .and_then(|val| val.parse::<f64>().ok())
+            .or_else(|| {
+                env::var("LANCE_ENCODING_DICT_SIZE_RATIO")
+                    .ok()
+                    .and_then(|val| val.parse().ok())
+            })
+            .unwrap_or(DEFAULT_DICT_SIZE_RATIO);
+        if threshold_ratio <= 0.0 || threshold_ratio > 1.0 {
+            panic!(
+                "Invalid parameter: dict-size-ratio is {} which is not in the range (0, 1].",
+                threshold_ratio
+            );
+        }
+        let max_dict_bytes: usize = match self.field.metadata.get(DICT_MAX_SIZE_META_KEY) {
+            Some(val) => val.parse().unwrap_or_else(|_| {
+                panic!("Invalid parameter: dict-max-size is {val} which is not a byte count")
+            }),
+            None => DEFAULT_DICT_MAX_SIZE_BYTES,
+        };
+        let explicit_min_values = Self::explicit_dictionary_min_values();
+        let min_values = explicit_min_values.unwrap_or(100);
+        Some(StreamingDictConfig {
+            data_type,
+            bits_per_offset,
+            divisor,
+            max_cardinality,
+            threshold_ratio,
+            max_dict_bytes,
+            cache_bytes_per_column: self.accumulation_queue.cache_bytes(),
+            explicit_min_values,
+            min_values,
+        })
     }
 
     pub(super) fn try_dictionary_encode(
@@ -3028,6 +3152,7 @@ impl PrimitiveStructuralEncoder {
                 let end = start + count;
                 pages.push(PrimitivePageData {
                     arrays: Self::slice_arrays(&arrays, start as u64, count as u64)?,
+                    pre_encoded: None,
                     structure: PrimitivePageStructure::Dense {
                         repdef: Self::slice_repdef(&repdef, start..end),
                         single_row_miniblock_repdef_levels: None,
@@ -3052,6 +3177,7 @@ impl PrimitiveStructuralEncoder {
         if budget == MiniBlockRepDefBudget::WithinBudget {
             return Ok(vec![PrimitivePageData {
                 arrays,
+                pre_encoded: None,
                 structure: PrimitivePageStructure::Dense {
                     repdef,
                     single_row_miniblock_repdef_levels: None,
@@ -3063,6 +3189,7 @@ impl PrimitiveStructuralEncoder {
         if let MiniBlockRepDefBudget::SingleRowOverBudget(num_levels) = budget {
             return Ok(vec![PrimitivePageData {
                 arrays,
+                pre_encoded: None,
                 structure: PrimitivePageStructure::Dense {
                     repdef,
                     single_row_miniblock_repdef_levels: Some(num_levels),
@@ -3082,6 +3209,7 @@ impl PrimitiveStructuralEncoder {
             let repdef = Self::slice_repdef(&repdef, split.level_range);
             pages.push(PrimitivePageData {
                 arrays,
+                pre_encoded: None,
                 structure: PrimitivePageStructure::Dense {
                     repdef,
                     single_row_miniblock_repdef_levels: None,
@@ -3111,11 +3239,11 @@ impl PrimitiveStructuralEncoder {
         } = ctx;
         let PrimitivePageData {
             arrays,
+            pre_encoded,
             structure,
             row_number,
             num_rows,
         } = page;
-        let num_values = arrays.iter().map(|arr| arr.len() as u64).sum();
         let full_zip_request = |data, repdef| {
             Self::prepare_full_zip(
                 column_idx,
@@ -3137,6 +3265,40 @@ impl PrimitiveStructuralEncoder {
                 unreachable!("dense atom received sparse page")
             }
         };
+
+        // Fast dispatch for pages already encoded by `StreamingDictAccumulator`,
+        // skipping `leaf_validity` cloning, `DataBlock::from_arrays`, and re-hashing.
+        if let Some(pre) = pre_encoded {
+            return match pre {
+                PreEncodedPage::AllNull { num_values } => (if is_simple_validity {
+                    Self::encode_simple_all_null(column_idx, num_values, row_number)
+                } else {
+                    Self::encode_complex_all_null(
+                        column_idx,
+                        repdef,
+                        row_number,
+                        num_rows,
+                        complex_null_encoding,
+                        compression_strategy.as_ref(),
+                    )
+                })
+                .map(DensePageEncoding::Encoded),
+                PreEncodedPage::Dictionary(pre) => Self::prepare_or_encode_miniblock(
+                    column_idx,
+                    field,
+                    compression_strategy,
+                    pre.indices,
+                    repdef,
+                    row_number,
+                    Some(pre.dictionary),
+                    num_rows,
+                    miniblock_chunk_size,
+                    None,
+                ),
+            };
+        }
+
+        let num_values = arrays.iter().map(|arr| arr.len() as u64).sum();
 
         if num_values == 0 {
             // This page contains only structural events, such as empty/null list rows.
@@ -3642,6 +3804,59 @@ impl PrimitiveStructuralEncoder {
         Ok(tasks)
     }
 
+    fn do_flush_streaming_dict(
+        &mut self,
+        acc: StreamingDictAccumulator,
+    ) -> Result<Vec<EncodeTask>> {
+        let (pre_encoded, repdefs, row_number, num_rows) = acc.finish()?;
+        let num_values = match &pre_encoded {
+            PreEncodedPage::AllNull { num_values } => *num_values,
+            PreEncodedPage::Dictionary(pre) => pre.num_values,
+        };
+        let is_simple_validity = repdefs.iter().all(|rd| rd.is_simple_validity());
+        let has_repdef_info = repdefs.iter().any(|rd| !rd.is_empty());
+        let normalized = RepDefBuilder::normalize(repdefs);
+        let plan_ctx = PrimitivePlanContext {
+            field: &self.field,
+            encoding_metadata: &self.encoding_metadata,
+            max_page_bytes: self.max_page_bytes,
+        };
+        let mut pre_opt = Some(pre_encoded);
+        let mut planned_page = None;
+        for page_encoding in self.page_encodings.iter() {
+            if let Some(planned) = page_encoding.behavior.try_plan_pre_encoded_page(
+                &plan_ctx,
+                &mut pre_opt,
+                &normalized,
+                row_number,
+                num_rows,
+                num_values,
+            )? {
+                planned_page = Some(planned);
+                break;
+            }
+        }
+        let page = planned_page.ok_or_else(|| {
+            Error::invalid_input_source(
+                format!(
+                    "No primitive page planner supports pre-encoded dictionary for field '{}'",
+                    self.field.name
+                )
+                .into(),
+            )
+        })?;
+        let ctx = PrimitiveEncodeContext {
+            column_idx: self.column_index,
+            field: self.field.clone(),
+            encoding_metadata: self.encoding_metadata.clone(),
+            is_simple_validity,
+            has_repdef_info,
+            buffer_alignment: self.buffer_alignment,
+        };
+        let page_encodings = self.page_encodings.clone();
+        Ok(vec![Self::encode_page_async(page_encodings, ctx, page)])
+    }
+
     fn extract_validity_buf(
         array: Arc<dyn Array>,
         repdef: &mut RepDefBuilder,
@@ -3798,7 +4013,35 @@ fn plan_dense_primitive_pages(
     )
 }
 
+fn plan_dense_pre_encoded_page(
+    pre_encoded: PreEncodedPage,
+    normalized: &NormalizedStructuralPlan,
+    row_number: u64,
+    num_rows: u64,
+    num_values: u64,
+) -> Result<PrimitivePageData> {
+    let (repdef, _budget) = normalized.serialize_with_miniblock_repdef_budget(
+        miniblock::max_repdef_levels_per_chunk,
+        num_rows,
+        num_values,
+    )?;
+    Ok(PrimitivePageData {
+        arrays: Vec::new(),
+        pre_encoded: Some(pre_encoded),
+        structure: PrimitivePageStructure::Dense {
+            repdef,
+            single_row_miniblock_repdef_levels: None,
+        },
+        row_number,
+        num_rows,
+    })
+}
+
 impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
+    fn allows_dictionary(&self) -> bool {
+        self.compression.allows_dictionary()
+    }
+
     fn validate_field(&self, field: &Field, _metadata: &HashMap<String, String>) -> Result<()> {
         self.compression.minichunk_size(field).map(|_| ())
     }
@@ -3814,6 +4057,27 @@ impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
     ) -> Result<Option<Vec<PrimitivePageData>>> {
         Ok(Some(plan_dense_primitive_pages(
             ctx, arrays, normalized, row_number, num_rows, num_values,
+        )?))
+    }
+
+    fn try_plan_pre_encoded_page(
+        &self,
+        _ctx: &PrimitivePlanContext<'_>,
+        pre_encoded: &mut Option<PreEncodedPage>,
+        normalized: &NormalizedStructuralPlan,
+        row_number: u64,
+        num_rows: u64,
+        num_values: u64,
+    ) -> Result<Option<PrimitivePageData>> {
+        let Some(pre_encoded) = pre_encoded.take() else {
+            return Ok(None);
+        };
+        Ok(Some(plan_dense_pre_encoded_page(
+            pre_encoded,
+            normalized,
+            row_number,
+            num_rows,
+            num_values,
         )?))
     }
 
@@ -3838,6 +4102,10 @@ impl PrimitivePageEncodingBehavior for DenseU16PrimitiveEncoding {
 }
 
 impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
+    fn allows_dictionary(&self) -> bool {
+        self.compression.allows_dictionary()
+    }
+
     fn validate_field(&self, field: &Field, _metadata: &HashMap<String, String>) -> Result<()> {
         self.compression.minichunk_size(field).map(|_| ())
     }
@@ -3853,6 +4121,27 @@ impl PrimitivePageEncodingBehavior for DenseU32PrimitiveEncoding {
     ) -> Result<Option<Vec<PrimitivePageData>>> {
         Ok(Some(plan_dense_primitive_pages(
             ctx, arrays, normalized, row_number, num_rows, num_values,
+        )?))
+    }
+
+    fn try_plan_pre_encoded_page(
+        &self,
+        _ctx: &PrimitivePlanContext<'_>,
+        pre_encoded: &mut Option<PreEncodedPage>,
+        normalized: &NormalizedStructuralPlan,
+        row_number: u64,
+        num_rows: u64,
+        num_values: u64,
+    ) -> Result<Option<PrimitivePageData>> {
+        let Some(pre_encoded) = pre_encoded.take() else {
+            return Ok(None);
+        };
+        Ok(Some(plan_dense_pre_encoded_page(
+            pre_encoded,
+            normalized,
+            row_number,
+            num_rows,
+            num_values,
         )?))
     }
 
@@ -3889,6 +4178,40 @@ impl PrimitivePageEncodingBehavior for ConstantPrimitiveEncoding {
         let PrimitivePageStructure::Dense { repdef, .. } = &page.structure else {
             return Ok(PrimitiveEncodeAttempt::Unhandled(page));
         };
+        if page.pre_encoded.is_some() {
+            let is_const = matches!(
+                &page.pre_encoded,
+                Some(PreEncodedPage::Dictionary(dict)) if dict.is_constant
+            );
+            if !is_const {
+                return Ok(PrimitiveEncodeAttempt::Unhandled(page));
+            }
+            let PrimitivePageData {
+                pre_encoded: Some(PreEncodedPage::Dictionary(dict)),
+                structure: PrimitivePageStructure::Dense { repdef, .. },
+                row_number,
+                num_rows,
+                ..
+            } = page
+            else {
+                unreachable!()
+            };
+            let scalar = dict.into_constant_scalar(&ctx.field.data_type())?;
+            log::debug!(
+                "Encoding column {} ({} rows) using constant layout (streaming dict)",
+                ctx.column_idx,
+                num_rows
+            );
+            return Ok(PrimitiveEncodeAttempt::Encoded(
+                constant::encode_constant_page(
+                    ctx.column_idx,
+                    scalar,
+                    repdef,
+                    row_number,
+                    num_rows,
+                )?,
+            ));
+        }
         let num_values: u64 = page.arrays.iter().map(|array| array.len() as u64).sum();
         if num_values == 0 {
             return Ok(PrimitiveEncodeAttempt::Unhandled(page));
@@ -3938,6 +4261,25 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         num_rows: u64,
     ) -> Result<Vec<EncodeTask>> {
         let array = Self::extract_validity(array, &mut repdef, self.keep_original_array)?;
+        let mut tasks = Vec::new();
+
+        // If streaming dictionary accumulation is active, attempt atomic append first.
+        if let Some(mut acc) = self.streaming_dict.take() {
+            let force_flush = self.flush_next;
+            if acc.try_append(&array, &repdef, num_rows)? {
+                if force_flush {
+                    self.flush_next = false;
+                    return self.do_flush_streaming_dict(acc);
+                }
+                self.streaming_dict = Some(acc);
+                return Ok(vec![]);
+            }
+            // Rejected (e.g. cardinality shift or budget reached): flush the
+            // committed dictionary page cleanly, then process `array` on the
+            // now-empty encoder below.
+            tasks.extend(self.do_flush_streaming_dict(acc)?);
+        }
+
         let logical_leaf_bytes = match array.data_type() {
             DataType::Null => 0,
             DataType::Boolean => array.len().div_ceil(8) as u64,
@@ -3958,6 +4300,49 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 self.accumulated_repdef_summary
                     .estimated_serialization_bytes(),
             );
+
+        // When raw accumulation would flush prematurely on a wide variable-width
+        // column, attempt bounded streaming dictionary accumulation instead.
+        if self.allows_dictionary
+            && repdef.has_only_validity()
+            && self.accumulation_queue.would_flush(
+                &array,
+                coalesce_extra_bytes,
+                standalone_extra_bytes,
+            )
+            && let Some(config) = self.resolve_streaming_dict_config()
+        {
+            let start_row_number = if self.accumulation_queue.buffered_arrays().is_empty() {
+                row_number
+            } else {
+                self.accumulation_queue.buffered_row_number()
+            };
+            let total_rows = self
+                .accumulation_queue
+                .buffered_num_rows()
+                .saturating_add(num_rows);
+            if let Some(acc) = StreamingDictAccumulator::try_from_chunks(
+                config,
+                self.accumulation_queue.buffered_arrays(),
+                &self.accumulated_repdefs,
+                &array,
+                &repdef,
+                start_row_number,
+                total_rows,
+            )? {
+                self.accumulation_queue.clear();
+                self.accumulated_repdefs.clear();
+                self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+                if self.flush_next {
+                    self.flush_next = false;
+                    tasks.extend(self.do_flush_streaming_dict(acc)?);
+                } else {
+                    self.streaming_dict = Some(acc);
+                }
+                return Ok(tasks);
+            }
+        }
+
         self.accumulated_repdefs.push(repdef);
 
         let pages = if self.flush_next {
@@ -3981,10 +4366,9 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         };
         if pages.is_empty() {
             self.accumulated_repdef_summary = combined_summary;
-            return Ok(vec![]);
+            return Ok(tasks);
         }
 
-        let mut tasks = Vec::new();
         match pages.as_slice() {
             [page] if page.includes_inserted_array => {
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
@@ -4046,6 +4430,11 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
 
     // If there is any data left in the buffer then create an encode task from it
     fn flush(&mut self, _external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
+        if let Some(acc) = self.streaming_dict.take() {
+            debug_assert!(self.accumulation_queue.buffered_arrays().is_empty());
+            debug_assert!(self.accumulated_repdefs.is_empty());
+            return self.do_flush_streaming_dict(acc);
+        }
         if let Some((arrays, row_number, num_rows)) = self.accumulation_queue.flush() {
             let accumulated_repdefs = std::mem::take(&mut self.accumulated_repdefs);
             self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
@@ -4084,6 +4473,7 @@ mod inline_threshold_tests {
     fn test_should_encode_inline_counts_structural_repdef_bytes() {
         let small_dense = PrimitivePageData {
             arrays: vec![Arc::new(Int32Array::from_iter_values(0..64))],
+            pre_encoded: None,
             structure: PrimitivePageStructure::Dense {
                 repdef: SerializedRepDefs::empty(Vec::new()),
                 single_row_miniblock_repdef_levels: None,
@@ -4099,6 +4489,7 @@ mod inline_threshold_tests {
         // not run inline on the caller thread.
         let empty_leaf_large_repdef = PrimitivePageData {
             arrays: vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
+            pre_encoded: None,
             structure: PrimitivePageStructure::Dense {
                 repdef: SerializedRepDefs::new(
                     Some(vec![1u16; 10_000]),

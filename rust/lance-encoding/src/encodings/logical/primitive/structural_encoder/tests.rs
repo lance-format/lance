@@ -3932,3 +3932,598 @@ async fn test_sparse_narrow_fsl_bss_general_async_matches_sync() {
         assert_eq!(a.as_ref(), b.as_ref());
     }
 }
+
+fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len];
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    for chunk in out.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let bytes = state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    out
+}
+
+#[rstest::rstest]
+#[case::v2_1(TestEncoding::StructuralU16)]
+#[case::v2_2(TestEncoding::StructuralU32)]
+#[case::v2_3(TestEncoding::StructuralSparse)]
+#[tokio::test]
+async fn test_streaming_dict_null_index_and_i32_overflow_roundtrip(#[case] encoding: TestEncoding) {
+    // 8,192 rows of Binary and LargeBinary: 32 alternating 256 KiB values + 8,160 nulls
+    // under a 6 MiB cache. If null slots pointed to index 0 (256 KiB), reader expansion
+    // would exceed 2 GiB (and overflow Binary i32 offsets).
+    let b0 = pseudo_random_bytes(1, 256 * 1024);
+    let b1 = pseudo_random_bytes(2, 256 * 1024);
+
+    for is_large in [false, true] {
+        let mut chunks: Vec<ArrayRef> = Vec::new();
+        for batch_idx in 0..32usize {
+            let values = (0..256usize).map(|row_in_batch| {
+                if row_in_batch == 0 {
+                    Some(if batch_idx % 2 == 0 {
+                        b0.as_slice()
+                    } else {
+                        b1.as_slice()
+                    })
+                } else {
+                    None
+                }
+            });
+            let arr: ArrayRef = if is_large {
+                Arc::new(LargeBinaryArray::from_iter(values))
+            } else {
+                Arc::new(arrow_array::BinaryArray::from_iter(values))
+            };
+            chunks.push(arr);
+        }
+
+        let test_cases = TestCases::default()
+            .with_encodings(vec![encoding])
+            .with_page_sizes(vec![6 << 20])
+            .with_batch_size(512)
+            .with_range(0..1024)
+            .with_range(7168..8192)
+            .with_indices(vec![0, 1, 256, 257, 8191]);
+        check_round_trip_encoding_of_data(chunks, &test_cases, HashMap::new()).await;
+    }
+}
+
+#[tokio::test]
+async fn test_streaming_dict_v2_2_constant_and_empty_string_roundtrip() {
+    let blob = pseudo_random_bytes(7, 256 * 1024);
+
+    // Case 1: [null, <blob>, ""] repeated across wide chunks -> must NOT pick ConstantLayout
+    // and must round-trip exact nulls, <blob>, and "".
+    let mixed_chunks: Vec<ArrayRef> = (0..6)
+        .map(|_| {
+            Arc::new(LargeBinaryArray::from(vec![
+                None,
+                Some(blob.as_slice()),
+                Some(b"".as_slice()),
+                None,
+                Some(blob.as_slice()),
+                Some(b"".as_slice()),
+                Some(blob.as_slice()),
+                Some(b"".as_slice()),
+            ])) as ArrayRef
+        })
+        .collect();
+    check_round_trip_encoding_of_data(
+        mixed_chunks,
+        &TestCases::default()
+            .with_encodings(vec![TestEncoding::StructuralU32])
+            .with_page_sizes(vec![4 << 20])
+            .with_range(0..24)
+            .with_indices(vec![0, 1, 2, 3, 47]),
+        HashMap::new(),
+    )
+    .await;
+
+    // Case 2: [null, <blob>, <blob>] -> all valid rows identical -> ConstantLayout on V2.2.
+    let const_chunks: Vec<ArrayRef> = (0..6)
+        .map(|_| {
+            Arc::new(LargeBinaryArray::from(vec![
+                None,
+                Some(blob.as_slice()),
+                Some(blob.as_slice()),
+                None,
+                Some(blob.as_slice()),
+                Some(blob.as_slice()),
+            ])) as ArrayRef
+        })
+        .collect();
+    let strategy = test_compression_strategy(TestEncoding::StructuralU32, Default::default());
+    let arrow_field = ArrowField::new("payload", DataType::LargeBinary, true);
+    let field = Field::try_from(&arrow_field).unwrap();
+    let options = EncodingOptions {
+        cache_bytes_per_column: 2 << 20,
+        max_page_bytes: 16 << 20,
+        keep_original_array: false,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+    };
+    let mut encoder = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([
+            PrimitivePageEncoding::constant(),
+            PrimitivePageEncoding::dense_u32(strategy),
+        ]),
+        0,
+        field,
+        Arc::new(HashMap::new()),
+    )
+    .unwrap();
+    let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let mut tasks = Vec::new();
+    let mut row_num = 0u64;
+    for chunk in &const_chunks {
+        let mut rd = RepDefBuilder::default();
+        rd.add_validity_bitmap(chunk.nulls().unwrap().clone());
+        tasks.extend(
+            encoder
+                .maybe_encode(chunk.clone(), &mut ext, rd, row_num, chunk.len() as u64)
+                .unwrap(),
+        );
+        row_num += chunk.len() as u64;
+    }
+    tasks.extend(encoder.flush(&mut ext).unwrap());
+    assert_eq!(
+        tasks.len(),
+        1,
+        "should coalesce all constant wide chunks into 1 page"
+    );
+    let page = tasks.pop().unwrap().await.unwrap();
+    let PageEncoding::Structural(layout) = &page.description else {
+        panic!("expected structural page");
+    };
+    assert!(
+        matches!(
+            layout.layout,
+            Some(metadata::page_layout::Layout::ConstantLayout(_))
+        ),
+        "expected ConstantLayout for [null, blob, blob], got {:?}",
+        layout.layout
+    );
+    check_round_trip_encoding_of_data(
+        const_chunks,
+        &TestCases::default()
+            .with_encodings(vec![TestEncoding::StructuralU32])
+            .with_page_sizes(vec![2 << 20])
+            .with_indices(vec![0, 1, 3, 35]),
+        HashMap::new(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_streaming_dict_v2_3_sparse_indexed_chunked_and_all_null() {
+    // Exercise BOTH V2.3 auto-sparse streaming dictionary branches (no explicit
+    // `STRUCTURAL_ENCODING_META_KEY`, so streaming dict activates AND `planar.rs`
+    // routes `> 50%` nulls + wide values into `PrimitivePageStructure::Sparse`):
+    // 1) dict >= 64 KiB -> `pb23::value_plane::Codec::Indexed`
+    // 2) dict < 64 KiB  -> `pb23::value_plane::Codec::Chunked` (key-gathering branch at sparse/planar.rs)
+    // 3) explicit case-insensitive `STRUCTURAL_ENCODING_META_KEY = "SPARSE"` disables streaming dict
+    // 4) all-null -> `pb23::value_plane::Codec::None` (`NoValues`)
+    let big_a = pseudo_random_bytes(21, 96 * 1024);
+    let big_b = pseudo_random_bytes(22, 96 * 1024);
+    let small_a = pseudo_random_bytes(23, 8 * 1024);
+    let small_b = pseudo_random_bytes(24, 8 * 1024);
+
+    let strategy = test_compression_strategy(TestEncoding::StructuralSparse, Default::default());
+    let arrow_field = ArrowField::new("payload", DataType::LargeBinary, true);
+    let field = Field::try_from(&arrow_field).unwrap();
+
+    for (val_a, val_b, cache_bytes, expect_indexed) in [
+        (&big_a, &big_b, 2 << 20, true),
+        (&small_a, &small_b, 256 << 10, false),
+    ] {
+        // 75% nulls (> 50% auto-sparse trigger) across 8 chunks so raw bytes exceed cache.
+        let chunks: Vec<ArrayRef> = (0..8usize)
+            .map(|c| {
+                Arc::new(LargeBinaryArray::from_iter((0..64usize).map(|i| {
+                    if i.is_multiple_of(4) {
+                        Some(if (c + i).is_multiple_of(2) {
+                            val_a.as_slice()
+                        } else {
+                            val_b.as_slice()
+                        })
+                    } else {
+                        None
+                    }
+                }))) as ArrayRef
+            })
+            .collect();
+
+        // Directly inspect the encoded Planar page to prove streaming dict coalesced all
+        // 8 chunks into 1 Sparse page and reached the exact Indexed / Chunked branch.
+        let options = EncodingOptions {
+            cache_bytes_per_column: cache_bytes,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut encoder = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::planar(strategy.clone())]),
+            0,
+            field.clone(),
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut tasks = Vec::new();
+        let mut row_num = 0u64;
+        for chunk in &chunks {
+            let mut rd = RepDefBuilder::default();
+            rd.add_validity_bitmap(chunk.nulls().unwrap().clone());
+            tasks.extend(
+                encoder
+                    .maybe_encode(chunk.clone(), &mut ext, rd, row_num, chunk.len() as u64)
+                    .unwrap(),
+            );
+            row_num += chunk.len() as u64;
+        }
+        tasks.extend(encoder.flush(&mut ext).unwrap());
+        assert_eq!(
+            tasks.len(),
+            1,
+            "auto-sparse streaming dict must coalesce all 8 chunks into 1 page (expect_indexed={expect_indexed})"
+        );
+        let encoded = tasks.pop().unwrap().await.unwrap();
+        let PageEncoding::Planar(layout) = &encoded.description else {
+            panic!("expected V2.3 Planar page");
+        };
+        assert!(
+            matches!(
+                layout.structure.as_ref().and_then(|s| s.codec.as_ref()),
+                Some(pb23::structural_plane::Codec::Sparse(_))
+            ),
+            "expected auto-sparse structure codec"
+        );
+        let value_codec = layout.values.as_ref().unwrap().codec.as_ref().unwrap();
+        if expect_indexed {
+            assert!(
+                matches!(value_codec, pb23::value_plane::Codec::Indexed(_)),
+                "expected Indexed value plane for >= 64 KiB dict, got {value_codec:?}"
+            );
+        } else {
+            assert!(
+                matches!(value_codec, pb23::value_plane::Codec::Chunked(_)),
+                "expected Chunked value plane for < 64 KiB dict, got {value_codec:?}"
+            );
+        }
+
+        // Full round-trip decode parity (no explicit metadata).
+        check_round_trip_encoding_of_data(
+            chunks,
+            &TestCases::default()
+                .with_encodings(vec![TestEncoding::StructuralSparse])
+                .with_page_sizes(vec![cache_bytes])
+                .with_range(0..256)
+                .with_indices(vec![0, 1, 4, 508, 511]),
+            HashMap::new(),
+        )
+        .await;
+    }
+
+    // Explicit case-insensitive `STRUCTURAL_ENCODING_META_KEY = "SPARSE"` must NOT
+    // activate streaming dict (emits > 1 page under small cache) and still round-trips.
+    let explicit_chunks: Vec<ArrayRef> = (0..8usize)
+        .map(|c| {
+            Arc::new(LargeBinaryArray::from_iter((0..64usize).map(|i| {
+                if i.is_multiple_of(4) {
+                    Some(if (c + i).is_multiple_of(2) {
+                        big_a.as_slice()
+                    } else {
+                        big_b.as_slice()
+                    })
+                } else {
+                    None
+                }
+            }))) as ArrayRef
+        })
+        .collect();
+    let explicit_meta = HashMap::from([(
+        STRUCTURAL_ENCODING_META_KEY.to_string(),
+        "SPARSE".to_string(),
+    )]);
+    let explicit_field = Field::try_from(
+        &ArrowField::new("payload", DataType::LargeBinary, true)
+            .with_metadata(explicit_meta.clone()),
+    )
+    .unwrap();
+    let mut explicit_enc = PrimitiveStructuralEncoder::try_new(
+        &EncodingOptions {
+            cache_bytes_per_column: 2 << 20,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        },
+        Arc::from([PrimitivePageEncoding::planar(strategy)]),
+        0,
+        explicit_field,
+        Arc::new(explicit_meta.clone()),
+    )
+    .unwrap();
+    let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let mut explicit_tasks = Vec::new();
+    let mut row_num = 0u64;
+    for chunk in &explicit_chunks {
+        let mut rd = RepDefBuilder::default();
+        rd.add_validity_bitmap(chunk.nulls().unwrap().clone());
+        explicit_tasks.extend(
+            explicit_enc
+                .maybe_encode(chunk.clone(), &mut ext, rd, row_num, chunk.len() as u64)
+                .unwrap(),
+        );
+        row_num += chunk.len() as u64;
+    }
+    explicit_tasks.extend(explicit_enc.flush(&mut ext).unwrap());
+    assert!(
+        explicit_tasks.len() > 1,
+        "explicit case-insensitive SPARSE metadata must bypass streaming dict"
+    );
+    check_round_trip_encoding_of_data(
+        explicit_chunks,
+        &TestCases::default()
+            .with_encodings(vec![TestEncoding::StructuralSparse])
+            .with_page_sizes(vec![2 << 20])
+            .with_indices(vec![0, 1, 4, 508, 511]),
+        explicit_meta,
+    )
+    .await;
+
+    // All-null wide chunks -> NoValues on V2.3 sparse.
+    let all_null_chunks: Vec<ArrayRef> = (0..4)
+        .map(|_| new_null_array(&DataType::LargeBinary, 64))
+        .collect();
+    check_round_trip_encoding_of_data(
+        all_null_chunks,
+        &TestCases::default()
+            .with_encodings(vec![TestEncoding::StructuralSparse])
+            .with_page_sizes(vec![128 << 10])
+            .with_indices(vec![0, 127, 255]),
+        HashMap::new(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_streaming_dict_prepare_for_flush_accepted_and_rejected() {
+    let b0 = pseudo_random_bytes(31, 128 * 1024);
+    let b1 = pseudo_random_bytes(32, 128 * 1024);
+    let make_low_chunk = || -> ArrayRef {
+        Arc::new(LargeBinaryArray::from_iter_values((0..16).map(|i| {
+            if i % 2 == 0 {
+                b0.as_slice()
+            } else {
+                b1.as_slice()
+            }
+        })))
+    };
+
+    let strategy = test_compression_strategy(TestEncoding::StructuralU32, Default::default());
+    let arrow_field = ArrowField::new("payload", DataType::LargeBinary, false);
+    let field = Field::try_from(&arrow_field).unwrap();
+    let options = EncodingOptions {
+        cache_bytes_per_column: 1 << 20,
+        max_page_bytes: 16 << 20,
+        keep_original_array: false,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+    };
+
+    // Case A: terminal append accepted -> emits exactly 1 coalesced page.
+    let mut enc_a = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([PrimitivePageEncoding::dense_u32(strategy.clone())]),
+        0,
+        field.clone(),
+        Arc::new(HashMap::new()),
+    )
+    .unwrap();
+    let mut ext_a = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let c0 = make_low_chunk(); // 2 MiB raw > 1 MiB cache -> activates streaming dict
+    assert!(
+        enc_a
+            .maybe_encode(c0, &mut ext_a, RepDefBuilder::default(), 0, 16)
+            .unwrap()
+            .is_empty()
+    );
+    enc_a.prepare_for_flush();
+    let c1 = make_low_chunk();
+    let tasks_a = enc_a
+        .maybe_encode(c1, &mut ext_a, RepDefBuilder::default(), 16, 16)
+        .unwrap();
+    assert_eq!(
+        tasks_a.len(),
+        1,
+        "accepted terminal append must emit 1 page"
+    );
+    let page_a = tasks_a.into_iter().next().unwrap().await.unwrap();
+    assert_eq!(page_a.num_rows, 32);
+    assert!(enc_a.flush(&mut ext_a).unwrap().is_empty());
+
+    // Case B: terminal append rejected (cardinality shift) -> emits 2 pages cleanly.
+    let mut enc_b = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+        0,
+        field,
+        Arc::new(HashMap::new()),
+    )
+    .unwrap();
+    let mut ext_b = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let b_c0 = make_low_chunk();
+    assert!(
+        enc_b
+            .maybe_encode(b_c0, &mut ext_b, RepDefBuilder::default(), 0, 16)
+            .unwrap()
+            .is_empty()
+    );
+    let unique: Vec<Vec<u8>> = (0..16)
+        .map(|i| pseudo_random_bytes(500 + i as u64, 128 * 1024))
+        .collect();
+    let high_chunk: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+        unique.iter().map(Vec::as_slice),
+    ));
+    enc_b.prepare_for_flush();
+    let tasks_b = enc_b
+        .maybe_encode(high_chunk, &mut ext_b, RepDefBuilder::default(), 16, 16)
+        .unwrap();
+    assert_eq!(
+        tasks_b.len(),
+        2,
+        "rejected terminal append must emit 2 pages"
+    );
+    let mut total_rows = 0u64;
+    for t in tasks_b {
+        total_rows += t.await.unwrap().num_rows;
+    }
+    assert_eq!(total_rows, 32);
+    assert!(enc_b.flush(&mut ext_b).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_streaming_dict_sliced_and_nullable_struct_roundtrip() {
+    let b0 = pseudo_random_bytes(61, 64 * 1024);
+    let b1 = pseudo_random_bytes(62, 64 * 1024);
+
+    // Sliced Arrow inputs (`offsets[0] > 0`) round-trip cleanly.
+    let base: ArrayRef = Arc::new(LargeBinaryArray::from_iter((0..40usize).map(|i| {
+        if i % 7 == 0 {
+            None
+        } else if i % 2 == 0 {
+            Some(b0.as_slice())
+        } else {
+            Some(b1.as_slice())
+        }
+    })));
+    let sliced_chunks: Vec<ArrayRef> =
+        vec![base.slice(5, 16), base.slice(12, 16), base.slice(20, 16)];
+    check_round_trip_encoding_of_data(
+        sliced_chunks,
+        &TestCases::default()
+            .with_encodings(vec![
+                TestEncoding::StructuralU32,
+                TestEncoding::StructuralSparse,
+            ])
+            .with_page_sizes(vec![1 << 20])
+            .with_indices(vec![0, 5, 15, 31, 47]),
+        HashMap::new(),
+    )
+    .await;
+
+    // Nullable struct with independently varying parent and child null masks.
+    let child_field = Arc::new(ArrowField::new("payload", DataType::LargeBinary, true));
+    let struct_chunks: Vec<ArrayRef> = (0..4usize)
+        .map(|chunk_idx| {
+            let child: ArrayRef = Arc::new(LargeBinaryArray::from_iter((0..32usize).map(|i| {
+                if (i + chunk_idx) % 5 == 0 {
+                    None
+                } else if i % 2 == 0 {
+                    Some(b0.as_slice())
+                } else {
+                    Some(b1.as_slice())
+                }
+            })));
+            let parent_nulls =
+                NullBuffer::from_iter((0..32usize).map(|i| (i + chunk_idx) % 3 != 0));
+            Arc::new(StructArray::new(
+                vec![child_field.clone()].into(),
+                vec![child],
+                Some(parent_nulls),
+            )) as ArrayRef
+        })
+        .collect();
+    check_round_trip_encoding_of_data(
+        struct_chunks,
+        &TestCases::default()
+            .with_encodings(vec![
+                TestEncoding::StructuralU32,
+                TestEncoding::StructuralSparse,
+            ])
+            .with_page_sizes(vec![1 << 20])
+            .with_range(0..128)
+            .with_indices(vec![0, 1, 2, 3, 4, 5, 63, 127]),
+        HashMap::new(),
+    )
+    .await;
+}
+
+#[test]
+fn test_should_encode_inline_counts_pre_encoded_dictionary() {
+    use super::super::streaming_dict::{PreEncodedDictionary, PreEncodedPage};
+    use super::{PrimitivePageData, PrimitivePageStructure};
+    use crate::data::VariableWidthBlock;
+
+    let dict_bytes = vec![0xABu8; 32 * 1024]; // 32 KiB > 16 KiB inline threshold
+    let offsets = vec![0u64, dict_bytes.len() as u64];
+    let dict_block = DataBlock::VariableWidth(VariableWidthBlock {
+        data: LanceBuffer::from(dict_bytes),
+        offsets: LanceBuffer::reinterpret_vec(offsets),
+        bits_per_offset: 64,
+        num_values: 1,
+        block_info: BlockInfo::default(),
+    });
+    let idx_block = DataBlock::FixedWidth(FixedWidthDataBlock {
+        data: LanceBuffer::reinterpret_vec(vec![0i32; 16]),
+        bits_per_value: 32,
+        num_values: 16,
+        block_info: BlockInfo::default(),
+    });
+    let page = PrimitivePageData {
+        arrays: Vec::new(),
+        pre_encoded: Some(PreEncodedPage::Dictionary(Box::new(PreEncodedDictionary {
+            indices: idx_block,
+            dictionary: dict_block,
+            num_values: 16,
+            valid_count: 16,
+            max_value_len: 32 * 1024,
+            is_constant: false,
+        }))),
+        structure: PrimitivePageStructure::Dense {
+            repdef: SerializedRepDefs::empty(Vec::new()),
+            single_row_miniblock_repdef_levels: None,
+        },
+        row_number: 0,
+        num_rows: 16,
+    };
+    assert!(
+        !PrimitiveStructuralEncoder::should_encode_inline(&page),
+        "PreEncodedDictionary >= 16 KiB must NOT encode inline"
+    );
+}
+
+#[test]
+#[should_panic(expected = "Invalid parameter: dict-max-size")]
+fn test_streaming_dict_malformed_dict_max_size_panics_for_parity() {
+    use crate::constants::DICT_MAX_SIZE_META_KEY;
+
+    let strategy = test_compression_strategy(TestEncoding::StructuralU32, Default::default());
+    let metadata = HashMap::from([(DICT_MAX_SIZE_META_KEY.to_string(), "8MiB".to_string())]);
+    let arrow_field =
+        ArrowField::new("payload", DataType::LargeBinary, false).with_metadata(metadata.clone());
+    let field = Field::try_from(&arrow_field).unwrap();
+    let options = EncodingOptions {
+        cache_bytes_per_column: 1 << 20,
+        max_page_bytes: 16 << 20,
+        keep_original_array: false,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+    };
+    let mut encoder = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+        0,
+        field,
+        Arc::new(metadata),
+    )
+    .unwrap();
+    let blob = pseudo_random_bytes(81, 128 * 1024);
+    let chunk: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+        (0..16).map(|_| blob.as_slice()),
+    ));
+    let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let _ = encoder.maybe_encode(chunk, &mut ext, RepDefBuilder::default(), 0, 16);
+}

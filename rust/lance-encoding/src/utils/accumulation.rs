@@ -320,6 +320,91 @@ impl AccumulationQueue {
         }
     }
 
+    pub(crate) fn cache_bytes(&self) -> u64 {
+        self.cache_bytes
+    }
+
+    pub(crate) fn buffered_arrays(&self) -> &[ArrayRef] {
+        &self.buffered_arrays
+    }
+
+    pub(crate) fn buffered_row_number(&self) -> u64 {
+        self.row_number
+    }
+
+    pub(crate) fn buffered_num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buffered_arrays.clear();
+        self.current_bytes = 0;
+        self.row_number = u64::MAX;
+        self.num_rows = 0;
+    }
+
+    /// Predicts whether inserting `array` via `insert_with_pages_and_extra_bytes`
+    /// would flush at least one page, without mutating the queue.
+    pub(crate) fn would_flush(
+        &self,
+        array: &ArrayRef,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> bool {
+        let array_mem = array.get_array_memory_size() as u64;
+        if !self.buffered_arrays.is_empty() {
+            if !self.keep_original_array || coalesce_extra_bytes > 0 {
+                let required_bytes = match flat_copy_sizes(array.as_ref()) {
+                    Some((_, compacted_bytes)) => compacted_bytes as u64,
+                    None => array_mem,
+                }
+                .saturating_add(coalesce_extra_bytes);
+                if required_bytes > self.remaining_bytes() {
+                    return true;
+                }
+            }
+            if !self.keep_original_array {
+                match flat_copy_sizes(array.as_ref()) {
+                    Some((_, compacted_bytes))
+                        if (compacted_bytes as u64).saturating_add(coalesce_extra_bytes)
+                            > self.remaining_bytes() =>
+                    {
+                        return true;
+                    }
+                    None if coalesce_extra_bytes > 0
+                        && array_mem.saturating_add(coalesce_extra_bytes)
+                            > self.remaining_bytes() =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            self.current_bytes
+                .saturating_add(array_mem)
+                .saturating_add(coalesce_extra_bytes)
+                > self.cache_bytes
+        } else {
+            if !self.keep_original_array {
+                match flat_copy_sizes(array.as_ref()) {
+                    Some((_, compacted_bytes))
+                        if (compacted_bytes as u64).saturating_add(standalone_extra_bytes)
+                            > self.cache_bytes =>
+                    {
+                        return true;
+                    }
+                    None if standalone_extra_bytes > 0
+                        && array_mem.saturating_add(standalone_extra_bytes) > self.cache_bytes =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            array_mem.saturating_add(standalone_extra_bytes) > self.cache_bytes
+        }
+    }
+
     fn remaining_bytes(&self) -> u64 {
         self.cache_bytes.saturating_sub(self.current_bytes)
     }
