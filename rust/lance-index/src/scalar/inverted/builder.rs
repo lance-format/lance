@@ -8,7 +8,6 @@ mod memory;
 mod memory_tests;
 mod pipeline;
 use crate::scalar::RowAddrTranslatorRef;
-use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
@@ -380,13 +379,8 @@ impl InvertedIndexBuilder {
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
 
-        // infer lance_tokenizer based on document type
-        if self.params.lance_tokenizer.is_none() {
-            let schema = new_data.schema();
-            let field = schema.column_with_name(doc_col).expect_ok()?.1;
-            let doc_type = DocType::try_from(field)?;
-            self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
-        }
+        let field = schema.column_with_name(doc_col).expect_ok()?.1;
+        self.params = self.params.clone().resolve_document_tokenizer(field)?;
 
         let new_data = document_input(new_data, doc_col)?;
 
@@ -456,11 +450,8 @@ impl InvertedIndexBuilder {
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
 
-        if self.params.lance_tokenizer.is_none() {
-            let field = schema.column_with_name(doc_col).expect_ok()?.1;
-            let doc_type = DocType::try_from(field)?;
-            self.params.lance_tokenizer = Some(doc_type.as_ref().to_string());
-        }
+        let field = schema.column_with_name(doc_col).expect_ok()?.1;
+        self.params = self.params.clone().resolve_document_tokenizer(field)?;
 
         let (mut files, packed_partitions) = self
             .merge_existing_segments(dest_store, sources, total_partitions)

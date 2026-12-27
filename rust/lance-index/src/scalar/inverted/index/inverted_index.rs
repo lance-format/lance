@@ -225,10 +225,12 @@ impl InvertedIndex {
 
     /// Inherit the opened segment's identity domain when rewriting it.
     fn to_builder(&self) -> InvertedIndexBuilder {
+        // The postings were tokenized with the effective tokenizer, so new rows must be too.
+        let params = self.params.clone().with_effective_document_tokenizer();
         let builder = if self.is_legacy() {
             // for legacy format, we re-create the index in the new format
             InvertedIndexBuilder::from_existing_index(
-                self.params.clone(),
+                params,
                 None,
                 Vec::new(),
                 self.token_set_format,
@@ -240,7 +242,7 @@ impl InvertedIndex {
             let partitions = self.partitions.iter().map(|part| part.id()).collect();
 
             InvertedIndexBuilder::from_existing_index(
-                self.params.clone(),
+                params,
                 Some(self.store.clone()),
                 partitions,
                 self.token_set_format,
@@ -437,7 +439,7 @@ struct MergeCompatibility {
 impl MergeCompatibility {
     fn from_index(index: &InvertedIndex) -> Self {
         Self {
-            params: index.params.clone(),
+            params: index.params.clone().with_effective_document_tokenizer(),
             token_set_format: index.token_set_format,
             format_version: index.format_version(),
             posting_tail_codec: index.posting_tail_codec(),
@@ -447,7 +449,9 @@ impl MergeCompatibility {
     }
 
     fn check(&self, segment: &InvertedIndex) -> Result<()> {
-        if segment.params != self.params {
+        // A segment persisted without a document tokenizer tokenized as text, so it merges with
+        // a `text` segment and not with a `json` one.
+        if segment.params.clone().with_effective_document_tokenizer() != self.params {
             return Err(Error::index(
                 "cannot merge inverted index segments with different parameters".to_string(),
             ));

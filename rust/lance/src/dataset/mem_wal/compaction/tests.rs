@@ -21,6 +21,7 @@ use lance_index::mem_wal::{CompactedSsTable, SsTable};
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 use lance_table::feature_flags::{FLAG_MEM_WAL_GENERATION_ROOT_BASES, MANAGED_BLOBS_META_KEY};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::*;
@@ -32,6 +33,7 @@ use crate::dataset::mem_wal::{
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::write::merge_insert::{MergeInsertBuilder, WhenMatched, WhenNotMatched};
 use crate::dataset::{NewColumnTransform, WriteDestination, WriteMode, WriteParams};
+use crate::index::scalar::inverted::load_segment_params;
 use crate::index::{CreateIndexBuilder, DatasetIndexExt};
 
 fn base_schema() -> Arc<ArrowSchema> {
@@ -4241,4 +4243,78 @@ async fn test_a_shard_changed_concurrently_leaves_the_round(#[case] covered: boo
             ])
         );
     }
+}
+
+/// The document tokenizer each segment of index `name` persisted, in manifest order.
+async fn persisted_document_tokenizers(dataset: &Dataset, name: &str) -> Vec<Value> {
+    let mut tokenizers = Vec::new();
+    for segment in dataset.load_indices_by_name(name).await.unwrap() {
+        let params = load_segment_params(dataset, &segment).await.unwrap();
+        tokenizers.push(serde_json::to_value(&params).unwrap()["lance_tokenizer"].clone());
+    }
+    tokenizers
+}
+
+/// A base full-text index built with the default parameters persists the
+/// document tokenizer it inferred from the column, and so does the segment an
+/// SSTable flushed, though the base index's details do not carry it: an
+/// adopted segment merges with another adopted segment and with the base's.
+#[tokio::test]
+async fn test_adopted_fts_segments_merge_with_each_other_and_the_base() {
+    let fixture = Fixture::new(&[1, 2]).await;
+    let mut base = (*fixture.base().await).clone();
+    base.create_index(
+        &["name"],
+        IndexType::Inverted,
+        Some("name_fts".to_string()),
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.update_mem_wal_maintained_indexes(Some(vec!["name_fts".to_string()]))
+        .await
+        .unwrap();
+
+    let gen1 = fixture.sstable(1, &[(3, Some("gen1_3"))]).await;
+    let gen2 = fixture.sstable(2, &[(4, Some("gen2_4"))]).await;
+    for sstable in [gen1, gen2] {
+        let outcome = fixture.compact(vec![sstable]).await.unwrap();
+        let CompactByReferenceOutcome::Committed(stats) = outcome else {
+            panic!("expected a commit, got {outcome:?}");
+        };
+        assert_eq!(stats.adopted_index_segments, 1);
+    }
+    let base = fixture.base().await;
+    let segments = base.load_indices_by_name("name_fts").await.unwrap();
+    assert_eq!(segments.len(), 3);
+    assert_eq!(
+        persisted_document_tokenizers(&base, "name_fts").await,
+        vec![json!("text"); 3]
+    );
+    // The base rows' segment comes first, so a merge of the trailing two takes
+    // only the adopted segments.
+    assert!(
+        segments[0].fragment_bitmap.as_ref().unwrap().contains(0),
+        "{segments:?}"
+    );
+    let base_segment = segments[0].uuid;
+
+    let mut merged = (*base).clone();
+    let merge_two = OptimizeOptions::merge(2).index_names(vec!["name_fts".to_string()]);
+    merged.optimize_indices(&merge_two).await.unwrap();
+    let segments = merged.load_indices_by_name("name_fts").await.unwrap();
+    assert_eq!(segments.len(), 2);
+    assert!(
+        segments.iter().any(|segment| segment.uuid == base_segment),
+        "{segments:?}"
+    );
+    assert_text_indexed_once(&merged, &[1, 2, 3, 4]).await;
+
+    merged.optimize_indices(&merge_two).await.unwrap();
+    assert_eq!(
+        persisted_document_tokenizers(&merged, "name_fts").await,
+        vec![json!("text")]
+    );
+    assert_text_indexed_once(&merged, &[1, 2, 3, 4]).await;
 }

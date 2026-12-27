@@ -4,6 +4,8 @@
 use super::*;
 use crate::progress::NoopIndexBuildProgress;
 use crate::scalar::inverted::InvertedIndexPlugin;
+use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_arrow::json::ARROW_JSON_EXT_NAME;
 use lance_core::ROW_ADDR;
 
 use crate::{Index, pbold::InvertedIndexDetails};
@@ -884,4 +886,139 @@ fn identity_training_stream() -> SendableRecordBatchStream {
         schema,
         stream::iter(vec![Ok(batch)]),
     ))
+}
+
+fn with_document_tokenizer(tokenizer: Option<&str>) -> InvertedIndexParams {
+    match tokenizer {
+        Some(tokenizer) => InvertedIndexParams::default().lance_tokenizer(tokenizer.to_string()),
+        None => InvertedIndexParams::default(),
+    }
+}
+
+fn local_store(dir: &TempObjDir) -> Arc<LanceIndexStore> {
+    Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        (**dir).clone(),
+        Arc::new(LanceCache::no_cache()),
+    ))
+}
+
+/// A segment persisted without a document tokenizer, as MemWAL flushes wrote
+/// them, holds text postings: it merges with a `text` segment in either order,
+/// and the merged index records `text`. It does not merge with a `json`
+/// segment, whose postings were tokenized differently.
+#[rstest::rstest]
+#[case::unset_then_text(None, Some("text"), Some("text"))]
+#[case::text_then_unset(Some("text"), None, Some("text"))]
+#[case::unset_then_unset(None, None, Some("text"))]
+#[case::json_then_json(Some("json"), Some("json"), Some("json"))]
+#[case::unset_then_json(None, Some("json"), None)]
+#[case::json_then_unset(Some("json"), None, None)]
+#[case::text_then_json(Some("text"), Some("json"), None)]
+#[tokio::test]
+async fn test_merge_segments_reads_an_unset_document_tokenizer_as_text(
+    #[case] first: Option<&str>,
+    #[case] second: Option<&str>,
+    #[case] merged_as: Option<&str>,
+) -> Result<()> {
+    let (first_dir, second_dir, dest_dir) = (
+        TempObjDir::default(),
+        TempObjDir::default(),
+        TempObjDir::default(),
+    );
+    let dest_store = local_store(&dest_dir);
+    let mut segments = Vec::new();
+    for (dir, tokenizer, token, row_id) in [
+        (&first_dir, first, "alpha", 100),
+        (&second_dir, second, "beta", 200),
+    ] {
+        let segment = write_single_partition_index(
+            local_store(dir),
+            with_document_tokenizer(tokenizer),
+            TokenSetFormat::default(),
+            token,
+            row_id,
+            false,
+        )
+        .await?;
+        assert_eq!(segment.params().lance_tokenizer.as_deref(), tokenizer);
+        segments.push(segment);
+    }
+
+    let created = InvertedIndex::merge_segments(
+        &segments,
+        empty_doc_stream(),
+        dest_store.as_ref(),
+        &[None, None],
+        crate::progress::noop_progress(),
+    )
+    .await;
+    let Some(merged_as) = merged_as else {
+        let error = created
+            .err()
+            .expect("segments with different document tokenizers must not merge")
+            .to_string();
+        assert!(error.contains("different parameters"), "{error}");
+        return Ok(());
+    };
+    created?;
+    let merged = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
+    assert_eq!(merged.params().lance_tokenizer.as_deref(), Some(merged_as));
+    if merged_as == "text" {
+        for (token, row_id) in [("alpha", 100), ("beta", 200)] {
+            let tokens = Arc::new(Tokens::new(vec![token.to_string()], DocType::Text));
+            let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+            let (row_ids, _) = merged
+                .bm25_search(
+                    tokens,
+                    params,
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await?;
+            assert_eq!(row_ids, vec![row_id], "{token}");
+        }
+    }
+    Ok(())
+}
+
+/// Updating a lone segment persisted without a document tokenizer records
+/// `text`, the tokenizer its postings were built with, not the `json` a build
+/// would infer from the new rows' JSON column.
+#[tokio::test]
+async fn test_update_of_an_unset_document_tokenizer_segment_keeps_text() -> Result<()> {
+    let (src_dir, dest_dir) = (TempObjDir::default(), TempObjDir::default());
+    let dest_store = local_store(&dest_dir);
+    let segment = write_single_partition_index(
+        local_store(&src_dir),
+        InvertedIndexParams::default(),
+        TokenSetFormat::default(),
+        "alpha",
+        100,
+        false,
+    )
+    .await?;
+    let json_doc = Field::new("doc", DataType::Utf8, true).with_metadata(HashMap::from([(
+        ARROW_EXT_NAME_KEY.to_string(),
+        ARROW_JSON_EXT_NAME.to_string(),
+    )]));
+    let schema = Arc::new(Schema::new(vec![
+        json_doc,
+        Field::new(ROW_ADDR, DataType::UInt64, false),
+    ]));
+    let new_data: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        stream::iter(Vec::<datafusion_common::Result<RecordBatch>>::new()),
+    ));
+    segment.update(new_data, dest_store.as_ref(), None).await?;
+
+    let updated = InvertedIndex::load(dest_store, None, &LanceCache::no_cache())
+        .in_legacy_row_id_domain()
+        .await?;
+    assert_eq!(updated.params().lance_tokenizer.as_deref(), Some("text"));
+    Ok(())
 }

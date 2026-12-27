@@ -63,6 +63,7 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use arrow_array::{Array, RecordBatch, UInt64Array};
+use arrow_schema::Field as ArrowField;
 use crossbeam_skiplist::SkipMap;
 use fst::automaton::{Automaton, Levenshtein, Str};
 use fst::{IntoStreamer, Map, Streamer};
@@ -6207,16 +6208,27 @@ impl MemIndexPlugin for FtsMemIndexPlugin {
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
         let (column, field_id) = ctx.single_column()?;
         let params = ctx.params::<FtsParams>()?;
+        // The base-table index details do not carry the document tokenizer: resolve it from the
+        // field as a base build does, so the MemTable, its flushed segment and the base tokenize
+        // the column alike.
+        let field = ctx.schema.field_by_id(field_id).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FTS index '{}' covers field id {field_id}, which is not in the shard schema",
+                ctx.name
+            ))
+        })?;
+        let tokenizer_params = params
+            .params
+            .clone()
+            .resolve_document_tokenizer(&ArrowField::from(field))?;
         let index = match &params.resolved_field {
             Some(resolved) => FtsMemIndex::try_with_resolved_field(
                 field_id,
                 column.to_string(),
-                params.params.clone(),
+                tokenizer_params,
                 resolved.clone(),
             )?,
-            None => {
-                FtsMemIndex::try_with_params(field_id, column.to_string(), params.params.clone())?
-            }
+            None => FtsMemIndex::try_with_params(field_id, column.to_string(), tokenizer_params)?,
         };
         Ok(Arc::new(index))
     }

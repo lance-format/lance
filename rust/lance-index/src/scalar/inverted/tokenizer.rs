@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use arrow_schema::Field;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -880,6 +881,37 @@ impl InvertedIndexParams {
         self
     }
 
+    /// Resolve an unset document tokenizer from the indexed field, as a build
+    /// does: `json` for a JSON field and `text` for a text field. A tokenizer
+    /// already set is kept.
+    ///
+    /// ```
+    /// use arrow_schema::{DataType, Field};
+    /// use lance_index::scalar::InvertedIndexParams;
+    ///
+    /// let field = Field::new("text", DataType::Utf8, true);
+    /// let params = InvertedIndexParams::default().resolve_document_tokenizer(&field)?;
+    /// assert_eq!(params, InvertedIndexParams::default().lance_tokenizer("text".to_string()));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn resolve_document_tokenizer(mut self, field: &Field) -> Result<Self> {
+        if self.lance_tokenizer.is_none() {
+            self.lance_tokenizer = Some(DocType::try_from(field)?.as_ref().to_string());
+        }
+        Ok(self)
+    }
+
+    /// These params with the document tokenizer they tokenize with made
+    /// explicit. An unset tokenizer tokenizes as `text` (see
+    /// `wrap_text_analyzer`), so a segment persisted without one, as MemWAL
+    /// flushes wrote them, holds text postings whatever its column's type.
+    pub(crate) fn with_effective_document_tokenizer(mut self) -> Self {
+        if self.lance_tokenizer.is_none() {
+            self.lance_tokenizer = Some(DocType::Text.as_ref().to_string());
+        }
+        self
+    }
+
     /// Set the logical FTS document boundary.
     pub fn document_granularity(mut self, document_granularity: DocumentGranularity) -> Self {
         self.document_granularity = document_granularity;
@@ -1510,10 +1542,14 @@ mod tests {
     use crate::pbold::inverted_index_details::DocumentGranularity as PbDocumentGranularity;
 
     use super::{DocumentGranularity, InvertedIndexParams, InvertedListFormatVersion, tokenize};
+    use arrow_schema::{DataType, Field};
+    use lance_arrow::ARROW_EXT_NAME_KEY;
+    use lance_arrow::json::{ARROW_JSON_EXT_NAME, json_field};
     use lance_core::Error;
     use lance_tokenizer::{Language, TokenStream};
     use rstest::rstest;
     use serde_json::json;
+    use std::collections::HashMap;
 
     #[test]
     fn test_physical_params_omit_creation_only_fields() {
@@ -1892,6 +1928,62 @@ mod tests {
         let loaded: InvertedIndexParams = serde_json::from_str(params).unwrap();
         assert!(loaded.with_position);
         loaded.build().unwrap();
+    }
+
+    /// An unset document tokenizer resolves from the field as a build infers
+    /// it; a set one is kept, and a field that holds no text is refused.
+    #[rstest]
+    #[case::text(Field::new("doc", DataType::Utf8, true), None, Some("text"))]
+    #[case::text_list(
+        Field::new("doc", DataType::new_list(DataType::Utf8, true), true),
+        None,
+        Some("text")
+    )]
+    #[case::jsonb(json_field("doc", true), None, Some("json"))]
+    #[case::arrow_json_text(
+        Field::new("doc", DataType::Utf8, true).with_metadata(HashMap::from([(
+            ARROW_EXT_NAME_KEY.to_string(),
+            ARROW_JSON_EXT_NAME.to_string(),
+        )])),
+        None,
+        Some("json")
+    )]
+    #[case::kept(json_field("doc", true), Some("text"), Some("text"))]
+    #[case::not_text(Field::new("doc", DataType::Int32, true), None, None)]
+    fn test_resolve_document_tokenizer(
+        #[case] field: Field,
+        #[case] set: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let params = match set {
+            Some(tokenizer) => {
+                InvertedIndexParams::default().lance_tokenizer(tokenizer.to_string())
+            }
+            None => InvertedIndexParams::default(),
+        };
+        match (params.resolve_document_tokenizer(&field), expected) {
+            (Ok(resolved), Some(expected)) => {
+                assert_eq!(resolved.lance_tokenizer.as_deref(), Some(expected));
+            }
+            (Err(_), None) => {}
+            (result, expected) => panic!("{result:?} for {expected:?}"),
+        }
+    }
+
+    /// An unset document tokenizer tokenizes as text, so that is what it reads as; a set one is kept.
+    #[rstest]
+    #[case::unset(None, "text")]
+    #[case::text(Some("text"), "text")]
+    #[case::json(Some("json"), "json")]
+    fn test_effective_document_tokenizer(#[case] set: Option<&str>, #[case] expected: &str) {
+        let params = match set {
+            Some(tokenizer) => {
+                InvertedIndexParams::default().lance_tokenizer(tokenizer.to_string())
+            }
+            None => InvertedIndexParams::default(),
+        };
+        let effective = params.with_effective_document_tokenizer();
+        assert_eq!(effective.lance_tokenizer.as_deref(), Some(expected));
     }
 
     #[test]
