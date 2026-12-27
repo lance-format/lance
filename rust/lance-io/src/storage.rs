@@ -102,7 +102,7 @@ pub mod storage_options;
 pub(crate) mod test_utils;
 pub mod throttle;
 mod tracing;
-use crate::object_reader::SmallReader;
+use crate::object_reader::{ConditionalGetSupport, SmallReader};
 use crate::object_writer::{LocalWriter, WriteResult};
 use crate::scheduler::{SCHEDULER_ERROR_MODE_STORAGE_OPTION, SchedulerErrorMode};
 use crate::traits::{Writer, copy_reader_with_progress};
@@ -2886,9 +2886,19 @@ impl Storage {
                 .await;
         }
 
-        let meta = diagnostics
-            .run(CopyOperation::SourceMetadata, self.stat(source_path))
+        let source = diagnostics
+            .run(
+                CopyOperation::SourceMetadata,
+                self.inner.get_opts(
+                    source_path,
+                    GetOptions {
+                        head: true,
+                        ..Default::default()
+                    },
+                ),
+            )
             .await?;
+        let meta = &source.meta;
         if expected_size != Some(meta.size) {
             return Err(copy_error(format!(
                 "admitted copy source size changed for {source_path}: expected {expected_size:?}, found {}",
@@ -2904,7 +2914,7 @@ impl Storage {
                     destination_path,
                     observer,
                     &diagnostics,
-                    Some(&meta),
+                    Some(&source),
                 )
                 .await;
         }
@@ -3140,7 +3150,7 @@ impl Storage {
         destination_path: &Path,
         observer: Option<&dyn CopyObserver>,
         diagnostics: &CopyDiagnostics,
-        admitted_source: Option<&ObjectMeta>,
+        admitted_source: Option<&GetResult>,
     ) -> Result<WriteResult> {
         let started_at = Instant::now();
         let report = |size: usize, event| {
@@ -3230,7 +3240,9 @@ impl Storage {
             });
         }
 
-        let (reader, source_size) = if let Some(meta) = admitted_source {
+        let (reader, source_size) = if let Some(source) = admitted_source {
+            let meta = &source.meta;
+            let support = source.extensions.get::<ConditionalGetSupport>();
             let reader: Box<dyn Reader> = if self.has_direct_local_paths() {
                 self.open_admitted_range_reader(source_path, Some(meta.size))
                     .await?
@@ -3246,13 +3258,15 @@ impl Storage {
                 .with_range_body_limit(true)
                 .with_io_parallelism(self.io_parallelism());
                 let reader =
-                    if let Some(etag) = meta.e_tag.as_deref().filter(|etag| strong_etag(etag)) {
+                    if let Some(etag) = meta.e_tag.as_deref().filter(|etag| {
+                        strong_etag(etag) && support.is_none_or(|cap| cap.has_if_match)
+                    }) {
                         reader.with_expected_generation(etag, meta.size)
-                    } else if let Some(version) = meta
-                        .version
-                        .as_deref()
-                        .filter(|version| !version.is_empty())
-                    {
+                    } else if let Some(version) = meta.version.as_deref().filter(|version| {
+                        !version.is_empty()
+                            && *version != "null"
+                            && support.is_none_or(|cap| cap.has_version)
+                    }) {
                         reader.with_expected_version(version, meta.size)
                     } else {
                         reader
@@ -7193,8 +7207,11 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::ordinary(false)]
+    #[case::admitted(true)]
     #[tokio::test]
-    async fn test_copy_via_stream_aborts_failed_upload_and_retains_source() {
+    async fn test_copy_via_stream_aborts_failed_upload_and_retains_source(#[case] admitted: bool) {
         let source_store = Storage::memory();
         let observations = Arc::new(MultipartObservations::default());
         let mut destination_store = Storage::memory();
@@ -7210,10 +7227,21 @@ mod tests {
         let contents = vec![7; crate::object_writer::initial_upload_size() * 2];
         source_store.put(&source, &contents).await.unwrap();
 
-        let error = source_store
-            .copy_via_stream(&source, &destination_store, &destination)
-            .await
-            .unwrap_err();
+        let result = if admitted {
+            source_store
+                .copy_admitted_index_file(
+                    &source,
+                    &destination_store,
+                    &destination,
+                    Some(contents.len() as u64),
+                )
+                .await
+        } else {
+            source_store
+                .copy_via_stream(&source, &destination_store, &destination)
+                .await
+        };
+        let error = result.unwrap_err();
         let error_message = error.to_string();
         assert!(
             (error_message.contains("destination write")

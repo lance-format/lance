@@ -1263,7 +1263,7 @@ impl InvertedIndexPlugin {
 /// reservations can fail while other partitions are decoding, so retry once
 /// with serialized dictionary opens before treating a refusal as terminal.
 #[doc(hidden)]
-pub async fn open_with_fts_remap_budget<T, F, Fut>(mut open: F) -> Result<T>
+pub async fn open_with_fts_remap_budget<T, F, Fut>(open: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,
@@ -1272,13 +1272,7 @@ where
         lance_core::memory::cgroup_memory_limit_bytes(),
     )
     .is_some();
-    match remap_budget::ACTIVE.scope(constrained, open()).await {
-        Err(err) if !constrained && remap_budget::is_refusal(&err) => remap_budget::ACTIVE
-            .scope(true, open())
-            .await
-            .map_err(remap_budget::terminal),
-        result => result.map_err(remap_budget::terminal),
-    }
+    remap_budget::open(open, constrained).await
 }
 
 #[async_trait]

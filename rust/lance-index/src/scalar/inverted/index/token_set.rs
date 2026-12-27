@@ -272,6 +272,7 @@ pub(in crate::scalar::inverted) fn fst_builder_workspace_bytes(
 /// decoding cannot OOM before remap/merge admission begins.
 pub(in crate::scalar::inverted) struct DictionaryOpenBudget {
     limit_bytes: usize,
+    remap: bool,
     accounted_bytes: std::sync::Mutex<usize>,
 }
 
@@ -284,12 +285,17 @@ impl DictionaryOpenBudget {
     pub(in crate::scalar::inverted) fn new(limit_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes,
+            remap: remap_budget::active(),
             accounted_bytes: std::sync::Mutex::new(0),
         })
     }
 
     pub(super) fn limit_bytes(&self) -> usize {
         self.limit_bytes
+    }
+
+    fn refusal(&self, message: impl Into<String>) -> Error {
+        remap_budget::scoped_refusal(message, self.remap)
     }
 
     pub(super) fn try_reserve(self: &Arc<Self>, bytes: usize) -> Result<DictionaryOpenReservation> {
@@ -299,7 +305,7 @@ impl DictionaryOpenBudget {
             .unwrap_or_else(|e| e.into_inner());
         let next = accounted.saturating_add(bytes);
         if next > self.limit_bytes {
-            return Err(remap_budget::refusal(format!(
+            return Err(self.refusal(format!(
                 "FTS index open dictionary allocation requires ~{next} bytes \
                  (resident={}, incoming={bytes}), exceeding strict dictionary budget \
                  of {} bytes",
@@ -330,7 +336,7 @@ impl DictionaryOpenReservation {
             .unwrap_or_else(|e| e.into_inner());
         let next = accounted.saturating_add(delta);
         if next > self.budget.limit_bytes {
-            return Err(remap_budget::refusal(format!(
+            return Err(self.budget.refusal(format!(
                 "FTS index open decoded dictionary batch requires ~{next} bytes \
                  (reserved={}, delta={delta}), exceeding strict dictionary budget \
                  of {} bytes",
@@ -356,7 +362,7 @@ impl DictionaryOpenReservation {
         if next > self.budget.limit_bytes {
             *accounted = base;
             self.reserved = 0;
-            return Err(remap_budget::refusal(format!(
+            return Err(self.budget.refusal(format!(
                 "FTS index open resident dictionaries require {next} bytes \
                  (prior={base}, current={actual_resident_bytes}), exceeding strict \
                  dictionary budget of {} bytes",
@@ -474,7 +480,7 @@ impl TokenSet {
         } else if let Some(Some(bound)) = uncompressed_bound {
             file_bytes.map_or(bound, |f| f.max(bound))
         } else {
-            return Err(remap_budget::refusal(
+            return Err(budget.refusal(
                 "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
             ));
         };
@@ -591,7 +597,7 @@ impl TokenSet {
                 } else if let Some(Some(bound)) = meta_uncompressed {
                     file_bytes.map_or(bound, |f| f.max(bound))
                 } else {
-                    return Err(remap_budget::refusal(
+                    return Err(budget.refusal(
                         "FTS index open dictionary uncompressed size unavailable under strict dictionary budget",
                     ));
                 };
@@ -1605,7 +1611,9 @@ where
         is_cancelled: is_cancelled.clone(),
         result,
     };
+    let started_work = remap_budget::dictionary_work().await;
     let worker = lance_core::utils::tokio::spawn(async move {
+        let _started_work = started_work;
         let has_started_read = AtomicBool::new(false);
         let load = cache.load_without_admission_with_key(key, estimated_bytes, || async {
             if is_cancelled.load(Ordering::Acquire) {
@@ -1699,6 +1707,22 @@ mod tests {
 
     use super::*;
     use crate::scalar::lance_format::LanceIndexStore;
+
+    #[tokio::test]
+    async fn dictionary_reservation_keeps_remap_origin_in_worker() {
+        let budget = remap_budget::ACTIVE
+            .scope(false, async { DictionaryOpenBudget::new(8) })
+            .await;
+        let err = tokio::spawn(async move {
+            assert!(!remap_budget::active());
+            let mut reservation = budget.try_reserve(4).unwrap();
+            reservation.expand_to(16).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(remap_budget::is_refusal(&err));
+        assert!(matches!(remap_budget::terminal(err), Error::Index { .. }));
+    }
 
     #[derive(Debug, Default)]
     struct DictionarySourceCache {

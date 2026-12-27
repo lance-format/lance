@@ -841,7 +841,7 @@ impl InvertedIndexBuilder {
                                     if let Some(err) = list_err {
                                         return Err(err);
                                     }
-                                    return Err(remap_budget::refusal(format!(
+                                    return Err(remap_budget::terminal_refusal(format!(
                                         "FTS remap legacy partition {part_id} file sizes \
                                          unavailable under strict memory budget of \
                                          {available_budget_bytes} bytes"
@@ -1067,7 +1067,7 @@ impl InvertedIndexBuilder {
                 let reserve_bytes = if needed_bytes > available_budget_bytes {
                     if strict_memory_limit {
                         if doc_check_bytes > exclusive_available_budget_bytes {
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} requires {needed_bytes} bytes \
                                  (doc_check={doc_check_bytes}, docs={doc_resident_bytes}, \
                                  writer_retained={writer_retained_bytes}), \
@@ -1228,7 +1228,7 @@ impl InvertedIndexBuilder {
                                             .unwrap_or(0)
                                             .saturating_add(scratch_overhead_bytes);
                                         if sequential_copy_peak > exclusive_available_budget_bytes {
-                                            return Err(remap_budget::refusal(format!(
+                                            return Err(remap_budget::terminal_refusal(format!(
                                                 "FTS remap partition {part_id} streaming file copy \
                                                  requires ~{sequential_copy_peak} bytes, exceeding \
                                                  strict memory budget of {exclusive_available_budget_bytes} \
@@ -1429,7 +1429,7 @@ impl InvertedIndexBuilder {
                                             )
                                             .is_none()
                                         {
-                                            return Err(remap_budget::refusal(format!(
+                                            return Err(remap_budget::terminal_refusal(format!(
                                                 "FTS remap partition {part_id} copy+doc-rewrite \
                                                  requires {combined_phase_peak} bytes \
                                                  (doc_rewrite={doc_rewrite_with_upload_bytes}, \
@@ -1695,7 +1695,7 @@ impl InvertedIndexBuilder {
                             .max(empty_writer_peak)
                             .saturating_add(scratch_overhead_bytes);
                         if empty_doc_rewrite_bytes > exclusive_available_budget_bytes {
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} empty-partition write requires \
                                  {empty_doc_rewrite_bytes} bytes, exceeding strict memory budget \
                                  of {exclusive_available_budget_bytes} bytes"
@@ -2065,7 +2065,7 @@ impl InvertedIndexBuilder {
                         if !exclusive_mode && needed_bytes <= exclusive_available_budget_bytes {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
-                        return Err(remap_budget::refusal(format!(
+                        return Err(remap_budget::terminal_refusal(format!(
                             "FTS remap partition {part_id} requires {needed_bytes} bytes \
                              (docs={doc_resident_bytes}, writer_retained={writer_retained_bytes}), \
                              exceeding strict memory budget of {exclusive_available_budget_bytes} bytes"
@@ -2328,7 +2328,7 @@ impl InvertedIndexBuilder {
                         if final_upload_needed_bytes > exclusive_available_budget_bytes {
                             drop(docs);
                             drop(_budget_permit);
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} rewrite requires {final_upload_needed_bytes} bytes \
                                  (posting_upload={posting_upload_bound}, \
                                  token_upload={token_upload_bound}, \
@@ -2768,7 +2768,7 @@ impl InvertedIndexBuilder {
                         )
                         .is_none()
                         {
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} token rewrite requires \
                                  {token_stage_peak} bytes (additional_tokens={additional_tokens_bytes}, \
                                  remapped_batch={}, upload={token_upload_bound}), exceeding \
@@ -3242,7 +3242,7 @@ impl InvertedIndexBuilder {
                         if !exclusive_mode && reserve_bytes < exclusive_available_budget_bytes {
                             return Result::Ok(PartitionRemapResult::NeedsExclusiveRetry);
                         }
-                        return Err(remap_budget::refusal(format!(
+                        return Err(remap_budget::terminal_refusal(format!(
                             "FTS legacy partition {part_id} posting remap requires \
                              {max_remap_peak} bytes (live={builder_live_bytes}), exceeding \
                              strict budget {fallback_active_budget} bytes"
@@ -3345,7 +3345,7 @@ impl InvertedIndexBuilder {
                             posting_upload_bound,
                             fallback_active_budget.saturating_sub(phase1_non_upload),
                         ) else {
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS legacy partition {part_id} write requires {write_peak} bytes \
                                  (postings={phase1_postings}, tokens={phase2_tokens}, \
                                  docs={phase3_docs}), exceeding strict budget \
@@ -3357,7 +3357,7 @@ impl InvertedIndexBuilder {
                             token_upload_bound,
                             fallback_active_budget.saturating_sub(phase2_non_upload),
                         ) else {
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS legacy partition {part_id} write requires {write_peak} bytes \
                                  (postings={phase1_postings}, tokens={phase2_tokens}, \
                                  docs={phase3_docs}), exceeding strict budget \

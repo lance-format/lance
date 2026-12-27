@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::metrics::{Held, get_or_load};
+use crate::scalar::inverted::remap_budget;
 use lance_core::cache::CacheLoadOrigin;
 
 /// Extract per-token shared position streams directly from a raw chunk batch
@@ -1029,7 +1030,7 @@ impl PostingListReader {
         if let Some((budget, live_bytes, worst_case_chunk_read)) = strict_budget {
             let needed = live_bytes.saturating_add(worst_case_chunk_read);
             if needed > budget {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::refusal(format!(
                     "FTS legacy posting decode pre-metadata read requires {needed} bytes \
                      (live={live_bytes}, chunk_bound={worst_case_chunk_read}), exceeding \
                      strict budget {budget} bytes"
@@ -1095,7 +1096,7 @@ impl PostingListReader {
             if let Some((budget, live_bytes, worst_case_chunk_read)) = strict_budget {
                 let needed = live_bytes.saturating_add(worst_case_chunk_read);
                 if needed > budget {
-                    return Err(Error::backpressure(format!(
+                    return Err(remap_budget::refusal(format!(
                         "FTS legacy posting decode chunk {tok_start}..{tok_end} requires \
                          {needed} bytes (live={live_bytes}, chunk_bound={worst_case_chunk_read}), \
                          exceeding strict budget {budget} bytes"

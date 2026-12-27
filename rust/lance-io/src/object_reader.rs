@@ -1404,6 +1404,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_copy_streams_when_backend_does_not_support_conditions() {
+        use crate::storage::Storage;
+
+        let mut head = stream_response(0..4, Vec::new()).unwrap();
+        head.meta.size = 4;
+        head.meta.e_tag = Some("inode-id".to_owned());
+        head.meta.version = None;
+        head.extensions.insert(ConditionalGetSupport {
+            has_if_match: false,
+            has_version: false,
+        });
+        let mut body = stream_response(0..4, vec![Ok(Bytes::from_static(b"data"))]).unwrap();
+        body.meta.size = 4;
+        let backend = streaming_store(vec![Ok(head), Ok(body)]);
+        let source = test_storage(backend.clone(), "test-cloud", 4, true);
+        let target = Storage::memory();
+        let path = Path::from("data");
+        source
+            .copy_admitted_index_file(&path, &target, &path, Some(4))
+            .await
+            .unwrap();
+
+        let requests = backend.request_options.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].head);
+        assert_eq!(requests[1].range, Some(0..4));
+        assert!(requests[1].if_match.is_none());
+        assert!(requests[1].version.is_none());
+        drop(requests);
+        assert_eq!(target.read_one_all(&path).await.unwrap().as_ref(), b"data");
+    }
+
+    #[tokio::test]
     async fn admitted_copy_reader_checks_range_before_collecting_body() {
         let source = Arc::new(PartialBodyStore {
             metadata_size: 16,

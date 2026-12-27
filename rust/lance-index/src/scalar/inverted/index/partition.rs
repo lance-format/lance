@@ -6,6 +6,7 @@ use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::remap_budget;
 use crate::scalar::inverted::scorer::finite_doc_weight_upper_bound;
 use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
 use crate::scalar::lance_format::index_payload_budget;
@@ -1971,7 +1972,7 @@ impl InvertedPartition {
                 .saturating_add(self.inverted_list.deep_size_of())
                 .saturating_add(est_postings_vec);
             if pre_load_peak > budget {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::refusal(format!(
                     "FTS legacy partition {} pre-load decode estimate ({pre_load_peak} bytes) \
                      exceeds strict budget {budget} bytes",
                     self.id
@@ -2015,14 +2016,14 @@ impl InvertedPartition {
             .saturating_add(metadata_and_state_overhead);
         let strict_chunk_budget = if let Some(budget) = strict_budget_bytes {
             if initial_live_bytes > budget {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::refusal(format!(
                     "FTS legacy partition {} decode baseline ({initial_live_bytes} bytes) \
                      exceeds strict budget {budget} bytes",
                     self.id
                 )));
             }
             let Some(posting_file_bytes) = self.inverted_list.reader.file_size_bytes() else {
-                return Err(Error::backpressure(format!(
+                return Err(remap_budget::refusal(format!(
                     "FTS legacy partition {} posting file size unavailable under strict budget \
                      {budget} bytes",
                     self.id
@@ -2034,7 +2035,7 @@ impl InvertedPartition {
                     &posting_file_path(self.id),
                 ) {
                     Some(None) => {
-                        return Err(Error::backpressure(format!(
+                        return Err(remap_budget::refusal(format!(
                             "FTS legacy partition {} posting file uses unbounded compression \
                              under strict budget {budget} bytes",
                             self.id
@@ -2081,7 +2082,7 @@ impl InvertedPartition {
                             .saturating_add(remaining_chunk_bytes)
                             .saturating_add(estimated_decoded);
                         if next > budget {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "FTS legacy partition {} posting decode requires {next} bytes \
                                  (live={live_bytes}, chunk={remaining_chunk_bytes}, \
                                  decoded={estimated_decoded}), exceeding strict budget {budget} bytes",
@@ -2094,7 +2095,7 @@ impl InvertedPartition {
                     if let Some(budget) = strict_budget_bytes {
                         let next_live = live_bytes.saturating_add(actual_pb_bytes);
                         if next_live > budget {
-                            return Err(Error::backpressure(format!(
+                            return Err(remap_budget::refusal(format!(
                                 "FTS legacy partition {} accumulated decoded postings \
                                  ({next_live} bytes) exceed strict budget {budget} bytes",
                                 self.id

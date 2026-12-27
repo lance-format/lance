@@ -906,9 +906,20 @@ impl InvertedIndex {
             }
         });
 
-        let (tokenizer_config, tokens) = tokens_fut.await??;
-        let inverted_list = invert_list_fut.await??;
-        let docs = docs_fut.await??;
+        let ((tokenizer_config, tokens), inverted_list, docs) = if remap_budget::active() {
+            let (tokens, inverted_list, docs) = tokio::join!(tokens_fut, invert_list_fut, docs_fut);
+            (
+                tokens?.map_err(remap_budget::terminal)?,
+                inverted_list??,
+                docs??,
+            )
+        } else {
+            (
+                tokens_fut.await??,
+                invert_list_fut.await??,
+                docs_fut.await??,
+            )
+        };
 
         let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
@@ -995,9 +1006,20 @@ impl InvertedIndex {
             }
         });
 
-        let (tokenizer_config, tokens) = tokens_fut.await??;
-        let inverted_list = invert_list_fut.await??;
-        let docs = docs_fut.await??;
+        let ((tokenizer_config, tokens), inverted_list, docs) = if remap_budget::active() {
+            let (tokens, inverted_list, docs) = tokio::join!(tokens_fut, invert_list_fut, docs_fut);
+            (
+                tokens?.map_err(remap_budget::terminal)?,
+                inverted_list??,
+                docs??,
+            )
+        } else {
+            (
+                tokens_fut.await??,
+                invert_list_fut.await??,
+                docs_fut.await??,
+            )
+        };
 
         let tokenizer = tokenizer_config.build_for_unpartitioned_index()?;
 
@@ -1292,7 +1314,7 @@ impl InvertedIndex {
             }
             all_sizes_known = found == partitions.len();
             if total_known_token_bytes > budget_bytes {
-                return Err(remap_budget::refusal(format!(
+                return Err(remap_budget::terminal_refusal(format!(
                     "FTS index open dictionaries require at least {total_known_token_bytes} bytes \
                      across {} partitions, exceeding strict dictionary budget of \
                      {budget_bytes} bytes",
