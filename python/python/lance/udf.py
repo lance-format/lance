@@ -424,8 +424,14 @@ def normalize_transform(
 
     def sample_columns(read_columns, **row_ids) -> pa.RecordBatch:
         def sample(columns, **options):
-            return next(
-                iter(data_source.to_batches(columns=columns, limit=1, **options))
+            for batch in data_source.to_batches(columns=columns, limit=1, **options):
+                # Legacy files give an empty batch for a row group without live rows.
+                if batch.num_rows > 0:
+                    return batch
+            raise ValueError(
+                "Cannot infer the output schema of the transform, because there are "
+                "no rows to call it with. Set the schema with "
+                "lance.batch_udf(output_schema=...)."
             )
 
         # A transform gets the bytes of legacy blobs, but the descriptions of
@@ -498,13 +504,14 @@ def normalize_transform(
             if not isinstance(k, str):
                 raise TypeError(f"Column names must be a string. Got {type(k)}")
             if not isinstance(v, str):
-                raise TypeError(f"Column expressions must be a string. Got {type(k)}")
+                raise TypeError(f"Column expressions must be a string. Got {type(v)}")
 
         return udf_like
     # Is this a callable/function that is not a BatchUDF?  If so, wrap in a BatchUDF
     elif callable(udf_like):
+        batch = first_batch()
         try:
-            sample_batch = udf_like(first_batch())
+            sample_batch = udf_like(batch)
             if _check_for_pandas(sample_batch) and isinstance(
                 sample_batch, pd.DataFrame
             ):

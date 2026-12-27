@@ -1972,10 +1972,11 @@ pub struct ZoneMapIndexBuilderParams {
 }
 
 static DEFAULT_ROWS_PER_ZONE: LazyLock<u64> = LazyLock::new(|| {
-    std::env::var("LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE")
-        .unwrap_or_else(|_| (ROWS_PER_ZONE_DEFAULT).to_string())
-        .parse()
-        .expect("failed to parse LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE")
+    lance_core::utils::parse::parse_env_int_or(
+        "LANCE_ZONEMAP_DEFAULT_ROWS_PER_ZONE",
+        ROWS_PER_ZONE_DEFAULT,
+        0,
+    )
 });
 
 impl Default for ZoneMapIndexBuilderParams {

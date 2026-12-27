@@ -236,9 +236,7 @@ const DEFAULT_CLOUD_BLOCK_SIZE: usize = 64 * 1024; // 64KB block size
 pub const DIRECT_IO_MIN_IOP_SIZE: u64 = 64 * 1024 * 1024;
 
 pub static DEFAULT_MAX_IOP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-    std::env::var("LANCE_MAX_IOP_SIZE")
-        .map(|val| val.parse().unwrap())
-        .unwrap_or(16 * 1024 * 1024)
+    lance_core::utils::parse::parse_env_int_or("LANCE_MAX_IOP_SIZE", 16 * 1024 * 1024, 0)
 });
 
 pub const DEFAULT_DOWNLOAD_RETRY_COUNT: usize = 3;
@@ -683,16 +681,8 @@ impl StorageParams {
             }));
         }
         let environment = if let Ok(raw) = std::env::var("LANCE_IO_THREADS") {
-            let value = raw.trim().parse::<usize>().map_err(|error| {
-                LanceError::invalid_input(format!(
-                    "environment variable LANCE_IO_THREADS must be an integer, got {raw:?}: {error}"
-                ))
-            })?;
-            if value == 0 {
-                return Err(LanceError::invalid_input(
-                    "environment variable LANCE_IO_THREADS must be at least 1, got 0",
-                ));
-            }
+            let value = lance_core::utils::parse::parse_env_int("LANCE_IO_THREADS", &raw, 1)
+                .map_err(LanceError::invalid_input)?;
             Some(value)
         } else {
             None

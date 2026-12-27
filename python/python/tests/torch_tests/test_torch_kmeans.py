@@ -12,6 +12,7 @@ from lance.arrow import BFloat16Type, bfloat16_array
 
 torch = pytest.importorskip("torch")
 
+from lance.indices import IndicesBuilder  # noqa: E402
 from lance.torch import preferred_device  # noqa: E402
 from lance.torch.distance import dot_distance, l2_distance  # noqa: E402
 from lance.torch.kmeans import KMeans  # noqa: E402
@@ -194,7 +195,7 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
     )
 
 
-@pytest.mark.parametrize("column", ["my vector", "vector-1"])
+@pytest.mark.parametrize("column", ["my vector", "vector-1", "my`vector"])
 def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
     values = np.random.default_rng(0).standard_normal(600 * 8).astype(np.float32)
     vectors = pa.FixedSizeListArray.from_arrays(pa.array(values), 8)
@@ -209,6 +210,61 @@ def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
         ds, column, kmeans, dst_dataset_uri=tmp_path / "partitions"
     )
     assert lance.dataset(partitions).count_rows() == 600
+
+
+@pytest.mark.parametrize("nulls", ["struct", "vector", None])
+@pytest.mark.parametrize("name", ["vector", "my.vector"])
+def test_accelerated_index_of_nested_column(tmp_path, name, nulls):
+    dim, num_rows = 8, 1000
+    values = np.random.default_rng(0).standard_normal((num_rows, dim), dtype=np.float32)
+    has_vector = np.arange(num_rows) % 7 != 3 if nulls else np.ones(num_rows, bool)
+    vectors = pa.array(
+        [
+            None if nulls == "vector" and not has else value
+            for value, has in zip(values.tolist(), has_vector)
+        ],
+        pa.list_(pa.float32(), dim),
+    )
+    # Only the field that holds the nulls is nullable.
+    items = pa.StructArray.from_arrays(
+        [vectors],
+        fields=[pa.field(name, vectors.type, nullable=nulls == "vector")],
+        mask=pa.array(~has_vector) if nulls == "struct" else None,
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int64()),
+            pa.field("item", items.type, nullable=nulls == "struct"),
+        ]
+    )
+    table = pa.table([pa.array(range(num_rows)), items], schema=schema)
+    ds = lance.write_dataset(table, tmp_path / "source")
+    column = f"item.`{name}`" if "." in name else f"item.{name}"
+    expected = np.flatnonzero(has_vector).tolist()
+    accelerator = torch.device("cpu")
+
+    builder = IndicesBuilder(ds, column)
+    # 2 * 256 rows are a partial sample, which must leave out the null rows.
+    ivf = builder.train_ivf(2, accelerator=accelerator)
+    assert np.isfinite(np.stack(ivf.centroids.to_numpy(zero_copy_only=False))).all()
+    partitions = lance.dataset(
+        builder.assign_ivf_partitions(ivf, accelerator=accelerator)
+    ).to_table()
+    row_ids = ds.to_table(
+        columns=[], filter=f"item.`{name}` is not null", with_row_id=True
+    )
+    assert sorted(partitions["row_id"].to_pylist()) == row_ids["_rowid"].to_pylist()
+
+    ds = ds.create_index(
+        column, "IVF_PQ", num_partitions=2, num_sub_vectors=4, accelerator=accelerator
+    )
+    query = {"column": column, "q": values[0], "nprobes": 2}
+    hits = ds.to_table(nearest={**query, "k": num_rows}, columns=["id"])
+    assert sorted(hits["id"].to_pylist()) == expected
+    hits = ds.to_table(nearest={**query, "k": 5, "refine_factor": 200}, columns=["id"])
+    distances = ((values - values[0]) ** 2).sum(axis=1)
+    distances[~has_vector] = np.inf
+    assert hits["id"].to_pylist() == np.argsort(distances)[:5].tolist()
 
 
 def test_sampled_partitions_keep_source_row_ids(tmp_path):
@@ -267,6 +323,47 @@ def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
     )
     assigned = lance.dataset(codes_uri).to_table()["row_id"].to_pylist()
     assert sorted(assigned) == row_ids
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("num_rows", [300, 900])
+def test_accelerated_index_build_ignores_distributed_rank(
+    tmp_path, monkeypatch, rank, num_rows
+):
+    # Training for two partitions samples 512 rows, so 900 rows are sampled and
+    # 300 rows are read in full. All rows are in one fragment, which leaves
+    # nothing for rank 1 if the training reads are sharded.
+    dim = 4
+    values = np.random.default_rng(0).standard_normal((num_rows, dim), dtype=np.float32)
+    table = pa.table(
+        {
+            "id": np.arange(num_rows),
+            "vector": pa.FixedSizeListArray.from_arrays(pa.array(values.ravel()), dim),
+        }
+    )
+    ds = lance.write_dataset(table, tmp_path / "source")
+
+    # As in one process of a two-process torchrun job.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *_: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: rank)
+
+    ds = ds.create_index(
+        "vector",
+        "IVF_PQ",
+        num_partitions=2,
+        num_sub_vectors=2,
+        accelerator=torch.device("cpu"),
+    )
+
+    query = {"column": "vector", "q": values[0], "nprobes": 2}
+    hits = ds.to_table(nearest={**query, "k": num_rows}, columns=["id"])
+    assert sorted(hits["id"].to_pylist()) == list(range(num_rows))
+    hits = ds.to_table(
+        nearest={**query, "k": 10, "refine_factor": num_rows}, columns=["id"]
+    )
+    expected = np.argsort(((values - values[0]) ** 2).sum(axis=1))[:10]
+    assert hits["id"].to_pylist() == expected.tolist()
 
 
 @pytest.mark.parametrize("scope", ["filter", "limit", "fragments"])

@@ -169,13 +169,15 @@ pub(super) fn resolve_build_memory_policy_for_limit(
     };
 
     // Leave space for postings, the writer and simultaneous workers. An explicit
-    // partition size can exceed the memory available to this process.
+    // partition size can exceed the memory available to this process. Any finite
+    // cgroup limit also bounds covering gathers so variable-width columns cannot
+    // materialize an 8,192-row batch inside a strict cgroup.
     let covering_read_bytes = (params.memory_limit_mb.is_some()
         || env_partition_size_mib.is_some()
-        || constrained.is_some())
+        || cgroup_limit.is_some())
     .then(|| {
         (worker_memory_limit_bytes / 4)
-            .min(constrained.map_or(u64::MAX, |limit| limit / num_workers / 8))
+            .min(cgroup_limit.map_or(u64::MAX, |limit| limit / num_workers / 8))
             .min(write_options.posting_batch_bytes as u64)
             .max(1)
     });
@@ -458,6 +460,12 @@ mod tests {
         assert_eq!(env_override.worker_memory_limit_bytes, 128 << 20);
         assert_eq!(env_override.single_doc_memory_limit_bytes, Some(128 << 20));
         assert_eq!(env_override.write_options.write_queue_size, 3);
+
+        // Any finite cgroup (>= 2 GiB) still bounds covering reads so variable-width
+        // covering columns cannot materialize 8,192 rows unboundedly.
+        let cgroup_2gib =
+            resolve_build_memory_policy_for_limit(&default, 16, None, 2048, None, 4, Some(2 << 30));
+        assert_eq!(cgroup_2gib.covering_read_bytes, Some(8 << 20));
     }
 
     #[test]

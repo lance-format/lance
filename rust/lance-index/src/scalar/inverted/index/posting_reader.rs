@@ -328,6 +328,33 @@ impl DeepSizeOf for PostingListReader {
 }
 
 impl PostingListReader {
+    pub(in crate::scalar::inverted) fn file_size_bytes(&self) -> Option<u64> {
+        self.reader.file_size_bytes()
+    }
+
+    /// Peak transient bytes allocated for `modern_doc_id_validations` while
+    /// constructing a modern `PostingListReader` with `num_rows` tokens.
+    pub(crate) fn validation_roster_peak_bytes(num_rows: usize) -> usize {
+        num_rows
+            .saturating_mul(2 * std::mem::size_of::<AtomicBool>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+    }
+
+    /// Peak transient and resident bytes allocated for
+    /// `modern_doc_id_validations` when constructing a `PostingListReader` for
+    /// `reader`.
+    pub(crate) fn validation_roster_budget_bytes(reader: &dyn IndexReader) -> (usize, usize) {
+        if reader.schema().field(POSTING_COL).is_none() {
+            return (0, 0);
+        }
+        let resident = reader
+            .num_rows()
+            .saturating_mul(std::mem::size_of::<AtomicBool>())
+            .saturating_add(2 * std::mem::size_of::<usize>());
+        let peak = Self::validation_roster_peak_bytes(reader.num_rows());
+        (peak, resident)
+    }
+
     pub(crate) async fn try_new(
         reader: Arc<dyn IndexReader>,
         index_cache: &LanceCache,
