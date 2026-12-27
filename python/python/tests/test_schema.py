@@ -79,6 +79,32 @@ def test_lance_schema(tmp_path: Path):
     assert s_fields[0].id() == 2
 
 
+def test_lance_schema_arrow_capsule():
+    child = pa.field("ts", pa.int64(), nullable=False, metadata={b"unit": b"ms"})
+    field = pa.field("event", pa.struct([child]), metadata={b"kind": b"log"})
+    expected = pa.schema([field], metadata={b"source": b"events"})
+    schema = LanceSchema.from_pyarrow(expected)
+
+    # A consumer can request a second export while the first is still live.
+    capsule = schema.__arrow_c_schema__()
+    assert pa.schema(schema).equals(expected, check_metadata=True)
+    del schema
+    imported = pa.Schema._import_from_c_capsule(capsule)
+    assert imported.equals(expected, check_metadata=True)
+
+
+def test_lance_field_arrow_capsule():
+    expected = pa.field("id", pa.int32(), nullable=False, metadata={b"key": b"1"})
+    field = LanceSchema.from_pyarrow(pa.schema([expected])).fields()[0]
+    # PyArrow 14 and 15 can import a field capsule but lack the pa.field shortcut.
+    capsule = field.__arrow_c_schema__()
+    if pa.__version__ and int(pa.__version__.split(".", 1)[0]) >= 16:
+        assert pa.field(field).equals(expected, check_metadata=True)
+    del field
+    imported = pa.Field._import_from_c_capsule(capsule)
+    assert imported.equals(expected, check_metadata=True)
+
+
 def test_lance_schema_from_protos_rejects_missing_parent():
     # name (field 2): child; id (field 3): 7; parent_id (field 4): 42;
     # logical_type (field 5): int32.
