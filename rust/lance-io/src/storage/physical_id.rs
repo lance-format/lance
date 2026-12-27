@@ -268,6 +268,43 @@ pub fn aws_physical_store_id(
 }
 
 #[cfg(feature = "gcp")]
+const DEFAULT_GCS_BASE_URL: &str = "https://storage.googleapis.com";
+
+/// Mirror `object_store::gcp::GoogleCloudStorageBuilder::build` (`0.14.3`):
+/// only explicit `ServiceAccountKey` JSON (already snapshotted from any
+/// `ServiceAccount` file before building the backend) can supply a
+/// `gcs_base_url` override; ADC (`ApplicationCredentials` /
+/// `GOOGLE_APPLICATION_CREDENTIALS`) never overrides the GCS object endpoint.
+/// Returns `None` (fail closed) if both path and key are configured, if an
+/// un-snapshotted `ServiceAccount` path is passed directly, or if the
+/// service-account JSON is not a JSON object with an optional string
+/// `gcs_base_url`.
+#[cfg(feature = "gcp")]
+fn gcs_service_account_base_url(
+    gcs_options: &HashMap<GoogleConfigKey, String>,
+) -> Option<Option<String>> {
+    match (
+        gcs_options.get(&GoogleConfigKey::ServiceAccount),
+        gcs_options.get(&GoogleConfigKey::ServiceAccountKey),
+    ) {
+        (Some(_), _) => None,
+        (None, Some(key)) => {
+            let serde_json::Value::Object(map) =
+                serde_json::from_str::<serde_json::Value>(key).ok()?
+            else {
+                return None;
+            };
+            match map.get("gcs_base_url") {
+                None | Some(serde_json::Value::Null) => Some(None),
+                Some(serde_json::Value::String(url)) => Some(Some(url.clone())),
+                Some(_) => None,
+            }
+        }
+        (None, None) => Some(None),
+    }
+}
+
+#[cfg(feature = "gcp")]
 pub fn gcs_physical_store_id(
     bucket: &str,
     gcs_options: &HashMap<GoogleConfigKey, String>,
@@ -291,28 +328,24 @@ pub fn gcs_physical_store_id(
     }) {
         return None;
     }
+    if gcs_options.contains_key(&GoogleConfigKey::ServiceAccount)
+        && gcs_options.contains_key(&GoogleConfigKey::ServiceAccountKey)
+    {
+        return None;
+    }
 
     let canonical_endpoint = match gcs_options.get(&GoogleConfigKey::BaseUrl) {
-        Some(raw) if !raw.trim().is_empty() => Some(canonicalize_endpoint_url(raw)?),
-        _ => {
-            if std::env::var_os("STORAGE_EMULATOR_HOST").is_some_and(|v| !v.is_empty()) {
-                return None;
-            }
-            if gcs_options.contains_key(&GoogleConfigKey::ServiceAccount)
-                || gcs_options.contains_key(&GoogleConfigKey::ServiceAccountKey)
-                || gcs_options.contains_key(&GoogleConfigKey::ApplicationCredentials)
-                || std::env::var_os("GOOGLE_APPLICATION_CREDENTIALS").is_some_and(|v| !v.is_empty())
-            {
-                return None;
-            }
-            None
-        }
+        Some(raw) => canonicalize_endpoint_url(raw)?,
+        None => match gcs_service_account_base_url(gcs_options)? {
+            Some(raw) => canonicalize_endpoint_url(&raw)?,
+            None => canonicalize_endpoint_url(DEFAULT_GCS_BASE_URL)?,
+        },
     };
 
     Some(PhysicalStoreId::from_canonical_target(|h| {
         h.update_str(1, "gcp");
         h.update_str(2, bucket);
-        h.update_opt_str(3, canonical_endpoint.as_deref());
+        h.update_str(3, &canonical_endpoint);
     }))
 }
 
@@ -1164,7 +1197,28 @@ mod tests {
 
     #[cfg(feature = "gcp")]
     #[test]
-    fn test_gcs_physical_store_id_base_url_and_service_account_guard() {
+    fn test_gcs_physical_store_id_base_url_and_service_account_resolution() {
+        let id_default = gcs_physical_store_id("bucket", &HashMap::new(), &HashMap::new());
+        let id_explicit_default = gcs_physical_store_id(
+            "bucket",
+            &HashMap::from([(
+                GoogleConfigKey::BaseUrl,
+                "HTTPS://STORAGE.GOOGLEAPIS.COM:443".to_string(),
+            )]),
+            &HashMap::new(),
+        );
+        let id_default_trailing_slash = gcs_physical_store_id(
+            "bucket",
+            &HashMap::from([(
+                GoogleConfigKey::BaseUrl,
+                "https://storage.googleapis.com/".to_string(),
+            )]),
+            &HashMap::new(),
+        );
+        assert!(id_default.is_some());
+        assert_eq!(id_default, id_explicit_default);
+        assert_ne!(id_default, id_default_trailing_slash);
+
         let opts_a = HashMap::from([(
             GoogleConfigKey::BaseUrl,
             "https://gcs-a.example.com".to_string(),
@@ -1178,23 +1232,423 @@ mod tests {
         assert!(id_a.is_some());
         assert!(id_b.is_some());
         assert_ne!(id_a, id_b);
+        assert_ne!(id_a, id_default);
 
-        // Unset BaseUrl + service account JSON -> None (gcs_base_url risk)
-        let sa_opts = HashMap::from([(GoogleConfigKey::ServiceAccountKey, "{}".to_string())]);
-        assert!(gcs_physical_store_id("bucket", &sa_opts, &HashMap::new()).is_none());
+        // Ordinary service-account JSON (no gcs_base_url / null) resolves to default GCS endpoint
+        let sa_default_1 = HashMap::from([(
+            GoogleConfigKey::ServiceAccountKey,
+            r#"{"client_email":"sa1@example.iam.gserviceaccount.com","private_key":"k1","private_key_id":"1"}"#
+                .to_string(),
+        )]);
+        let sa_default_2 = HashMap::from([(
+            GoogleConfigKey::ServiceAccountKey,
+            r#"{"client_email":"sa2@example.iam.gserviceaccount.com","private_key":"k2","private_key_id":"2","gcs_base_url":null}"#
+                .to_string(),
+        )]);
+        assert_eq!(
+            gcs_physical_store_id("bucket", &sa_default_1, &HashMap::new()),
+            id_default
+        );
+        assert_eq!(
+            gcs_physical_store_id("bucket", &sa_default_2, &HashMap::new()),
+            id_default
+        );
 
-        // Explicit BaseUrl overrides service account JSON ambiguity
+        // Service-account JSON with gcs_base_url matches explicit BaseUrl
+        let sa_custom_a = HashMap::from([(
+            GoogleConfigKey::ServiceAccountKey,
+            r#"{"client_email":"sa1@example.iam.gserviceaccount.com","private_key":"k1","private_key_id":"1","gcs_base_url":"https://gcs-a.example.com"}"#
+                .to_string(),
+        )]);
+        assert_eq!(
+            gcs_physical_store_id("bucket", &sa_custom_a, &HashMap::new()),
+            id_a
+        );
+
+        // Un-snapshotted ServiceAccount file path fails closed in gcs_physical_store_id
+        // directly (GcsStoreProvider snapshots it once into ServiceAccountKey before
+        // building both the backend and PhysicalStoreId to prevent TOCTOU).
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sa_default_path = temp_dir.path().join("sa-default.json");
+        std::fs::write(
+            &sa_default_path,
+            r#"{"client_email":"sa@example.iam.gserviceaccount.com","private_key":"k","private_key_id":"1"}"#,
+        )
+        .unwrap();
+        assert!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([(
+                    GoogleConfigKey::ServiceAccount,
+                    sa_default_path.to_string_lossy().into_owned(),
+                )]),
+                &HashMap::new(),
+            )
+            .is_none()
+        );
+
+        // Explicit BaseUrl overrides service-account JSON gcs_base_url
         let sa_with_base = HashMap::from([
             (
                 GoogleConfigKey::BaseUrl,
                 "https://gcs-a.example.com".to_string(),
             ),
-            (GoogleConfigKey::ServiceAccountKey, "{}".to_string()),
+            (
+                GoogleConfigKey::ServiceAccountKey,
+                r#"{"gcs_base_url":"https://gcs-b.example.com"}"#.to_string(),
+            ),
         ]);
         assert_eq!(
             gcs_physical_store_id("bucket", &sa_with_base, &HashMap::new()),
             id_a
         );
+
+        // ADC path never overrides the GCS object endpoint in object_store 0.14.3
+        let adc_path = temp_dir.path().join("adc.json");
+        std::fs::write(
+            &adc_path,
+            r#"{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([(
+                    GoogleConfigKey::ApplicationCredentials,
+                    adc_path.to_string_lossy().into_owned(),
+                )]),
+                &HashMap::new(),
+            ),
+            id_default
+        );
+
+        // Fail-closed cases: malformed JSON, non-object JSON (including arrays `[]`),
+        // invalid/empty gcs_base_url, conflicting path+key, empty BaseUrl, conflicting Bucket.
+        for bad_sa_key in [
+            "not-json",
+            "[]",
+            "null",
+            "123",
+            r#""string""#,
+            r#"{"gcs_base_url":123}"#,
+            r#"{"gcs_base_url":true}"#,
+            r#"{"gcs_base_url":""}"#,
+            r#"{"gcs_base_url":"https://user:pass@gcs.example.com"}"#,
+        ] {
+            let opts =
+                HashMap::from([(GoogleConfigKey::ServiceAccountKey, bad_sa_key.to_string())]);
+            assert!(
+                gcs_physical_store_id("bucket", &opts, &HashMap::new()).is_none(),
+                "expected None for bad service account key: {bad_sa_key}"
+            );
+        }
+        assert!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([(
+                    GoogleConfigKey::ServiceAccount,
+                    temp_dir
+                        .path()
+                        .join("missing.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                )]),
+                &HashMap::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([
+                    (
+                        GoogleConfigKey::ServiceAccount,
+                        sa_default_path.to_string_lossy().into_owned(),
+                    ),
+                    (GoogleConfigKey::ServiceAccountKey, "{}".to_string()),
+                ]),
+                &HashMap::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([
+                    (
+                        GoogleConfigKey::BaseUrl,
+                        "https://gcs-a.example.com".to_string(),
+                    ),
+                    (
+                        GoogleConfigKey::ServiceAccount,
+                        sa_default_path.to_string_lossy().into_owned(),
+                    ),
+                    (GoogleConfigKey::ServiceAccountKey, "{}".to_string()),
+                ]),
+                &HashMap::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([(GoogleConfigKey::BaseUrl, String::new())]),
+                &HashMap::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            gcs_physical_store_id(
+                "bucket",
+                &HashMap::from([(GoogleConfigKey::Bucket, "other-bucket".to_string())]),
+                &HashMap::new(),
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(feature = "gcp")]
+    #[test]
+    fn test_gcs_provider_physical_store_id_credentials_and_overrides() {
+        // Other tests concurrently read the process environment, so run the
+        // provider assertions in an isolated child process with GCS env vars
+        // removed instead of mutating process-wide environment state.
+        const CHILD_ENV: &str = "LANCE_TEST_GCS_PHYSICAL_STORE_ID_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1");
+            for (k, _) in std::env::vars_os() {
+                if k.to_str().is_some_and(|s| {
+                    let lower = s.to_ascii_lowercase();
+                    lower == "google_storage_token"
+                        || lower.parse::<GoogleConfigKey>().is_ok()
+                        || lower.starts_with("headers.")
+                }) {
+                    cmd.env_remove(k);
+                }
+            }
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let make_gcs = |uri: &str, opts: HashMap<String, String>| {
+            let uri = uri.to_string();
+            async move {
+                let reg = Arc::new(StorageRegistry::default());
+                let params = StorageParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(opts),
+                    )),
+                    ..Default::default()
+                };
+                Storage::from_uri_and_params(reg, &uri, &params)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+
+        let tok1 = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([("google_storage_token".to_string(), "tok1".to_string())]),
+        )
+        .await;
+        let tok2 = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([("google_storage_token".to_string(), "tok2".to_string())]),
+        )
+        .await;
+        assert!(tok1.physical_store_id().is_some());
+        assert_eq!(tok1.physical_store_id(), tok2.physical_store_id());
+
+        // Ordinary service-account key JSON (no gcs_base_url) + rotated key
+        let sa_key_1 = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([(
+                "google_service_account_key".to_string(),
+                r#"{"private_key":"pk1","private_key_id":"kid1","client_email":"sa1@example.iam.gserviceaccount.com","disable_oauth":true}"#
+                    .to_string(),
+            )]),
+        )
+        .await;
+        let sa_key_2 = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([(
+                "google_service_account_key".to_string(),
+                r#"{"private_key":"pk2","private_key_id":"kid2","client_email":"sa2@example.iam.gserviceaccount.com","disable_oauth":true}"#
+                    .to_string(),
+            )]),
+        )
+        .await;
+        assert_eq!(sa_key_1.physical_store_id(), tok1.physical_store_id());
+        assert_eq!(sa_key_2.physical_store_id(), tok1.physical_store_id());
+
+        // Service-account file path (default and custom gcs_base_url)
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sa_default_path = temp_dir.path().join("sa-default.json");
+        std::fs::write(
+            &sa_default_path,
+            r#"{"private_key":"pk","private_key_id":"kid","client_email":"sa@example.iam.gserviceaccount.com","disable_oauth":true}"#,
+        )
+        .unwrap();
+        let sa_custom_path = temp_dir.path().join("sa-custom.json");
+        std::fs::write(
+            &sa_custom_path,
+            r#"{"private_key":"pk","private_key_id":"kid","client_email":"sa@example.iam.gserviceaccount.com","disable_oauth":true,"gcs_base_url":"https://gcs-a.example.com"}"#,
+        )
+        .unwrap();
+
+        let sa_file_default = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([(
+                "google_service_account".to_string(),
+                sa_default_path.to_string_lossy().into_owned(),
+            )]),
+        )
+        .await;
+        assert_eq!(
+            sa_file_default.physical_store_id(),
+            tok1.physical_store_id()
+        );
+
+        let sa_file_custom = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([(
+                "google_service_account".to_string(),
+                sa_custom_path.to_string_lossy().into_owned(),
+            )]),
+        )
+        .await;
+        let explicit_custom = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([
+                (
+                    "google_base_url".to_string(),
+                    "https://gcs-a.example.com".to_string(),
+                ),
+                ("google_storage_token".to_string(), "tok1".to_string()),
+            ]),
+        )
+        .await;
+        let overridden_custom = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([
+                (
+                    "google_base_url".to_string(),
+                    "https://gcs-a.example.com".to_string(),
+                ),
+                (
+                    "google_service_account_key".to_string(),
+                    r#"{"private_key":"pk","private_key_id":"kid","client_email":"sa@example.iam.gserviceaccount.com","disable_oauth":true,"gcs_base_url":"https://gcs-b.example.com"}"#
+                        .to_string(),
+                ),
+            ]),
+        )
+        .await;
+        assert!(sa_file_custom.physical_store_id().is_some());
+        assert_ne!(sa_file_custom.physical_store_id(), tok1.physical_store_id());
+        assert_eq!(
+            sa_file_custom.physical_store_id(),
+            explicit_custom.physical_store_id()
+        );
+        assert_eq!(
+            overridden_custom.physical_store_id(),
+            explicit_custom.physical_store_id()
+        );
+
+        // ADC authorized_user and external_account workload-identity files
+        let adc_user_path = temp_dir.path().join("adc-user.json");
+        std::fs::write(
+            &adc_user_path,
+            r#"{"type":"authorized_user","client_id":"cid","client_secret":"csec","refresh_token":"rtok"}"#,
+        )
+        .unwrap();
+        let adc_user = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([(
+                "google_application_credentials".to_string(),
+                adc_user_path.to_string_lossy().into_owned(),
+            )]),
+        )
+        .await;
+        assert_eq!(adc_user.physical_store_id(), tok1.physical_store_id());
+
+        let oidc_token_path = temp_dir.path().join("oidc-token");
+        std::fs::write(&oidc_token_path, "oidc-jwt").unwrap();
+        let adc_ext_path = temp_dir.path().join("adc-external.json");
+        std::fs::write(
+            &adc_ext_path,
+            serde_json::to_vec(&serde_json::json!({
+                "type": "external_account",
+                "audience": "test-audience",
+                "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+                "token_url": "https://sts.googleapis.com/v1/token",
+                "credential_source": {
+                    "file": oidc_token_path.to_string_lossy(),
+                    "format": { "type": "text" }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let adc_ext = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([(
+                "google_application_credentials".to_string(),
+                adc_ext_path.to_string_lossy().into_owned(),
+            )]),
+        )
+        .await;
+        assert_eq!(adc_ext.physical_store_id(), tok1.physical_store_id());
+
+        // Distinct bucket -> distinct PhysicalStoreId
+        let other_bucket = make_gcs(
+            "gs://other-bucket/idx",
+            HashMap::from([("google_storage_token".to_string(), "tok1".to_string())]),
+        )
+        .await;
+        assert_ne!(tok1.physical_store_id(), other_bucket.physical_store_id());
+
+        // Headers and use_opendal -> None
+        let with_headers = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([
+                ("google_storage_token".to_string(), "tok1".to_string()),
+                ("headers.x-tenant".to_string(), "a".to_string()),
+            ]),
+        )
+        .await;
+        assert!(with_headers.physical_store_id().is_none());
+
+        let with_opendal = make_gcs(
+            "gs://shared-bucket/idx",
+            HashMap::from([
+                ("use_opendal".to_string(), "true".to_string()),
+                ("token".to_string(), "tok1".to_string()),
+                ("disable_config_load".to_string(), "true".to_string()),
+                ("disable_vm_metadata".to_string(), "true".to_string()),
+            ]),
+        )
+        .await;
+        assert!(with_opendal.physical_store_id().is_none());
+            });
     }
 
     #[cfg(any(feature = "oss", feature = "tencent", feature = "tos"))]
