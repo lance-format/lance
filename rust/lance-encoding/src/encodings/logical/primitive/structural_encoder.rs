@@ -3747,6 +3747,73 @@ impl PrimitiveStructuralEncoder {
     }
 
     // Creates encode tasks, consuming all buffered data
+    /// Conservative retained heap bytes held inside a planned `PrimitivePageData`
+    /// while its lazy `EncodeTask` future awaits polling by the caller.
+    fn planned_page_retained_bytes(page: &PrimitivePageData) -> u64 {
+        let arrays_bytes = page
+            .arrays
+            .iter()
+            .map(|a| a.get_array_memory_size() as u64)
+            .fold(0u64, u64::saturating_add)
+            .saturating_add((page.arrays.capacity() * size_of::<ArrayRef>()) as u64);
+        let pre_encoded_bytes = match &page.pre_encoded {
+            Some(PreEncodedPage::Dictionary(pre)) => pre.retained_bytes.max(
+                pre.indices
+                    .data_size()
+                    .saturating_add(pre.dictionary.data_size()),
+            ),
+            Some(PreEncodedPage::AllNull { .. }) | None => 0,
+        };
+        let structural_bytes = match &page.structure {
+            PrimitivePageStructure::Dense { repdef, .. } => {
+                let rep_bytes = repdef
+                    .repetition_levels
+                    .as_ref()
+                    .map_or(0, |l| (l.len() * size_of::<u16>()) as u64);
+                let def_bytes = repdef
+                    .definition_levels
+                    .as_ref()
+                    .map_or(0, |l| (l.len() * size_of::<u16>()) as u64);
+                let meaning_bytes =
+                    (repdef.def_meaning.capacity() * size_of::<DefinitionInterpretation>()) as u64;
+                rep_bytes
+                    .saturating_add(def_bytes)
+                    .saturating_add(meaning_bytes)
+            }
+            PrimitivePageStructure::Sparse { plan, constant } => {
+                let const_bytes = constant.as_ref().map_or(0, |c| c.capacity() as u64);
+                let layers_vec_bytes = (plan.layers.capacity()
+                    * size_of::<sparse::SparseStructuralLayerPlan>())
+                    as u64;
+                let layers_deep_bytes: u64 = plan
+                    .layers
+                    .iter()
+                    .map(|layer| match layer {
+                        sparse::SparseStructuralLayerPlan::Validity { validity, .. } => {
+                            validity.deep_size() as u64
+                        }
+                        sparse::SparseStructuralLayerPlan::List {
+                            non_empty_positions,
+                            counts,
+                            validity,
+                            ..
+                        } => {
+                            (non_empty_positions.deep_size()
+                                + counts.deep_size()
+                                + validity.deep_size()) as u64
+                        }
+                    })
+                    .fold(0u64, u64::saturating_add);
+                const_bytes
+                    .saturating_add(layers_vec_bytes)
+                    .saturating_add(layers_deep_bytes)
+            }
+        };
+        arrays_bytes
+            .saturating_add(pre_encoded_bytes)
+            .saturating_add(structural_bytes)
+    }
+
     fn do_flush(
         &mut self,
         arrays: Vec<ArrayRef>,
@@ -3754,6 +3821,18 @@ impl PrimitiveStructuralEncoder {
         row_number: u64,
         num_rows: u64,
     ) -> Result<Vec<EncodeTask>> {
+        Ok(self
+            .do_flush_with_retained_bytes(arrays, repdefs, row_number, num_rows)?
+            .0)
+    }
+
+    fn do_flush_with_retained_bytes(
+        &mut self,
+        arrays: Vec<ArrayRef>,
+        repdefs: Vec<RepDefBuilder>,
+        row_number: u64,
+        num_rows: u64,
+    ) -> Result<(Vec<EncodeTask>, u64)> {
         let arrays = Self::rebuild_empty_dictionary_chunks(arrays)?;
         DataBlock::validate_arrays(&arrays, &self.field.name)?;
         let num_values = arrays.iter().map(|arr| arr.len() as u64).sum();
@@ -3790,6 +3869,7 @@ impl PrimitiveStructuralEncoder {
         })?;
 
         let mut tasks = Vec::with_capacity(pages.len());
+        let mut retained_bytes = 0u64;
         let ctx = PrimitiveEncodeContext {
             column_idx: self.column_index,
             field: self.field.clone(),
@@ -3799,17 +3879,26 @@ impl PrimitiveStructuralEncoder {
             buffer_alignment: self.buffer_alignment,
         };
         for page in pages {
+            retained_bytes =
+                retained_bytes.saturating_add(Self::planned_page_retained_bytes(&page));
             let ctx = ctx.clone();
             let page_encodings = self.page_encodings.clone();
             tasks.push(Self::encode_page_async(page_encodings, ctx, page));
         }
-        Ok(tasks)
+        Ok((tasks, retained_bytes))
     }
 
     fn do_flush_streaming_dict(
         &mut self,
         acc: StreamingDictAccumulator,
     ) -> Result<Vec<EncodeTask>> {
+        Ok(self.do_flush_streaming_dict_with_retained_bytes(acc)?.0)
+    }
+
+    fn do_flush_streaming_dict_with_retained_bytes(
+        &mut self,
+        acc: StreamingDictAccumulator,
+    ) -> Result<(Vec<EncodeTask>, u64)> {
         let (pre_encoded, repdefs, row_number, num_rows) = acc.finish()?;
         let num_values = match &pre_encoded {
             PreEncodedPage::AllNull { num_values } => *num_values,
@@ -3847,6 +3936,7 @@ impl PrimitiveStructuralEncoder {
                 .into(),
             )
         })?;
+        let retained_bytes = Self::planned_page_retained_bytes(&page);
         let ctx = PrimitiveEncodeContext {
             column_idx: self.column_index,
             field: self.field.clone(),
@@ -3856,7 +3946,10 @@ impl PrimitiveStructuralEncoder {
             buffer_alignment: self.buffer_alignment,
         };
         let page_encodings = self.page_encodings.clone();
-        Ok(vec![Self::encode_page_async(page_encodings, ctx, page)])
+        Ok((
+            vec![Self::encode_page_async(page_encodings, ctx, page)],
+            retained_bytes,
+        ))
     }
 
     fn extract_validity_buf(
@@ -4264,6 +4357,10 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
     ) -> Result<Vec<EncodeTask>> {
         let array = Self::extract_validity(array, &mut repdef, self.keep_original_array)?;
         let mut tasks = Vec::new();
+        // Track exact planned bytes retained by any unpolled `EncodeTask`s emitted
+        // earlier in this `maybe_encode` call (dictionary rollover, layout-change
+        // flush, or split-retry flush) so reactivation never exceeds `cache_bytes`.
+        let mut same_call_flushed_bytes = 0u64;
 
         // If streaming dictionary accumulation is active, attempt atomic append first.
         if let Some(mut acc) = self.streaming_dict.take() {
@@ -4278,8 +4375,11 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
             }
             // Rejected (e.g. cardinality shift or budget reached): flush the
             // committed dictionary page cleanly, then process `array` on the
-            // now-empty encoder below.
-            tasks.extend(self.do_flush_streaming_dict(acc)?);
+            // now-empty encoder below while charging the retained task bytes.
+            let (flushed_tasks, flushed_bytes) =
+                self.do_flush_streaming_dict_with_retained_bytes(acc)?;
+            same_call_flushed_bytes = same_call_flushed_bytes.saturating_add(flushed_bytes);
+            tasks.extend(flushed_tasks);
         }
 
         // Keep buffered pages layout-homogeneous (e.g. never mix `Utf8` and
@@ -4296,12 +4396,14 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
             let flushed_repdefs = std::mem::take(&mut self.accumulated_repdefs);
             self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
             self.streaming_dict_half_cache_probed = false;
-            tasks.extend(self.do_flush(
+            let (flushed_tasks, flushed_bytes) = self.do_flush_with_retained_bytes(
                 arrays,
                 flushed_repdefs,
                 flushed_row_number,
                 flushed_num_rows,
-            )?);
+            )?;
+            same_call_flushed_bytes = same_call_flushed_bytes.saturating_add(flushed_bytes);
+            tasks.extend(flushed_tasks);
         }
 
         let logical_leaf_bytes = match array.data_type() {
@@ -4360,7 +4462,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 self.accumulation_queue.buffered_arrays_capacity(),
                 &self.accumulated_repdefs,
                 self.accumulated_repdefs.capacity(),
-                0,
+                same_call_flushed_bytes,
                 &array,
                 &repdef,
                 start_row_number,
@@ -4394,33 +4496,18 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 self.accumulation_queue.flush()
             {
                 let flushed_repdefs = std::mem::take(&mut self.accumulated_repdefs);
-                // `do_flush` returns lazy `EncodeTask` futures that retain `arrays`
-                // and `flushed_repdefs` until the caller polls them; charge their
-                // live bytes so standalone activation cannot exceed `cache_bytes`.
-                let flushed_live_bytes = arrays
-                    .iter()
-                    .map(|a| a.get_array_memory_size() as u64)
-                    .fold(0u64, u64::saturating_add)
-                    .saturating_add((arrays.capacity() * std::mem::size_of::<ArrayRef>()) as u64)
-                    .saturating_add(
-                        (flushed_repdefs.capacity() * std::mem::size_of::<RepDefBuilder>()) as u64,
-                    )
-                    .saturating_add(
-                        flushed_repdefs
-                            .iter()
-                            .map(RepDefBuilder::retained_heap_bytes)
-                            .fold(0u64, u64::saturating_add),
-                    );
                 self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
                 self.streaming_dict_half_cache_probed = false;
                 combined_summary = chunk_summary;
                 coalesce_extra_bytes = standalone_extra_bytes;
-                tasks.extend(self.do_flush(
+                let (flushed_tasks, flushed_bytes) = self.do_flush_with_retained_bytes(
                     arrays,
                     flushed_repdefs,
                     flushed_row_number,
                     flushed_num_rows,
-                )?);
+                )?;
+                same_call_flushed_bytes = same_call_flushed_bytes.saturating_add(flushed_bytes);
+                tasks.extend(flushed_tasks);
 
                 let standalone_would_flush = self.accumulation_queue.would_flush(
                     &array,
@@ -4440,7 +4527,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                             0,
                             &[],
                             0,
-                            flushed_live_bytes,
+                            same_call_flushed_bytes,
                             &array,
                             &repdef,
                             row_number,

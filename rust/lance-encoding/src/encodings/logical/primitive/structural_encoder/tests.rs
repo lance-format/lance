@@ -4481,6 +4481,7 @@ fn test_should_encode_inline_counts_pre_encoded_dictionary() {
             num_values: 16,
             valid_count: 16,
             max_value_len: 32 * 1024,
+            retained_bytes: 32 * 1024 + 16 + 16 * 4,
             is_constant: false,
         }))),
         structure: PrimitivePageStructure::Dense {
@@ -4703,9 +4704,9 @@ async fn test_streaming_dict_activates_at_half_cache_and_after_high_card_flush()
         };
         let mut enc = PrimitiveStructuralEncoder::try_new(
             &options,
-            Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy.clone())]),
             0,
-            field,
+            field.clone(),
             Arc::new(HashMap::new()),
         )
         .unwrap();
@@ -4737,6 +4738,139 @@ async fn test_streaming_dict_activates_at_half_cache_and_after_high_card_flush()
         assert!(
             enc.streaming_dict.is_none(),
             "split retry must not activate streaming dict when unpolled flush + dict > 2 MiB"
+        );
+        for task in tasks {
+            let _ = task.await.unwrap();
+        }
+        for task in enc.flush(&mut ext).unwrap() {
+            let _ = task.await.unwrap();
+        }
+    }
+
+    // Case E: Dictionary rollover memory bound.
+    // Under a 2 MiB cache, two 10-row batches with disjoint sets of 5 repeated
+    // 256 KiB values (1.25 MiB dict each) would hold 2.5 MiB simultaneously if
+    // batch 1 immediately reactivated while batch 0's flushed dictionary task is
+    // still unpolled. Rollover must charge batch 0's retained dictionary bytes
+    // and decline same-call reactivation.
+    {
+        let options = EncodingOptions {
+            cache_bytes_per_column: 2 << 20,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut enc = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy.clone())]),
+            0,
+            field,
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let set_a: Vec<Vec<u8>> = (0..5)
+            .map(|i| pseudo_random_bytes(900 + i as u64, 256 * 1024))
+            .collect();
+        let set_b: Vec<Vec<u8>> = (0..5)
+            .map(|i| pseudo_random_bytes(950 + i as u64, 256 * 1024))
+            .collect();
+        let batch_a: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+            (0..10).map(|i| set_a[i % 5].as_slice()),
+        ));
+        let batch_b: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+            (0..10).map(|i| set_b[i % 5].as_slice()),
+        ));
+        assert!(
+            enc.maybe_encode(batch_a, &mut ext, RepDefBuilder::default(), 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            enc.streaming_dict.is_some(),
+            "batch A (1.25 MiB dict) should activate streaming dict under 2 MiB cache"
+        );
+        let tasks = enc
+            .maybe_encode(batch_b, &mut ext, RepDefBuilder::default(), 10, 10)
+            .unwrap();
+        assert_eq!(
+            tasks.len(),
+            2,
+            "batch A dict flushes and batch B (2.5 MiB raw > 2 MiB) flushes raw without coexisting 2.5 MiB dicts"
+        );
+        assert!(
+            enc.streaming_dict.is_none(),
+            "rollover must not reactivate a second 1.25 MiB dict while first 1.25 MiB dict task is unpolled"
+        );
+        for task in tasks {
+            let _ = task.await.unwrap();
+        }
+    }
+
+    // Case F: Split-retry serialized validity accounting.
+    // Under a 2 MiB cache, 131,072 alternating null / 2-byte LargeBinary rows
+    // (~1,152 KiB arrays + 256 KiB materialized u16 def levels = ~1,408 KiB)
+    // followed by 7 rows alternating across 3 x 256 KiB values (768 KiB dict)
+    // totals ~2,176 KiB > 2 MiB and must NOT reactivate during split retry.
+    {
+        let nullable_field =
+            Field::try_from(&ArrowField::new("payload", DataType::LargeBinary, true)).unwrap();
+        let options = EncodingOptions {
+            cache_bytes_per_column: 2 << 20,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut enc = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+            0,
+            nullable_field,
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let tiny_nullable: ArrayRef =
+            Arc::new(LargeBinaryArray::from_iter((0..131_072usize).map(|i| {
+                if i % 2 == 0 {
+                    None
+                } else {
+                    Some(b"ab".as_slice())
+                }
+            })));
+        assert!(
+            enc.maybe_encode(
+                tiny_nullable,
+                &mut ext,
+                RepDefBuilder::default(),
+                0,
+                131_072,
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let b2 = pseudo_random_bytes(94, 256 * 1024);
+        let three_val_chunk: ArrayRef =
+            Arc::new(LargeBinaryArray::from_iter_values((0..7).map(|i| {
+                match i % 3 {
+                    0 => b0.as_slice(),
+                    1 => b1.as_slice(),
+                    _ => b2.as_slice(),
+                }
+            })));
+        let tasks = enc
+            .maybe_encode(
+                three_val_chunk,
+                &mut ext,
+                RepDefBuilder::default(),
+                131_072,
+                7,
+            )
+            .unwrap();
+        assert_eq!(tasks.len(), 1, "buffered nullable page should flush");
+        assert!(
+            enc.streaming_dict.is_none(),
+            "split retry must charge materialized u16 def levels (~256 KiB) and reject 768 KiB dict"
         );
         for task in tasks {
             let _ = task.await.unwrap();

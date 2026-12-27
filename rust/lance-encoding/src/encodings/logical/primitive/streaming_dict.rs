@@ -104,6 +104,9 @@ pub(super) struct PreEncodedDictionary {
     pub(super) num_values: u64,
     pub(super) valid_count: u64,
     pub(super) max_value_len: u64,
+    /// Exact backing buffer capacity bytes retained by `indices` and `dictionary`
+    /// (`dict_data.capacity() + dict_offsets.capacity_bytes() + indices.capacity() * 4`).
+    pub(super) retained_bytes: u64,
     /// True when `valid_count > 0` and every valid slot resolved to the exact
     /// same dictionary entry (so `dictionary` holds only that single payload
     /// and V2.2 `ConstantPrimitiveEncoding` can extract it zero-copy).
@@ -454,6 +457,28 @@ fn fast_fingerprint(value: &[u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+/// Computes a bounded power-of-two slot count for the fingerprint prefilter
+/// whose backing allocation (`table_len * 8 B`) fits strictly inside `headroom`,
+/// or `None` if fewer than 32 slots fit.
+#[inline]
+fn prefilter_table_len(budget_entries: usize, headroom: u64) -> Option<usize> {
+    if budget_entries == 0 {
+        return None;
+    }
+    let desired_table_len = (budget_entries.clamp(16, MAX_FP_ENTRIES) * 2).next_power_of_two();
+    let desired_table_bytes = (desired_table_len * std::mem::size_of::<u64>()) as u64;
+    if desired_table_bytes <= headroom {
+        Some(desired_table_len)
+    } else {
+        let max_slots = (headroom / std::mem::size_of::<u64>() as u64) as usize;
+        if max_slots < 32 {
+            return None;
+        }
+        // Largest power of two <= max_slots.
+        Some(1usize << (usize::BITS - 1 - max_slots.leading_zeros()))
+    }
+}
+
 /// Zero-false-negative bounded fingerprint pre-filter.
 ///
 /// Returns `true` ONLY when a proven lower bound on distinct count or distinct
@@ -477,20 +502,11 @@ fn fingerprint_prefilter_rejects(
     let headroom = config
         .cache_bytes_per_column
         .saturating_sub(external_live_bytes);
-    let desired_table_len = (budget_entries.clamp(16, MAX_FP_ENTRIES) * 2).next_power_of_two();
-    let desired_table_bytes = (desired_table_len * std::mem::size_of::<u64>()) as u64;
     // Never let the pre-filter's temporary hash table push peak memory past
     // `cache_bytes_per_column`; if headroom is tight, shrink or skip the
     // optional pre-filter and let the exact peak-checked probe decide.
-    let table_len = if desired_table_bytes <= headroom {
-        desired_table_len
-    } else {
-        let max_slots = (headroom / std::mem::size_of::<u64>() as u64) as usize;
-        if max_slots < 32 {
-            return false;
-        }
-        // Largest power of two <= max_slots.
-        1usize << (usize::BITS - 1 - max_slots.leading_zeros())
+    let Some(table_len) = prefilter_table_len(budget_entries, headroom) else {
+        return false;
     };
     let max_fp_entries = (table_len / 2).min(MAX_FP_ENTRIES);
     let mask = table_len - 1;
@@ -1490,6 +1506,9 @@ impl StreamingDictAccumulator {
         }
 
         let is_constant = matches!(self.valid_idx_state, ValidIdxState::Single(_));
+        let retained_bytes = (self.dict_data.capacity() as u64)
+            .saturating_add(self.dict_offsets.capacity_bytes())
+            .saturating_add((self.indices.capacity() * std::mem::size_of::<i32>()) as u64);
 
         let mut dictionary_block = DataBlock::VariableWidth(VariableWidthBlock {
             data: LanceBuffer::reinterpret_vec(self.dict_data),
@@ -1515,6 +1534,7 @@ impl StreamingDictAccumulator {
                 num_values,
                 valid_count: self.valid_count,
                 max_value_len: self.max_value_len,
+                retained_bytes,
                 is_constant,
             })),
             repdefs,
@@ -2214,20 +2234,41 @@ mod tests {
 
         // Incoming deep-copied validity bytes must be charged in `pre_probe_live_bytes`
         // BEFORE sizing the fingerprint prefilter or initial accumulator shell:
-        // 112 x 256 B (~28 KiB) buffered + 32,768-row nullable incoming (4 KiB validity)
-        // leaves < 32 KiB headroom under a 64 KiB cache, so the prefilter shrinks and
-        // exact activation rejects cleanly without exceeding 64 KiB.
+        // 112 x 256 B (~28 KiB) buffered + 32,768-row nullable incoming of 320 B values
+        // (avg 280 B/row >= 256 B wide-value guard, with 4 KiB copied validity) leaves
+        // < 32 KiB headroom under a 64 KiB cache, so the prefilter shrinks to <= 16 KiB
+        // (`<= 2048` slots) instead of allocating 32 KiB (`4096` slots).
         let buf112 = exact_large_binary_array((0..112).map(|_| b256.as_slice()));
         let buf112_rd = repdef_from_array(&buf112);
+        let b320 = make_pseudo_random_bytes(4002, 320);
         let nullable_32k: ArrayRef = Arc::new(LargeBinaryArray::from_iter((0..32_768).map(|i| {
             if i % 8 == 0 {
                 None
             } else {
-                Some(b256.as_slice())
+                Some(b320.as_slice())
             }
         })));
         let nullable_32k_rd = repdef_from_array(&nullable_32k);
         assert!(nullable_32k_rd.retained_heap_bytes() >= 4096);
+        let pre_probe_with_incoming = (buf112.get_array_memory_size() as u64)
+            .saturating_add(buf112_rd.retained_heap_bytes())
+            .saturating_add(nullable_32k_rd.retained_heap_bytes());
+        let headroom = min_budget.saturating_sub(pre_probe_with_incoming);
+        assert!(
+            headroom < 32 * 1024,
+            "precondition: remaining headroom ({headroom}) must be < 32 KiB"
+        );
+        let shrunk_slots = prefilter_table_len(MAX_FP_ENTRIES, headroom)
+            .expect("headroom ~30 KiB should still allow a shrunk prefilter table");
+        assert!(
+            shrunk_slots <= 2048,
+            "prefilter must shrink below 32 KiB (4096 slots), got {shrunk_slots}"
+        );
+        assert!(
+            pre_probe_with_incoming
+                .saturating_add((shrunk_slots * std::mem::size_of::<u64>()) as u64)
+                <= min_budget
+        );
         assert!(
             StreamingDictAccumulator::try_from_chunks(
                 min_cfg.clone(),
