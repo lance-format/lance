@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::assign_action::{
-    bind_struct_columns, condition_target_columns, null_fields_of_null_structs,
-    struct_target_nested_fields,
+    bind_struct_columns, condition_target_columns, null_fields_of_null_structs, struct_target_paths,
 };
 use super::inserted_rows::{KeyExistenceFilterBuilder, extract_key_value_from_batch};
 use super::update_fragments::PartialStruct;
@@ -36,9 +35,7 @@ use lance_datafusion::logical_expr::{coerce_filter_type_to_boolean, resolve_expr
 use roaring::RoaringTreemap;
 use std::sync::{Arc, Mutex};
 
-// "update if" expressions typically compare fields from the source table to the target table.
-// These tables have the same schema and so filter expressions need to differentiate.  To do that
-// we wrap the left side and the right side in a struct and make a single "combined schema"
+// Wrap each side in a struct so conditions can distinguish source and target fields.
 fn combined_schema(source: &Schema, target: &Schema) -> Schema {
     let nullable = |schema: &Schema| -> Fields {
         schema
@@ -76,9 +73,7 @@ fn condition_parse_schema(source: &Schema, target: &Schema) -> Schema {
     )
 }
 
-// This takes a double-wide table (e.g. the result of the outer join below) and takes the left
-// half, puts it into a struct, then takes the right half, and puts that into a struct.  This
-// makes the table match the "combined schema" so we can apply an "update if" expression
+// Assemble the source and projected target structs for the update condition.
 fn unzip_batch(batch: &RecordBatch, combined: &Schema) -> Result<RecordBatch> {
     let missing =
         |name: &str| Error::internal(format!("merge insert join is missing column '{name}'"));
@@ -207,7 +202,8 @@ impl Merger {
                 target_columns,
                 ..
             }) => {
-                let target_schema = target_schema_for(&schema, &target_columns, joined_schema)?;
+                let target_schema =
+                    target_schema_for(&schema, &params.on, &target_columns, joined_schema)?;
                 let combined_schema = Arc::new(combined_schema(&schema, &target_schema));
                 let planner = Planner::new(combined_schema.clone());
                 let expr = planner.optimize_expr(expr)?;
@@ -227,9 +223,7 @@ impl Merger {
             None => None,
         };
         let num_source_columns = schema.fields.len();
-        // The joined batches hold the source columns, then the target columns
-        // (the source's, then those the condition reads), then the target's
-        // row id and, for a partial-schema source, its row address.
+        // Projected target fields follow the source columns and precede the row locators.
         let column_index = |name: &str| {
             target_column_index(joined_schema, name, num_source_columns).ok_or_else(|| {
                 Error::internal(format!(
@@ -237,6 +231,10 @@ impl Merger {
                 ))
             })
         };
+        // Repeated join keys share a single projected target column.
+        for key in &params.on {
+            column_index(key)?;
+        }
         let target_struct_checks: Vec<(usize, PartialStruct)> = partial_structs
             .into_iter()
             .filter(PartialStruct::omits_required)
@@ -246,21 +244,9 @@ impl Merger {
         let row_id_col = column_index(ROW_ID)?;
         let row_addr_col = has_row_addr.then(|| column_index(ROW_ADDR)).transpose()?;
         let expected_row_id_col = joined_schema.fields().len() - 1 - usize::from(has_row_addr);
-        let target_needs_only_join_keys = !matches!(
-            params.when_matched,
-            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
-        ) && !matches!(
-            params.delete_not_matched_by_source,
-            WhenNotMatchedBySource::DeleteIf(_)
-        ) && match_filter.is_none();
-        let min_target_columns = if target_needs_only_join_keys {
-            params.on.len() + target_struct_checks.len()
-        } else {
-            num_source_columns
-        };
         if row_id_col != expected_row_id_col
             || row_addr_col.is_some_and(|col| col != row_id_col + 1)
-            || row_id_col < num_source_columns + min_target_columns
+            || (delete_expr.is_some() && row_id_col < 2 * num_source_columns)
         {
             return Err(Error::internal(format!(
                 "merge insert join schema does not match the merger layout: {joined_schema:?}"
@@ -306,8 +292,7 @@ impl Merger {
     /// Rejects a row whose target struct is null where the source omits a
     /// non-nullable field of it.
     ///
-    /// `matched` holds the joined rows about to be written. The join already
-    /// carries the target of every source column, so nothing more is read.
+    /// Only check rows that passed the update condition.
     fn check_target_structs(
         checks: &[(usize, PartialStruct)],
         matched: &RecordBatch,
@@ -663,13 +648,12 @@ fn target_column_index(joined: &Schema, name: &str, num_source_columns: usize) -
         .map(|i| num_source_columns + i)
 }
 
-/// The target side of an "update if" condition: each source column's `target_<name>`
-/// field as the join emits it (the indexed take projects nested children to the source's
-/// subset plus the nested fields the condition reads), renamed and in source order,
-/// followed by the other target columns the condition reads. A name the join does not
-/// emit is left out, so planning the condition reports it as unknown.
+/// Keep the keys even for source-only conditions so the target struct is nonempty.
+/// Preserve source order for whole-struct comparisons and take the joined field
+/// types, which include any nested fields the condition reads.
 fn target_schema_for(
     source: &Schema,
+    on: &[String],
     condition_columns: &[String],
     joined: &Schema,
 ) -> Result<Schema> {
@@ -677,6 +661,7 @@ fn target_schema_for(
     let mut fields = source
         .fields
         .iter()
+        .filter(|f| on.contains(f.name()) || condition_columns.contains(f.name()))
         .map(|f| {
             target_column_index(joined, f.name(), width)
                 .map(|i| joined.field(i).as_ref().clone().with_name(f.name()))
@@ -769,11 +754,22 @@ impl MergerCondition {
             }
             _ => return Ok(None),
         };
-        let target_columns = condition_target_columns(&expr, dataset_schema);
-        let target_nested_fields = struct_target_nested_fields(&expr)?
+        let mut target_columns = condition_target_columns(&expr, dataset_schema);
+        let paths = struct_target_paths(&expr)?;
+        // A bare `target` (e.g. `source != target`) needs the original struct shape.
+        if paths.iter().any(Vec::is_empty) {
+            for field in source.fields() {
+                if !target_columns.contains(field.name()) {
+                    target_columns.push(field.name().clone());
+                }
+            }
+        }
+        let target_nested_fields = paths
             .iter()
             .filter(|path| {
-                source.column_with_name(&path[0]).is_some() && !carries_path(&source.fields, path)
+                path.len() > 1
+                    && source.column_with_name(&path[0]).is_some()
+                    && !carries_path(&source.fields, path)
             })
             .map(|path| format_field_path(&path.iter().map(String::as_str).collect::<Vec<_>>()))
             .collect();

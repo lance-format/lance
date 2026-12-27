@@ -892,20 +892,44 @@ async fn test_indexed_partial_update_if_reads_omitted_column_in_unindexed_fragme
     assert_eq!(id_a_b_rows(&ds).await, expected_rows(0, 7, &[3, 7]));
 }
 
+#[tokio::test]
+async fn test_indexed_update_if_repeated_join_key() {
+    let ds = indexed_condition_dataset(false, false, false).await;
+    let (updated, stats) =
+        MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into(), "id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateIf("source.id > 2".into()))
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![partial_source(vec![2, 3])])
+            .await
+            .unwrap();
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(id_a_b_rows(&updated).await, expected_rows(0, 5, &[3]));
+}
+
 /// The indexed join of a full-schema source also runs through the merger: a
 /// `target.`-qualified DataFusion expression must resolve there as it does in
 /// the v2 plan.
 #[rstest::rstest]
 #[tokio::test]
 async fn test_indexed_full_schema_update_if(
-    #[values("target.a > 25", "target.a > 25 AND source.id < 9", "expr")] condition: &str,
+    #[values(
+        "target.a > 25",
+        "target.a > 25 AND source.id < 9",
+        "source != target AND target.a >= 20",
+        "expr"
+    )]
+    condition: &str,
     #[values(false, true)] insert: bool,
 ) {
     let ds = indexed_condition_dataset(false, true, false).await;
+    // Row 2 passes the >= 20 check but is identical on both sides.
     let source = record_batch!(
         ("id", Int64, [1, 2, 3, 4, 9]),
         ("a", Int64, [10, 20, 30, 40, 90]),
-        ("b", Utf8, ["B1", "B2", "B3", "B4", "B9"])
+        ("b", Utf8, ["B1", "b2", "B3", "B4", "B9"])
     )
     .unwrap();
     let (ds, stats) = merge_on_id(

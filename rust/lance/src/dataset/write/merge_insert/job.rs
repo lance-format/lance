@@ -370,13 +370,6 @@ impl MergeInsertJob {
         //     a tighter candidate set than probing a single column.  The
         //     downstream join still filters by the full composite key,
         //     so unindexed `on` columns simply do not prune the candidates.
-        let target_needs_only_join_keys = !matches!(
-            self.params.when_matched,
-            WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_)
-        ) && !matches!(
-            self.params.delete_not_matched_by_source,
-            WhenNotMatchedBySource::DeleteIf(_)
-        ) && update_condition.is_none();
         let lookup_fields = indexed_keys
             .iter()
             .map(|(col, _)| Ok(schema.field_with_name(col)?.clone()))
@@ -460,56 +453,42 @@ impl MergeInsertJob {
             .scan(&session_ctx.state(), None, &[], None)
             .await?;
 
-        // 4 - Take the mapped row ids (TakeExec stays for legacy storage:
-        //     the v1 reader cannot serve a FilteredReadExec). An `update_if`
-        //     condition may read target columns the source omits, and fields
-        //     of a struct the source supplies in part. A nested path the
-        //     dataset does not have is left for planning to reject.
-        let (condition_columns, condition_nested_fields) = update_condition
-            .map(|condition| {
-                (
-                    condition.target_only_columns.as_slice(),
-                    condition.target_nested_fields.as_slice(),
-                )
+        // 4 - Read old values only for the join, the condition and the validity
+        // checks on partial structs. Keep the source's narrowed struct fields.
+        let partial_structs = PartialStruct::from_source(
+            schema.fields(),
+            &self.params.on,
+            &self.dataset.schema().fields,
+        );
+        let target_fields = schema
+            .fields()
+            .iter()
+            .filter(|field| {
+                self.params.on.contains(field.name())
+                    || update_condition.is_some_and(|c| c.target_columns.contains(field.name()))
+                    || partial_structs
+                        .iter()
+                        .any(|p| p.name() == field.name() && p.omits_required())
             })
-            .unwrap_or_default();
-        let target_key_schema = if target_needs_only_join_keys {
-            let mut target_fields = self
-                .params
-                .on
-                .iter()
-                .map(|col| Ok(schema.field_with_name(col)?.clone()))
-                .collect::<Result<Vec<_>>>()?;
-            // Partial structs that omit a non-nullable target field still need
-            // their target struct validity in `Merger` so updates against null
-            // target structs are rejected. Project using the source's narrowed
-            // struct field so omitted children and unrelated columns stay unread.
-            for partial in PartialStruct::from_source(
-                schema.fields(),
-                &self.params.on,
-                &self.dataset.schema().fields,
-            )
-            .into_iter()
-            .filter(PartialStruct::omits_required)
-            {
-                target_fields.push(schema.field_with_name(partial.name())?.clone());
-            }
-            Some(Schema::new(target_fields))
-        } else {
-            None
-        };
-        let target_schema = target_key_schema.as_ref().unwrap_or(schema.as_ref());
-        let projection = self
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut projection = self
             .dataset
             .empty_projection()
-            .union_arrow_schema(target_schema, OnMissing::Error)?
-            .union_columns(
-                condition_columns
-                    .iter()
-                    .map(|name| format_field_path(&[name.as_str()])),
-                OnMissing::Error,
-            )?
-            .union_columns(condition_nested_fields, OnMissing::Ignore)?;
+            .union_arrow_schema(&Schema::new(target_fields), OnMissing::Error)?;
+        if let Some(condition) = update_condition {
+            // Also take columns and nested fields omitted by the source.
+            // Leave unknown nested paths for condition planning to reject.
+            projection = projection
+                .union_columns(
+                    condition
+                        .target_only_columns
+                        .iter()
+                        .map(|name| format_field_path(&[name.as_str()])),
+                    OnMissing::Error,
+                )?
+                .union_columns(&condition.target_nested_fields, OnMissing::Ignore)?;
+        }
         let mut target = versions::merge_insert_indexed_take(
             self.dataset
                 .manifest()

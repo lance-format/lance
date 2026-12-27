@@ -307,10 +307,8 @@ pub fn bind_struct_columns(
         .map_err(crate::Error::from)
 }
 
-/// The nested `target` fields a condition bound by [`bind_struct_columns`]
-/// reads, each as the field names from the top-level column down, in order
-/// of first reference. A read of a whole column is not listed.
-pub fn struct_target_nested_fields(condition: &Expr) -> Result<Vec<Vec<String>>> {
+/// Nested reads of the bound `target` struct, plus an empty path for a whole-struct read.
+pub fn struct_target_paths(condition: &Expr) -> Result<Vec<Vec<String>>> {
     let mut paths: Vec<Vec<String>> = Vec::new();
     condition.apply(|expr| {
         let mut names = Vec::new();
@@ -334,9 +332,9 @@ pub fn struct_target_nested_fields(condition: &Expr) -> Result<Vec<Vec<String>>>
             && root.relation.is_none()
             && root.name == "target"
             && let Some(path) = path
-            && path.len() > 1
         {
-            if !paths.contains(&path) {
+            // Single-field reads are already covered by `condition_target_columns`.
+            if path.len() != 1 && !paths.contains(&path) {
                 paths.push(path);
             }
             // The fields inside this path are part of the same read.
