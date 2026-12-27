@@ -7219,6 +7219,7 @@ class LanceDataset(pa.dataset.Dataset):
         max_retries: int = 20,
         base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
         commit_timeout: Optional[timedelta] = _DEFAULT_COMMIT_TIMEOUT,
+        append_idempotency_property: Optional[str] = None,
     ) -> BulkCommitResult:
         """Create a new version of dataset with multiple transactions.
 
@@ -7233,7 +7234,7 @@ class LanceDataset(pa.dataset.Dataset):
             The base uri of the dataset, or the dataset object itself. Using
             the dataset object can be more efficient because it can re-use the
             file metadata cache.
-        transactions: Iterable[Transaction]
+        transactions: Sequence[Transaction]
             The transactions to apply to the dataset. These will be merged into
             a single transaction and applied to the dataset. Note: Only append
             transactions are currently supported. Other transaction types will be
@@ -7267,6 +7268,43 @@ class LanceDataset(pa.dataset.Dataset):
             Maximum time to wait for the commit operation (including retries on
             conflict) to complete. Defaults to 30 minutes. Pass ``None`` to
             disable the timeout entirely. Must be a positive duration.
+        append_idempotency_property : str, optional
+            Name of the transaction property identifying the entire batch.
+            Each transaction must carry the same nonempty value. Use a distinct
+            value for each batch. Requires a non-detached append to an existing
+            dataset. By default, resubmitting a batch appends its fragments again.
+
+            All writers of the batch must use this option. Preserve each
+            transaction's original ``read_version`` and the same property name
+            and value on retries. The first matching append on this branch after
+            the earliest read version wins, even if the fragments differ.
+            Retain the base version and intervening history.
+
+            .. code-block:: python
+
+                transactions = [
+                    lance.Transaction(
+                        base.version,
+                        lance.LanceOperation.Append(fragments),
+                        transaction_properties={"job_id": "batch-42"},
+                    )
+                    for fragments in worker_fragments
+                ]
+                try:
+                    result = lance.LanceDataset.commit_batch(
+                        base, transactions, append_idempotency_property="job_id"
+                    )
+                    version = result["dataset"].version
+                except lance.AppendAlreadyCommittedError as exc:
+                    version = exc.committed_version
+
+        Raises
+        ------
+        lance.AppendAlreadyCommittedError
+            The batch already committed. Its original version is available
+            as ``committed_version``. No new version is published.
+        lance.commit.CommitConflictError
+            History is incomplete and no matching append could be found.
 
         Returns
         -------
@@ -7306,6 +7344,7 @@ class LanceDataset(pa.dataset.Dataset):
             max_retries=max_retries,
             commit_timeout=commit_timeout,
             base_store_params=base_store_params,
+            append_idempotency_property=append_idempotency_property,
         )
         ds = LanceDataset.__new__(LanceDataset)
         ds._ds = new_ds

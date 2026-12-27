@@ -5851,12 +5851,22 @@ def test_append_idempotency_matches_operation_and_property(tmp_path, earlier):
 
 
 @pytest.mark.parametrize("remove_winner", [False, True], ids=["known", "unknown"])
-def test_append_replay_with_a_gap_in_history(tmp_path, remove_winner):
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_append_replay_with_a_gap_in_history(tmp_path, remove_winner, batch):
     base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
     other = lance.write_dataset(pa.table({"id": [1]}), tmp_path, mode="append")
     txn = _stage_append_id(base, 2, job_id="load")
-    commit = lance.LanceDataset.commit
-    winner = commit(base, txn, append_idempotency_property="job_id")
+
+    def commit(dest):
+        if batch:
+            return lance.LanceDataset.commit_batch(
+                dest, [txn], append_idempotency_property="job_id"
+            )["dataset"]
+        return lance.LanceDataset.commit(
+            dest, txn, append_idempotency_property="job_id"
+        )
+
+    winner = commit(base)
     head = lance.write_dataset(pa.table({"id": [3]}), tmp_path, mode="append")
     expired = winner.version if remove_winner else other.version
     assert head.cleanup_old_versions(versions=[expired]).old_versions == 1
@@ -5866,10 +5876,10 @@ def test_append_replay_with_a_gap_in_history(tmp_path, remove_winner):
         with pytest.raises(
             lance.commit.CommitConflictError, match="missing at versions"
         ):
-            commit(reader, txn, append_idempotency_property="job_id")
+            commit(reader)
     else:
         with pytest.raises(lance.AppendAlreadyCommittedError) as err:
-            commit(reader, txn, append_idempotency_property="job_id")
+            commit(reader)
         assert err.value.committed_version == winner.version
     latest = lance.dataset(tmp_path)
     assert latest.version == head.version
@@ -6063,6 +6073,61 @@ def test_mixed_version_append_batch_after_intervening_commit(
     assert latest.to_table().sort_by("id") == pa.table({"id": expected_ids})
     assert after.to_table().sort_by("id") == pa.table({"id": winning_ids})
     assert before.to_table().sort_by("id") == pa.table({"id": [0, 1]})
+
+
+def test_commit_batch_append_idempotency(tmp_path):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    first = [_stage_append_id(base, i, job_id="a") for i in (1, 2)]
+    commit = lance.LanceDataset.commit_batch
+    result = commit(tmp_path, first, append_idempotency_property="job_id")
+    assert result["dataset"].version == 2
+    assert result["merged"].transaction_properties == {"job_id": "a"}
+
+    def check_replay(expected_version, expected_ids):
+        with pytest.raises(lance.AppendAlreadyCommittedError) as err:
+            commit(tmp_path, first, append_idempotency_property="job_id")
+        assert err.value.committed_version == 2
+        latest = lance.dataset(tmp_path)
+        assert latest.version == expected_version
+        assert latest.to_table().sort_by("id") == pa.table({"id": expected_ids})
+
+    check_replay(2, [0, 1, 2])
+    second = [_stage_append_id(base, i, job_id="b") for i in (3, 4)]
+    result = commit(base, second, append_idempotency_property="job_id")
+    assert result["dataset"].version == 3
+    check_replay(3, [0, 1, 2, 3, 4])
+
+
+@pytest.mark.parametrize(
+    "properties, message",
+    [
+        pytest.param({}, "nonempty transaction property", id="missing"),
+        pytest.param({"job_id": ""}, "nonempty transaction property", id="empty"),
+        pytest.param({"job_id": "b"}, "conflicting values", id="mismatch"),
+    ],
+)
+def test_commit_batch_requires_shared_key(tmp_path, properties, message):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    batch = [
+        _stage_append_id(base, 1, job_id="a"),
+        _stage_append_id(base, 2, **properties),
+    ]
+    with pytest.raises(OSError, match=message):
+        lance.LanceDataset.commit_batch(
+            base, batch, append_idempotency_property="job_id"
+        )
+    assert lance.dataset(tmp_path).version == base.version
+
+
+def test_commit_batch_append_idempotency_is_opt_in(tmp_path):
+    base = lance.write_dataset(pa.table({"id": [0]}), tmp_path)
+    batch = [_stage_append_id(base, i, job_id="a") for i in (1, 2)]
+    for version in (2, 3):
+        result = lance.LanceDataset.commit_batch(tmp_path, batch)
+        assert result["dataset"].version == version
+    assert lance.dataset(tmp_path).to_table().sort_by("id") == pa.table(
+        {"id": [0, 1, 1, 2, 2]}
+    )
 
 
 def test_commit_batch_append():
