@@ -2056,6 +2056,36 @@ def test_fragment_take_system_columns(tmp_path: Path, enable_stable_row_ids: boo
         assert actual == expected
 
 
+@pytest.mark.parametrize("enable_stable_row_ids", [False, True])
+@pytest.mark.parametrize("reader", ["take", "session", "session_with_address"])
+def test_fragment_take_expressions(tmp_path: Path, enable_stable_row_ids, reader):
+    dataset = lance.write_dataset(
+        pa.table({"x": range(8)}),
+        tmp_path,
+        max_rows_per_file=4,
+        enable_stable_row_ids=enable_stable_row_ids,
+    )
+    dataset.delete("x = 5")
+    fragment = dataset.get_fragments()[1]
+    columns = {"twice": "x * 2", "original": "x", "key": "_rowid"}
+    with_address = reader == "session_with_address"
+    expected_columns = {**columns, "_rowaddr": "_rowaddr"} if with_address else columns
+    expected = dataset.take([6, 4, 6], columns=expected_columns)
+    session = None
+    if reader != "take":
+        session = fragment.open_session(columns, with_row_address=with_address)
+
+    # Both entry points must use the fragment's original snapshot.
+    dataset.delete("x = 7")
+    for offsets in ([2, 0, 2], []):
+        if session is None:
+            actual = fragment.take(offsets, columns=columns)
+        else:
+            actual = session.take(offsets)
+        assert actual == expected.slice(0, len(offsets))
+        assert actual["twice"].to_pylist() == ([14, 8, 14] if offsets else [])
+
+
 def test_fragment_create_with_json_column(tmp_path):
     """Test that LanceFragment.create works with Arrow JSON extension type.
 

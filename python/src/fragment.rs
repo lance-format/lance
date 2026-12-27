@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use arrow::ffi_stream::ArrowArrayStreamReader;
 use arrow::pyarrow::{FromPyArrow, PyArrowType, ToPyArrow};
-use arrow_array::{RecordBatch, RecordBatchReader};
+use arrow_array::{RecordBatch, RecordBatchReader, UInt64Array};
 use futures::TryFutureExt;
 use lance::Error;
 use lance::dataset::fragment::FragmentAddColumnsCleanup as LanceFragmentAddColumnsCleanup;
@@ -26,11 +26,12 @@ use lance::dataset::fragment::{FileFragment as LanceFragment, FragmentUpdateColu
 use lance::dataset::scanner::{ColumnOrdering, MaterializationStyle};
 use lance::dataset::transaction::{DataOverlayGroup, Operation, Transaction};
 use lance::dataset::{
-    InsertBuilder, NewColumnTransform, OverlayWriter as LanceOverlayWriter, UpdateJoinOptions,
-    UpdateJoinStrategy, WriteParams,
+    InsertBuilder, MissingRowPolicy, NewColumnTransform, OverlayWriter as LanceOverlayWriter,
+    ProjectionRequest, TakeBuilder, UpdateJoinOptions, UpdateJoinStrategy, WriteParams,
 };
-use lance_core::datatypes::BlobHandling;
-use lance_core::is_system_column;
+use lance_core::datatypes::{BlobHandling, Schema};
+use lance_core::{ROW_ADDR, is_system_column};
+use lance_datafusion::projection::ProjectionPlan;
 use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
 use lance_table::format::overlay::DataOverlayFile;
@@ -74,6 +75,12 @@ fn update_columns_result(
         result.fields_modified,
         matched_offsets,
     ))
+}
+
+#[derive(FromPyObject)]
+enum FragmentColumns<'py> {
+    Expressions(Bound<'py, PyDict>),
+    Names(Vec<String>),
 }
 
 #[pyclass(name = "_Fragment", module = "_lib", from_py_object)]
@@ -262,28 +269,48 @@ impl FileFragment {
     #[pyo3(signature=(columns=None, with_row_address=None))]
     fn open_session(
         self_: PyRef<'_, Self>,
-        columns: Option<Vec<String>>,
+        columns: Option<FragmentColumns<'_>>,
         with_row_address: Option<bool>,
     ) -> PyResult<FragmentSession> {
+        let with_row_address = with_row_address.unwrap_or(false);
         let dataset_schema = self_.fragment.dataset().schema();
-        let projection = if let Some(columns) = columns {
-            dataset_schema
+        let mut expressions = None;
+        let projection = match columns {
+            Some(FragmentColumns::Expressions(columns)) => {
+                let mut pairs = columns.items().extract::<Vec<(String, String)>>()?;
+                // Project the address explicitly to match the nullable field
+                // returned by fragment sessions, including for empty batches.
+                if with_row_address && !pairs.iter().any(|(name, _)| name == ROW_ADDR) {
+                    pairs.push((ROW_ADDR.to_owned(), ROW_ADDR.to_owned()));
+                }
+                let dataset = Arc::new(self_.fragment.dataset().clone());
+                let plan = ProjectionRequest::from_sql(pairs)
+                    .into_projection_plan(dataset.clone())
+                    .infer_error()?;
+                expressions = Some(FragmentExpressions {
+                    dataset,
+                    plan: Arc::new(plan),
+                });
+                // Only resolve logical offsets here. Dataset take reads the
+                // columns needed by the expressions from the same snapshot.
+                Schema::default()
+            }
+            Some(FragmentColumns::Names(columns)) => dataset_schema
                 .project(&columns)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        } else {
-            dataset_schema.clone()
+                .map_err(|e| PyIOError::new_err(e.to_string()))?,
+            None => dataset_schema.clone(),
         };
 
         let fragment = self_.fragment.clone();
+        let read_addresses = with_row_address || expressions.is_some();
         let session = rt()
             .spawn(Some(self_.py()), async move {
-                fragment
-                    .open_session(&projection, with_row_address.unwrap_or(false))
-                    .await
+                fragment.open_session(&projection, read_addresses).await
             })?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
         Ok(FragmentSession {
             session: Arc::new(session),
+            expressions,
         })
     }
 
@@ -291,7 +318,7 @@ impl FileFragment {
     fn take<'py>(
         self_: PyRef<'py, Self>,
         row_indices: Vec<u64>,
-        columns: Option<Vec<String>>,
+        columns: Option<FragmentColumns<'_>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         // Fragment offsets are u32; reject larger values instead of letting
         // them wrap around to a different, valid row.
@@ -308,12 +335,15 @@ impl FileFragment {
             .collect::<PyResult<Vec<_>>>()?;
 
         let dataset_schema = self_.fragment.dataset().schema();
-        let projection = if let Some(columns) = columns {
-            dataset_schema
+        let projection = match columns {
+            Some(exprs @ FragmentColumns::Expressions(_)) => {
+                let py = self_.py();
+                return Self::open_session(self_, Some(exprs), None)?.take(py, indices);
+            }
+            Some(FragmentColumns::Names(columns)) => dataset_schema
                 .project_preserve_system_columns(&columns)
-                .map_err(|e| PyIOError::new_err(e.to_string()))?
-        } else {
-            dataset_schema.clone()
+                .map_err(|e| PyIOError::new_err(e.to_string()))?,
+            None => dataset_schema.clone(),
         };
 
         let fragment = self_.fragment.clone();
@@ -1184,6 +1214,12 @@ impl PyRowDatasetVersionMeta {
     }
 }
 
+#[derive(Clone)]
+struct FragmentExpressions {
+    dataset: Arc<lance::Dataset>,
+    plan: Arc<ProjectionPlan>,
+}
+
 #[pyclass(
     name = "FragmentSession",
     module = "_lib",
@@ -1193,20 +1229,36 @@ impl PyRowDatasetVersionMeta {
 #[derive(Clone)]
 pub struct FragmentSession {
     session: Arc<lance::dataset::fragment::session::FragmentSession>,
+    expressions: Option<FragmentExpressions>,
 }
 
 #[pymethods]
 impl FragmentSession {
     #[pyo3(signature=(indices))]
-    pub fn take<'py>(self_: PyRef<'py, Self>, indices: Vec<u32>) -> PyResult<Bound<'py, PyAny>> {
-        let session = self_.session.clone();
+    pub fn take<'py>(&self, py: Python<'py>, indices: Vec<u32>) -> PyResult<Bound<'py, PyAny>> {
+        let session = self.session.clone();
+        let expressions = self.expressions.clone();
         let batch = rt()
-            .spawn(
-                Some(self_.py()),
-                async move { session.take(&indices).await },
-            )?
+            .spawn(Some(py), async move {
+                let batch = session.take(&indices).await?;
+                let Some(exprs) = expressions else {
+                    return Ok(batch);
+                };
+                let addresses = batch
+                    .column_by_name(ROW_ADDR)
+                    .and_then(|col| col.as_any().downcast_ref::<UInt64Array>())
+                    .ok_or_else(|| Error::internal("Fragment take did not return row addresses"))?;
+                TakeBuilder::try_new_from_addresses(
+                    exprs.dataset,
+                    addresses.values().to_vec(),
+                    exprs.plan,
+                )?
+                .with_missing_row_policy(MissingRowPolicy::Error)
+                .execute()
+                .await
+            })?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
-        batch.to_pyarrow(self_.py())
+        batch.to_pyarrow(py)
     }
 }
 
