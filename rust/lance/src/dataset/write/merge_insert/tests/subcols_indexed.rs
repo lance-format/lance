@@ -195,12 +195,10 @@ async fn test_indexed_partial_update_if_list_struct(
 /// field types: the joined target columns come back in dataset order, and
 /// a source may declare a column non-nullable or order a nested struct's
 /// children differently from the dataset.
-///
-/// The non-nullable case rewrites every target row: the column patch path
-/// cannot yet fill a non-nullable source column with a fragment's nulls.
 #[rstest::rstest]
 #[case::column_order(false, true, vec![0, 1, 2, 3])]
 #[case::non_nullable(false, false, vec![0, 0, 1, 1])]
+#[case::non_nullable_partial(false, false, vec![0, 1, 2, 3])]
 #[case::nested_field_order(true, true, vec![0, 1, 2, 3])]
 #[tokio::test]
 async fn test_indexed_partial_update_if_source_shape(
@@ -228,6 +226,64 @@ async fn test_indexed_partial_update_if_source_shape(
     assert_eq!(stats.num_updated_rows, expected_updates as u64);
     assert_cells_filled(&ds).await;
 }
+
+#[rstest::rstest]
+#[case::preserve_null(true, Some(7), false)]
+#[case::replace_all_live_rows(true, Some(7), true)]
+#[case::nullable_source(false, Some(7), false)]
+#[case::reject_null(false, None, false)]
+#[tokio::test]
+async fn test_rewrite_columns_list_item_nullability(
+    #[case] target_nullable: bool,
+    #[case] update: Option<i32>,
+    #[case] delete_second_row: bool,
+) {
+    let cells = |items: Vec<Option<i32>>, nullable| -> ArrayRef {
+        Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, nullable)),
+            OffsetBuffer::from_lengths(vec![1; items.len()]),
+            Arc::new(Int32Array::from(items)),
+            None,
+        ))
+    };
+    let old = (!target_nullable).then_some(1);
+    let target = RecordBatch::try_from_iter([
+        ("cells", cells(vec![old, old], target_nullable)),
+        ("interval_idx", Arc::new(Int64Array::from(vec![0, 1]))),
+        ("other", Arc::new(Int32Array::from(vec![1, 2]))),
+    ])
+    .unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    if delete_second_row {
+        ds.delete("interval_idx = 1").await.unwrap();
+    }
+    let source = RecordBatch::try_from_iter([
+        ("cells", cells(vec![update], !target_nullable)),
+        ("interval_idx", Arc::new(Int64Array::from(vec![0]))),
+    ])
+    .unwrap();
+    let result = merge_indexed(ds.clone(), source, WhenMatched::UpdateAll, false).await;
+    if update.is_none() {
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("marked non-null"), "{err}");
+        assert_eq!(ds.latest_version_id().await.unwrap(), ds.version().version);
+    } else {
+        let (updated, stats) = result.unwrap();
+        assert_eq!(stats.num_updated_rows, 1);
+        let batch = updated.scan().try_into_batch().await.unwrap();
+        let expected = if delete_second_row {
+            vec![update]
+        } else {
+            vec![update, old]
+        };
+        assert_eq!(&batch["cells"], &cells(expected, target_nullable));
+    }
+}
+
 /// With same-typed columns a positional split would silently read the
 /// wrong target column: here `target.duration_ns` must not read
 /// `interval_idx`, which sits first in dataset order.
@@ -369,8 +425,7 @@ async fn test_merge_insert_partial_list_struct(
         .await
         .unwrap();
     }
-    // As in Python table schemas, keep fields nullable even if this batch has
-    // no nulls: the fragment rewrite also carries unchanged null target rows.
+    // Match Python table schemas even when this batch has no nulls.
     let source = RecordBatch::try_from_iter_with_nullable([
         (
             "key",
