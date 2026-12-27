@@ -2974,7 +2974,8 @@ mod tests {
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("requires nearest"), "{error}");
 
-        let cases: [(&str, fn(&mut Scanner)); 5] = [
+        type ConfigureScan = fn(&mut Scanner);
+        let cases: [(&str, ConfigureScan); 5] = [
             ("fast_search", |scan| {
                 scan.fast_search();
             }),
