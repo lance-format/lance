@@ -2,8 +2,9 @@
 
 !!! note "Manifest LSM requires feature flag 4096, `FLAG_MANIFEST_LSM`"
 
-    Flat manifests remain the default. `FLAG_MANIFEST_LSM` (`2^12`) is reserved
-    and remains unsupported in release builds until runtime support lands.
+    Flat manifests remain the default. Manifest LSM is selected by setting
+    `FLAG_MANIFEST_LSM` (`2^12`) in both `reader_feature_flags` and
+    `writer_feature_flags`.
 
 In Lance's flat manifest format, every commit rewrites the full fragment list
 and index section into `_versions/<encoded-version>.manifest`. On tables with
@@ -38,7 +39,8 @@ Each domain organizes its records into three layers:
   commits, without rewriting the superblock or older packs.
 - **L1 (`l1_runs`)**: Flushed L0 intervals stored as sorted, key-partitioned
   delta packs. Fragment delta packs may carry an uncompressed 32-bit portable
-  Roaring bitmap filter so point lookups skip untouched partitions.
+  Roaring bitmap filter so point lookups skip untouched partitions (required on
+  spilled L0 packs).
 - **L2 (`l2_packs`, plus `l2_leaves` for fragments)**: Settled sorted base
   state in immutable `.sst` packs. In the fragment domain, `l2_leaves` is a
   flat sorted directory of every L2 leaf promoted directly into the superblock,
@@ -358,6 +360,76 @@ are present, readers use `visible_rows_delta` on `FragmentDeltaPackRef`,
 `FragmentDeltaLeafEntry`, and `FragmentDeltaAction` to adjust region prefixes
 and skip unaffected leaves.
 
+### Live fragment IDs
+
+`FragmentDomainRoot.live_fragment_ids` holds the ID of every fragment live at
+`materialized_seq`, so readers can compute index coverage, check membership, and
+list fragment IDs without reading fragment leaves. For example, comparing an
+index that covers fragments `{0, 1, 2, 3}` with live fragments `{0, 1, 2, 5}`
+shows that `5` needs a scan and `3` no longer exists.
+
+It is an uncompressed 32-bit portable Roaring bitmap. It must be set when
+`l2_packs` or `l1_runs` is nonempty. Otherwise it must be empty, and the live set
+at `materialized_seq` is the IDs in `inline_fragments`.
+
+To get the live set of a snapshot, start from the set at `materialized_seq` and
+apply `fragment_l0_tail` from oldest to newest:
+
+- **Inline entries**: add the ID of each `upsert_fragment` and remove the ID of
+  each `remove_fragment`. `replace_deletion_file` changes nothing.
+- **Spilled entries**: read the pack footer, then compute
+  `live = (live | filter) - removed_fragment_ids`, where `filter` is the pack's
+  Roaring filter. IDs touched only by `replace_deletion_file` are already live.
+
+The result must contain exactly `ManifestLsmMetadata.total_fragments` IDs.
+
+Commits that only append to the L0 tail do not change `live_fragment_ids`. A
+flush that advances `materialized_seq` applies the consumed L0 entries to it the
+same way, without reading L2. Merging L1 runs or folding them into L2 leaves it
+unchanged.
+
+### Stable row ID bounds
+
+On tables with stable row IDs, `RowIdBounds` on `FragmentLeafPointer`,
+`FragmentDeltaPackRef`, and `FragmentDeltaLeafEntry` gives a conservative range
+of the row IDs found there, so a row ID lookup can skip metadata that cannot
+contain the row.
+
+| `row_id_bounds` | Meaning | Reader |
+|---|---|---|
+| Absent | Unknown | Must not skip |
+| Present, neither field set | Introduces no row IDs | May skip |
+| Present, both fields set | All row IDs are within `[min_row_id, max_row_id]` | May skip IDs outside the range |
+
+Rules for writers:
+
+- Cover the full row ID sequence of every fragment in an L2 leaf, or of every
+  `upsert_fragment` in a delta leaf or pack, including soft-deleted rows.
+- Leave `row_id_bounds` absent on tables without stable row IDs (including
+  removal-only or deletion-only delta packs and leaves), and whenever any
+  covered fragment stores its row IDs outside the manifest and the writer does
+  not know their range.
+- On tables with stable row IDs, when every action in a delta leaf or pack is
+  `remove_fragment` or `replace_deletion_file`, write a present `RowIdBounds`
+  with neither field set. Otherwise, on tables without stable row IDs,
+  `row_id_bounds` is absent.
+- `max_row_id` must be less than `Manifest.next_row_id`. A pack's bounds must
+  contain the bounds of all its leaves, and must be absent if any leaf's are.
+- Recompute bounds from the output records when writing L1 or L2.
+
+Bounds only select candidates. A row ID can appear in more than one live
+fragment, because an update moves the row and soft-deletes the old copy. For a
+row ID lookup, readers must:
+
+1. Collect the IDs of fragments whose row ID sequence contains the row, from
+   the L2 base (inline or external), L1 packs, and L0 entries, except those the
+   bounds allow skipping.
+2. Resolve each candidate through all layers to its current `DataFragment`.
+   Drop it if it was removed or no longer contains the row ID.
+3. Return the copy whose row is not soft-deleted.
+
+Stopping at the first match can return a deleted copy.
+
 ## Packed sorted tables
 
 Each `_meta/sst/<id>.sst` pack stores one domain and one leaf schema, laid out
@@ -417,7 +489,7 @@ Per-role section rules (forbidden sections must have offset `0` and length `0`):
 | Pack role | Reference message | Leaf schema | `LayoutDictionary` | Leaf directory | Roaring filter |
 |---|---|---|---|---|---|
 | Fragment L2 base | `FragmentBasePackRef` | `fragment_base` | Optional (required if any file or overlay exists) | Forbidden (`0`; `l2_leaves` is authoritative) | Forbidden (`0`) |
-| Fragment delta (L0/L1) | `FragmentDeltaPackRef` | `fragment_delta` | Optional (required if any row sets `upsert_files` or `upsert_overlays`) | Required (`FragmentDeltaLeafDirectory`) | Optional (exact touched IDs) |
+| Fragment delta (L0/L1) | `FragmentDeltaPackRef` | `fragment_delta` | Optional (required if any row sets `upsert_files` or `upsert_overlays`) | Required (`FragmentDeltaLeafDirectory`) | Required on spilled L0 packs, optional on L1 (exact touched IDs) |
 | Index L2 base | `IndexPackRef` | `index_base` | Forbidden (`0`) | Required (`IndexLeafDirectory`) | Forbidden (`0`) |
 | Index delta (L0/L1) | `IndexPackRef` | `index_delta` | Forbidden (`0`) | Required (`IndexLeafDirectory`) | Forbidden (`0`) |
 
@@ -430,6 +502,9 @@ Wire rules:
   uncompressed 32-bit portable Roaring bitmap format and must record the exact
   set of `fragment_id`s in the pack's leaves (including removals), with no
   false positives or false negatives.
+- **Removed IDs**: `FragmentDeltaLeafDirectory.removed_fragment_ids` must record
+  exactly the `fragment_id`s of the pack's `remove_fragment` actions, and must be
+  empty bytes when there are none.
 - **Directory agreement**: On L2 fragment base packs, `leaf_count` must equal
   the number of `l2_leaves` entries referencing that pack. On delta and index
   packs, `leaf_count` must equal `entries.len()` in the decoded leaf directory
@@ -687,6 +762,10 @@ commit must never delete an object inherited from an earlier version.
   fragments at 256 fragments per leaf), an external superblock is larger than a
   fixed-fanout tree root and L2 compaction rewrites it, in exchange for zero
   interior-node hops on cold lookups.
+- **Row ID bounds get wider with updates**: Appends give each leaf its own range
+  of row IDs. Updated rows keep their IDs when they move, so leaves holding them
+  cover wider, overlapping ranges and lookups skip less. A separate row ID index
+  is left out of Manifest LSM v1.
 - **Minimal delta action set**: `FragmentDeltaAction` provides only
   `upsert_fragment`, `replace_deletion_file`, and `remove_fragment` (omitting
   fine-grained `add_data_file` / `replace_data_file` variants). This keeps
