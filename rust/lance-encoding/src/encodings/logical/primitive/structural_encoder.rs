@@ -3789,7 +3789,8 @@ impl PrimitiveStructuralEncoder {
                     .layers
                     .iter()
                     .map(|layer| match layer {
-                        sparse::SparseStructuralLayerPlan::Validity { validity, .. } => {
+                        sparse::SparseStructuralLayerPlan::Validity { validity, .. }
+                        | sparse::SparseStructuralLayerPlan::FixedSizeList { validity, .. } => {
                             validity.deep_size() as u64
                         }
                         sparse::SparseStructuralLayerPlan::List {
