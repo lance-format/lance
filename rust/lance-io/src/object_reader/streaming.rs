@@ -144,7 +144,7 @@ pub async fn read_stream_with_meta(
 
 /// Stream one admitted immutable object's exact range. Resume only using the
 /// same usable condition selected from its independent HEAD.
-pub(crate) async fn read_exact_range_stream(
+pub async fn read_exact_range_stream(
     storage: Arc<dyn StorageBackend>,
     path: &Path,
     options: GetOptions,
