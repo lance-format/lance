@@ -725,6 +725,55 @@ public class VectorSearchTest {
     }
   }
 
+  @Test
+  void testRequireFullVectorSearch() throws Exception {
+    assertEquals("auto", ScanOptions.SearchIndexPolicy.AUTO.toRustString());
+    assertEquals("require_full", ScanOptions.SearchIndexPolicy.REQUIRE_FULL.toRustString());
+    assertEquals(
+        ScanOptions.SearchIndexPolicy.AUTO,
+        new ScanOptions.Builder().build().getSearchIndexPolicy());
+
+    try (TestVectorDataset fixture =
+        new TestVectorDataset(tempDir.resolve("test_require_full_vector_search"))) {
+      try (Dataset dataset = fixture.create()) {
+        fixture.createIndex(dataset);
+      }
+      ScanOptions requireFull =
+          new ScanOptions.Builder()
+              .columns(Collections.singletonList("i"))
+              .nearest(
+                  new Query.Builder()
+                      .setColumn(TestVectorDataset.vectorColumnName)
+                      .setKey(new float[32])
+                      .setK(6)
+                      .build())
+              .searchIndexPolicy(ScanOptions.SearchIndexPolicy.REQUIRE_FULL)
+              .build();
+
+      try (Dataset dataset = fixture.appendNewData()) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> {
+                  try (Scanner scanner = dataset.newScan(requireFull);
+                      ArrowReader reader = scanner.scanBatches()) {
+                    reader.loadNextBatch();
+                  }
+                });
+        assertTrue(error.getMessage().contains("5 of 6 fragments"), error.getMessage());
+
+        ScanOptions selected =
+            new ScanOptions.Builder(requireFull).fragmentIds(Arrays.asList(0, 1, 2, 3, 4)).build();
+        try (Scanner scanner = dataset.newScan(selected);
+            ArrowReader reader = scanner.scanBatches()) {
+          assertTrue(reader.loadNextBatch());
+          assertEquals(6, reader.getVectorSchemaRoot().getRowCount());
+          assertFalse(reader.loadNextBatch());
+        }
+      }
+    }
+  }
+
   private static class TestCase {
     final Optional<String> filter;
     final Optional<Integer> limit;

@@ -217,6 +217,11 @@ impl Scanner {
         let (vector_type, element_type) = get_vector_type(self.dataset.schema(), &q.column)?;
 
         let column_id = self.dataset.schema().field_id(q.column.as_str())?;
+        let target_fragment_count = self
+            .fragments
+            .as_deref()
+            .unwrap_or_else(|| self.dataset.fragments())
+            .len();
         let use_index = q.use_index;
         let indices = if use_index {
             self.dataset.load_indices().await?
@@ -481,6 +486,14 @@ impl Scanner {
             if index_segments.iter().all(is_definition_only_segment)
                 || (self.quantized_refine_factor.is_some() && self.dataset.fragments().is_empty())
             {
+                self.check_full_search_coverage(
+                    "vector",
+                    &q.column,
+                    target_fragment_count,
+                    target_fragment_count,
+                    false,
+                    false,
+                )?;
                 return Ok(Arc::new(EmptyExec::new(knn_empty_result_schema(
                     self.is_batch_nearest,
                 ))));
@@ -511,6 +524,25 @@ impl Scanner {
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
             let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
+            let selected_for_coverage = if self.index_segments.is_some() && self.fragments.is_none()
+            {
+                0
+            } else {
+                target_fragment_count
+            };
+            let unknown_coverage = stale_rows.has_stale_unknown_coverage()
+                || (self.fragments.is_some()
+                    && index_segments
+                        .iter()
+                        .any(|segment| segment.fragment_bitmap.is_none()));
+            self.check_full_search_coverage(
+                "vector",
+                &q.column,
+                selected_for_coverage,
+                fallback_fragments.len(),
+                !stale_rows.is_empty(),
+                unknown_coverage,
+            )?;
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
                 if self
@@ -673,6 +705,14 @@ impl Scanner {
 
             self.drop_zero_queries(knn_node, &zero_queries)
         } else {
+            self.check_full_search_coverage(
+                "vector",
+                &q.column,
+                target_fragment_count,
+                target_fragment_count,
+                false,
+                false,
+            )?;
             if let Some(factor) = self.quantized_refine_factor {
                 // The chosen index answers by flat search when it is still awaiting
                 // training or covers none of the searched fragments, as long as it

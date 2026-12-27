@@ -80,7 +80,7 @@ use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
     OrderedIndexDecline, OrderedIndexMode, QueryFilter, ScalarIndexPolicy, ScanRangePlan, Scanner,
-    validate_batch_size,
+    SearchIndexPolicy, validate_batch_size,
 };
 
 type PlanWithDecline = (Arc<dyn ExecutionPlan>, Option<OrderedIndexDecline>);
@@ -963,6 +963,72 @@ impl Scanner {
         Ok(())
     }
 
+    fn validate_full_search_index_options(&self) -> Result<()> {
+        if self.nearest.is_none() && self.full_text_query.is_none() {
+            return Err(Error::invalid_input(
+                "search_index_policy=require_full requires nearest or full_text_search",
+            ));
+        }
+        let incompatible = [
+            ("fast_search", self.fast_search),
+            (
+                "use_index=false",
+                self.nearest.as_ref().is_some_and(|query| !query.use_index),
+            ),
+            ("minhash_search", self.minhash_query.is_some()),
+            ("query filter", self.filter.query_filter.is_some()),
+            ("pagination", self.pagination.is_some()),
+            ("include_deleted_rows", self.include_deleted_rows),
+        ];
+        if let Some((option, _)) = incompatible.into_iter().find(|(_, set)| *set) {
+            return Err(Error::invalid_input(format!(
+                "search_index_policy=require_full is incompatible with {option}"
+            )));
+        }
+        if let Some(fragments) = &self.fragments
+            && (has_repeated_fragment_ids(fragments)
+                || fragments
+                    .iter()
+                    .any(|f| self.dataset.find_fragment(f.id) != Some(f)))
+        {
+            return Err(Error::invalid_input(
+                "search_index_policy=require_full requires unique fragments from the scan snapshot",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_full_search_coverage(
+        &self,
+        kind: &str,
+        column: &str,
+        selected: usize,
+        uncovered: usize,
+        has_stale_rows: bool,
+        unknown_coverage: bool,
+    ) -> Result<()> {
+        if self.search_index_policy != SearchIndexPolicy::RequireFull {
+            return Ok(());
+        }
+        if unknown_coverage {
+            return Err(Error::invalid_input(format!(
+                "search_index_policy=require_full: {kind} index on column '{column}' has unknown fragment or overlay coverage"
+            )));
+        }
+        if has_stale_rows {
+            return Err(Error::invalid_input(format!(
+                "search_index_policy=require_full cannot replay stale {kind} index rows on column '{column}' after an overlay"
+            )));
+        }
+        if selected > 0 && uncovered > 0 {
+            return Err(Error::invalid_input(format!(
+                "search_index_policy=require_full: {kind} index on column '{column}' covers {} of {selected} fragments in the scan",
+                selected.saturating_sub(uncovered)
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn validate_options(&self) -> Result<()> {
         if let Some(minimum) = self.minimum_should_match {
             let Some(lance_index::scalar::inverted::query::FtsQuery::Boolean(query)) =
@@ -990,6 +1056,9 @@ impl Scanner {
         }
         if self.scalar_index_policy == ScalarIndexPolicy::RequireFull {
             self.validate_full_scalar_index_options()?;
+        }
+        if self.search_index_policy == SearchIndexPolicy::RequireFull {
+            self.validate_full_search_index_options()?;
         }
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
@@ -2044,11 +2113,13 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
-    use lance_index::scalar::ScalarIndexParams;
+    use lance_index::scalar::inverted::query::{BooleanQuery, MatchQuery, Occur, PhraseQuery};
+    use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
     use lance_io::storage::StorageParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
     use lance_select::{MaskDomain, RowAddrMask, RowAddrTreeMap};
+    use lance_table::format::overlay::OverlayCoverage;
     use rstest::rstest;
 
     use crate::dataset::Dataset;
@@ -2059,6 +2130,7 @@ mod tests {
     use crate::dataset::scanner::test_dataset::{
         TestVectorDataset, assert_scan_slice_matches, batch_knn_two_queries, find_filtered_read,
     };
+    use crate::dataset::tests::commit_overlay;
 
     use crate::index::DatasetIndexExt;
     use crate::io::exec::filtered_read::FilteredReadPlan;
@@ -2686,6 +2758,251 @@ mod tests {
         let error = scan.create_plan().await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains(reason), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_vector_index_checks_selected_fragments() -> Result<()> {
+        let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        let query_vector = arrow_array::Float32Array::from(vec![0.0; 32]);
+        let mut scan = test_ds.dataset.scan();
+        scan.nearest("vec", &query_vector, 10)?
+            .search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("0 of 2 fragments"), "{error}");
+
+        test_ds.make_vector_index().await?;
+        test_ds.append_new_data().await?;
+        let mut scan = test_ds.dataset.scan();
+        scan.nearest("vec", &query_vector, 10)?
+            .search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("2 of 3 fragments"), "{error}");
+
+        scan.search_index_policy(SearchIndexPolicy::Auto);
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 10);
+
+        scan.with_fragments(test_ds.dataset.fragments()[..2].to_vec())
+            .search_index_policy(SearchIndexPolicy::RequireFull)
+            .refine(2);
+        let required = scan.try_into_batch().await?;
+        assert_eq!(required.num_rows(), 10);
+        scan.search_index_policy(SearchIndexPolicy::Auto);
+        assert_eq!(required, scan.try_into_batch().await?);
+
+        scan.with_fragments(vec![])
+            .search_index_policy(SearchIndexPolicy::RequireFull);
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_vector_rejects_stale_overlay_rows() -> Result<()> {
+        let dataset =
+            crate::dataset::tests::create_vector_overlay_dataset(true, MaskDomain::RowAddress)
+                .await;
+        let query_vector = arrow_array::Float32Array::from(vec![1.0; 8]);
+        let mut scan = dataset.scan();
+        scan.nearest("vec", &query_vector, 3)?;
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 3);
+
+        scan.search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("cannot replay stale vector index rows"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_vector_preserves_segment_only_search() -> Result<()> {
+        let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        test_ds.make_vector_index().await?;
+        let segment = test_ds.dataset.load_indices().await?[0].uuid;
+        test_ds.append_new_data().await?;
+
+        let mut scan = test_ds.dataset.scan();
+        scan.nearest("vec", &arrow_array::Float32Array::from(vec![0.0; 32]), 10)?
+            .with_index_segments(vec![segment])?
+            .search_index_policy(SearchIndexPolicy::RequireFull);
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 10);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_coverage_rejects_unknown() -> Result<()> {
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        let mut scan = test_ds.dataset.scan();
+        scan.search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan
+            .check_full_search_coverage("vector", "vec", 2, 0, false, true)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("unknown fragment or overlay coverage")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_fts_index_checks_selected_fragments() -> Result<()> {
+        let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        let mut scan = test_ds.dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new_query(
+            MatchQuery::new("s".into())
+                .with_column(Some("s".into()))
+                .into(),
+        ))?
+        .search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("0 of 2 fragments"), "{error}");
+
+        test_ds.make_fts_index().await?;
+        test_ds.append_new_data().await?;
+        let unindexed_files = test_ds.dataset.fragments()[2]
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect::<Vec<_>>();
+        let tracker = Arc::new(IOTracker::default());
+        let dataset = DatasetBuilder::from_uri(test_ds.tmp_dir.as_str())
+            .with_store_params(StorageParams {
+                backend_wrappers: vec![tracker.clone()],
+                ..Default::default()
+            })
+            .load()
+            .await?;
+        let match_query = FullTextSearchQuery::new_query(
+            MatchQuery::new("s".into())
+                .with_column(Some("s".into()))
+                .into(),
+        );
+        let phrase_query = FullTextSearchQuery::new_query(
+            PhraseQuery::new("s 0".into())
+                .with_column(Some("s".into()))
+                .into(),
+        );
+        let boolean_query = FullTextSearchQuery::new_query(
+            BooleanQuery::new([(
+                Occur::Must,
+                MatchQuery::new("s".into())
+                    .with_column(Some("s".into()))
+                    .into(),
+            )])
+            .into(),
+        );
+        for query in [match_query, phrase_query, boolean_query] {
+            let mut scan = dataset.scan();
+            scan.full_text_search(query.clone())?
+                .search_index_policy(SearchIndexPolicy::RequireFull);
+            let error = scan.create_plan().await.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("2 of 3 fragments"), "{error}");
+
+            scan.with_fragments(dataset.fragments()[..2].to_vec());
+            let required = scan.try_into_batch().await?;
+            assert!(required.num_rows() > 0);
+            let stats = tracker.incremental_stats();
+            for path in &unindexed_files {
+                assert!(
+                    !stats
+                        .requests
+                        .iter()
+                        .any(|request| request.path.as_ref().ends_with(path)),
+                    "selected-scope FTS read unindexed fragment file {path}"
+                );
+            }
+            scan.search_index_policy(SearchIndexPolicy::Auto);
+            assert_eq!(required.num_rows(), scan.try_into_batch().await?.num_rows());
+            tracker.incremental_stats();
+        }
+
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new("s".into()))?
+            .with_fragments(vec![])
+            .search_index_policy(SearchIndexPolicy::RequireFull);
+        assert_eq!(scan.try_into_batch().await?.num_rows(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_fts_rejects_stale_overlay_rows() -> Result<()> {
+        let mut test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        test_ds.make_fts_index().await?;
+        let text_field = test_ds.dataset.schema().field_id("s")?;
+        let dataset = commit_overlay(
+            test_ds.dataset.clone(),
+            "require_full_fts_stale",
+            0,
+            &[text_field],
+            OverlayCoverage::dense([0].into_iter().collect()),
+            vec![Arc::new(arrow_array::StringArray::from(vec!["s-overlay"]))],
+        )
+        .await;
+
+        let mut scan = dataset.scan();
+        scan.full_text_search(FullTextSearchQuery::new("s".into()))?;
+        assert!(scan.try_into_batch().await?.num_rows() > 0);
+
+        scan.search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan.create_plan().await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("cannot replay stale full-text index rows"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn require_full_search_rejects_incompatible_options() -> Result<()> {
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false).await?;
+        let mut scan = test_ds.dataset.scan();
+        scan.search_index_policy(SearchIndexPolicy::RequireFull);
+        let error = scan.validate_options().unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("requires nearest"), "{error}");
+
+        let cases: [(&str, fn(&mut Scanner)); 5] = [
+            ("fast_search", |scan| {
+                scan.fast_search();
+            }),
+            ("use_index=false", |scan| {
+                scan.use_index(false);
+            }),
+            ("pagination", |scan| {
+                scan.paginate(crate::dataset::scanner::PageRequest::new(
+                    std::num::NonZeroUsize::MIN,
+                ));
+            }),
+            ("include_deleted_rows", |scan| {
+                scan.include_deleted_rows();
+            }),
+            ("query filter", |scan| {
+                scan.filter_query(QueryFilter::Fts(FullTextSearchQuery::new("s".into())))
+                    .unwrap();
+            }),
+        ];
+        for (option, configure) in cases {
+            let mut scan = test_ds.dataset.scan();
+            scan.nearest("vec", &arrow_array::Float32Array::from(vec![0.0; 32]), 10)?
+                .search_index_policy(SearchIndexPolicy::RequireFull);
+            configure(&mut scan);
+            let error = scan.validate_options().unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(option), "{error}");
+        }
         Ok(())
     }
 

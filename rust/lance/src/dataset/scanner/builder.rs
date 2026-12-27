@@ -62,7 +62,7 @@ use super::vector::VectorRefinement;
 use super::{
     BATCH_SIZE_FALLBACK, ColumnOrdering, DecodedColumnWidths, ExprFilter, FlatKnnPrefilter,
     LanceFilter, MaterializationStyle, OrderedIndexMode, QueryFilter, ScalarIndexPolicy,
-    ScalarIndexSelection, Scanner, get_default_batch_size,
+    ScalarIndexSelection, Scanner, SearchIndexPolicy, get_default_batch_size,
 };
 
 impl Scanner {
@@ -113,6 +113,7 @@ impl Scanner {
             fast_search: false,
             use_scalar_index: true,
             scalar_index_policy: ScalarIndexPolicy::default(),
+            search_index_policy: SearchIndexPolicy::default(),
             ignored_scalar_index_names: HashSet::new(),
             ordered_index: OrderedIndexMode::default(),
             include_deleted_rows: false,
@@ -895,6 +896,35 @@ impl Scanner {
     /// ```
     pub fn scalar_index_policy(&mut self, policy: ScalarIndexPolicy) -> &mut Self {
         self.scalar_index_policy = policy;
+        self
+    }
+
+    /// Set the vector and full-text index coverage policy for this search.
+    ///
+    /// [`SearchIndexPolicy::Auto`] preserves the usual fallback behavior.
+    /// [`SearchIndexPolicy::RequireFull`] fails planning with [`Error::InvalidInput`]
+    /// unless the selected fragments are fully covered without replaying stale
+    /// overlay rows. Full coverage does not make an approximate vector search exact.
+    /// Full-text statistics and expanded vocabularies use only the selected index
+    /// domain, avoiding reads from unindexed fragments outside that domain.
+    ///
+    /// [`Self::fast_search`], pagination, hybrid query filters and explicitly
+    /// disabling index use are incompatible with this policy.
+    ///
+    /// ```
+    /// # use arrow_array::Float32Array;
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::SearchIndexPolicy;
+    /// # async fn example(dataset: &Dataset) -> Result<()> {
+    /// let mut scan = dataset.scan();
+    /// scan.nearest("vector", &Float32Array::from(vec![1.0, 0.0]), 10)?
+    ///     .search_index_policy(SearchIndexPolicy::RequireFull);
+    /// let rows = scan.try_into_stream().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn search_index_policy(&mut self, policy: SearchIndexPolicy) -> &mut Self {
+        self.search_index_policy = policy;
         self
     }
 

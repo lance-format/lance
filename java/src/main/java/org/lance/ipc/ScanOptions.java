@@ -46,6 +46,25 @@ public class ScanOptions {
     }
   }
 
+  /** Coverage required for vector and full-text search. See {@link Builder#searchIndexPolicy}. */
+  public enum SearchIndexPolicy {
+    /** Allow flat-search fallback, subject to the fast search setting. */
+    AUTO("auto"),
+    /** Require index coverage on every selected fragment without stale-row replay. */
+    REQUIRE_FULL("require_full");
+
+    private final String rustValue;
+
+    SearchIndexPolicy(String rustValue) {
+      this.rustValue = rustValue;
+    }
+
+    /** Returns the name the Rust binding parses. */
+    public String toRustString() {
+      return rustValue;
+    }
+  }
+
   /** Whether a scan may read a B-tree index in key order to serve the column orderings. */
   public enum OrderedIndexMode {
     /** Always sort. */
@@ -108,6 +127,7 @@ public class ScanOptions {
   private final Optional<List<ColumnOrdering>> columnOrderings;
   private final boolean useScalarIndex;
   private final ScalarIndexPolicy scalarIndexPolicy;
+  private final SearchIndexPolicy searchIndexPolicy;
   private final Optional<List<String>> ignoredScalarIndices;
   private final OrderedIndexMode orderedIndex;
   private final Optional<ByteBuffer> substraitAggregate;
@@ -312,6 +332,7 @@ public class ScanOptions {
         columnOrderings,
         useScalarIndex,
         ScalarIndexPolicy.AUTO,
+        SearchIndexPolicy.AUTO,
         Optional.empty(),
         OrderedIndexMode.AUTO,
         substraitAggregate,
@@ -348,6 +369,7 @@ public class ScanOptions {
       Optional<List<ColumnOrdering>> columnOrderings,
       boolean useScalarIndex,
       ScalarIndexPolicy scalarIndexPolicy,
+      SearchIndexPolicy searchIndexPolicy,
       Optional<List<String>> ignoredScalarIndices,
       OrderedIndexMode orderedIndex,
       Optional<ByteBuffer> substraitAggregate,
@@ -406,6 +428,7 @@ public class ScanOptions {
     this.columnOrderings = columnOrderings;
     this.useScalarIndex = useScalarIndex;
     this.scalarIndexPolicy = scalarIndexPolicy;
+    this.searchIndexPolicy = searchIndexPolicy;
     ignoredScalarIndices.ifPresent(
         names -> {
           for (String name : names) {
@@ -673,6 +696,11 @@ public class ScanOptions {
     return scalarIndexPolicy;
   }
 
+  /** Returns the vector and full-text index coverage policy. */
+  public SearchIndexPolicy getSearchIndexPolicy() {
+    return searchIndexPolicy;
+  }
+
   /**
    * Get scalar index names ignored during expression-filter planning.
    *
@@ -776,6 +804,7 @@ public class ScanOptions {
         .add("columnOrdering", columnOrderings)
         .add("useScalarIndex", useScalarIndex)
         .add("scalarIndexPolicy", scalarIndexPolicy)
+        .add("searchIndexPolicy", searchIndexPolicy)
         .add("ignoredScalarIndices", ignoredScalarIndices.orElse(null))
         .add("orderedIndex", orderedIndex)
         .add("fastSearch", fastSearch)
@@ -818,6 +847,7 @@ public class ScanOptions {
     private Optional<List<ColumnOrdering>> columnOrderings = Optional.empty();
     private boolean useScalarIndex = true;
     private ScalarIndexPolicy scalarIndexPolicy = ScalarIndexPolicy.AUTO;
+    private SearchIndexPolicy searchIndexPolicy = SearchIndexPolicy.AUTO;
     private Optional<List<String>> ignoredScalarIndices = Optional.empty();
     private OrderedIndexMode orderedIndex = OrderedIndexMode.AUTO;
     private boolean fastSearch = false;
@@ -863,6 +893,7 @@ public class ScanOptions {
       this.columnOrderings = options.getColumnOrderings();
       this.useScalarIndex = options.isUseScalarIndex();
       this.scalarIndexPolicy = options.getScalarIndexPolicy();
+      this.searchIndexPolicy = options.getSearchIndexPolicy();
       this.ignoredScalarIndices = options.getIgnoredScalarIndices();
       this.orderedIndex = options.getOrderedIndex();
       this.fastSearch = options.isFastSearch();
@@ -1235,6 +1266,22 @@ public class ScanOptions {
     }
 
     /**
+     * Set the vector and full-text index coverage policy. The default is {@link
+     * SearchIndexPolicy#AUTO}.
+     *
+     * <p>{@link SearchIndexPolicy#REQUIRE_FULL} fails planning if any selected fragment is
+     * unindexed or stale index rows need replay. It does not make approximate vector search exact.
+     * Full-text statistics and vocabulary expansion use only the selected index domain. Fast
+     * search, pagination, query filters, deleted-row inclusion and vector search with index use
+     * disabled are incompatible with this mode.
+     */
+    public Builder searchIndexPolicy(SearchIndexPolicy policy) {
+      this.searchIndexPolicy =
+          Preconditions.checkNotNull(policy, "searchIndexPolicy cannot be null");
+      return this;
+    }
+
+    /**
      * Ignore named scalar indices from expression-filter planning and ordered reads.
      *
      * <p>Other scalar indices remain eligible, and the original filter is still evaluated for rows
@@ -1403,6 +1450,7 @@ public class ScanOptions {
           columnOrderings,
           useScalarIndex,
           scalarIndexPolicy,
+          searchIndexPolicy,
           ignoredScalarIndices,
           orderedIndex,
           substraitAggregate,
