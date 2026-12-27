@@ -539,3 +539,109 @@ async fn test_take_snapshot_isolation_manifest_view_detached_and_concurrent_adva
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn test_current_fragment_bitmap_swaps_clones_and_in_place_edits() {
+    use roaring::RoaringBitmap;
+
+    let (_dir, v1) = number_table(None, &[&[], &[]]).await;
+    let store = &v1.state.storage;
+    let base = &v1.state.base;
+
+    // 1. Normal open borrows TableState.fragment_bitmap directly without allocating.
+    assert!(matches!(
+        v1.view().current_fragment_bitmap(),
+        Cow::Borrowed(bm) if std::ptr::eq(bm, v1.state.fragment_bitmap.as_ref())
+    ));
+    assert_eq!(
+        *v1.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1])
+    );
+
+    let v2_frag = write_fragment_batch(store, base, "bm_v2.lance", 0, &[10, 11]).await;
+    let v2 = CommitBuilder::new(v1.clone())
+        .execute(Transaction::new(
+            v1.version_id(),
+            Operation::Append {
+                fragments: vec![v2_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let v3_frag = write_fragment_batch(store, base, "bm_v3.lance", 0, &[20, 21]).await;
+    let v3 = CommitBuilder::new(v2.clone())
+        .execute(Transaction::new(
+            v2.version_id(),
+            Operation::Append {
+                fragments: vec![v3_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    // 2. Direct manifest swaps reflect the active manifest without mutating state.
+    let mut handle = v1.clone();
+    handle.manifest = v2.manifest.clone();
+    assert_eq!(
+        *handle.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2])
+    );
+    handle.manifest = v3.manifest.clone();
+    assert_eq!(
+        *handle.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2, 3])
+    );
+    assert_eq!(
+        *v1.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1])
+    );
+
+    // 3. Unique-owner Arc::make_mut twice with a read before each edit stays accurate.
+    let (_mut_dir, mut mutated) = number_table(None, &[&[], &[]]).await;
+    assert_eq!(
+        *mutated.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1])
+    );
+    let mut frag_a = mutated.manifest.fragments[0].clone();
+    frag_a.id = 10;
+    Arc::make_mut(&mut Arc::make_mut(&mut mutated.manifest).fragments).push(frag_a);
+    assert_eq!(
+        *mutated.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 10])
+    );
+    let mut frag_b = mutated.manifest.fragments[0].clone();
+    frag_b.id = 20;
+    Arc::make_mut(&mut Arc::make_mut(&mut mutated.manifest).fragments).push(frag_b);
+    assert_eq!(
+        *mutated.view().current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 10, 20])
+    );
+
+    // 4. Detached TableView reflects its manifest.
+    let detached = TableView::new(&v1.state, &v2.manifest, &v1.refs);
+    assert_eq!(
+        *detached.current_fragment_bitmap(),
+        RoaringBitmap::from_iter([0_u32, 1, 2])
+    );
+
+    // 5. Stress repeated swaps and verify swapped-out manifests and the handle drop cleanly.
+    let mut weak_swapped = Vec::new();
+    let mut swap_handle = v1.clone();
+    for i in 0..128_u64 {
+        let mut next = (*v1.manifest).clone();
+        let mut extra = next.fragments[0].clone();
+        extra.id = 100 + i;
+        Arc::make_mut(&mut next.fragments).push(extra);
+        let next = Arc::new(next);
+        weak_swapped.push(Arc::downgrade(&next));
+        swap_handle.manifest = next;
+        assert_eq!(
+            *swap_handle.view().current_fragment_bitmap(),
+            RoaringBitmap::from_iter([0_u32, 1, (100 + i) as u32])
+        );
+    }
+    drop(swap_handle);
+    assert!(weak_swapped.iter().all(|w| w.strong_count() == 0));
+}
