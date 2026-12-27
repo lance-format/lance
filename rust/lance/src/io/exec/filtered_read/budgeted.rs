@@ -9,6 +9,7 @@ use std::panic::AssertUnwindSafe;
 
 use tokio_util::sync::CancellationToken;
 
+use super::stream::concat_or_split;
 use super::*;
 
 pub(super) type FragmentUnit = (Arc<OpenedFragmentRead>, ReadUnit);

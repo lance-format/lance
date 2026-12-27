@@ -23,12 +23,16 @@ use lance::Error as LanceError;
 
 /// Return the `retryable` flag for a commit-conflict error.
 ///
-/// Mirrors the Rust conflict contract: `RetryableCommitConflict` and
-/// `CommitConflict` (commit-step retries exhausted, safe to retry) are
-/// retryable; `IncompatibleTransaction` (a conflict retrying cannot fix) is not.
+/// Mirrors the Rust conflict contract: `RetryableCommitConflict`,
+/// `CommitConflict` (commit-step retries exhausted, safe to retry) and
+/// `TooMuchWriteContention` (conflict retries or `retry_timeout` exhausted)
+/// are retryable; `IncompatibleTransaction` (a conflict retrying cannot fix)
+/// is not.
 fn commit_conflict_retryable(err: &LanceError) -> bool {
     match err {
-        LanceError::RetryableCommitConflict { .. } | LanceError::CommitConflict { .. } => true,
+        LanceError::RetryableCommitConflict { .. }
+        | LanceError::CommitConflict { .. }
+        | LanceError::TooMuchWriteContention { .. } => true,
         LanceError::IncompatibleTransaction { .. } => false,
         _ => false,
     }
@@ -52,10 +56,21 @@ fn commit_conflict_error(py: Python<'_>, err: &LanceError, retryable: bool) -> P
     }
 }
 
+/// Return the Python exception that user code (such as an `add_columns` UDF)
+/// raised inside Lance, so it reaches the caller unchanged.
+fn user_python_error(err: &LanceError) -> Option<PyErr> {
+    let py_err = err.external_source()?.downcast_ref::<PyErr>()?;
+    Some(Python::attach(|py| py_err.clone_ref(py)))
+}
+
 pub(crate) fn io_or_commit_conflict(err: LanceError) -> PyErr {
+    if let Some(py_err) = user_python_error(&err) {
+        return py_err;
+    }
     match err.find_root() {
         root @ (LanceError::RetryableCommitConflict { .. }
         | LanceError::CommitConflict { .. }
+        | LanceError::TooMuchWriteContention { .. }
         | LanceError::IncompatibleTransaction { .. }) => {
             Python::attach(|py| commit_conflict_error(py, root, commit_conflict_retryable(root)))
         }
@@ -124,6 +139,9 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
         let Err(err) = &self else {
             return Ok(self.unwrap());
         };
+        if let Some(py_err) = user_python_error(err) {
+            return Err(py_err);
+        }
         // Classify by the root error so a coalesced `Error::Shared(..)` from a
         // shared cache/IO future maps to the same Python exception as the error
         // it wraps, rather than falling through to a generic RuntimeError.
@@ -137,6 +155,7 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
             LanceError::Timeout { .. } => Err(PyTimeoutError::new_err(err.to_string())),
             root @ (LanceError::RetryableCommitConflict { .. }
             | LanceError::CommitConflict { .. }
+            | LanceError::TooMuchWriteContention { .. }
             | LanceError::IncompatibleTransaction { .. }) => {
                 let retryable = commit_conflict_retryable(root);
                 Python::attach(|py| Err(commit_conflict_error(py, root, retryable)))
@@ -162,6 +181,9 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
         let Err(err) = &self else {
             return Ok(self.unwrap());
         };
+        if let Some(py_err) = user_python_error(err) {
+            return Err(py_err);
+        }
         if let Some(version) = err.append_already_committed_version() {
             return Python::attach(|py| {
                 let exception = PyModule::import(py, "lance.commit")?
@@ -174,6 +196,7 @@ impl<T> PythonErrorExt<T> for std::result::Result<T, LanceError> {
             LanceError::Timeout { .. } => Err(PyTimeoutError::new_err(err.to_string())),
             root @ (LanceError::RetryableCommitConflict { .. }
             | LanceError::CommitConflict { .. }
+            | LanceError::TooMuchWriteContention { .. }
             | LanceError::IncompatibleTransaction { .. }) => {
                 let retryable = commit_conflict_retryable(root);
                 Python::attach(|py| Err(commit_conflict_error(py, root, retryable)))

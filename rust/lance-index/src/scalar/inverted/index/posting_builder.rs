@@ -1125,17 +1125,14 @@ impl PostingListBuilder {
             self.posting_tail_codec,
             self.block_size(),
         );
-        for (doc_id, freq, positions) in self.iter() {
+        let _ = self.for_each_entry_slice(|doc_id, freq, positions| {
             cursor += removed_before(&removed[cursor..], doc_id);
             if cursor < removed.len() && removed[cursor] == doc_id {
-                continue;
+                return Ok::<(), ()>(());
             }
-            let positions = match positions {
-                Some(positions) => PositionRecorder::Position(positions.into()),
-                None => PositionRecorder::Count(freq),
-            };
-            new_builder.add(doc_id - cursor as u32, positions);
-        }
+            new_builder.add_slice(doc_id - cursor as u32, freq, positions);
+            Ok(())
+        });
 
         *self = new_builder;
     }

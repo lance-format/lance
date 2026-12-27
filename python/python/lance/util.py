@@ -313,6 +313,7 @@ def validate_vector_index(
         If less than this fraction of vectors pass, a ValueError will be raised.
     """
 
+    dataset = _whole_dataset(dataset)
     data = (
         dataset.to_table(columns=[column])
         if sample_size is None
