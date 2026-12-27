@@ -180,7 +180,6 @@ impl ListOptions {
 
 /// Metadata and capabilities from the source HEAD. Keep its stream payload
 /// out of the copy future: the payload is Send, but borrowing it is not.
-#[derive(Debug)]
 struct AdmittedCopySource {
     meta: ObjectMeta,
     conditions: Option<ConditionalGetSupport>,

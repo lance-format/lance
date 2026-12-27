@@ -1334,7 +1334,7 @@ impl InvertedIndex {
         } else {
             store.io_parallelism().max(1)
         };
-        Ok(concurrency)
+        Ok(concurrency.min(partitions.len().max(1)))
     }
 
     #[cfg(test)]
