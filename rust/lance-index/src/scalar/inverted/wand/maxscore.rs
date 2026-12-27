@@ -18,8 +18,8 @@ use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_smallvec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
 use super::bounds::{
-    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
-    score_sum_upper_bound_factor,
+    CompetitiveFloorMode, exclusive_partial_score_limit, score_sum_cannot_compete,
+    score_sum_upper_bound, score_sum_upper_bound_factor,
 };
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
@@ -1040,6 +1040,54 @@ fn bm25_tf_from_caches(
     Some(query_weight * bm25_doc_weight_with_norm(freq, cache[norms[doc as usize] as usize]))
 }
 
+/// The collector does not advance during this pass, so the floor and
+/// optional bound are fixed. Invert the widened comparison once per batch,
+/// then visit the surviving lanes from low to high to preserve posting order.
+#[inline]
+fn for_each_competitive_hit(
+    mut hits: &[(u64, u32)],
+    mut scores: &[f32],
+    remaining: f64,
+    floor: f32,
+    factor: f64,
+    mode: CompetitiveFloorMode,
+    mut visit: impl FnMut((u64, u32), f32),
+) {
+    debug_assert_eq!(hits.len(), scores.len());
+    // Match score_sum_cannot_compete: an inclusive floor still admits ties.
+    // Use the scalar predicate for exceptional inputs and partial groups.
+    if floor > 0.0 && floor.is_finite() && hits.len() >= 8 {
+        let cutoff = if mode.is_inclusive() {
+            floor.next_down()
+        } else {
+            floor
+        };
+        if let Some(limit) = exclusive_partial_score_limit(remaining, cutoff, factor) {
+            let (groups, tail) = hits.as_chunks::<8>();
+            let (values, rest) = scores.as_chunks::<8>();
+            for (group, block) in groups.iter().zip(values) {
+                let mut rejected = 0u8;
+                for (i, &score) in block.iter().enumerate() {
+                    rejected |= u8::from(score <= limit) << i;
+                }
+                let mut keep = !rejected;
+                while keep != 0 {
+                    let i = keep.trailing_zeros() as usize;
+                    visit(group[i], block[i]);
+                    keep &= keep - 1;
+                }
+            }
+            hits = tail;
+            scores = rest;
+        }
+    }
+    for (&hit, &score) in hits.iter().zip(scores) {
+        if !cannot_compete(score, remaining, floor, factor, mode) {
+            visit(hit, score);
+        }
+    }
+}
+
 fn bulk_bm25_tf(
     query_weight: f32,
     hits: &[(u64, u32)],
@@ -1522,21 +1570,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             |freq, len| self.scorer.doc_weight(freq, len),
             &mut scratch.raw_scores,
         );
-        for (hit, &score) in hits.iter().zip(scratch.raw_scores.iter()) {
-            *num_comparisons += 1;
-            if cannot_compete(
-                score,
-                total_non_essential_bound,
-                self.threshold,
-                total_sum_upper_bound_factor,
-                self.floor_mode,
-            ) {
-                continue;
-            }
-            scratch.docs.push(hit.0);
-            scratch.ess_scores.push(score);
-            scratch.ess_freqs.push(hit.1);
-        }
+        *num_comparisons += hits.len();
+        for_each_competitive_hit(
+            hits,
+            &scratch.raw_scores,
+            total_non_essential_bound,
+            self.threshold,
+            total_sum_upper_bound_factor,
+            self.floor_mode,
+            |(doc, freq), score| {
+                scratch.docs.push(doc);
+                scratch.ess_scores.push(score);
+                scratch.ess_freqs.push(freq);
+            },
+        );
         if scratch.docs.is_empty() {
             return Ok(());
         }
@@ -1948,6 +1995,96 @@ mod tests {
                 acc.clear_slot(0);
             }
             assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[test]
+    fn competitive_hit_masks_match_scalar_in_posting_order() {
+        let hits: Vec<_> = (0..32)
+            .map(|i| ((1u64 << 32) + i as u64, 100 + i))
+            .collect();
+        let check = |scores: &[f32], remaining, floor, factor, mode| {
+            let hits = &hits[..scores.len()];
+            let expected: Vec<_> = hits
+                .iter()
+                .copied()
+                .zip(scores.iter().copied())
+                .filter(|&(_, s)| !cannot_compete(s, remaining, floor, factor, mode))
+                .map(|(hit, score)| (hit, score.to_bits()))
+                .collect();
+            let mut actual = Vec::new();
+            for_each_competitive_hit(
+                hits,
+                scores,
+                remaining,
+                floor,
+                factor,
+                mode,
+                |hit, score| {
+                    actual.push((hit, score.to_bits()));
+                },
+            );
+            assert_eq!(
+                actual, expected,
+                "{mode:?}, floor={floor}, remaining={remaining}"
+            );
+        };
+
+        for mode in [
+            CompetitiveFloorMode::Exclusive,
+            CompetitiveFloorMode::Inclusive,
+        ] {
+            let rejected = if mode.is_inclusive() {
+                0.5f32.next_down()
+            } else {
+                0.5
+            };
+            for mask in 0u32..256 {
+                // Invert the tie-boundary pattern in the second group.
+                let scores: [f32; 16] = std::array::from_fn(|i| {
+                    if (mask & (1 << (i % 8)) != 0) ^ (i >= 8) {
+                        rejected
+                    } else {
+                        rejected.next_up()
+                    }
+                });
+                check(&scores, 0.0, 0.5, 1.0, mode);
+            }
+            for floor in [
+                0.0,
+                f32::from_bits(1),
+                0.75,
+                1.0,
+                f32::MAX,
+                f32::INFINITY,
+                f32::NAN,
+            ] {
+                let scores = [
+                    floor.next_down(),
+                    floor,
+                    floor.next_up(),
+                    0.0,
+                    0.5f32.next_down(),
+                    0.5,
+                    0.5f32.next_up(),
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    -0.0,
+                    -0.25,
+                    -1.0,
+                    0.75,
+                    1.0,
+                    2.0,
+                ];
+                for n in 0..=scores.len() {
+                    for remaining in [0.0, 0.25, 0.5, f64::INFINITY] {
+                        for factor in [1.0, score_sum_upper_bound_factor(3)] {
+                            check(&scores[..n], remaining, floor, factor, mode);
+                        }
+                    }
+                }
+            }
         }
     }
 
