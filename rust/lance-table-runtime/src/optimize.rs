@@ -61,8 +61,9 @@ pub use planning::{
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, RemapResult, RemappedIndex};
 pub use repack::{
-    RepackFileSpec, RepackFragmentRequest, RepackPlanWithOutputBases,
-    execute_repack_plan_with_output_bases, plan_repack_columns_with_output_bases,
+    RepackFileSpec, RepackFragmentRequest, RepackPlanWithOutputBases, RepackedPlanFiles,
+    cleanup_repacked_plan_files, execute_repack_plan_files, execute_repack_plan_with_output_bases,
+    plan_repack_columns_for_group_actions, plan_repack_columns_with_output_bases,
 };
 
 use execution::{

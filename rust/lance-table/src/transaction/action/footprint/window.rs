@@ -4,6 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
+use super::column_group::{self, GroupStateSummary};
 use super::{ConfigMap, Conflict, ConflictCause, Footprint, Forbid, Part, Rebase, Verdict};
 use crate::format::clustering::same_field_type_identity;
 use crate::format::overlay::DataOverlayFile;
@@ -31,6 +32,10 @@ pub struct Window<'a> {
     removed_fields: HashSet<i32>,
     /// Committed fragments whose deletion file changed in the window.
     modified_deletions: OnceLock<HashSet<u64>>,
+    /// The column-group state at each end of the window, computed once when a
+    /// group part asks. All group summaries come from the root manifests, so
+    /// no group object is ever loaded here.
+    column_group_set: OnceLock<(GroupStateSummary, GroupStateSummary)>,
     /// How many fragments the check looked up, so a test can pin that the
     /// cost follows what the transactions touch rather than the table.
     #[cfg(test)]
@@ -68,6 +73,7 @@ impl<'a> Window<'a> {
             committed,
             removed_fields: removed_before,
             modified_deletions: OnceLock::new(),
+            column_group_set: OnceLock::new(),
             #[cfg(test)]
             fragment_lookups: Cell::new(0),
         }
@@ -88,6 +94,16 @@ impl<'a> Window<'a> {
                 modified.extend(footprint.did.modified_deletions.iter().copied());
             }
             modified
+        })
+    }
+
+    /// The column-group state at each end of the window.
+    fn column_group_set(&self) -> &(GroupStateSummary, GroupStateSummary) {
+        self.column_group_set.get_or_init(|| {
+            (
+                column_group::group_state_summary(self.since),
+                column_group::group_state_summary(self.latest),
+            )
         })
     }
 
@@ -202,6 +218,25 @@ impl<'a> Window<'a> {
                     manifest.base_paths.values().any(|base| &base.path == path)
                 };
                 located(since) != located(latest)
+            }
+            Part::ColumnGroupSet => {
+                let (since_state, latest_state) = self.column_group_set();
+                since_state != latest_state
+            }
+            Part::ColumnGroupName => {
+                column_group::group_name_keys(since) != column_group::group_name_keys(latest)
+            }
+            Part::ColumnGroupDefinition(group_id) => {
+                column_group::definition_summary(since, *group_id)
+                    != column_group::definition_summary(latest, *group_id)
+            }
+            Part::ColumnGroupData(group_id) => {
+                column_group::group_data_summary(since, *group_id)
+                    != column_group::group_data_summary(latest, *group_id)
+            }
+            Part::ColumnGroupFieldData(field) => {
+                column_group::group_field_data_summary(since, *field)
+                    != column_group::group_field_data_summary(latest, *field)
             }
         }
     }

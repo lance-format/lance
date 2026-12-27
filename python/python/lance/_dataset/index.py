@@ -26,6 +26,9 @@ class IndexFile:
     path: str
     size_bytes: int
     file_metadata_size_bytes: Optional[int] = None
+    digest: Optional[bytes] = None
+    """Digest of the file's raw bytes (BLAKE3-256, 32 bytes), when recorded.
+    ``None`` marks a legacy or imported file whose content is not pinned."""
 
 
 @dataclass
@@ -56,6 +59,12 @@ class Index:
     minor_version: int = 0
     """The minor version of the segment's layout within ``index_version``.
     Recorded only on tables that track index minor versions."""
+    column_group_id: Optional[int] = None
+    """The column group that owns this segment, or ``None`` for a root/global
+    segment. Ownership is explicit and independent of ``base_id``."""
+    content_digest: Optional[bytes] = None
+    """Digest of the segment's file entries (BLAKE3-256, 32 bytes), when
+    recorded. ``None`` marks a legacy or imported segment."""
 
 
 class IndexInformation(TypedDict):
@@ -69,6 +78,9 @@ class IndexInformation(TypedDict):
     version: int
     fragment_ids: Bitmap
     base_id: Optional[int]
+    column_group_id: Optional[int]
+    content_digest: Optional[bytes]
+    files: Optional[List[IndexFile]]
 
 
 class VectorIndexReader:

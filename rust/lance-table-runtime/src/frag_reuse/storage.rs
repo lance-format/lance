@@ -214,6 +214,8 @@ pub async fn build_frag_reuse_index_metadata(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     // Spares the commit's history check from reading the file back.
     if let Some(Content::External(file)) = &proto.content {
@@ -464,6 +466,8 @@ pub async fn frag_reuse_entry_appending(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     })
 }
 
@@ -527,6 +531,8 @@ pub async fn build_frag_reuse_entry(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     })
 }
 

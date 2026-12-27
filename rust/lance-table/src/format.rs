@@ -5,6 +5,8 @@ use arrow_buffer::ToByteSlice;
 use uuid::Uuid;
 
 pub(crate) mod clustering;
+pub mod column_group;
+pub mod column_manifest;
 mod encoded_fragments;
 mod fragment;
 mod index;
@@ -24,11 +26,18 @@ pub use clustering::{
     ClusteringDefinition, apply_complete_clustering_definitions,
     refuse_key_fields_that_changed_identity, same_field_identity, validate_clustering,
 };
+pub use column_group::ColumnGroupDefinition;
+pub use column_manifest::{
+    COLUMN_GROUPS_PACK_SIZE_KEY, COLUMN_MANIFESTS_DIR, ColumnFragmentData, ColumnGroupSplit,
+    ColumnManifest, ColumnManifestRef, DEFAULT_COLUMN_GROUP_PACK_SIZE,
+    MAX_COLUMN_GROUP_FILES_PER_FRAGMENT, file_top_level_fields, top_level_owner_map,
+};
 pub use fragment::*;
 pub use index::{
-    IndexDetailsCapabilities, IndexDetailsType, IndexFile, IndexMetadata,
-    index_details_are_row_addrs, index_details_type_name, index_metadata_codec,
-    list_index_files_with_sizes, register_plugin_details_capabilities_lookup,
+    CONTENT_DIGEST_DOMAIN, CONTENT_DIGEST_LEN, IndexDetailsCapabilities, IndexDetailsType,
+    IndexFile, IndexMetadata, content_digest_of, digest_index_file_stream, digest_index_files,
+    ensure_unique_index_uuids, file_digest, index_details_are_row_addrs, index_details_type_name,
+    index_metadata_codec, list_index_files_with_sizes, register_plugin_details_capabilities_lookup,
 };
 
 pub(crate) use manifest::pb_manifest_without_fragments;

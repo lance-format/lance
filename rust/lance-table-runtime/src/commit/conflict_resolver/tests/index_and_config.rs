@@ -26,6 +26,8 @@ fn test_mem_wal_install_conflicts_with_merge() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let column_index = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
@@ -181,6 +183,8 @@ async fn test_merge_over_create_index(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let create_index_txn = Transaction::new_from_version(
         dataset.manifest.version,
@@ -367,6 +371,8 @@ async fn test_merge_nested_change_over_create_index(
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let create_index_txn = Transaction::new_from_version(
             dataset.manifest.version,
@@ -454,6 +460,8 @@ fn test_create_index_conflicts_only_on_same_name() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let index1 = IndexMetadata {
         uuid: uuid::Uuid::new_v4(),
@@ -536,6 +544,8 @@ fn test_create_index_conflicts_only_on_same_name() {
                     metadata: Default::default(),
                     local_fragment_aliases: Default::default(),
                     minor_version: 0,
+                    column_group_id: None,
+                    content_digest: None,
                 }],
                 removed_indices: vec![],
             },
@@ -589,6 +599,8 @@ fn test_create_index_conflicts_with_concurrent_drop(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let drop_operation = Operation::CreateIndex {
         new_indices: vec![],
@@ -659,6 +671,8 @@ fn test_concurrent_index_drops_are_compatible() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let drop_operation = Operation::CreateIndex {
         new_indices: vec![],
@@ -709,6 +723,8 @@ fn test_index_replacement_compatible_with_removing_disjoint_segment() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let replaced = index(Uuid::new_v4());
     let concurrently_removed = index(Uuid::new_v4());
@@ -768,6 +784,8 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let frag_reuse_index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -785,6 +803,8 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let rewrite = Transaction::new(
         1,
@@ -863,6 +883,8 @@ fn test_create_json_indices_checks_tagged_rewrite_per_segment(
         local_fragment_aliases: Default::default(),
         metadata: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let json_segment = |fragment, target_url: &str| {
         let target_details = prost_types::Any {
@@ -960,6 +982,8 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let frag_reuse_index = IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -977,6 +1001,8 @@ fn test_create_index_conflicts_with_deferred_rewrite_under_stable_row_ids() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     // The rewrite's own `old_fragments` are what the SRID inference reads:
@@ -1064,6 +1090,8 @@ fn test_create_index_vs_deferred_rewrite_bitmap_and_fri_checks() {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
     let make_rebase = |new_indices, removed_indices, untagged_reuse| TransactionRebase {
         row_history: None,
@@ -1263,6 +1291,8 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let row_addr_domain_index = IndexMetadata {
         name: "btree_idx".to_string(),
@@ -1289,6 +1319,8 @@ fn test_create_index_conflicts_with_committed_deferred_rewrite_under_stable_row_
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let schema = lance_core::datatypes::Schema::try_from(&Schema::new(vec![Field::new(
         "vec",
@@ -1706,6 +1738,8 @@ fn create_index_txn(fragments: impl IntoIterator<Item = u32>) -> Transaction {
                 metadata: HashMap::new(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: None,
             }],
             removed_indices: vec![],
         },
@@ -2772,6 +2806,8 @@ fn test_create_index_removal_vs_rewrite(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let frag_reuse_index = is_deferred.then(|| IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -2789,6 +2825,8 @@ fn test_create_index_removal_vs_rewrite(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     });
     let rewritten_indices = if is_same_uuid || (!is_deferred && is_rewrite_committed) {
         vec![RewrittenIndex {
@@ -2860,4 +2898,65 @@ fn test_create_index_removal_vs_rewrite(
             "expected compatible transactions, got {result:?}"
         );
     }
+}
+
+/// A group-owned logical index keeps every segment under one owner and on one
+/// base, while root/global segments may sit on different bases. Updates that
+/// disagree about the logical index must not be treated as maintenance of one.
+#[test]
+fn test_same_logical_index_requires_same_owner_and_group_base() {
+    let base = IndexMetadata {
+        uuid: uuid::Uuid::new_v4(),
+        name: "btree".to_string(),
+        fields: vec![0],
+        covering_fields: vec![],
+        dataset_version: 1,
+        fragment_bitmap: None,
+        index_details: None,
+        index_version: 0,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+        local_fragment_aliases: Default::default(),
+        minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
+    };
+    let root_on_other_base = IndexMetadata {
+        base_id: Some(2),
+        ..base.clone()
+    };
+    assert!(same_logical_index(&base, &root_on_other_base));
+
+    let group = IndexMetadata {
+        column_group_id: Some(0),
+        base_id: Some(2),
+        ..base
+    };
+    assert!(same_logical_index(&group, &group.clone()));
+
+    let mut group_other_base = group.clone();
+    group_other_base.base_id = Some(3);
+    assert!(!same_logical_index(&group, &group_other_base));
+
+    let mut group_other_owner = group.clone();
+    group_other_owner.column_group_id = Some(1);
+    assert!(!same_logical_index(&group, &group_other_owner));
+
+    let mut root_as_group = group.clone();
+    root_as_group.column_group_id = None;
+    assert!(!same_logical_index(&group, &root_as_group));
+
+    // The fields and index type remain part of the logical identity.
+    let mut different_fields = group.clone();
+    different_fields.fields = vec![1];
+    assert!(!same_logical_index(&group, &different_fields));
+    let mut different_details = group.clone();
+    different_details.index_details = Some(Arc::new(prost_types::Any {
+        type_url: "type.googleapis.com/lance.table.BTreeIndexDetails".into(),
+        value: vec![],
+    }));
+    assert!(!same_logical_index(&group, &different_details));
 }

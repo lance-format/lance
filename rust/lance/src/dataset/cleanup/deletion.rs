@@ -8,7 +8,7 @@ use super::locations::{is_local_scheme, relative_local_data_path, remove_prefix}
 use super::telemetry;
 use super::{
     CleanupFile, CleanupFileKind, CleanupInspection, CleanupRunResult, CleanupTask,
-    DeleteExecution, ExpiredManifest,
+    DeleteExecution, ExpiredManifest, ReferencedFiles,
 };
 use crate::dataset::refs::REFS_DIR;
 use crate::dataset::version_retention::ensure_storage_cleanup_supported;
@@ -147,12 +147,329 @@ pub(super) struct DeleteState {
     undeleted_manifest_versions: Mutex<HashSet<u64>>,
 }
 
+/// Resolve a listed base object's path relative to its registered base root.
+///
+/// Fails closed when the object is not under the base. Falling back to the
+/// filename would never equal a manifest reference (which is base-relative)
+/// and would turn a retained group manifest into a deletion candidate.
+pub(super) fn base_relative_path(base_path: &Path, location: &Path) -> Result<Path> {
+    let Some(relative) = location
+        .as_ref()
+        .strip_prefix(base_path.as_ref())
+        .map(|relative| relative.trim_start_matches('/'))
+    else {
+        return Err(Error::internal(format!(
+            "Cleanup listed base object {location} outside registered base {base_path}; refusing to classify it as unreferenced"
+        )));
+    };
+    Path::parse(relative).map_err(|error| {
+        Error::internal(format!(
+            "Cleanup could not parse {location} relative to registered base {base_path}: {error}"
+        ))
+    })
+}
+
 impl<'a> CleanupTask<'a> {
+    /// Whether any registered base is data-only. Data-only base roots hold
+    /// data files, index directories and group manifests directly, so they are
+    /// swept by the dedicated base sweeps rather than the root listing.
+    fn has_data_only_bases(&self) -> bool {
+        self.dataset
+            .manifest
+            .base_paths
+            .values()
+            .any(|base| !base.is_dataset_root)
+    }
+
+    /// Refuse to sweep base-scoped objects unless the inspection established
+    /// the retained group manifest and base index references.
+    ///
+    /// The distributed finalizer builds a partial inspection from the scan
+    /// summary, which currently carries only root index UUIDs and sidecar
+    /// owners. Treating its empty group maps as "nothing is retained" would
+    /// delete every live group manifest and base index directory.
+    fn ensure_base_reference_tracking(
+        &self,
+        retained: &ReferencedFiles,
+        verified: &ReferencedFiles,
+    ) -> Result<()> {
+        if self.has_data_only_bases()
+            && !(retained.base_references_complete && verified.base_references_complete)
+        {
+            return Err(Error::not_supported(format!(
+                "Refusing to sweep column-group/base objects for dataset {}: the cleanup inspection did not establish retained group-manifest and base index references, so no object on a data-only base was deleted. Distributed cleanup does not transport these references yet; use single-node cleanup",
+                self.dataset.table_state.uri
+            )));
+        }
+        Ok(())
+    }
+
+    /// Remove old group-manifest objects from data-only bases.
+    ///
+    /// The keep/delete decision reuses [`FileVerdict`]: retained references
+    /// are kept, objects referenced by an expired manifest are verified and
+    /// removed, and never-referenced objects are removed only once they age
+    /// past `verification_threshold` or `delete_unverified` is set. Tag
+    /// protection and the execution fence apply as for root objects, and the
+    /// same candidates are reported by `Explain` and `Execute`.
+    async fn cleanup_unreferenced_group_manifests(
+        &self,
+        inspection: &CleanupInspection,
+        verification_threshold: DateTime<Utc>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        self.ensure_base_reference_tracking(
+            &inspection.referenced_files,
+            &inspection.verified_files,
+        )?;
+        let deletes_files = self.action.deletes_files();
+        let candidate_file_limit = self.action.candidate_file_limit();
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            if base.is_dataset_root {
+                continue;
+            }
+            let store = self.dataset.storage(Some(*base_id)).await?;
+            let base_path = base.extract_path(self.dataset.session().store_registry())?;
+            let root = base_path.clone().join("_column_manifests");
+            let mut stream = store.list(Some(&root));
+            while let Some(item) = stream.next().await {
+                let entry = match item {
+                    Ok(entry) => entry,
+                    // A base without group manifests has no directory to sweep.
+                    Err(lance_io::storage::Error::NotFound { .. }) => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let relative = base_relative_path(&base_path, &entry.location)?;
+                let is_referenced = inspection
+                    .referenced_files
+                    .group_paths_by_base
+                    .get(base_id)
+                    .is_some_and(|paths| paths.contains(&relative));
+                let is_verified = inspection
+                    .verified_files
+                    .group_paths_by_base
+                    .get(base_id)
+                    .is_some_and(|paths| paths.contains(&relative));
+                let maybe_in_progress =
+                    !self.policy.delete_unverified && entry.last_modified >= verification_threshold;
+                let FileVerdict::Delete { unverified } =
+                    FileVerdict::decide(is_referenced, is_verified, maybe_in_progress)
+                else {
+                    continue;
+                };
+                let pinned = self
+                    .tags
+                    .protects_file(
+                        &self.dataset.table_state.storage,
+                        &entry.location,
+                        Some(entry.size),
+                    )
+                    .await?;
+                if pinned {
+                    continue;
+                }
+                if deletes_files {
+                    if let Some(execution) = &self.delete_execution {
+                        execution.check().await?;
+                    }
+                    match store.delete(&entry.location).await {
+                        Ok(()) => {}
+                        // A concurrent cleanup already removed it.
+                        Err(lance_io::storage::Error::NotFound { .. }) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let file = CleanupFile {
+                    path: entry.location,
+                    kind: CleanupFileKind::GroupManifest,
+                    unverified,
+                    size_bytes: entry.size,
+                };
+                cleanup_result.lock().unwrap().record_file(
+                    &file,
+                    candidate_file_limit,
+                    self.track_removed_manifests,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove index UUID directories on registered bases that no retained
+    /// manifest references. This covers both group-owned indices and root
+    /// indices whose files were placed on a base.
+    ///
+    /// A bare UUID directory name is not evidence of an index: data-only base
+    /// roots also hold data files and Blob v2 sidecar directories
+    /// (`<data_file_key>/<id>.blob`), and a preassigned data file name may
+    /// itself be a UUID. A directory is only treated as an index when:
+    /// * manifests name its UUID as a base index (verified or retained), or
+    /// * it holds only `.idx` files, no manifest references it, and it is old
+    ///   enough (or `delete_unverified` is set).
+    ///
+    /// Everything else is preserved. Unrecognized UUID directories are never
+    /// deleted by name alone.
+    async fn cleanup_unreferenced_group_indexes(
+        &self,
+        inspection: &CleanupInspection,
+        verification_threshold: DateTime<Utc>,
+        cleanup_result: &Mutex<CleanupRunResult>,
+    ) -> Result<()> {
+        self.ensure_base_reference_tracking(
+            &inspection.referenced_files,
+            &inspection.verified_files,
+        )?;
+        let deletes_files = self.action.deletes_files();
+        let candidate_file_limit = self.action.candidate_file_limit();
+        let is_retained = |base_id: &u32, uuid: &str| {
+            inspection.referenced_files.index_uuids.contains(uuid)
+                || inspection
+                    .referenced_files
+                    .group_index_uuids
+                    .get(base_id)
+                    .is_some_and(|uuids| uuids.contains(uuid))
+        };
+        let is_known_index = |base_id: &u32, uuid: &str| {
+            inspection.verified_files.index_uuids.contains(uuid)
+                || inspection
+                    .verified_files
+                    .group_index_uuids
+                    .get(base_id)
+                    .is_some_and(|uuids| uuids.contains(uuid))
+        };
+        for (base_id, base) in &self.dataset.manifest.base_paths {
+            // A dataset-root base belongs to another dataset (shallow clone /
+            // branch source); its index directories are not ours to reap.
+            if base.is_dataset_root {
+                continue;
+            }
+            let base_id = *base_id;
+            // A missing group object of an expired manifest on this base means
+            // its index references could not be collected. Keep unknown
+            // directories (the unverified path) unless the caller explicitly
+            // opted into deleting unverified files.
+            let evidence_incomplete = inspection
+                .group_index_evidence_incomplete_bases
+                .contains(&base_id);
+            if evidence_incomplete && !self.policy.delete_unverified {
+                debug!(target: "lance::dataset::cleanup",
+                    base_id,
+                    "Retaining unverified index directories: an expired group object on this base is missing"
+                );
+            }
+            let store = self.dataset.storage(Some(base_id)).await?;
+            let root = self.dataset.index_dir_for_base(Some(base_id))?;
+            let entries = match store.read_dir(root.clone()).await {
+                Ok(entries) => entries,
+                Err(lance_io::storage::Error::NotFound { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for name in entries {
+                if uuid::Uuid::parse_str(&name).is_err() {
+                    continue;
+                }
+                if is_retained(&base_id, &name) {
+                    continue;
+                }
+                let prefix = root.clone().join(name.clone());
+                let mut files = Vec::new();
+                let mut stream = store.list(Some(&prefix));
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Ok(meta) => files.push(meta),
+                        Err(lance_io::storage::Error::NotFound { .. }) => break,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                let verified_index = is_known_index(&base_id, &name);
+                if !verified_index {
+                    if evidence_incomplete && !self.policy.delete_unverified {
+                        continue;
+                    }
+                    // Without manifest evidence, require an index-only shape
+                    // and the unverified-retention check so preassigned data
+                    // file directories and Blob sidecars survive.
+                    let index_only = !files.is_empty()
+                        && files
+                            .iter()
+                            .all(|meta| meta.location.extension() == Some("idx"));
+                    if !index_only {
+                        debug!(target: "lance::dataset::cleanup",
+                            path = %prefix,
+                            "Preserving UUID-named entry on a data-only base: no manifest identifies it as an index and its contents are not index-only"
+                        );
+                        continue;
+                    }
+                    let maybe_in_progress = !self.policy.delete_unverified
+                        && files
+                            .iter()
+                            .any(|meta| meta.last_modified >= verification_threshold);
+                    if maybe_in_progress {
+                        continue;
+                    }
+                }
+                let pinned = {
+                    let mut pinned = false;
+                    for meta in &files {
+                        if self
+                            .tags
+                            .protects_file(
+                                &self.dataset.table_state.storage,
+                                &meta.location,
+                                Some(meta.size),
+                            )
+                            .await?
+                        {
+                            pinned = true;
+                            break;
+                        }
+                    }
+                    pinned
+                };
+                if pinned {
+                    continue;
+                }
+                if deletes_files {
+                    if let Some(execution) = &self.delete_execution {
+                        execution.check().await?;
+                    }
+                    match store.remove_dir_all(prefix.clone()).await {
+                        Ok(()) => {}
+                        Err(lance_io::storage::Error::NotFound { .. }) => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                for meta in files {
+                    let file = CleanupFile {
+                        path: meta.location,
+                        kind: CleanupFileKind::Index,
+                        unverified: !verified_index,
+                        size_bytes: meta.size,
+                    };
+                    cleanup_result.lock().unwrap().record_file(
+                        &file,
+                        candidate_file_limit,
+                        self.track_removed_manifests,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn delete_state(
         &self,
         inspection: &CleanupInspection,
         unresolved_local_reference: bool,
     ) -> Result<DeleteState> {
+        // The base sweeps run for every data-only base, so they must only run
+        // with retained group/index references collected from every manifest.
+        // A distributed finalizer's partial inspection fails closed here,
+        // before any stage deletes a file.
+        self.ensure_base_reference_tracking(
+            &inspection.referenced_files,
+            &inspection.verified_files,
+        )?;
         let cleanup_result = Mutex::new(CleanupRunResult {
             unresolved_local_reference,
             mem_wal_blobs_orphan_gc_skipped: inspection.mem_wal_skip_blobs_orphan_gc,
@@ -223,6 +540,14 @@ impl<'a> CleanupTask<'a> {
                 CleanupFileKind::Data,
             ),
             (self.dataset.indices_dir(), CleanupFileKind::Index),
+            (
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join("_column_manifests"),
+                CleanupFileKind::GroupManifest,
+            ),
             (self.dataset.deletions_dir(), CleanupFileKind::Deletion),
             (
                 self.dataset.table_state.base.clone().join("_fri"),
@@ -532,6 +857,14 @@ impl<'a> CleanupTask<'a> {
             // a retained-manifest cutoff can otherwise skip newer artifacts and lose
             // the proof when the old manifests are removed by this cleanup pass.
             build_listing_stream(self.dataset.indices_dir(), None),
+            build_listing_stream(
+                self.dataset
+                    .table_state
+                    .base
+                    .clone()
+                    .join("_column_manifests"),
+                None,
+            ),
             build_listing_stream(self.dataset.deletions_dir(), unmodified_since),
         ];
         if collect_frag_reuse_maps {
@@ -721,7 +1054,7 @@ impl<'a> CleanupTask<'a> {
                 .deletes_files()
                 .then(|| telemetry::PhaseTimer::start(step.name()));
             if !self
-                .delete_stage(&state, &inspection, step, all_files)
+                .delete_stage(&state, &inspection, step, all_files, verification_threshold)
                 .await?
             {
                 return Ok(state.cleanup_result.into_inner().unwrap());
@@ -742,6 +1075,7 @@ impl<'a> CleanupTask<'a> {
         inspection: &CleanupInspection,
         step: DeleteStep,
         all_files: stream::BoxStream<'_, Result<CleanupFile>>,
+        verification_threshold: DateTime<Utc>,
     ) -> Result<bool> {
         let DeleteState {
             cleanup_result,
@@ -809,7 +1143,7 @@ impl<'a> CleanupTask<'a> {
                     };
                     let path_str = file.path.as_ref();
                     match file.kind {
-                        CleanupFileKind::Manifest => {
+                        CleanupFileKind::Manifest | CleanupFileKind::GroupManifest => {
                             info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_MANIFEST, path = path_str);
                         }
                         CleanupFileKind::Data => {
@@ -928,6 +1262,27 @@ impl<'a> CleanupTask<'a> {
                     future::ready(Ok(()))
                 })
                 .await?;
+        }
+
+        // Base-scoped group objects are part of the same managed namespace as
+        // root `_column_manifests` and `_indices`: Explain reports the same
+        // candidates Execute deletes, with age, tag protection and fence
+        // checks applied. A partial inspection (distributed finalizer) fails
+        // closed inside these sweeps instead of treating missing retained
+        // references as "nothing is retained".
+        if matches!(step, DeleteStep::Manifests) {
+            self.cleanup_unreferenced_group_indexes(
+                inspection,
+                verification_threshold,
+                cleanup_result,
+            )
+            .await?;
+            self.cleanup_unreferenced_group_manifests(
+                inspection,
+                verification_threshold,
+                cleanup_result,
+            )
+            .await?;
         }
 
         Ok(true)
@@ -1421,14 +1776,23 @@ impl<'a> CleanupTask<'a> {
             _ => inspection.referenced_files.contains(&file.reference),
         };
         let is_verified = inspection.verified_files.contains(&file.reference);
+        // An expired root group object that is already missing leaves its
+        // `_indices/<uuid>/` directories without evidence. Keep unverified
+        // root index directories for this run unless the caller explicitly
+        // opted into deleting unverified files (A1 fail-safe).
+        let hold_unverified_index = !self.policy.delete_unverified
+            && inspection.group_index_evidence_incomplete_root
+            && !is_verified
+            && matches!(file.reference, FileReference::IndexUuid(_));
         let FileVerdict::Delete { unverified } = FileVerdict::decide(
             is_referenced,
             is_verified,
-            maybe_in_progress
-                && !matches!(
-                    file.reference,
-                    FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }
-                ),
+            hold_unverified_index
+                || (maybe_in_progress
+                    && !matches!(
+                        file.reference,
+                        FileReference::ManagedBlob(_) | FileReference::BlobSidecar { .. }
+                    )),
         ) else {
             return Ok(None);
         };

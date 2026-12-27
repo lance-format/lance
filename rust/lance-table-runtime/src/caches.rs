@@ -24,8 +24,8 @@ use lance_table::io::commit::ManifestLocation;
 use lance_table::system_index::frag_reuse::{CompactFragReuseIndex, FragReuseIndexDetails};
 use lance_table::{
     format::{
-        BasePath, DataFile, DeletionFile, DeletionFileType, IndexMetadata, Manifest,
-        ROW_ID_FIELD_ID, RowDatasetVersionSequence, RowIdMeta,
+        BasePath, ColumnManifest, DataFile, DeletionFile, DeletionFileType, IndexMetadata,
+        Manifest, ROW_ID_FIELD_ID, RowDatasetVersionSequence, RowIdMeta,
     },
     io::deletion::relative_deletion_file_path,
     rowids::{RowIdIndex, RowIdSequence},
@@ -122,6 +122,51 @@ impl CacheKey for ManifestKey<'_> {
         } else {
             builder.write_none();
         }
+    }
+}
+
+/// Cache key for an immutable column-group manifest, addressed by its path and
+/// the registered base that stores it.
+///
+/// Unlike [`ManifestKey`], this key carries no table version: a group manifest
+/// is immutable, so an unchanged group stays a cache hit across table versions.
+#[derive(Debug)]
+pub struct ColumnManifestKey<'a> {
+    pub path: &'a str,
+    pub base_id: Option<u32>,
+}
+
+impl CacheKey for ColumnManifestKey<'_> {
+    type ValueType = ColumnManifest;
+
+    fn key(&self) -> Cow<'_, str> {
+        match self.base_id {
+            Some(base_id) => Cow::Owned(format!("column-manifest/{base_id}/{}", self.path)),
+            None => Cow::Owned(format!("column-manifest/{}", self.path)),
+        }
+    }
+
+    fn type_name() -> &'static str {
+        "ColumnManifest"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.column-manifest-key", 2)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        // The same relative manifest path can name different immutable
+        // objects on two bases (for example after a group moves, or when a
+        // dataset root and a data-only base share a path layout). The
+        // structured key must therefore carry the base just like `key()`.
+        match self.base_id {
+            Some(base_id) => {
+                builder.write_some();
+                builder.write_u32(base_id);
+            }
+            None => builder.write_none(),
+        }
+        builder.write_str(self.path);
     }
 }
 
@@ -1023,5 +1068,58 @@ mod tests {
         let inline_a = DeletionFileKey::try_new(0, &inline, &missing).unwrap();
         let inline_b = DeletionFileKey::try_new(0, &inline, &root_a).unwrap();
         assert_eq!(inline_a.key(), inline_b.key());
+    }
+
+    #[tokio::test]
+    async fn column_manifest_key_separates_bases_with_the_same_path() {
+        // Two bases can hold objects at the same relative manifest path (a
+        // moved group, or matching layouts on root and a data-only base).
+        // The structured cache key must include the base like `key()` does.
+        let cache = LanceCache::with_capacity(4096);
+        let group = |group_id| {
+            Arc::new(ColumnManifest {
+                group_id,
+                field_ids: Vec::new(),
+                fragments: Vec::new(),
+                fields: Vec::new(),
+                indices: Vec::new(),
+            })
+        };
+        let path = "_column_manifests/ab/shared-manifest-path.manifest";
+        let root_key = ColumnManifestKey {
+            path,
+            base_id: None,
+        };
+        let base_key = ColumnManifestKey {
+            path,
+            base_id: Some(7),
+        };
+        let other_base_key = ColumnManifestKey {
+            path,
+            base_id: Some(9),
+        };
+
+        cache.insert_with_key(&root_key, group(0)).await;
+        cache.insert_with_key(&base_key, group(7)).await;
+
+        let cached_root = cache.get_with_key(&root_key).await.unwrap();
+        assert_eq!(cached_root.group_id, 0);
+        let cached_base = cache.get_with_key(&base_key).await.unwrap();
+        assert_eq!(cached_base.group_id, 7);
+        assert!(cache.get_with_key(&other_base_key).await.is_none());
+        assert_ne!(
+            cache
+                .prepare_key(ColumnManifestKey {
+                    path,
+                    base_id: None,
+                })
+                .key(),
+            cache
+                .prepare_key(ColumnManifestKey {
+                    path,
+                    base_id: Some(7),
+                })
+                .key()
+        );
     }
 }

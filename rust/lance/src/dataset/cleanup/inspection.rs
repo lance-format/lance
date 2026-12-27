@@ -8,7 +8,10 @@ use super::expiry::{
 };
 use super::locations::{DataFileSink, remove_prefix};
 use super::telemetry;
-use super::{BaseDataReferences, CleanupInspection, CleanupTask, ExpiredManifest, ReferencedFiles};
+use super::{
+    BaseDataReferences, CleanupAction, CleanupInspection, CleanupTask, ExpiredManifest,
+    ReferencedFiles, manifest_uses_column_groups_or_bases,
+};
 use crate::dataset::TRANSACTIONS_DIR;
 use crate::dataset::version_retention::{check_cleanup_snapshot, invalid_cleanup_snapshot};
 use chrono::{DateTime, Utc};
@@ -18,13 +21,18 @@ use lance_core::{Error, Result};
 use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::feature_flags::{ensure_can_read_manifest, ensure_can_write_manifest};
-use lance_table::format::{Manifest, is_detached_version};
+use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
+use lance_table::io::column_manifest::{
+    read_column_manifest_checked, resolve_column_manifest_path,
+};
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme, read_version_hint};
 use lance_table::io::deletion::deletion_file_path;
 use lance_table::io::manifest::{
-    IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest,
-    read_manifest_indexes_selective,
+    IndexSummary, ManifestIndex, read_encoded_manifest, read_manifest_indexes_selective,
+    read_manifest_with_groups_on_bases, validate_group_index_listing,
+    validate_root_and_group_index_listing,
 };
+use lance_table_runtime::TableStorage;
 use std::collections::{HashMap, HashSet};
 use std::future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -33,17 +41,27 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, instrument, warn};
 
 /// Whether `error` reading the manifest at `location` under `base` means a
-/// detached version was removed after it was listed. Nothing removes a detached
-/// manifest at its canonical path but its owner, and a detached version without
-/// one cannot be checked out, so none of its files need keeping.
-pub(super) fn is_removed_detached_version(
+/// detached version's manifest was removed after it was listed. Nothing removes
+/// a detached manifest at its canonical path but its owner, and a detached
+/// version without one cannot be checked out, so none of its files need keeping.
+///
+/// A NotFound can also come from an object the manifest references, such as a
+/// missing column-group manifest. Only the manifest's own absence is safe to
+/// skip: when the root manifest still exists, its references could not be read
+/// and cleanup must fail closed instead of treating them as unreferenced.
+pub(super) async fn is_removed_detached_version(
+    storage: &Storage,
     location: &ManifestLocation,
     base: &Path,
     error: &Error,
 ) -> bool {
-    is_detached_version(location.version)
+    let candidate = is_detached_version(location.version)
         && location.path == ManifestNamingScheme::V2.manifest_path(base, location.version)
-        && error.is_not_found()
+        && error.is_not_found();
+    if !candidate {
+        return false;
+    }
+    matches!(storage.exists(&location.path).await, Ok(false))
 }
 
 /// Below this a manifest decodes faster than a hop to the CPU pool.
@@ -147,7 +165,57 @@ fn manifest_references(
         let path = Path::parse(TRANSACTIONS_DIR)?.join(relative_tx_path.as_str());
         files.shard(&path).tx_paths.push(path);
     }
+    // The group's data base is authoritative in its definition; the reference
+    // names the object path relative to that base's root.
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
+    for reference in &manifest.column_manifests {
+        let group_path = Path::from(reference.manifest_path.as_str());
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} has no definition to resolve its data base",
+                    reference.group_id
+                ))
+            })?;
+        if let Some(base_id) = base_id {
+            let data_only = manifest
+                .base_paths
+                .get(&base_id)
+                .is_some_and(|base| !base.is_dataset_root);
+            if data_only {
+                files
+                    .shard(&group_path)
+                    .group_paths_by_base
+                    .push((base_id, group_path));
+                continue;
+            }
+        }
+        files.shard(&group_path).group_paths.push(group_path);
+    }
     Ok(files.shards)
+}
+
+/// Group-owned index UUIDs collected from a manifest's group objects.
+///
+/// A group-owned index lives where its definition base is: root-resident
+/// indices (root groups and Q4 intermediate versions) are directories under the
+/// root `_indices/`, while base-resident ones are `<base>/<uuid>/`. Keeping the
+/// two apart protects both reference sets without mixing base identity.
+#[derive(Default)]
+struct GroupIndexReferences {
+    root: HashSet<String>,
+    by_base: HashMap<u32, HashSet<String>>,
+    /// Bases with an expired manifest whose group object is already missing;
+    /// their unverified index directories have no evidence either way.
+    incomplete_bases: HashSet<u32>,
+    /// The same for root-resident groups.
+    incomplete_root: bool,
 }
 
 /// One manifest's references that hash to the same shard.
@@ -157,6 +225,8 @@ struct ShardFiles {
     sidecar_owners: Vec<Path>,
     delete_paths: Vec<Path>,
     tx_paths: Vec<Path>,
+    group_paths: Vec<Path>,
+    group_paths_by_base: Vec<(u32, Path)>,
 }
 
 impl ShardFiles {
@@ -165,6 +235,8 @@ impl ShardFiles {
             + self.sidecar_owners.len()
             + self.delete_paths.len()
             + self.tx_paths.len()
+            + self.group_paths.len()
+            + self.group_paths_by_base.len()
     }
 
     fn merge_into(self, files: &mut ReferencedFiles) {
@@ -175,6 +247,14 @@ impl ShardFiles {
         files.sidecar_owners.extend(self.sidecar_owners);
         files.delete_paths.extend(self.delete_paths);
         files.tx_paths.extend(self.tx_paths);
+        files.group_paths.extend(self.group_paths);
+        for (base_id, path) in self.group_paths_by_base {
+            files
+                .group_paths_by_base
+                .entry(base_id)
+                .or_default()
+                .insert(path);
+        }
     }
 }
 
@@ -315,6 +395,10 @@ impl ReferencedFiles {
             delete_paths,
             tx_paths,
             index_uuids,
+            group_index_uuids,
+            group_paths_by_base,
+            group_paths,
+            base_references_complete,
             frag_reuse_map_ids,
         } = other;
         union_max(&mut self.data_paths, data_paths);
@@ -322,6 +406,14 @@ impl ReferencedFiles {
         union(&mut self.delete_paths, delete_paths);
         union(&mut self.tx_paths, tx_paths);
         union(&mut self.index_uuids, index_uuids);
+        union(&mut self.group_paths, group_paths);
+        for (base_id, paths) in group_paths_by_base {
+            union(self.group_paths_by_base.entry(base_id).or_default(), paths);
+        }
+        for (base_id, uuids) in group_index_uuids {
+            union(self.group_index_uuids.entry(base_id).or_default(), uuids);
+        }
+        self.base_references_complete |= base_references_complete;
         union(&mut self.frag_reuse_map_ids, frag_reuse_map_ids);
     }
 }
@@ -332,19 +424,103 @@ pub(super) fn is_tagged_frag_reuse_index(summary: &IndexSummary) -> bool {
 }
 
 /// Entries whose complete metadata cleanup needs later.
-pub(super) fn needs_full_index_metadata(summary: &IndexSummary) -> bool {
+///
+/// On the legacy layout only the system indexes cleanup decodes later need the
+/// full metadata. On the column-group layout an entry whose summary does not
+/// carry the complete content identity (owner, base, files and their digests)
+/// is decoded in full: a missing summary field must never be read as "this
+/// segment has no digest", which would let a digest-less entry pass as legacy.
+pub(super) fn needs_full_index_metadata(summary: &IndexSummary, column_group_layout: bool) -> bool {
     is_tagged_frag_reuse_index(summary)
         || summary.name == lance_table::system_index::mem_wal::MEM_WAL_INDEX_NAME
+        || (column_group_layout && !summary.has_content_identity())
 }
 
 /// A manifest read for cleanup, with its share of the manifest budget if one
 /// was requested.
 pub(super) type CleanupManifest = (Manifest, Vec<ManifestIndex>, Option<OwnedSemaphorePermit>);
 
+/// Reassemble `manifest`'s column-group references on their registered bases.
+///
+/// Root-resident groups are read from the listed `storage`/`base` (which may
+/// be a branch root); groups on a registered base use `table_storage` so their
+/// store binding (credentials, wrappers, registered base stores) matches data
+/// file access. A grouped manifest that needs base bindings without them fails
+/// closed instead of reading a group object from the wrong directory.
+///
+/// Group objects are always read in full, so cleanup keeps their owner, base
+/// and digest identity instead of a lossy summary. On the column-group layout
+/// the group objects must already form one UUID namespace.
+async fn reassemble_cleanup_groups(
+    storage: &Storage,
+    base: &Path,
+    manifest: Manifest,
+    table_storage: Option<&TableStorage>,
+) -> Result<(Manifest, Vec<IndexMetadata>)> {
+    if manifest.column_manifests.is_empty() {
+        return Ok((manifest, Vec::new()));
+    }
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
+    let mut groups = Vec::with_capacity(manifest.column_manifests.len());
+    for reference in &manifest.column_manifests {
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} has no definition to resolve its data base",
+                    reference.group_id
+                ))
+            })?;
+        let (store, group_path): (Arc<Storage>, Path) = match base_id {
+            Some(_) => {
+                let Some(table_storage) = table_storage else {
+                    return Err(Error::not_supported_source(
+                        "cleanup cannot resolve a column-group object on a registered base \
+                         without the dataset's storage bindings"
+                            .into(),
+                    ));
+                };
+                table_storage
+                    .group_manifest_location(&manifest, reference)
+                    .await?
+            }
+            None => (
+                Arc::new(storage.clone()),
+                resolve_column_manifest_path(base, reference.manifest_path.as_str()),
+            ),
+        };
+        groups.push(
+            read_column_manifest_checked(
+                store.as_ref(),
+                &group_path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await?,
+        );
+    }
+    let group_indices: Vec<IndexMetadata> = groups
+        .iter()
+        .flat_map(|group| group.indices.iter().cloned())
+        .collect();
+    if manifest.has_column_groups() {
+        validate_group_index_listing(&group_indices)?;
+    }
+    let manifest = manifest.reassemble_column_groups(&groups)?;
+    Ok((manifest, group_indices))
+}
+
 async fn read_cleanup_manifest(
     storage: &Storage,
     location: &ManifestLocation,
+    base: &Path,
     include_indexes: bool,
+    table_storage: Option<&TableStorage>,
     budget: Option<&ManifestBudget>,
 ) -> Result<CleanupManifest> {
     telemetry::record_manifest_open();
@@ -362,11 +538,29 @@ async fn read_cleanup_manifest(
     };
     let _permit = permit_opt;
     let manifest = decoded_manifest;
+    let (manifest, group_indices) =
+        reassemble_cleanup_groups(storage, base, manifest, table_storage).await?;
     ensure_can_read_manifest(&manifest)?;
     let indexes = if include_indexes {
         ensure_can_write_manifest(&manifest)?;
-        read_manifest_indexes_selective(storage, location, &manifest, needs_full_index_metadata)
-            .await?
+        let column_group_layout = manifest.has_column_groups();
+        let indexes = read_manifest_indexes_selective(storage, location, &manifest, |summary| {
+            needs_full_index_metadata(summary, column_group_layout)
+        })
+        .await?;
+        if column_group_layout {
+            // The root index section and the group objects share one segment
+            // namespace; cleanup reads the root section selectively, so the
+            // rule is checked from the summaries here. A duplicate entry can
+            // never be silently dropped from the protected set or picked over
+            // the other, and a permitted root+group mirror must agree on the
+            // recorded content digest and file digests.
+            validate_root_and_group_index_listing(
+                indexes.iter().map(|entry| entry.summary.clone()),
+                &group_indices,
+            )?;
+        }
+        indexes
     } else {
         Vec::new()
     };
@@ -385,10 +579,20 @@ pub(super) async fn read_listed_manifest(
     location: ManifestLocation,
     base: &Path,
     include_indexes: bool,
+    table_storage: Option<&TableStorage>,
     budget: Option<&ManifestBudget>,
 ) -> (ManifestLocation, Result<CleanupManifest>) {
     let canonical = ManifestNamingScheme::V2.manifest_path(base, location.version);
-    match read_cleanup_manifest(storage, &location, include_indexes, budget).await {
+    match read_cleanup_manifest(
+        storage,
+        &location,
+        base,
+        include_indexes,
+        table_storage,
+        budget,
+    )
+    .await
+    {
         Err(error)
             if is_detached_version(location.version)
                 && location.path.extension() != Some("manifest")
@@ -400,7 +604,15 @@ pub(super) async fn read_listed_manifest(
                 e_tag: None,
                 ..location
             };
-            let read = read_cleanup_manifest(storage, &location, include_indexes, budget).await;
+            let read = read_cleanup_manifest(
+                storage,
+                &location,
+                base,
+                include_indexes,
+                table_storage,
+                budget,
+            )
+            .await;
             (location, read)
         }
         read => (location, read),
@@ -431,7 +643,18 @@ impl<'a> CleanupTask<'a> {
             .resolve_cleanup_location(&state.base, Some(version), &state.storage)
             .await?;
         telemetry::record_manifest_open();
-        let manifest = match read_manifest(&state.storage, &location.path, location.size).await {
+        // Retention versions can still be grouped (tags, retained snapshots);
+        // a plain root read would refuse them or hide grouped data files.
+        let table_storage = state.to_storage();
+        let manifest = match read_manifest_with_groups_on_bases(
+            &state.storage,
+            &location.path,
+            &state.base,
+            location.size,
+            &table_storage,
+        )
+        .await
+        {
             // A finalizer can move a registered staging object while we read it.
             // Its disappearance does not prove that the version expired.
             Err(error) if error.is_not_found() && location.path.extension() != Some("manifest") => {
@@ -442,7 +665,7 @@ impl<'a> CleanupTask<'a> {
                     ),
                 });
             }
-            result => result?,
+            result => result?.manifest,
         };
         ensure_can_read_manifest(&manifest)?;
         Ok(manifest)
@@ -676,12 +899,19 @@ impl<'a> CleanupTask<'a> {
                 self.action,
                 super::CleanupAction::CascadePreflight | super::CleanupAction::DistributedScan
             );
+        // Old column-group manifests and data-only base objects are only
+        // deletable with proof from the expired manifests that referenced
+        // them. Skipping the read would hide the group references and index
+        // UUIDs that separate base index directories from data and sidecars.
+        let needs_group_reference_evidence =
+            manifest_uses_column_groups_or_bases(&self.dataset.manifest);
         let written_before_threshold = location
             .last_modified
             .zip(verification_threshold)
             .is_some_and(|(written, threshold)| written < threshold);
         if (self.policy.delete_unverified || (written_before_threshold && !self.fast_path))
             && !validate_managed
+            && !needs_group_reference_evidence
             && expiry.is_expired_by_version(location.version)
         {
             let mut inspection = inspection.lock().unwrap();
@@ -700,11 +930,13 @@ impl<'a> CleanupTask<'a> {
         // referenced.
 
         let tagged = expiry.is_tagged(location.version);
+        let storage = self.dataset.table_state.to_storage();
         let (location, manifest_and_indexes) = read_listed_manifest(
             &self.dataset.table_state.storage,
             location,
             &self.dataset.table_state.base,
             true,
+            Some(&storage),
             Some(&self.manifest_budget),
         )
         .await;
@@ -717,10 +949,12 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error)
                 if is_removed_detached_version(
+                    &self.dataset.table_state.storage,
                     &location,
                     &self.dataset.table_state.base,
                     &error,
-                ) =>
+                )
+                .await =>
             {
                 debug!(target: "lance::dataset::cleanup",
                     manifest_version = location.version,
@@ -736,6 +970,22 @@ impl<'a> CleanupTask<'a> {
                     && !tagged
                     && error.is_not_found() =>
             {
+                // A NotFound may come from the old manifest itself (removed by a
+                // concurrent cleanup) or from an object it references, such as a
+                // column-group manifest. Only the former is safe to skip: when
+                // the manifest still exists its references could not be
+                // collected, so abort instead of treating them as unreferenced.
+                let manifest_removed = matches!(
+                    self.dataset
+                        .table_state
+                        .storage
+                        .exists(&location.path)
+                        .await,
+                    Ok(false)
+                );
+                if !manifest_removed {
+                    return Err(error);
+                }
                 // Another cleanup may remove an old manifest after this cleanup lists it.
                 // The current manifest is never safe to skip because it anchors our snapshot.
                 debug!(target: "lance::dataset::cleanup",
@@ -759,6 +1009,17 @@ impl<'a> CleanupTask<'a> {
             }
             Err(error) => return Err(error),
         };
+        // A distributed worker only knows the references the protocol
+        // transports. Refuse to scan a grouped/base manifest instead of
+        // letting its group objects become deletion candidates.
+        if matches!(self.action, CleanupAction::DistributedScan)
+            && manifest_uses_column_groups_or_bases(&manifest)
+        {
+            return Err(Error::not_supported(format!(
+                "Distributed cleanup encountered manifest version {} with column groups or data-only base paths; base object references are not transported by the distributed protocol. No objects were deleted",
+                manifest.version
+            )));
+        }
         telemetry::record_manifest("read");
         telemetry::record_indexes(indexes.len());
         if location.version == self.read_version
@@ -803,6 +1064,12 @@ impl<'a> CleanupTask<'a> {
         let local_external_data = std::mem::take(&mut base_data.local_external_data);
         let version = manifest.version;
         let commit_ts = manifest.timestamp();
+        // Load group-owned index UUIDs for expired manifests too: they are the
+        // evidence that a base index directory belonged to a finished commit
+        // rather than an in-progress write, mirroring root index metadata.
+        let group_index_uuids = self
+            .load_group_index_uuids(&manifest, in_working_set)
+            .await?;
         let base = self.dataset.table_state.base.clone();
         let store = Arc::clone(&self.dataset.table_state.storage);
         // The closure holds the last reference, so the CPU pool also pays for
@@ -833,6 +1100,7 @@ impl<'a> CleanupTask<'a> {
         Self::process_manifest(
             version,
             &indexes,
+            &group_index_uuids,
             in_working_set,
             check_mem_wal,
             &mut inspection,
@@ -866,9 +1134,89 @@ impl<'a> CleanupTask<'a> {
         })
     }
 
+    /// Collect the index directories a manifest's group objects protect.
+    ///
+    /// Group objects are always read in full (`read_column_manifest_checked`),
+    /// so each entry's owner, base and content digest are available and its
+    /// directory is routed by the recorded base: root `_indices/<uuid>` for
+    /// `base_id = None`, `<base>/<uuid>` for a base. A digest-less legacy entry
+    /// is still protected by its UUID; the digest is not needed to find its
+    /// directory. Reference collection never trusts a lossy summary for group
+    /// objects.
+    async fn load_group_index_uuids(
+        &self,
+        manifest: &Manifest,
+        in_working_set: bool,
+    ) -> Result<GroupIndexReferences> {
+        let mut refs = GroupIndexReferences::default();
+        let storage = self.dataset.table_state.to_storage();
+        for reference in &manifest.column_manifests {
+            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
+            let group = match read_column_manifest_checked(
+                store.as_ref(),
+                &path,
+                &reference.manifest_path,
+                reference.manifest_size,
+            )
+            .await
+            {
+                Ok(group) => group,
+                // A group object of a retained/tagged/current manifest is part
+                // of the live state: its index references cannot be collected
+                // when the object is missing, and deleting candidates without
+                // them could remove a live index. Fail closed.
+                Err(error) if in_working_set => {
+                    let message = format!(
+                        "cannot verify the column-group index references of retained manifest \
+                         version {}: group {} object at '{}' is missing or unreadable: {error}",
+                        manifest.version, reference.group_id, path
+                    );
+                    return Err(if error.is_not_found() {
+                        Error::not_found(message)
+                    } else {
+                        Error::corrupt_file(path.clone(), message)
+                    });
+                }
+                // An expired manifest's group object may already have been
+                // removed. Its index directories then lack manifest evidence
+                // and fall back to the unverified age/delete_unverified rule
+                // instead of being treated as referenced. Mark the base so a
+                // default cleanup does not sweep unknown directories on it as
+                // if the missing object proved them unreferenced.
+                Err(error) if error.is_not_found() => {
+                    match manifest.group_base_id(reference.group_id)? {
+                        Some(base_id) => {
+                            refs.incomplete_bases.insert(base_id);
+                        }
+                        None => refs.incomplete_root = true,
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            for index in group.indices {
+                let uuid = index.uuid.to_string();
+                match index.base_id {
+                    Some(base_id) => {
+                        refs.by_base.entry(base_id).or_default().insert(uuid);
+                    }
+                    // A group-owned index at the dataset root (a root group, or
+                    // the Q4 intermediate version before its relocation commit)
+                    // is stored under root `_indices/<uuid>` and is protected by
+                    // the root index UUID set just like a root/global index.
+                    None => {
+                        refs.root.insert(uuid);
+                    }
+                }
+            }
+        }
+        Ok(refs)
+    }
+
     fn process_manifest(
         version: u64,
         indexes: &[ManifestIndex],
+        group_index_uuids: &GroupIndexReferences,
         in_working_set: bool,
         check_mem_wal: bool,
         inspection: &mut CleanupInspection,
@@ -881,9 +1229,60 @@ impl<'a> CleanupTask<'a> {
             &mut inspection.verified_files
         };
 
+        // Missing group objects only arise for expired manifests here: a
+        // retained manifest already failed closed in `load_group_index_uuids`.
+        // Record the gap so unverified base/root index directories on those
+        // bases are retained instead of being swept by age.
+        if !in_working_set {
+            if group_index_uuids.incomplete_root {
+                inspection.group_index_evidence_incomplete_root = true;
+            }
+            inspection
+                .group_index_evidence_incomplete_bases
+                .extend(group_index_uuids.incomplete_bases.iter().copied());
+        }
+
+        // Root-resident group-owned indices have no root index section entry;
+        // record them so the root `_indices` listing keeps their directories.
+        referenced_files
+            .index_uuids
+            .extend(group_index_uuids.root.iter().cloned());
+        for (base_id, uuids) in &group_index_uuids.by_base {
+            referenced_files
+                .group_index_uuids
+                .entry(*base_id)
+                .or_default()
+                .extend(uuids.iter().cloned());
+        }
+
         for index in indexes {
+            // When the selective read fell back to full metadata (a tagged
+            // fragment-reuse or MemWAL entry, or a column-group entry whose
+            // summary lacked the content identity), route protection from that
+            // authoritative entry so the fallback is not cosmetic. The summary
+            // is the same proto entry, so this also covers any summary that
+            // could not report owner/base itself.
+            let base_id = index
+                .metadata
+                .as_ref()
+                .map_or(index.summary.base_id, |metadata| metadata.base_id);
             let uuid_str = index.summary.uuid.to_string();
-            referenced_files.index_uuids.insert(uuid_str);
+            match base_id {
+                // A root/global segment relocated onto a registered base is
+                // protected only on that base. Adding it to the root's global
+                // UUID set would keep the old `_indices/<uuid>` directory (and
+                // an old base copy) alive forever after the relocation.
+                Some(base_id) => {
+                    referenced_files
+                        .group_index_uuids
+                        .entry(base_id)
+                        .or_default()
+                        .insert(uuid_str);
+                }
+                None => {
+                    referenced_files.index_uuids.insert(uuid_str);
+                }
+            }
         }
 
         // Tagged FRI entries are recorded for row-map reference resolution

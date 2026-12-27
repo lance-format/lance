@@ -17,10 +17,12 @@ use crate::caches::DeletionFileKey;
 use crate::commit::CommitBuilder;
 use crate::test_util::test_commit_table as test_dataset;
 
+mod column_groups;
 mod config_over_missing_versions;
 mod config_replacement;
 mod conflicts;
 mod index_and_config;
+mod merge_delta;
 mod messages;
 mod rebase;
 
@@ -148,7 +150,9 @@ fn modified_fragment_ids(operation: &Operation) -> Box<dyn Iterator<Item = u64> 
                 .iter()
                 .flat_map(|f| f.old_fragments.iter().map(|f| f.id)),
         ),
-        Operation::Merge { fragments, .. } => Box::new(fragments.iter().map(|f| f.id)),
+        Operation::Merge { fragments, .. } | Operation::MergeDelta { fragments, .. } => {
+            Box::new(fragments.iter().map(|f| f.id))
+        }
         Operation::Update {
             updated_fragments,
             removed_fragment_ids,

@@ -20,11 +20,8 @@ use lance_table::feature_flags::ensure_can_read_manifest;
 use lance_table::format::{
     BasePath, DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, pb,
 };
+use lance_table::io::commit::{CommitHandler, ManifestLocation, VersionTagResolver};
 use lance_table::io::commit::{ManifestNamingScheme, list_canonical_manifests};
-use lance_table::io::{
-    commit::{CommitHandler, ManifestLocation, VersionTagResolver},
-    manifest::read_manifest,
-};
 use lance_table::transaction::Transaction;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -34,7 +31,7 @@ use uuid::Uuid;
 use crate::base::{BaseStores, log_unregistered_base_scoped_options};
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
-use crate::manifest::{TaggedManifest, etags_match, normalized_etag};
+use crate::manifest::{TaggedManifest, etags_match, load_manifest_for_read, normalized_etag};
 use crate::refs::{self, BranchIdentifier, BranchReservation, Branches, Refs, Tags};
 use crate::{FileFragment, TableBuilder, TableSession};
 
@@ -578,19 +575,25 @@ impl<'a> TableView<'a> {
             return Ok(None);
         }
 
+        // The requested branch/tag may live at a different base than this
+        // handle. Read it through storage rebased on that location so manifest
+        // loads, caches and group resolution target the requested snapshot.
+        let mut storage = self.state.to_storage();
+        storage.base = new_location.path.clone();
+        storage.uri = new_location.uri.clone();
+        storage = storage.with_metadata_cache(Arc::new(
+            self.state
+                .session
+                .metadata_cache()
+                .for_dataset(&new_location.uri),
+        ));
         let (manifest, transaction) = if tagged_branch {
-            Table::load_tagged_manifest(
-                &self.state.storage,
-                &mut manifest_location,
-                &new_location.uri,
-                &self.state.session,
-            )
-            .await?
+            Table::load_tagged_manifest(&storage, &mut manifest_location, &self.state.session)
+                .await?
         } else {
             let (manifest, _) = Table::get_manifest_with_tail(
-                &self.state.storage,
+                &storage,
                 &mut manifest_location,
-                &new_location.uri,
                 &self.state.session,
                 None,
                 cleanup_observer.unwrap_or(|| {}),
@@ -778,13 +781,8 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
-        let manifest = Table::get_manifest(
-            &self.state.storage,
-            &location,
-            &self.state.uri,
-            &self.state.session,
-        )
-        .await?;
+        let storage = self.state.to_storage();
+        let manifest = Table::get_manifest(&storage, &location, &self.state.session).await?;
         self.ensure_branch_exists().await?;
         Ok((manifest, location))
     }
@@ -1325,7 +1323,8 @@ impl TableState {
             {
                 return Ok(None);
             }
-            match read_manifest(&self.storage, &location.path, location.size).await {
+            let storage = self.to_storage();
+            match load_manifest_for_read(&storage, &location).await {
                 Ok(manifest) if branch.is_some_and(|expected| *expected != manifest.branch) => {
                     Err(Error::corrupt_file(
                         location.path,
@@ -1486,7 +1485,8 @@ impl TableState {
         stream::iter(locations)
             .map(|location| async move {
                 let manifest_size = location.size;
-                let manifest = read_manifest(&self.storage, &location.path, manifest_size).await?;
+                let storage = self.to_storage();
+                let manifest = load_manifest_for_read(&storage, &location).await?;
                 let mut version = Version::from(&manifest);
                 version.manifest_size = manifest_size;
                 Ok::<_, Error>(version)
@@ -1571,8 +1571,8 @@ impl TableState {
             .map(|entry| async move {
                 let (location, manifest) = match entry {
                     HistoryEntry::Physical(location) => {
-                        let manifest =
-                            read_manifest(&self.storage, &location.path, location.size).await?;
+                        let storage = self.to_storage();
+                        let manifest = load_manifest_for_read(&storage, &location).await?;
                         (location, manifest)
                     }
                     HistoryEntry::Registered(read) => read.await?,

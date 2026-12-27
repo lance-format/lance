@@ -37,6 +37,8 @@ pub(super) enum FileReference {
     TransactionFile(Path),
     IndexUuid(String),
     RowMapId(String),
+    /// An immutable column-group manifest object.
+    GroupManifest(Path),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +76,24 @@ impl ListedFile {
                 Kind::Index,
                 Ref::IndexUuid(parts.next()?.as_ref().to_string()),
             );
+        }
+
+        if top_dir == "_column_manifests" {
+            return match relative_path.extension() {
+                Some("manifest") => listed(
+                    Kind::GroupManifest,
+                    Ref::GroupManifest(relative_path.clone()),
+                ),
+                // Local writers may stage objects in the destination directory.
+                Some(_)
+                    if relative_path
+                        .filename()
+                        .is_some_and(|filename| filename.starts_with(".tmp")) =>
+                {
+                    listed(Kind::GroupManifest, Ref::Unreferenceable)
+                }
+                _ => None,
+            };
         }
 
         match relative_path.extension() {
@@ -150,6 +170,7 @@ impl ReferencedFiles {
             Ref::TransactionFile(path) => self.tx_paths.contains(path),
             Ref::IndexUuid(uuid) => self.index_uuids.contains(uuid),
             Ref::RowMapId(map_id) => self.frag_reuse_map_ids.contains(map_id),
+            Ref::GroupManifest(path) => self.group_paths.contains(path),
         }
     }
 }
@@ -271,6 +292,18 @@ mod tests {
         )
     )]
     #[case::txn_outside_transactions("data/1-abc.txn", None)]
+    #[case::group_manifest(
+        "_column_manifests/ab/abcdef.manifest",
+        listed(
+            Kind::GroupManifest,
+            Ref::GroupManifest(path("_column_manifests/ab/abcdef.manifest")),
+        )
+    )]
+    #[case::group_manifest_staging(
+        "_column_manifests/ab/.tmp.xyz",
+        listed(Kind::GroupManifest, Ref::Unreferenceable)
+    )]
+    #[case::group_manifest_other_extension("_column_manifests/ab/abcdef.bin", None)]
     #[case::index_file(
         &format!("_indices/{UUID}/index.idx"),
         listed(Kind::Index, Ref::IndexUuid(UUID.to_string()))
@@ -331,6 +364,10 @@ mod tests {
             delete_paths: [path("_deletions/0-1-2.arrow")].into(),
             tx_paths: [path("_transactions/1-abc.txn")].into(),
             index_uuids: [UUID.to_string()].into(),
+            group_index_uuids: Default::default(),
+            group_paths_by_base: Default::default(),
+            group_paths: [path("_column_manifests/ab/abc.manifest")].into(),
+            base_references_complete: false,
             frag_reuse_map_ids: ["map-1".to_string()].into(),
         }
     }

@@ -12,6 +12,7 @@ import re
 import time
 import warnings
 from contextlib import nullcontext
+from dataclasses import asdict
 from datetime import timedelta
 from numbers import Integral
 from pathlib import Path
@@ -25,6 +26,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -110,8 +112,23 @@ from .lance import (
 )
 from .lance import __version__ as __version__
 from .lance import _Session as Session
-from .query import CheckedIndexedBm25, DocumentGranularity, FullTextQuery, MinHashQuery
-from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
+from .query import (
+    CheckedIndexedBm25,
+    DocumentGranularity,
+    FullTextQuery,
+    MinHashQuery,
+)
+from .types import (
+    AUTO_COLUMN_GROUP_OWNER,
+    ColumnGroupSpec,
+    CreateColumnGroupSpec,
+    RegroupColumnGroupsRequest,
+    RegroupGroup,
+    _coerce_merge_reader,
+    _coerce_reader,
+    _coerce_source,
+    _WriteSource,
+)
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
@@ -745,6 +762,9 @@ class LanceDataset(pa.dataset.Dataset):
                 "version": segment.dataset_version_at_last_update,
                 "fragment_ids": segment.fragment_ids,
                 "base_id": segment.base_id,
+                "column_group_id": segment.column_group_id,
+                "content_digest": segment.content_digest,
+                "files": segment.files,
             }
             for desc in self.describe_indices()
             for segment in desc.segments
@@ -753,6 +773,103 @@ class LanceDataset(pa.dataset.Dataset):
     def describe_indices(self) -> List[IndexDescription]:
         """Returns index information for all indices in the dataset."""
         return self._ds.describe_indices()
+
+    def index_artifacts(self, version: Optional[int] = None) -> Dict[str, Any]:
+        """Return a read-only inventory of the index artifacts of one version.
+
+        The listing is advisory and cache-facing: it reports dataset identity,
+        layout, bases, column groups, logical indices and their segments/files
+        with ownership (``column_group_id``), placement (``base_id``), content
+        digests and coverage. It is metadata-only: it never reads index file
+        contents, writes objects, commits versions, pins objects, changes
+        GC/tag/retention state or prewarms caches.
+
+        The dict mirrors the Rust ``IndexArtifacts`` serde JSON
+        (``schema_version = 1``). Fields a cache consumer needs for content-
+        addressed keys (dataset ``table_uuid`` or its normalized-URI fallback,
+        logical index name, segment UUID, relative file path, size, digest) are
+        available under ``logical_indices``/``segments``/``files``; the
+        ``warnings`` list reports advisory conditions such as
+        ``digest_unavailable``, ``q4_intermediate`` and
+        ``hidden_lineage_residual``. Listings never emit ``object_missing``
+        (listings do not probe storage); a consumer that needs it can ``head``
+        the listed objects.
+
+        A segment reported with ``digest_unavailable`` (legacy or imported
+        files without a digest) cannot form a content-addressed key; a consumer
+        can only fall back to storage metadata (ETag/version) for it. Lance does
+        not persist or emit ETags in the listing, and the JSON has no separate
+        ``cache_keys`` field: derive keys from the listed fields.
+
+        Parameters
+        ----------
+        version : int, optional
+            Committed version to inspect. ``None`` reads the current snapshot;
+            otherwise the committed version is read without checking out the
+            dataset. The version is not pinned against GC: a listing never
+            prevents cleanup, so a concurrently cleaned version may become
+            unreadable and fail with a version-not-found error.
+
+        Returns
+        -------
+        dict
+            The serialized ``IndexArtifacts`` document, with
+            ``schema_version``, ``dataset``, ``groups``, ``ungrouped_field_ids``,
+            ``logical_indices``, ``system_indices`` and ``warnings``.
+
+        Note
+        ----
+        Legacy (L0) tables are listed too (``layout = "L0"``,
+        ``ungrouped_field_ids = null``, ``legacy_L0`` warning); their segments
+        may be digest-less. The retired prototype layout and old port layouts
+        are rejected. On the column-group layout, a duplicate committed segment
+        UUID is reported as corrupt metadata rather than silently deduplicated.
+        """
+        return self._ds.index_artifacts(version)
+
+    def index_artifact_diff(self, from_version: int, to_version: int) -> Dict[str, Any]:
+        """Diff index artifacts between two committed versions.
+
+        The diff aligns committed segments by UUID and classifies each changed
+        entry into ``change_kind`` values (``relocation``, ``coverage_only``,
+        ``metadata_only``, ``owner_changed``, ``unknown``), each carrying a
+        ``suggested_action`` (``prewarm``, ``no_prewarm``, ``keep`` or
+        ``invalidate``); a rebuilt segment appears as a removal plus an
+        addition (and a ``rebuilt`` hint). It also reports ``added``,
+        ``removed``, ``unchanged``, ``group_changes`` and ``warnings``.
+
+        Suggested cache consumption (advisory; Lance does not execute storage
+        warmup or invalidation): warm ``added`` segments and changed entries
+        with ``change_kind`` ``relocation``, ``owner_changed`` or ``unknown``
+        (i.e. ``suggested_action == "prewarm"``); update the mapping only for
+        ``coverage_only``/``metadata_only`` (``no_prewarm``); keep ``unchanged``
+        entries; treat ``removed`` as an invalidation hint. A consumer can drive
+        external warmup from these hints and use the existing
+        :meth:`prewarm_index` for process-local index caches.
+
+        This is a read-only advisory call: it never writes, commits, pins
+        objects, triggers storage warmup/invalidation or touches a cache. Lance
+        does not execute storage warmup; consumers drive external warmup, for
+        example using the existing :meth:`prewarm_index` for process-local
+        index caches.
+
+        Parameters
+        ----------
+        from_version, to_version : int
+            Committed versions to compare. The baseline may be later than the
+            target (a rollback produces the reversed diff). ``from_version ==
+            to_version`` yields an empty diff. A baseline that is missing or no
+            longer reachable degrades to a full listing with a warning.
+
+        Returns
+        -------
+        dict
+            The serialized ``IndexArtifactDiff`` document
+            (``schema_version = 1``): ``from_version``, ``to_version``,
+            ``from_available``, ``added``, ``changed``, ``removed``,
+            ``unchanged``, ``rebuilt``, ``group_changes`` and ``warnings``.
+        """
+        return self._ds.index_artifact_diff(from_version, to_version)
 
     def remap_row_addrs(
         self, addrs: Union[List[int], pa.Array, pa.ChunkedArray]
@@ -3727,6 +3844,251 @@ class LanceDataset(pa.dataset.Dataset):
 
         self._ds.merge(reader, left_on, right_on, commit_message=commit_message)
 
+    def add_columns_with_groups(
+        self,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
+        group_name: str,
+        group_version: str,
+        mode: str = "ensure",
+        columns: List[str] | None = None,
+        base_id: Optional[int] = None,
+        read_columns: List[str] | None = None,
+        batch_size: Optional[int] = None,
+        reader_schema: Optional[pa.Schema] = None,
+    ):
+        """Add new columns and place them in a business-named column group.
+
+        The group key is stored in the new fields' metadata. ``mode`` is
+        ``new_generation`` (the group must not exist), ``append`` (it must
+        exist), or ``ensure`` (create if missing, append otherwise). Use
+        :meth:`add_columns_with_group_specs` to add several groups in one
+        commit.
+
+        Parameters
+        ----------
+        transforms : dict, BatchUDF, or ReaderLike
+            New column names and their SQL expressions, a batch UDF, or a
+            reader providing the new column values from an external source.
+        group_name : str
+            Business name of the label family, e.g. ``"traffic_light"``.
+        group_version : str
+            Version/generation of the labels, e.g. ``"2026-12"``.
+        mode : str
+            ``"new_generation"``, ``"append"``, or ``"ensure"``.
+        columns : list of str, optional
+            The new columns that belong to the group. Defaults to all new
+            columns.
+        base_id : int, optional
+            Registered base holding this group's data files and manifest
+            object. ``None`` keeps them on primary storage.
+        read_columns : list of str, optional
+            Columns a UDF reads; inferred for SQL expressions.
+        batch_size : int, optional
+            Batch size for the backfill.
+        reader_schema : pa.Schema, optional
+            Only valid when ``transforms`` is a ``ReaderLike`` object. Used to
+            determine the reader schema when it cannot be inferred.
+        """
+        transforms = normalize_transform(transforms, self, read_columns, reader_schema)
+        if isinstance(transforms, pa.RecordBatchReader):
+            self._ds.add_columns_from_reader_with_groups(
+                transforms,
+                group_name,
+                group_version,
+                mode,
+                columns,
+                base_id,
+                batch_size,
+            )
+            return
+        self._ds.add_columns_with_groups(
+            transforms,
+            group_name,
+            group_version,
+            mode,
+            columns,
+            base_id,
+            read_columns,
+            batch_size,
+        )
+        if isinstance(transforms, BatchUDF):
+            if transforms.cache is not None:
+                transforms.cache.cleanup()
+
+    def add_columns_with_group_specs(
+        self,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
+        group_specs: Sequence[Union[ColumnGroupSpec, Mapping[str, Any]]],
+        read_columns: List[str] | None = None,
+        batch_size: Optional[int] = None,
+        reader_schema: Optional[pa.Schema] = None,
+    ):
+        """Add new columns into several business-named groups in one commit.
+
+        This is the multi-group counterpart of
+        :meth:`add_columns_with_groups`. Every new column produced by
+        ``transforms`` must be listed in exactly one spec's ``columns``; the
+        call is committed atomically and the new column order follows the
+        reader / transform output, not the order of ``group_specs``.
+
+        Parameters
+        ----------
+        transforms : dict, BatchUDF, or ReaderLike
+            New column names and their SQL expressions, a batch UDF, or a
+            reader providing the new column values from an external source.
+        group_specs : sequence of ColumnGroupSpec or dict
+            Groups to create or append. Each spec requires ``name``,
+            ``version``, and ``columns``; ``mode`` defaults to ``"ensure"`` and
+            ``base_id`` defaults to ``None`` (primary storage).
+        read_columns : list of str, optional
+            Columns a UDF reads; inferred for SQL expressions.
+        batch_size : int, optional
+            Batch size for the backfill.
+        reader_schema : pa.Schema, optional
+            Only valid when ``transforms`` is a ``ReaderLike`` object. Used to
+            determine the reader schema when it cannot be inferred.
+        """
+        specs = _normalize_column_group_specs(group_specs)
+        transforms = normalize_transform(transforms, self, read_columns, reader_schema)
+        if isinstance(transforms, pa.RecordBatchReader):
+            self._ds.add_columns_from_reader_with_group_specs(
+                transforms, specs, batch_size
+            )
+            return
+        self._ds.add_columns_with_group_specs(
+            transforms, specs, read_columns, batch_size
+        )
+        if isinstance(transforms, BatchUDF):
+            if transforms.cache is not None:
+                transforms.cache.cleanup()
+
+    def list_column_groups(self):
+        """List persisted column groups.
+
+        Named groups include ``name`` and ``version``; groups created by width
+        packing have ``None`` for both. Each entry also has ``group_id``,
+        ``base_id`` (registered base holding the group data/manifest, or
+        ``None`` for the primary storage), ``field_ids``, ``field_names``,
+        ``manifest_path``, and ``manifest_size``.
+        """
+        return self._ds.list_column_groups()
+
+    def drop_column_group(self, name: str, version: str):
+        """Drop every field of a business-named column group."""
+        self._ds.drop_column_group(name, version)
+
+    def name_column_group(self, group_id: int, name: str, version: str):
+        """Give an anonymous group a business name/version."""
+        self._ds.name_column_group(group_id, name, version)
+
+    def move_column_group(self, name: str, version: str, target_base: int):
+        """Move an existing group's data and co-located indices to another base.
+
+        Group-owned index files and metadata follow the group; root/global
+        indices stay in place. Data and index relocation are two idempotent
+        commits (not one atomic commit), and only this method currently follows
+        indices across bases. Old objects remain for time travel and are removed
+        by the normal cleanup path; rows and field ids do not change.
+        """
+        self._ds.move_column_group(name, version, target_base)
+
+    def regroup_column_groups(
+        self,
+        request: Union[RegroupColumnGroupsRequest, Mapping[str, Any]],
+    ) -> Optional[Dict[str, int]]:
+        """Apply an explicit regroup/split/merge/rename/rebase plan.
+
+        Automatic regrouping was removed: a column-group table only changes
+        its group layout through a caller-stated plan. ``request`` names the
+        existing groups taking part and how their fields are partitioned into
+        result groups; nothing is inferred (no default retention, no
+        width-based packing, no derived names). The whole change commits as one
+        atomic version: fragments whose files are not already one file per
+        result group on the result group's base are rewritten without moving
+        rows, and the definitions are updated, added and dropped in the same
+        commit. A plain (un-grouped) table has no groups to regroup and is
+        rejected.
+
+        A group-owned index keeps its owner group, all of its dependency
+        columns and its base: dropping the owner, moving a dependency column to
+        another result group, or changing the owner's base is rejected. Root
+        and global indices are untouched. Every rejected plan leaves the
+        dataset untouched.
+
+        Parameters
+        ----------
+        request : RegroupColumnGroupsRequest or dict
+            ``source_groups`` (non-empty, unique ids of existing groups) and
+            ``groups`` (one entry per result group: ``columns`` required;
+            optional ``retain`` source group id, ``name``/``version``, ``base_id``,
+            and ``clear_base``). A dict uses the same field names; a
+            :class:`lance.RegroupGroup` object is accepted in ``groups``.
+
+        Returns
+        -------
+        dict or None
+            ``None`` for an identity plan (nothing changes and no version is
+            committed); otherwise a dict with ``fragments``, ``files_added``,
+            and ``files_removed``.
+
+        Raises
+        ------
+        ValueError
+            For a missing (``None``) request or any invalid plan, such as an
+            unknown source group, non-partitioning columns, a retained group
+            that keeps none of its fields, conflicting keys, an invalid base,
+            or an index whose owner/dependencies/base would change.
+
+        Examples
+        --------
+        >>> import lance  # doctest: +SKIP
+        >>> ds = lance.dataset("/tmp/grouped.lance")  # doctest: +SKIP
+        >>> groups = {g["name"]: g for g in ds.list_column_groups()}  # doctest: +SKIP
+        >>> ds.regroup_column_groups(  # doctest: +SKIP
+        ...     lance.RegroupColumnGroupsRequest(
+        ...         source_groups=[groups["traffic_light"]["group_id"]],
+        ...         groups=[
+        ...             lance.RegroupGroup(
+        ...                 retain=groups["traffic_light"]["group_id"],
+        ...                 columns=["c0", "c1"],
+        ...             ),
+        ...             lance.RegroupGroup(columns=["c2", "c3"]),
+        ...         ],
+        ...     )
+        ... )
+        """
+        normalized = _normalize_regroup_request(request)
+        return self._ds.regroup_column_groups(normalized)
+
+    def move_index_to_base(self, name: str, base_id: int):
+        """Move an existing index's files to another registered base.
+
+        This is a same-UUID relocation taken with one commit: ``name``'s
+        logical index keeps its ownership, UUID, content digest, coverage and
+        metadata, and only its placement changes. A root/global index stays
+        root/global and a group-owned index stays owned by its group (moving
+        a co-located index to another false base makes it an explicit fast
+        index; moving it back makes it co-located again). A non-root group's
+        index cannot move to the dataset root; use :meth:`move_index_to_root`
+        only for root/global and root-group indices.
+
+        The target must be a registered ``is_dataset_root=false`` base; a
+        ``true`` (``is_dataset_root=true``) base is rejected. A digest-less
+        legacy/imported segment cannot prove unchanged content and is rejected.
+        Old files stay for older versions and are reclaimed by cleanup.
+        """
+        self._ds.move_index_to_base(name, _index_u32("base_id", base_id))
+
+    def move_index_to_root(self, name: str):
+        """Move an existing index's files back to the dataset root.
+
+        The root counterpart of :meth:`move_index_to_base`: a root/global index
+        or a root group's co-located index may return to the root, while a
+        non-root group's index has no root placement and is rejected.
+        Ownership, UUID and content digest are preserved.
+        """
+        self._ds.move_index_to_root(name)
+
     def add_columns(
         self,
         transforms: (
@@ -5325,6 +5687,8 @@ class LanceDataset(pa.dataset.Dataset):
         train: bool = True,
         fragment_ids: Optional[List[int]] = None,
         index_uuid: Optional[str] = None,
+        base_id: Optional[int] = None,
+        column_group_id: Optional[int] = AUTO_COLUMN_GROUP_OWNER,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         format_version: Optional[Union[int, str]] = None,
         document_granularity: Optional[DocumentGranularity] = None,
@@ -5441,6 +5805,30 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid : str, optional
             A UUID to use for the index written by this call. If omitted,
             Lance generates one.
+        base_id : int, optional
+            Registered base on which to write the index files. The index
+            metadata records the same ``base_id``. ``None`` keeps the default
+            root placement.
+
+            On a column-group dataset this is explicit placement, independent
+            of ownership: a build pinned to a base is owned by the single group
+            covering its complete dependency set (key, covering and plugin
+            dependencies), and the base may be the group's data base (co-located)
+            or another registered ``is_dataset_root=false`` base (an explicit
+            fast base). A build spanning groups or containing an ungrouped
+            dependency stays root/global. A ``true`` (``is_dataset_root=true``)
+            base is rejected as an index target.
+        column_group_id : int, optional
+            Explicit ownership on a column-group dataset. Omitted (the default,
+            ``lance.AUTO_COLUMN_GROUP_OWNER``): automatic ownership as described
+            for ``base_id``. ``None``: force root/global ownership even when a
+            single group covers the dependencies and the build is pinned to a
+            base. A group id: require that group to own the index; the complete
+            dependency set must belong to it, and the placement must be legal
+            for the group (a non-root group's index needs a registered
+            ``is_dataset_root=false`` base; a root group may stay at the root).
+            A plain (un-grouped) table keeps root/global ownership and rejects
+            an explicit group id.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -5657,6 +6045,8 @@ class LanceDataset(pa.dataset.Dataset):
             None,
             kwargs,
             commit_message=commit_message,
+            base_id=base_id,
+            **_index_owner_kwargs(column_group_id),
         )
 
     def _create_index_impl(
@@ -5695,6 +6085,8 @@ class LanceDataset(pa.dataset.Dataset):
         rabitq_model: Optional[str] = None,
         require_commit: bool = True,
         commit_message: Optional[str] = None,
+        base_id: Optional[int] = None,
+        column_group_id: Optional[int] = AUTO_COLUMN_GROUP_OWNER,
         **kwargs,
     ) -> Index:
         if not require_commit and fragment_ids is None:
@@ -6205,6 +6597,8 @@ class LanceDataset(pa.dataset.Dataset):
                 storage_options,
                 kwargs,
                 commit_message=commit_message,
+                base_id=base_id,
+                **_index_owner_kwargs(column_group_id),
             )
         timers["final_create_index:end"] = time.time()
         final_create_index_time = (
@@ -6258,6 +6652,8 @@ class LanceDataset(pa.dataset.Dataset):
         skip_transpose: bool = False,
         progress_callback: Optional[Callable[[IndexProgress], None]] = None,
         commit_message: Optional[str] = None,
+        base_id: Optional[int] = None,
+        column_group_id: Optional[int] = AUTO_COLUMN_GROUP_OWNER,
         **kwargs,
     ) -> LanceDataset:
         """Create index on column.
@@ -6361,6 +6757,32 @@ class LanceDataset(pa.dataset.Dataset):
         index_uuid : str, optional
             A UUID to use for the segment written by this call.
             If not provided, a new UUID will be generated.
+        base_id : int, optional
+            Registered base on which to write the index files and record
+            ``base_id`` in the index metadata. ``None`` keeps the default root
+            placement.
+
+            On a column-group dataset this is explicit placement, independent
+            of ownership: a build pinned to a base is owned by the single group
+            covering its complete dependency set (key, covering and plugin
+            dependencies), and the base may be the group's data base (co-located)
+            or another registered ``is_dataset_root=false`` base (an explicit
+            fast base). A build spanning groups or containing an ungrouped
+            dependency stays root/global. A ``true`` (``is_dataset_root=true``)
+            base is rejected as an index target.
+        column_group_id : int, optional
+            Explicit ownership on a column-group dataset. Omitted (the default,
+            ``lance.AUTO_COLUMN_GROUP_OWNER``): automatic ownership as described
+            for ``base_id``. ``None``: force root/global ownership even when a
+            single group covers the dependencies and the build is pinned to a
+            base. A group id: require that group to own the index; the complete
+            dependency set must belong to it, and the placement must be legal
+            for the group (a non-root group's index needs a registered
+            ``is_dataset_root=false`` base; a root group may stay at the root).
+            A plain (un-grouped) table keeps root/global ownership and rejects
+            an explicit group id. For a group-owned index, ``base_id=None``
+            places it on the group's data base; pass another registered
+            ``is_dataset_root=false`` base for explicit fast placement.
         progress_callback : callable, optional
             A callback that receives :class:`lance.progress.IndexProgress` events while
             the index is being built.
@@ -6553,6 +6975,102 @@ class LanceDataset(pa.dataset.Dataset):
             skip_transpose=skip_transpose,
             require_commit=True,
             commit_message=commit_message,
+            base_id=base_id,
+            column_group_id=column_group_id,
+            **kwargs,
+        )
+        return self
+
+    def create_group_index(
+        self,
+        group_id: int,
+        column: Union[str, List[str]],
+        index_type: Union[str, IndexConfig],
+        name: Optional[str] = None,
+        *,
+        replace: bool = False,
+        base_id: Optional[int] = None,
+        **kwargs: Any,
+    ) -> "LanceDataset":
+        """Create an index explicitly owned by one column group.
+
+        ``group_id`` names the owning group. The complete dependency set of the
+        built index (key, covering and plugin dependencies, with nested fields
+        counted through their top-level ancestor) must belong to that group, or
+        the build is rejected. The index is recorded in the group's object
+        rather than the root index section, and its files carry a content
+        digest; the build uses a server-generated UUID.
+
+        Parameters
+        ----------
+        group_id : int
+            Stable group id, as listed by :meth:`list_column_groups`.
+        column : str or list of str
+            Column (or columns) to index.
+        index_type : str or IndexConfig
+            Index type or scalar index configuration.
+        name : str, optional
+            Logical index name; generated from the column when omitted.
+        replace : bool, default False
+            Replace an existing index of the same name.
+        base_id : int, optional
+            Registered ``is_dataset_root=false`` base for the index files.
+            ``None`` uses the group's data base (the dataset root for a root
+            group). Any other false base is an explicit fast base: ownership
+            stays with ``group_id`` while the files live elsewhere. A ``true``
+            (``is_dataset_root=true``) base or an unregistered base is rejected.
+        **kwargs
+            Index parameters, as accepted by :meth:`create_index` (vector
+            models/options) or :meth:`create_scalar_index` (tokenizer options,
+            ``covering_columns``, ``format_version``, ...).
+
+        Returns
+        -------
+        LanceDataset
+            This dataset, updated to the new committed version.
+
+        Raises
+        ------
+        ValueError
+            If the group does not exist, the index depends on a field outside
+            the group, the base is illegal for the group, or the dataset has no
+            column groups.
+
+        Examples
+        --------
+        >>> import lance  # doctest: +SKIP
+        >>> ds = lance.dataset("/tmp/grouped.lance")  # doctest: +SKIP
+        >>> group = ds.list_column_groups()[0]  # doctest: +SKIP
+        >>> ds.create_group_index(  # doctest: +SKIP
+        ...     group["group_id"], "c0", "BTREE", name="c0_idx"
+        ... )
+        """
+        owner = _index_u32("group_id", group_id)
+        normalized_type = self._normalized_index_type(index_type)
+        if normalized_type.startswith("IVF_"):
+            self._create_index_impl(
+                column,
+                normalized_type,
+                name=name,
+                replace=replace,
+                base_id=base_id,
+                column_group_id=owner,
+                **kwargs,
+            )
+            return self
+        columns = [column] if isinstance(column, str) else list(column)
+        if len(columns) != 1:
+            raise ValueError(
+                "create_group_index builds scalar indices on exactly one column; "
+                f"got {len(columns)} columns"
+            )
+        self.create_scalar_index(
+            columns[0],
+            index_type,
+            name=name,
+            replace=replace,
+            base_id=base_id,
+            column_group_id=owner,
             **kwargs,
         )
         return self
@@ -6643,6 +7161,12 @@ class LanceDataset(pa.dataset.Dataset):
           rotation so every segment rotates vectors the same way. If omitted, each
           call generates its own random rotation, which is only safe for a single,
           non-merged segment.
+        - ``base_id`` is not supported by this uncommitted-segment API; segments
+          are written under the dataset root.
+        - On a column-group dataset this API is not supported and fails closed:
+          an uncommitted build bypasses the server-generated UUID, absent-target-
+          directory and content-digest guarantees that layout requires. Build
+          and commit the index directly, or keep the table in the legacy layout.
 
         Returns
         -------
@@ -6653,6 +7177,11 @@ class LanceDataset(pa.dataset.Dataset):
             raise ValueError(
                 "commit_message cannot be set on create_index_uncommitted; "
                 "pass commit_message to commit_existing_index_segments instead."
+            )
+        if "base_id" in kwargs:
+            raise ValueError(
+                "base_id is not supported by create_index_uncommitted; "
+                "use create_index or create_scalar_index for a base-local index"
             )
         if covering_columns is not None:
             if not self._is_segment_native_scalar_index_type(index_type):
@@ -6684,6 +7213,7 @@ class LanceDataset(pa.dataset.Dataset):
                 train,
                 storage_options,
                 kwargs,
+                base_id=None,
             )
 
         return self._create_index_impl(
@@ -8479,6 +9009,325 @@ def _validate_commit_lock(
         raise ValueError("Omit commit_lock for a namespace-managed table")
 
 
+def _normalize_column_groups(
+    column_groups: Optional[Union[Literal["auto", "disabled"], int]],
+) -> Optional[str]:
+    if column_groups is None:
+        return None
+    if isinstance(column_groups, bool):
+        raise TypeError(
+            "column_groups must be 'auto', 'disabled', or a positive integer width"
+        )
+    if isinstance(column_groups, int):
+        if column_groups <= 0:
+            raise ValueError("column_groups width must be positive")
+        return f"fixed:{column_groups}"
+    if isinstance(column_groups, str):
+        normalized = column_groups.strip().lower()
+        if normalized in ("auto", "disabled"):
+            return normalized
+        if normalized.startswith("fixed:"):
+            width = normalized.split(":", 1)[1]
+            if width.isdigit() and int(width) > 0:
+                return f"fixed:{int(width)}"
+        raise ValueError(
+            "column_groups must be 'auto', 'disabled', or a positive integer width"
+        )
+    raise TypeError(
+        "column_groups must be 'auto', 'disabled', or a positive integer width"
+    )
+
+
+def _normalize_column_group_specs(
+    group_specs: Sequence[Union[ColumnGroupSpec, Mapping[str, Any]]],
+) -> List[Dict[str, Any]]:
+    if isinstance(group_specs, (ColumnGroupSpec, Mapping, str, bytes)):
+        raise TypeError(
+            "group_specs must be a sequence of ColumnGroupSpec or mapping objects"
+        )
+    try:
+        raw_specs = list(group_specs)
+    except TypeError as exc:
+        raise TypeError(
+            "group_specs must be a sequence of ColumnGroupSpec or mapping objects"
+        ) from exc
+    if not raw_specs:
+        raise ValueError("group_specs must not be empty")
+
+    allowed = {"name", "version", "mode", "columns", "base_id"}
+    normalized_specs = []
+    for index, spec in enumerate(raw_specs):
+        if isinstance(spec, ColumnGroupSpec):
+            spec_dict = asdict(spec)
+        elif isinstance(spec, Mapping):
+            spec_dict = dict(spec)
+        else:
+            raise TypeError(
+                f"group_specs[{index}] must be a ColumnGroupSpec or mapping, "
+                f"got {type(spec).__name__}"
+            )
+        unknown = sorted(set(spec_dict) - allowed)
+        if unknown:
+            raise ValueError(
+                f"group_specs[{index}] has unknown field(s): {', '.join(unknown)}"
+            )
+        missing = [
+            key for key in ("name", "version", "columns") if key not in spec_dict
+        ]
+        if missing:
+            raise ValueError(
+                f"group_specs[{index}] is missing required field(s): "
+                f"{', '.join(missing)}"
+            )
+        for key in ("name", "version", "mode"):
+            if key in spec_dict and not isinstance(spec_dict[key], str):
+                raise TypeError(f"group_specs[{index}].{key} must be a string")
+        columns = spec_dict["columns"]
+        if isinstance(columns, (str, bytes)) or not isinstance(columns, Sequence):
+            raise TypeError(
+                f"group_specs[{index}].columns must be a sequence of column names"
+            )
+        if not all(isinstance(column, str) for column in columns):
+            raise TypeError(f"group_specs[{index}].columns must contain only strings")
+        base_id = spec_dict.get("base_id")
+        if base_id is not None and (
+            isinstance(base_id, bool) or not isinstance(base_id, int)
+        ):
+            raise TypeError(f"group_specs[{index}].base_id must be an integer or None")
+        spec_dict["columns"] = list(columns)
+        spec_dict.setdefault("mode", "ensure")
+        normalized_specs.append(spec_dict)
+    return normalized_specs
+
+
+def _index_u32(field: str, value: Any) -> int:
+    """Validate an unsigned 32-bit id (group id, base id) at the API boundary."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(
+            f"{field} must be a non-negative integer, got {type(value).__name__}"
+        )
+    if value < 0 or value > 0xFFFFFFFF:
+        raise ValueError(
+            f"{field} must be in the unsigned 32-bit range 0..=4294967295, got {value}"
+        )
+    return value
+
+
+def _index_owner_kwargs(column_group_id: Any) -> Dict[str, Any]:
+    """Translate the public ``column_group_id`` argument for the native call.
+
+    ``AUTO_COLUMN_GROUP_OWNER`` (the default) omits the keyword so the Rust
+    builder applies its automatic ownership rule. An explicit ``None`` forces
+    root/global ownership; the native binding cannot tell an omitted keyword
+    from an explicit ``None``, so it is sent as the internal ``"global"``
+    marker.
+    """
+    if column_group_id is AUTO_COLUMN_GROUP_OWNER:
+        return {}
+    if column_group_id is None:
+        return {"column_group_id": "global"}
+    return {"column_group_id": _index_u32("column_group_id", column_group_id)}
+
+
+def _normalize_write_column_group_specs(
+    specs: Optional[Sequence[Union[CreateColumnGroupSpec, Mapping[str, Any]]]],
+) -> List[Dict[str, Any]]:
+    """Normalize explicit column-group layout specs for a create or overwrite."""
+    if specs is None:
+        return []
+    if isinstance(specs, (CreateColumnGroupSpec, Mapping, str, bytes)):
+        raise TypeError(
+            "column_group_specs must be a sequence of CreateColumnGroupSpec or "
+            "mapping objects"
+        )
+    try:
+        raw_specs = list(specs)
+    except TypeError as exc:
+        raise TypeError(
+            "column_group_specs must be a sequence of CreateColumnGroupSpec or "
+            "mapping objects"
+        ) from exc
+
+    allowed = {"name", "version", "columns", "base_id"}
+    normalized_specs = []
+    for index, spec in enumerate(raw_specs):
+        if isinstance(spec, CreateColumnGroupSpec):
+            spec_dict = {
+                "name": spec.name,
+                "version": spec.version,
+                "columns": list(spec.columns),
+                "base_id": spec.base_id,
+            }
+        elif isinstance(spec, Mapping):
+            spec_dict = dict(spec)
+        else:
+            raise TypeError(
+                f"column_group_specs[{index}] must be a CreateColumnGroupSpec or "
+                "mapping, "
+                f"got {type(spec).__name__}"
+            )
+        unknown = sorted(set(spec_dict) - allowed)
+        if unknown:
+            raise ValueError(
+                f"column_group_specs[{index}] has unknown field(s): "
+                f"{', '.join(unknown)}"
+            )
+        if "columns" not in spec_dict:
+            raise ValueError(
+                f"column_group_specs[{index}] is missing required fields: columns"
+            )
+        columns = spec_dict["columns"]
+        if isinstance(columns, (str, bytes)) or not isinstance(columns, Sequence):
+            raise TypeError(
+                f"column_group_specs[{index}].columns must be a sequence of "
+                "column names"
+            )
+        if not all(isinstance(column, str) for column in columns):
+            raise TypeError(
+                f"column_group_specs[{index}].columns must contain only strings"
+            )
+        for key in ("name", "version"):
+            value = spec_dict.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"column_group_specs[{index}].{key} must be a string or None"
+                )
+        base_id = spec_dict.get("base_id")
+        if base_id is not None:
+            base_id = _index_u32(f"column_group_specs[{index}].base_id", base_id)
+        normalized_specs.append(
+            {
+                "name": spec_dict.get("name"),
+                "version": spec_dict.get("version"),
+                "columns": list(columns),
+                "base_id": base_id,
+            }
+        )
+    return normalized_specs
+
+
+def _normalize_regroup_request(request: Any) -> Dict[str, Any]:
+    """Normalize an explicit regroup request for the native binding."""
+    if request is None:
+        raise ValueError(
+            "regroup_column_groups requires an explicit RegroupColumnGroupsRequest; "
+            "automatic regrouping was removed. Pass `source_groups` (the existing "
+            "groups taking part) and `groups` (how their fields are partitioned "
+            "into result groups)"
+        )
+    if isinstance(request, RegroupColumnGroupsRequest):
+        source_groups = request.source_groups
+        groups = request.groups
+    elif isinstance(request, Mapping):
+        allowed = {"source_groups", "groups"}
+        unknown = sorted(set(request) - allowed)
+        if unknown:
+            raise ValueError(
+                "regroup request has unknown field(s): " + ", ".join(unknown)
+            )
+        missing = [key for key in ("source_groups", "groups") if key not in request]
+        if missing:
+            raise ValueError(
+                "regroup request is missing required field(s): " + ", ".join(missing)
+            )
+        source_groups = request["source_groups"]
+        groups = request["groups"]
+    elif hasattr(request, "source_groups") and hasattr(request, "groups"):
+        source_groups = request.source_groups
+        groups = request.groups
+    else:
+        raise TypeError(
+            "regroup request must be a RegroupColumnGroupsRequest, a mapping with "
+            "`source_groups` and `groups`, or an object with those attributes"
+        )
+
+    if isinstance(source_groups, (str, bytes)) or not isinstance(
+        source_groups, Sequence
+    ):
+        raise TypeError(
+            "regroup request `source_groups` must be a sequence of group ids"
+        )
+    normalized_sources = [
+        _index_u32(f"source_groups[{index}]", group_id)
+        for index, group_id in enumerate(source_groups)
+    ]
+
+    if isinstance(groups, (str, bytes, Mapping)) or not isinstance(groups, Sequence):
+        raise TypeError(
+            "regroup request `groups` must be a sequence of RegroupGroup or mappings"
+        )
+    allowed_group = {"columns", "retain", "name", "version", "base_id", "clear_base"}
+    normalized_groups = []
+    for index, group in enumerate(groups):
+        if isinstance(group, RegroupGroup):
+            group_dict = {
+                "columns": list(group.columns),
+                "retain": group.retain,
+                "name": group.name,
+                "version": group.version,
+                "base_id": group.base_id,
+                "clear_base": group.clear_base,
+            }
+        elif isinstance(group, Mapping):
+            group_dict = dict(group)
+        elif hasattr(group, "columns"):
+            group_dict = {
+                key: getattr(group, key)
+                for key in (
+                    "columns",
+                    "retain",
+                    "name",
+                    "version",
+                    "base_id",
+                    "clear_base",
+                )
+                if hasattr(group, key)
+            }
+        else:
+            raise TypeError(
+                f"groups[{index}] must be a RegroupGroup or mapping, "
+                f"got {type(group).__name__}"
+            )
+        unknown = sorted(set(group_dict) - allowed_group)
+        if unknown:
+            raise ValueError(
+                f"groups[{index}] has unknown field(s): {', '.join(unknown)}"
+            )
+        if "columns" not in group_dict:
+            raise ValueError(f"groups[{index}] is missing required field(s): columns")
+        columns = group_dict["columns"]
+        if isinstance(columns, (str, bytes)) or not isinstance(columns, Sequence):
+            raise TypeError(
+                f"groups[{index}].columns must be a sequence of column names"
+            )
+        if not all(isinstance(column, str) for column in columns):
+            raise TypeError(f"groups[{index}].columns must contain only strings")
+        retain = group_dict.get("retain")
+        if retain is not None:
+            retain = _index_u32(f"groups[{index}].retain", retain)
+        base_id = group_dict.get("base_id")
+        if base_id is not None:
+            base_id = _index_u32(f"groups[{index}].base_id", base_id)
+        for key in ("name", "version"):
+            value = group_dict.get(key)
+            if value is not None and not isinstance(value, str):
+                raise TypeError(f"groups[{index}].{key} must be a string or None")
+        clear_base = group_dict.get("clear_base", False)
+        if not isinstance(clear_base, bool):
+            raise TypeError(f"groups[{index}].clear_base must be a bool")
+        normalized_groups.append(
+            {
+                "columns": list(columns),
+                "retain": retain,
+                "name": group_dict.get("name"),
+                "version": group_dict.get("version"),
+                "base_id": base_id,
+                "clear_base": clear_base,
+            }
+        )
+    return {"source_groups": normalized_sources, "groups": normalized_groups}
+
+
 def write_dataset(
     data_obj: ReaderLike,
     uri: Optional[Union[str, Path, LanceDataset]] = None,
@@ -8507,6 +9356,11 @@ def write_dataset(
     commit_message: Optional[str] = None,
     transaction_properties: Optional[Dict[str, str]] = None,
     initial_bases: Optional[List[DatasetBasePath]] = None,
+    column_groups: Optional[Union[Literal["auto", "disabled"], int]] = None,
+    column_group_specs: Optional[
+        Sequence[Union[CreateColumnGroupSpec, Mapping[str, Any]]]
+    ] = None,
+    regroup_column_groups: bool = False,
     target_bases: Optional[List[str]] = None,
     target_all_bases: Optional[bool] = None,
     base_store_params: Optional[Dict[str, Dict[str, str]]] = None,
@@ -8655,6 +9509,38 @@ def write_dataset(
     initial_bases: list of DatasetBasePath, optional
         New base paths to register in the manifest. Only used in **CREATE mode**.
         Cannot be specified in APPEND or OVERWRITE modes.
+    column_groups: {"auto", "disabled"} or int, optional
+        Column-group layout for a newly created dataset. ``"auto"`` derives a
+        group width from the schema; a positive integer groups that many
+        top-level columns; ``None`` or ``"disabled"`` keeps the legacy
+        ungrouped layout. Only used in **CREATE mode**; an overwrite of a
+        column-group dataset takes its layout from ``column_group_specs``
+        alone. Use :meth:`LanceDataset.add_columns_with_groups` (or
+        :meth:`LanceDataset.add_columns`) to write columns after creation.
+    column_group_specs: sequence of CreateColumnGroupSpec or dict, optional
+        Explicit column-group layout for a grouped create or a grouped
+        **overwrite**. Each spec names its ``columns`` and optionally its
+        business ``name``/``version`` (both or neither: anonymous when absent)
+        and data-only ``base_id`` (``None`` = dataset root; a create may name
+        an id from ``initial_bases``, an overwrite only an already-registered
+        base). The specs state the complete layout: every groupable top-level
+        column belongs to exactly one group; blob and row-lineage columns stay
+        ungrouped at the root.
+
+        On **overwrite** of a dataset that carries column-group state
+        (including one whose groups were all dropped), this list is required:
+        the overwrite resets the table, clears the old groups and indices, and
+        rebuilds definitions and per-group data files from the specs. A plain
+        (un-grouped) table overwrites without groups and rejects specs. On
+        **create**, a non-empty list defines the initial layout.
+    regroup_column_groups: bool, default False
+        Legacy automatic-regroup flag. Automatic regrouping was removed: a
+        column-group table only changes its layout through an explicit
+        :meth:`LanceDataset.regroup_column_groups` request. On a grouped table
+        this flag is rejected for appends and overwrites, with an error pointing
+        to the explicit request or ``column_group_specs``; on a plain
+        (un-grouped) table it is ignored and never activates grouping
+        implicitly. Default is False.
     target_bases: list of str, optional
         References to base paths where data should be written. Can be
         specified in all modes.
@@ -8766,6 +9652,7 @@ def write_dataset(
                 ("namespace_client", namespace_client is not None),
                 ("table_id", table_id is not None),
                 ("initial_bases", initial_bases is not None),
+                ("column_group_specs", bool(column_group_specs)),
                 ("target_bases", target_bases is not None),
                 ("target_all_bases", target_all_bases is not None),
                 ("base_store_params", base_store_params is not None),
@@ -8906,6 +9793,9 @@ def write_dataset(
         "disable_transaction_file": disable_transaction_file,
         "transaction_properties": merged_properties,
         "initial_bases": initial_bases,
+        "column_groups": _normalize_column_groups(column_groups),
+        "column_group_specs": _normalize_write_column_group_specs(column_group_specs),
+        "regroup_column_groups": regroup_column_groups,
         "target_bases": target_bases,
         "target_all_bases": target_all_bases,
         "base_store_params": base_store_params,

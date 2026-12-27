@@ -1192,6 +1192,8 @@ mod tests {
             covering_fields: vec![],
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

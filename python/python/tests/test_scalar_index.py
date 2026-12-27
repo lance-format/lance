@@ -1805,6 +1805,9 @@ def test_list_indices_characterization(indexed_dataset: lance.LanceDataset):
         "version",
         "fragment_ids",
         "base_id",
+        "column_group_id",
+        "content_digest",
+        "files",
     }
     for idx in indices:
         assert set(idx) == expected_keys
@@ -1820,6 +1823,7 @@ def test_list_indices_characterization(indexed_dataset: lance.LanceDataset):
         assert isinstance(idx["version"], int)
         assert idx["type"] != "Unknown"
         assert idx["base_id"] is None
+        assert idx["column_group_id"] is None
 
     vector_idx = by_name["vector_idx"]
     assert vector_idx["type"] == "IVF_PQ"

@@ -110,10 +110,71 @@ struct ReferencedFiles {
     delete_paths: HashSet<Path>,
     tx_paths: HashSet<Path>,
     index_uuids: HashSet<String>,
+    /// Group-owned index files per base (base id -> index UUIDs).
+    group_index_uuids: HashMap<u32, HashSet<String>>,
+    /// Group manifest paths per data-only base, relative to the base root
+    /// (matching `ColumnManifestRef::manifest_path`).
+    group_paths_by_base: HashMap<u32, HashSet<Path>>,
+    /// Immutable column-group manifest objects (`_column_manifests/...`).
+    group_paths: HashSet<Path>,
+    /// True once the inspection populated `group_index_uuids` and
+    /// `group_paths_by_base` from every manifest it inspected. A distributed
+    /// finalizer builds a partial inspection (root index and sidecar
+    /// references only), so base object sweeps must fail closed without this
+    /// proof instead of treating empty retained maps as "nothing is retained".
+    base_references_complete: bool,
     /// Stable-partition row-map ids (`_fri/<map_id>/`) referenced by tagged
     /// fragment-reuse-index entries. Resolved from
     /// [`CleanupInspection::frag_reuse_entries`] before deletion decisions.
     frag_reuse_map_ids: HashSet<String>,
+}
+
+/// Feature flag that marks a manifest as using the B column-group layout. It is
+/// paired and sticky, so an empty B layout still counts as grouped.
+const COLUMN_GROUP_LAYOUT_FLAG: u64 = lance_table::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+
+/// Whether `manifest` carries column-group state or registers a data-only
+/// base. Both make base object cleanup depend on references
+/// (`group_paths_by_base`, `group_index_uuids`) that are not part of the
+/// distributed scan/reduce protocol.
+///
+/// A manifest with only dataset-root bases is excluded: base sweeps skip
+/// those bases, so root listings remain the complete source of truth.
+pub(super) fn manifest_uses_column_groups_or_bases(manifest: &Manifest) -> bool {
+    !manifest.column_manifests.is_empty()
+        || !manifest.schema_directory.is_empty()
+        || (manifest.reader_feature_flags | manifest.writer_feature_flags)
+            & COLUMN_GROUP_LAYOUT_FLAG
+            != 0
+        || manifest
+            .base_paths
+            .values()
+            .any(|base| !base.is_dataset_root)
+}
+
+/// Fail closed before a distributed cleanup can delete anything from a table
+/// whose base objects are not transported by the distributed protocol.
+///
+/// Distributed scan/reduce facts currently omit root `group_paths` and the
+/// per-base `group_paths_by_base`/`group_index_uuids` maps. The finalizer
+/// therefore cannot tell a live column-group manifest or base index directory
+/// from an orphan, and its base sweeps would delete live objects. Rejecting
+/// the plan/scan/execute entry keeps every object intact until group and base
+/// references travel through the protocol.
+pub(super) fn ensure_distributed_cleanup_supported(dataset: &Dataset) -> Result<()> {
+    let manifest = &dataset.manifest;
+    if !manifest_uses_column_groups_or_bases(manifest) {
+        return Ok(());
+    }
+    let scope = if !manifest.column_manifests.is_empty() || !manifest.schema_directory.is_empty() {
+        "column groups"
+    } else {
+        "data-only base paths"
+    };
+    Err(Error::not_supported(format!(
+        "Distributed cleanup does not support datasets with {scope}: its scan/reduce protocol does not transport column-group or base object references, so the finalizer cannot distinguish live group manifests and base index directories from orphans. No objects were deleted; use single-node cleanup until base references are transported (dataset {})",
+        dataset.table_state.uri
+    )))
 }
 
 #[derive(Default)]
@@ -152,6 +213,8 @@ pub struct RemovalStats {
     pub transaction_files_removed: u64,
     pub index_files_removed: u64,
     pub deletion_files_removed: u64,
+    /// Immutable column-group manifest objects removed.
+    pub column_manifests_removed: u64,
     /// Files that could not be deleted. They are not counted as removed; the next
     /// cleanup finds them again by listing.
     pub failed_deletes: u64,
@@ -208,6 +271,8 @@ pub struct CleanupReferencedBranch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CleanupFileKind {
     Manifest,
+    /// An immutable column-group manifest object under `_column_manifests/`.
+    GroupManifest,
     Data,
     Transaction,
     Index,
@@ -249,6 +314,7 @@ impl RemovalStats {
         self.bytes_removed += file.size_bytes;
         match file.kind {
             CleanupFileKind::Manifest => self.old_versions += 1,
+            CleanupFileKind::GroupManifest => self.column_manifests_removed += 1,
             CleanupFileKind::Data => self.data_files_removed += 1,
             CleanupFileKind::Transaction => self.transaction_files_removed += 1,
             CleanupFileKind::Index => self.index_files_removed += 1,
@@ -261,6 +327,7 @@ impl RemovalStats {
         self.bytes_removed += other.bytes_removed;
         self.bytes_removed_is_estimate |= other.bytes_removed_is_estimate;
         self.old_versions += other.old_versions;
+        self.column_manifests_removed += other.column_manifests_removed;
         self.data_files_removed += other.data_files_removed;
         self.transaction_files_removed += other.transaction_files_removed;
         self.index_files_removed += other.index_files_removed;
@@ -524,6 +591,14 @@ struct CleanupInspection {
     earliest_retained_manifest_time: Option<DateTime<Utc>>,
     /// The latest timestamp of all manifests that will be removed.
     latest_deleted_manifest_time: Option<DateTime<Utc>>,
+    /// Data-only base ids whose expired manifests referenced a column-group
+    /// object that is already missing. Unverified base index directories on
+    /// those bases are retained for the run: missing evidence is never treated
+    /// as "unreferenced" (A1 fail-safe).
+    group_index_evidence_incomplete_bases: HashSet<u32>,
+    /// Root equivalent: an expired root group's object is missing, so
+    /// unverified root `_indices/<uuid>/` directories are retained.
+    group_index_evidence_incomplete_root: bool,
 }
 
 impl CleanupInspection {
@@ -1227,11 +1302,17 @@ impl<'a> CleanupTask<'a> {
         let expiry = expiry
             .with_tagged(tagged_versions)
             .with_branch_held(branch_held);
-        let inspection = {
+        let mut inspection = {
             let _phase = telemetry::PhaseTimer::start("manifest_sweep");
             self.process_manifests(&expiry, Some(verification_threshold), inspection)
                 .await?
         };
+        // Base-scoped group manifests and index directories are only sweeps
+        // safe when both reference sets were collected from every manifest.
+        // A partial inspection (for example a distributed finalizer) must not
+        // treat its empty retained maps as "nothing is retained".
+        inspection.referenced_files.base_references_complete = true;
+        inspection.verified_files.base_references_complete = true;
 
         if self.policy.error_if_tagged_old_versions && !inspection.tagged_old_versions.is_empty() {
             return Err(tagged_old_versions_cleanup_error(

@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashMap;
+
 use lance_core::utils::backoff::Backoff;
 use lance_core::{Error, Result};
 use lance_io::storage::Storage;
 use lance_table::feature_flags::ensure_can_write_manifest;
-use lance_table::format::{DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb};
+use lance_table::format::{
+    BasePath, DETACHED_VERSION_MASK, Manifest, operation_may_change_schema, pb,
+};
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::action::Action;
 use lance_table::transaction::{
@@ -19,14 +23,16 @@ use tokio::time::Instant;
 use crate::Table;
 use crate::frag_reuse::history::ReadSnapshot;
 
+use super::artifacts::BaseArtifactPath;
+use super::create::reclaim_group_objects_after_failed_publish;
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
     write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{maybe_timeout, timeout_error};
 use super::transaction::{
-    build_config_for_attempt, commit_attempt_budget, finish_built_manifest, prepare_attempt,
-    prepare_manifest_for_commit,
+    ReclaimOnLoss, build_config_for_attempt, cleanup_minted_index_dirs, commit_attempt_budget,
+    finish_built_manifest, minted_index_dirs, prepare_attempt, prepare_manifest_for_commit,
 };
 use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 
@@ -34,6 +40,12 @@ use super::{CommitHooks, CommitTransactionOptions, ManifestPublication};
 struct DetachedAttemptState {
     publication: ManifestPublication,
     uncertain_version: Option<u64>,
+    /// Content-addressed column-group objects this invocation wrote and a
+    /// failed attempt may reclaim once publication is confirmed absent.
+    written_group_objects: Vec<BaseArtifactPath>,
+    /// Base bindings of the last manifest built (published or not), so a
+    /// reclaim of base-local group objects can resolve their stores.
+    last_attempt_base_paths: HashMap<u32, BasePath>,
 }
 
 async fn do_commit_detached_transaction(
@@ -54,6 +66,8 @@ async fn do_commit_detached_transaction(
     let DetachedAttemptState {
         publication,
         uncertain_version,
+        written_group_objects,
+        last_attempt_base_paths,
     } = attempt;
     *publication = ManifestPublication::NotPublished;
     commit_handler.check_can_commit()?;
@@ -135,6 +149,9 @@ async fn do_commit_detached_transaction(
         }
     };
     let num_attempts = commit_attempt_budget(commit_config);
+    // Verification reads a foreign or own manifest at the attempted version
+    // through the same base bindings as the commit itself.
+    let verify_storage = dataset.state.to_storage();
     while backoff.attempt() < num_attempts {
         let random_version = draw_detached_version(|| rng().random::<u64>());
 
@@ -207,6 +224,11 @@ async fn do_commit_detached_transaction(
             }
         };
 
+        // Remember the base bindings this attempt published against so a later
+        // reclaim can resolve base-local group objects even when the manifest
+        // never landed.
+        last_attempt_base_paths.clone_from(&manifest.base_paths);
+
         // Try to commit the manifest
         let prior_publication = *publication;
         *publication = ManifestPublication::Unknown;
@@ -223,6 +245,7 @@ async fn do_commit_detached_transaction(
             } else {
                 Some(indices.clone())
             },
+            Some(indices.iter().map(|index| index.uuid).collect()),
             &attempt_build_config,
             ManifestNamingScheme::V2,
             inline_tx.take(),
@@ -230,7 +253,9 @@ async fn do_commit_detached_transaction(
             &mut submitted,
             None,
             may_change_schema,
+            Some(dataset.state.metadata_cache.as_ref()),
             hooks,
+            Some(written_group_objects),
         )
         .await;
 
@@ -260,6 +285,7 @@ async fn do_commit_detached_transaction(
                     Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
+                    &verify_storage,
                 )
                 .await
                 {
@@ -320,6 +346,7 @@ async fn do_commit_detached_transaction(
                     Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
+                    &verify_storage,
                 )
                 .await
                 {
@@ -382,6 +409,8 @@ pub(super) async fn commit_detached_transaction(
     super::transaction::ensure_prepared_on_published(transaction)?;
     dataset.view().ensure_branch_exists().await?;
     let caller_publication = options.publication.take();
+    let reclaim_on_loss = options.reclaim_on_loss;
+    let minted_dirs = minted_index_dirs(&transaction.operation);
     let mut attempt = DetachedAttemptState::default();
     let result = do_commit_detached_transaction(
         dataset,
@@ -417,6 +446,29 @@ pub(super) async fn commit_detached_transaction(
             ManifestPublication::NotPublished => Err(error),
         },
     };
+    // A detached manifest is outside the main version chain, so a failed
+    // attempt's content-addressed objects are reclaimed only once publication
+    // is confirmed not to have landed: every attempt's write is known absent.
+    if result.is_err() && attempt.publication == ManifestPublication::NotPublished {
+        if reclaim_on_loss == ReclaimOnLoss::MintedIndexDirs {
+            cleanup_minted_index_dirs(dataset, &minted_dirs).await;
+        }
+        if !attempt.written_group_objects.is_empty() {
+            let table_storage = dataset.state.to_storage();
+            reclaim_group_objects_after_failed_publish(
+                &table_storage,
+                storage,
+                &dataset.state.base,
+                commit_handler,
+                &dataset.state.session,
+                &attempt.last_attempt_base_paths,
+                None,
+                ManifestNamingScheme::V2,
+                &attempt.written_group_objects,
+            )
+            .await;
+        }
+    }
     if let Some(caller_publication) = caller_publication {
         *caller_publication = attempt.publication;
     }

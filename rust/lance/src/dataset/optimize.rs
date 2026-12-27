@@ -94,6 +94,7 @@ use crate::{Dataset, Result};
 
 mod hooks;
 mod planner;
+mod regroup;
 pub mod remapping;
 
 pub use lance_table_runtime::blob::evacuation::{PackEvacuationMetrics, PackEvacuationOptions};
@@ -101,16 +102,30 @@ pub use planner::{
     CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
     CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,
 };
+pub use regroup::RegroupMetrics;
+pub(crate) use regroup::regroup_column_groups;
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
     COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
     CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionProgress,
     CompactionProgressCallback, CompactionScope, CompactionTaskKind, IndexRemapMode,
-    RepackFileSpec, RepackFragmentRequest, RepackedFiles, RewriteResult, SourceBudgetLimit,
-    SourceBudgetMode, SourceBudgetSummary, TaskData,
+    RepackFileSpec, RepackFragmentRequest, RepackedFiles, RepackedPlanFiles, RewriteResult,
+    SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
 };
 
 use hooks::LanceCompactionHooks;
+
+/// Restore per-group files without changing the group width.
+///
+/// Compaction and update repair use this so routine maintenance does not split
+/// an anchored group; the explicit [`Dataset::regroup_column_groups`] keeps
+/// that freedom.
+pub(crate) async fn regroup_columns_preserving_groups(
+    dataset: &mut Dataset,
+    options: &CompactionOptions,
+) -> Result<Option<RegroupMetrics>> {
+    regroup::regroup_columns_preserving_groups(dataset, options).await
+}
 
 /// Compacts the files in the dataset.
 ///
@@ -204,6 +219,7 @@ async fn compact_files_with_planner_impl(
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
     let plan = planner.plan(dataset).await?;
+    let regroup_options = plan.options().clone();
     let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
     let mut table = dataset.table_view().to_table();
     let result = runtime::execute_compaction_plan_with_progress(
@@ -215,8 +231,28 @@ async fn compact_files_with_planner_impl(
     )
     .await;
     dataset.set_table(table);
-    let metrics = result?;
+    let mut metrics = result?;
     scope.finish();
+
+    // A fragment rewrite writes one all-column file per output fragment. That
+    // file spans every column group, so without this pass a routine compaction
+    // would either leave the file in the root or drop the column-group layout.
+    // Repacking the rewritten fragments restores per-group files without moving
+    // rows. This is a no-op for datasets without column groups.
+    if let Some(regroup) = Box::pin(regroup::regroup_columns_preserving_groups(
+        dataset,
+        &regroup_options,
+    ))
+    .await?
+    {
+        info!(
+            "Regrouped {} fragments into per-column-group files: +{} / -{} files",
+            regroup.fragments, regroup.files_added, regroup.files_removed
+        );
+        metrics.files_added += regroup.files_added;
+        metrics.files_removed += regroup.files_removed;
+    }
+
     Ok(metrics)
 }
 
@@ -278,6 +314,18 @@ pub fn plan_repack_columns_with_output_bases(
         .map(RepackPlanWithOutputBases)
 }
 
+/// Plan column repacks that are published together with the V2 column-group
+/// actions which own the new layout (the explicit regroup path).
+pub(crate) fn plan_repack_columns_for_group_actions(
+    dataset: &Dataset,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    let table = dataset.table_view().to_table();
+    runtime::plan_repack_columns_for_group_actions(&table, requests, options)
+        .map(RepackPlanWithOutputBases)
+}
+
 /// Rewrite the specified column groups serially and publish one snapshot.
 /// See [plan_repack_columns_with_output_bases] for an example.
 /// Fragment IDs, row addresses, and index coverage are preserved.
@@ -292,6 +340,31 @@ pub async fn execute_repack_plan_with_output_bases(
             .await;
     dataset.set_table(table);
     result
+}
+
+/// Execute an explicit column-repack plan and return the new files without
+/// publishing them.
+///
+/// Used by the explicit regroup API, which publishes the files inside a V2
+/// composite that also updates the column-group definitions. The caller owns
+/// the returned files until it commits them; see
+/// [`cleanup_repacked_plan_files`] for abandoning an unpublished result.
+pub(crate) async fn execute_repack_plan_files(
+    dataset: &Dataset,
+    plan: RepackPlanWithOutputBases,
+) -> Result<RepackedPlanFiles> {
+    let table = dataset.table_view().to_table();
+    let bindings = LanceCompactionHooks::new(dataset, None);
+    runtime::execute_repack_plan_files(&table, plan.0, &bindings.runtime()).await
+}
+
+/// Delete the files of a repack plan that was executed but never committed.
+///
+/// Only valid before the commit is attempted; once a commit may have landed,
+/// leave the files to dataset GC.
+pub(crate) async fn cleanup_repacked_plan_files(dataset: &Dataset, files: &RepackedPlanFiles) {
+    let table = dataset.table_view().to_table();
+    runtime::cleanup_repacked_plan_files(&table, files).await;
 }
 
 /// Commit the results of file compaction.

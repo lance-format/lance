@@ -161,6 +161,14 @@ pub enum Operation {
         /// append omits new columns entirely and its rows read as null.
         preserves_nullability: bool,
     },
+    /// Add columns to existing fragments without carrying their full file
+    /// lists. Each existing fragment lists only the data files added to it;
+    /// [`Operation::Merge`] remains the full post-image form.
+    MergeDelta {
+        fragments: Vec<Fragment>,
+        schema: Schema,
+        preserves_nullability: bool,
+    },
     /// Restore an old version of the database
     Restore { version: u64 },
     /// Reserves fragment ids for future use
@@ -392,6 +400,7 @@ impl std::fmt::Display for Operation {
             Self::CreateIndex { .. } => write!(f, "CreateIndex"),
             Self::Rewrite { .. } => write!(f, "Rewrite"),
             Self::Merge { .. } => write!(f, "Merge"),
+            Self::MergeDelta { .. } => write!(f, "MergeDelta"),
             Self::Restore { .. } => write!(f, "Restore"),
             Self::ReserveFragments { .. } => write!(f, "ReserveFragments"),
             Self::Update { .. } => write!(f, "Update"),
@@ -528,6 +537,7 @@ impl Operation {
             Self::CreateIndex { .. } => "CreateIndex",
             Self::Rewrite { .. } => "Rewrite",
             Self::Merge { .. } => "Merge",
+            Self::MergeDelta { .. } => "MergeDelta",
             Self::ReserveFragments { .. } => "ReserveFragments",
             Self::Restore { .. } => "Restore",
             Self::Update { .. } => "Update",

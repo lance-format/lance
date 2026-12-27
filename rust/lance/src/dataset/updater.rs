@@ -4,7 +4,9 @@
 use arrow_array::RecordBatch;
 use lance_core::{Result, datatypes::Schema};
 use lance_table::format::Fragment;
+pub(crate) use lance_table_runtime::fragment::ColumnGroupWriteTarget;
 use lance_table_runtime::fragment::Updater as RuntimeUpdater;
+use lance_table_runtime::write::TargetBaseInfo;
 
 use super::{Dataset, FileFragment};
 
@@ -54,6 +56,35 @@ impl Updater {
         options: lance_file::writer::FileWriterOptions,
     ) {
         self.inner.set_file_writer_options(options);
+    }
+
+    /// Use the explicit business-group placement for a multi-group backfill.
+    pub(super) fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
+        self.inner.set_column_group_targets(targets);
+    }
+
+    /// Place this update's new data file on a registered base, leaving the
+    /// fragment's existing files where they are.
+    pub(super) async fn set_target_base(&mut self, base_id: Option<u32>) -> Result<()> {
+        let target_base = match base_id {
+            Some(base_id) => {
+                let dataset = self.fragment.dataset();
+                let base = dataset.manifest().base_paths.get(&base_id).ok_or_else(|| {
+                    lance_core::Error::invalid_input(format!(
+                        "column group base id {base_id} is not registered on this dataset"
+                    ))
+                })?;
+                Some(TargetBaseInfo {
+                    base_id,
+                    storage: dataset.storage(Some(base_id)).await?,
+                    base_dir: base.extract_path(dataset.session().store_registry())?,
+                    is_dataset_root: base.is_dataset_root,
+                })
+            }
+            None => None,
+        };
+        self.inner.set_target_base(target_base);
+        Ok(())
     }
 
     /// Update one batch.

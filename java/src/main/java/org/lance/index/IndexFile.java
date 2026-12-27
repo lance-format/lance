@@ -15,6 +15,7 @@ package org.lance.index;
 
 import com.google.common.base.MoreObjects;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -23,12 +24,17 @@ public final class IndexFile {
   private final String path;
   private final long sizeBytes;
   private final Long fileMetadataSizeBytes;
+  private final byte[] digest;
 
   public IndexFile(String path, long sizeBytes) {
-    this(path, sizeBytes, null);
+    this(path, sizeBytes, null, null);
   }
 
   public IndexFile(String path, long sizeBytes, Long fileMetadataSizeBytes) {
+    this(path, sizeBytes, fileMetadataSizeBytes, null);
+  }
+
+  public IndexFile(String path, long sizeBytes, Long fileMetadataSizeBytes, byte[] digest) {
     this.path = Objects.requireNonNull(path, "path must not be null");
     if (sizeBytes < 0) {
       throw new IllegalArgumentException("sizeBytes must be non-negative");
@@ -38,6 +44,7 @@ public final class IndexFile {
     }
     this.sizeBytes = sizeBytes;
     this.fileMetadataSizeBytes = fileMetadataSizeBytes;
+    this.digest = digest == null ? null : digest.clone();
   }
 
   public String getPath() {
@@ -52,6 +59,16 @@ public final class IndexFile {
     return Optional.ofNullable(fileMetadataSizeBytes);
   }
 
+  /**
+   * Digest of the file's raw bytes (BLAKE3-256, 32 bytes), when recorded.
+   *
+   * <p>Empty marks a legacy or imported file whose content is not pinned by a digest. Column-group
+   * layout writers record a digest for every file they write or rebuild.
+   */
+  public Optional<byte[]> getDigest() {
+    return Optional.ofNullable(digest).map(byte[]::clone);
+  }
+
   @Override
   public boolean equals(Object o) {
     if (this == o) return true;
@@ -59,12 +76,15 @@ public final class IndexFile {
     IndexFile indexFile = (IndexFile) o;
     return sizeBytes == indexFile.sizeBytes
         && Objects.equals(path, indexFile.path)
-        && Objects.equals(fileMetadataSizeBytes, indexFile.fileMetadataSizeBytes);
+        && Objects.equals(fileMetadataSizeBytes, indexFile.fileMetadataSizeBytes)
+        && Arrays.equals(digest, indexFile.digest);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(path, sizeBytes, fileMetadataSizeBytes);
+    int result = Objects.hash(path, sizeBytes, fileMetadataSizeBytes);
+    result = 31 * result + Arrays.hashCode(digest);
+    return result;
   }
 
   @Override
@@ -73,6 +93,7 @@ public final class IndexFile {
         .add("path", path)
         .add("sizeBytes", sizeBytes)
         .add("fileMetadataSizeBytes", fileMetadataSizeBytes)
+        .add("digest", digest == null ? null : digest.length + " bytes")
         .toString();
   }
 }

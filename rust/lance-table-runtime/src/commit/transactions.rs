@@ -21,6 +21,7 @@ use lance_table::io::commit::{CommitHandler, ManifestLocation};
 use lance_table::transaction::Transaction;
 
 use crate::Table;
+use crate::commit::index::append_group_indices;
 use crate::manifest::{ManifestSections, decode_index_metadata};
 use crate::table::{CatchUpSnapshot, SnapshotTransaction};
 
@@ -163,13 +164,13 @@ async fn read_catch_up_manifest(
     prefetch_indices: bool,
 ) -> Result<ManifestSections> {
     let state = &dataset.state;
+    let storage = state.to_storage();
     let sections = Table::load_manifest_from_reader(
-        &state.storage,
+        &storage,
         location,
-        &state.uri,
-        &state.session,
         reader,
         prefetch_indices,
+        &state.session,
     )
     .await?;
     validate_manifest_location(dataset, location, &sections.manifest)?;
@@ -315,6 +316,7 @@ async fn read_bound_transaction(
 }
 
 async fn read_bound_indices(
+    dataset: &Table,
     sections: &mut ManifestSections,
     reader: &dyn Reader,
     is_latest: bool,
@@ -322,17 +324,24 @@ async fn read_bound_indices(
     if !is_latest {
         return Ok(None);
     }
-    if let Some(indices) = sections.indices.take() {
-        return Ok(Some(indices));
-    }
-    let Some(position) = sections.manifest.index_section else {
-        return Ok(None);
+    let has_root_section = sections.indices.is_some() || sections.manifest.index_section.is_some();
+    let mut indices = if let Some(indices) = sections.indices.take() {
+        Arc::unwrap_or_clone(indices)
+    } else if let Some(position) = sections.manifest.index_section {
+        let section = read_message(reader, position).await?;
+        decode_index_metadata(section, &sections.manifest)?
+    } else {
+        Vec::new()
     };
-    let section = read_message(reader, position).await?;
-    Ok(Some(Arc::new(decode_index_metadata(
-        section,
-        &sections.manifest,
-    )?)))
+    // Group-owned indices live in the group manifests, not the root index
+    // section. A catch-up snapshot is the index listing every retry/rebuild
+    // consumes, so it must include them; otherwise a retry path would drop
+    // group index capability flags and stale coverage.
+    append_group_indices(&dataset.state, &sections.manifest, &mut indices).await?;
+    if !has_root_section && indices.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(indices)))
 }
 
 // The predecessor can move on retry. The version the caller chose to
@@ -347,7 +356,18 @@ pub(super) async fn restore_manifest(
     tx_path: &str,
 ) -> Result<(Manifest, Vec<IndexMetadata>)> {
     let base = &current.state.base;
-    if held.version_id() != version {
+    // Group objects live on registered bases; resolve them through the
+    // publication storage plus the current state's base bindings.
+    let mut group_resolver = current.state.to_storage();
+    group_resolver.storage = Arc::new(storage.clone());
+    // A column-group manifest is reassembled on load: its in-memory fragments
+    // include the group files, while the stored root manifest does not. The
+    // snapshot identity check below compares the two manifests directly, so a
+    // grouped restore must take the group-aware read path instead.
+    if held.version_id() != version
+        || held.manifest.has_column_groups()
+        || current.manifest.has_column_groups()
+    {
         // A standalone Restore can name a version the caller never opened.
         return Transaction::restore_old_manifest(
             storage,
@@ -357,6 +377,7 @@ pub(super) async fn restore_manifest(
             config,
             tx_path,
             &current.manifest,
+            &group_resolver,
         )
         .await;
     }
@@ -425,7 +446,7 @@ pub(super) async fn load_checked_snapshot(
             ),
         });
     }
-    let indices = read_bound_indices(&mut sections, reader.as_ref(), true)
+    let indices = read_bound_indices(source, &mut sections, reader.as_ref(), true)
         .await?
         .map(Arc::unwrap_or_clone)
         .unwrap_or_default();
@@ -465,7 +486,8 @@ async fn finish_transaction(
                 let transaction =
                     read_bound_transaction(dataset, location, &mut sections, reader.as_ref())
                         .await?;
-                let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
+                let indices =
+                    read_bound_indices(dataset, &mut sections, reader.as_ref(), is_latest).await?;
                 Ok::<_, Error>((sections, transaction, indices, reader))
             };
             read.await.ok()
@@ -490,7 +512,8 @@ async fn finish_transaction(
                 read_catch_up_manifest(dataset, &location, reader.as_ref(), is_latest).await?;
             let transaction =
                 read_bound_transaction(dataset, &location, &mut sections, reader.as_ref()).await?;
-            let indices = read_bound_indices(&mut sections, reader.as_ref(), is_latest).await?;
+            let indices =
+                read_bound_indices(dataset, &mut sections, reader.as_ref(), is_latest).await?;
             (
                 Box::new(sections),
                 transaction,

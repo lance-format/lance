@@ -281,6 +281,70 @@ impl PartialStruct {
     }
 }
 
+/// A partial-schema merge insert patches its columns by writing one new column
+/// file per touched fragment at the dataset root.
+///
+/// On a column-group table that is only a valid layout when every patched
+/// column belongs to the same root group (or is ungrouped at the root): a
+/// false-base group's column would leave its base, and columns of two groups
+/// would end up in one file. Refuse those before any patch is written and
+/// point at the alternatives that do rewrite a whole group layout.
+fn ensure_patch_respects_column_groups(
+    dataset: &Dataset,
+    source_schema: &arrow_schema::Schema,
+    on: &[String],
+) -> Result<()> {
+    if !dataset.manifest.has_column_groups() || dataset.manifest.column_groups.is_empty() {
+        return Ok(());
+    }
+    let schema = dataset.schema();
+    let mut group_ids: Vec<u32> = Vec::new();
+    let mut false_base: Option<(String, u32, u32)> = None;
+    for field in source_schema.fields() {
+        let name = field.name().as_str();
+        if on.iter().any(|key| key.as_str() == name) || name == ROW_ADDR || name == ROW_ID {
+            continue;
+        }
+        let Some(target_field) = schema.field(name) else {
+            continue;
+        };
+        let Some(definition) = dataset
+            .manifest
+            .column_groups
+            .iter()
+            .find(|definition| definition.field_ids.contains(&target_field.id))
+        else {
+            // An ungrouped or blob field stays at the root, where the patch
+            // file is written.
+            continue;
+        };
+        if let Some(base_id) = definition.base_id {
+            false_base = Some((name.to_string(), definition.group_id, base_id));
+            break;
+        }
+        if !group_ids.contains(&definition.group_id) {
+            group_ids.push(definition.group_id);
+        }
+    }
+    if let Some((column, group_id, base_id)) = false_base {
+        return Err(Error::not_supported(format!(
+            "a partial-schema merge insert writes the updated columns to the dataset root, but \
+             column '{column}' belongs to column group {group_id} on registered base {base_id}; \
+             its data must stay on that base. Send a full-schema source (whole-row rewrite), \
+             move the group to the root first, or update the column through a full-row merge"
+        )));
+    }
+    if group_ids.len() > 1 {
+        return Err(Error::not_supported(format!(
+            "a partial-schema merge insert writes one column patch covering every updated \
+             column, but those columns belong to column groups {group_ids:?}; that would mix \
+             groups in one file. Update one group's columns per merge insert, send a full-schema \
+             source (whole-row rewrite), or use an explicit regroup"
+        )));
+    }
+    Ok(())
+}
+
 impl MergeInsertJob {
     /// Patches the columns carried by `source` into the fragments that hold the
     /// rows it names, and writes the rows with no target address as new
@@ -434,6 +498,12 @@ impl MergeInsertJob {
             )
             .await;
         }
+        // The column-patch path below writes one new column file per touched
+        // fragment at the dataset root. On a column-group table that file must
+        // stay within a single root group: a false-base group's columns would
+        // leave their base, and columns of different groups would be mixed in
+        // one file. Refuse before any patch file is written.
+        ensure_patch_respects_column_groups(&dataset, &source_schema, on)?;
 
         let mut group_stream = BatchStreamGrouper::new(capped_stream, fragment_column);
 

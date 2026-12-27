@@ -17,7 +17,7 @@ use arrow_schema::ffi::FFI_ArrowSchema;
 use chrono::DateTime;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JIntArray, JLongArray, JMap, JObject, JString, JValue, JValueGen};
-use jni::sys::{jboolean, jint, jlong};
+use jni::sys::{jboolean, jbyte, jint, jlong};
 use lance::dataset::transaction::{
     DataOverlayGroup, DataReplacementGroup, Operation, RewriteGroup, RewrittenIndex, Transaction,
     TransactionBuilder, UpdateMap, UpdateMapEntry, UpdateMode, UpdatedFragmentOffsets,
@@ -143,13 +143,25 @@ impl IntoJava for &IndexFile {
             )?,
             None => JObject::null(),
         };
+        let digest = match &self.digest {
+            Some(digest) => {
+                let jbytes: &[jbyte] = unsafe {
+                    std::slice::from_raw_parts(digest.as_ptr() as *const jbyte, digest.len())
+                };
+                let byte_array = env.new_byte_array(digest.len() as i32)?;
+                env.set_byte_array_region(&byte_array, 0, jbytes)?;
+                byte_array.into()
+            }
+            None => JObject::null(),
+        };
         Ok(env.new_object(
             "org/lance/index/IndexFile",
-            "(Ljava/lang/String;JLjava/lang/Long;)V",
+            "(Ljava/lang/String;JLjava/lang/Long;[B)V",
             &[
                 JValue::Object(&path),
                 JValue::Long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?),
                 JValue::Object(&metadata_size),
+                JValue::Object(&digest),
             ],
         )?)
     }
@@ -169,6 +181,10 @@ impl FromJObjectWithEnv<IndexFile> for JObject<'_> {
                     )
                 })
             })?;
+        let digest = env.get_optional_from_method(self, "getDigest", |env, value| {
+            let byte_array: JByteArray = value.into();
+            Ok(env.convert_byte_array(&byte_array)?)
+        })?;
         Ok(IndexFile {
             path: env.get_string_from_method(self, "getPath")?,
             size_bytes: nonnegative_jlong_to_u64(
@@ -176,6 +192,7 @@ impl FromJObjectWithEnv<IndexFile> for JObject<'_> {
                 env.call_method(self, "getSizeBytes", "()J", &[])?.j()?,
             )?,
             file_metadata_size_bytes,
+            digest,
         })
     }
 }
@@ -721,6 +738,15 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
                 })
             })?;
         let base_id = env.get_optional_u32_from_method(self, "baseId")?;
+        let column_group_id =
+            env.get_optional_from_method(self, "columnGroupId", |env, value| {
+                env.get_u32_bits_from_method(&value, "intValue")
+            })?;
+        let content_digest =
+            env.get_optional_from_method(self, "contentDigest", |env, value| {
+                let byte_array: JByteArray = value.into();
+                Ok(env.convert_byte_array(&byte_array)?)
+            })?;
         let files: Option<Vec<IndexFile>> =
             env.get_optional_from_method(self, "getFiles", |env, files| {
                 crate::traits::import_vec_to_rust(env, &files, |env, file| file.extract_object(env))
@@ -767,6 +793,8 @@ impl FromJObjectWithEnv<IndexMetadata> for JObject<'_> {
             created_at,
             base_id,
             files,
+            column_group_id,
+            content_digest,
             clustering_id: env
                 .get_optional_u64_from_method(self, "clusteringId")?
                 .map(|id| {
@@ -1286,6 +1314,24 @@ fn convert_to_java_operation_inner<'local>(
 
             Ok(env.new_object(
                 "org/lance/operation/Merge",
+                "(Ljava/util/List;Lorg/apache/arrow/vector/types/pojo/Schema;Z)V",
+                &[
+                    JValue::Object(&java_fragments),
+                    JValue::Object(&java_schema),
+                    JValue::Bool(preserves_nullability as u8),
+                ],
+            )?)
+        }
+        Operation::MergeDelta {
+            fragments: rust_fragments,
+            schema,
+            preserves_nullability,
+        } => {
+            let java_fragments = export_vec(env, &rust_fragments)?;
+            let java_schema = convert_to_java_schema(env, schema)?;
+
+            Ok(env.new_object(
+                "org/lance/operation/MergeDelta",
                 "(Ljava/util/List;Lorg/apache/arrow/vector/types/pojo/Schema;Z)V",
                 &[
                     JValue::Object(&java_fragments),
@@ -2030,7 +2076,10 @@ fn convert_to_rust_operation(
     has_read_snapshot: bool,
 ) -> Result<Operation> {
     let op_name = env.get_string_from_method(java_operation, "name")?;
-    let read_dataset = if matches!(op_name.as_str(), "Project" | "Overwrite" | "Merge") {
+    let read_dataset = if matches!(
+        op_name.as_str(),
+        "Project" | "Overwrite" | "Merge" | "MergeDelta"
+    ) {
         match dataset {
             Some(dataset) if dataset.inner.version().version != read_version => {
                 match block_on(dataset.inner.checkout_version(read_version)) {
@@ -2414,6 +2463,43 @@ fn convert_to_rust_operation(
             };
             remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files)?;
             Operation::Merge {
+                fragments,
+                preserves_nullability: env
+                    .get_boolean_from_method(java_operation, "preservesNullability")?,
+                schema,
+            }
+        }
+        "MergeDelta" => {
+            let mut fragments: Vec<Fragment> =
+                import_vec_from_method(env, java_operation, "fragments", |env, fragment| {
+                    fragment.extract_object(env)
+                })?;
+            let ConvertedSchema {
+                schema,
+                field_id_remap,
+            } = convert_schema_from_operation(
+                env,
+                java_operation,
+                allocator.ok_or_else(|| {
+                    Error::input_error(
+                        "BufferAllocator is required for MergeDelta operations".to_string(),
+                    )
+                })?,
+                manifest,
+                &op_name,
+            )?;
+            let retained_files = if field_id_remap.is_empty() {
+                HashSet::new()
+            } else {
+                manifest
+                    .into_iter()
+                    .flat_map(|manifest| manifest.fragments.iter())
+                    .flat_map(|fragment| fragment.referenced_lance_files())
+                    .map(|file| (file.base_id, file.path.clone()))
+                    .collect()
+            };
+            remap_fragment_field_ids(&mut fragments, &field_id_remap, &retained_files)?;
+            Operation::MergeDelta {
                 fragments,
                 preserves_nullability: env
                     .get_boolean_from_method(java_operation, "preservesNullability")?,
@@ -3526,10 +3612,10 @@ mod tests {
     #[test]
     fn test_checked_transaction_integer_conversions() {
         assert_eq!(
-            u32_to_jint("basePath.id", i32::MAX as u32).unwrap(),
+            u32_to_jint("reserveFragments.numFragments", i32::MAX as u32).unwrap(),
             i32::MAX
         );
-        assert!(u32_to_jint("basePath.id", i32::MAX as u32 + 1).is_err());
+        assert!(u32_to_jint("reserveFragments.numFragments", i32::MAX as u32 + 1).is_err());
         assert_eq!(
             checked_field_ids("update.fieldsModified", &[0, u32::MAX as i64]).unwrap(),
             vec![0, u32::MAX]

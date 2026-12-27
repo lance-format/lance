@@ -86,6 +86,9 @@ mod branch_source;
 
 mod cache_reclamation;
 
+mod column_groups;
+mod column_groups_gc;
+
 mod concurrency;
 
 mod deletion;

@@ -54,7 +54,8 @@ pub fn resolve_arrow_field_ids(
         match operation {
             Operation::Overwrite { schema, .. }
             | Operation::Project { schema, .. }
-            | Operation::Merge { schema, .. } => {
+            | Operation::Merge { schema, .. }
+            | Operation::MergeDelta { schema, .. } => {
                 schema.try_set_field_id(None)?;
                 schema.validate()?;
                 schema.verify_primary_key()?;
@@ -82,6 +83,9 @@ pub fn resolve_arrow_field_ids(
             canonicalize_raw_project_schema(manifest, schema)?;
         }
         Operation::Merge {
+            schema, fragments, ..
+        }
+        | Operation::MergeDelta {
             schema, fragments, ..
         } => {
             let Some(manifest) = manifest else {
@@ -133,6 +137,9 @@ pub fn canonicalize_non_reusable_field_ids(
             resolve_fragment_field_ids(fragments, &remap, &HashSet::new(), schema)?;
         }
         Operation::Merge {
+            schema, fragments, ..
+        }
+        | Operation::MergeDelta {
             schema, fragments, ..
         } => {
             if let Some(manifest) = manifest {
@@ -561,6 +568,23 @@ fn remap_fragment_field_ids(
 
 /// Validate the operation is valid for the given manifest.
 pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) -> Result<()> {
+    if let Operation::MergeDelta {
+        fragments,
+        schema,
+        preserves_nullability,
+    } = operation
+    {
+        let manifest = manifest
+            .ok_or_else(|| Error::invalid_input("a delta merge requires an existing manifest"))?;
+        let expanded = crate::transaction::merge_delta::apply_merge_delta(manifest, fragments)?;
+        let normalized = Operation::Merge {
+            fragments: expanded,
+            schema: schema.clone(),
+            preserves_nullability: *preserves_nullability,
+        };
+        return validate_operation(Some(manifest), &normalized);
+    }
+
     let manifest = match (manifest, operation) {
         (
             None,
@@ -604,6 +628,9 @@ pub fn validate_operation(manifest: Option<&Manifest>, operation: &Operation) ->
             merge_schema_valid(manifest, schema, fragments)?;
             schema_fragments_valid(Some(manifest), schema, fragments)
         }
+        Operation::MergeDelta { .. } => Err(Error::internal(
+            "a delta merge must be normalized before validation",
+        )),
         Operation::Overwrite {
             fragments, schema, ..
         } => {
@@ -801,8 +828,13 @@ pub fn validate_detached_non_reusable_field_ids(
         return Ok(());
     }
     match operation {
-        Operation::Merge { schema, .. } if schema == &manifest.schema => Ok(()),
+        Operation::Merge { schema, .. } | Operation::MergeDelta { schema, .. }
+            if schema == &manifest.schema =>
+        {
+            Ok(())
+        }
         Operation::Merge { .. }
+        | Operation::MergeDelta { .. }
         | Operation::Project { .. }
         | Operation::Overwrite { .. }
         | Operation::Restore { .. } => Err(Error::invalid_input(
@@ -3624,5 +3656,65 @@ mod tests {
         let before = field_with(arrow.clone(), before);
         let after = field_with(arrow, after);
         assert_eq!(changed_decoding_key(&before, &after), expected);
+    }
+
+    #[test]
+    fn canonicalize_merge_delta_remaps_provisional_field_ids_above_latest_mark() {
+        let read = activated_manifest();
+        let mut staged_schema = read.schema.clone();
+        let mut new_field =
+            LanceCoreField::try_from(&ArrowField::new("new_column", DataType::Int32, true))
+                .unwrap();
+        new_field.id = 1;
+        staged_schema.fields.push(new_field);
+
+        let mut latest_schema = read.schema.clone();
+        let mut concurrent =
+            LanceCoreField::try_from(&ArrowField::new("concurrent_column", DataType::Int32, true))
+                .unwrap();
+        concurrent.id = 1;
+        latest_schema.fields.push(concurrent);
+        let latest_ids = latest_schema.field_ids().into_iter().collect();
+        let mut latest = manifest_with_file_fields(latest_schema, latest_ids);
+        latest.activate_non_reusable_field_ids();
+
+        let mut operation = Operation::MergeDelta {
+            fragments: vec![],
+            schema: staged_schema,
+            preserves_nullability: true,
+        };
+        canonicalize_non_reusable_field_ids(Some(&latest), &mut operation, Some(&read.schema))
+            .unwrap();
+        validate_operation(Some(&latest), &operation).unwrap();
+
+        let Operation::MergeDelta { schema, .. } = operation else {
+            unreachable!();
+        };
+        assert_eq!(schema.field("new_column").unwrap().id, 2);
+    }
+
+    #[test]
+    fn detached_merge_delta_requires_unchanged_schema_under_non_reusable_ids() {
+        let manifest = activated_manifest();
+        let unchanged = Operation::MergeDelta {
+            fragments: manifest.fragments.as_ref().clone(),
+            schema: manifest.schema.clone(),
+            preserves_nullability: true,
+        };
+        validate_detached_non_reusable_field_ids(&manifest, &unchanged).unwrap();
+
+        let mut changed_schema = manifest.schema.clone();
+        changed_schema.fields[0].name = "renamed".to_string();
+        let changed = Operation::MergeDelta {
+            fragments: manifest.fragments.as_ref().clone(),
+            schema: changed_schema,
+            preserves_nullability: true,
+        };
+        let err = validate_detached_non_reusable_field_ids(&manifest, &changed).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Detached commits cannot change schema"),
+            "{err}"
+        );
     }
 }

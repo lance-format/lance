@@ -2964,3 +2964,34 @@ async fn test_write_into_namespace_requests_vended_credentials() {
         "every table lookup must request vended credentials: {requests:?}"
     );
 }
+
+#[tokio::test]
+async fn test_grouped_table_roundtrip_through_namespace() {
+    use lance::dataset::NewColumnTransform;
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_scalar_table(&namespace, "users").await;
+
+    let mut dataset = open_dataset(&namespace, "users").await;
+    dataset
+        .update_config([("lance.column_groups.pack_size", "1")])
+        .await
+        .unwrap();
+    dataset
+        .add_columns(
+            NewColumnTransform::SqlExpressions(vec![("id_copy".to_string(), "id".to_string())]),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!dataset.manifest().column_manifests.is_empty());
+
+    let reopened = open_dataset(&namespace, "users").await;
+    assert!(!reopened.manifest().column_manifests.is_empty());
+    assert_eq!(reopened.count_rows(None).await.unwrap(), 3);
+
+    let mut request = DescribeTableRequest::new();
+    request.id = Some(vec!["users".to_string()]);
+    assert!(namespace.describe_table(request).await.is_ok());
+}

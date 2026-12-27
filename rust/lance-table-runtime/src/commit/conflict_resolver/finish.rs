@@ -7,7 +7,7 @@ use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
     pub async fn finish(self, dataset: &Table) -> Result<Transaction> {
-        Ok(self.finish_with_tagged_rewrite(dataset).await?.0)
+        Ok(Box::pin(self.finish_with_tagged_rewrite(dataset)).await?.0)
     }
 
     /// [`Self::finish`], also returning what a rewrite on a tagged fragment
@@ -67,6 +67,7 @@ impl<'a> TransactionRebase<'a> {
             | Operation::Overwrite { .. }
             | Operation::DataReplacement { .. }
             | Operation::Merge { .. }
+            | Operation::MergeDelta { .. }
             | Operation::Restore { .. }
             | Operation::ReserveFragments { .. }
             | Operation::Project { .. }

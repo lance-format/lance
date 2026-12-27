@@ -571,7 +571,7 @@ fn cleanup_stats_to_java<'local>(
 ) -> Result<JObject<'local>> {
     Ok(env.new_object(
         "org/lance/cleanup/RemovalStats",
-        "(JZJJJJJJ)V",
+        "(JZJJJJJJJ)V",
         &[
             JValue::Long(stats.bytes_removed as i64),
             JValue::Bool(stats.bytes_removed_is_estimate.into()),
@@ -580,6 +580,7 @@ fn cleanup_stats_to_java<'local>(
             JValue::Long(stats.transaction_files_removed as i64),
             JValue::Long(stats.index_files_removed as i64),
             JValue::Long(stats.deletion_files_removed as i64),
+            JValue::Long(stats.column_manifests_removed as i64),
             JValue::Long(stats.failed_deletes as i64),
         ],
     )?)
@@ -588,6 +589,7 @@ fn cleanup_stats_to_java<'local>(
 fn cleanup_file_kind_to_java(kind: CleanupFileKind) -> &'static str {
     match kind {
         CleanupFileKind::Manifest => "manifest",
+        CleanupFileKind::GroupManifest => "column_manifest",
         CleanupFileKind::Data => "data",
         CleanupFileKind::Transaction => "transaction",
         CleanupFileKind::Index => "index",

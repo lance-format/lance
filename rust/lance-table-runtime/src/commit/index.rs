@@ -10,8 +10,12 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
-use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
-use lance_table::io::manifest::read_manifest_indexes;
+use lance_table::format::{
+    DataFile, IndexMetadata, Manifest, content_digest_of, ensure_unique_index_uuids,
+    is_detached_version,
+};
+use lance_table::io::column_manifest::read_column_manifest_checked;
+use lance_table::io::manifest::{merge_group_index_listing, read_manifest_indexes};
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
 };
@@ -20,13 +24,112 @@ use lance_table::transaction::{Operation, action::Action};
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
-use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
+use crate::caches::{
+    ColumnManifestKey, DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey,
+};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
 use crate::io::deletion::{read_table_deletion_file, revives_rows};
 use crate::{Table, TableState, TableView};
 
 use super::CommitIndexHook;
 use super::migration::migrate_indices;
+
+/// Append index metadata owned by column-group manifests, skipping entries the
+/// root listing already carries.
+pub(super) async fn append_group_indices(
+    state: &TableState,
+    manifest: &Manifest,
+    indices: &mut Vec<IndexMetadata>,
+) -> Result<()> {
+    // The column-group layout treats the root index section and every group
+    // manifest as one segment namespace: a UUID repeated anywhere in it is
+    // corruption, not something to silently deduplicate. Legacy (L0) listings
+    // keep their upstream skip behavior below.
+    let column_group_layout = manifest.has_column_groups();
+    if column_group_layout {
+        ensure_unique_index_uuids(indices, "the root index section")?;
+    }
+    if manifest.column_manifests.is_empty() {
+        return Ok(());
+    }
+    // The per-ref hint is the only signal now that the separate group-index
+    // flag is retired: `Some(false)` proves a group owns no index metadata,
+    // while `None` (unknown) is treated conservatively and opened.
+    if manifest
+        .column_manifests
+        .iter()
+        .all(|reference| reference.has_indices == Some(false))
+    {
+        return Ok(());
+    }
+    // Resolve each group's data base from its authoritative definition; the
+    // references carry no base.
+    let definitions = manifest.effective_column_groups()?;
+    let base_by_group: HashMap<u32, Option<u32>> = definitions
+        .iter()
+        .map(|definition| (definition.group_id, definition.base_id))
+        .collect();
+    let mut seen: HashSet<Uuid> = indices.iter().map(|index| index.uuid).collect();
+    // Entries present before group manifests are appended came from the root
+    // index section (or an earlier group manifest already merged into it).
+    let root_listing_len = indices.len();
+    let storage = state.to_storage();
+    for reference in &manifest.column_manifests {
+        if reference.manifest_path.is_empty() || reference.has_indices == Some(false) {
+            continue;
+        }
+        let base_id = base_by_group
+            .get(&reference.group_id)
+            .copied()
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "column group {} has no definition to resolve its data base",
+                    reference.group_id
+                ))
+            })?;
+        let key = ColumnManifestKey {
+            path: &reference.manifest_path,
+            base_id,
+        };
+        let cached = state
+            .metadata_cache
+            .get_with_key(&key)
+            .await
+            .filter(|group| group.group_id == reference.group_id);
+        let group = if let Some(group) = cached {
+            group
+        } else {
+            let (store, path) = storage.group_manifest_location(manifest, reference).await?;
+            let group = Arc::new(
+                read_column_manifest_checked(
+                    store.as_ref(),
+                    &path,
+                    &reference.manifest_path,
+                    reference.manifest_size,
+                )
+                .await?,
+            );
+            state
+                .metadata_cache
+                .insert_with_key(&key, group.clone())
+                .await;
+            group
+        };
+        if column_group_layout {
+            // The single namespace rule, mirror collapse and conflict errors
+            // live in one helper shared with restore/manifest merges and the
+            // cleanup reader.
+            merge_group_index_listing(indices, root_listing_len, &group.indices)?;
+        } else {
+            for index in group.indices.clone() {
+                if seen.insert(index.uuid) {
+                    indices.push(index);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 impl TableState {
     /// Read raw index entries from the physical manifest selected by this handle.
@@ -35,13 +138,15 @@ impl TableState {
         &self,
         manifest: &Arc<Manifest>,
     ) -> Result<Vec<IndexMetadata>> {
-        if let Some(binding) = self.selected_manifest(manifest) {
-            Box::pin(binding.read_indices(self, manifest)).await
+        let mut indices = if let Some(binding) = self.selected_manifest(manifest) {
+            Box::pin(binding.read_indices(self, manifest)).await?
         } else if let Some(snapshot) = self.catch_up_snapshot(manifest) {
-            Ok(snapshot.indices.as_deref().cloned().unwrap_or_default())
+            snapshot.indices.as_deref().cloned().unwrap_or_default()
         } else {
-            read_manifest_indexes(&self.storage, &self.manifest_location, manifest).await
-        }
+            read_manifest_indexes(&self.storage, &self.manifest_location, manifest).await?
+        };
+        append_group_indices(self, manifest, &mut indices).await?;
+        Ok(indices)
     }
 
     pub(crate) async fn read_index_metadata_generation_verified(
@@ -49,7 +154,11 @@ impl TableState {
         manifest: &Arc<Manifest>,
     ) -> Result<(Vec<IndexMetadata>, bool)> {
         let Some(pos) = manifest.index_section else {
-            return Ok((vec![], true));
+            // A grouped manifest can omit the root section entirely while its
+            // group objects own indices; the verified read still includes them.
+            let mut indices = Vec::new();
+            append_group_indices(self, manifest, &mut indices).await?;
+            return Ok((indices, true));
         };
         if let Some(section) = crate::manifest::read_index_section_conditional(
             &self.storage,
@@ -59,11 +168,12 @@ impl TableState {
         .await?
         {
             let contract = CoveringContract::of(manifest);
-            let indices = section
+            let mut indices = section
                 .indices
                 .into_iter()
                 .map(|proto| IndexMetadata::from_manifest_proto(proto, contract))
                 .collect::<Result<Vec<_>>>()?;
+            append_group_indices(self, manifest, &mut indices).await?;
             return Ok((indices, true));
         }
         let indices = self.read_index_metadata(manifest).await?;
@@ -125,7 +235,15 @@ impl Table {
     /// history can translate that coverage to different fragment IDs.
     pub async fn load_index_metadata(&self) -> Result<Arc<Vec<IndexMetadata>>> {
         if let Some(snapshot) = self.state.catch_up_snapshot(&self.manifest) {
-            return Ok(snapshot.indices.clone().unwrap_or_default());
+            // A catch-up snapshot's stored index list may cover only the root
+            // section (older snapshots, or a publication whose build did not
+            // attach group-owned indices). Group-owned indices are not in the
+            // root section, so make sure the listing is complete before
+            // returning it: callers derive conflict checks, feature flags and
+            // index coverage from this list.
+            let mut indices = snapshot.indices.as_deref().cloned().unwrap_or_default();
+            append_group_indices(&self.state, &self.manifest, &mut indices).await?;
+            return Ok(Arc::new(indices));
         }
         // 1. TaggedManifest keeps its exact existing path unchanged.
         if self.state.selected_manifest(&self.manifest).is_some() {
@@ -187,6 +305,15 @@ impl Table {
             } else {
                 indices
             };
+            if self.manifest.has_column_groups() {
+                // A prefetched listing can cover only the root index section
+                // (it is prefetched when every group declares no indices), and
+                // a retained snapshot has already been merged. Either way the
+                // column-group layout's UUID namespace applies: validate the
+                // retained listing before serving it so a duplicate root entry
+                // cannot bypass the read-side fail-closed rule.
+                ensure_unique_index_uuids(indices.as_slice(), "the root index section")?;
+            }
             if self.manifest.branch.is_some() {
                 self.view().ensure_branch_exists().await?;
             }
@@ -555,6 +682,11 @@ pub(super) async fn validate_new_segments(
     candidate: &Manifest,
     indices: &[IndexMetadata],
 ) -> Result<()> {
+    let column_group_layout = table.manifest.has_column_groups() || candidate.has_column_groups();
+    validate_added_index_segments(operation, indices, column_group_layout)?;
+    if column_group_layout {
+        validate_column_group_commits(table, operation, indices).await?;
+    }
     if let Operation::CreateIndex { new_indices, .. } = operation
         && is_detached_version(candidate.version)
         && !is_detached_version(table.version_id())
@@ -567,7 +699,7 @@ pub(super) async fn validate_new_segments(
             .await;
     }
     if let Operation::CreateIndex { new_indices, .. } = operation {
-        validate_unhooked_index_coverage(table, new_indices, indices).await?;
+        validate_unhooked_index_coverage(table, new_indices, indices, column_group_layout).await?;
     }
     let added_names: BTreeSet<_> = match operation {
         Operation::CreateIndex { new_indices, .. } => new_indices
@@ -605,6 +737,139 @@ pub(super) async fn validate_new_segments(
                 "Cannot validate the files of multiple segments of index '{name}' without a commit index hook"
             )));
         }
+    }
+    Ok(())
+}
+
+/// Commit-side defense for V2 `AddIndexSegment` actions.
+///
+/// Apply already enforces owner, base, dependency and digest rules; this
+/// repeats the content-identity checks on the final segment list so a path
+/// that constructs or mutates the list later cannot publish a group-owned
+/// segment without a digest, or a recorded `content_digest` that disagrees
+/// with its files.
+fn validate_added_index_segments(
+    operation: &Operation,
+    indices: &[IndexMetadata],
+    column_group_layout: bool,
+) -> Result<()> {
+    let Operation::CompositeOperation(composite) = operation else {
+        return Ok(());
+    };
+    for action in composite.iter_actions() {
+        let Action::AddIndexSegment(segment) = action else {
+            continue;
+        };
+        let parts = segment.parts();
+        // A later action in the same set (RemoveIndexSegment/DropIndex) may
+        // have removed the segment again; only the segments that remain are
+        // published and validated here.
+        let Some(metadata) = indices.iter().find(|index| index.uuid == parts.uuid) else {
+            continue;
+        };
+        metadata.validate_content_digests()?;
+        if column_group_layout {
+            // Every new segment on the column-group layout -- root/global and
+            // group-owned alike -- must carry per-file digests and a matching
+            // content_digest. Apply enforces this too; repeating it here keeps
+            // a later mutation of the segment list from publishing digest-less
+            // content.
+            metadata.validate_new_segment_digests()?;
+        } else if metadata.column_group_id.is_some() {
+            let files = metadata
+                .files
+                .as_deref()
+                .filter(|files| !files.is_empty())
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "AddIndexSegment for column-group owned index '{}' (segment {}) records \
+                         no files; a group-owned segment must carry files with digests",
+                        metadata.name, metadata.uuid
+                    ))
+                })?;
+            if let Some(file) = files.iter().find(|file| file.digest.is_none()) {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for column-group owned index '{}' (segment {}) leaves file \
+                     '{}' without a digest",
+                    metadata.name, metadata.uuid, file.path
+                )));
+            }
+            if metadata.content_digest.is_none() {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for column-group owned index '{}' (segment {}) records no \
+                     content_digest",
+                    metadata.name, metadata.uuid
+                )));
+            }
+        }
+        if !column_group_layout
+            && let (Some(files), Some(recorded)) =
+                (metadata.files.as_deref(), &metadata.content_digest)
+            && !files.is_empty()
+        {
+            let computed = content_digest_of(files)?;
+            if computed != *recorded {
+                return Err(Error::invalid_input(format!(
+                    "AddIndexSegment for index '{}' (segment {}) records a content_digest that \
+                     does not match its files",
+                    metadata.name, metadata.uuid
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Commit-side enforcement of the column-group layout's UUID-immutability and
+/// digest rules for the segments an operation publishes.
+///
+/// The legacy `CreateIndex` operation and V2 `AddIndexSegment` both reach the
+/// commit path, so this check runs before the commit index hook and covers
+/// both hooked and hookless commits. System indices (`__lance_frag_reuse`,
+/// `__lance_mem_wal`) are internal lineage state and keep their upstream
+/// encoding.
+async fn validate_column_group_commits(
+    table: &Table,
+    operation: &Operation,
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    let added: Vec<&IndexMetadata> = match operation {
+        Operation::CreateIndex { new_indices, .. } => indices
+            .iter()
+            .filter(|index| {
+                !is_system_index(index) && new_indices.iter().any(|new| new.uuid == index.uuid)
+            })
+            .collect(),
+        Operation::CompositeOperation(composite) => {
+            let mut added = Vec::new();
+            for action in composite.iter_actions() {
+                let Action::AddIndexSegment(segment) = action else {
+                    continue;
+                };
+                let uuid = segment.parts().uuid;
+                if let Some(metadata) = indices.iter().find(|index| index.uuid == uuid)
+                    && !is_system_index(metadata)
+                    && !added
+                        .iter()
+                        .any(|existing: &&IndexMetadata| existing.uuid == uuid)
+                {
+                    added.push(metadata);
+                }
+            }
+            added
+        }
+        _ => return Ok(()),
+    };
+    if added.is_empty() {
+        return Ok(());
+    }
+    // The base table is the committed manifest the operation read: a segment
+    // whose UUID is already there may only be relocated, and one that is new
+    // must carry the full content identity.
+    let previous = table.load_index_metadata().await?;
+    for index in added {
+        let prior = previous.iter().find(|existing| existing.uuid == index.uuid);
+        index.validate_column_group_commit(prior)?;
     }
     Ok(())
 }
@@ -674,6 +939,7 @@ async fn validate_unhooked_index_coverage(
     table: &Table,
     new_indices: &[IndexMetadata],
     indices: &[IndexMetadata],
+    column_group_layout: bool,
 ) -> Result<()> {
     let older = indices
         .iter()
@@ -688,6 +954,25 @@ async fn validate_unhooked_index_coverage(
     }
     let registered = table.load_index_metadata().await?;
     for index in older {
+        if registered.iter().any(|previous| {
+            // A column-group layout replacement is held to the strict
+            // relocation rule: same digest and owner, only base/files moved.
+            // Digest-less legacy entries on the legacy layout keep the L0 move
+            // behavior.
+            if column_group_layout
+                || index.content_digest.is_some()
+                || index.column_group_id.is_some()
+            {
+                index.is_relocation_from(previous)
+            } else {
+                index.is_relocated_from(previous)
+            }
+        }) {
+            // Relocating an existing segment to another base does not publish
+            // new coverage; its files are copies of the already-registered
+            // segment and its metadata is otherwise unchanged.
+            continue;
+        }
         let mut unverified = unregistered_live_coverage(table, index, &registered);
         if !unverified.is_empty() && index.dataset_version < table.version_id() {
             verify_coverage_history(table, index, &mut unverified).await?;

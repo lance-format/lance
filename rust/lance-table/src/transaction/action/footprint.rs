@@ -30,9 +30,12 @@
 //! Each action states its parts in its own module. The named operations, which
 //! have no actions to ask, are in `legacy`; the comparison is in `window`.
 
+mod column_group;
 mod legacy;
 mod window;
 
+pub use column_group::IndexOwners;
+use column_group::ResolvedIndexOwner;
 pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
@@ -108,6 +111,26 @@ pub enum Part {
     BaseName(String),
     /// Whether a base at this location exists.
     BaseLocation(String),
+    /// The whole column-group state: definitions, pointers to group objects,
+    /// the group-id high-water mark and the sharded schema directory.
+    ///
+    /// The storage object of a group is content addressed, so its pointer
+    /// changes whenever the group's data, indices or coverage do. A pending
+    /// transaction that changes or depends on group state touches this part;
+    /// a V2 group-index action touches only its group's definition instead, so
+    /// a committed group-state change elsewhere does not block it.
+    ColumnGroupSet,
+    /// The set of non-empty `(name, version)` keys of the column groups.
+    ColumnGroupName,
+    /// One group's definition: whether it exists and its name, version,
+    /// members and data base.
+    ColumnGroupDefinition(u32),
+    /// One group's data and index state: its definition, the pointer to its
+    /// storage object, and the root files carrying its member fields.
+    ColumnGroupData(u32),
+    /// The root data files carrying one field, which a group change that adds
+    /// or removes the field must not race with.
+    ColumnGroupFieldData(i32),
 }
 
 /// One of the string maps a manifest carries.
@@ -149,6 +172,10 @@ struct Did {
     supplied_row_ids: RoaringTreemap,
     /// What it wrote into logical indices.
     index_writes: Vec<IndexWrite>,
+    /// Committed fields whose column-group membership or data base changed:
+    /// a group action added, removed, or re-homed them. An index write over
+    /// one of these fields cannot land over the change (B layout).
+    changed_group_fields: HashSet<i32>,
     /// Index segments it removed or edited.
     edited_segments: HashSet<Uuid>,
     /// The (fragment, field) pairs it wrote new base values for, which
@@ -212,6 +239,13 @@ enum Forbid {
     /// No write into the same index that this one cannot coexist with; see
     /// [`IndexWrite::conflicts_with`].
     IndexWrite(IndexWrite),
+    /// No index was written over these fields (B layout): a group change that
+    /// adds, removes, or re-homes them must not race with an index build or
+    /// maintenance over them.
+    IndexWriteOverFields(Vec<i32>),
+    /// No group change added, removed, or re-homed any of these fields (B
+    /// layout): an index write over them must not race with a group change.
+    GroupChangeOverFields(Vec<i32>),
     /// No edit of this index segment.
     SegmentEdit(Uuid),
     /// No cast replaced this field, which the transaction binds in a fragment
@@ -278,10 +312,24 @@ impl Forbid {
                     .is_none_or(|added| !added.is_disjoint(fragments))
             }),
             Self::RowIds(ours) => !ours.is_disjoint(&theirs.supplied_row_ids),
-            Self::IndexWrite(ours) => theirs
+            Self::IndexWrite(ours) => theirs.index_writes.iter().any(|theirs| {
+                // Shared-field conflicts between different logical indices are a
+                // B-layout rule: on a plain table two indexes over one column
+                // are independent. Any group-owned side selects it too, since
+                // ownership itself is a B-layout concept.
+                let b_layout = manifest.has_column_groups()
+                    || ours.is_group_owned()
+                    || theirs.is_group_owned();
+                ours.conflicts_with(theirs, b_layout)
+            }),
+            Self::IndexWriteOverFields(fields) => theirs
                 .index_writes
                 .iter()
-                .any(|theirs| ours.conflicts_with(theirs)),
+                .any(|write| write.fields.iter().any(|field| fields.contains(field))),
+            Self::GroupChangeOverFields(fields) => theirs
+                .changed_group_fields
+                .iter()
+                .any(|field| fields.contains(field)),
             Self::SegmentEdit(segment) => theirs.edited_segments.contains(segment),
             Self::OverlaySuperseded { fragment, field } => {
                 theirs.superseded_overlays.contains(&(*fragment, *field))
@@ -311,6 +359,8 @@ impl Forbid {
             Self::IndexOver(_) => Collision::IndexCoverageAdded,
             Self::RowIds(_) => Collision::RowIdsReused,
             Self::IndexWrite(write) => Collision::IndexWritten(write.name.clone()),
+            Self::IndexWriteOverFields(_) => Collision::IndexOverGroupFields,
+            Self::GroupChangeOverFields(_) => Collision::GroupFieldsChanged,
             Self::SegmentEdit(segment) => Collision::IndexSegmentEdited(*segment),
             Self::OverlaySuperseded { fragment, field } => Collision::OverlaySuperseded {
                 fragment: *fragment,
@@ -346,6 +396,10 @@ pub struct Footprint {
     /// The step the actions being recorded belong to. `None` for a named
     /// operation, which has no steps: its conflicts are the whole operation's.
     step: Option<usize>,
+    /// Read-version index ownership and group membership, when the caller
+    /// supplied them. Conflict input only: never serialized, and a named
+    /// operation may leave it empty.
+    owners: Arc<IndexOwners>,
 }
 
 /// A claim about which keys a transaction inserts, and over which columns.
@@ -373,16 +427,29 @@ struct IndexWrite {
     /// Whether it replaces or drops whatever segments the index holds, rather
     /// than only adding one.
     replaces: bool,
+    /// Committed fields whose data the logical index depends on (keyed and
+    /// carried). On a B-layout table two different logical indices that share
+    /// a field conflict conservatively, so a group change or index write over
+    /// shared data cannot race. Empty when the action states none (a system
+    /// index, or an index the read snapshot could not resolve).
+    fields: Vec<i32>,
+    /// The column group owning the logical index, when known. `None` for a
+    /// root/global index or an unresolved one.
+    column_group_id: Option<u32>,
 }
 
 /// What an index is, for the purpose of deciding whether two writers are
 /// building the same one.
 ///
-/// Keyed fields, carried fields, and the index details compared byte for byte.
-/// `lance-table` cannot tell which details matter to a query, so any
-/// difference counts; a conflict is only a retry, so being strict costs
-/// little. The index version is left out: a newer library may write segments
-/// of the same index.
+/// Keyed fields, carried fields, the index details compared byte for byte, and
+/// the ownership that decides which group's state the index depends on
+/// (`column_group_id`/`minted_group`) and, for a group-owned index, the one
+/// base its segments keep (`base_id`/`base_minted`). Root/global segments may
+/// sit on different bases, so their base is compared per segment instead and
+/// is left out of the identity. `lance-table` cannot tell which details matter
+/// to a query, so any difference counts; a conflict is only a retry, so being
+/// strict costs little. The index version is left out: a newer library may
+/// write segments of the same index.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct IndexIdentity {
     pub fields: Vec<FieldRef>,
@@ -390,27 +457,77 @@ pub(super) struct IndexIdentity {
     /// this disagree about what the index answers for, not just what it holds.
     pub covering_fields: Vec<FieldRef>,
     pub index_details: Option<Arc<prost_types::Any>>,
+    /// The owning column group, or `None` for root/global (and for a group
+    /// minted in the same operation, which `minted_group` marks).
+    pub column_group_id: Option<u32>,
+    /// Whether the owner is a group minted in the same operation, which has no
+    /// committed id yet. Kept distinct from root/global so a same-named
+    /// committed index conflicts instead of being merged with an owner that
+    /// will differ at apply.
+    pub minted_group: bool,
+    /// The base belonging to a group-owned logical index's identity; `None`
+    /// for root/global or when the base is minted in the same operation.
+    pub base_id: Option<u32>,
+    /// Whether the group-owned base is minted in the same operation (a local
+    /// base reference), which cannot be compared with a committed base.
+    pub base_minted: bool,
+}
+
+impl IndexIdentity {
+    /// The committed fields whose data the index depends on: keyed fields
+    /// followed by carried ones, deduplicated. Minted fields have no
+    /// committed id and are skipped.
+    fn dependency_fields(&self) -> Vec<i32> {
+        let mut fields: Vec<i32> = self
+            .fields
+            .iter()
+            .chain(&self.covering_fields)
+            .filter_map(|field| committed_field(*field))
+            .collect();
+        fields.sort_unstable();
+        fields.dedup();
+        fields
+    }
 }
 
 impl IndexWrite {
-    fn conflicts_with(&self, other: &Self) -> bool {
-        if self.name != other.name {
-            return false;
+    /// Whether this write names a group-owned index, directly or through its
+    /// identity (a group minted in the same operation counts as group-owned).
+    fn is_group_owned(&self) -> bool {
+        self.column_group_id.is_some()
+            || self
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.column_group_id.is_some() || identity.minted_group)
+    }
+
+    /// Whether this write collides with `other`.
+    ///
+    /// On a B-layout table (`b_layout`), two different logical indices that
+    /// depend on a shared field also collide: a group change or index write
+    /// over shared data must not race with an index build or maintenance over
+    /// it. On a plain table different logical indices are independent, as
+    /// before.
+    fn conflicts_with(&self, other: &Self, b_layout: bool) -> bool {
+        if self.name == other.name {
+            if let (Some(ours), Some(theirs)) = (&self.identity, &other.identity)
+                && ours != theirs
+            {
+                return true;
+            }
+            if self.replaces || other.replaces {
+                return true;
+            }
+            return match (&self.adds, &other.adds) {
+                (Some(ours), Some(theirs)) => !ours.is_disjoint(theirs),
+                // An unstated reach could be any fragment, including one the
+                // other side is covering.
+                _ => true,
+            };
         }
-        if let (Some(ours), Some(theirs)) = (&self.identity, &other.identity)
-            && ours != theirs
-        {
-            return true;
-        }
-        if self.replaces || other.replaces {
-            return true;
-        }
-        match (&self.adds, &other.adds) {
-            (Some(ours), Some(theirs)) => !ours.is_disjoint(theirs),
-            // An unstated reach could be any fragment, including one the other
-            // side is covering.
-            _ => true,
-        }
+        b_layout
+            && !self.fields.is_empty()
+            && self.fields.iter().any(|field| other.fields.contains(field))
     }
 }
 
@@ -495,6 +612,10 @@ pub enum Collision {
     RowIdsReused,
     /// The index by this name was written.
     IndexWritten(String),
+    /// An index was written over fields a group change re-homes.
+    IndexOverGroupFields,
+    /// A group change re-homed fields an index write covers.
+    GroupFieldsChanged,
     /// This index segment was removed or edited.
     IndexSegmentEdited(Uuid),
     /// New base values for this field in this fragment tombstone the
@@ -537,15 +658,49 @@ impl Footprint {
 
     /// What `transaction` reads and writes. `read` is the manifest it read,
     /// whose field metadata a `Restore` puts back.
+    ///
+    /// The read version's index ownership is unknown here; an action that
+    /// names no owner on the wire (`RemoveIndexSegment`, `AdjustIndexCoverage`,
+    /// `DropIndex`) claims every read group conservatively. The commit path
+    /// uses [`Self::of_with_owners`] with the read version's listing instead.
     pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
+        Self::of_with_owners_arc(
+            transaction,
+            read,
+            Arc::new(IndexOwners::from_read(read, &[])),
+        )
+    }
+
+    /// What `transaction` reads and writes, with the read version's index
+    /// ownership snapshot. `owners` must be built from the same `read`
+    /// manifest (see [`IndexOwners::from_read`]).
+    pub fn of_with_owners(
+        transaction: &Transaction,
+        read: &Manifest,
+        owners: &IndexOwners,
+    ) -> Self {
+        Self::of_with_owners_arc(transaction, read, Arc::new(owners.clone()))
+    }
+
+    /// [`Self::of_with_owners`] sharing one snapshot across footprints, as a
+    /// window check builds one per committed transaction.
+    pub fn of_with_owners_arc(
+        transaction: &Transaction,
+        read: &Manifest,
+        owners: Arc<IndexOwners>,
+    ) -> Self {
         match &transaction.operation {
-            Operation::CompositeOperation(composite_operation) => Self::from(composite_operation),
+            Operation::CompositeOperation(composite_operation) => {
+                Self::from_actions(composite_operation, owners)
+            }
             operation => {
                 let mut footprint = Self::of_named(operation, read);
+                footprint.owners = owners;
                 footprint.did.has_schema_changes = matches!(
                     operation,
                     Operation::Project { .. }
                         | Operation::Merge { .. }
+                        | Operation::MergeDelta { .. }
                         | Operation::Overwrite { .. }
                         | Operation::Restore { .. }
                 ) || matches!(operation, Operation::UpdateConfig {
@@ -758,23 +913,42 @@ impl Footprint {
         identity: IndexIdentity,
         coverage: Option<impl IntoIterator<Item = Ref>>,
     ) {
+        let fields = identity.dependency_fields();
+        let column_group_id = identity.column_group_id;
         self.write_index(IndexWrite {
             name,
             identity: Some(identity),
             adds: coverage.map(committed_fragments),
             replaces: false,
+            fields: fields.clone(),
+            column_group_id,
         });
+        self.forbid_group_change_over(fields);
     }
 
     /// Record that this transaction replaces or drops the index `name`
     /// wholesale, reaching whatever segments it holds when it applies, and
     /// brings no committed fragment under it.
     pub(super) fn rewrite_index(&mut self, name: String) {
+        self.rewrite_index_with(name, None, Vec::new());
+    }
+
+    /// [`Self::rewrite_index`] for an index whose owner and dependency fields
+    /// the read snapshot resolved, so a shared-field or group conflict can
+    /// still be stated.
+    pub(super) fn rewrite_index_with(
+        &mut self,
+        name: String,
+        column_group_id: Option<u32>,
+        fields: Vec<i32>,
+    ) {
         self.write_index(IndexWrite {
             name,
             identity: None,
             adds: Some(HashSet::new()),
             replaces: true,
+            fields,
+            column_group_id,
         });
     }
 
@@ -784,13 +958,19 @@ impl Footprint {
         &mut self,
         name: String,
         fragments: impl IntoIterator<Item = Ref>,
+        identity: Option<IndexIdentity>,
+        column_group_id: Option<u32>,
+        fields: Vec<i32>,
     ) {
         self.write_index(IndexWrite {
             name,
-            identity: None,
+            identity,
             adds: Some(committed_fragments(fragments)),
             replaces: false,
+            fields: fields.clone(),
+            column_group_id,
         });
+        self.forbid_group_change_over(fields);
     }
 
     /// Record that this transaction indexes committed `fragment` from the
@@ -809,6 +989,22 @@ impl Footprint {
     pub(super) fn write_segment(&mut self, uuid: Uuid) {
         self.did.edited_segments.insert(uuid);
         self.forbid(Forbid::SegmentEdit(uuid));
+    }
+
+    /// Record that this transaction removes one segment of `name` without
+    /// claiming the whole logical index. The snapshot's dependency fields and
+    /// owner are carried so a different index sharing those fields, or a group
+    /// change re-homing them, conflicts on a B-layout table.
+    pub(super) fn remove_index_segment_write(&mut self, name: String, owner: &ResolvedIndexOwner) {
+        self.write_index(IndexWrite {
+            name,
+            identity: None,
+            adds: Some(HashSet::new()),
+            replaces: false,
+            fields: owner.dependency_fields.clone(),
+            column_group_id: owner.column_group_id,
+        });
+        self.forbid_group_change_over(owner.dependency_fields.iter().copied());
     }
 
     /// Record that the rows this transaction inserts carry keys `filter`
@@ -875,6 +1071,98 @@ impl Footprint {
             self.touch(Part::BaseName(name.clone()));
         }
         self.touch(Part::BaseLocation(base.path.clone()));
+    }
+
+    /// Record that this transaction depends on the whole column-group state
+    /// unchanged: the definitions, the pointers to group objects, the
+    /// high-water mark and the schema directory.
+    ///
+    /// Every pending operation that changes group state touches this part, and
+    /// so does every legacy data or index operation on a B-layout table: on a
+    /// plain table the window's group state is empty on both sides, so the part
+    /// changes no existing verdict.
+    pub(super) fn touch_column_group_set(&mut self) {
+        self.touch(Part::ColumnGroupSet);
+    }
+
+    /// Record that this transaction depends on group `group_id`'s definition
+    /// unchanged: its existence, name, version, members and data base.
+    pub(super) fn touch_column_group_definition(&mut self, group_id: u32) {
+        self.touch(Part::ColumnGroupDefinition(group_id));
+    }
+
+    /// Record that this transaction depends on the set of named group keys
+    /// unchanged. Only a create or rename that installs a key, or a drop of a
+    /// named group, needs it; anonymous groups cannot collide on a key.
+    pub(super) fn touch_column_group_name(&mut self) {
+        self.touch(Part::ColumnGroupName);
+    }
+
+    /// Record that this transaction depends on group `group_id`'s data and
+    /// index state unchanged: its definition, its object pointer and the root
+    /// files of its members.
+    pub(super) fn touch_column_group_data(&mut self, group_id: u32) {
+        self.touch(Part::ColumnGroupData(group_id));
+    }
+
+    /// Record that this transaction depends on `field`'s root data files
+    /// unchanged, for a group change that adds or removes the field: a
+    /// concurrent root or ungrouped append to the field changes them.
+    pub(super) fn touch_column_group_field_data(&mut self, field: i32) {
+        self.touch(Part::ColumnGroupFieldData(field));
+    }
+
+    /// Resolve an index action that names a segment `uuid` against the read
+    /// version's index ownership snapshot. An index the snapshot does not hold
+    /// claims every read group conservatively.
+    pub(super) fn resolve_index_segment(&self, uuid: Uuid) -> ResolvedIndexOwner {
+        self.owners.resolve_segment(uuid)
+    }
+
+    /// Resolve an index action that names a logical index `name` against the
+    /// read version's index ownership snapshot. A name the snapshot does not
+    /// hold claims every read group conservatively.
+    pub(super) fn resolve_index_name(&self, name: &str) -> ResolvedIndexOwner {
+        self.owners.resolve_name(name)
+    }
+
+    /// Record that a pending index action depends on its owner group's state:
+    /// the definition (owner/base cannot change concurrently) and the group's
+    /// data/index state (a same-group index or data write cannot land beside
+    /// it). The whole group set is deliberately not claimed: a committed group
+    /// change elsewhere must not block a group-owned index action.
+    pub(super) fn touch_index_ownership(&mut self, owner: &ResolvedIndexOwner) {
+        for group_id in &owner.groups {
+            self.touch_column_group_definition(*group_id);
+            self.touch_column_group_data(*group_id);
+        }
+    }
+
+    /// The read version's member fields of `group_id`.
+    pub(super) fn group_members(&self, group_id: u32) -> &[i32] {
+        self.owners.group_members(group_id)
+    }
+
+    /// Record that this transaction adds, removes, or re-homes `fields` in a
+    /// column group. A concurrent index write over any of them cannot land,
+    /// and committed, they count as changed group fields for a pending index
+    /// write to forbid.
+    pub(super) fn record_column_group_change(&mut self, fields: impl IntoIterator<Item = i32>) {
+        let fields = sorted_committed_fields(fields);
+        if fields.is_empty() {
+            return;
+        }
+        self.did.changed_group_fields.extend(fields.iter().copied());
+        self.forbid(Forbid::IndexWriteOverFields(fields));
+    }
+
+    /// Record that this transaction's index write depends on `fields`, which a
+    /// concurrent group change must not re-home.
+    pub(super) fn forbid_group_change_over(&mut self, fields: impl IntoIterator<Item = i32>) {
+        let fields = sorted_committed_fields(fields);
+        if !fields.is_empty() {
+            self.forbid(Forbid::GroupChangeOverFields(fields));
+        }
     }
 
     /// Mark this transaction as one whose footprint cannot be stated.
@@ -963,9 +1251,27 @@ fn committed_fragments(fragments: impl IntoIterator<Item = Ref>) -> HashSet<u64>
         .collect()
 }
 
+/// Committed field ids among `fields`, sorted and deduped; minted and reserved
+/// ids are skipped.
+fn sorted_committed_fields(fields: impl IntoIterator<Item = i32>) -> Vec<i32> {
+    let mut fields: Vec<i32> = fields.into_iter().filter(|field| *field >= 0).collect();
+    fields.sort_unstable();
+    fields.dedup();
+    fields
+}
+
 impl From<&CompositeOperation> for Footprint {
     fn from(composite_operation: &CompositeOperation) -> Self {
-        let mut footprint = Self::default();
+        Self::from_actions(composite_operation, Arc::new(IndexOwners::default()))
+    }
+}
+
+impl Footprint {
+    fn from_actions(composite_operation: &CompositeOperation, owners: Arc<IndexOwners>) -> Self {
+        let mut footprint = Self {
+            owners,
+            ..Self::default()
+        };
         // Track whether every row-inserting step in this composite operation
         // guarded its inserts with AssertUniqueKeys over the same key fields.
         // Only the intersection across all row-inserting steps can safely claim

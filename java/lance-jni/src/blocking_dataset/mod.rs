@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 mod blob_evacuation;
+pub(crate) mod column_groups;
 mod construction;
 pub(crate) mod conversions;
 mod index;

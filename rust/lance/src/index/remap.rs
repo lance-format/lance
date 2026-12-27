@@ -22,6 +22,7 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
 use lance_index::scalar::{RowAddrTranslator, materialize_remap};
 use lance_index::{IndexType, metrics::NoOpMetricsCollector, progress::NoopIndexBuildProgress};
+use lance_table::format::digest_index_files;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -157,6 +158,31 @@ pub(crate) async fn remap_index_with_budget(
     // breaks the covering rules cannot be reasoned about at all, and the
     // withdrawal below would otherwise swallow it as an ordinary covered index.
     matched.validate_covering_fields()?;
+
+    // A remap writes a fresh segment. When the source segment lives on a base,
+    // the replacement must be written to that same base so the index keeps its
+    // placement (and so a group-owned index stays on the group's base for
+    // publish to keep carrying it in the group manifest).
+    // Only a writable data-only base keeps its placement. A true dataset-root
+    // base (a branch or shallow clone's source root) is read-only for new
+    // group/index objects: the remapped segment goes to this dataset's own
+    // index directory and the metadata loses the inherited base stamp, as in
+    // the pre-column-group behaviour.
+    let preserved_base = matched.base_id.filter(|base_id| {
+        dataset
+            .manifest
+            .base_paths
+            .get(base_id)
+            .is_some_and(|base| !base.is_dataset_root)
+    });
+    let mut remap_dataset = dataset.clone();
+    if let Some(base_id) = preserved_base {
+        dataset.ensure_writable_group_base(base_id)?;
+        let store = dataset.storage(Some(base_id)).await?;
+        let dir = dataset.index_dir_for_base(Some(base_id))?;
+        remap_dataset.index_write_target = Some((base_id, store, dir));
+    }
+    let dataset = &remap_dataset;
 
     // A remap can preserve stored values only for index layouts that define
     // how the surviving row selection applies to their physical columns.
@@ -425,7 +451,14 @@ pub(crate) async fn remap_index_with_budget(
         }
     };
 
-    let (index_details, index_version, files) = created_index;
+    let (index_details, index_version, mut files) = created_index;
+    if dataset.manifest.has_column_groups() {
+        // The column-group layout pins every new segment's files: read the
+        // fresh remap output back and record each file's BLAKE3-256 digest so
+        // the commit path can rebuild the segment's content_digest.
+        let (store, dir) = dataset.new_index_location(new_id);
+        digest_index_files(store.as_ref(), &dir, &mut files).await?;
+    }
     Ok(RemapResult::Remapped(RemappedIndex {
         old_id: *index_id,
         new_id,

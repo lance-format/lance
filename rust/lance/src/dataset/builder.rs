@@ -218,6 +218,52 @@ impl DatasetBuilder {
         Ok(self)
     }
 
+    /// Load only the column groups needed for these top-level fields.
+    ///
+    /// The resulting dataset is projection-scoped: its manifest only contains
+    /// data files for those fields. Use [`crate::dataset::ProjectedDataset`]
+    /// rather than running arbitrary reads on it.
+    pub(crate) fn with_column_projection(mut self, columns: Vec<String>) -> Self {
+        self.table = self.table.with_column_projection(columns);
+        self
+    }
+
+    /// Load only the column groups that serve `columns`.
+    ///
+    /// This is the configurable form of
+    /// [`ProjectedDataset::open`](crate::dataset::ProjectedDataset::open):
+    /// version, session, object-store options, and branches set on this builder
+    /// apply. The returned view is read-only and restricted to the projection;
+    /// use it for narrow queries on wide tables where a full
+    /// [`Dataset::open`](crate::Dataset) would load every column group.
+    pub async fn load_projected(
+        self,
+        columns: &[&str],
+    ) -> Result<crate::dataset::ProjectedDataset> {
+        let columns = crate::dataset::projected::normalize_columns(columns)?;
+        let dataset = self.with_column_projection(columns.clone()).load().await?;
+        crate::dataset::ProjectedDataset::from_dataset(dataset, columns)
+    }
+
+    /// Read only the root manifest and defer group loading to the caller.
+    ///
+    /// The returned dataset is not a complete snapshot: grouped files are
+    /// missing from its fragments. Use it through [`crate::LazyDataset`], which
+    /// reassembles the projection at scan time.
+    pub(crate) fn with_defer_column_groups(mut self) -> Self {
+        self.table = self.table.with_defer_column_groups();
+        self
+    }
+
+    /// Load a root-only, read-only [`crate::LazyDataset`] view.
+    ///
+    /// This is the configurable form of [`crate::Dataset::open_lazy`]: version,
+    /// session, object-store options, and branches set on this builder apply.
+    pub async fn load_lazy(self) -> Result<crate::dataset::LazyDataset> {
+        let dataset = self.with_defer_column_groups().load().await?;
+        Ok(crate::dataset::LazyDataset::from_dataset(dataset))
+    }
+
     /// Set options used to initialize storage backend
     ///
     /// Options may be passed in the HashMap or set as environment variables. See documentation of
@@ -520,6 +566,8 @@ impl DatasetBuilder {
         let table = TableBuilder::load_by_uri(
             session.table_session.clone(),
             manifest,
+            None,
+            false,
             file_reader_options,
             table_uri,
             version_number,

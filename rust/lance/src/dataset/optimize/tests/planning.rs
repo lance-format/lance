@@ -1136,6 +1136,8 @@ async fn stable_row_id_compaction_preserves_unsupported_index_coverage(
         metadata: HashMap::new(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     dataset
         .apply_commit(
@@ -2674,6 +2676,27 @@ fn test_from_dataset_config() {
     assert_eq!(decoded.source_budget_mode, SourceBudgetMode::Hard);
     assert_eq!(decoded.index_remap_mode, IndexRemapMode::Compact);
 }
+#[test]
+fn test_column_group_consolidation_threshold_from_dataset_config() {
+    let config = HashMap::from([(
+        "lance.compaction.max_data_files_per_column_group".to_string(),
+        "16".to_string(),
+    )]);
+    let opts = CompactionOptions::from_dataset_config(&config).unwrap();
+    assert_eq!(opts.max_data_files_per_column_group, Some(16));
+
+    let config = HashMap::from([(
+        "lance.compaction.max_data_files_per_column_group".to_string(),
+        "none".to_string(),
+    )]);
+    let opts = CompactionOptions::from_dataset_config(&config).unwrap();
+    assert_eq!(opts.max_data_files_per_column_group, None);
+
+    // The default is eight files per group.
+    let opts = CompactionOptions::default();
+    assert_eq!(opts.max_data_files_per_column_group, Some(8));
+}
+
 #[test]
 fn test_from_dataset_config_empty() {
     let config = HashMap::new();

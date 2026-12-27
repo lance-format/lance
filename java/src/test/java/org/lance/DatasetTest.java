@@ -6755,4 +6755,146 @@ public class DatasetTest {
       }
     };
   }
+
+  private static ColumnGroupInfo findColumnGroup(List<ColumnGroupInfo> groups, String name) {
+    return groups.stream()
+        .filter(group -> group.getName().equals(Optional.of(name)))
+        .findFirst()
+        .orElseThrow(() -> new AssertionError("Missing column group " + name));
+  }
+
+  @Test
+  void testColumnGroupManifestRoundtrip(@TempDir Path tempDir) throws Exception {
+    org.junit.jupiter.api.Assumptions.assumeTrue(
+        "1".equals(System.getenv("LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST")),
+        "column-group manifests are an unstable feature");
+    String datasetPath = tempDir.resolve("column_group_roundtrip").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      // Scheme B makes the column-group layout an explicit write-time choice:
+      // a pack_size config or add_columns on a plain table no longer derives
+      // groups, and a grouped overwrite requires explicit specs. Create the
+      // grouped dataset up front with one column per group.
+      Schema schema =
+          new Schema(
+              Arrays.asList(
+                  Field.nullable("id", new ArrowType.Int(32, true)),
+                  Field.nullable("name", new ArrowType.Utf8())),
+              null);
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+          ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        IntVector ids = (IntVector) root.getVector("id");
+        VarCharVector names = (VarCharVector) root.getVector("name");
+        for (int i = 0; i < 8; i++) {
+          ids.setSafe(i, i);
+          names.setSafe(i, ("Person " + i).getBytes(StandardCharsets.UTF_8));
+        }
+        root.setRowCount(8);
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+          Dataset grouped =
+              Dataset.write()
+                  .allocator(allocator)
+                  .reader(reader)
+                  .uri(datasetPath)
+                  .mode(WriteParams.WriteMode.CREATE)
+                  .columnGroups(ColumnGroupMode.fixed(1))
+                  .maxRowsPerFile(4)
+                  .execute()) {
+        // Two definitions (one per column), each with a persisted group object
+        // and a manifest reference; the layout flag is reported as LB.
+        List<ColumnGroupInfo> initial = grouped.listColumnGroups();
+        assertEquals(2, initial.size());
+        assertEquals(
+            Arrays.asList(0, 1),
+            initial.stream()
+                .map(ColumnGroupInfo::getGroupId)
+                .sorted()
+                .collect(Collectors.toList()));
+        for (ColumnGroupInfo group : initial) {
+          assertEquals(1, group.getFieldNames().size());
+          assertTrue(
+              group.getManifestPath().startsWith("_column_manifests/"), group.getManifestPath());
+          assertTrue(Files.exists(Path.of(datasetPath, group.getManifestPath())));
+          assertTrue(group.getManifestSize().isPresent());
+          assertTrue(group.getManifestSize().get() > 0);
+        }
+        assertEquals(8, grouped.countRows());
+        for (Fragment fragment : grouped.getFragments()) {
+          assertEquals(2, fragment.metadata().getFiles().size());
+        }
+        String artifacts = grouped.indexArtifactsJson(Optional.empty());
+        assertTrue(artifacts.contains("\"layout\":\"LB\""), artifacts);
+        assertTrue(artifacts.contains("\"column_group_layout\":true"), artifacts);
+
+        // Adding a named group allocates its id from the high-water mark.
+        grouped.addColumnsWithGroupSpecs(
+            new SqlExpressions.Builder().withExpression("label", "id * 2").build(),
+            Collections.singletonList(
+                ColumnGroupSpec.builder("labels", "v1", Collections.singletonList("label"))
+                    .mode(ColumnGroupWriteMode.NEW_GENERATION)
+                    .build()),
+            Optional.empty());
+        ColumnGroupInfo labels = findColumnGroup(grouped.listColumnGroups(), "labels");
+        assertEquals(2, labels.getGroupId());
+        assertTrue(Files.exists(Path.of(datasetPath, labels.getManifestPath())));
+
+        // Dropping a group never lowers the high-water mark: the dropped id is
+        // not reused by the next named group.
+        grouped.dropColumnGroup("labels", "v1");
+        assertTrue(
+            grouped.listColumnGroups().stream()
+                .noneMatch(group -> group.getName().equals(Optional.of("labels"))));
+        grouped.addColumnsWithGroupSpecs(
+            new SqlExpressions.Builder().withExpression("tag", "id + 5").build(),
+            Collections.singletonList(
+                ColumnGroupSpec.builder("tags", "v1", Collections.singletonList("tag"))
+                    .mode(ColumnGroupWriteMode.NEW_GENERATION)
+                    .build()),
+            Optional.empty());
+        ColumnGroupInfo tags = findColumnGroup(grouped.listColumnGroups(), "tags");
+        assertEquals(3, tags.getGroupId());
+        assertTrue(Files.exists(Path.of(datasetPath, tags.getManifestPath())));
+      }
+
+      // Reopening reads the definitions, ids, names and group objects back
+      // from the manifest references; artifacts agree on layout and groups.
+      try (Dataset reopened = Dataset.open().allocator(allocator).uri(datasetPath).build()) {
+        List<ColumnGroupInfo> groups = reopened.listColumnGroups();
+        assertEquals(3, groups.size());
+        assertEquals(
+            Arrays.asList(0, 1, 3),
+            groups.stream().map(ColumnGroupInfo::getGroupId).sorted().collect(Collectors.toList()));
+        assertEquals(
+            Set.of("id", "name", "tag"),
+            groups.stream()
+                .flatMap(group -> group.getFieldNames().stream())
+                .collect(Collectors.toSet()));
+        for (ColumnGroupInfo group : groups) {
+          assertTrue(Files.exists(Path.of(datasetPath, group.getManifestPath())));
+          assertTrue(group.getManifestSize().isPresent());
+        }
+        ColumnGroupInfo tags = findColumnGroup(groups, "tags");
+        assertEquals(Optional.of("v1"), tags.getVersion());
+        assertEquals(Collections.singletonList("tag"), tags.getFieldNames());
+        assertEquals(8, reopened.countRows());
+        assertEquals(
+            Arrays.asList("id", "name", "tag"),
+            reopened.getSchema().getFields().stream()
+                .map(Field::getName)
+                .collect(Collectors.toList()));
+        String artifacts = reopened.indexArtifactsJson(Optional.empty());
+        assertTrue(artifacts.contains("\"layout\":\"LB\""), artifacts);
+        assertTrue(artifacts.contains("\"column_group_layout\":true"), artifacts);
+        assertTrue(artifacts.contains("\"name\":\"tags\""), artifacts);
+        assertTrue(artifacts.contains("\"group_id\":3"), artifacts);
+        assertTrue(artifacts.contains("\"ungrouped_field_ids\":[]"), artifacts);
+      }
+    }
+  }
 }

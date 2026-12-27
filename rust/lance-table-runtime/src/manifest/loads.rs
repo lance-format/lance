@@ -201,7 +201,10 @@ mod tests {
 
         // Storage has no object at this path, even though a previous caller's
         // result is still in the load table.
-        let error = crate::Table::get_manifest(&store, location, uri, &session)
+        let storage = crate::TableStorage::simple(store.clone(), Path::from(""), uri)
+            .with_store_registry(session.store_registry())
+            .with_metadata_cache(Arc::new(session.metadata_cache().for_dataset(uri)));
+        let error = crate::Table::get_manifest(&storage, location, &session)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");

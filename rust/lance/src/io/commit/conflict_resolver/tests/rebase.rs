@@ -22,6 +22,8 @@ async fn tagged_fri_rebase_returns_error_instead_of_panicking() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let operation = Operation::Rewrite {
         groups: vec![],

@@ -3973,6 +3973,8 @@ async fn test_create_index_commits_independent_covering_fields(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let transaction = Transaction::new(
@@ -4049,6 +4051,8 @@ async fn test_shallow_clone_preserves_the_covering_fence() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     dataset
         .apply_commit(
@@ -4231,6 +4235,8 @@ async fn test_covering_commit_fences_the_table_with_a_feature_flag() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let uuid = index.uuid;
 
@@ -4513,6 +4519,8 @@ mod composite {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         dataset
             .apply_commit(
@@ -6037,6 +6045,7 @@ mod composite {
             covered_fragments: Some(covered),
             files: Vec::new(),
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             clustering_id: None,
@@ -6509,6 +6518,9 @@ mod composite {
                     .map(|ids| ids.iter().map(|id| Ref::Committed(id as u64)).collect()),
                 files: metadata.files.unwrap_or_default(),
                 base: metadata.base_id.map(|id| Ref::Committed(id as u64)),
+                column_group: metadata
+                    .column_group_id
+                    .map(|id| Ref::Committed(u64::from(id))),
                 created_at: metadata.created_at,
                 dataset_version: Some(metadata.dataset_version),
                 clustering_id: metadata

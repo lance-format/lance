@@ -22,6 +22,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    Mapping,
     NoReturn,
     Optional,
     Self,
@@ -63,6 +64,7 @@ from ..fragment import (
     FragmentMetadata,
 )
 from ..progress import FragmentWriteProgress as FragmentWriteProgress
+from ..types import ColumnGroupSpec as ColumnGroupSpec
 from ..types import ReaderLike as ReaderLike
 from ..udf import BatchUDF as BatchUDF
 from .bitmap import Bitmap as Bitmap
@@ -205,6 +207,8 @@ class CleanupStats:
     transaction_files_removed: int
     index_files_removed: int
     deletion_files_removed: int
+    column_manifests_removed: int
+    """Immutable column-group manifest objects removed."""
     failed_deletes: int
 
 class ExpireVersionsStats:
@@ -968,7 +972,12 @@ class _Dataset:
         kwargs: Optional[Dict[str, Any]] = None,
         *,
         commit_message: Optional[str] = None,
+        base_id: Optional[int] = None,
+        column_group_id: Optional[Union[int, str]] = None,
     ): ...
+    # `column_group_id`: omitted/None = automatic ownership; `"global"` (the
+    # internal marker the Python wrapper sends for an explicit `None`) = force
+    # root/global; an integer = require that column group.
     def drop_index(self, name: str, *, commit_message: Optional[str] = None): ...
     def prewarm_index(
         self,
@@ -1085,6 +1094,53 @@ class _Dataset:
     def add_columns_with_schema(
         self, schema: pa.Schema, *, commit_message: Optional[str] = None
     ): ...
+    def add_columns_from_reader_with_groups(
+        self,
+        reader: pa.RecordBatchReader,
+        group_name: str,
+        group_version: str,
+        mode: str,
+        columns: Optional[List[str]] = None,
+        base_id: Optional[int] = None,
+        batch_size: Optional[int] = None,
+    ): ...
+    def add_columns_with_groups(
+        self,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
+        group_name: str,
+        group_version: str,
+        mode: str,
+        columns: Optional[List[str]] = None,
+        base_id: Optional[int] = None,
+        read_columns: Optional[List[str]] = None,
+        batch_size: Optional[int] = None,
+    ): ...
+    def add_columns_from_reader_with_group_specs(
+        self,
+        reader: pa.RecordBatchReader,
+        group_specs: Sequence[ColumnGroupSpec | Mapping[str, Any]],
+        batch_size: Optional[int] = None,
+    ): ...
+    def add_columns_with_group_specs(
+        self,
+        transforms: Dict[str, str] | BatchUDF | ReaderLike,
+        group_specs: Sequence[ColumnGroupSpec | Mapping[str, Any]],
+        read_columns: Optional[List[str]] = None,
+        batch_size: Optional[int] = None,
+    ): ...
+    def list_column_groups(self) -> List[Dict[str, Any]]: ...
+    def drop_column_group(self, name: str, version: str) -> None: ...
+    def name_column_group(self, group_id: int, name: str, version: str) -> None: ...
+    def move_column_group(self, name: str, version: str, target_base: int) -> None: ...
+    def regroup_column_groups(
+        self, request: Dict[str, Any]
+    ) -> Optional[Dict[str, int]]: ...
+    def move_index_to_base(self, name: str, base_id: int) -> None: ...
+    def move_index_to_root(self, name: str) -> None: ...
+    def index_artifacts(self, version: Optional[int] = None) -> Dict[str, Any]: ...
+    def index_artifact_diff(
+        self, from_version: int, to_version: int
+    ) -> Dict[str, Any]: ...
     def read_transaction(self, version: int) -> Optional[Transaction]: ...
     def get_transactions(
         self, recent_transactions=10

@@ -126,6 +126,22 @@ impl PartialEq for Operation {
                     && a_schema == b_schema
                     && a_preserves == b_preserves
             }
+            (
+                Self::MergeDelta {
+                    fragments: a_fragments,
+                    schema: a_schema,
+                    preserves_nullability: a_preserves,
+                },
+                Self::MergeDelta {
+                    fragments: b_fragments,
+                    schema: b_schema,
+                    preserves_nullability: b_preserves,
+                },
+            ) => {
+                compare_vec(a_fragments, b_fragments)
+                    && a_schema == b_schema
+                    && a_preserves == b_preserves
+            }
             (Self::Restore { version: a }, Self::Restore { version: b }) => a == b,
             (
                 Self::ReserveFragments { num_fragments: a },
@@ -877,6 +893,9 @@ impl PartialEq for Operation {
             (Self::DataOverlay { .. }, _) | (_, Self::DataOverlay { .. }) => false,
             (Self::Unknown {}, Self::Unknown {}) => true,
             (Self::Unknown {}, _) | (_, Self::Unknown {}) => false,
+            (Self::MergeDelta { .. }, Self::Merge { .. })
+            | (Self::Merge { .. }, Self::MergeDelta { .. }) => true,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
         }
     }
 }

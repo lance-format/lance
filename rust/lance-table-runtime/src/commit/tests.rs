@@ -1011,12 +1011,12 @@ async fn standalone_manifest_conflict_rebase_and_retry() {
     let recorder = DebuggingRecorder::new();
     #[cfg(feature = "metrics")]
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (result, logs) = capture_conflict_logs(
+    let (result, logs) = Box::pin(capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
             .with_max_retries(2)
             .execute(staged.clone()),
-    )
+    ))
     .await;
     let committed = result.unwrap();
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 3);
@@ -1088,7 +1088,7 @@ async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
     let recorder = DebuggingRecorder::new();
     #[cfg(feature = "metrics")]
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (result, logs) = capture_conflict_logs(builder.execute(staged)).await;
+    let (result, logs) = Box::pin(capture_conflict_logs(builder.execute(staged))).await;
     let error = result.unwrap_err();
 
     #[cfg(feature = "metrics")]
@@ -1298,12 +1298,12 @@ async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decisi
     let recorder = DebuggingRecorder::new();
     #[cfg(feature = "metrics")]
     let _guard = metrics::set_default_local_recorder(&recorder);
-    let (result, logs) = capture_conflict_logs(
+    let (result, logs) = Box::pin(capture_conflict_logs(
         CommitBuilder::new(Arc::new(initial.clone()))
             .with_commit_handler(handler.clone())
             .with_max_retries(2)
             .execute(staged),
-    )
+    ))
     .await;
 
     #[cfg(feature = "metrics")]
@@ -1700,11 +1700,14 @@ fn opaque_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMe
             path: "opaque.bin".into(),
             size_bytes: 41,
             file_metadata_size_bytes: None,
+            digest: None,
         }]),
         clustering_id: None,
         metadata: HashMap::from([("writer".to_string(), "example".to_string())]),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 
@@ -2791,8 +2794,10 @@ async fn standalone_composite_local_index_segment_rejects_rebase_without_expecte
                 path: "index.idx".into(),
                 size_bytes: 1,
                 file_metadata_size_bytes: None,
+                digest: None,
             }],
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             data_change: false,

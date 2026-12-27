@@ -39,6 +39,17 @@ impl StagedChanges {
         indices: Vec<IndexMetadata>,
         config: &ManifestBuildConfig,
     ) -> Result<Self> {
+        // B-10: a B-layout table refuses every staged transaction. A staged
+        // step builds a manifest incrementally without the group action apply,
+        // so it could not mint group ids, rewrite group objects or enforce the
+        // group placement invariants; refusing here is the single constructor
+        // every staged path goes through. L0 tables keep the upstream behavior.
+        if base.has_column_groups() {
+            return Err(Error::not_supported(
+                "staged transactions are not supported on tables with column-group state \
+                 (B layout); commit a V2 transaction with the column-group actions instead",
+            ));
+        }
         let working = WorkingManifest::at_read_version(base, indices, config)?;
         Ok(Self {
             working,
@@ -602,6 +613,34 @@ mod tests {
         let refs = step.add_fragments(fragments)?;
         step.commit()?;
         Ok(refs)
+    }
+
+    #[test]
+    fn test_staged_changes_reject_a_b_layout_base() {
+        use crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+        use crate::format::{ColumnGroupDefinition, ColumnManifestRef};
+
+        let mut manifest = (*sample_manifest(false, 1)).clone();
+        manifest.column_groups = vec![ColumnGroupDefinition::anonymous(0, vec![0])];
+        manifest.column_manifests = vec![ColumnManifestRef {
+            group_id: 0,
+            manifest_path: "_column_manifests/00/aaaa.manifest".into(),
+            manifest_size: Some(100),
+            has_indices: Some(false),
+        }];
+        manifest.max_column_group_id = Some(0);
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+
+        let error = StagedChanges::new(
+            Arc::new(manifest),
+            Vec::new(),
+            &ManifestBuildConfig::default(),
+        )
+        .err()
+        .expect("a B-layout base refuses staged changes");
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        assert!(error.to_string().contains("column-group"), "{error}");
     }
 
     #[test]
@@ -1278,6 +1317,7 @@ mod tests {
             covered_fragments: Some(refs),
             files: Vec::new(),
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             data_change: false,

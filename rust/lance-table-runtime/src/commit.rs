@@ -21,7 +21,7 @@ pub mod conflict_resolver;
 #[doc(hidden)]
 pub mod retry;
 
-pub use artifacts::CommitArtifacts;
+pub use artifacts::{BaseArtifactPath, CommitArtifacts};
 pub(crate) use builder::validate_commit_handler_override;
 pub use builder::{
     BatchCommitResult, CommitBuilder, CommitDecision, CommitDestination, DEFAULT_COMMIT_TIMEOUT,
@@ -44,8 +44,8 @@ pub use migration::{
 };
 #[doc(hidden)]
 pub use publish::{
-    MAX_INLINE_TRANSACTION_BYTES, read_transaction_file, write_manifest_file,
-    write_transaction_file,
+    MAX_INLINE_TRANSACTION_BYTES, read_group_indices_for_commit, read_transaction_file,
+    write_manifest_file, write_transaction_file,
 };
 pub use read_snapshot::ReadSnapshot;
 pub(crate) use transaction::ManifestPublication;

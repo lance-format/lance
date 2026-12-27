@@ -327,6 +327,8 @@ async fn write_table_with_index(
         metadata: HashMap::new(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let manifest_path = ManifestNamingScheme::V2.manifest_path(&base, 1);
     let write_res = write_manifest_file_to_path(
@@ -1002,6 +1004,8 @@ async fn test_opt_b_cache_zero_out_of_tail_precondition_propagates_conflict() {
         metadata: HashMap::new(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     write_manifest_file_to_path(
         &store,

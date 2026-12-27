@@ -18,7 +18,7 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use crate::format::clustering::ChangedReferences;
-use crate::format::{IndexMetadata, ManifestBuildConfig};
+use crate::format::{IndexMetadata, Manifest, ManifestBuildConfig};
 use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index_entry};
 use crate::transaction::logical::{
     FragmentChanges, LogicalChangesDraft, ParentHeader, PreparedFragmentChanges,
@@ -56,6 +56,7 @@ impl Transaction {
         existing_source_ids: &HashSet<u64>,
         existing_claimed_ids: &RoaringBitmap,
         config: &ManifestBuildConfig,
+        current_manifest: Option<&Manifest>,
     ) -> Result<PreparedFragmentChanges> {
         let Operation::Rewrite { groups, .. } = &self.operation else {
             return Err(Error::internal(format!(
@@ -127,6 +128,7 @@ impl Transaction {
             parent.schema,
             next_row_id.is_some(),
             &mut changed_clustering_references,
+            current_manifest,
         )?;
 
         finalize_fragment_changes(
@@ -158,6 +160,7 @@ impl Transaction {
         schema: &Schema,
         uses_stable_row_ids: bool,
         changed_clustering_references: &mut ChangedReferences,
+        current_manifest: Option<&Manifest>,
     ) -> Result<()> {
         let Operation::Rewrite {
             groups,
@@ -199,7 +202,12 @@ impl Transaction {
             let remapped_new_ids: HashSet<Uuid> =
                 rewritten_indices.iter().map(|idx| idx.new_id).collect();
             if !rewritten_indices.is_empty() {
-                Self::handle_rewrite_indices(final_indices, rewritten_indices, &ordered_groups)?;
+                Self::handle_rewrite_indices(
+                    final_indices,
+                    rewritten_indices,
+                    &ordered_groups,
+                    current_manifest,
+                )?;
             }
             let deferred_remap = frag_reuse_index.is_some() || assembly.is_some();
             for index in final_indices.iter_mut() {
@@ -233,7 +241,12 @@ impl Transaction {
                 }
             }
         } else {
-            Self::handle_rewrite_indices(final_indices, rewritten_indices, &ordered_groups)?;
+            Self::handle_rewrite_indices(
+                final_indices,
+                rewritten_indices,
+                &ordered_groups,
+                current_manifest,
+            )?;
         }
 
         // A full compaction materializes a fragment's overlays into fresh
@@ -423,6 +436,7 @@ mod tests {
             existing_source_ids,
             &extras.existing_claimed_ids,
             &default_build_config(),
+            None,
         )
     }
 

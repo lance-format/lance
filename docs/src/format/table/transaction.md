@@ -678,6 +678,16 @@ single named operation covers, such as appending a fragment and updating table
 config together, and makes the transaction a true diff of the manifest rather
 than a description of intent.
 
+!!! note "Column-group layouts"
+
+    A table that uses the [column-group layout](column_group_manifest.md)
+    changes its group definitions, references, and placement only through the
+    `AddColumnGroup`, `UpdateColumnGroup`, and `DropColumnGroup` actions (tags
+    30–32, provisional) inside a `CompositeOperation`, optionally combined with
+    schema, data, and index actions. The legacy operations that replace the
+    schema or the table post-image are refused on such a table. See
+    [Transactions and Lifecycle](column_group_manifest.md#transactions-and-lifecycle).
+
 <details>
 <summary>CompositeOperation protobuf message</summary>
 

@@ -565,11 +565,13 @@ impl<'a> CleanupTask<'a> {
                 continue;
             }
             let first = &group[0];
+            let storage = self.dataset.table_state.to_storage();
             let (location, result) = super::inspection::read_listed_manifest(
                 &self.dataset.table_state.storage,
                 first.location.clone(),
                 &first.key.root,
                 false,
+                Some(&storage),
                 None,
             )
             .await;

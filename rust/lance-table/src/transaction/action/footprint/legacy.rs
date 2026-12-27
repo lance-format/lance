@@ -28,7 +28,55 @@ use std::collections::HashSet;
 impl Footprint {
     /// What the named `operation` reads and writes; see [`Footprint::of`].
     pub(super) fn of_named(operation: &Operation, read: &Manifest) -> Self {
+        // A delta merge restates the schema and adds files to fragments it
+        // names; expand it against the manifest it builds on so it reads the
+        // same footprint as the equivalent full merge.
+        if let Operation::MergeDelta {
+            fragments,
+            schema,
+            preserves_nullability,
+        } = operation
+        {
+            let mut footprint = Self::default();
+            match crate::transaction::merge_delta::apply_merge_delta(read, fragments) {
+                Ok(expanded) => {
+                    let normalized = Operation::Merge {
+                        fragments: expanded,
+                        schema: schema.clone(),
+                        preserves_nullability: *preserves_nullability,
+                    };
+                    return Self::of_named(&normalized, read);
+                }
+                Err(_) => {
+                    footprint.mark_opaque();
+                    return footprint;
+                }
+            }
+        }
         let mut footprint = Self::default();
+        // A legacy data or index operation on a B-layout table can rewrite a
+        // group object (its content-addressed pointer changes, as can its
+        // definitions or high-water mark) or change a group's schema, so it
+        // depends on the whole group state. The touch is unconditional: between
+        // two plain manifests the group state is empty on both sides, so no L0
+        // verdict changes, and it also covers a window whose endpoints are on
+        // different layouts.
+        if matches!(
+            operation,
+            Operation::Append { .. }
+                | Operation::Delete { .. }
+                | Operation::Update { .. }
+                | Operation::DataReplacement { .. }
+                | Operation::DataOverlay { .. }
+                | Operation::CreateIndex { .. }
+                | Operation::Rewrite { .. }
+                | Operation::Overwrite { .. }
+                | Operation::Restore { .. }
+                | Operation::Merge { .. }
+                | Operation::Project { .. }
+        ) {
+            footprint.touch_column_group_set();
+        }
         match operation {
             Operation::CompositeOperation(_) => {
                 unreachable!("Footprint::of states an action set from its actions")
@@ -177,8 +225,14 @@ impl Footprint {
             // claims a reserved id claims it as a part of its own.
             Operation::ReserveFragments { .. } => {}
             // A clone commits into a dataset of its own, and legacy finds it
-            // compatible with every operation.
-            Operation::Clone { .. } => {}
+            // compatible with every operation. Branch/clone of a B-layout
+            // table is refused at the write entry; if one reaches the check
+            // anyway, it cannot be stated and conflicts with everything.
+            Operation::Clone { .. } => {
+                if read.has_column_groups() {
+                    footprint.mark_opaque();
+                }
+            }
             // A merge installs the schema and the fragment list it carries,
             // built from what it read: every fragment it read is restated,
             // and one added since is dropped, as is every field added since.
@@ -213,6 +267,9 @@ impl Footprint {
             // no part describes yet. An unknown operation may touch anything.
             Operation::UpdateMemWalState { .. } | Operation::Unknown { .. } => {
                 footprint.mark_opaque()
+            }
+            Operation::MergeDelta { .. } => {
+                unreachable!("MergeDelta is normalized to Merge at the top of of_named")
             }
         }
         footprint
@@ -328,6 +385,8 @@ impl Footprint {
                     .as_ref()
                     .map(|bitmap| bitmap.iter().map(u64::from).collect()),
                 replaces: true,
+                fields: dependency_fields(index),
+                column_group_id: index.column_group_id,
             });
             let fields: Vec<FieldRef> = field_refs(&index.fields)
                 .chain(field_refs(&index.covering_fields))
@@ -341,7 +400,11 @@ impl Footprint {
         }
         for index in removed_indices {
             self.write_segment(index.uuid);
-            self.rewrite_index(index.name.clone());
+            self.rewrite_index_with(
+                index.name.clone(),
+                index.column_group_id,
+                dependency_fields(index),
+            );
         }
     }
 
@@ -369,6 +432,14 @@ impl Footprint {
             self.rewrite_index(FRAG_REUSE_INDEX_NAME.to_string());
         }
     }
+}
+
+/// The committed fields an index entry depends on, sorted and deduped.
+fn dependency_fields(index: &IndexMetadata) -> Vec<i32> {
+    let mut fields: Vec<i32> = index.dependency_fields().into_owned();
+    fields.sort_unstable();
+    fields.dedup();
+    fields
 }
 
 /// A merge's list split as the apply reads it: the first occurrence of a read

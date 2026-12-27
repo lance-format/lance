@@ -30,7 +30,7 @@ pub fn scan_partition<'a>(
                 ..Default::default()
             },
         };
-        output.scan(dataset, work, inventory_shard).await?;
+        Box::pin(output.scan(dataset, work, inventory_shard)).await?;
         output
             .tx
             .send(CleanupRecord {
@@ -83,8 +83,10 @@ impl Output<'_> {
     ) -> Result<()> {
         self.header.validate_id(work.plan)?;
         self.header.owners[0].validate(root)?;
+        ensure_distributed_cleanup_supported(root)?;
         let owner = self.header.owner(work.owner)?;
         let dataset = owner.open(root).await?;
+        ensure_distributed_cleanup_supported(&dataset)?;
         let task = self.header.task(&dataset, owner)?;
         if shard.is_some() != work.inventory_shard().is_some() {
             return Err(Error::invalid_input(

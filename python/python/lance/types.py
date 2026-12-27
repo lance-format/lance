@@ -17,6 +17,7 @@ from typing import (
     Iterator,
     Literal,
     Optional,
+    Sequence,
     Union,
 )
 
@@ -172,6 +173,149 @@ def _rebase_reader(reader: pa.RecordBatchReader) -> pa.RecordBatchReader:
     return pa.RecordBatchReader.from_batches(
         reader.schema, (_rebase_nested_structs(batch, indices) for batch in reader)
     )
+
+
+@dataclass(frozen=True)
+class ColumnGroupSpec:
+    """Specification for one business column group in a multi-group write.
+
+    Every new column added by
+    :meth:`LanceDataset.add_columns_with_group_specs` must be listed in exactly
+    one spec's ``columns``.
+
+    Parameters
+    ----------
+    name : str
+        Business group name, e.g. ``"traffic_light"``.
+    version : str
+        Version or generation of the group, e.g. ``"2026-12"``.
+    columns : sequence of str
+        New columns added by the same call that belong to this group.
+    mode : {"ensure", "new_generation", "append"}, default "ensure"
+        Whether to create the group, append to an existing group, or create if
+        missing.
+    base_id : int, optional
+        Registered base on which to store the group's data files and
+        co-located indices. ``None`` keeps the group on the primary storage.
+    """
+
+    name: str
+    version: str
+    columns: Sequence[str]
+    mode: str = "ensure"
+    base_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class CreateColumnGroupSpec:
+    """One explicit column group of a grouped create or overwrite.
+
+    A grouped create (``column_groups`` set, or ``column_group_specs`` given)
+    and a grouped ``mode="overwrite"`` state the complete layout through these
+    specs: every groupable top-level column belongs to exactly one group. A
+    group is anonymous when ``name`` and ``version`` are both omitted; a named
+    group requires both. ``base_id`` places the group's data files and group
+    objects on a registered ``is_dataset_root=false`` base; ``None`` keeps the
+    group at the dataset root.
+
+    Group ids are assigned by the commit, not by the caller; an overwrite keeps
+    the group-id high-water mark, so its groups never reuse an old group id.
+
+    Parameters
+    ----------
+    columns : sequence of str
+        Top-level column names owned by this group, in membership order.
+        Nested columns follow their top-level parent and are not named here.
+    name : str, optional
+        Business group name; ``None`` for an anonymous group.
+    version : str, optional
+        Business group version; must be given together with ``name``.
+    base_id : int, optional
+        Registered data-only base id for the group's data files; ``None``
+        keeps the group at the dataset root.
+    """
+
+    columns: Sequence[str]
+    name: Optional[str] = None
+    version: Optional[str] = None
+    base_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class RegroupGroup:
+    """One result group of an explicit :meth:`LanceDataset.regroup_column_groups` plan.
+
+    Parameters
+    ----------
+    columns : sequence of str
+        Top-level columns of the result group. The result groups together must
+        partition exactly the fields of the request's ``source_groups``.
+    retain : int, optional
+        Source group id to keep (same group id, and by default its key and
+        base). ``None`` mints a new group with a fresh id.
+    name : str, optional
+        Result business name. Omitted with ``version`` omitted keeps a retained
+        group's key and means anonymous for a new group; ``Some("")`` with
+        ``Some("")`` anonymizes a retained group; a non-empty pair names or
+        renames it. Setting only one of ``name``/``version`` is rejected.
+    version : str, optional
+        Result business version; see ``name``.
+    base_id : int, optional
+        For a new group, ``None`` places it at the dataset root and an id names
+        a registered data-only base. For a retained group, ``None`` keeps its
+        current base and an id moves it.
+    clear_base : bool, default False
+        Retained group only: move it back to the dataset root. Mutually
+        exclusive with ``base_id``.
+    """
+
+    columns: Sequence[str]
+    retain: Optional[int] = None
+    name: Optional[str] = None
+    version: Optional[str] = None
+    base_id: Optional[int] = None
+    clear_base: bool = False
+
+
+@dataclass(frozen=True)
+class RegroupColumnGroupsRequest:
+    """An explicit regroup/split/merge/rename/rebase plan for column groups.
+
+    ``source_groups`` names the existing groups taking part; ``groups`` states
+    how their fields are partitioned into result groups. Nothing is inferred:
+    every source group is either retained by exactly one result group or
+    dropped, and the result groups must partition the source fields exactly.
+    A plain (un-grouped) table has no column groups to regroup.
+
+    Parameters
+    ----------
+    source_groups : sequence of int
+        Existing group ids taking part; non-empty, no duplicates.
+    groups : sequence of RegroupGroup
+        Result groups; their columns form an exact partition.
+    """
+
+    source_groups: Sequence[int]
+    groups: Sequence[RegroupGroup]
+
+
+class _AutoColumnGroupOwner:
+    """Sentinel type: infer index ownership from placement and dependencies."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "AUTO_COLUMN_GROUP_OWNER"
+
+
+AUTO_COLUMN_GROUP_OWNER = _AutoColumnGroupOwner()
+"""Default for ``column_group_id`` on index creation.
+
+When passed (the default), ownership is automatic: a root build stays
+root/global, and a build pinned to a base is owned by the single group covering
+its complete dependency set. Pass ``None`` to force root/global ownership, or a
+group id to require that group.
+"""
 
 
 @dataclass(frozen=True)

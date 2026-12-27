@@ -20,6 +20,7 @@ use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
 use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::storage::{Path, Storage};
 use lance_io::traits::Reader;
 use lance_io::utils::{CachedFileSize, read_last_block, read_version};
 use lance_linalg::distance::DistanceType;
@@ -617,14 +618,13 @@ pub async fn infer_vector_index_details(
     let file_dir = index_dir.clone().join(uuid.as_str());
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
     let file_sizes = index.file_size_map();
-    let reader: Arc<dyn Reader> = super::open_index_file(
-        dataset.table_state.storage.as_ref(),
-        &index_file,
-        INDEX_FILE_NAME,
-        &file_sizes,
-    )
-    .await?
-    .into();
+    // A base-owned segment lives in that base's storage; using the root storage
+    // here would miss every object when the base is a separate bucket.
+    let storage = dataset.storage_for_index(index).await?;
+    let reader: Arc<dyn Reader> =
+        super::open_index_file(storage.as_ref(), &index_file, INDEX_FILE_NAME, &file_sizes)
+            .await?
+            .into();
 
     let tailing_bytes = read_last_block(reader.as_ref()).await?;
     let (major_version, minor_version) = read_version(&tailing_bytes)?;
@@ -637,7 +637,7 @@ pub async fn infer_vector_index_details(
         }
         _ => {
             // v0.2+/v0.3: read lance file schema metadata
-            convert_v3_metadata_to_details(dataset, &file_dir).await
+            convert_v3_metadata_to_details(dataset, &storage, &file_dir).await
         }
     }
 }
@@ -677,7 +677,8 @@ fn convert_legacy_proto_to_details(proto: &pb::Index) -> Result<prost_types::Any
 
 async fn convert_v3_metadata_to_details(
     dataset: &Dataset,
-    file_dir: &lance_io::storage::Path,
+    storage: &Arc<Storage>,
+    file_dir: &Path,
 ) -> Result<prost_types::Any> {
     use lance_index::INDEX_AUXILIARY_FILE_NAME;
     use lance_index::pb::vector_index_details::*;
@@ -691,7 +692,7 @@ async fn convert_v3_metadata_to_details(
     use lance_index::vector::storage::STORAGE_METADATA_KEY;
 
     let index_file = file_dir.clone().join(INDEX_FILE_NAME);
-    let main_reader = open_lance_file(dataset, &index_file).await?;
+    let main_reader = open_lance_file(dataset, storage, &index_file).await?;
     let main_meta = &main_reader.schema().metadata;
 
     // Index type and distance live in the main file's INDEX_METADATA_SCHEMA_KEY.
@@ -757,7 +758,7 @@ async fn convert_v3_metadata_to_details(
         CompressionKind::Flat => Some(Compression::Flat(FlatCompression {})),
         CompressionKind::Pq | CompressionKind::Sq | CompressionKind::Rq => {
             let aux_file = file_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
-            let aux_reader = open_lance_file(dataset, &aux_file).await?;
+            let aux_reader = open_lance_file(dataset, storage, &aux_file).await?;
             let raw = aux_reader
                 .schema()
                 .metadata
@@ -824,11 +825,12 @@ enum CompressionKind {
 
 async fn open_lance_file(
     dataset: &Dataset,
-    path: &lance_io::storage::Path,
+    storage: &Arc<Storage>,
+    path: &Path,
 ) -> Result<lance_file::reader::FileReader> {
     let scheduler = ScanScheduler::new(
-        dataset.table_state.storage.clone(),
-        SchedulerConfig::max_bandwidth(&dataset.table_state.storage),
+        storage.clone(),
+        SchedulerConfig::max_bandwidth(storage.as_ref()),
     );
     let file = scheduler
         .open_file(path, &CachedFileSize::unknown())
@@ -1053,6 +1055,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1080,6 +1084,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1105,6 +1111,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let metric = metric_type_from_index_metadata(&index);
@@ -1147,6 +1155,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 
@@ -1296,6 +1306,8 @@ mod tests {
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: None,
             };
 
             let metric = metric_type_from_index_metadata(&index);

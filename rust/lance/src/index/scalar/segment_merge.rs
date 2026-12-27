@@ -161,6 +161,8 @@ impl<'a> MergeSources<'a> {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         segment.minor_version = copied_minor_version
             .unwrap_or_else(|| crate::index::segment::written_minor_version(&segment));

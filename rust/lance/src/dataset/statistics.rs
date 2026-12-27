@@ -5618,6 +5618,7 @@ mod tests {
                         path: ZONEMAP_INDEX_FILENAME.to_string(),
                         size_bytes: 0,
                         file_metadata_size_bytes: None,
+                        digest: None,
                     }]);
                 }
                 2 * 1024 * 1024

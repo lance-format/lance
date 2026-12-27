@@ -86,6 +86,10 @@ pub async fn execute_delete_plan(
     let _phase = telemetry::PhaseTimer::start("total");
     summary.validate(header)?;
     header.owners[0].validate(dataset)?;
+    // Fail closed before any deletion: the summary carries no retained
+    // group-manifest or base-index references, so sweeping a grouped or
+    // data-only-base table would delete live objects.
+    ensure_distributed_cleanup_supported(dataset)?;
     let (mut spool, counts) = verify_outputs(header, streams).await?;
     let tags = Arc::new(RetentionTags::resolve(dataset).await?);
     let branches = dataset.branches().list().await?;
@@ -114,6 +118,9 @@ pub async fn execute_delete_plan(
     let mut datasets = Vec::with_capacity(header.owners.len());
     for owner in &header.owners {
         let ds = owner.open(dataset).await?;
+        // Fail closed before any deletion for grouped/data-only-base tables:
+        // the distributed summary carries no per-base group/index references.
+        ensure_distributed_cleanup_supported(&ds)?;
         let locations = anchors
             .get(&ds.table_state.base)
             .map(Vec::as_slice)
@@ -237,6 +244,7 @@ pub async fn execute_delete_plan(
                         &sweep.inspection,
                         stage,
                         stream::iter(files).boxed(),
+                        sweep.threshold,
                     )
                     .await?;
             }

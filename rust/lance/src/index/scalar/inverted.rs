@@ -790,8 +790,12 @@ pub(crate) async fn indexed_fts_document_granularities(
         }
         let details =
             InvertedIndexDetails::decode(details_any.value.as_slice()).map_err(|error| {
+                let index_dir = dataset
+                    .indice_files_dir(index)
+                    .map(|dir| dir.join(index.uuid.to_string()))
+                    .unwrap_or_else(|_| dataset.indices_dir().join(index.uuid.to_string()));
                 Error::corrupt_file(
-                    dataset.indices_dir().join(index.uuid.to_string()),
+                    index_dir,
                     format!(
                         "failed to decode InvertedIndexDetails for FTS index '{}': {error}",
                         index.name
@@ -802,8 +806,12 @@ pub(crate) async fn indexed_fts_document_granularities(
         if let Some(existing) = by_name.insert(index.name.clone(), document_granularity)
             && existing != document_granularity
         {
+            let index_dir = dataset
+                .indice_files_dir(index)
+                .map(|dir| dir.join(index.uuid.to_string()))
+                .unwrap_or_else(|_| dataset.indices_dir().join(index.uuid.to_string()));
             return Err(Error::corrupt_file(
-                dataset.indices_dir().join(index.uuid.to_string()),
+                index_dir,
                 format!(
                     "FTS index '{}' has inconsistent document granularity across segments: \
                      {existing:?} and {document_granularity:?}",
@@ -2574,6 +2582,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let details =
             normalize_inverted_details(&metadata, InvertedIndexDetails::default()).unwrap();
@@ -2602,6 +2612,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
         let posting_format_version = details.posting_format_version;
@@ -2629,6 +2641,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 

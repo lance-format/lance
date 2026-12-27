@@ -289,6 +289,7 @@ pub(super) fn record_removals(stats: &RemovalStats) {
 fn kind_label(kind: CleanupFileKind) -> &'static str {
     match kind {
         CleanupFileKind::Manifest => "manifest",
+        CleanupFileKind::GroupManifest => "column_manifest",
         CleanupFileKind::Data => "data",
         CleanupFileKind::Transaction => "transaction",
         CleanupFileKind::Index => "index",

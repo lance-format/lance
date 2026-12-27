@@ -1006,6 +1006,8 @@ impl ModelTable {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         (segment, indexed)
     }
@@ -1914,6 +1916,8 @@ async fn test_row_id_move_scan_and_replay_bound_snapshots_across_long_move_chain
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let fresh = fresh_fragments_in_history(
@@ -2168,6 +2172,8 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let fresh = fresh_fragments_in_history(

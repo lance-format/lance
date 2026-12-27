@@ -179,6 +179,22 @@ message Transaction {
     bool preserves_nullability = 4;
   }
 
+  /* Add columns to existing fragments without carrying the full fragment list.
+   *
+   * Every entry names an existing fragment and lists only the data files added
+   * to it; the builder merges those files into the fragment from the manifest
+   * it builds on. New fragments must use Merge or Append. Requires the
+   * column-group manifest capability; it is written only when the dataset
+   * already uses column-group manifests. Writers that do not understand this
+   * arm must refuse to write the dataset.
+   */
+  message MergeDelta {
+    repeated DataFragment fragments = 1;
+    repeated lance.file.Field schema = 2;
+    map<string, bytes> schema_metadata = 3;
+    bool preserves_nullability = 4;
+  }
+
   // An operation that projects a subset of columns, altering the schema.
   message Project {
     // The new schema
@@ -395,6 +411,7 @@ message Transaction {
      * manifest field it ignores (#9482).
      */
     lance.transaction.CompositeOperation composite_operation = 116;
+    MergeDelta merge_delta = 117;
   }
 
   // Fields 200/202 (`blob_append` / `blob_overwrite`) previously represented blob dataset ops.

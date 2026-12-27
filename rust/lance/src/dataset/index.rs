@@ -27,7 +27,7 @@ use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, is_system_index};
 use lance_io::storage::Storage;
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexMetadata, digest_index_files};
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Semaphore};
@@ -243,6 +243,39 @@ impl DatasetIndexRemapper {
             return Ok(None);
         }
 
+        // Every segment of one logical index must live on the same writable
+        // base; the merged result keeps that placement. A true dataset-root
+        // base (branch/shallow-clone source) is treated like the root: fresh
+        // files go into this dataset's own index directory and the merged
+        // metadata carries no base stamp, matching upstream clone semantics.
+        let placement_base = |base_id: Option<u32>| {
+            base_id.filter(|base_id| {
+                self.dataset
+                    .manifest
+                    .base_paths
+                    .get(base_id)
+                    .is_some_and(|base| !base.is_dataset_root)
+            })
+        };
+        let target_base = placement_base(segments[0].base_id);
+        if segments
+            .iter()
+            .any(|segment| placement_base(segment.base_id) != target_base)
+        {
+            return Err(Error::not_supported(
+                "remapping and merging vector index segments stored on different bases is \
+                 not supported; keep all segments of a logical index on the same base",
+            ));
+        }
+        let mut remap_dataset = (*self.dataset).clone();
+        if let Some(base_id) = target_base {
+            self.dataset.ensure_writable_group_base(base_id)?;
+            let store = self.dataset.storage(Some(base_id)).await?;
+            let dir = self.dataset.index_dir_for_base(Some(base_id))?;
+            remap_dataset.index_write_target = Some((base_id, store, dir));
+        }
+        let dataset = Arc::new(remap_dataset);
+
         let cleanup_concurrency = self
             .dataset
             .table_state
@@ -259,7 +292,6 @@ impl DatasetIndexRemapper {
                 remap_concurrency,
             ),
         );
-        let dataset = self.dataset.clone();
         let remap_inputs: Vec<_> = segments
             .iter()
             .enumerate()
@@ -328,15 +360,23 @@ impl DatasetIndexRemapper {
             metadata.uuid = remapped.new_id;
             metadata.index_details = Some(Arc::new(remapped.index_details.clone()));
             metadata.index_version = remapped.index_version as i32;
-            metadata.base_id = None;
+            metadata.base_id = target_base;
             metadata.files = remapped.files.clone();
             remapped_segments.push(metadata);
             remapped_results.push(remapped);
         }
 
-        let merged =
-            crate::index::vector::ivf::merge_remapped_segments(&self.dataset, remapped_segments)
-                .await?;
+        let mut merged =
+            crate::index::vector::ivf::merge_remapped_segments(&dataset, remapped_segments).await?;
+        if dataset.manifest.has_column_groups() {
+            // The merged vector segment is a new UUID; read its fresh files
+            // back and record per-file digests so the rewrite commit can pin
+            // the merged segment's content_digest.
+            let mut files = merged.files.take().unwrap_or_default();
+            let (store, dir) = dataset.new_index_location(merged.uuid);
+            digest_index_files(store.as_ref(), &dir, &mut files).await?;
+            merged.files = Some(files);
+        }
         let merged_details = merged.index_details.as_ref().ok_or_else(|| {
             Error::internal(format!(
                 "Merged vector index {} is missing index details",
@@ -350,21 +390,26 @@ impl DatasetIndexRemapper {
             ))
         })?;
 
+        let (cleanup_store, cleanup_dir) = match &dataset.index_write_target {
+            Some((_, store, dir)) => (store.clone(), dir.clone()),
+            None => (
+                self.dataset.table_state.storage.clone(),
+                self.dataset.indices_dir(),
+            ),
+        };
         futures::stream::iter(&remapped_results)
-            .for_each_concurrent(cleanup_concurrency, |remapped| async move {
-                let intermediate_dir = self.dataset.indices_dir().join(remapped.new_id.to_string());
-                if let Err(error) = self
-                    .dataset
-                    .table_state
-                    .storage
-                    .remove_dir_all(intermediate_dir)
-                    .await
-                {
-                    log::warn!(
-                        "Failed to remove intermediate remapped index {}: {}",
-                        remapped.new_id,
-                        error
-                    );
+            .for_each_concurrent(cleanup_concurrency, |remapped| {
+                let cleanup_store = cleanup_store.clone();
+                let cleanup_dir = cleanup_dir.clone();
+                async move {
+                    let intermediate_dir = cleanup_dir.join(remapped.new_id.to_string());
+                    if let Err(error) = cleanup_store.remove_dir_all(intermediate_dir).await {
+                        log::warn!(
+                            "Failed to remove intermediate remapped index {}: {}",
+                            remapped.new_id,
+                            error
+                        );
+                    }
                 }
             })
             .await;
@@ -511,14 +556,21 @@ pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
 #[async_trait]
 impl LanceIndexStoreExt for LanceIndexStore {
     fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let (store, index_dir) = if let Some((_, store, dir)) = &dataset.index_write_target {
+            (store.clone(), dir.clone().join(uuid.to_string()))
+        } else {
+            (
+                dataset.table_state.storage.clone(),
+                dataset.indices_dir().join(uuid.to_string()),
+            )
+        };
         let cache = dataset
             .table_state
             .metadata_cache
             .file_metadata_cache(&index_dir);
         let format_version = dataset_format_version(dataset);
         Ok(Self::with_format_version(
-            dataset.table_state.storage.clone(),
+            store,
             index_dir,
             Arc::new(cache),
             format_version,
@@ -1344,6 +1396,8 @@ mod tests {
             covering_fields: vec![],
             clustering_id: None,
             metadata: Default::default(),
+            column_group_id: None,
+            content_digest: None,
         };
 
         // Payload-heavy segment: tiny index.idx (16 KiB) + large auxiliary.idx (32 MiB)
@@ -1353,11 +1407,13 @@ mod tests {
                 path: INDEX_FILE_NAME.to_string(),
                 size_bytes: 16 * 1024,
                 file_metadata_size_bytes: None,
+                digest: None,
             },
             IndexFile {
                 path: INDEX_AUXILIARY_FILE_NAME.to_string(),
                 size_bytes: 32 * 1024 * 1024,
                 file_metadata_size_bytes: None,
+                digest: None,
             },
         ]));
         assert_eq!(
@@ -1372,11 +1428,13 @@ mod tests {
                 path: INDEX_FILE_NAME.to_string(),
                 size_bytes: 786 * 1024,
                 file_metadata_size_bytes: None,
+                digest: None,
             },
             IndexFile {
                 path: INDEX_AUXILIARY_FILE_NAME.to_string(),
                 size_bytes: 55 * 1024,
                 file_metadata_size_bytes: None,
+                digest: None,
             },
         ]));
         assert_eq!(estimate_remap_segment_kib(&small), 786 + 2 * 55);
@@ -1391,6 +1449,7 @@ mod tests {
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: 16 * 1024,
             file_metadata_size_bytes: None,
+            digest: None,
         }]));
         assert_eq!(
             estimate_remap_segment_kib(&missing_aux),

@@ -5621,6 +5621,7 @@ name = "lance-tools"
 version = "17.0.0-beta.5"
 dependencies = [
  "arrow-array",
+ "arrow-schema",
  "chrono",
  "clap",
  "futures",
@@ -5630,6 +5631,7 @@ dependencies = [
  "lance-file",
  "lance-io",
  "lance-table",
+ "lance-table-runtime",
  "prost",
  "rstest",
  "serde_json",

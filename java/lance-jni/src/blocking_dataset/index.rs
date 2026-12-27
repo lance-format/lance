@@ -517,6 +517,9 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndex<'local>(
     fragments_jobj: JObject<'local>,         // List<Integer>
     index_uuid_jobj: JObject<'local>,        // String
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
+    base_id_jobj: JObject<'local>,           // Optional<Integer>
+    column_group_id_jobj: JObject<'local>,   // Optional<Integer>
+    global_ownership: jboolean,              // force root/global ownership
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -532,6 +535,9 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndex<'local>(
             fragments_jobj,
             index_uuid_jobj,
             arrow_stream_addr_jobj,
+            base_id_jobj,
+            column_group_id_jobj,
+            global_ownership != 0,
             None,
         )
     )
@@ -551,6 +557,9 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndexWithProgress<'loc
     index_uuid_jobj: JObject<'local>,        // String
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
     progress_jobj: JObject<'local>,          // IndexBuildProgress
+    base_id_jobj: JObject<'local>,           // Optional<Integer>
+    column_group_id_jobj: JObject<'local>,   // Optional<Integer>
+    global_ownership: jboolean,              // force root/global ownership
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -566,6 +575,9 @@ pub extern "system" fn Java_org_lance_Dataset_nativeCreateIndexWithProgress<'loc
             fragments_jobj,
             index_uuid_jobj,
             arrow_stream_addr_jobj,
+            base_id_jobj,
+            column_group_id_jobj,
+            global_ownership != 0,
             progress_jobj,
         )
     )
@@ -584,6 +596,9 @@ fn inner_create_index_with_progress<'local>(
     fragments_jobj: JObject<'local>,
     index_uuid_jobj: JObject<'local>,
     arrow_stream_addr_jobj: JObject<'local>,
+    base_id_jobj: JObject<'local>,
+    column_group_id_jobj: JObject<'local>,
+    global_ownership: bool,
     progress_jobj: JObject<'local>,
 ) -> Result<JObject<'local>> {
     let progress = Arc::new(JavaIndexBuildProgress::new(env, &progress_jobj)?);
@@ -599,6 +614,9 @@ fn inner_create_index_with_progress<'local>(
         fragments_jobj,
         index_uuid_jobj,
         arrow_stream_addr_jobj,
+        base_id_jobj,
+        column_group_id_jobj,
+        global_ownership,
         Some(progress),
     )
 }
@@ -616,6 +634,9 @@ fn inner_create_index<'local>(
     fragments_jobj: JObject<'local>,         // Optional<List<String>>
     index_uuid_jobj: JObject<'local>,        // Optional<String>
     arrow_stream_addr_jobj: JObject<'local>, // Optional<Long>
+    base_id_jobj: JObject<'local>,           // Optional<Integer>
+    column_group_id_jobj: JObject<'local>,   // Optional<Integer>
+    global_ownership: bool,                  // force root/global ownership
     progress: Option<Arc<dyn IndexBuildProgress>>,
 ) -> Result<JObject<'local>> {
     let columns = env.get_strings(&columns_jobj)?;
@@ -635,6 +656,10 @@ fn inner_create_index<'local>(
         })
         .transpose()?;
     let arrow_stream_addr_opt = env.get_long_opt(&arrow_stream_addr_jobj)?;
+    let base_id = env.get_optional(&base_id_jobj, |env, value| {
+        env.get_u32_bits_from_method(&value, "intValue")
+    })?;
+    let owner = parse_index_owner(env, &column_group_id_jobj, global_ownership)?;
     let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
         let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
@@ -717,6 +742,8 @@ fn inner_create_index<'local>(
             batch_reader,
             progress,
             skip_commit,
+            base_id,
+            owner,
         )
         .inspect_err(|_| {
             // A committed build may fail while materializing its return metadata. The clone
@@ -768,6 +795,8 @@ fn inner_create_index<'local>(
             batch_reader,
             None,
             skip_commit,
+            base_id,
+            owner,
         )?
     };
 
@@ -780,6 +809,36 @@ fn should_publish_working_dataset_on_error(
     current_version: u64,
 ) -> bool {
     !skip_commit && current_version != initial_version
+}
+
+/// How Java's index options choose ownership for a build.
+#[derive(Clone, Copy, Debug)]
+enum OwnerRequestArg {
+    /// Automatic ownership: root/global for a root build; the single covering
+    /// group for a base-pinned build.
+    Auto,
+    /// Force root/global ownership (`IndexOptions.withGlobalOwnership()`).
+    Global,
+    /// Require one column group to own the index (`withColumnGroupId`).
+    Group(u32),
+}
+
+fn parse_index_owner(
+    env: &mut JNIEnv,
+    column_group_id_jobj: &JObject,
+    global_ownership: bool,
+) -> Result<OwnerRequestArg> {
+    let group_id = env.get_optional(column_group_id_jobj, |env, value| {
+        env.get_u32_bits_from_method(&value, "intValue")
+    })?;
+    match (group_id, global_ownership) {
+        (Some(group_id), false) => Ok(OwnerRequestArg::Group(group_id)),
+        (None, true) => Ok(OwnerRequestArg::Global),
+        (None, false) => Ok(OwnerRequestArg::Auto),
+        (Some(_), true) => Err(Error::input_error(
+            "column_group_id and global ownership are mutually exclusive".to_string(),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -796,11 +855,33 @@ fn execute_create_index(
     batch_reader: Option<ArrowArrayStreamReader>,
     progress: Option<Arc<dyn IndexBuildProgress>>,
     skip_commit: bool,
+    base_id: Option<u32>,
+    owner: OwnerRequestArg,
 ) -> Result<IndexMetadata> {
+    // `createGroupIndex` semantics: a group-owned build without an explicit
+    // base is placed on the owning group's data base (the dataset root for a
+    // root group). An explicit base is used as given, covering both
+    // co-located placement and an explicit fast base.
+    let target_base = match (owner, base_id) {
+        (OwnerRequestArg::Group(group_id), None) => dataset
+            .list_column_groups()?
+            .into_iter()
+            .find(|group| group.group_id == group_id)
+            .and_then(|group| group.base_id),
+        _ => base_id,
+    };
     let mut index_builder = dataset
         .create_index_builder(columns, index_type, params)
         .replace(replace)
-        .train(train);
+        .train(train)
+        .base_id(target_base);
+    match owner {
+        OwnerRequestArg::Auto => {}
+        OwnerRequestArg::Global => index_builder = index_builder.column_group_id(None),
+        OwnerRequestArg::Group(group_id) => {
+            index_builder = index_builder.column_group_id(Some(group_id));
+        }
+    }
 
     if let Some(name) = name {
         index_builder = index_builder.name(name);
@@ -902,6 +983,123 @@ fn inner_prewarm_index(
         }
     })?;
     Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMoveIndexToBase(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+    target_base: jint,
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_move_index_to_base(&mut env, java_dataset, name, target_base)
+    )
+}
+
+fn inner_move_index_to_base(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+    target_base: jint,
+) -> Result<()> {
+    let name = name.extract(env)?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(
+        dataset_guard
+            .inner
+            .move_index_to_base(&name, target_base as u32),
+    )?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeMoveIndexToRoot(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    name: JString,
+) {
+    ok_or_throw_without_return!(env, inner_move_index_to_root(&mut env, java_dataset, name))
+}
+
+fn inner_move_index_to_root(env: &mut JNIEnv, java_dataset: JObject, name: JString) -> Result<()> {
+    let name = name.extract(env)?;
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(dataset_guard.inner.move_index_to_root(&name))?;
+    Ok(())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeIndexArtifactsJson<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    version_obj: JObject, // Optional<Long>
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_index_artifacts_json(&mut env, java_dataset, version_obj)
+    )
+}
+
+fn inner_index_artifacts_json<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    version_obj: JObject,
+) -> Result<JObject<'local>> {
+    let version = env.get_optional(&version_obj, |env, value| {
+        let raw = env.call_method(&value, "longValue", "()J", &[])?.j()?;
+        u64::try_from(raw).map_err(|_| {
+            Error::input_error(format!(
+                "index artifacts version {raw} must be a non-negative long"
+            ))
+        })
+    })?;
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let artifacts = block_on(dataset.inner.index_artifacts(version))?;
+    let json = serde_json::to_string(&artifacts).map_err(|err| {
+        Error::runtime_error(format!("failed to serialize index artifacts: {err}"))
+    })?;
+    Ok(env.new_string(json)?.into())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeIndexArtifactDiffJson<'local>(
+    mut env: JNIEnv<'local>,
+    java_dataset: JObject,
+    from_version: jlong,
+    to_version: jlong,
+) -> JObject<'local> {
+    ok_or_throw!(
+        env,
+        inner_index_artifact_diff_json(&mut env, java_dataset, from_version, to_version)
+    )
+}
+
+fn inner_index_artifact_diff_json<'local>(
+    env: &mut JNIEnv<'local>,
+    java_dataset: JObject,
+    from_version: jlong,
+    to_version: jlong,
+) -> Result<JObject<'local>> {
+    let from = u64::try_from(from_version).map_err(|_| {
+        Error::input_error(format!(
+            "index artifact diff fromVersion {from_version} must be a non-negative long"
+        ))
+    })?;
+    let to = u64::try_from(to_version).map_err(|_| {
+        Error::input_error(format!(
+            "index artifact diff toVersion {to_version} must be a non-negative long"
+        ))
+    })?;
+    let dataset = clone_dataset(env, &java_dataset)?;
+    let diff = block_on(dataset.inner.index_artifact_diff(from, to))?;
+    let json = serde_json::to_string(&diff).map_err(|err| {
+        Error::runtime_error(format!("failed to serialize index artifact diff: {err}"))
+    })?;
+    Ok(env.new_string(json)?.into())
 }
 
 #[unsafe(no_mangle)]

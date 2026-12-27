@@ -14,6 +14,7 @@
 package org.lance;
 
 import org.lance.cleanup.CleanupExplanation;
+import org.lance.cleanup.CleanupFileKind;
 import org.lance.cleanup.CleanupPolicy;
 import org.lance.cleanup.CleanupRule;
 import org.lance.cleanup.RemovalStats;
@@ -440,5 +441,21 @@ public class CleanupTest {
     // The pre-existing six-argument constructor stays source compatible and defaults to
     // zero, so callers that predate best-effort deletion keep compiling.
     assertEquals(0L, new RemovalStats(1L, 2L, 3L, 4L, 5L, 6L).getFailedDeletes());
+  }
+
+  @Test
+  public void testCleanupFileKindMapsColumnManifest() {
+    assertEquals(
+        CleanupFileKind.COLUMN_MANIFEST, CleanupFileKind.fromRustString("column_manifest"));
+  }
+
+  @Test
+  public void testRemovalStatsCarriesColumnManifestsRemoved() {
+    RemovalStats stats = new RemovalStats(1L, false, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
+    assertEquals(7L, stats.getColumnManifestsRemoved());
+    assertEquals(8L, stats.getFailedDeletes());
+    // Pre-existing constructors stay source compatible and default the new field to zero.
+    assertEquals(0L, new RemovalStats(1L, 2L, 3L, 4L, 5L, 6L, 7L).getColumnManifestsRemoved());
+    assertEquals(0L, new RemovalStats(1L, 2L).getColumnManifestsRemoved());
   }
 }

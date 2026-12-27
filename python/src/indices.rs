@@ -43,6 +43,7 @@ use lance_linalg::distance::DistanceType;
 use lance_linalg::kernels::normalize_fsl;
 use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
 use pyo3::Bound;
+use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModuleMethods;
@@ -760,6 +761,8 @@ async fn do_load_shuffled_vectors(
         created_at: Some(Utc::now()),
         base_id: None,
         files: Some(files),
+        column_group_id: None,
+        content_digest: None,
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
@@ -861,15 +864,35 @@ pub struct PyIndexSegmentDescription {
     pub base_id: Option<i64>,
     /// The ids of the fields whose values this segment carries.
     pub covering_fields: Vec<i32>,
+    /// The column group that owns this segment, or `None` for a root/global segment.
+    pub column_group_id: Option<u32>,
+    /// Content digest (BLAKE3-256, 32 bytes) of the segment's file entries, or
+    /// `None` for legacy/imported segments that record no content identity.
+    pub content_digest: Option<Vec<u8>>,
+    /// Files and sizes recorded for this segment, or `None` when older writers
+    /// did not record them. Each file carries its own content digest when known.
+    pub files: Option<Vec<Py<PyAny>>>,
 }
 
 impl PyIndexSegmentDescription {
-    pub fn from_metadata(segment: &lance_table::format::IndexMetadata) -> Self {
+    pub fn from_metadata(
+        py: Python<'_>,
+        segment: &lance_table::format::IndexMetadata,
+    ) -> PyResult<Self> {
         let fragment_ids =
             crate::bitmap::PyBitmap::new(segment.fragment_bitmap.clone().unwrap_or_default());
         let size_bytes = segment.total_size_bytes();
+        let files = match &segment.files {
+            Some(files) => Some(
+                files
+                    .iter()
+                    .map(|file| PyLance(file).into_py_any(py))
+                    .collect::<PyResult<Vec<_>>>()?,
+            ),
+            None => None,
+        };
 
-        Self {
+        Ok(Self {
             uuid: segment.uuid.to_string(),
             dataset_version_at_last_update: segment.dataset_version,
             fragment_ids,
@@ -878,12 +901,15 @@ impl PyIndexSegmentDescription {
             size_bytes,
             base_id: segment.base_id.map(|id| id as i64),
             covering_fields: segment.covering_fields.clone(),
-        }
+            column_group_id: segment.column_group_id,
+            content_digest: segment.content_digest.clone(),
+            files,
+        })
     }
 
     pub fn __repr__(&self) -> String {
         format!(
-            "IndexSegmentDescription(uuid={}, dataset_version_at_last_update={}, fragment_ids={}, index_version={}, created_at={:?}, size_bytes={:?}, base_id={:?}, covering_fields={:?})",
+            "IndexSegmentDescription(uuid={}, dataset_version_at_last_update={}, fragment_ids={}, index_version={}, created_at={:?}, size_bytes={:?}, base_id={:?}, covering_fields={:?}, column_group_id={:?}, content_digest={:?}, files={:?})",
             self.uuid,
             self.dataset_version_at_last_update,
             self.fragment_ids.__repr__(),
@@ -891,7 +917,10 @@ impl PyIndexSegmentDescription {
             self.created_at,
             self.size_bytes,
             self.base_id,
-            self.covering_fields
+            self.covering_fields,
+            self.column_group_id,
+            self.content_digest,
+            self.files.as_ref().map(|files| files.len())
         )
     }
 }
@@ -918,10 +947,20 @@ pub struct PyIndexDescription {
     /// The total size in bytes of all files across all segments
     /// (None for backward compatibility with indices created before file tracking)
     pub total_size_bytes: Option<u64>,
+    /// Owning column group id when every segment of this logical index is owned
+    /// by the same group; `None` for root/global indices and mixed owners.
+    pub column_group_id: Option<u32>,
+    /// Content digest shared by every segment of this logical index, or `None`
+    /// when the segments record no digest or disagree.
+    pub content_digest: Option<Vec<u8>>,
 }
 
 impl PyIndexDescription {
-    pub fn new(index: &dyn IndexDescription, dataset: &LanceDataset) -> Self {
+    pub fn new(
+        py: Python<'_>,
+        index: &dyn IndexDescription,
+        dataset: &LanceDataset,
+    ) -> PyResult<Self> {
         let field_names = index
             .field_ids()
             .iter()
@@ -936,12 +975,14 @@ impl PyIndexDescription {
         let segments = index
             .metadata()
             .iter()
-            .map(PyIndexSegmentDescription::from_metadata)
-            .collect();
+            .map(|segment| PyIndexSegmentDescription::from_metadata(py, segment))
+            .collect::<PyResult<Vec<_>>>()?;
 
         let details = index.details().unwrap_or_else(|_| "{}".to_string());
+        let column_group_id = uniform_owner(index.metadata());
+        let content_digest = uniform_content_digest(index.metadata());
 
-        Self {
+        Ok(Self {
             name: index.name().to_string(),
             fields: index.field_ids().to_vec(),
             field_names,
@@ -951,8 +992,33 @@ impl PyIndexDescription {
             num_rows_indexed: index.rows_indexed(),
             details: PyJson(details),
             total_size_bytes: index.total_size_bytes(),
-        }
+            column_group_id,
+            content_digest,
+        })
     }
+}
+
+/// The owning group id when every segment has the same explicit owner.
+///
+/// Root/global segments all have `None`, which is also what a mixed-owner
+/// logical index reports: ownership at the logical level is only exposed when
+/// it is unambiguous.
+fn uniform_owner(segments: &[IndexMetadata]) -> Option<u32> {
+    let mut owners = segments.iter().map(|segment| segment.column_group_id);
+    match owners.next() {
+        Some(Some(group_id)) if owners.all(|owner| owner == Some(group_id)) => Some(group_id),
+        _ => None,
+    }
+}
+
+/// The content digest shared by every segment, when they all record the same
+/// digest. Multi-segment logical indices may otherwise have per-segment digests.
+fn uniform_content_digest(segments: &[IndexMetadata]) -> Option<Vec<u8>> {
+    let first = segments.first()?.content_digest.as_ref()?;
+    segments
+        .iter()
+        .all(|segment| segment.content_digest.as_ref() == Some(first))
+        .then(|| first.clone())
 }
 
 #[pymethods]

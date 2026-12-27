@@ -3160,6 +3160,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
             path: INDEX_AUXILIARY_FILE_NAME.to_string(),
             size_bytes: result.summary().size_bytes,
             file_metadata_size_bytes: Some(result.metadata_size_bytes()),
+            digest: None,
         })
     } else {
         Err(Error::index(

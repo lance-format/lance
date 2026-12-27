@@ -171,7 +171,7 @@ impl<'a> TransactionRebase<'a> {
                     }
                     Ok(())
                 }
-                Operation::Merge { .. } => {
+                Operation::Merge { .. } | Operation::MergeDelta { .. } => {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 }
                 Operation::CreateIndex {

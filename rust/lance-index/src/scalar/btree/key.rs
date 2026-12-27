@@ -103,6 +103,8 @@ pub struct EncodedRange {
 ///     created_at: None,
 ///     base_id: None,
 ///     files: None,
+///     column_group_id: None,
+///     content_digest: None,
 ///     clustering_id: None,
 ///     metadata: HashMap::new(),
 ///     local_fragment_aliases: Default::default(),
@@ -485,6 +487,8 @@ mod tests {
             metadata: HashMap::new(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

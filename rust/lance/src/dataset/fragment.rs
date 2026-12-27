@@ -37,6 +37,7 @@ use roaring::RoaringBitmap;
 
 use self::write::FragmentCreateBuilder;
 
+use super::group_actions::AddColumnsGrouping;
 use super::hash_joiner::HashJoiner;
 use super::scanner::{DecodedColumnWidths, Scanner};
 use super::updater::Updater;
@@ -1118,6 +1119,10 @@ impl FileFragment {
                 read_columns,
                 std::slice::from_ref(self),
                 batch_size,
+                &[],
+                // Fragment-level staging commits through the caller's own
+                // legacy `Merge`; it does not build group actions.
+                AddColumnsGrouping::Legacy,
             )
             .await?;
         let fragment_count = fragments.len();

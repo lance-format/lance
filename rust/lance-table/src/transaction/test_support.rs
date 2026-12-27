@@ -53,6 +53,8 @@ pub fn sample_index_metadata(name: &str) -> IndexMetadata {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 

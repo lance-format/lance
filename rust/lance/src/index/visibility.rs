@@ -458,6 +458,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let plan = IndexVisibility::from_segments(dataset, &[segment], &fragments).unwrap();
         assert_eq!(plan.has_stale_unknown_coverage(), is_unknown);

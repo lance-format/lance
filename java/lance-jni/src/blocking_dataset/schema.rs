@@ -180,13 +180,30 @@ fn inner_add_columns_by_sql_expressions(
     sql_expressions: JObject, // SqlExpressions
     batch_size: JObject,      // Optional<Long>
 ) -> Result<()> {
+    let rust_transform = sql_expressions_from_java(env, sql_expressions)?;
+    let batch_size = batch_size_from_java(env, &batch_size)?;
+
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+
+    block_on(
+        dataset_guard
+            .inner
+            .add_columns(rust_transform, None, batch_size),
+    )?;
+    Ok(())
+}
+
+fn sql_expressions_from_java(
+    env: &mut JNIEnv,
+    sql_expressions: JObject, // SqlExpressions
+) -> Result<NewColumnTransform> {
     let sql_expressions_obj = env
         .get_field(sql_expressions, "sqlExpressions", "Ljava/util/List;")?
         .l()?;
 
     let sql_expressions_obj_list = env.get_list(&sql_expressions_obj)?;
     let mut expressions: Vec<(String, String)> = Vec::new();
-
     let mut iterator = sql_expressions_obj_list.iter(env)?;
 
     while let Some(item) = iterator.next(env)? {
@@ -200,25 +217,55 @@ fn inner_add_columns_by_sql_expressions(
         let value_str: String = env.get_string(&JString::from(value))?.into();
         expressions.push((key_str, value_str));
     }
+    Ok(NewColumnTransform::SqlExpressions(expressions))
+}
 
-    let rust_transform = NewColumnTransform::SqlExpressions(expressions);
+fn batch_size_from_java(env: &mut JNIEnv, batch_size: &JObject) -> Result<Option<u32>> {
+    match env.get_long_opt(batch_size)? {
+        Some(value) => Ok(Some(value.try_into().map_err(|_| {
+            Error::input_error("Batch size conversion error".to_string())
+        })?)),
+        None => Ok(None),
+    }
+}
 
-    let batch_size = match env.get_long_opt(&batch_size)? {
-        Some(value) => Some(
-            value
-                .try_into()
-                .map_err(|_| Error::input_error("Batch size conversion error".to_string()))?,
-        ),
-        None => None,
-    };
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsBySqlExpressionsWithGroups(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    sql_expressions: JObject, // SqlExpressions
+    group_specs: JObject,     // List<ColumnGroupSpec>
+    batch_size: JObject,      // Optional<Long>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_add_columns_by_sql_expressions_with_groups(
+            &mut env,
+            java_dataset,
+            sql_expressions,
+            group_specs,
+            batch_size
+        )
+    )
+}
+
+fn inner_add_columns_by_sql_expressions_with_groups(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    sql_expressions: JObject,
+    group_specs: JObject,
+    batch_size: JObject,
+) -> Result<()> {
+    let transform = sql_expressions_from_java(env, sql_expressions)?;
+    let groups = super::column_groups::column_group_specs_from_java(env, &group_specs)?;
+    let batch_size = batch_size_from_java(env, &batch_size)?;
 
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
-
     block_on(
         dataset_guard
             .inner
-            .add_columns(rust_transform, None, batch_size),
+            .add_columns_with_group_specs(transform, None, batch_size, groups),
     )?;
     Ok(())
 }
@@ -256,14 +303,7 @@ fn inner_add_columns_by_reader(
     let reader = prepare_new_columns_reader(env, reader, &target_decimal_schema, None)?;
     let transform = NewColumnTransform::Reader(reader);
 
-    let batch_size = match env.get_long_opt(&batch_size)? {
-        Some(value) => Some(
-            value
-                .try_into()
-                .map_err(|_| Error::input_error("Batch size conversion error".to_string()))?,
-        ),
-        None => None,
-    };
+    let batch_size = batch_size_from_java(env, &batch_size)?;
 
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
@@ -290,6 +330,26 @@ pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByBatchUdf(
             bridge,
             output_schema_addr,
             read_columns,
+            batch_size
+        )
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeAddColumnsByReaderWithGroups(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    arrow_array_stream_addr: jlong,
+    group_specs: JObject, // List<ColumnGroupSpec>
+    batch_size: JObject,  // Optional<Long>
+) {
+    ok_or_throw_without_return!(
+        env,
+        inner_add_columns_by_reader_with_groups(
+            &mut env,
+            java_dataset,
+            arrow_array_stream_addr,
+            group_specs,
             batch_size
         )
     )
@@ -400,6 +460,34 @@ fn inner_add_columns_by_batch_udf(
     let mut dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(&java_dataset, NATIVE_DATASET) }?;
     dataset_guard.inner = working_dataset;
+    Ok(())
+}
+
+fn inner_add_columns_by_reader_with_groups(
+    env: &mut JNIEnv,
+    java_dataset: JObject,
+    arrow_array_stream_addr: jlong,
+    group_specs: JObject,
+    batch_size: JObject,
+) -> Result<()> {
+    let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
+    let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    // This binding has no narrowed-decimal target schema; still run the
+    // reader through the shared preparation so Java narrow decimals are
+    // rejected consistently with the other add-columns paths.
+    let no_target_decimal_schema = JObject::null();
+    let reader = prepare_new_columns_reader(env, reader, &no_target_decimal_schema, None)?;
+    let transform = NewColumnTransform::Reader(reader);
+    let groups = super::column_groups::column_group_specs_from_java(env, &group_specs)?;
+    let batch_size = batch_size_from_java(env, &batch_size)?;
+
+    let mut dataset_guard =
+        unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
+    block_on(
+        dataset_guard
+            .inner
+            .add_columns_with_group_specs(transform, None, batch_size, groups),
+    )?;
     Ok(())
 }
 

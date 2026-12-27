@@ -14,6 +14,11 @@
 package org.lance;
 
 import org.lance.fragment.DataFile;
+import org.lance.index.Index;
+import org.lance.index.IndexOptions;
+import org.lance.index.IndexParams;
+import org.lance.index.IndexType;
+import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.namespace.DirectoryNamespace;
 import org.lance.operation.Append;
 
@@ -481,6 +486,37 @@ public class MultiBaseTest {
         assertEquals(4, committed.countRows());
         assertEquals(2, committed.countRows("id >= 2"));
       }
+    }
+  }
+
+  @ParameterizedTest(name = "base ID {0}")
+  @ValueSource(longs = {1L << 31, 0xFFFFFFFFL})
+  public void testUnsignedBaseIdIndexRoundTrip(long baseId) throws Exception {
+    int baseIdBits = (int) baseId;
+    String archivePath = Files.createDirectory(Path.of(primary).resolve("archive")).toString();
+    try (Dataset dataset =
+        Dataset.write()
+            .allocator(allocator)
+            .reader(makeReader(0, 10))
+            .uri(primary)
+            .initialBases(
+                List.of(new BasePath(baseIdBits, Optional.of("archive"), archivePath, false)))
+            .targetBases(List.of("archive"))
+            .execute()) {
+      ScalarIndexParams btree = ScalarIndexParams.create("btree");
+      IndexParams indexParams = IndexParams.builder().setScalarIndexParams(btree).build();
+      Index index =
+          dataset.createIndex(
+              IndexOptions.builder(Collections.singletonList("id"), IndexType.BTREE, indexParams)
+                  .withIndexName("id_idx")
+                  .withBaseId(baseIdBits)
+                  .build());
+      assertEquals(Optional.of(baseIdBits), index.baseId());
+      assertEquals(
+          baseId,
+          Integer.toUnsignedLong(index.baseId().orElseThrow(AssertionError::new)),
+          "createIndex() must return high-bit base ID bits unchanged");
+      assertTrue(dataset.listIndexes().contains("id_idx"));
     }
   }
 

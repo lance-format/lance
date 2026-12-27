@@ -47,6 +47,8 @@ public class Index {
   private final Map<String, String> metadata;
   private final Map<Long, Long> localFragmentAliases;
   private final int minorVersion;
+  private final Integer columnGroupId;
+  private final byte[] contentDigest;
 
   private Index(
       UUID uuid,
@@ -65,8 +67,12 @@ public class Index {
       Long clusteringId,
       Map<String, String> metadata,
       Map<Long, Long> localFragmentAliases,
-      int minorVersion) {
+      int minorVersion,
+      Integer columnGroupId,
+      byte[] contentDigest) {
     this.minorVersion = minorVersion;
+    this.columnGroupId = columnGroupId;
+    this.contentDigest = contentDigest == null ? null : contentDigest.clone();
     this.clusteringId = clusteringId;
     this.metadata =
         metadata == null
@@ -174,8 +180,34 @@ public class Index {
     return Optional.ofNullable(indexDetails);
   }
 
+  /**
+   * Registered base holding this index segment as unsigned int bits, or empty when the segment
+   * lives on primary storage.
+   */
   public Optional<Integer> baseId() {
     return Optional.ofNullable(baseId);
+  }
+
+  /**
+   * Owning column group of this segment as unsigned int bits, or empty for a root/global segment.
+   *
+   * <p>Ownership is explicit and independent of {@link #baseId()}: a group-owned segment may live
+   * on its group's data base (co-located) or on another registered {@code is_dataset_root=false}
+   * base (an explicit fast base).
+   */
+  public Optional<Integer> columnGroupId() {
+    return Optional.ofNullable(columnGroupId);
+  }
+
+  /**
+   * Content digest of this segment's file entries (BLAKE3-256, 32 bytes), when recorded.
+   *
+   * <p>Empty marks a legacy or imported segment that carries no content identity. Column-group
+   * layout writers record a digest for every segment they write or rebuild; a same-UUID relocation
+   * requires an identical digest.
+   */
+  public Optional<byte[]> contentDigest() {
+    return Optional.ofNullable(contentDigest).map(byte[]::clone);
   }
 
   /**
@@ -282,7 +314,9 @@ public class Index {
         && Objects.equals(clusteringId, index.clusteringId)
         && Objects.equals(metadata, index.metadata)
         && Objects.equals(localFragmentAliases, index.localFragmentAliases)
-        && minorVersion == index.minorVersion;
+        && minorVersion == index.minorVersion
+        && Objects.equals(columnGroupId, index.columnGroupId)
+        && Arrays.equals(contentDigest, index.contentDigest);
   }
 
   @Override
@@ -306,6 +340,7 @@ public class Index {
             localFragmentAliases,
             minorVersion);
     result = 31 * result + Arrays.hashCode(indexDetails);
+    result = 31 * result + Arrays.hashCode(contentDigest);
     return result;
   }
 
@@ -327,6 +362,8 @@ public class Index {
         .add("metadata", metadata)
         .add("localFragmentAliases", localFragmentAliases)
         .add("minorVersion", minorVersion)
+        .add("columnGroupId", columnGroupId)
+        .add("contentDigest", contentDigest == null ? null : contentDigest.length + " bytes")
         .toString();
   }
 
@@ -358,6 +395,8 @@ public class Index {
     private Map<String, String> metadata = Collections.emptyMap();
     private Map<Long, Long> localFragmentAliases = Collections.emptyMap();
     private int minorVersion;
+    private Integer columnGroupId;
+    private byte[] contentDigest;
 
     private Builder() {}
 
@@ -453,6 +492,18 @@ public class Index {
       return this;
     }
 
+    /** Owning column group id as unsigned int bits, or null for a root/global segment. */
+    public Builder columnGroupId(Integer columnGroupId) {
+      this.columnGroupId = columnGroupId;
+      return this;
+    }
+
+    /** Content digest of the segment's file entries (BLAKE3-256, 32 bytes), or null when absent. */
+    public Builder contentDigest(byte[] contentDigest) {
+      this.contentDigest = contentDigest;
+      return this;
+    }
+
     public Index build() {
       return new Index(
           uuid,
@@ -471,7 +522,9 @@ public class Index {
           clusteringId,
           metadata,
           localFragmentAliases,
-          minorVersion);
+          minorVersion,
+          columnGroupId,
+          contentDigest);
     }
   }
 }

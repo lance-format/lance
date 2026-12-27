@@ -302,7 +302,14 @@ pub(super) async fn migrate_indices(
 
         // Migrate file sizes for indices that don't have them.
         // Use indice_files_dir to handle shallow-cloned indices with base_id.
-        if index.files.is_none() && !is_system_index(index) {
+        //
+        // The column-group layout requires every new segment to persist
+        // per-file BLAKE3-256 digests; listing a directory cannot produce
+        // them. A digest-less segment there is legacy/imported data that stays
+        // read-only, so migration must not materialize a `files` list that
+        // would look like a new write without content identity.
+        if index.files.is_none() && !is_system_index(index) && !dataset.manifest.has_column_groups()
+        {
             let result = async {
                 let index_dir = dataset
                     .view()

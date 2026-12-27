@@ -930,7 +930,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         }
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.table_state.storage.as_ref().clone(),
+            store: dataset.new_index_store().as_ref().clone(),
             column,
             index_dir,
             distance_type,
@@ -997,7 +997,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
 
         let format_version = dataset_format_version(&dataset);
         Ok(Self {
-            store: dataset.table_state.storage.as_ref().clone(),
+            store: dataset.new_index_store().as_ref().clone(),
             column,
             index_dir,
             distance_type: ivf_index.metric_type(),
@@ -2518,11 +2518,13 @@ async fn merge_partitions(
             path: INDEX_AUXILIARY_FILE_NAME.to_string(),
             size_bytes: storage_result.summary().size_bytes,
             file_metadata_size_bytes: Some(storage_result.metadata_size_bytes()),
+            digest: None,
         },
         IndexFile {
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: index_result.summary().size_bytes,
             file_metadata_size_bytes: Some(index_result.metadata_size_bytes()),
+            digest: None,
         },
     ])
 }

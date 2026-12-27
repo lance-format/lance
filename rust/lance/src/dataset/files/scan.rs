@@ -31,9 +31,14 @@ use futures::stream::{BoxStream, FuturesUnordered};
 use futures::{Future, StreamExt};
 use lance_core::Result;
 use lance_io::storage::Path;
+use lance_table::format::ensure_unique_index_uuids;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::ManifestLocation;
-use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::io::manifest::{
+    ManifestWithGroups, merge_group_index_listing, read_manifest_indexes,
+    read_manifest_with_groups_on_bases,
+};
+use lance_table_runtime::TableStorage;
 
 use super::remove_prefix;
 use crate::Dataset;
@@ -117,6 +122,9 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
     let base = dataset.table_state.base.clone();
     let storage = dataset.table_state.storage.clone();
     let commit_handler = dataset.table_state.commit_handler.clone();
+    // Group manifests can live on registered bases. Resolve them through the
+    // same authorized storage binding as data files rather than a bare URI.
+    let table_storage = dataset.table_state.to_storage();
 
     let (tx_manifest, rx_manifest) = tokio::sync::mpsc::channel::<Result<ScannedManifest>>(2);
     let (tx_locations, rx_locations) =
@@ -138,6 +146,7 @@ pub fn scan_manifests(dataset: &Dataset, min_version: Option<u64>) -> ManifestSc
     spawn_reader(
         storage,
         base,
+        table_storage,
         rx_locations,
         tx_manifest,
         &inflight_mem,
@@ -199,6 +208,7 @@ fn spawn_lister(
 fn spawn_reader(
     storage: Arc<lance_io::storage::Storage>,
     base: Path,
+    table_storage: TableStorage,
     mut rx_locations: tokio::sync::mpsc::Receiver<ManifestLocation>,
     tx_manifest: tokio::sync::mpsc::Sender<Result<ScannedManifest>>,
     inflight_mem: &Arc<AtomicUsize>,
@@ -248,19 +258,43 @@ fn spawn_reader(
 
                             let storage = storage.clone();
                             let base = base.clone();
+                            let table_storage = table_storage.clone();
                             in_flight.push(Box::pin(async move {
-                                let manifest = read_manifest(
+                                // Group objects may live on registered bases,
+                                // so reassemble through the authorized storage
+                                // bindings rather than reading the root alone.
+                                let ManifestWithGroups {
+                                    manifest,
+                                    group_indices,
+                                    ..
+                                } = read_manifest_with_groups_on_bases(
                                     &storage,
                                     &location.path,
+                                    &base,
                                     location.size,
+                                    &table_storage,
                                 )
                                 .await?;
-                                let indexes = read_manifest_indexes(
-                                    &storage,
-                                    &location,
-                                    &manifest,
-                                )
-                                .await?;
+                                let mut indexes =
+                                    read_manifest_indexes(&storage, &location, &manifest).await?;
+                                // Group-owned indices live in the group objects,
+                                // not the root index section. The column-group
+                                // layout keeps one segment namespace across
+                                // both listings: validate the root UUIDs, fold
+                                // a same-identity mirror into one entry and
+                                // fail closed on any other repeated UUID. The
+                                // legacy layout keeps the upstream append.
+                                if manifest.has_column_groups() {
+                                    let root_len = indexes.len();
+                                    ensure_unique_index_uuids(&indexes, "the root index section")?;
+                                    merge_group_index_listing(
+                                        &mut indexes,
+                                        root_len,
+                                        &group_indices,
+                                    )?;
+                                } else {
+                                    indexes.extend(group_indices);
+                                }
                                 Ok(ScannedManifest {
                                     manifest: Arc::new(manifest),
                                     manifest_path: remove_prefix(&location.path, &base)

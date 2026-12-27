@@ -132,6 +132,15 @@ impl StagedCommitBuilder {
     /// writes, and for a commit whose outcome is unknown.
     pub async fn execute(self) -> Result<Dataset> {
         let StagedTransaction { base, id, state } = self.transaction;
+        // Defensive: `StagedChanges::new` already refuses a B-layout base, but
+        // an alternative construction path must not publish staged writes into
+        // a table whose group state it cannot maintain.
+        if base.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "staged transactions are not supported on tables with column-group state \
+                 (B layout); commit a V2 transaction with the column-group actions instead",
+            ));
+        }
         let requires_original_version = state.changes.requires_original_version();
         let Some(transaction) =
             state
@@ -220,6 +229,14 @@ impl Dataset {
                 "Staged transactions require a mainline dataset version, got detached version {}",
                 self.manifest.version
             )));
+        }
+        // B-10: refuse before loading indices or writing anything, so a rejected
+        // request leaves no staged state, files or group objects behind.
+        if self.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "staged transactions are not supported on tables with column-group state \
+                 (B layout); commit a V2 transaction with the column-group actions instead",
+            ));
         }
         let indices = load_all_indices(self).await?;
         let changes = StagedChanges::new(

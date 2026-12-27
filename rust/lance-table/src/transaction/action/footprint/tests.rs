@@ -366,6 +366,7 @@ fn add_child_under_s() -> Operation {
 fn index_over(fragments: &[u64]) -> Operation {
     set(vec![Action::AddIndexSegment(
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            column_group: None,
             uuid: Uuid::new_v4(),
             name: "idx".into(),
             fields: vec![FieldRef::Committed(A)],
@@ -2139,6 +2140,7 @@ fn segment_parts(
     fragments: &[u64],
 ) -> AddIndexSegmentParts {
     AddIndexSegmentParts {
+        column_group: None,
         uuid: Uuid::new_v4(),
         name: name.into(),
         fields: fields.iter().copied().map(FieldRef::Committed).collect(),
@@ -2211,6 +2213,7 @@ fn append_indexed() -> Vec<Action> {
     let mut actions = append_actions();
     actions.push(Action::AddIndexSegment(
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            column_group: None,
             covered_fragments: Some(vec![Ref::Local(0)]),
             ..segment_parts("idx", &[A], &[], &[])
         })
@@ -2222,6 +2225,7 @@ fn append_indexed() -> Vec<Action> {
 fn memwal_segment() -> Action {
     Action::AddIndexSegment(
         AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            column_group: None,
             covered_fragments: None,
             data_change: true,
             ..segment_parts(MEM_WAL_INDEX_NAME, &[A], &[], &[])
@@ -2965,3 +2969,1543 @@ fn test_merge_aba_deletion_cycle_conflicts() {
 }
 
 mod completeness;
+
+#[test]
+fn merge_delta_counts_as_schema_change_for_legacy_schema_fence() {
+    let read = table();
+    let merge_delta = Operation::MergeDelta {
+        fragments: vec![],
+        schema: read.schema.clone(),
+        preserves_nullability: true,
+    };
+    let committed = Transaction::new(read.version, merge_delta, None);
+    let footprint = Footprint::of(&committed, &read);
+    assert!(
+        footprint.changes_schema(),
+        "a merge delta explicitly writes schema fields"
+    );
+
+    // The endpoints carry the same schema (a later commit undid the change),
+    // so the legacy schema fence must rely on the committed footprint itself.
+    let mut latest = read.clone();
+    latest.version += 2;
+    let mut pending = Footprint::from(&CompositeOperation::new(vec![]));
+    pending.forbid(Forbid::LegacySchemaChanges);
+    let window = Window::new(&read, &latest, vec![footprint]);
+    let Verdict::Conflict(conflict) = pending.check(&window) else {
+        panic!("a committed MergeDelta must trip the legacy schema fence");
+    };
+    assert_eq!(
+        conflict.cause,
+        ConflictCause::Collision(Collision::SchemaChanged)
+    );
+}
+
+/// Column-group footprints: every summary is computed from the root manifest
+/// alone, and a window compares the two endpoints' root manifests. The fixture
+/// is a B-layout table: group 0 (anonymous) owns field `a`, group 1 (named
+/// `price`/`v1`) owns field `b`, and `c` and `d` are ungrouped root fields.
+mod column_groups {
+    use super::*;
+    use crate::feature_flags::FLAG_COLUMN_GROUP_LAYOUT;
+    use crate::format::{ColumnGroupDefinition, ColumnManifestRef, IndexMetadata};
+    use crate::transaction::action::{AddColumnGroup, DropColumnGroup, UpdateColumnGroup};
+    use crate::transaction::test_support::sample_index_metadata;
+    use std::collections::BTreeSet;
+
+    const FIELD_A: i32 = 0;
+    const FIELD_B: i32 = 1;
+    const ROOT_C: i32 = 2;
+    const ROOT_D: i32 = 3;
+
+    fn b_table() -> Manifest {
+        let schema = ArrowSchema::new(vec![
+            ArrowField::new("a", DataType::Int32, true),
+            ArrowField::new("b", DataType::Int32, true),
+            ArrowField::new("c", DataType::Int32, true),
+            ArrowField::new("d", DataType::Int32, true),
+        ]);
+        let fragments = (0..2)
+            .map(|id| {
+                let mut fragment = Fragment::new(id);
+                fragment.physical_rows = Some(3);
+                fragment.files = vec![
+                    field_file(&format!("c-{id}"), ROOT_C),
+                    field_file(&format!("d-{id}"), ROOT_D),
+                ];
+                fragment
+            })
+            .collect();
+        let mut manifest = Manifest::new(
+            Schema::try_from(&schema).unwrap(),
+            Arc::new(fragments),
+            DataStorageFormat::new(ConcreteFileVersion::V2_0),
+            HashMap::new(),
+        );
+        manifest.version = 2;
+        manifest.base_paths.insert(
+            1,
+            BasePath::new(1, "s3://bucket/other".into(), Some("other".into()), false),
+        );
+        manifest.column_groups = vec![
+            ColumnGroupDefinition::anonymous(0, vec![FIELD_A]),
+            ColumnGroupDefinition::named(1, "price", "v1", vec![FIELD_B]),
+        ];
+        manifest.column_manifests = vec![
+            ColumnManifestRef {
+                group_id: 0,
+                manifest_path: "_column_manifests/00/aaaa.manifest".into(),
+                manifest_size: Some(100),
+                has_indices: Some(false),
+            },
+            ColumnManifestRef {
+                group_id: 1,
+                manifest_path: "_column_manifests/11/bbbb.manifest".into(),
+                manifest_size: Some(200),
+                has_indices: Some(false),
+            },
+        ];
+        manifest.max_column_group_id = Some(1);
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest
+    }
+
+    fn add_group(name: &str, version: &str, fields: &[i32]) -> Operation {
+        set(vec![Action::AddColumnGroup(
+            AddColumnGroup::try_new(
+                0,
+                name.into(),
+                version.into(),
+                fields.iter().copied().map(FieldRef::Committed).collect(),
+                None,
+            )
+            .unwrap(),
+        )])
+    }
+
+    fn update_group(
+        group: u32,
+        name: Option<&str>,
+        version: Option<&str>,
+        add: &[i32],
+        remove: &[i32],
+        base: Option<Ref>,
+        clear_base: bool,
+    ) -> Operation {
+        set(vec![Action::UpdateColumnGroup(
+            UpdateColumnGroup::try_new(
+                Ref::Committed(group as u64),
+                name.map(Into::into),
+                version.map(Into::into),
+                add.iter().copied().map(FieldRef::Committed).collect(),
+                remove.iter().copied().map(FieldRef::Committed).collect(),
+                base,
+                clear_base,
+            )
+            .unwrap(),
+        )])
+    }
+
+    fn rename(group: u32, name: &str, version: &str) -> Operation {
+        update_group(group, Some(name), Some(version), &[], &[], None, false)
+    }
+
+    fn drop_group(group: u32) -> Operation {
+        set(vec![Action::DropColumnGroup(DropColumnGroup::new(
+            Ref::Committed(group as u64),
+        ))])
+    }
+
+    /// A legacy append of a new fragment carrying one root column.
+    fn root_append(field: i32) -> Operation {
+        let mut fragment = Fragment::new(0);
+        fragment.physical_rows = Some(3);
+        fragment.files = vec![field_file(&format!("root-append-{field}"), field)];
+        Operation::Append {
+            fragments: vec![fragment],
+        }
+    }
+
+    /// A V2 root/global `AddIndexSegment` over `field` under `name`.
+    fn index_over_named(name: &str, field: i32, fragments: &[u64]) -> Operation {
+        set(vec![Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                column_group: None,
+                uuid: Uuid::new_v4(),
+                name: name.into(),
+                fields: vec![FieldRef::Committed(field)],
+                covering_fields: vec![],
+                index_details: None,
+                index_version: 1,
+                covered_fragments: Some(fragments.iter().copied().map(Ref::Committed).collect()),
+                files: vec![],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap(),
+        )])
+    }
+
+    fn index_metadata(
+        name: &str,
+        fields: &[i32],
+        column_group_id: Option<u32>,
+        base_id: Option<u32>,
+    ) -> IndexMetadata {
+        IndexMetadata {
+            fields: fields.to_vec(),
+            fragment_bitmap: Some([0].into_iter().collect()),
+            column_group_id,
+            base_id,
+            ..sample_index_metadata(name)
+        }
+    }
+
+    fn create_index(indices: Vec<IndexMetadata>) -> Operation {
+        Operation::CreateIndex {
+            new_indices: indices,
+            removed_indices: vec![],
+        }
+    }
+
+    const GROUP0_INDEX: Uuid = Uuid::from_u128(0x1000);
+    const GROUP1_INDEX: Uuid = Uuid::from_u128(0x1001);
+    const ROOT_INDEX: Uuid = Uuid::from_u128(0x1002);
+
+    /// A read-version index entry with an explicit owner and base.
+    fn owned_index(
+        uuid: Uuid,
+        name: &str,
+        fields: &[i32],
+        column_group_id: Option<u32>,
+        base_id: Option<u32>,
+    ) -> IndexMetadata {
+        IndexMetadata {
+            uuid,
+            fields: fields.to_vec(),
+            column_group_id,
+            base_id,
+            ..sample_index_metadata(name)
+        }
+    }
+
+    /// The read-version ownership snapshot used by the owner-dependent tests:
+    /// one group-0 index, one group-1 index and one root/global index.
+    fn owners(read: &Manifest) -> IndexOwners {
+        IndexOwners::from_read(
+            read,
+            &[
+                owned_index(GROUP0_INDEX, "price_idx", &[FIELD_A], Some(0), None),
+                owned_index(GROUP1_INDEX, "other_idx", &[FIELD_B], Some(1), None),
+                owned_index(ROOT_INDEX, "root_idx", &[ROOT_C], None, None),
+            ],
+        )
+    }
+
+    /// A V2 group-owned `AddIndexSegment` on `group` over `field`.
+    fn group_index_over(group: u32, name: &str, field: i32, fragments: &[u64]) -> Operation {
+        set(vec![Action::AddIndexSegment(
+            AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                column_group: Some(Ref::Committed(group as u64)),
+                uuid: Uuid::new_v4(),
+                name: name.into(),
+                fields: vec![FieldRef::Committed(field)],
+                covering_fields: vec![],
+                index_details: None,
+                index_version: 1,
+                covered_fragments: Some(fragments.iter().copied().map(Ref::Committed).collect()),
+                files: vec![],
+                base: None,
+                created_at: None,
+                dataset_version: None,
+                clustering_id: None,
+                metadata: Default::default(),
+                data_change: false,
+                minor_version: 0,
+            })
+            .unwrap(),
+        )])
+    }
+
+    fn remove_segment_op(uuid: Uuid, name: &str) -> Operation {
+        set(vec![Action::RemoveIndexSegment(
+            RemoveIndexSegment::try_new(uuid, name).unwrap(),
+        )])
+    }
+
+    fn adjust_coverage_op(uuid: Uuid, name: &str, field: i32, add: &[u64]) -> Operation {
+        set(vec![Action::AdjustIndexCoverage(
+            AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                uuid,
+                name: name.into(),
+                add_fragments: add.iter().copied().map(Ref::Committed).collect(),
+                remove_fragments: vec![0],
+                fields: vec![FieldRef::Committed(field)],
+                covering_fields: vec![],
+            })
+            .unwrap(),
+        )])
+    }
+
+    fn drop_index_op(name: &str) -> Operation {
+        set(vec![Action::DropIndex(DropIndex::try_new(name).unwrap())])
+    }
+
+    /// A committed group object rewrite: its content-addressed pointer and
+    /// index hint change, as publish writes them.
+    fn with_rewritten_group_object(read: &Manifest, group: usize) -> Manifest {
+        let mut latest = read.clone();
+        latest.column_manifests[group].manifest_path =
+            format!("_column_manifests/{group:02}/rewritten.manifest");
+        latest.column_manifests[group].has_indices = Some(true);
+        latest
+    }
+
+    /// `pending` landing over `committed` (which landed as `latest`), both
+    /// built with the read-version ownership snapshot.
+    fn verdict_after_with_owners(
+        read: &Manifest,
+        latest: &Manifest,
+        committed: &Operation,
+        pending: &Operation,
+        owners: &IndexOwners,
+    ) -> Outcome {
+        let committed = Footprint::of_with_owners(
+            &Transaction::new(read.version, committed.clone(), None),
+            read,
+            owners,
+        );
+        let pending = Footprint::of_with_owners(
+            &Transaction::new(read.version, pending.clone(), None),
+            read,
+            owners,
+        );
+        match pending.check(&Window::new(read, latest, vec![committed])) {
+            Verdict::Compatible(_) => Lands,
+            Verdict::Conflict(_) => Conflicts,
+        }
+    }
+
+    fn after_with_owners(
+        read: &Manifest,
+        committed: &Operation,
+        pending: &Operation,
+        owners: &IndexOwners,
+    ) -> Outcome {
+        let latest = latest_after(read, committed);
+        verdict_after_with_owners(read, &latest, committed, pending, owners)
+    }
+
+    fn alone_with_owners(read: &Manifest, pending: &Operation, owners: &IndexOwners) -> Outcome {
+        let pending = Footprint::of_with_owners(
+            &Transaction::new(read.version, pending.clone(), None),
+            read,
+            owners,
+        );
+        match pending.check(&Window::new(read, read, vec![])) {
+            Verdict::Compatible(_) => Lands,
+            Verdict::Conflict(_) => Conflicts,
+        }
+    }
+
+    /// Apply `operation` for real onto `read` to get the manifest a commit
+    /// would land.
+    fn latest_after(read: &Manifest, operation: &Operation) -> Manifest {
+        Transaction::new(read.version, operation.clone(), None)
+            .build_manifest(Some(read), vec![], "tx.txn", &default_build_config())
+            .unwrap_or_else(|error| panic!("{operation:?} does not apply: {error}"))
+            .0
+    }
+
+    /// Outcome of `pending` landing over `committed`, with the window spanning
+    /// `read` to `latest`.
+    fn verdict_after(
+        read: &Manifest,
+        latest: &Manifest,
+        committed: &Operation,
+        pending: &Operation,
+    ) -> Outcome {
+        let committed = Footprint::of(
+            &Transaction::new(read.version, committed.clone(), None),
+            read,
+        );
+        let pending = Footprint::of(&Transaction::new(read.version, pending.clone(), None), read);
+        match pending.check(&Window::new(read, latest, vec![committed])) {
+            Verdict::Compatible(_) => Lands,
+            Verdict::Conflict(_) => Conflicts,
+        }
+    }
+
+    /// `pending` read at `read`; `committed` read at `read` and landed.
+    fn after(read: &Manifest, committed: &Operation, pending: &Operation) -> Outcome {
+        let latest = latest_after(read, committed);
+        verdict_after(read, &latest, committed, pending)
+    }
+
+    /// `pending` read at `read`, with nothing committed since.
+    fn alone(read: &Manifest, pending: &Operation) -> Outcome {
+        let pending = Footprint::of(&Transaction::new(read.version, pending.clone(), None), read);
+        match pending.check(&Window::new(read, read, vec![])) {
+            Verdict::Compatible(_) => Lands,
+            Verdict::Conflict(_) => Conflicts,
+        }
+    }
+
+    fn both_ways(read: &Manifest, first: &Operation, second: &Operation) -> (Outcome, Outcome) {
+        (after(read, first, second), after(read, second, first))
+    }
+
+    fn parts_of(read: &Manifest, operation: &Operation) -> BTreeSet<Part> {
+        Footprint::of(
+            &Transaction::new(read.version, operation.clone(), None),
+            read,
+        )
+        .parts
+        .into_keys()
+        .collect()
+    }
+
+    fn window_changed(read: &Manifest, latest: &Manifest, part: Part) -> bool {
+        let mut footprint = Footprint::default();
+        footprint.touch(part);
+        matches!(
+            footprint.check(&Window::new(read, latest, vec![])),
+            Verdict::Conflict(_)
+        )
+    }
+
+    #[test]
+    fn column_group_set_window_tracks_every_part_of_the_group_state() {
+        let read = b_table();
+        let set = |latest: &Manifest| window_changed(&read, latest, Part::ColumnGroupSet);
+        assert!(!set(&read));
+
+        let mut renamed = read.clone();
+        renamed.column_groups[0] = ColumnGroupDefinition::named(0, "renamed", "v1", vec![FIELD_A]);
+        assert!(set(&renamed), "definition rename");
+
+        let mut member = read.clone();
+        member.column_groups[0].field_ids = vec![FIELD_A, ROOT_C];
+        assert!(set(&member), "definition member change");
+
+        let mut base = read.clone();
+        base.column_groups[0].base_id = Some(1);
+        assert!(set(&base), "definition base change");
+
+        let mut ref_path = read.clone();
+        ref_path.column_manifests[0].manifest_path = "_column_manifests/00/cccc.manifest".into();
+        assert!(set(&ref_path), "group object pointer change");
+
+        let mut ref_size = read.clone();
+        ref_size.column_manifests[0].manifest_size = Some(101);
+        assert!(set(&ref_size), "group object size change");
+
+        let mut has_indices = read.clone();
+        has_indices.column_manifests[0].has_indices = Some(true);
+        assert!(set(&has_indices), "has_indices hint change");
+
+        let mut high_water = read.clone();
+        high_water.max_column_group_id = Some(2);
+        assert!(set(&high_water), "high-water change");
+
+        let mut directory = read.clone();
+        directory.schema_directory = vec![("a".to_string(), FIELD_A)];
+        assert!(set(&directory), "schema directory change");
+
+        // Root data, bases and the root index section are not group state.
+        let mut root_changed = read.clone();
+        root_changed.fragments = latest_after(&read, &root_append(ROOT_C)).fragments;
+        assert!(!set(&root_changed), "root append");
+
+        let mut added_base = read.clone();
+        added_base
+            .base_paths
+            .insert(2, BasePath::new(2, "s3://bucket/third".into(), None, false));
+        assert!(!set(&added_base), "base registration");
+    }
+
+    #[test]
+    fn column_group_definition_name_and_data_window_parts() {
+        let read = b_table();
+
+        let mut renamed = read.clone();
+        renamed.column_groups[1] = ColumnGroupDefinition::named(1, "price2", "v2", vec![FIELD_B]);
+        assert!(window_changed(
+            &read,
+            &renamed,
+            Part::ColumnGroupDefinition(1)
+        ));
+        assert!(!window_changed(
+            &read,
+            &renamed,
+            Part::ColumnGroupDefinition(0)
+        ));
+        assert!(window_changed(&read, &renamed, Part::ColumnGroupName));
+        // The data summary embeds the definition, so a rename changes it too;
+        // neither a root data change nor the field's own root summary is
+        // involved.
+        assert!(window_changed(&read, &renamed, Part::ColumnGroupData(1)));
+        assert!(!window_changed(
+            &read,
+            &renamed,
+            Part::ColumnGroupFieldData(FIELD_B)
+        ));
+
+        let mut ref_path = read.clone();
+        ref_path.column_manifests[0].manifest_path = "_column_manifests/00/dddd.manifest".into();
+        assert!(!window_changed(
+            &read,
+            &ref_path,
+            Part::ColumnGroupDefinition(0)
+        ));
+        assert!(!window_changed(&read, &ref_path, Part::ColumnGroupName));
+        assert!(window_changed(&read, &ref_path, Part::ColumnGroupData(0)));
+
+        let mut added_dir = read.clone();
+        added_dir
+            .column_groups
+            .push(ColumnGroupDefinition::anonymous(2, vec![ROOT_C]));
+        added_dir.column_manifests.push(ColumnManifestRef {
+            group_id: 2,
+            manifest_path: "_column_manifests/22/eeee.manifest".into(),
+            manifest_size: Some(300),
+            has_indices: Some(false),
+        });
+        added_dir.max_column_group_id = Some(2);
+        assert!(window_changed(
+            &read,
+            &added_dir,
+            Part::ColumnGroupDefinition(2)
+        ));
+        assert!(window_changed(&read, &added_dir, Part::ColumnGroupData(2)));
+        assert!(!window_changed(
+            &read,
+            &added_dir,
+            Part::ColumnGroupDefinition(0)
+        ));
+
+        // Root data of a member field changes the group's data summary and that
+        // field's own summary, but not another group's data or the key set.
+        let mut member_root = read.clone();
+        let mut fragments = read.fragments.as_ref().clone();
+        let mut extra = Fragment::new(2);
+        extra.physical_rows = Some(1);
+        extra.files = vec![field_file("a-root", FIELD_A)];
+        fragments.push(extra);
+        member_root.fragments = Arc::new(fragments);
+        assert!(window_changed(
+            &read,
+            &member_root,
+            Part::ColumnGroupData(0)
+        ));
+        assert!(window_changed(
+            &read,
+            &member_root,
+            Part::ColumnGroupFieldData(FIELD_A)
+        ));
+        assert!(!window_changed(
+            &read,
+            &member_root,
+            Part::ColumnGroupData(1)
+        ));
+        assert!(!window_changed(
+            &read,
+            &member_root,
+            Part::ColumnGroupFieldData(FIELD_B)
+        ));
+        assert!(!window_changed(&read, &member_root, Part::ColumnGroupName));
+
+        // Root data of an ungrouped field changes only its own field summary.
+        let mut root_root = read.clone();
+        let mut fragments = read.fragments.as_ref().clone();
+        let mut extra = Fragment::new(3);
+        extra.physical_rows = Some(1);
+        extra.files = vec![field_file("c-root", ROOT_C)];
+        fragments.push(extra);
+        root_root.fragments = Arc::new(fragments);
+        assert!(window_changed(
+            &read,
+            &root_root,
+            Part::ColumnGroupFieldData(ROOT_C)
+        ));
+        assert!(!window_changed(
+            &read,
+            &root_root,
+            Part::ColumnGroupFieldData(ROOT_D)
+        ));
+        assert!(!window_changed(&read, &root_root, Part::ColumnGroupData(0)));
+        assert!(!window_changed(&read, &root_root, Part::ColumnGroupData(1)));
+        assert!(!window_changed(&read, &root_root, Part::ColumnGroupSet));
+    }
+
+    #[test]
+    fn group_action_footprints_name_exactly_the_parts_they_depend_on() {
+        let read = b_table();
+
+        let anonymous_add = parts_of(&read, &add_group("", "", &[ROOT_C]));
+        assert!(anonymous_add.contains(&Part::ColumnGroupSet));
+        assert!(anonymous_add.contains(&Part::ColumnGroupFieldData(ROOT_C)));
+        assert!(anonymous_add.contains(&Part::FieldExists(ROOT_C)));
+        assert!(!anonymous_add.contains(&Part::ColumnGroupName));
+        assert!(!anonymous_add.contains(&Part::ColumnGroupDefinition(0)));
+
+        let named_add = parts_of(&read, &add_group("new", "v1", &[ROOT_C]));
+        assert!(named_add.contains(&Part::ColumnGroupName));
+
+        let rename = parts_of(&read, &rename(1, "price2", "v2"));
+        assert_eq!(
+            rename,
+            BTreeSet::from([
+                Part::ColumnGroupSet,
+                Part::ColumnGroupName,
+                Part::ColumnGroupDefinition(1),
+            ])
+        );
+
+        let add_member = parts_of(
+            &read,
+            &update_group(0, None, None, &[ROOT_C], &[], None, false),
+        );
+        assert!(add_member.contains(&Part::ColumnGroupSet));
+        assert!(add_member.contains(&Part::ColumnGroupDefinition(0)));
+        assert!(add_member.contains(&Part::ColumnGroupData(0)));
+        assert!(add_member.contains(&Part::ColumnGroupFieldData(ROOT_C)));
+        assert!(add_member.contains(&Part::FieldExists(ROOT_C)));
+        assert!(!add_member.contains(&Part::ColumnGroupName));
+
+        let change_base = parts_of(
+            &read,
+            &update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false),
+        );
+        assert!(change_base.contains(&Part::ColumnGroupSet));
+        assert!(change_base.contains(&Part::ColumnGroupDefinition(0)));
+        assert!(change_base.contains(&Part::ColumnGroupData(0)));
+        assert!(!change_base.contains(&Part::ColumnGroupName));
+
+        let drop = parts_of(&read, &drop_group(0));
+        assert!(drop.contains(&Part::ColumnGroupSet));
+        assert!(drop.contains(&Part::ColumnGroupDefinition(0)));
+        assert!(drop.contains(&Part::ColumnGroupData(0)));
+        assert!(drop.contains(&Part::ColumnGroupName));
+
+        // A legacy data operation claims the whole group state; a root/global
+        // V2 index action claims no group part at all.
+        assert!(parts_of(&read, &root_append(ROOT_C)).contains(&Part::ColumnGroupSet));
+        assert!(
+            parts_of(
+                &read,
+                &create_index(vec![index_metadata("idx", &[ROOT_C], None, None)])
+            )
+            .contains(&Part::ColumnGroupSet)
+        );
+        // A pending V2 index action claims no group part at all.
+        assert!(!parts_of(&read, &index_over(&[0])).contains(&Part::ColumnGroupSet));
+        assert!(!parts_of(&read, &index_over(&[0])).contains(&Part::ColumnGroupDefinition(0)));
+    }
+
+    #[rstest]
+    #[case::adds_of_different_keys(
+        add_group("first", "v1", &[ROOT_C]),
+        add_group("second", "v1", &[ROOT_D])
+    )]
+    #[case::adds_of_the_same_key(
+        add_group("same", "v1", &[ROOT_C]),
+        add_group("same", "v1", &[ROOT_D])
+    )]
+    #[case::anonymous_adds(add_group("", "", &[ROOT_C]), add_group("", "", &[ROOT_D]))]
+    #[case::add_and_rename(add_group("new", "v1", &[ROOT_C]), rename(1, "price2", "v2"))]
+    #[case::update_and_rename(
+        update_group(0, None, None, &[ROOT_C], &[], None, false),
+        rename(1, "price2", "v2")
+    )]
+    #[case::updates_of_different_groups(
+        update_group(0, None, None, &[ROOT_C], &[], None, false),
+        update_group(1, None, None, &[ROOT_D], &[], None, false)
+    )]
+    #[case::same_group_updates(
+        update_group(0, None, None, &[ROOT_C], &[], None, false),
+        update_group(0, None, None, &[ROOT_D], &[], None, false)
+    )]
+    #[case::update_and_drop(
+        update_group(0, None, None, &[ROOT_C], &[], None, false),
+        drop_group(1)
+    )]
+    #[case::drops_of_different_groups(drop_group(0), drop_group(1))]
+    #[case::drop_and_add(drop_group(1), add_group("new", "v1", &[ROOT_C]))]
+    #[case::renames_of_different_groups(rename(0, "a", "v1"), rename(1, "b", "v1"))]
+    #[case::rename_and_drop(rename(0, "a", "v1"), drop_group(1))]
+    fn b17_group_state_actions_conflict_conservatively(
+        #[case] first: Operation,
+        #[case] second: Operation,
+    ) {
+        let read = b_table();
+        assert_eq!(
+            both_ways(&read, &first, &second),
+            (Conflicts, Conflicts),
+            "{first:?} vs {second:?}"
+        );
+    }
+
+    #[test]
+    fn group_state_rename_conflicts_with_legacy_writes_and_not_with_disjoint_ones() {
+        let read = b_table();
+        let committed = rename(1, "price2", "v2");
+
+        // Pending operations that claim the group state conflict with a
+        // committed rename, even for another group and disjoint data.
+        for pending in [
+            add_group("new", "v1", &[ROOT_C]),
+            add_group("", "", &[ROOT_D]),
+            update_group(0, None, None, &[ROOT_C], &[], None, false),
+            drop_group(0),
+            rename(0, "other", "v1"),
+            root_append(ROOT_C),
+            root_append(ROOT_D),
+            create_index(vec![index_metadata("idx", &[ROOT_C], None, None)]),
+        ] {
+            assert_eq!(
+                after(&read, &committed, &pending),
+                Conflicts,
+                "rename then {pending:?}"
+            );
+        }
+
+        // A committed root/ungrouped append or a root/global index leaves the
+        // group state unchanged, so a pending rename does not conflict.
+        for committed in [
+            root_append(ROOT_C),
+            root_append(ROOT_D),
+            create_index(vec![index_metadata("idx", &[ROOT_C], None, None)]),
+        ] {
+            let latest = latest_after(&read, &committed);
+            assert_eq!(
+                verdict_after(&read, &latest, &committed, &rename(1, "price2", "v2")),
+                Lands,
+                "{committed:?} then rename"
+            );
+            assert_eq!(
+                verdict_after(&read, &latest, &committed, &drop_group(0)),
+                Lands,
+                "{committed:?} then drop"
+            );
+        }
+        // A committed V2 root/global index changes only the index section, so
+        // the group state is unchanged on both sides. A rename claims no
+        // field, so it lands; a drop of the group that owns the indexed field
+        // shares that field with the committed index, so it conflicts (B-18
+        // shared-field rule). Dropping a group whose fields are disjoint from
+        // the index lands.
+        assert_eq!(
+            verdict_after(&read, &read, &index_over(&[0]), &rename(1, "price2", "v2")),
+            Lands,
+            "root/global V2 index then rename"
+        );
+        assert_eq!(
+            verdict_after(&read, &read, &index_over(&[0]), &drop_group(0)),
+            Conflicts,
+            "root/global V2 index over a member field then drop its group"
+        );
+        assert_eq!(
+            verdict_after(&read, &read, &index_over(&[0]), &drop_group(1)),
+            Lands,
+            "root/global V2 index then drop a disjoint group"
+        );
+        assert_eq!(
+            verdict_after(
+                &read,
+                &read,
+                &index_over_named("root_idx", ROOT_C, &[0]),
+                &drop_group(0)
+            ),
+            Lands,
+            "root/global V2 index over an ungrouped field then drop"
+        );
+    }
+
+    #[test]
+    fn committed_group_data_write_blocks_pending_group_state_and_legacy() {
+        let read = b_table();
+        // A legacy append to a group's field is published as a rewritten group
+        // object: the content-addressed pointer changes with it.
+        let mut latest = latest_after(&read, &root_append(ROOT_C));
+        latest.column_manifests[0].manifest_path = "_column_manifests/00/ffff.manifest".into();
+        let committed = root_append(ROOT_C);
+
+        for pending in [
+            add_group("new", "v1", &[ROOT_D]),
+            update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false),
+            rename(1, "price2", "v2"),
+            drop_group(1),
+            root_append(ROOT_D),
+            create_index(vec![index_metadata("idx", &[ROOT_D], None, None)]),
+        ] {
+            assert_eq!(
+                verdict_after(&read, &latest, &committed, &pending),
+                Conflicts,
+                "group data write then {pending:?}"
+            );
+        }
+
+        // A V2 group-index action that would cover an unrelated root field does
+        // not claim the group state, so the ref change alone does not block it.
+        assert_eq!(
+            verdict_after(&read, &latest, &committed, &index_over(&[0])),
+            Lands
+        );
+    }
+
+    #[test]
+    fn legacy_root_global_index_does_not_change_group_set() {
+        let read = b_table();
+        let global = create_index(vec![index_metadata("global_idx", &[ROOT_C], None, None)]);
+        let latest = latest_after(&read, &global);
+
+        for pending in [
+            rename(1, "price2", "v2"),
+            drop_group(0),
+            update_group(0, None, None, &[ROOT_D], &[], None, false),
+            add_group("new", "v1", &[ROOT_D]),
+            root_append(ROOT_D),
+        ] {
+            assert_eq!(
+                verdict_after(&read, &latest, &global, &pending),
+                Lands,
+                "root/global index then {pending:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn committed_group_index_state_blocks_group_state_but_not_disjoint_index_actions() {
+        let read = b_table();
+        // A committed V2 group index changes its group object's pointer. The
+        // footprint only sees the pointer and the index writes it records.
+        let mut latest = read.clone();
+        latest.column_manifests[0].manifest_path = "_column_manifests/00/9999.manifest".into();
+        let committed = index_over(&[0]);
+
+        for pending in [
+            add_group("new", "v1", &[ROOT_D]),
+            update_group(1, None, None, &[ROOT_C], &[], None, false),
+            rename(1, "price2", "v2"),
+            drop_group(1),
+            root_append(ROOT_C),
+            create_index(vec![index_metadata("idx", &[ROOT_D], None, None)]),
+        ] {
+            assert_eq!(
+                verdict_after(&read, &latest, &committed, &pending),
+                Conflicts,
+                "group index then {pending:?}"
+            );
+        }
+
+        // A pending index over a disjoint fragment set does not touch the group
+        // state and does not collide with the committed segment coverage.
+        assert_eq!(
+            verdict_after(&read, &latest, &committed, &index_over(&[1])),
+            Lands
+        );
+        // The same index over the same fragment does.
+        assert_eq!(
+            verdict_after(&read, &latest, &committed, &index_over(&[0])),
+            Conflicts
+        );
+        // A differently named root/global index over an unrelated field is
+        // disjoint from the committed segment.
+        assert_eq!(
+            verdict_after(
+                &read,
+                &latest,
+                &committed,
+                &index_over_named("other", ROOT_C, &[0])
+            ),
+            Lands
+        );
+    }
+
+    #[test]
+    fn committed_group_state_does_not_block_disjoint_root_global_index() {
+        let read = b_table();
+        // Rename and drop change no field membership, so a root/global index
+        // over an unrelated (or even a member) field lands.
+        for committed in [rename(1, "price2", "v2"), drop_group(1)] {
+            assert_eq!(
+                after(&read, &committed, &index_over_named("idx", ROOT_C, &[0])),
+                Lands,
+                "committed {committed:?} then root/global index"
+            );
+        }
+        // Adding `c` to a group, or updating a group to add it, re-homes `c`:
+        // a root/global index over `c` shares that field and conflicts, while
+        // one over the disjoint `d` lands (B-18 shared-field rule).
+        for committed in [
+            add_group("new", "v1", &[ROOT_C]),
+            update_group(0, None, None, &[ROOT_C], &[], None, false),
+        ] {
+            assert_eq!(
+                after(&read, &committed, &index_over_named("idx", ROOT_C, &[0])),
+                Conflicts,
+                "committed {committed:?} then root/global index over the same field"
+            );
+            assert_eq!(
+                after(&read, &committed, &index_over_named("idx", ROOT_D, &[0])),
+                Lands,
+                "committed {committed:?} then root/global index over a disjoint field"
+            );
+        }
+    }
+
+    #[test]
+    fn b18_append_precision_for_group_member_changes() {
+        let read = b_table();
+
+        // Committed root/ungrouped append to `c` does not change the group
+        // state; a pending Add or Update only conflicts when it touches `c`.
+        assert_eq!(
+            after(
+                &read,
+                &root_append(ROOT_C),
+                &add_group("new", "v1", &[ROOT_C])
+            ),
+            Conflicts
+        );
+        assert_eq!(
+            after(
+                &read,
+                &root_append(ROOT_C),
+                &add_group("new", "v1", &[ROOT_D])
+            ),
+            Lands
+        );
+        assert_eq!(
+            after(
+                &read,
+                &root_append(ROOT_C),
+                &update_group(0, None, None, &[ROOT_C], &[], None, false)
+            ),
+            Conflicts
+        );
+        assert_eq!(
+            after(
+                &read,
+                &root_append(ROOT_C),
+                &update_group(0, None, None, &[ROOT_D], &[], None, false)
+            ),
+            Lands
+        );
+        // Adding `c` to group 0 and appending to `d` are disjoint.
+        assert_eq!(
+            after(
+                &read,
+                &root_append(ROOT_D),
+                &update_group(0, None, None, &[ROOT_C], &[], None, false)
+            ),
+            Lands
+        );
+        // Rename claims the group state but not root data.
+        assert_eq!(
+            after(&read, &root_append(ROOT_C), &rename(1, "price2", "v2")),
+            Lands
+        );
+        // Legacy append is itself a group-state dependent on a B table.
+        assert_eq!(
+            after(
+                &read,
+                &add_group("new", "v1", &[ROOT_C]),
+                &root_append(ROOT_D)
+            ),
+            Conflicts
+        );
+        assert_eq!(
+            after(&read, &root_append(ROOT_D), &root_append(ROOT_C)),
+            Lands
+        );
+    }
+
+    #[test]
+    fn q4_sequential_second_commit_lands_while_concurrent_commits_conflict() {
+        let read = b_table();
+        let move_data = update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false);
+        let q4_index = create_index(vec![index_metadata(
+            "group_idx",
+            &[FIELD_A],
+            Some(0),
+            Some(1),
+        )]);
+
+        // Sequential: the index commit reads the version that already carries
+        // the data commit, so its window starts after the group-state change.
+        let after_data = latest_after(&read, &move_data);
+        assert_eq!(alone(&after_data, &q4_index), Lands);
+        assert_eq!(alone(&after_data, &rename(1, "price2", "v2")), Lands);
+
+        // Concurrent: both read the same base version, so the pending commit
+        // claims the group state the committed one changed. A committed Q4
+        // index relocation rewrites the group object, changing its pointer.
+        assert_eq!(after(&read, &move_data, &q4_index), Conflicts);
+        let mut latest_q4_index = read.clone();
+        latest_q4_index.column_manifests[0].manifest_path =
+            "_column_manifests/00/8888.manifest".into();
+        assert_eq!(
+            verdict_after(&read, &latest_q4_index, &q4_index, &move_data),
+            Conflicts
+        );
+        assert_eq!(
+            after(&read, &move_data, &add_group("new", "v1", &[ROOT_C])),
+            Conflicts
+        );
+        assert_eq!(
+            after(&read, &add_group("new", "v1", &[ROOT_C]), &move_data),
+            Conflicts
+        );
+    }
+
+    #[test]
+    fn q4_index_commit_changes_group_state_through_a_rewritten_group_object() {
+        let read = b_table();
+        let q4_index = create_index(vec![index_metadata(
+            "group_idx",
+            &[FIELD_A],
+            Some(0),
+            Some(1),
+        )]);
+        // A legacy group-owned CreateIndex relocation publishes a rewritten
+        // group object: its content-addressed pointer changes.
+        let mut latest = latest_after(&read, &root_append(ROOT_C));
+        latest.column_manifests[0].manifest_path = "_column_manifests/00/7777.manifest".into();
+
+        for pending in [
+            rename(1, "price2", "v2"),
+            add_group("new", "v1", &[ROOT_D]),
+            drop_group(1),
+            root_append(ROOT_D),
+            create_index(vec![index_metadata("idx", &[ROOT_D], None, None)]),
+        ] {
+            assert_eq!(
+                verdict_after(&read, &latest, &q4_index, &pending),
+                Conflicts,
+                "q4 index then {pending:?}"
+            );
+        }
+        // A pending V2 index action over a disjoint field does not claim the
+        // group state; the ref change alone does not block it. A root/global
+        // index over the same member field shares it with the committed
+        // group-owned index, so it conflicts (B-18 shared-field rule).
+        assert_eq!(
+            verdict_after(
+                &read,
+                &latest,
+                &q4_index,
+                &index_over_named("root_idx", ROOT_C, &[0])
+            ),
+            Lands
+        );
+        assert_eq!(
+            verdict_after(&read, &latest, &q4_index, &index_over(&[0])),
+            Conflicts
+        );
+    }
+
+    #[test]
+    fn l0_windows_keep_their_verdicts_with_column_group_parts() {
+        // On a plain table the group state is empty on both sides and the group
+        // parts are inert: the same pairs keep their L0 verdicts.
+        let read = table();
+        for (first, second, expected) in [
+            (append(), append(), (Lands, Lands)),
+            (replace_c(0), replace_c(0), (Conflicts, Conflicts)),
+            (replace_c(0), delete_rows(0), (Lands, Lands)),
+            (replace_c(0), append(), (Lands, Lands)),
+            (delete_rows(0), moving_update(0), (Conflicts, Conflicts)),
+        ] {
+            assert_eq!(
+                both_ways(&read, &first, &second),
+                expected,
+                "{first:?} vs {second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_parts_need_no_group_object_reads() {
+        // The fixture's refs point at paths no object store holds; the window
+        // and the check still run, since every summary is root-manifest only.
+        let read = b_table();
+        let committed = rename(1, "price2", "v2");
+        let latest = latest_after(&read, &committed);
+        assert_eq!(
+            verdict_after(
+                &read,
+                &latest,
+                &committed,
+                &add_group("new", "v1", &[ROOT_C])
+            ),
+            Conflicts
+        );
+        let pending = Footprint::of(
+            &Transaction::new(read.version, add_group("new", "v1", &[ROOT_C]), None),
+            &read,
+        );
+        let window = Window::new(
+            &read,
+            &latest,
+            vec![Footprint::of(
+                &Transaction::new(read.version, committed, None),
+                &read,
+            )],
+        );
+        assert!(matches!(pending.check(&window), Verdict::Conflict(_)));
+        // The check counts fragment lookups; group parts never look a fragment
+        // up through that path for an unchanged part.
+        assert_eq!(window.fragment_lookups(), 0);
+    }
+
+    /// B-18/B-19: a committed V2 group-owned index changes its group's object
+    /// pointer (GroupSet). Every pending group-state action, in any group, and
+    /// every legacy data/index action contains GroupSet, so they all conflict;
+    /// pending V2 index actions do not contain GroupSet and land when disjoint.
+    #[test]
+    fn b18_committed_group_index_blocks_group_state_and_legacy_but_not_disjoint_actions() {
+        let read = b_table();
+        let owners = owners(&read);
+        let committed = group_index_over(0, "price_idx", FIELD_A, &[0]);
+        let latest = with_rewritten_group_object(&read, 0);
+        let verdict = |pending: &Operation| {
+            verdict_after_with_owners(&read, &latest, &committed, pending, &owners)
+        };
+
+        for pending in [
+            add_group("new", "v1", &[ROOT_C]),
+            update_group(1, None, None, &[ROOT_C], &[], None, false),
+            drop_group(1),
+            rename(1, "price2", "v2"),
+            update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false),
+            root_append(ROOT_D),
+            create_index(vec![index_metadata("legacy", &[ROOT_D], None, None)]),
+        ] {
+            assert_eq!(
+                verdict(&pending),
+                Conflicts,
+                "committed group index then {pending:?}"
+            );
+        }
+
+        // A pending group-owned V2 index in another group, over a disjoint
+        // field and fragment, claims no GroupSet and shares no parts: it lands.
+        assert_eq!(
+            verdict(&group_index_over(1, "other_idx", FIELD_B, &[1])),
+            Lands
+        );
+        // A pending root/global V2 index over an ungrouped field lands.
+        assert_eq!(verdict(&index_over_named("root_idx", ROOT_C, &[0])), Lands);
+        // The same group shares Definition(g)/Data(g) (the pointer changed) and
+        // the field: it conflicts.
+        assert_eq!(
+            verdict(&group_index_over(0, "price_idx2", FIELD_A, &[1])),
+            Conflicts
+        );
+        // A different logical index over the same field shares that field with
+        // the committed group-owned index: B-18 shared-field conflict.
+        assert_eq!(
+            verdict(&index_over_named("root_on_a", FIELD_A, &[1])),
+            Conflicts
+        );
+    }
+
+    /// B-18: committed group state conflicts with a pending V2 group-owned
+    /// index in the same group (or over a re-homed field) and lands otherwise.
+    #[test]
+    fn b18_committed_group_state_blocks_same_group_index_but_not_disjoint_group_index() {
+        let read = b_table();
+        let owners = owners(&read);
+        let verdict = |committed: &Operation, pending: &Operation| {
+            after_with_owners(&read, committed, pending, &owners)
+        };
+
+        // Rename(g): same group conflicts (Definition(g)); another group's
+        // index lands (no GroupSet, Definition/Data(g) disjoint).
+        let rename1 = rename(1, "price2", "v2");
+        assert_eq!(
+            verdict(&rename1, &group_index_over(1, "other_idx", FIELD_B, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&rename1, &group_index_over(0, "price_idx", FIELD_A, &[0])),
+            Lands
+        );
+        assert_eq!(
+            verdict(&rename1, &index_over_named("root_idx", ROOT_C, &[0])),
+            Lands
+        );
+        // Rename changes no membership: a root/global index over a member
+        // field is not a re-homed field, so it lands.
+        assert_eq!(
+            verdict(&rename1, &index_over_named("root_on_b", FIELD_B, &[0])),
+            Lands
+        );
+
+        // Update(g) adding `c` re-homes group 0's fields {a} plus `c`.
+        let update0 = update_group(0, None, None, &[ROOT_C], &[], None, false);
+        assert_eq!(
+            verdict(&update0, &group_index_over(0, "price_idx", FIELD_A, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&update0, &group_index_over(1, "other_idx", FIELD_B, &[0])),
+            Lands
+        );
+        // Root/global indices over a re-homed field conflict; disjoint ones land.
+        assert_eq!(
+            verdict(&update0, &index_over_named("root_idx", ROOT_C, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&update0, &index_over_named("root_on_a", FIELD_A, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&update0, &index_over_named("root_on_d", ROOT_D, &[0])),
+            Lands
+        );
+
+        // Drop(g) re-homes its read members: index writes over them conflict.
+        let drop1 = drop_group(1);
+        assert_eq!(
+            verdict(&drop1, &group_index_over(1, "other_idx", FIELD_B, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&drop1, &group_index_over(0, "price_idx", FIELD_A, &[0])),
+            Lands
+        );
+        assert_eq!(
+            verdict(&drop1, &index_over_named("root_on_b", FIELD_B, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&drop1, &index_over_named("root_on_a", FIELD_A, &[0])),
+            Lands
+        );
+
+        // Moving group 1 to another base re-homes its member `b`.
+        let move1 = update_group(1, None, None, &[], &[], Some(Ref::Committed(1)), false);
+        assert_eq!(
+            verdict(&move1, &group_index_over(1, "other_idx", FIELD_B, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&move1, &index_over_named("root_on_b", FIELD_B, &[0])),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(&move1, &group_index_over(0, "price_idx", FIELD_A, &[0])),
+            Lands
+        );
+        assert_eq!(
+            verdict(&move1, &index_over_named("root_on_d", ROOT_D, &[0])),
+            Lands
+        );
+    }
+
+    /// Owner snapshot: `RemoveIndexSegment`, `AdjustIndexCoverage` and
+    /// `DropIndex` carry no owner on the wire, so the read version's index
+    /// listing resolves it. Group-owned actions claim their group; root/global
+    /// and unknown actions behave as documented.
+    #[test]
+    fn b18_owner_snapshot_resolves_remove_adjust_and_drop() {
+        let read = b_table();
+        let owners = owners(&read);
+        let rename0 = rename(0, "renamed", "v1");
+        let rename1 = rename(1, "price2", "v2");
+        let latest0 = latest_after(&read, &rename0);
+        let latest1 = latest_after(&read, &rename1);
+        let with_owners = |latest: &Manifest, committed: &Operation, pending: &Operation| {
+            verdict_after_with_owners(&read, latest, committed, pending, &owners)
+        };
+        let without_owners = |latest: &Manifest, committed: &Operation, pending: &Operation| {
+            verdict_after(&read, latest, committed, pending)
+        };
+
+        // RemoveIndexSegment of group 0's segment claims group 0 only: a
+        // rename of group 1 lands, a rename of group 0 conflicts.
+        let remove_g0 = remove_segment_op(GROUP0_INDEX, "price_idx");
+        assert_eq!(with_owners(&latest1, &rename1, &remove_g0), Lands);
+        assert_eq!(with_owners(&latest0, &rename0, &remove_g0), Conflicts);
+        // Without the snapshot the action claims every read group, so it
+        // conservatively conflicts with group 1's rename too.
+        assert_eq!(without_owners(&latest1, &rename1, &remove_g0), Conflicts);
+
+        // A root/global segment claims no group: a group-state change lands,
+        // while the unresolvable fallback would conflict.
+        let remove_root = remove_segment_op(ROOT_INDEX, "root_idx");
+        let committed_g0 = group_index_over(0, "price_idx", FIELD_A, &[0]);
+        let latest_g0 = with_rewritten_group_object(&read, 0);
+        assert_eq!(with_owners(&latest_g0, &committed_g0, &remove_root), Lands);
+        assert_eq!(
+            without_owners(&latest_g0, &committed_g0, &remove_root),
+            Conflicts
+        );
+
+        // AdjustIndexCoverage of group 0's segment claims group 0 (definition
+        // and data) and stays disjoint from group 1's index and rename.
+        let adjust_g0 = adjust_coverage_op(GROUP0_INDEX, "price_idx", FIELD_A, &[1]);
+        assert_eq!(with_owners(&latest1, &rename1, &adjust_g0), Lands);
+        assert_eq!(with_owners(&latest0, &rename0, &adjust_g0), Conflicts);
+        let committed_g1 = group_index_over(1, "other_idx", FIELD_B, &[0]);
+        let latest_g1 = with_rewritten_group_object(&read, 1);
+        assert_eq!(with_owners(&latest_g1, &committed_g1, &adjust_g0), Lands);
+        // A concurrent Q4 data commit for group 0 changed its definition and
+        // object pointer, so the adjustment conflicts.
+        let move0 = update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false);
+        let latest_move0 = latest_after(&read, &move0);
+        assert_eq!(with_owners(&latest_move0, &move0, &adjust_g0), Conflicts);
+
+        // DropIndex of group 0's index claims group 0; a root/global index
+        // over a disjoint field lands, over the shared field conflicts.
+        let drop_g0 = drop_index_op("price_idx");
+        assert_eq!(with_owners(&latest1, &rename1, &drop_g0), Lands);
+        assert_eq!(with_owners(&latest0, &rename0, &drop_g0), Conflicts);
+        let root_on_c = index_over_named("root_on_c", ROOT_C, &[0]);
+        assert_eq!(with_owners(&read, &root_on_c, &drop_g0), Lands);
+        let root_on_a = index_over_named("root_on_a", FIELD_A, &[0]);
+        assert_eq!(with_owners(&read, &root_on_a, &drop_g0), Conflicts);
+
+        // Dropping a root/global index claims no group: a group-state change
+        // lands.
+        let drop_root = drop_index_op("root_idx");
+        assert_eq!(with_owners(&latest0, &rename0, &drop_root), Lands);
+
+        // An index the snapshot does not hold claims every read group.
+        let unknown_uuid = Uuid::from_u128(0xDEAD);
+        let remove_unknown = remove_segment_op(unknown_uuid, "missing");
+        assert_eq!(with_owners(&latest1, &rename1, &remove_unknown), Conflicts);
+        assert_eq!(with_owners(&latest0, &rename0, &remove_unknown), Conflicts);
+        assert_eq!(with_owners(&read, &root_on_c, &remove_unknown), Lands);
+        let drop_unknown = drop_index_op("missing");
+        assert_eq!(with_owners(&latest1, &rename1, &drop_unknown), Conflicts);
+        assert_eq!(with_owners(&read, &root_on_c, &drop_unknown), Lands);
+    }
+
+    /// B-18 shared fields: on a B-layout table an index write over a field a
+    /// group action re-homes conflicts even when the logical index names
+    /// differ and the index section itself did not change.
+    #[test]
+    fn b18_shared_fields_between_group_state_and_index_writes() {
+        let read = b_table();
+        let owners = owners(&read);
+        let verdict = |committed: &Operation, latest: &Manifest, pending: &Operation| {
+            verdict_after_with_owners(&read, latest, committed, pending, &owners)
+        };
+        let base_change = update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false);
+
+        // Committed root/global V2 index over the member field `a`.
+        let root_on_a = index_over_named("root_on_a", FIELD_A, &[0]);
+        assert_eq!(verdict(&root_on_a, &read, &base_change), Conflicts);
+        assert_eq!(
+            verdict(&root_on_a, &read, &add_group("new", "v1", &[ROOT_C])),
+            Lands
+        );
+        assert_eq!(verdict(&root_on_a, &read, &drop_group(0)), Conflicts);
+        assert_eq!(verdict(&root_on_a, &read, &drop_group(1)), Lands);
+        assert_eq!(
+            verdict(&root_on_a, &read, &rename(1, "price2", "v2")),
+            Lands
+        );
+
+        // Committed legacy root/global CreateIndex over the same member field:
+        // it does not change GroupSet, so only the shared field collides.
+        let legacy_root = create_index(vec![index_metadata("legacy_root", &[FIELD_A], None, None)]);
+        let latest_legacy = latest_after(&read, &legacy_root);
+        assert_eq!(
+            verdict(&legacy_root, &latest_legacy, &base_change),
+            Conflicts
+        );
+        assert_eq!(
+            verdict(
+                &legacy_root,
+                &latest_legacy,
+                &add_group("new", "v1", &[ROOT_C])
+            ),
+            Lands
+        );
+        assert_eq!(
+            verdict(&legacy_root, &latest_legacy, &drop_group(0)),
+            Conflicts
+        );
+        assert_eq!(verdict(&legacy_root, &latest_legacy, &drop_group(1)), Lands);
+
+        // Committed root/global V2 index over the ungrouped field `c`: group 0
+        // changes disjoint, adding `c` to a group shares it.
+        let root_on_c = index_over_named("root_on_c", ROOT_C, &[0]);
+        assert_eq!(verdict(&root_on_c, &read, &base_change), Lands);
+        assert_eq!(
+            verdict(&root_on_c, &read, &add_group("new", "v1", &[ROOT_C])),
+            Conflicts
+        );
+        assert_eq!(verdict(&root_on_c, &read, &drop_group(0)), Lands);
+        assert_eq!(
+            verdict(&root_on_c, &read, &add_group("new", "v1", &[ROOT_D])),
+            Lands
+        );
+    }
+
+    /// Q4: data commit then index commit are sequential and land; concurrent
+    /// ones conflict; a V2 group-owned index in another group stays disjoint.
+    #[test]
+    fn b18_q4_sequential_and_concurrent_with_group_index() {
+        let read = b_table();
+        let owners = owners(&read);
+        let data = update_group(0, None, None, &[], &[], Some(Ref::Committed(1)), false);
+        let latest_data = latest_after(&read, &data);
+        let q4_index = create_index(vec![index_metadata(
+            "price_q4",
+            &[FIELD_A],
+            Some(0),
+            Some(1),
+        )]);
+        let group_index0 = group_index_over(0, "price_idx2", FIELD_A, &[0]);
+
+        // Sequential: the second commit reads the data commit's version.
+        assert_eq!(alone_with_owners(&latest_data, &q4_index, &owners), Lands);
+        assert_eq!(
+            alone_with_owners(&latest_data, &group_index0, &owners),
+            Lands
+        );
+
+        // Concurrent: both read the base version.
+        assert_eq!(
+            verdict_after_with_owners(&read, &latest_data, &data, &q4_index, &owners),
+            Conflicts
+        );
+        assert_eq!(
+            verdict_after_with_owners(&read, &latest_data, &data, &group_index0, &owners),
+            Conflicts
+        );
+        assert_eq!(
+            verdict_after_with_owners(
+                &read,
+                &latest_data,
+                &data,
+                &group_index_over(1, "other_idx", FIELD_B, &[0]),
+                &owners
+            ),
+            Lands,
+            "group 0's Q4 data commit does not block a group 1 V2 index"
+        );
+
+        // Committed Q4 index (legacy group-owned CreateIndex relocation)
+        // rewrote group 0's object pointer.
+        let latest_q4_index = with_rewritten_group_object(&read, 0);
+        assert_eq!(
+            verdict_after_with_owners(
+                &read,
+                &latest_q4_index,
+                &q4_index,
+                &rename(1, "price2", "v2"),
+                &owners
+            ),
+            Conflicts
+        );
+        assert_eq!(
+            verdict_after_with_owners(
+                &read,
+                &latest_q4_index,
+                &q4_index,
+                &group_index_over(1, "other_idx", FIELD_B, &[0]),
+                &owners
+            ),
+            Lands
+        );
+    }
+
+    /// Pending Restore touches GroupSet, so a committed group change
+    /// conflicts. Committed Restore resets the table and conflicts with every
+    /// pending action. Pending Restore against a committed root/global index
+    /// or root append is a recorded boundary (lands today).
+    #[test]
+    fn b18_restore_boundaries() {
+        let read = b_table();
+        let owners = owners(&read);
+        let restore = Operation::Restore { version: 1 };
+        let mut latest_restore = read.clone();
+        latest_restore.version += 1;
+
+        for pending in [
+            add_group("new", "v1", &[ROOT_C]),
+            group_index_over(0, "price_idx", FIELD_A, &[0]),
+            index_over_named("root_idx", ROOT_C, &[0]),
+            root_append(ROOT_C),
+        ] {
+            assert_eq!(
+                verdict_after_with_owners(&read, &latest_restore, &restore, &pending, &owners),
+                Conflicts,
+                "committed restore then {pending:?}"
+            );
+        }
+
+        // Pending Restore after a committed group-state change conflicts
+        // through GroupSet.
+        let rename0 = rename(0, "renamed", "v1");
+        let latest0 = latest_after(&read, &rename0);
+        assert_eq!(
+            verdict_after_with_owners(&read, &latest0, &rename0, &restore, &owners),
+            Conflicts
+        );
+
+        // Recorded boundary: a committed root/global V2 index or root append
+        // does not change what pending Restore claims today, so it lands.
+        let root_on_c = index_over_named("root_on_c", ROOT_C, &[0]);
+        assert_eq!(
+            verdict_after_with_owners(&read, &read, &root_on_c, &restore, &owners),
+            Lands
+        );
+        let append = root_append(ROOT_C);
+        let latest_append = latest_after(&read, &append);
+        assert_eq!(
+            verdict_after_with_owners(&read, &latest_append, &append, &restore, &owners),
+            Lands
+        );
+    }
+
+    /// `IndexIdentity` includes the owner (and group-owned base): the same
+    /// logical name under a different owner conflicts instead of being merged
+    /// and rejected at apply, while two root/global segments of one logical
+    /// index still extend it.
+    #[test]
+    fn b18_index_identity_distinguishes_owner_and_minted_group() {
+        let read = b_table();
+        let owners = owners(&read);
+        let committed = index_over_named("shared_name", FIELD_A, &[0]);
+
+        // Same name, same fields, disjoint coverage, same root/global owner:
+        // another segment of the same logical index.
+        assert_eq!(
+            verdict_after_with_owners(
+                &read,
+                &read,
+                &committed,
+                &index_over_named("shared_name", FIELD_A, &[1]),
+                &owners
+            ),
+            Lands
+        );
+        // Same name, but the pending segment is owned by group 0: different
+        // identity, so it conflicts.
+        assert_eq!(
+            verdict_after_with_owners(
+                &read,
+                &read,
+                &committed,
+                &group_index_over(0, "shared_name", FIELD_A, &[1]),
+                &owners
+            ),
+            Conflicts
+        );
+    }
+}

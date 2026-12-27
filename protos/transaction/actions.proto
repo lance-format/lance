@@ -33,7 +33,7 @@ package lance.transaction;
  *
  * 2. `Ref = Committed | Local` (and `FieldRef`, its field-id form). A
  *    minting action cannot know its
- *    counter-allocated id (field, fragment, base, clustering) until commit, and gets a
+ *    counter-allocated id (field, fragment, base, clustering, column group) until commit, and gets a
  *    different one on replay onto another target, so it names the id with
  *    a `Local` token resolved against the target's counters at apply. A
  *    writer that must bake an id into a file it writes in the same commit
@@ -69,11 +69,11 @@ package lance.transaction;
  */
 
 /*
- * A reference to a counter-allocated fragment, base, or clustering id that
+ * A reference to a counter-allocated fragment, base, clustering, or column-group id that
  * may not be committed yet. Field ids use `FieldRef`.
  *
  * `committed` is an already-assigned id. `local` is a placeholder token minted
- * by an `AddFragment`, `AddBase`, or `AddClustering` action earlier in the same
+ * by an `AddFragment`, `AddBase`, `AddClustering`, or `AddColumnGroup` action earlier in the same
  * `CompositeOperation`; it resolves to a freshly-allocated committed id at
  * apply, and re-resolves against the target's counters on merge/rebase. `local` tokens are scoped to a single
  * `CompositeOperation` and must be distinct within it per id space; apply
@@ -149,6 +149,12 @@ message UserStep {
  * original variants: older readers recognize those variants and silently skip
  * the fields. The distinct variants instead make older readers reject the
  * action, including metadata-only additions without AddClustering.
+ *
+ * The column-group actions AddColumnGroup, UpdateColumnGroup and
+ * DropColumnGroup carry the provisional tags 30, 31 and 32 (PROVISIONAL;
+ * pending a maintainer allocation that avoids tags 28 and 29 claimed by
+ * in-flight work, and coexists with `#12768`'s field 28 / bit 27 in the
+ * manifest). They belong to the complete column-group layout (B).
  */
 message Action {
   oneof action {
@@ -180,6 +186,10 @@ message Action {
     RemoveIndexSegment remove_index_segment = 15;
     AdjustIndexCoverage adjust_index_coverage = 16;
     DropIndex drop_index = 22;
+    // -- Column groups (complete column-group layout; provisional tags) --
+    AddColumnGroup add_column_group = 30;
+    UpdateColumnGroup update_column_group = 31;
+    DropColumnGroup drop_column_group = 32;
     // -- Fragment reuse history (not an index on this wire; see below) --
     AppendFragReuseTransition append_frag_reuse_transition = 23;
     TrimFragReuse trim_frag_reuse = 24;
@@ -365,6 +375,89 @@ message AddClustering {
   string provider = 3;
   // Non-zero provider-assigned layout/configuration version.
   uint64 version = 4;
+}
+
+/*
+ * Mint a new column-group definition in the complete column-group layout (B).
+ *
+ * This action family is PROVISIONAL: the wire tags are pending a maintainer
+ * allocation. The group id is allocated by apply from the manifest's
+ * `max_column_group_id` high-water mark; the action carries a `local` token
+ * that later actions in the same operation name the group by. Replay onto a
+ * newer version allocates a fresh id and re-resolves every `Ref::Local`.
+ *
+ * Apply validates that every member field exists, is top-level and is not a
+ * system column, belongs to no other group (including groups minted earlier in
+ * this operation), that the non-empty `(name, version)` key is unique in the
+ * dataset, that `base` is omitted (the dataset root) or names a registered
+ * `is_dataset_root = false` base, and that a group placed on a base contains no
+ * blob or spilled row-lineage data. Group objects are written at publish, not
+ * by apply.
+ */
+message AddColumnGroup {
+  // Placeholder token for the new group id, in the column-group id space.
+  uint32 local = 1;
+  // Group name; empty together with `version` for an anonymous group.
+  string name = 2;
+  // Group version; empty together with `name` for an anonymous group.
+  string version = 3;
+  /*
+   * Non-empty, distinct top-level member field ids. Committed names an existing
+   * schema field; Local names a field minted by an AddField earlier in the same
+   * operation.
+   */
+  repeated FieldRef field_ids = 4;
+  /*
+   * The group's data base: absent means the dataset root; otherwise a `Ref`
+   * (Committed or Local) to a registered `is_dataset_root = false` base. A
+   * dataset-root-layout (`is_dataset_root = true`) extra base is refused.
+   */
+  optional Ref base = 5;
+}
+
+/*
+ * Update an existing column group's identity, membership, or data base.
+ *
+ * The group id never changes. `group` names the target by a Committed id or a
+ * Local token minted by an earlier AddColumnGroup in the same operation.
+ * Omitted optional fields leave that facet unchanged; `name: ""` and
+ * `version: ""` clear the key to anonymous, and both must end up empty or both
+ * non-empty. A field cannot be added and removed in the same action, an added
+ * field must belong to no group, a removed field must belong to this group, and
+ * an update may not empty the member list (use DropColumnGroup for that).
+ * Setting `base` and `clear_base` together is rejected. The resulting group
+ * must satisfy the same base/placement rules as AddColumnGroup.
+ */
+message UpdateColumnGroup {
+  // Target group: Committed(group_id) or a same-operation Local token.
+  Ref group = 1;
+  // Absent = unchanged; `""` = clear to anonymous.
+  optional string name = 2;
+  // Absent = unchanged; `""` = clear to anonymous.
+  optional string version = 3;
+  // Members to add: must be top-level schema fields belonging to no group.
+  repeated FieldRef add_field_ids = 4;
+  // Members to remove: must currently belong to this group.
+  repeated FieldRef remove_field_ids = 5;
+  // Absent = unchanged base; set the data base to this registered false base.
+  optional Ref base = 6;
+  // true = set the data base to the dataset root; mutually exclusive with `base`.
+  bool clear_base = 7;
+}
+
+/*
+ * Drop a column group definition.
+ *
+ * The group must exist, own no index segments in the resulting index list, and
+ * have no remaining data files in this operation's result. Its data files must
+ * be removed or moved by data actions in the same operation first; this makes
+ * dropping a group conservative until data-migration validation lands (WP4).
+ * The group's id is never reused and the high-water mark is kept. Member fields
+ * become ungrouped.
+ */
+message DropColumnGroup {
+  // Target group: Committed(group_id) or a same-operation Local token.
+  Ref group = 1;
 }
 
 /*
@@ -634,6 +727,20 @@ message AddIndexSegment {
    * New segments do not inherit metadata from segments they replace.
    */
   map<string, string> metadata = 15;
+  /*
+   * The column group that owns this segment. Absent means root/global; present
+   * means group-owned, and every keyed and carried field must belong to that
+   * group. A group minted in this operation is named by `Ref::Local`; an
+   * existing group by `Ref::Committed(group_id)`. The owner is independent of
+   * `base`, which names where the index files live; for a non-root group,
+   * `base` is explicit and shared with the group's other segments (unless the
+   * segment is a relocation).
+   *
+   * Requires the column-group layout feature flag. Field number 16 is
+   * provisional. A manifest carrying this ownership must set that flag, so
+   * readers that do not understand the layout refuse the dataset.
+   */
+  optional Ref column_group = 16;
 }
 
 /*

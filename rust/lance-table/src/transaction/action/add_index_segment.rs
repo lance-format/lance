@@ -3,11 +3,15 @@
 
 //! Add an index segment.
 
+use super::apply::column_group::describe_base;
 use super::apply::{ApplyError, ApplyResult, WorkingManifest, reject_frag_reuse_history};
 use super::footprint::IndexIdentity;
 use super::proto::{non_empty, required};
 use super::{FieldRef, Footprint, Ref};
-use crate::format::{IndexFile, IndexMetadata, pb, pb_actions};
+use crate::format::{
+    CONTENT_DIGEST_LEN, IndexFile, IndexMetadata, content_digest_of, pb, pb_actions,
+    top_level_owner_map,
+};
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
@@ -60,6 +64,18 @@ pub struct AddIndexSegmentParts {
     /// The base path the files live under, for a segment imported from another
     /// dataset. `None` means the dataset's own index directory.
     pub base: Option<Ref>,
+    /// The column group that owns this segment, or `None` for a root/global
+    /// segment.
+    ///
+    /// A `Committed` reference names a group visible at the read version and
+    /// still live at apply; a `Local` reference names an earlier
+    /// [`AddColumnGroup`](super::AddColumnGroup) in the same operation. The
+    /// owner is independent of `base`: a group-owned segment may live on any
+    /// registered `is_dataset_root=false` base (its group's data base, or an
+    /// explicit fast base); a root group's segment may also stay at the
+    /// dataset root. Root/global segments may sit on the dataset root or a
+    /// data-only base.
+    pub column_group: Option<Ref>,
     /// When the segment was built, or `None` when the writer did not record
     /// it. Carried rather than derived, because it describes a build that
     /// replaying this action does not redo.
@@ -141,6 +157,9 @@ impl AddIndexSegment {
     /// come with no `fields` to key on.
     pub fn try_new_unchecked(mut parts: AddIndexSegmentParts) -> Result<Self> {
         parts.name = non_empty(parts.name, "AddIndexSegment.name")?;
+        for file in &parts.files {
+            file.validate_digest(&parts.name)?;
+        }
         if parts.covered_fragments.is_none() && parts.name != MEM_WAL_INDEX_NAME {
             return Err(Error::invalid_input(format!(
                 "AddIndexSegment for index '{}' leaves covered_fragments unset; only the system \
@@ -209,6 +228,17 @@ impl AddIndexSegment {
             .base
             .map(|base| state.resolve_base(base))
             .transpose()?;
+        let column_group_id = self
+            .parts
+            .column_group
+            .map(|reference| state.resolve_group(reference))
+            .transpose()?;
+        if column_group_id.is_some() && self.parts.name == MEM_WAL_INDEX_NAME {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for the system index '{MEM_WAL_INDEX_NAME}' names a column \
+                 group; system indices are not owned by a column group"
+            )));
+        }
 
         let covering_fields = self
             .parts
@@ -216,8 +246,11 @@ impl AddIndexSegment {
             .iter()
             .map(|field| state.resolve_schema_field(*field, "AddIndexSegment"))
             .collect::<ApplyResult<Vec<_>>>()?;
+        self.validate_group_ownership(state, column_group_id, base_id, &fields, &covering_fields)?;
         let (fields, covering_fields) =
             Self::lower_covering(&self.parts.name, fields, covering_fields)?;
+        let content_digest =
+            self.content_digest(column_group_id, state.is_column_group_layout())?;
 
         let metadata = IndexMetadata {
             uuid: self.parts.uuid,
@@ -231,6 +264,8 @@ impl AddIndexSegment {
             created_at: self.parts.created_at,
             base_id,
             files: (!self.parts.files.is_empty()).then(|| self.parts.files.clone()),
+            column_group_id,
+            content_digest,
             clustering_id: self
                 .parts
                 .clustering_id
@@ -245,9 +280,167 @@ impl AddIndexSegment {
         metadata
             .validate_covering_fields()
             .map_err(ApplyError::Internal)?;
+        // File digests were checked when the action was constructed; this
+        // keeps the apply path from losing or bypassing that check.
+        metadata
+            .validate_content_digests()
+            .map_err(ApplyError::Internal)?;
         state.check_index_beside_tagged_history("AddIndexSegment", &metadata)?;
 
         state.add_index_segment(metadata)
+    }
+
+    /// Check the owner, base and dependency rules of a column-group-owned
+    /// segment.
+    ///
+    /// Ownership and placement are independent. A group-owned segment may live
+    /// on any registered `is_dataset_root=false` base: the group's own data
+    /// base (a co-located index) or a different false base (an explicit fast
+    /// base), and it need not equal `Definition.base_id`. A non-root group
+    /// requires its segment to name such a base explicitly; a root group may
+    /// keep `base_id=None` (co-located at the dataset root) or use a false
+    /// base. A dataset-root-layout (`is_dataset_root = true`) base is never a
+    /// valid write target on the column-group layout.
+    ///
+    /// Every field the segment depends on must belong to the owning group:
+    /// nested fields count through their top-level ancestor, and a dependency
+    /// that is not a schema field (for example a reserved hidden column)
+    /// cannot be covered by any group. Root/global segments keep upstream
+    /// behavior, except that the column-group layout does not write new index
+    /// files into a true base.
+    fn validate_group_ownership(
+        &self,
+        state: &WorkingManifest,
+        owner: Option<u32>,
+        base_id: Option<u32>,
+        fields: &[i32],
+        covering_fields: &[i32],
+    ) -> ApplyResult<()> {
+        if let Some(target) = base_id
+            && let Some(base) = state.bases().find(|base| base.id == target)
+            && base.is_dataset_root
+            && (owner.is_some() || state.is_column_group_layout())
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for index '{}' targets base {target} at '{}', which is a \
+                 dataset-root-layout (is_dataset_root=true) base; the column-group layout does \
+                 not write or move index files into a true base. Use the dataset root or a \
+                 registered is_dataset_root=false base, or keep the table in the legacy layout.",
+                self.parts.name, base.path
+            )));
+        }
+
+        let Some(group_id) = owner else {
+            return Ok(());
+        };
+        let Some(definition) = state.group_by_id(group_id) else {
+            return Err(ApplyError::Internal(lance_core::Error::internal(format!(
+                "AddIndexSegment resolved column group {group_id}, which is not in the working \
+                 definitions"
+            ))));
+        };
+        // Placement: `resolve_base` already proved an explicit base is
+        // registered, and the true-base guard above rejected a dataset-root
+        // layout base. A non-root group has no root placement, so its segment
+        // must name a base; an explicit fast base may differ from the group's
+        // data base.
+        if base_id.is_none()
+            && let Some(group_base) = definition.base_id
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for index '{}' names non-root column group {group_id}, which \
+                 lives on {}; a segment of a non-root group must name a registered \
+                 is_dataset_root=false base explicitly (its group's base or an explicit fast \
+                 base)",
+                self.parts.name,
+                describe_base(Some(group_base))
+            )));
+        }
+
+        let owners = top_level_owner_map(&state.schema().fields);
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, fields, covering_fields);
+        if let Some(field_id) = unmapped.first().copied() {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for index '{}' depends on field {field_id}, which is not a \
+                 schema field of the table; column group {group_id} cannot cover it",
+                self.parts.name
+            )));
+        }
+        if let Some((field_id, top_level)) = mapped
+            .iter()
+            .copied()
+            .find(|(_, top_level)| !definition.field_ids.contains(top_level))
+        {
+            return Err(ApplyError::rejected(format!(
+                "AddIndexSegment for index '{}' depends on field {field_id} (top-level field \
+                 {top_level}), which is not a member of column group {group_id} (members \
+                 {:?}); a group-owned index may only depend on its group's fields",
+                self.parts.name, definition.field_ids
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compute the segment's canonical `content_digest` from its files.
+    ///
+    /// A group-owned segment must record at least one file and every file must
+    /// carry a digest, so a relocation can prove the bytes are unchanged.
+    ///
+    /// The column-group layout applies the same rule to every new segment,
+    /// root/global included: a new segment without per-file digests cannot be
+    /// pinned, cached, or relocated, and digest-less data is only readable as
+    /// pre-existing legacy/imported metadata. On the legacy layout, a
+    /// root/global segment that records no files or leaves any file without a
+    /// digest carries no `content_digest`; when every file records a digest,
+    /// its digest is recorded too.
+    fn content_digest(
+        &self,
+        owner: Option<u32>,
+        column_group_layout: bool,
+    ) -> ApplyResult<Option<Vec<u8>>> {
+        let files = &self.parts.files;
+        if let Some(group_id) = owner {
+            if files.is_empty() {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for column-group {group_id} owned index '{}' records no \
+                     files; a group-owned segment must record at least one file with a \
+                     {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest so its content_digest can be \
+                     computed",
+                    self.parts.name
+                )));
+            }
+            if let Some(file) = files.iter().find(|file| file.digest.is_none()) {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for column-group {group_id} owned index '{}' leaves file \
+                     '{}' without a digest; every group-owned segment file must record its \
+                     {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest",
+                    self.parts.name, file.path
+                )));
+            }
+        } else if column_group_layout {
+            if files.is_empty() {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' on the column-group layout records no files; \
+                     every new segment, root/global included, must record at least one file \
+                     with a {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest so its content_digest \
+                     can be computed",
+                    self.parts.name
+                )));
+            }
+            if let Some(file) = files.iter().find(|file| file.digest.is_none()) {
+                return Err(ApplyError::rejected(format!(
+                    "AddIndexSegment for index '{}' on the column-group layout leaves file '{}' \
+                     without a digest; every new segment file, root/global included, must \
+                     record its {CONTENT_DIGEST_LEN}-byte BLAKE3-256 digest",
+                    self.parts.name, file.path
+                )));
+            }
+        } else if files.is_empty() || files.iter().any(|file| file.digest.is_none()) {
+            return Ok(None);
+        }
+        content_digest_of(files)
+            .map(Some)
+            .map_err(ApplyError::rejection)
     }
 
     /// Render the action's independent key/covering declaration as the
@@ -376,12 +569,54 @@ impl AddIndexSegment {
     /// Deletions, overlays and whole-fragment removals leave a trace a reader
     /// can act on, so they may still run alongside a build.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        // A segment owned by an existing group depends on that group's
+        // definition and data/index state staying as the writer saw them: a
+        // concurrent Update/Drop of the owner, or another write into the same
+        // group object, must conflict. A group minted in this operation is
+        // covered by the group action's own conservative footprint; a new
+        // definition has no committed part to depend on. A V2 group-owned
+        // index action does not touch the whole group set: a committed group
+        // change elsewhere must not block it.
+        let (column_group_id, minted_group) = match self.parts.column_group {
+            None => (None, false),
+            Some(Ref::Committed(id)) => match u32::try_from(id) {
+                Ok(group_id) => (Some(group_id), false),
+                // An out-of-range committed group id cannot name a live group;
+                // treating it as an unresolvable owner keeps it distinct from
+                // root/global rather than merging the two identities.
+                Err(_) => (None, true),
+            },
+            Some(Ref::Local(_)) => (None, true),
+        };
+        if let Some(group_id) = column_group_id {
+            footprint.touch_column_group_definition(group_id);
+            footprint.touch_column_group_data(group_id);
+        }
+        // A group-owned logical index keeps one base; root/global segments may
+        // sit on different bases, so their base is left out of the identity and
+        // compared per segment.
+        let (base_id, base_minted) = if column_group_id.is_some() || minted_group {
+            match self.parts.base {
+                None => (None, false),
+                Some(Ref::Committed(id)) => match u32::try_from(id) {
+                    Ok(base_id) => (Some(base_id), false),
+                    Err(_) => (None, true),
+                },
+                Some(Ref::Local(_)) => (None, true),
+            }
+        } else {
+            (None, false)
+        };
         footprint.claim_index_segment(
             self.parts.name.clone(),
             IndexIdentity {
                 fields: self.parts.fields.clone(),
                 covering_fields: self.parts.covering_fields.clone(),
                 index_details: self.parts.index_details.clone(),
+                column_group_id,
+                minted_group,
+                base_id,
+                base_minted,
             },
             self.parts.covered_fragments.clone(),
         );
@@ -470,10 +705,12 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                     path: file.path.clone(),
                     size_bytes: file.size_bytes,
                     file_metadata_size_bytes: file.file_metadata_size_bytes.map_or(0, NonZero::get),
+                    digest: file.digest.clone(),
                 })
                 .collect(),
             data_unchanged: !value.parts.data_change,
             base: value.parts.base.map(pb_actions::Ref::from),
+            column_group: value.parts.column_group.map(pb_actions::Ref::from),
             created_at: value
                 .parts
                 .created_at
@@ -537,9 +774,11 @@ impl TryFrom<pb_actions::AddIndexSegment> for AddIndexSegment {
                     path: file.path,
                     size_bytes: file.size_bytes,
                     file_metadata_size_bytes: NonZero::new(file.file_metadata_size_bytes),
+                    digest: file.digest,
                 })
                 .collect(),
             base: message.base.map(Ref::try_from).transpose()?,
+            column_group: message.column_group.map(Ref::try_from).transpose()?,
             created_at,
             dataset_version: message.dataset_version,
             minor_version: message.minor_version.unwrap_or_default(),
@@ -561,7 +800,31 @@ impl TryFrom<&IndexMetadata> for AddIndexSegmentParts {
                 metadata.uuid
             )));
         }
+        // `AddIndexSegment` carries ownership and per-file digests; apply
+        // recomputes the segment digest from those files. A recorded
+        // `content_digest` can therefore only be preserved when the files are
+        // present and hash to it.
+        let files = metadata.files.clone().unwrap_or_default();
+        if let Some(content_digest) = &metadata.content_digest {
+            if metadata.files.is_none() {
+                return Err(Error::not_supported(format!(
+                    "Index segment {} records a content_digest but no files; AddIndexSegment \
+                     recomputes the digest from its files, so the digest cannot be preserved \
+                     without them",
+                    metadata.uuid
+                )));
+            }
+            let computed = content_digest_of(&files)?;
+            if computed != *content_digest {
+                return Err(Error::invalid_input(format!(
+                    "Index segment {} records a content_digest that does not match its files; \
+                     converting to AddIndexSegment would publish a different digest",
+                    metadata.uuid
+                )));
+            }
+        }
         metadata.validate_covering_fields()?;
+        metadata.validate_content_digests()?;
         let fields = metadata
             .keyed_fields()
             .iter()
@@ -586,8 +849,11 @@ impl TryFrom<&IndexMetadata> for AddIndexSegmentParts {
             index_details: metadata.index_details.clone(),
             index_version: metadata.index_version,
             covered_fragments,
-            files: metadata.files.clone().unwrap_or_default(),
+            files,
             base: metadata.base_id.map(|id| Ref::Committed(u64::from(id))),
+            column_group: metadata
+                .column_group_id
+                .map(|id| Ref::Committed(u64::from(id))),
             created_at: metadata.created_at,
             dataset_version: Some(metadata.dataset_version),
             clustering_id: metadata
@@ -618,12 +884,12 @@ mod tests {
         btree_details, history, table, tagged_history, vector_details,
     };
     use crate::transaction::action::test_support::{
-        added_field, apply_with_indices, backed_manifest,
+        added_field, apply, apply_with_indices, backed_manifest, unbacked_manifest,
     };
     use crate::transaction::action::{
-        Action, AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AdjustIndexCoverage,
-        AdjustIndexCoverageParts, CompositeOperation, DropField, RemoveIndexSegment, ResetTable,
-        TombstoneFieldData, UserStep,
+        Action, AddBase, AddColumnGroup, AddDataFile, AddField, AddFragment, AddFragmentParts,
+        AdjustIndexCoverage, AdjustIndexCoverageParts, CompositeOperation, DropColumnGroup,
+        DropField, RemoveIndexSegment, ResetTable, TombstoneFieldData, UserStep,
     };
     use crate::transaction::test_support::{default_build_config, sample_index_metadata};
     use crate::transaction::{Operation, ReadVersionState, Transaction};
@@ -642,6 +908,7 @@ mod tests {
             covered_fragments: Some(vec![Ref::Committed(0)]),
             files: Vec::new(),
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             clustering_id: None,
@@ -683,6 +950,7 @@ mod tests {
                 path: "index.idx".into(),
                 size_bytes: 1024,
                 file_metadata_size_bytes: None,
+                digest: None,
             }],
             ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
         })
@@ -713,6 +981,180 @@ mod tests {
             clustering_id.is_some() || has_metadata
         );
         assert_eq!(next.reader_feature_flags & FLAG_OBJECT_METADATA, 0);
+    }
+
+    /// An owner named on the wire survives decoding and encoding in both
+    /// reference forms; a root/global segment keeps `column_group` absent.
+    #[test]
+    fn test_add_index_segment_column_group_roundtrips_on_the_wire() {
+        let base =
+            pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]));
+        assert!(base.column_group.is_none());
+
+        for reference in [Ref::Committed(3), Ref::Local(0)] {
+            let message = pb_actions::AddIndexSegment {
+                column_group: Some(pb_actions::Ref::from(reference)),
+                ..pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]))
+            };
+            let decoded = AddIndexSegment::try_from(message).unwrap();
+            assert_eq!(decoded.parts().column_group, Some(reference));
+            let roundtrip = pb_actions::AddIndexSegment::from(&decoded);
+            assert_eq!(
+                roundtrip.column_group,
+                Some(pb_actions::Ref::from(reference))
+            );
+        }
+    }
+
+    /// Per-file digests survive the action wire and apply. A root/global
+    /// segment that leaves a file digest-less stays digest-less; a segment
+    /// whose files all record digests gets a computed `content_digest`.
+    #[test]
+    fn test_add_index_segment_preserves_file_digests() {
+        let file = |digest: Option<Vec<u8>>| IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 1024,
+            file_metadata_size_bytes: None,
+            digest,
+        };
+        let digest = vec![0x5A; crate::format::CONTENT_DIGEST_LEN];
+        let action = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files: vec![file(Some(digest.clone())), file(None)],
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+
+        let message = pb_actions::AddIndexSegment::from(&action);
+        assert_eq!(message.files[0].digest, Some(digest.clone()));
+        assert_eq!(message.files[1].digest, None);
+        let decoded = AddIndexSegment::try_from(message).unwrap();
+        assert_eq!(decoded, action);
+        assert_eq!(decoded.parts().files[0].digest, Some(digest.clone()));
+
+        let (_, indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::AddIndexSegment(decoded)],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].files, Some(action.parts().files.clone()));
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(indices[0].content_digest, None);
+
+        let digested = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files: vec![file(Some(digest))],
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap();
+        let (_, indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::AddIndexSegment(digested)],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(
+            indices[0].content_digest,
+            Some(content_digest_of(&indices[0].files.clone().unwrap()).unwrap())
+        );
+    }
+
+    #[rstest]
+    #[case::empty(0)]
+    #[case::short(31)]
+    #[case::long(33)]
+    fn test_add_index_segment_rejects_malformed_file_digests(#[case] len: usize) {
+        let bad = IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 1024,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0xAB; len]),
+        };
+        let error = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files: vec![bad],
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("file 'index.idx' digest"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!("{len} bytes")),
+            "{error}"
+        );
+
+        // The wire path reaches the same check when the action is constructed.
+        let message = pb_actions::AddIndexSegment {
+            files: vec![pb::IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 1024,
+                file_metadata_size_bytes: 0,
+                digest: Some(vec![0xAB; len]),
+            }],
+            ..pb_actions::AddIndexSegment::from(&segment("by_a", vec![FieldRef::Committed(0)]))
+        };
+        let error = AddIndexSegment::try_from(message).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("file 'index.idx' digest"),
+            "{error}"
+        );
+    }
+
+    /// Converting an `IndexMetadata` to this action preserves the owner and
+    /// per-file digests. A recorded `content_digest` can only be represented
+    /// when its files are present and hash to it; apply recomputes it.
+    #[test]
+    fn test_metadata_owner_and_digest_convert_to_add_index_segment() {
+        let files = vec![IndexFile {
+            path: "index.idx".into(),
+            size_bytes: 16,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![0x22; crate::format::CONTENT_DIGEST_LEN]),
+        }];
+        let content_digest = content_digest_of(&files).unwrap();
+        let mut owned = sample_index_metadata("by_a");
+        owned.column_group_id = Some(3);
+        owned.files = Some(files.clone());
+        owned.content_digest = Some(content_digest);
+        let action = AddIndexSegment::from_metadata_unchecked(&owned).unwrap();
+        assert_eq!(action.parts().column_group, Some(Ref::Committed(3)));
+        assert_eq!(action.parts().files, files);
+
+        // Ownership is carried even when the legacy entry has no files; apply
+        // enforces the group-owned digest requirement, not the conversion.
+        let mut owner_only = sample_index_metadata("by_a");
+        owner_only.column_group_id = Some(3);
+        let action = AddIndexSegment::from_metadata_unchecked(&owner_only).unwrap();
+        assert_eq!(action.parts().column_group, Some(Ref::Committed(3)));
+
+        // A content_digest without files cannot be preserved.
+        let mut digested = sample_index_metadata("by_a");
+        digested.content_digest = Some(vec![0x11; crate::format::CONTENT_DIGEST_LEN]);
+        let error = AddIndexSegment::from_metadata_unchecked(&digested).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("no files"), "{error}");
+        assert!(error.to_string().contains("content_digest"), "{error}");
+
+        // A content_digest that disagrees with the files cannot be preserved.
+        let mut mismatched = sample_index_metadata("by_a");
+        mismatched.files = Some(files.clone());
+        mismatched.content_digest = Some(vec![0x11; crate::format::CONTENT_DIGEST_LEN]);
+        let error = AddIndexSegment::from_metadata_unchecked(&mismatched).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("does not match its files"),
+            "{error}"
+        );
+
+        // Per-file digests without a recorded content_digest still convert;
+        // apply computes the digest from the files.
+        let mut with_file_digest = sample_index_metadata("by_a");
+        with_file_digest.files = Some(files.clone());
+        let action = AddIndexSegment::from_metadata_unchecked(&with_file_digest).unwrap();
+        assert_eq!(action.parts().files, files);
     }
 
     /// The stated minor version is recorded on a table that tracks minor
@@ -1457,7 +1899,11 @@ mod tests {
 
         assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
         assert!(
-            error.to_string().contains("added once"),
+            error.to_string().contains("cannot be replaced"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.to_string().contains("content_digest"),
             "unexpected error: {error}"
         );
     }
@@ -1725,5 +2171,954 @@ mod tests {
             history.into_iter().collect(),
         )
         .unwrap();
+    }
+
+    fn manifest_with_bases(bases: &[(u32, &str, bool)]) -> crate::format::Manifest {
+        let mut manifest = unbacked_manifest();
+        for (id, path, is_dataset_root) in bases {
+            manifest.base_paths.insert(
+                *id,
+                BasePath::new(*id, (*path).into(), None, *is_dataset_root),
+            );
+        }
+        manifest
+    }
+
+    fn rooted_group(local: u32, fields: Vec<FieldRef>) -> Action {
+        Action::AddColumnGroup(
+            AddColumnGroup::try_new(local, String::new(), String::new(), fields, None).unwrap(),
+        )
+    }
+
+    fn group_on_base(local: u32, fields: Vec<FieldRef>, base: Ref) -> Action {
+        Action::AddColumnGroup(
+            AddColumnGroup::try_new(local, String::new(), String::new(), fields, Some(base))
+                .unwrap(),
+        )
+    }
+
+    fn digest_file(path: &str, digest: u8) -> IndexFile {
+        IndexFile {
+            path: path.into(),
+            size_bytes: 16,
+            file_metadata_size_bytes: None,
+            digest: Some(vec![digest; CONTENT_DIGEST_LEN]),
+        }
+    }
+
+    fn owned_segment(
+        name: &str,
+        fields: Vec<FieldRef>,
+        owner: Option<Ref>,
+        base: Option<Ref>,
+        files: Vec<IndexFile>,
+    ) -> AddIndexSegment {
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files,
+            column_group: owner,
+            base,
+            ..segment(name, fields).into_parts()
+        })
+        .unwrap()
+    }
+
+    fn segment_covering(
+        name: &str,
+        uuid: Uuid,
+        covered: Vec<Ref>,
+        base: Option<Ref>,
+        files: Vec<IndexFile>,
+    ) -> AddIndexSegment {
+        AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            uuid,
+            covered_fragments: Some(covered),
+            base,
+            files,
+            column_group: None,
+            ..segment(name, vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap()
+    }
+
+    fn committed_segment(
+        uuid: Uuid,
+        name: &str,
+        covered: u32,
+        base: Option<u32>,
+        files: Option<Vec<IndexFile>>,
+        owner: Option<u32>,
+    ) -> IndexMetadata {
+        let mut metadata = sample_index_metadata(name);
+        metadata.uuid = uuid;
+        metadata.dataset_version = 1;
+        metadata.created_at = None;
+        metadata.fragment_bitmap = Some([covered].into_iter().collect());
+        metadata.base_id = base;
+        metadata.column_group_id = owner;
+        if let Some(files) = files {
+            metadata.content_digest = Some(content_digest_of(&files).unwrap());
+            metadata.files = Some(files);
+        }
+        metadata
+    }
+
+    #[test]
+    fn test_group_owned_segment_resolves_local_and_committed_owners() {
+        let files = vec![digest_file("index.idx", 0x11)];
+        let (next, indices) = apply_with_indices(
+            &unbacked_manifest(),
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    None,
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, None);
+        assert_eq!(indices[0].files, Some(files.clone()));
+        assert_eq!(
+            indices[0].content_digest,
+            Some(content_digest_of(&files).unwrap())
+        );
+        assert_eq!(next.column_groups.len(), 1);
+        assert_eq!(next.max_column_group_id, Some(0));
+
+        // A later operation names the committed group by id.
+        let (_, indices) = apply_with_indices(
+            &next,
+            vec![Action::AddIndexSegment(owned_segment(
+                "by_b",
+                vec![FieldRef::Committed(0)],
+                Some(Ref::Committed(0)),
+                None,
+                files,
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].column_group_id, Some(0));
+    }
+
+    #[test]
+    fn test_root_global_segment_keeps_upstream_behavior() {
+        let files = vec![digest_file("index.idx", 0x21)];
+        // Root/global with digest-bearing files records content_digest.
+        let (_, indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(1),
+                vec![Ref::Committed(0)],
+                None,
+                files.clone(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(indices[0].base_id, None);
+        assert_eq!(
+            indices[0].content_digest,
+            Some(content_digest_of(&files).unwrap())
+        );
+
+        // Root/global without digests stays allowed on the legacy layout.
+        let (_, indices) = apply_with_indices(
+            &backed_manifest(),
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(2),
+                vec![Ref::Committed(0)],
+                None,
+                Vec::new(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(indices[0].content_digest, None);
+    }
+
+    /// Placement is independent of ownership: a group-owned segment may live
+    /// on its group's data base or on any other registered false base (an
+    /// explicit fast base). A non-root group has no root placement; a root
+    /// group may keep the root or use a false base.
+    #[test]
+    fn test_group_owned_segment_placement_allows_explicit_fast_bases() {
+        let manifest = manifest_with_bases(&[
+            (1, "s3://bucket/base1", false),
+            (2, "s3://bucket/base2", false),
+        ]);
+        let files = vec![digest_file("index.idx", 0x31)];
+
+        // A non-root group requires the base to be named explicitly: no root
+        // placement.
+        let error = apply_with_indices(
+            &manifest,
+            vec![
+                group_on_base(0, vec![FieldRef::Committed(0)], Ref::Committed(1)),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    None,
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("non-root group must name a registered is_dataset_root=false base"),
+            "{error}"
+        );
+
+        // Naming the group's base succeeds (co-located).
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                group_on_base(0, vec![FieldRef::Committed(0)], Ref::Committed(1)),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    Some(Ref::Committed(1)),
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, Some(1));
+
+        // A different registered false base is an explicit fast base and is
+        // accepted: ownership and placement are independent.
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                group_on_base(0, vec![FieldRef::Committed(0)], Ref::Committed(1)),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    Some(Ref::Committed(2)),
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, Some(2));
+
+        // A root group may place its segment at the dataset root.
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    None,
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, None);
+
+        // A root group may also use a registered false base (explicit fast).
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    Some(Ref::Committed(2)),
+                    files,
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, Some(2));
+    }
+
+    #[test]
+    fn test_group_owned_segment_dependencies_must_be_members() {
+        let files = vec![digest_file("index.idx", 0x41)];
+        // Add field 1; a group over field 0 cannot own an index over field 1.
+        let error = apply_with_indices(
+            &unbacked_manifest(),
+            vec![
+                Action::AddField(AddField::new(0, added_field("b"))),
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_b",
+                    vec![FieldRef::Local(0)],
+                    Some(Ref::Local(0)),
+                    None,
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a member of column group 0"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("top-level field 1"), "{error}");
+
+        // A covering dependency counts too.
+        let error = apply_with_indices(
+            &unbacked_manifest(),
+            vec![
+                Action::AddField(AddField::new(0, added_field("b"))),
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        covering_fields: vec![FieldRef::Local(0)],
+                        files: files.clone(),
+                        column_group: Some(Ref::Local(0)),
+                        ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    })
+                    .unwrap(),
+                ),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("not a member of column group 0"),
+            "{error}"
+        );
+
+        // Both fields in the group: the covering dependency is covered.
+        let (_, indices) = apply_with_indices(
+            &unbacked_manifest(),
+            vec![
+                Action::AddField(AddField::new(0, added_field("b"))),
+                rooted_group(0, vec![FieldRef::Committed(0), FieldRef::Local(0)]),
+                Action::AddIndexSegment(
+                    AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                        covering_fields: vec![FieldRef::Local(0)],
+                        files,
+                        column_group: Some(Ref::Local(0)),
+                        ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+                    })
+                    .unwrap(),
+                ),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].covering_fields, vec![1]);
+
+        // A nested field counts through its top-level ancestor.
+        let mut nested = unbacked_manifest();
+        nested.schema = lance_core::datatypes::Schema::try_from(&arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int32, true),
+            arrow_schema::Field::new(
+                "s",
+                arrow_schema::DataType::Struct(
+                    vec![arrow_schema::Field::new(
+                        "child",
+                        arrow_schema::DataType::Int32,
+                        true,
+                    )]
+                    .into(),
+                ),
+                true,
+            ),
+        ]))
+        .unwrap();
+        let parent_id = nested.schema.field("s").unwrap().id;
+        let child_id = nested.schema.field("s").unwrap().children[0].id;
+        let (_, indices) = apply_with_indices(
+            &nested,
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(parent_id)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_child",
+                    vec![FieldRef::Committed(child_id)],
+                    Some(Ref::Local(0)),
+                    None,
+                    vec![digest_file("index.idx", 0x42)],
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].fields, vec![child_id]);
+    }
+
+    #[test]
+    fn test_group_owned_segment_requires_files_and_digests() {
+        // No files: there is nothing to digest or relocate.
+        let error = apply_with_indices(
+            &unbacked_manifest(),
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    None,
+                    Vec::new(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("records no files"), "{error}");
+
+        // A file without a digest is rejected.
+        let error = apply_with_indices(
+            &unbacked_manifest(),
+            vec![
+                rooted_group(0, vec![FieldRef::Committed(0)]),
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                    None,
+                    vec![IndexFile {
+                        path: "index.idx".into(),
+                        size_bytes: 16,
+                        file_metadata_size_bytes: None,
+                        digest: None,
+                    }],
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("without a digest"), "{error}");
+        assert!(error.to_string().contains("index.idx"), "{error}");
+
+        // A malformed digest is rejected when the action is built.
+        let error = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            files: vec![IndexFile {
+                path: "index.idx".into(),
+                size_bytes: 16,
+                file_metadata_size_bytes: None,
+                digest: Some(vec![0xAB; 31]),
+            }],
+            column_group: Some(Ref::Local(0)),
+            ..segment("by_a", vec![FieldRef::Committed(0)]).into_parts()
+        })
+        .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn test_column_group_layout_root_global_segment_requires_digests() {
+        // An empty LB (a group was created and dropped) is still the
+        // column-group layout; root/global segments it adds are new writes and
+        // must carry the full content identity.
+        let b_layout = apply(
+            &unbacked_manifest(),
+            vec![rooted_group(0, vec![FieldRef::Committed(0)])],
+        )
+        .unwrap();
+        let empty_lb = apply(
+            &b_layout,
+            vec![Action::DropColumnGroup(DropColumnGroup::new(
+                Ref::Committed(0),
+            ))],
+        )
+        .unwrap();
+        assert!(empty_lb.has_column_groups(), "dropping the group keeps LB");
+
+        // No files recorded: rejected.
+        let error = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(10),
+                vec![Ref::Committed(0)],
+                None,
+                Vec::new(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("records no files"), "{error}");
+        assert!(error.to_string().contains("column-group layout"), "{error}");
+
+        // A file without a digest: rejected.
+        let error = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(11),
+                vec![Ref::Committed(0)],
+                None,
+                vec![IndexFile {
+                    path: "index.idx".into(),
+                    size_bytes: 16,
+                    file_metadata_size_bytes: None,
+                    digest: None,
+                }],
+            ))],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("without a digest"), "{error}");
+        assert!(error.to_string().contains("index.idx"), "{error}");
+
+        // The same rejection applies after every group is dropped (empty LB).
+        let error = apply_with_indices(
+            &empty_lb,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(12),
+                vec![Ref::Committed(0)],
+                None,
+                Vec::new(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("records no files"), "{error}");
+        assert!(error.to_string().contains("column-group layout"), "{error}");
+
+        // Digest-bearing root/global files are accepted and pinned.
+        let files = vec![digest_file("index.idx", 0x77)];
+        let (_, indices) = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(13),
+                vec![Ref::Committed(0)],
+                None,
+                files.clone(),
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(
+            indices[0].content_digest,
+            Some(content_digest_of(&files).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_true_base_target_is_rejected_on_column_group_layout() {
+        let files = vec![digest_file("index.idx", 0x51)];
+        let b_layout = apply(
+            &unbacked_manifest(),
+            vec![rooted_group(0, vec![FieldRef::Committed(0)])],
+        )
+        .unwrap();
+        let true_base = Action::AddBase(AddBase::new(
+            0,
+            BasePath::new(0, "s3://bucket/root-base".into(), None, true),
+        ));
+        let error = apply_with_indices(
+            &b_layout,
+            vec![
+                true_base,
+                Action::AddIndexSegment(owned_segment(
+                    "by_a",
+                    vec![FieldRef::Committed(0)],
+                    None,
+                    Some(Ref::Local(0)),
+                    files.clone(),
+                )),
+            ],
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("is_dataset_root=true"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("true base"), "{error}");
+
+        // A column-group layout root/global segment may still target a false base.
+        let b_with_false = apply(
+            &manifest_with_bases(&[(1, "s3://bucket/base1", false)]),
+            vec![rooted_group(0, vec![FieldRef::Committed(0)])],
+        )
+        .unwrap();
+        let (_, indices) = apply_with_indices(
+            &b_with_false,
+            vec![Action::AddIndexSegment(owned_segment(
+                "by_a",
+                vec![FieldRef::Committed(0)],
+                None,
+                Some(Ref::Committed(1)),
+                files,
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].column_group_id, None);
+        assert_eq!(indices[0].base_id, Some(1));
+
+        // The legacy layout keeps its existing true-base behavior.
+        let l0 = manifest_with_bases(&[(1, "s3://bucket/root-base", true)]);
+        let (_, indices) = apply_with_indices(
+            &l0,
+            vec![Action::AddIndexSegment(owned_segment(
+                "by_a",
+                vec![FieldRef::Committed(0)],
+                None,
+                Some(Ref::Committed(1)),
+                vec![digest_file("index.idx", 0x52)],
+            ))],
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(indices[0].base_id, Some(1));
+    }
+
+    #[test]
+    fn test_relocation_reuses_committed_uuid_only_for_same_content() {
+        let manifest = manifest_with_bases(&[(1, "s3://bucket/base1", false)]);
+        let files = vec![digest_file("index.idx", 0x61)];
+        let uuid = Uuid::from_u128(0x61);
+        let existing = committed_segment(uuid, "by_a", 0, None, Some(files.clone()), None);
+
+        // Same UUID, same content/owner, base moved: allowed.
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                uuid,
+                vec![Ref::Committed(0)],
+                Some(Ref::Committed(1)),
+                files.clone(),
+            ))],
+            vec![existing.clone()],
+        )
+        .unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].uuid, uuid);
+        assert_eq!(indices[0].base_id, Some(1));
+        assert_eq!(
+            indices[0].content_digest,
+            Some(content_digest_of(&files).unwrap())
+        );
+        assert_eq!(indices[0].fragment_bitmap, existing.fragment_bitmap);
+
+        // Same UUID, different content: rejected.
+        let error = apply_with_indices(
+            &manifest,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                uuid,
+                vec![Ref::Committed(0)],
+                Some(Ref::Committed(1)),
+                vec![digest_file("index.idx", 0x62)],
+            ))],
+            vec![existing.clone()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be replaced"), "{error}");
+        assert!(
+            error.to_string().contains("content_digest changed"),
+            "{error}"
+        );
+
+        // Same UUID, different owner: rejected.
+        let b_manifest = apply(
+            &manifest,
+            vec![rooted_group(0, vec![FieldRef::Committed(0)])],
+        )
+        .unwrap();
+        let error = apply_with_indices(
+            &b_manifest,
+            vec![Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    uuid,
+                    name: "by_a".into(),
+                    fields: vec![FieldRef::Committed(0)],
+                    covering_fields: Vec::new(),
+                    index_details: None,
+                    index_version: 1,
+                    covered_fragments: Some(vec![Ref::Committed(0)]),
+                    files: files.clone(),
+                    base: None,
+                    column_group: Some(Ref::Committed(0)),
+                    created_at: None,
+                    dataset_version: None,
+                    clustering_id: None,
+                    metadata: Default::default(),
+                    data_change: false,
+                    minor_version: 0,
+                })
+                .unwrap(),
+            )],
+            vec![existing.clone()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be replaced"), "{error}");
+        assert!(error.to_string().contains("owner changed"), "{error}");
+
+        // Same UUID, a non-placement field changed: rejected.
+        let error = apply_with_indices(
+            &manifest,
+            vec![Action::AddIndexSegment(
+                AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+                    metadata: Arc::new(HashMap::from([("k".into(), "v".into())])),
+                    ..segment_covering(
+                        "by_a",
+                        uuid,
+                        vec![Ref::Committed(0)],
+                        Some(Ref::Committed(1)),
+                        files.clone(),
+                    )
+                    .into_parts()
+                })
+                .unwrap(),
+            )],
+            vec![existing.clone()],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fields other than base_id and files changed"),
+            "{error}"
+        );
+
+        // Removing the segment and re-adding the same UUID is held to the same rule.
+        let (_, indices) = apply_with_indices(
+            &manifest,
+            vec![
+                Action::RemoveIndexSegment(
+                    RemoveIndexSegment::try_new_unchecked(uuid, "by_a", false).unwrap(),
+                ),
+                Action::AddIndexSegment(segment_covering(
+                    "by_a",
+                    uuid,
+                    vec![Ref::Committed(0)],
+                    Some(Ref::Committed(1)),
+                    files.clone(),
+                )),
+            ],
+            vec![existing.clone()],
+        )
+        .unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].base_id, Some(1));
+
+        let error = apply_with_indices(
+            &manifest,
+            vec![
+                Action::RemoveIndexSegment(
+                    RemoveIndexSegment::try_new_unchecked(uuid, "by_a", false).unwrap(),
+                ),
+                Action::AddIndexSegment(segment_covering(
+                    "by_a",
+                    uuid,
+                    vec![Ref::Committed(0)],
+                    Some(Ref::Committed(1)),
+                    vec![digest_file("index.idx", 0x63)],
+                )),
+            ],
+            vec![existing.clone()],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cannot be replaced"), "{error}");
+
+        // Re-adding the exact same location/content is not a relocation.
+        let error = apply_with_indices(
+            &manifest,
+            vec![
+                Action::RemoveIndexSegment(
+                    RemoveIndexSegment::try_new_unchecked(uuid, "by_a", false).unwrap(),
+                ),
+                Action::AddIndexSegment(segment_covering(
+                    "by_a",
+                    uuid,
+                    vec![Ref::Committed(0)],
+                    None,
+                    files.clone(),
+                )),
+            ],
+            vec![existing.clone()],
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("neither base_id nor files changed"),
+            "{error}"
+        );
+
+        // A fresh UUID still adds normally alongside the old segment.
+        let mut two = two_fragment_manifest();
+        two.base_paths
+            .insert(1, BasePath::new(1, "s3://bucket/base1".into(), None, false));
+        let (_, indices) = apply_with_indices(
+            &two,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(0x64),
+                vec![Ref::Committed(1)],
+                None,
+                files,
+            ))],
+            vec![existing],
+        )
+        .unwrap();
+        assert_eq!(indices.len(), 2);
+    }
+
+    #[test]
+    fn test_segment_sets_must_agree_on_owner_and_base() {
+        let files = vec![digest_file("index.idx", 0x71)];
+
+        // Owner mismatch: a root/global segment and a group-owned one under the
+        // same logical index name.
+        let two = two_fragment_manifest();
+        let b_layout = apply(&two, vec![rooted_group(0, vec![FieldRef::Committed(0)])]).unwrap();
+        let root_segment = committed_segment(
+            Uuid::from_u128(0x71),
+            "by_a",
+            0,
+            None,
+            Some(vec![digest_file("index.idx", 0x72)]),
+            None,
+        );
+        let error = apply_with_indices(
+            &b_layout,
+            vec![Action::AddIndexSegment(owned_segment(
+                "by_a",
+                vec![FieldRef::Committed(0)],
+                Some(Ref::Committed(0)),
+                None,
+                files.clone(),
+            ))],
+            vec![root_segment],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("same owner"), "{error}");
+
+        // Base mismatch: two group-owned segments of one index on different
+        // bases (a Q4 intermediate state before the index relocation lands).
+        let manifest = manifest_with_bases(&[
+            (1, "s3://bucket/base1", false),
+            (2, "s3://bucket/base2", false),
+        ]);
+        let b_on_base2 = apply(
+            &manifest,
+            vec![group_on_base(
+                0,
+                vec![FieldRef::Committed(0)],
+                Ref::Committed(2),
+            )],
+        )
+        .unwrap();
+        let old_group_segment = committed_segment(
+            Uuid::from_u128(0x73),
+            "by_a",
+            0,
+            Some(1),
+            Some(vec![digest_file("index.idx", 0x74)]),
+            Some(0),
+        );
+        let error = apply_with_indices(
+            &b_on_base2,
+            vec![Action::AddIndexSegment(owned_segment(
+                "by_a",
+                vec![FieldRef::Committed(0)],
+                Some(Ref::Committed(0)),
+                Some(Ref::Committed(2)),
+                files.clone(),
+            ))],
+            vec![old_group_segment],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("must share one base"), "{error}");
+
+        // Root/global segments may sit on different bases.
+        let mut l0 = two_fragment_manifest();
+        l0.base_paths
+            .insert(1, BasePath::new(1, "s3://bucket/base1".into(), None, false));
+        let root_on_root = committed_segment(
+            Uuid::from_u128(0x75),
+            "by_a",
+            0,
+            None,
+            Some(vec![digest_file("index.idx", 0x76)]),
+            None,
+        );
+        let (_, indices) = apply_with_indices(
+            &l0,
+            vec![Action::AddIndexSegment(segment_covering(
+                "by_a",
+                Uuid::from_u128(0x77),
+                vec![Ref::Committed(1)],
+                Some(Ref::Committed(1)),
+                files,
+            ))],
+            vec![root_on_root],
+        )
+        .unwrap();
+        assert_eq!(indices.len(), 2);
+        assert_eq!(indices[0].base_id, None);
+        assert_eq!(indices[1].base_id, Some(1));
+    }
+
+    /// `AdjustIndexCoverage` stays a coverage-only exception: it keeps the
+    /// owner, base, files and content digest of a group-owned segment.
+    #[test]
+    fn test_coverage_only_adjustment_keeps_owner_base_and_digest() {
+        let two = two_fragment_manifest();
+        let b_layout = apply(&two, vec![rooted_group(0, vec![FieldRef::Committed(0)])]).unwrap();
+        let files = vec![digest_file("index.idx", 0x81)];
+        let existing = committed_segment(
+            Uuid::from_u128(0x82),
+            "by_a",
+            0,
+            None,
+            Some(files.clone()),
+            Some(0),
+        );
+        let digest = existing.content_digest.clone();
+        let action = Action::AdjustIndexCoverage(
+            AdjustIndexCoverage::try_new_unchecked(AdjustIndexCoverageParts {
+                uuid: existing.uuid,
+                name: "by_a".into(),
+                add_fragments: vec![],
+                remove_fragments: vec![0],
+                fields: vec![FieldRef::Committed(0)],
+                covering_fields: vec![],
+            })
+            .unwrap(),
+        );
+        let (_, indices) = apply_with_indices(&b_layout, vec![action], vec![existing]).unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].column_group_id, Some(0));
+        assert_eq!(indices[0].base_id, None);
+        assert_eq!(indices[0].files, Some(files));
+        assert_eq!(indices[0].content_digest, digest);
+        assert_eq!(indices[0].fragment_bitmap, Some(Default::default()));
     }
 }

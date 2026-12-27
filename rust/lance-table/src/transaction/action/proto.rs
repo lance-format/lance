@@ -209,12 +209,13 @@ mod tests {
     use crate::system_index::mem_wal::CompactedSsTable;
     use crate::transaction::UpdateMap;
     use crate::transaction::action::{
-        AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
-        AddIndexSegment, AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage,
+        AddBase, AddClustering, AddColumnGroup, AddDataFile, AddField, AddFragment,
+        AddFragmentParts, AddIndexSegment, AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage,
         AdjustIndexCoverageParts, AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate,
-        DropField, DropIndex, RefreshRowVersionMetadata, RemoveFragment, RemoveIndexSegment,
-        ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile,
-        TombstoneFieldData, UpdateCompactedSsTables,
+        DropColumnGroup, DropField, DropIndex, RefreshRowVersionMetadata, RemoveFragment,
+        RemoveIndexSegment, ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection,
+        SelectedRows, SetDeletionFile, TombstoneFieldData, UpdateColumnGroup,
+        UpdateCompactedSsTables,
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use chrono::DateTime;
@@ -245,6 +246,29 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            Action::AddColumnGroup(
+                AddColumnGroup::try_new(
+                    0,
+                    "price".into(),
+                    "v1".into(),
+                    vec![FieldRef::Committed(0), FieldRef::Local(3)],
+                    Some(Ref::Local(1)),
+                )
+                .unwrap(),
+            ),
+            Action::UpdateColumnGroup(
+                UpdateColumnGroup::try_new(
+                    Ref::Local(0),
+                    Some("cost".into()),
+                    Some("v2".into()),
+                    vec![FieldRef::Local(3)],
+                    vec![FieldRef::Committed(1)],
+                    Some(Ref::Committed(2)),
+                    false,
+                )
+                .unwrap(),
+            ),
+            Action::DropColumnGroup(DropColumnGroup::new(Ref::Committed(7))),
             Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 10,
@@ -345,8 +369,10 @@ mod tests {
                         path: "index.idx".into(),
                         size_bytes: 512,
                         file_metadata_size_bytes: std::num::NonZero::new(128),
+                        digest: None,
                     }],
                     base: Some(Ref::Local(1)),
+                    column_group: None,
                     created_at: DateTime::from_timestamp_millis(1_700_000_000_000),
                     dataset_version: Some(3),
                     clustering_id,
@@ -501,6 +527,53 @@ mod tests {
         let round_tripped = CompositeOperation::try_from(message).unwrap();
 
         assert_eq!(round_tripped, operation);
+    }
+
+    #[test]
+    fn test_column_group_actions_use_provisional_tags_30_to_32() {
+        let actions = [
+            Action::AddColumnGroup(
+                AddColumnGroup::try_new(
+                    0,
+                    "price".into(),
+                    "v1".into(),
+                    vec![FieldRef::Committed(0)],
+                    Some(Ref::Local(0)),
+                )
+                .unwrap(),
+            ),
+            Action::UpdateColumnGroup(
+                UpdateColumnGroup::try_new(
+                    Ref::Committed(3),
+                    Some("cost".into()),
+                    None,
+                    vec![FieldRef::Local(0)],
+                    vec![FieldRef::Committed(1)],
+                    None,
+                    true,
+                )
+                .unwrap(),
+            ),
+            Action::DropColumnGroup(DropColumnGroup::new(Ref::Committed(0))),
+        ];
+        for (action, expected_tag) in actions.iter().zip([30u32, 31, 32]) {
+            let wire = pb_actions::Action::from(action);
+            let bytes = wire.encode_to_vec();
+            let (tag, _) = prost::encoding::decode_key(&mut bytes.as_slice()).unwrap();
+            assert_eq!(tag, expected_tag, "unexpected tag for {action}");
+            let decoded = pb_actions::Action::decode(bytes.as_slice()).unwrap();
+            assert_eq!(Action::try_from(decoded).unwrap(), *action);
+        }
+        // The group messages live under their own names and round-trip through
+        // their oneof variants.
+        let operation = CompositeOperation::new(vec![UserStep::new(
+            "groups",
+            vec![actions[0].clone(), actions[1].clone(), actions[2].clone()],
+        )]);
+        let message = pb_actions::CompositeOperation::from(&operation);
+        let encoded = message.encode_to_vec();
+        let decoded = pb_actions::CompositeOperation::decode(encoded.as_slice()).unwrap();
+        assert_eq!(CompositeOperation::try_from(decoded).unwrap(), operation);
     }
 
     #[test]

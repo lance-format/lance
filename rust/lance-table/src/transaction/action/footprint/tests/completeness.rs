@@ -158,12 +158,18 @@ fn wider_parts(part: &Part) -> Vec<Part> {
             wider
         }
         Part::BaseName(_) | Part::BaseLocation(_) => vec![],
+        // Declaring the whole column-group state covers every finer group part.
+        Part::ColumnGroupName
+        | Part::ColumnGroupDefinition(_)
+        | Part::ColumnGroupData(_)
+        | Part::ColumnGroupFieldData(_) => vec![Part::ColumnGroupSet],
         Part::Schema
         | Part::Fragments
         | Part::Map(_)
         | Part::Overlays(_)
         | Part::IndexedFieldData { .. }
-        | Part::FieldTypeIdentity(_) => unreachable!("{part:?} is left to finer parts"),
+        | Part::FieldTypeIdentity(_)
+        | Part::ColumnGroupSet => unreachable!("{part:?} is left to finer parts"),
     }
 }
 

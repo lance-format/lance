@@ -62,7 +62,18 @@ impl DropIndex {
     /// other claim on the same name, in either order. Nothing else is written:
     /// the segments it removes are whatever the index holds at apply.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
-        footprint.rewrite_index(self.name.clone());
+        // The action names no owner: resolve it from the read version's index
+        // listing. A group-owned index claims its group's definition and
+        // data/index state; an unknown name claims every read group
+        // conservatively, and a root/global index claims none.
+        let owner = footprint.resolve_index_name(&self.name);
+        footprint.touch_index_ownership(&owner);
+        footprint.rewrite_index_with(
+            self.name.clone(),
+            owner.column_group_id,
+            owner.dependency_fields.clone(),
+        );
+        footprint.forbid_group_change_over(owner.dependency_fields.iter().copied());
     }
 }
 

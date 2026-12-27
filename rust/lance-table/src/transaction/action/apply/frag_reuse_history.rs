@@ -268,6 +268,8 @@ impl WorkingManifest {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         if is_tagged(&entry) && !rebound_fields.is_empty() {
             self.withdraw_along_lineage(&entry, ledger, rebound_fields);

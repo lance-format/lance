@@ -143,11 +143,11 @@ impl ::prost::Name for KeyExistenceFilter {
     }
 }
 ///
-/// A reference to a counter-allocated fragment, base, or clustering id that
+/// A reference to a counter-allocated fragment, base, clustering, or column-group id that
 /// may not be committed yet. Field ids use `FieldRef`.
 ///
 /// `committed` is an already-assigned id. `local` is a placeholder token minted
-/// by an `AddFragment`, `AddBase`, or `AddClustering` action earlier in the same
+/// by an `AddFragment`, `AddBase`, `AddClustering`, or `AddColumnGroup` action earlier in the same
 /// `CompositeOperation`; it resolves to a freshly-allocated committed id at
 /// apply, and re-resolves against the target's counters on merge/rebase. `local` tokens are scoped to a single
 /// `CompositeOperation` and must be distinct within it per id space; apply
@@ -278,11 +278,17 @@ impl ::prost::Name for UserStep {
 /// original variants: older readers recognize those variants and silently skip
 /// the fields. The distinct variants instead make older readers reject the
 /// action, including metadata-only additions without AddClustering.
+///
+/// The column-group actions AddColumnGroup, UpdateColumnGroup and
+/// DropColumnGroup carry the provisional tags 30, 31 and 32 (PROVISIONAL;
+/// pending a maintainer allocation that avoids tags 28 and 29 claimed by
+/// in-flight work, and coexists with `#12768`'s field 28 / bit 27 in the
+/// manifest). They belong to the complete column-group layout (B).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 30, 31, 32, 23, 24, 17, 18, 20, 19, 21"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -337,6 +343,13 @@ pub mod action {
         AdjustIndexCoverage(super::AdjustIndexCoverage),
         #[prost(message, tag = "22")]
         DropIndex(super::DropIndex),
+        /// -- Column groups (complete column-group layout; provisional tags) --
+        #[prost(message, tag = "30")]
+        AddColumnGroup(super::AddColumnGroup),
+        #[prost(message, tag = "31")]
+        UpdateColumnGroup(super::UpdateColumnGroup),
+        #[prost(message, tag = "32")]
+        DropColumnGroup(super::DropColumnGroup),
         /// -- Fragment reuse history (not an index on this wire; see below) --
         #[prost(message, tag = "23")]
         AppendFragReuseTransition(super::AppendFragReuseTransition),
@@ -621,6 +634,127 @@ impl ::prost::Name for AddClustering {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.AddClustering".into()
+    }
+}
+///
+/// Mint a new column-group definition in the complete column-group layout (B).
+///
+/// This action family is PROVISIONAL: the wire tags are pending a maintainer
+/// allocation. The group id is allocated by apply from the manifest's
+/// `max_column_group_id` high-water mark; the action carries a `local` token
+/// that later actions in the same operation name the group by. Replay onto a
+/// newer version allocates a fresh id and re-resolves every `Ref::Local`.
+///
+/// Apply validates that every member field exists, is top-level and is not a
+/// system column, belongs to no other group (including groups minted earlier in
+/// this operation), that the non-empty `(name, version)` key is unique in the
+/// dataset, that `base` is omitted (the dataset root) or names a registered
+/// `is_dataset_root = false` base, and that a group placed on a base contains no
+/// blob or spilled row-lineage data. Group objects are written at publish, not
+/// by apply.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AddColumnGroup {
+    /// Placeholder token for the new group id, in the column-group id space.
+    #[prost(uint32, tag = "1")]
+    pub local: u32,
+    /// Group name; empty together with `version` for an anonymous group.
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// Group version; empty together with `name` for an anonymous group.
+    #[prost(string, tag = "3")]
+    pub version: ::prost::alloc::string::String,
+    ///
+    /// Non-empty, distinct top-level member field ids. Committed names an existing
+    /// schema field; Local names a field minted by an AddField earlier in the same
+    /// operation.
+    #[prost(message, repeated, tag = "4")]
+    pub field_ids: ::prost::alloc::vec::Vec<FieldRef>,
+    ///
+    /// The group's data base: absent means the dataset root; otherwise a `Ref`
+    /// (Committed or Local) to a registered `is_dataset_root = false` base. A
+    /// dataset-root-layout (`is_dataset_root = true`) extra base is refused.
+    #[prost(message, optional, tag = "5")]
+    pub base: ::core::option::Option<Ref>,
+}
+impl ::prost::Name for AddColumnGroup {
+    const NAME: &'static str = "AddColumnGroup";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.AddColumnGroup".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.AddColumnGroup".into()
+    }
+}
+///
+/// Update an existing column group's identity, membership, or data base.
+///
+/// The group id never changes. `group` names the target by a Committed id or a
+/// Local token minted by an earlier AddColumnGroup in the same operation.
+/// Omitted optional fields leave that facet unchanged; `name: ""` and
+/// `version: ""` clear the key to anonymous, and both must end up empty or both
+/// non-empty. A field cannot be added and removed in the same action, an added
+/// field must belong to no group, a removed field must belong to this group, and
+/// an update may not empty the member list (use DropColumnGroup for that).
+/// Setting `base` and `clear_base` together is rejected. The resulting group
+/// must satisfy the same base/placement rules as AddColumnGroup.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateColumnGroup {
+    /// Target group: Committed(group_id) or a same-operation Local token.
+    #[prost(message, optional, tag = "1")]
+    pub group: ::core::option::Option<Ref>,
+    /// Absent = unchanged; `""` = clear to anonymous.
+    #[prost(string, optional, tag = "2")]
+    pub name: ::core::option::Option<::prost::alloc::string::String>,
+    /// Absent = unchanged; `""` = clear to anonymous.
+    #[prost(string, optional, tag = "3")]
+    pub version: ::core::option::Option<::prost::alloc::string::String>,
+    /// Members to add: must be top-level schema fields belonging to no group.
+    #[prost(message, repeated, tag = "4")]
+    pub add_field_ids: ::prost::alloc::vec::Vec<FieldRef>,
+    /// Members to remove: must currently belong to this group.
+    #[prost(message, repeated, tag = "5")]
+    pub remove_field_ids: ::prost::alloc::vec::Vec<FieldRef>,
+    /// Absent = unchanged base; set the data base to this registered false base.
+    #[prost(message, optional, tag = "6")]
+    pub base: ::core::option::Option<Ref>,
+    /// true = set the data base to the dataset root; mutually exclusive with `base`.
+    #[prost(bool, tag = "7")]
+    pub clear_base: bool,
+}
+impl ::prost::Name for UpdateColumnGroup {
+    const NAME: &'static str = "UpdateColumnGroup";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.UpdateColumnGroup".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.UpdateColumnGroup".into()
+    }
+}
+///
+/// Drop a column group definition.
+///
+/// The group must exist, own no index segments in the resulting index list, and
+/// have no remaining data files in this operation's result. Its data files must
+/// be removed or moved by data actions in the same operation first; this makes
+/// dropping a group conservative until data-migration validation lands (WP4).
+/// The group's id is never reused and the high-water mark is kept. Member fields
+/// become ungrouped.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DropColumnGroup {
+    /// Target group: Committed(group_id) or a same-operation Local token.
+    #[prost(message, optional, tag = "1")]
+    pub group: ::core::option::Option<Ref>,
+}
+impl ::prost::Name for DropColumnGroup {
+    const NAME: &'static str = "DropColumnGroup";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.DropColumnGroup".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.DropColumnGroup".into()
     }
 }
 ///
@@ -1010,6 +1144,20 @@ pub struct AddIndexSegment {
     #[prost(map = "string, string", tag = "15")]
     pub metadata:
         ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
+    ///
+    /// The column group that owns this segment. Absent means root/global; present
+    /// means group-owned, and every keyed and carried field must belong to that
+    /// group. A group minted in this operation is named by `Ref::Local`; an
+    /// existing group by `Ref::Committed(group_id)`. The owner is independent of
+    /// `base`, which names where the index files live; for a non-root group,
+    /// `base` is explicit and shared with the group's other segments (unless the
+    /// segment is a relocation).
+    ///
+    /// Requires the column-group layout feature flag. Field number 16 is
+    /// provisional. A manifest carrying this ownership must set that flag, so
+    /// readers that do not understand the layout refuse the dataset.
+    #[prost(message, optional, tag = "16")]
+    pub column_group: ::core::option::Option<Ref>,
 }
 impl ::prost::Name for AddIndexSegment {
     const NAME: &'static str = "AddIndexSegment";

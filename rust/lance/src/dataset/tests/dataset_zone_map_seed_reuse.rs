@@ -1481,6 +1481,8 @@ async fn test_historical_index_without_bitmap_still_collects_seed_positions(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     dataset
         .commit_existing_index_segments(&index_name("val"), "val", vec![segment])

@@ -658,7 +658,7 @@ async fn scheduling_sizes_preserve_adversarial_cutoff_ties(#[case] parallelism: 
 #[case::automatic(0)]
 #[tokio::test]
 async fn native_fast_preserves_batches_and_scheduler_ranges(#[case] parallelism: i32) {
-    with_compute_concurrency(NonZeroUsize::new(4).unwrap(), async {
+    let future = with_compute_concurrency(NonZeroUsize::new(4).unwrap(), async {
         let dir = TempStrDir::default();
         let (dataset, batch) = native_fixture(dir.as_str()).await;
         let strategy = ProbeStrategy::new(Dispatch::Decline, RabitCacheLayout::Planes);
@@ -795,8 +795,8 @@ async fn native_fast_preserves_batches_and_scheduler_ranges(#[case] parallelism:
             assert_eq!(signs.pins.current.load(Ordering::Relaxed), 0);
             assert_eq!(signs.pinned_bytes.current.load(Ordering::Relaxed), 0);
         }
-    })
-    .await;
+    });
+    Box::pin(future).await;
 }
 
 #[rstest]

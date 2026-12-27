@@ -23,7 +23,9 @@ pub mod session;
 pub mod take;
 pub mod write;
 
-pub use write::{InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments};
+pub use write::{
+    CreateColumnGroupSpec, InsertBuilder, WriteMode, WriteParams, WriteSeedHook, WrittenFragments,
+};
 
 #[doc(hidden)]
 pub mod base;
@@ -46,6 +48,7 @@ pub use fragment::{
 };
 #[doc(hidden)]
 pub use manifest::AdmittedIndexSection;
+pub use manifest::{group_base_location, group_manifest_location};
 pub use session::TableSession;
 pub use table::{
     Table, TableState, TableView, TransactionHistoryPage, TransactionSummary, Version, VersionRef,

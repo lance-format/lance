@@ -151,6 +151,7 @@ impl From<&IndexMergeFile> for IndexFile {
             path: file.path.clone(),
             size_bytes: file.size_bytes,
             file_metadata_size_bytes: file.file_metadata_size_bytes,
+            digest: None,
         }
     }
 }
@@ -384,6 +385,8 @@ impl IndexMergeResult {
             metadata: std::collections::HashMap::new(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

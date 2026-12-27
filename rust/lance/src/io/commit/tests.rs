@@ -3558,6 +3558,8 @@ fn index_segment(name: &str, fragment_bitmap: Option<RoaringBitmap>) -> IndexMet
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 
@@ -3608,6 +3610,8 @@ fn test_frag_reuse_rewrite_own_commit_comparison_uses_durable_form() {
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let transaction = Transaction::new(
         42,
@@ -4074,33 +4078,34 @@ async fn test_pinned_decision_does_not_rerun_on_delayed_manifest_write(#[case] v
         let attempts = attempts.clone();
         let staged_data_path = staged_data_path.clone();
         let base_dataset = dataset.clone();
-        lance_table_runtime::CommitBuilder::new(Arc::new(dataset.table_view().to_table()))
-            .with_commit_handler(handler)
-            .with_max_retries(3)
-            .execute_with_decision(move |_current| {
-                let attempts = attempts.clone();
-                let staged_data_path = staged_data_path.clone();
-                let base_dataset = base_dataset.clone();
-                let base_path = base_path.clone();
-                async move {
-                    let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    let tx = stage_append(base_dataset, attempt as i32, "delayed-job").await;
-                    let Operation::Append { fragments } = &tx.operation else {
-                        unreachable!()
-                    };
-                    *staged_data_path.lock().unwrap() = Some(
-                        base_path
-                            .join("data")
-                            .join(fragments[0].files[0].path.as_str()),
-                    );
-                    let artifacts = CommitArtifacts::new().with_data_fragments(fragments.clone());
-                    Ok(CommitDecision::PinnedToReadVersion(
-                        PreparedCommit::new(tx).with_artifacts(artifacts),
-                    ))
-                }
-            })
-            .await
-            .unwrap_err()
+        let commit =
+            lance_table_runtime::CommitBuilder::new(Arc::new(dataset.table_view().to_table()))
+                .with_commit_handler(handler)
+                .with_max_retries(3)
+                .execute_with_decision(move |_current| {
+                    let attempts = attempts.clone();
+                    let staged_data_path = staged_data_path.clone();
+                    let base_dataset = base_dataset.clone();
+                    let base_path = base_path.clone();
+                    async move {
+                        let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        let tx = stage_append(base_dataset, attempt as i32, "delayed-job").await;
+                        let Operation::Append { fragments } = &tx.operation else {
+                            unreachable!()
+                        };
+                        *staged_data_path.lock().unwrap() = Some(
+                            base_path
+                                .join("data")
+                                .join(fragments[0].files[0].path.as_str()),
+                        );
+                        let artifacts =
+                            CommitArtifacts::new().with_data_fragments(fragments.clone());
+                        Ok(CommitDecision::PinnedToReadVersion(
+                            PreparedCommit::new(tx).with_artifacts(artifacts),
+                        ))
+                    }
+                });
+        Box::pin(commit).await.unwrap_err()
     };
 
     assert!(

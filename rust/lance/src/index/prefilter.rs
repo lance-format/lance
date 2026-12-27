@@ -1491,6 +1491,8 @@ mod test {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let prefilter = DatasetPreFilter::new(Arc::new(dataset), &[index], None);
 
@@ -1941,6 +1943,8 @@ mod test {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let cases = [

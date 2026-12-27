@@ -199,6 +199,8 @@ async fn insert_cached_index(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let metadata_key = IndexMetadataKey {
         version: dataset.manifest.version,

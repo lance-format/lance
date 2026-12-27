@@ -187,9 +187,46 @@ pub(crate) fn index_description_to_java<'a>(
         JObject::null()
     };
 
+    // Logical-level ownership and digest are exposed only when every segment
+    // agrees; per-segment values remain on each Index in `metadata_list`.
+    let uniform_column_group_id = {
+        let mut owners = description
+            .metadata()
+            .iter()
+            .map(|meta| meta.column_group_id);
+        match owners.next() {
+            Some(Some(group_id)) if owners.all(|owner| owner == Some(group_id)) => {
+                env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(group_id as i32)])?
+            }
+            _ => JObject::null(),
+        }
+    };
+    let uniform_content_digest = {
+        let segments = description.metadata();
+        let shared = segments
+            .first()
+            .and_then(|first| first.content_digest.as_ref())
+            .filter(|digest| {
+                segments
+                    .iter()
+                    .all(|segment| segment.content_digest.as_ref() == Some(*digest))
+            });
+        match shared {
+            Some(digest) => {
+                let jbytes: &[jbyte] = unsafe {
+                    std::slice::from_raw_parts(digest.as_ptr() as *const jbyte, digest.len())
+                };
+                let byte_array = env.new_byte_array(digest.len() as i32)?;
+                env.set_byte_array_region(&byte_array, 0, jbytes)?;
+                byte_array.into()
+            }
+            None => JObject::null(),
+        }
+    };
+
     let j_index_desc = env.new_object(
         "org/lance/index/IndexDescription",
-        "(Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;JLjava/util/List;Ljava/lang/String;Ljava/lang/Long;Lorg/lance/index/IndexFragmentCoverage;)V",
+        "(Ljava/lang/String;Ljava/util/List;Ljava/lang/String;Ljava/lang/String;JLjava/util/List;Ljava/lang/String;Ljava/lang/Long;Lorg/lance/index/IndexFragmentCoverage;Ljava/lang/Integer;[B)V",
         &[
             JValue::Object(&name),
             JValue::Object(&field_ids_list),
@@ -200,6 +237,8 @@ pub(crate) fn index_description_to_java<'a>(
             JValue::Object(&details),
             JValue::Object(&total_size_bytes),
             JValue::Object(&fragment_coverage),
+            JValue::Object(&uniform_column_group_id),
+            JValue::Object(&uniform_content_digest),
         ],
     )?;
     Ok(j_index_desc)
@@ -271,13 +310,26 @@ pub(crate) fn index_metadata_to_java<'a>(
         JObject::null()
     };
 
-    // Convert base_id from Option<u32> to Integer for Java
+    // Convert base_id from Option<u32> to Integer for Java. Base IDs cross the
+    // boundary as raw unsigned 32-bit bits (see `BasePath`), so keep values
+    // above i32::MAX instead of rejecting them.
     let base_id = if let Some(id) = index_meta.base_id {
-        env.new_object(
-            "java/lang/Integer",
-            "(I)V",
-            &[JValue::Int(u32_to_jint("baseId", id)?)],
-        )?
+        env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(id as i32)])?
+    } else {
+        JObject::null()
+    };
+    // Owning column group id (unsigned 32-bit bits), or null for root/global.
+    let column_group_id = if let Some(id) = index_meta.column_group_id {
+        env.new_object("java/lang/Integer", "(I)V", &[JValue::Int(id as i32)])?
+    } else {
+        JObject::null()
+    };
+    let content_digest = if let Some(digest) = &index_meta.content_digest {
+        let jbytes: &[jbyte] =
+            unsafe { std::slice::from_raw_parts(digest.as_ptr() as *const jbyte, digest.len()) };
+        let byte_array = env.new_byte_array(digest.len() as i32)?;
+        env.set_byte_array_region(&byte_array, 0, jbytes)?;
+        byte_array.into()
     } else {
         JObject::null()
     };
@@ -335,7 +387,7 @@ pub(crate) fn index_metadata_to_java<'a>(
     // Create Index object
     Ok(env.new_object(
         "org/lance/index/Index",
-        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;Ljava/util/Map;I)V",
+        "(Ljava/util/UUID;Ljava/util/List;Ljava/util/List;Ljava/lang/String;JLjava/util/List;[BILjava/time/Instant;Ljava/lang/Integer;Ljava/lang/Long;Ljava/util/List;Lorg/lance/index/IndexType;Ljava/lang/Long;Ljava/util/Map;Ljava/util/Map;ILjava/lang/Integer;[B)V",
         &[
             JValue::Object(&uuid),
             JValue::Object(&fields),
@@ -359,6 +411,8 @@ pub(crate) fn index_metadata_to_java<'a>(
                     index_meta.minor_version
                 ))
             })?),
+            JValue::Object(&column_group_id),
+            JValue::Object(&content_digest),
         ],
     )?)
 }
@@ -517,6 +571,8 @@ mod tests {
             created_at: None,
             base_id: None,
             files: None,
+            column_group_id: None,
+            content_digest: None,
             clustering_id: None,
             metadata: HashMap::new(),
             local_fragment_aliases: Default::default(),
@@ -554,6 +610,7 @@ mod tests {
             path: "zonemap.lance".to_string(),
             size_bytes: 128,
             file_metadata_size_bytes: None,
+            digest: None,
         }]);
         assert_eq!(resolve_index_type_name(&meta, None), Some("ZONEMAP"));
     }

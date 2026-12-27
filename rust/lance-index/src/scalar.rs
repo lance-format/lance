@@ -87,6 +87,7 @@ pub fn index_files_to_table(
             path: f.path,
             size_bytes: f.size_bytes,
             file_metadata_size_bytes: None,
+            digest: None,
         })
         .collect()
 }

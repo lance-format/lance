@@ -4,6 +4,7 @@
 //! Adjust the fragment coverage of an index segment.
 
 use super::apply::{ApplyError, ApplyResult, WorkingManifest, reject_frag_reuse_history};
+use super::footprint::IndexIdentity;
 use super::proto::{non_empty, required};
 use super::{AddIndexSegment, FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
@@ -217,9 +218,41 @@ impl AdjustIndexCoverage {
     /// coverage another writer takes on.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_segment(self.parts.uuid);
+        // The action names no owner: resolve it from the read version's index
+        // listing. A group-owned segment claims its group's definition and
+        // data/index state; an unknown segment claims every read group
+        // conservatively.
+        let owner = footprint.resolve_index_segment(self.parts.uuid);
+        footprint.touch_index_ownership(&owner);
+        let mut fields: Vec<i32> = self
+            .parts
+            .fields
+            .iter()
+            .chain(self.parts.covering_fields.iter())
+            .filter_map(|field| field.committed())
+            .filter(|field| *field >= 0)
+            .collect();
+        fields.sort_unstable();
+        fields.dedup();
+        // An unresolved owner states no identity: on a plain table there is no
+        // group ownership to compare, and on a B-layout table the conservative
+        // fallback above already claims every read group. Minting a made-up
+        // identity would turn ordinary L0 widening into a conflict.
+        let identity = owner.known.then(|| IndexIdentity {
+            fields: self.parts.fields.clone(),
+            covering_fields: self.parts.covering_fields.clone(),
+            index_details: None,
+            column_group_id: owner.column_group_id,
+            minted_group: false,
+            base_id: owner.base_id,
+            base_minted: false,
+        });
         footprint.extend_index_coverage(
             self.parts.name.clone(),
             self.parts.add_fragments.iter().copied(),
+            identity,
+            owner.column_group_id,
+            fields,
         );
         let dependencies = self
             .parts

@@ -34,6 +34,8 @@ public final class IndexDescription {
   private final String detailsJson;
   private final Long totalSizeBytes;
   private final IndexFragmentCoverage fragmentCoverage;
+  private final Integer columnGroupId;
+  private final byte[] contentDigest;
 
   public IndexDescription(
       String name,
@@ -77,6 +79,32 @@ public final class IndexDescription {
       String detailsJson,
       Long totalSizeBytes,
       IndexFragmentCoverage fragmentCoverage) {
+    this(
+        name,
+        fieldIds,
+        typeUrl,
+        indexType,
+        rowsIndexed,
+        metadata,
+        detailsJson,
+        totalSizeBytes,
+        fragmentCoverage,
+        null,
+        null);
+  }
+
+  public IndexDescription(
+      String name,
+      List<Integer> fieldIds,
+      String typeUrl,
+      String indexType,
+      long rowsIndexed,
+      List<Index> metadata,
+      String detailsJson,
+      Long totalSizeBytes,
+      IndexFragmentCoverage fragmentCoverage,
+      Integer columnGroupId,
+      byte[] contentDigest) {
     this.name = Objects.requireNonNull(name, "name must not be null");
     this.fieldIds = Objects.requireNonNull(fieldIds, "fieldIds must not be null");
     this.typeUrl = Objects.requireNonNull(typeUrl, "typeUrl must not be null");
@@ -86,6 +114,8 @@ public final class IndexDescription {
     this.detailsJson = detailsJson;
     this.totalSizeBytes = totalSizeBytes;
     this.fragmentCoverage = fragmentCoverage;
+    this.columnGroupId = columnGroupId;
+    this.contentDigest = contentDigest == null ? null : contentDigest.clone();
   }
 
   /** The logical name of the index. */
@@ -166,5 +196,23 @@ public final class IndexDescription {
    */
   public Optional<IndexFragmentCoverage> getFragmentCoverage() {
     return Optional.ofNullable(fragmentCoverage);
+  }
+
+  /**
+   * Owning column group shared by every segment, as unsigned int bits; empty for root/global
+   * indices and for a logical index whose segments disagree on ownership or when segment metadata
+   * was omitted (summary-only descriptions).
+   */
+  public Optional<Integer> getColumnGroupId() {
+    return Optional.ofNullable(columnGroupId);
+  }
+
+  /**
+   * Content digest shared by every segment (BLAKE3-256, 32 bytes), when all segments record the
+   * same digest; empty for digest-less segments, disagreeing segments, or summary-only
+   * descriptions. Per-segment digests are available from {@link Index#contentDigest()}.
+   */
+  public Optional<byte[]> getContentDigest() {
+    return Optional.ofNullable(contentDigest).map(byte[]::clone);
   }
 }

@@ -82,6 +82,17 @@ if the target has a UUID and the current table has a different UUID or none. Oth
 Two absent UUIDs do not establish table identity.
 This specification does not yet define how to add a UUID to an existing table.
 
+## Column-Group Manifests (Unstable)
+
+Wide tables can persist the root manifest plus immutable per-group manifests,
+with explicit group definitions and high-water state in the root. The logical
+manifest stays complete; only the persisted root is split. This layout is
+provisional and not yet frozen. See the
+[Column-Group Manifest specification](column_group_manifest.md) for the wire
+format, ownership, split/read rules, maintenance, and current limitations, and
+the [implementation notes](column_group_implementation_notes.md) for the
+current API, defaults, and limitations.
+
 ## Schema & Fields
 
 The schema of the table is written as a series of fields, plus a schema metadata map.

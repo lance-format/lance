@@ -892,12 +892,12 @@ pub(crate) async fn optimize_vector_indices(
     }
 
     let new_uuid = Uuid::new_v4();
-    let storage = dataset.table_state.storage.as_ref();
-    let index_file = dataset
-        .indices_dir()
-        .join(new_uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let writer = storage.create(&index_file).await?;
+    // The legacy IVF_PQ merge can run for a base-owned index through the
+    // distributed path or a direct call; route its output through the
+    // installed write target so it does not land in the root bucket.
+    let (object_store, segment_dir) = dataset.new_index_location(new_uuid);
+    let index_file = segment_dir.join(INDEX_FILE_NAME);
+    let writer = object_store.create(&index_file).await?;
 
     let pq_index = first_idx
         .sub_index
@@ -1046,7 +1046,7 @@ pub(crate) async fn optimize_vector_indices_v2(
     let existing_indices = existing_indices.to_vec();
 
     let new_uuid = Uuid::new_v4();
-    let index_dir = dataset.indices_dir().join(new_uuid.to_string());
+    let index_dir = dataset.new_index_dir(new_uuid);
     let reference_index = &existing_indices[0].index;
     let ivf_model = reference_index.ivf_model();
     let quantizer = reference_index.quantizer();
@@ -1422,6 +1422,7 @@ async fn optimize_ivf_pq_indices(
             path: INDEX_FILE_NAME.to_string(),
             size_bytes,
             file_metadata_size_bytes: None,
+            digest: None,
         },
     ))
 }
@@ -2240,12 +2241,15 @@ pub async fn build_ivf_pq_index(
     let stream = scan_index_field_stream(dataset, column).await?;
     let precomputed_partitions = load_precomputed_partitions_if_available(ivf_params).await?;
 
+    // The legacy IVF_PQ writer is selected through `VectorIndexParams::version`
+    // and can be asked to build directly on a registered base; route its output
+    // through the installed index write target, like every current-format build.
+    let (object_store, index_dir) = dataset.new_index_location(uuid);
     let file = write_ivf_pq_file(
-        dataset.table_state.storage.as_ref(),
-        dataset.indices_dir(),
+        object_store.as_ref(),
+        index_dir,
         column,
         index_name,
-        uuid,
         dataset.version().version,
         ivf_model,
         pq,
@@ -2424,7 +2428,7 @@ pub(crate) async fn remap_index_file_v3_with_budget(
     shared_budget: Option<Arc<super::bounded_partition_stream::SharedDecodedBudget>>,
 ) -> Result<Vec<IndexFile>> {
     let dataset = dataset.clone();
-    let index_dir = dataset.indices_dir().join(new_uuid.to_string());
+    let index_dir = dataset.new_index_dir(new_uuid);
     let (_, element_type) = get_vector_type(dataset.schema(), &column)?;
     match index.sub_index_type() {
         (SubIndexType::Flat, QuantizationType::Flat) => match element_type {
@@ -2568,15 +2572,18 @@ pub(crate) async fn remap_index_file(
     column: String,
     transforms: Vec<pb::Transform>,
 ) -> Result<IndexFile> {
-    let storage = dataset.table_state.storage.as_ref();
-    let old_path = dataset
-        .indices_dir()
+    // Honor the index write target so a remap of a base-owned segment reads
+    // the source and writes the replacement on that base instead of the root.
+    let (storage, index_dir) = match &dataset.index_write_target {
+        Some((_, store, dir)) => (store.clone(), dir.clone()),
+        None => (dataset.table_state.storage.clone(), dataset.indices_dir()),
+    };
+    let storage = storage.as_ref();
+    let old_path = index_dir
+        .clone()
         .join(old_uuid.to_string())
         .join(INDEX_FILE_NAME);
-    let new_path = dataset
-        .indices_dir()
-        .join(new_uuid.to_string())
-        .join(INDEX_FILE_NAME);
+    let new_path = index_dir.join(new_uuid.to_string()).join(INDEX_FILE_NAME);
 
     let file_sizes = dataset
         .load_index(old_uuid)
@@ -2634,6 +2641,7 @@ pub(crate) async fn remap_index_file(
         path: INDEX_FILE_NAME.to_string(),
         size_bytes,
         file_metadata_size_bytes: None,
+        digest: None,
     })
 }
 
@@ -2641,11 +2649,10 @@ pub(crate) async fn remap_index_file(
 ///
 #[allow(clippy::too_many_arguments)]
 async fn write_ivf_pq_file(
-    storage: &Storage,
-    index_dir: Path,
+    object_store: &Storage,
+    segment_dir: Path,
     column: &str,
     index_name: &str,
-    uuid: Uuid,
     dataset_version: u64,
     mut ivf: IvfModel,
     pq: ProductQuantizer,
@@ -2656,11 +2663,8 @@ async fn write_ivf_pq_file(
     shuffle_partition_concurrency: usize,
     precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
 ) -> Result<IndexFile> {
-    let path = index_dir
-        .clone()
-        .join(uuid.to_string())
-        .join(INDEX_FILE_NAME);
-    let mut writer = storage.create(&path).await?;
+    let path = segment_dir.join(INDEX_FILE_NAME);
+    let mut writer = object_store.create(&path).await?;
 
     let start = std::time::Instant::now();
     let num_partitions = ivf.num_partitions() as u32;
@@ -2703,6 +2707,7 @@ async fn write_ivf_pq_file(
         path: INDEX_FILE_NAME.to_string(),
         size_bytes,
         file_metadata_size_bytes: None,
+        digest: None,
     })
 }
 
@@ -2722,12 +2727,9 @@ pub async fn write_ivf_pq_file_from_existing_index(
     lance_index::resources::admission::check_unscoped_index_build("IVF PQ shuffled write")?;
     super::reject_hamming_metric(IndexType::IvfPq, pq.distance_type)?;
 
-    let obj_store = dataset.table_state.storage.as_ref();
-    let path = dataset
-        .indices_dir()
-        .join(index_id.to_string())
-        .join("index.idx");
-    let mut writer = obj_store.create(&path).await?;
+    let (object_store, segment_dir) = dataset.new_index_location(index_id);
+    let path = segment_dir.join("index.idx");
+    let mut writer = object_store.create(&path).await?;
     write_pq_partitions(writer.as_mut(), &mut ivf, Some(streams), None).await?;
 
     let metadata = IvfPQIndexMetadata::new(
@@ -2850,16 +2852,28 @@ pub(crate) async fn merge_remapped_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
-    merge_segments_inner(
-        dataset.table_state.storage.as_ref(),
-        &dataset.indices_dir(),
+    // Honor the index write target so a merge of base-owned segments reads and
+    // writes on that base and keeps the merged segment's base placement.
+    let (object_store, indices_dir, base_id) = match &dataset.index_write_target {
+        Some((base_id, store, dir)) => (store.clone(), dir.clone(), Some(*base_id)),
+        None => (
+            dataset.table_state.storage.clone(),
+            dataset.indices_dir(),
+            None,
+        ),
+    };
+    let mut merged = merge_segments_inner(
+        object_store.as_ref(),
+        &indices_dir,
         segments,
         None,
         None,
         lance_index::progress::noop_progress(),
         false,
     )
-    .await
+    .await?;
+    merged.base_id = base_id;
+    Ok(merged)
 }
 
 /// Merge one caller-defined group of source segments into a single segment and
@@ -3326,6 +3340,7 @@ async fn write_root_vector_index_from_auxiliary(
         path: INDEX_FILE_NAME.to_string(),
         size_bytes: result.summary().size_bytes,
         file_metadata_size_bytes: Some(result.metadata_size_bytes()),
+        digest: None,
     })
 }
 
@@ -7061,6 +7076,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         // We need to commit this index to the dataset so that it can be found
@@ -7105,6 +7122,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         let prefilter = Arc::new(DatasetPreFilter::new(dataset.clone(), &[index_meta], None));
@@ -7169,6 +7188,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
 
         // We need to commit this new index to the dataset so it can be found

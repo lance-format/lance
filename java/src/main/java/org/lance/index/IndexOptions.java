@@ -30,6 +30,9 @@ public class IndexOptions {
   private final IndexType indexType;
   private final IndexParams indexParams;
   private final ArrowArrayStream preprocessedData;
+  private final Integer baseId;
+  private final Integer columnGroupId;
+  private final boolean globalOwnership;
 
   private IndexOptions(
       String indexName,
@@ -40,7 +43,10 @@ public class IndexOptions {
       boolean train,
       List<Integer> fragmentIds,
       String indexUUID,
-      ArrowArrayStream preprocessedData) {
+      ArrowArrayStream preprocessedData,
+      Integer baseId,
+      Integer columnGroupId,
+      boolean globalOwnership) {
     this.replace = replace;
     this.train = train;
     this.fragmentIds = fragmentIds;
@@ -50,6 +56,9 @@ public class IndexOptions {
     this.indexType = indexType;
     this.indexParams = indexParams;
     this.preprocessedData = preprocessedData;
+    this.baseId = baseId;
+    this.columnGroupId = columnGroupId;
+    this.globalOwnership = globalOwnership;
   }
 
   public Optional<String> getIndexUUID() {
@@ -88,6 +97,44 @@ public class IndexOptions {
     return Optional.ofNullable(preprocessedData);
   }
 
+  /**
+   * Registered base on which to write index files and record {@code IndexMetadata.base_id}.
+   *
+   * <p>Empty keeps the default root placement. On a column-group dataset this is explicit
+   * placement, independent of ownership: a build pinned to a base is owned by the single group
+   * covering its complete dependency set (key, covering and plugin dependencies), and the base may
+   * be the group's data base (co-located) or another registered {@code is_dataset_root=false} base
+   * (an explicit fast base). A build spanning groups or containing an ungrouped dependency stays
+   * root/global. A {@code true} ({@code is_dataset_root=true}) base is rejected as an index target.
+   */
+  public Optional<Integer> getBaseId() {
+    return Optional.ofNullable(baseId);
+  }
+
+  /**
+   * Column group that must own the built index, as unsigned int bits; empty means automatic
+   * ownership (or root/global when {@link #isGlobalOwnership()} is set).
+   *
+   * <p>When set, the complete dependency set of the index must belong to that group and the
+   * placement must be legal for it: a non-root group's index needs a registered {@code
+   * is_dataset_root=false} base (its group's base or an explicit fast base), while a root group may
+   * stay at the dataset root.
+   */
+  public Optional<Integer> getColumnGroupId() {
+    return Optional.ofNullable(columnGroupId);
+  }
+
+  /**
+   * Whether root/global ownership is forced for this build.
+   *
+   * <p>This is the explicit {@code column_group_id=None} override: even when a single column group
+   * covers the indexed dependencies and the build is pinned to a base, the index is recorded in the
+   * root index section as root/global.
+   */
+  public boolean isGlobalOwnership() {
+    return globalOwnership;
+  }
+
   public static Builder builder(
       List<String> columns, IndexType indexType, IndexParams indexParams) {
     return new Builder(columns, indexType, indexParams);
@@ -101,6 +148,9 @@ public class IndexOptions {
     private String indexUUID = null;
     private String indexName = null;
     private ArrowArrayStream preprocessedData = null;
+    private Integer baseId = null;
+    private Integer columnGroupId = null;
+    private boolean globalOwnership = false;
     private final List<String> columns;
     private final IndexType indexType;
     private final IndexParams indexParams;
@@ -178,7 +228,54 @@ public class IndexOptions {
       return this;
     }
 
+    /**
+     * Store the index files on a registered base and record {@code base_id} in the index metadata.
+     *
+     * <p>This is the Java equivalent of Rust {@code create_index_on_base}. On a column-group
+     * dataset, ownership is independent of placement: the complete dependency set decides the owner
+     * (a single covering group, including a root group), and the base may be the group's data base
+     * or any other registered {@code is_dataset_root=false} base (an explicit fast base). A {@code
+     * true} ({@code is_dataset_root=true}) base is rejected.
+     *
+     * @param baseId base ID as unsigned int bits
+     */
+    public Builder withBaseId(int baseId) {
+      this.baseId = baseId;
+      return this;
+    }
+
+    /**
+     * Require a column group to own the built index.
+     *
+     * <p>The complete dependency set of the index (key, covering and plugin dependencies, nested
+     * fields through their top-level ancestor) must belong to the group, or the build is rejected.
+     * With no {@link #withBaseId(int)} the index is placed on the group's data base (the dataset
+     * root for a root group); an explicit data-only base places it as an explicit fast index.
+     *
+     * @param groupId group ID as unsigned int bits
+     */
+    public Builder withColumnGroupId(int groupId) {
+      this.columnGroupId = groupId;
+      return this;
+    }
+
+    /**
+     * Force root/global ownership for a base-pinned build.
+     *
+     * <p>This is the explicit {@code column_group_id=None} override: the index is recorded in the
+     * root index section even when a single group covers the indexed dependencies. Mutually
+     * exclusive with {@link #withColumnGroupId(int)}.
+     */
+    public Builder withGlobalOwnership() {
+      this.globalOwnership = true;
+      return this;
+    }
+
     public IndexOptions build() {
+      if (columnGroupId != null && globalOwnership) {
+        throw new IllegalArgumentException(
+            "withColumnGroupId and withGlobalOwnership are mutually exclusive");
+      }
       return new IndexOptions(
           indexName,
           columns,
@@ -188,7 +285,10 @@ public class IndexOptions {
           train,
           fragmentIds,
           indexUUID,
-          preprocessedData);
+          preprocessedData,
+          baseId,
+          columnGroupId,
+          globalOwnership);
     }
   }
 }

@@ -1779,6 +1779,7 @@ impl LanceIndexStore {
                     path: f.path,
                     size_bytes: f.size_bytes,
                     file_metadata_size_bytes,
+                    digest: None,
                 }
             })
             .collect()

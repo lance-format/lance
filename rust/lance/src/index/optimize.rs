@@ -130,7 +130,7 @@ use lance_index::scalar::InvertedIndexParams;
 use lance_index::scalar::label_list::{
     LABEL_LIST_ROW_ADDR_DOMAIN_VERSION, LABEL_LIST_ROW_ID_DOMAIN_VERSION,
 };
-use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata};
+use lance_table::format::{Fragment, IndexDetailsType, IndexMetadata, content_digest_of};
 use lance_table::io::commit::CommitConfig;
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -691,6 +691,78 @@ pub(super) fn check_build_resources(options: &OptimizeOptions) -> Result<()> {
     .require_unbounded("optimize indices")
 }
 
+/// Refuse an optimize run whose placed indexes cannot keep their placement.
+///
+/// The optimize task/merge rebuild paths write fresh segment files through the
+/// dataset root index directory, and some of them cannot carry an explicit
+/// owner or base stamp. On the column-group layout that would publish a
+/// base-local or group-owned index at the root (or with stale placement
+/// metadata), so those indexes are refused up front instead of being silently
+/// downgraded. Root/global indexes at the dataset root keep working.
+///
+/// `index_names` restricts the check to the indexes the caller selected: an
+/// explicit selection of a root/global index stays optimizable even when the
+/// table also carries a placed index that is left alone. Both the local
+/// `Dataset::optimize_indices` path and the public distributed planning and
+/// commit entry points apply this guard.
+pub(crate) fn ensure_optimize_preserves_placement(
+    dataset: &Dataset,
+    indices: &[IndexMetadata],
+    index_names: Option<&[String]>,
+) -> Result<()> {
+    if !dataset.manifest.has_column_groups() {
+        return Ok(());
+    }
+    let selected = |index: &IndexMetadata| match index_names {
+        Some(names) => names.iter().any(|name| name == &index.name),
+        None => true,
+    };
+    if let Some(index) = indices.iter().find(|index| {
+        selected(index)
+            && !is_system_index(index)
+            && (index.base_id.is_some() || index.column_group_id.is_some())
+    }) {
+        return Err(Error::not_supported(format!(
+            "optimize_indices cannot preserve the placement of index '{}' (segment {}) on the \
+             column-group layout (owner {:?}, base {:?}): its rebuild/merge paths write new \
+             segment files at the dataset root. Rebuild the index explicitly, or keep the \
+             index root/global at the dataset root",
+            index.name, index.uuid, index.column_group_id, index.base_id
+        )));
+    }
+    Ok(())
+}
+
+/// Pin the per-file and content digests of an optimize output segment before it
+/// is committed on the column-group layout.
+///
+/// A result that was already digested (the single-task path, or a task result
+/// passed through a merge) is left alone; a merged or rebuilt segment whose
+/// files were written without digests (split merges and covering-FTS rebuilds)
+/// is read back from the target store and pinned. The placement guard keeps
+/// this to root/global segments, whose store is the dataset root.
+pub(crate) async fn ensure_b_layout_result_digests(
+    dataset: &Dataset,
+    segment: &mut IndexMetadata,
+) -> Result<()> {
+    if !dataset.manifest.has_column_groups() {
+        return Ok(());
+    }
+    let complete = segment.files.as_ref().is_some_and(|files| {
+        files.iter().all(|file| {
+            file.digest
+                .as_ref()
+                .is_some_and(|digest| digest.len() == 32)
+        }) && content_digest_of(files)
+            .ok()
+            .is_some_and(|digest| segment.content_digest.as_deref() == Some(digest.as_slice()))
+    });
+    if !complete {
+        super::create::complete_index_metadata_digests(dataset, segment).await?;
+    }
+    Ok(())
+}
+
 /// Plan the optimization of the dataset's indices.
 ///
 /// See the module documentation for what the plan contains and which indices
@@ -857,6 +929,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
     validate_partition_rebalancing_options(options)?;
     consolidate::validate_options(options)?;
     size_tiers::validate_options(options)?;
+    ensure_optimize_preserves_placement(dataset, indices, options.index_names.as_deref())?;
     if has_unsupported_frag_reuse_history(dataset, indices).await? {
         log::warn!(
             "Skipping index optimization: the tagged fragment reuse history carries \
@@ -1572,6 +1645,8 @@ async fn train_model_segment(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     })
 }
 
@@ -1894,7 +1969,7 @@ impl OptimizeIndexTask {
                     }
                     bitmap &= dataset.fragment_bitmap().as_ref();
                 }
-                let segment = super::fts_covering::rebuild_segment(
+                let mut segment = super::fts_covering::rebuild_segment(
                     &dataset,
                     &self.reference,
                     &selected,
@@ -1902,6 +1977,7 @@ impl OptimizeIndexTask {
                     options.progress.clone(),
                 )
                 .await?;
+                ensure_b_layout_result_digests(&dataset, &mut segment).await?;
                 return Ok(Some(IndexSegmentResult {
                     plan_id: self.plan_id,
                     read_version: self.read_version,
@@ -1922,6 +1998,7 @@ impl OptimizeIndexTask {
             .map(|segment| segment.uuid)
             .collect();
         let mut segment = results.into_metadata(&self.reference);
+        ensure_b_layout_result_digests(&dataset, &mut segment).await?;
         super::fts_covering::record_population(&mut segment, &dataset);
         super::provenance::record_written_coverage(&dataset, &segment).await?;
         Ok(Some(IndexSegmentResult {
@@ -1948,13 +2025,12 @@ impl OptimizeIndexMerge {
         let scope = OperationScope::start(ObservedOperation::OptimizeIndices, || None)?;
         let stages = scope.stages();
         let merge_stage = stages.start("merge_segments");
-        let result = self
-            .execute_with_progress(
-                dataset,
-                task_results,
-                observing_progress(&stages, noop_progress()),
-            )
-            .await?;
+        let result = Box::pin(self.execute_with_progress(
+            dataset,
+            task_results,
+            observing_progress(&stages, noop_progress()),
+        ))
+        .await?;
         merge_stage.complete();
         scope.finish();
         Ok(result)
@@ -2031,6 +2107,8 @@ impl OptimizeIndexMerge {
                 }
             }
         };
+        let mut segment = segment;
+        ensure_b_layout_result_digests(dataset, &mut segment).await?;
         // A partial group can return a sibling's output without any build for
         // a retired NGram owner. Keep that owner available for the next pass.
         if !self.replaces.is_empty()
@@ -2165,6 +2243,8 @@ async fn merge_vector_segments(
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     merged.minor_version = merged_minor_version(&inputs);
     Ok(merged)
@@ -2235,12 +2315,32 @@ async fn commit_optimize_indices_with_config(
     }
     let planned = dataset_at_version(dataset, read_version).await?;
     let mut results = results;
+    // The public commit entry point is reachable without the planning guard:
+    // refuse results that would publish a placed segment under the root-store
+    // optimize writers, or replace a placed source with a root-store result.
+    if planned.manifest.has_column_groups() {
+        let sources = load_all_indices(&planned).await?;
+        let mut touched: Vec<IndexMetadata> = results
+            .iter()
+            .map(|result| result.segment.clone())
+            .collect();
+        for result in &results {
+            touched.extend(
+                sources
+                    .iter()
+                    .filter(|source| result.replaces.contains(&source.uuid))
+                    .cloned(),
+            );
+        }
+        ensure_optimize_preserves_placement(&planned, &touched, None)?;
+    }
     for result in &mut results {
         super::provenance::normalize_staged_coverage(
             &planned,
             std::slice::from_mut(&mut result.segment),
         )
         .await?;
+        ensure_b_layout_result_digests(&planned, &mut result.segment).await?;
     }
     if options.max_rows_to_upgrade.is_some() {
         // An upgrade rebuilds a segment within its index version; a raise

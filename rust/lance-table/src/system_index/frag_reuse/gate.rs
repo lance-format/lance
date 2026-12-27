@@ -336,6 +336,7 @@ pub(crate) fn classify_with_tagged_fri_flag(
         | Operation::Overwrite { .. }
         | Operation::Project { .. }
         | Operation::Merge { .. }
+        | Operation::MergeDelta { .. }
         | Operation::DataReplacement { .. }
         | Operation::UpdateBases { .. } => Ok(Admission::MovesNoRows),
         Operation::Restore { .. } => Ok(Admission::RestoresManifest),

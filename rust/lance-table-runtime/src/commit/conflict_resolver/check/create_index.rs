@@ -208,6 +208,9 @@ impl<'a> TransactionRebase<'a> {
                 // schema-dependent state, which a concurrent schema change invalidates.
                 Operation::Merge {
                     fragments, schema, ..
+                }
+                | Operation::MergeDelta {
+                    fragments, schema, ..
                 } => {
                     // It may have rewritten a column in place before a later
                     // replacement moved it.

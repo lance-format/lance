@@ -3,7 +3,6 @@
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_table::io::commit::ManifestLocation;
-use lance_table::io::manifest::read_manifest;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
@@ -94,8 +93,12 @@ async fn discover_branch_targets(
 async fn open_retained_snapshot(target: RetainedTarget) -> Result<Table> {
     match target {
         RetainedTarget::Detached { head, location } => {
+            // Reassemble column groups: an evacuation snapshot must see every
+            // data file and blob payload, including files stored in groups.
+            let table = head.table_view().to_table();
+            let storage = head.table_state.to_storage();
             let manifest =
-                read_manifest(&head.table_state.storage, &location.path, location.size).await?;
+                Table::load_manifest_with_storage(&storage, &location, &table.session()).await?;
             head.table_view()
                 .open_manifest_at(Arc::new(manifest), location)
                 .await

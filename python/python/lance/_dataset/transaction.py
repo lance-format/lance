@@ -467,6 +467,45 @@ class LanceOperation:
             LanceOperation._validate_fragments(self.fragments)
 
     @dataclass
+    class MergeDelta(BaseOperation):
+        """
+        Operation that adds columns to existing fragments without carrying
+        their full file lists.
+
+        Each existing fragment lists only the data files added to it. This is
+        the compact form emitted by ``add_columns`` on tables with persisted
+        column groups (or a configured column-group pack size). New fragments
+        are not supported; use :class:`LanceOperation.Merge` for those.
+
+        Attributes
+        ----------
+        fragments: list[FragmentMetadata]
+            Existing fragments with only the data files added to each.
+        schema: LanceSchema or pyarrow.Schema
+            The schema of the new dataset. Passing a LanceSchema is preferred,
+            and passing a pyarrow.Schema is deprecated.
+        preserves_nullability: bool
+            True when this merge delta makes no nullability-affecting schema
+            change: it introduces no field that data staged against an earlier
+            schema could not safely omit. Without the assertion (the default)
+            it conservatively conflicts with concurrent appends. See
+            :attr:`LanceOperation.Merge.preserves_nullability`.
+        """
+
+        fragments: Iterable[FragmentMetadata]
+        schema: LanceSchema | pa.Schema
+        preserves_nullability: bool = False
+
+        def __post_init__(self):
+            if isinstance(self.schema, pa.Schema):
+                warnings.warn(
+                    "Passing a pyarrow.Schema to MergeDelta is deprecated. "
+                    "Please use a LanceSchema instead.",
+                    DeprecationWarning,
+                )
+            LanceOperation._validate_fragments(self.fragments)
+
+    @dataclass
     class Restore(BaseOperation):
         """
         Operation that restores a previous version of the dataset.

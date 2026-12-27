@@ -28,10 +28,12 @@ use crate::{
         },
     },
 };
+use futures::StreamExt;
 use futures::{FutureExt, future::BoxFuture};
 use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::datatypes::format_field_path;
 use lance_core::memory::ObservedOperation;
+use lance_index::is_system_index;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::resources::{
     FtsMemoryLimit, IndexBuildOptions,
@@ -45,8 +47,17 @@ use lance_index::{
         inverted::tokenizer::InvertedIndexParams,
     },
 };
-use lance_table::format::{IndexMetadata, list_index_files_with_sizes};
-use std::{collections::HashMap, future::IntoFuture, sync::Arc};
+use lance_io::storage::{Path, Storage, join_relative_path};
+use lance_table::format::{
+    ColumnGroupDefinition, IndexFile, IndexMetadata, content_digest_of, digest_index_file_stream,
+    digest_index_files, list_index_files_with_sizes, top_level_owner_map,
+};
+use lance_table_runtime::commit::BaseArtifactPath;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    future::IntoFuture,
+    sync::Arc,
+};
 use tracing::{Instrument, instrument, warn};
 use uuid::Uuid;
 
@@ -440,17 +451,147 @@ impl<'a> IndexSegmentBuilder<'a> {
         }
         .await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.storage,
-                    &self.dataset.table_state.base,
-                )
-                .await;
+            reclaim_index_build_artifacts(self.dataset, artifacts).await;
         }
         let (segment, observed) = result?;
         observed.finish();
         Ok(segment)
     }
+}
+
+/// Whether an index directory already holds objects on `store`.
+///
+/// This is the write-before guard for a fresh column-group layout segment: a
+/// server-generated UUID must land in a directory that does not exist yet. A
+/// directory with any object is treated as existing; a missing directory
+/// (NotFound listing) is free, and any other error fails closed.
+async fn index_dir_has_objects(store: &Storage, dir: &Path) -> Result<bool> {
+    let mut stream = store.list(Some(dir));
+    match stream.next().await {
+        Some(Ok(_)) => Ok(true),
+        Some(Err(error)) => match Error::from(error) {
+            Error::NotFound { .. } => Ok(false),
+            other => Err(other),
+        },
+        None => Ok(false),
+    }
+}
+
+/// Mint a server-generated index UUID whose target directory does not exist.
+///
+/// The column-group layout never overwrites an existing index directory and
+/// never lets a caller choose a UUID for a new segment. A random collision with
+/// an existing directory is simply retired by drawing again (a bounded number
+/// of times), rather than failed, so a crashed prior build that left a partial
+/// directory behind does not block a retry.
+async fn mint_fresh_index_uuid(dataset: &Dataset) -> Result<Uuid> {
+    for _ in 0..8 {
+        let candidate = Uuid::new_v4();
+        let (store, dir) = dataset.new_index_location(candidate);
+        if !index_dir_has_objects(store.as_ref(), &dir).await? {
+            return Ok(candidate);
+        }
+        warn!(
+            index_uuid = %candidate,
+            index_dir = %dir,
+            "server-generated index UUID collided with an existing index directory; drawing again"
+        );
+    }
+    Err(Error::internal(
+        "failed to mint a fresh server-generated index UUID: eight random candidates all \
+         collided with existing index directories",
+    ))
+}
+
+/// Read a new segment's written files back and pin its content identity.
+///
+/// Used by maintenance paths (optimize/merge) that assemble new metadata after
+/// the files are already on storage: on the column-group layout every new
+/// segment -- root/global and group-owned -- must record each file's
+/// BLAKE3-256 digest and the matching `content_digest` before it is committed.
+pub async fn complete_index_metadata_digests(
+    dataset: &Dataset,
+    metadata: &mut IndexMetadata,
+) -> Result<()> {
+    let uuid = metadata.uuid;
+    let Some(files) = metadata.files.as_mut() else {
+        return Err(Error::invalid_input(format!(
+            "column-group layout requires new index '{}' (segment {}) to persist its files with \
+             content digests, but the writer recorded no file list",
+            metadata.name, uuid
+        )));
+    };
+    let (store, dir) = dataset.new_index_location(uuid);
+    digest_index_files(store.as_ref(), &dir, files).await?;
+    metadata.content_digest = Some(content_digest_of(files)?);
+    Ok(())
+}
+
+/// Record the directory a server-generated index UUID will be written into so a
+/// returned build error can remove exactly that directory.
+///
+/// A base-local build (`index_write_target`) writes through a registered base's
+/// object store, so its minted directory is recorded with that base. Root
+/// builds keep the legacy root-only record. Caller-supplied UUIDs are never
+/// recorded: their directory may hold files written outside this call or be
+/// reused by a caller retry.
+fn record_minted_index_dir(dataset: &Dataset, artifacts: &mut CommitArtifacts, index_id: Uuid) {
+    let dir = dataset.new_index_dir(index_id);
+    match dataset.index_write_target.as_ref() {
+        Some((base_id, _, _)) => {
+            artifacts.push_minted_index_dir_on_base(BaseArtifactPath::on_base(*base_id, dir))
+        }
+        None => artifacts.push_minted_index_dir(dir),
+    }
+}
+
+/// Best-effort removal of index directories an aborted build created, resolving
+/// each directory through the store of the base that holds it.
+///
+/// A base-local build must not be reclaimed through the root store: the
+/// directory does not exist there, and a same-key object on another base must
+/// never be touched. A base whose store binding cannot be resolved is left for
+/// the per-base GC instead of being deleted through the wrong store. Callers
+/// must only invoke this after the build returned an error; a dropped build
+/// future deliberately leaves its partial directory for GC.
+async fn reclaim_index_build_artifacts(dataset: &Dataset, artifacts: CommitArtifacts) {
+    if artifacts.is_empty() {
+        return;
+    }
+    let mut targets: HashMap<u32, (Arc<Storage>, Path)> = HashMap::new();
+    for artifact in &artifacts.base_minted_index_dirs {
+        let Some(base_id) = artifact.base_id else {
+            continue;
+        };
+        if targets.contains_key(&base_id) {
+            continue;
+        }
+        let resolved = async {
+            let store = dataset.storage(Some(base_id)).await?;
+            let dir = dataset.index_dir_for_base(Some(base_id))?;
+            Ok::<_, Error>((store, dir))
+        }
+        .await;
+        match resolved {
+            Ok(target) => {
+                targets.insert(base_id, target);
+            }
+            Err(error) => {
+                warn!(
+                    base_id,
+                    %error,
+                    "cannot resolve base store to reclaim index build artifacts; leaving them for per-base GC"
+                );
+            }
+        }
+    }
+    artifacts
+        .reclaim_with_base_targets(
+            &dataset.table_state.storage,
+            &dataset.table_state.base,
+            &targets,
+        )
+        .await;
 }
 
 fn execute_segment<'a>(
@@ -536,10 +677,43 @@ fn execute_segment<'a>(
             options.index_uuid.as_ref(),
         )?;
 
-        let index_id = options.index_uuid.unwrap_or_else(Uuid::new_v4);
-        let index_dir = dataset.indices_dir().join(index_id.to_string());
+        // The column-group layout mints every new segment UUID on the server,
+        // refuses caller-supplied UUIDs, and refuses to write into an index
+        // directory that already exists (no overwrite, no delete, no reuse).
+        // Legacy (L0) builds keep the upstream caller-UUID and staged-build
+        // behavior.
+        let column_group_layout = dataset.manifest.has_column_groups();
+        if column_group_layout && options.index_uuid.is_some() {
+            return Err(Error::not_supported(format!(
+                "caller-supplied index UUIDs are not supported on the column-group layout \
+                 (index '{}'): a new segment always receives a server-generated UUID, and a \
+                 committed segment UUID may only be reused for a same-content relocation. \
+                 Remove the index_uuid argument or keep the table in the legacy layout.",
+                name_hint.unwrap_or(column)
+            )));
+        }
+        let index_id = if let Some(uuid) = options.index_uuid {
+            uuid
+        } else if column_group_layout {
+            mint_fresh_index_uuid(dataset).await?
+        } else {
+            Uuid::new_v4()
+        };
+        let index_dir = dataset.new_index_dir(index_id);
         if options.index_uuid.is_none() {
-            artifacts.push_minted_index_dir(index_dir);
+            if column_group_layout {
+                let (store, dir) = dataset.new_index_location(index_id);
+                if index_dir_has_objects(store.as_ref(), &dir).await? {
+                    return Err(Error::invalid_input(format!(
+                        "index directory '{}' for server-generated index UUID {index_id} already \
+                         exists; the column-group layout does not overwrite, delete, or reuse an \
+                         existing index directory. Retry the build, which mints a new UUID, or \
+                         inspect the directory with cleanup",
+                        dir
+                    )));
+                }
+            }
+            record_minted_index_dir(dataset, artifacts, index_id);
         } else if dataset
             .table_state
             .storage
@@ -764,9 +938,8 @@ fn execute_segment<'a>(
                     ext.create_index(dataset, column, &index_id, options.params)
                         .await?;
                 }
-                let index_dir = dataset.indices_dir().join(index_id.to_string());
-                let files =
-                    list_index_files_with_sizes(&dataset.table_state.storage, &index_dir).await?;
+                let (index_store, index_dir) = dataset.new_index_location(index_id);
+                let files = list_index_files_with_sizes(index_store.as_ref(), &index_dir).await?;
                 (
                     vector_index_details_default(),
                     // An extension writes its own files and this build cannot
@@ -789,7 +962,14 @@ fn execute_segment<'a>(
             }
         };
 
-        let (created_index_details, created_index_version, created_index_files) = created_index;
+        let (created_index_details, created_index_version, mut created_index_files) = created_index;
+        if column_group_layout {
+            // Read each freshly written file back and record its BLAKE3-256
+            // digest, so a column-group layout write never depends on the
+            // caller or the index writer to supply content identity.
+            let (store, dir) = dataset.new_index_location(output_index_uuid);
+            digest_index_files(store.as_ref(), &dir, &mut created_index_files).await?;
+        }
         let fields =
             fields_with_dependencies(dataset.schema(), &[target.field_id], &created_index_details)?;
         let fragment_bitmap: Vec<u32> = if train {
@@ -803,6 +983,13 @@ fn execute_segment<'a>(
         let details = Arc::new(created_index_details);
         let index_version = created_index_version as i32;
         let minor_version = written_minor_version_for_segment(index_version, &details);
+        // A segment's files were written to the installed write target (a
+        // registered base) or the dataset root. Publish that placement with
+        // the segment so later metadata construction lists the right store.
+        let segment_base_id = dataset
+            .index_write_target
+            .as_ref()
+            .map(|(base_id, _, _)| *base_id);
         let mut segment = IndexSegment::new(
             output_index_uuid,
             fragment_bitmap,
@@ -814,7 +1001,8 @@ fn execute_segment<'a>(
         )
         .with_files(created_index_files)
         .with_created_at(Some(chrono::Utc::now()))
-        .with_minor_version(minor_version);
+        .with_minor_version(minor_version)
+        .with_base_id(segment_base_id);
         crate::index::fts_covering::record_build_segment(&mut segment, dataset).await?;
         Ok((segment, observed))
     }
@@ -830,6 +1018,22 @@ impl<'a> IntoFuture for IndexSegmentBuilder<'a> {
     }
 }
 
+/// How a build decides the column group that owns the index it creates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum IndexOwnerRequest {
+    /// Infer ownership from the complete dependency set: a build pinned to a
+    /// base is owned by the single group whose members cover it, and a root
+    /// build stays root/global. This is the default and the
+    /// `create_index_on_base` rule.
+    #[default]
+    Auto,
+    /// Explicit root/global ownership, set by `column_group_id(None)`.
+    Global,
+    /// Explicit group ownership, set by `column_group_id(Some(g))` or
+    /// `Dataset::create_group_index`.
+    Group(u32),
+}
+
 pub struct CreateIndexBuilder<'a> {
     dataset: &'a mut Dataset,
     options: IndexBuildRequest<'a>,
@@ -837,6 +1041,10 @@ pub struct CreateIndexBuilder<'a> {
     replace: bool,
     /// Transaction properties to store with this commit.
     transaction_properties: Option<Arc<HashMap<String, String>>>,
+    /// Target base for index files; metadata gets the same `base_id`.
+    index_base: Option<u32>,
+    /// How the owning column group is decided.
+    owner_request: IndexOwnerRequest,
 }
 
 impl<'a> CreateIndexBuilder<'a> {
@@ -852,6 +1060,8 @@ impl<'a> CreateIndexBuilder<'a> {
             name: None,
             replace: false,
             transaction_properties: None,
+            index_base: None,
+            owner_request: IndexOwnerRequest::Auto,
         }
     }
 
@@ -895,6 +1105,77 @@ impl<'a> CreateIndexBuilder<'a> {
     pub fn replace(mut self, replace: bool) -> Self {
         self.replace = replace;
         self
+    }
+
+    /// Store the index files on a registered `is_dataset_root=false` base and
+    /// stamp `base_id` into the index metadata. The build routes its writers to
+    /// that base. Ownership is decided separately:
+    /// see [`Self::column_group_id`].
+    ///
+    /// `None` keeps the dataset root. A `true` (`is_dataset_root=true`) base is
+    /// rejected: the column-group layout never writes index files into one.
+    pub fn base_id(mut self, base_id: Option<u32>) -> Self {
+        self.index_base = base_id;
+        self
+    }
+
+    /// Set the owning column group explicitly.
+    ///
+    /// `Some(g)` requires group `g` to exist, the complete dependency set of
+    /// the built index (key, covering and plugin dependencies; nested fields
+    /// through their top-level ancestor) to belong to `g`, and the placement to
+    /// be legal: a non-root group's index must sit on a registered
+    /// `is_dataset_root=false` base (its group's base or an explicit fast
+    /// base), while a root group may stay at the dataset root or use a false
+    /// base. `None` forces root/global ownership, overriding the automatic
+    /// single-group inference of a base-pinned build.
+    ///
+    /// Not calling this keeps the automatic rule: a build pinned with
+    /// [`Self::base_id`] is owned by the single group covering its complete
+    /// dependency set, and a root build stays root/global.
+    pub fn column_group_id(mut self, group_id: Option<u32>) -> Self {
+        self.owner_request = match group_id {
+            Some(group_id) => IndexOwnerRequest::Group(group_id),
+            None => IndexOwnerRequest::Global,
+        };
+        self
+    }
+
+    /// Install the temporary index write target for a base-local build.
+    ///
+    /// Returns the previous target to restore after the build. When the target
+    /// is already installed for the same base (for example, from
+    /// `Dataset::create_index_on_base`), leaves it in place.
+    async fn install_base_write_target(
+        &mut self,
+    ) -> Result<Option<Option<(u32, Arc<Storage>, Path)>>> {
+        let Some(base_id) = self.index_base else {
+            return Ok(None);
+        };
+        // Base-local builds have no staged-coverage protection yet, and
+        // reusing a caller-named directory on a base could overwrite another
+        // build's files. Server-generated UUIDs are always fresh; caller UUIDs
+        // on a base are rejected until the write-side guard exists.
+        if self.options.index_uuid.is_some() {
+            return Err(Error::not_supported(
+                "caller-supplied index UUIDs are not supported for base-local index builds; \
+                 build with a server-generated UUID or on the dataset root",
+            ));
+        }
+        ensure_target_index_base(self.dataset, base_id)?;
+        if self
+            .dataset
+            .index_write_target
+            .as_ref()
+            .is_some_and(|(current, _, _)| *current == base_id)
+        {
+            return Ok(None);
+        }
+        let store = self.dataset.storage(Some(base_id)).await?;
+        let dir = self.dataset.index_dir_for_base(Some(base_id))?;
+        let previous = self.dataset.index_write_target.take();
+        self.dataset.index_write_target = Some((base_id, store, dir));
+        Ok(Some(previous))
     }
 
     pub fn train(mut self, train: bool) -> Self {
@@ -957,6 +1238,57 @@ impl<'a> CreateIndexBuilder<'a> {
         self
     }
 
+    /// Validate what can be checked before the build writes any files: the
+    /// requested owner exists, the placement is legal for it, and the requested
+    /// columns belong to the group. Covering and plugin dependencies only become
+    /// known once the segment is built, so [`resolve_index_owner`] checks the
+    /// complete dependency set again before commit.
+    fn validate_owner_request_before_build(&self) -> Result<()> {
+        let IndexOwnerRequest::Group(group_id) = self.owner_request else {
+            return Ok(());
+        };
+        let definition = group_definition_for_index(self.dataset, group_id)?;
+        if !base_conforms_to_group(&definition, self.index_base) {
+            return Err(Error::invalid_input(format!(
+                "index target base is the dataset root, but column group {group_id} has data \
+                 base {}; a group-owned index of a non-root group must be placed on an explicit \
+                 registered is_dataset_root=false base (its group's base or an explicit fast \
+                 base)",
+                describe_index_base(definition.base_id)
+            )));
+        }
+        let owners = top_level_owner_map(&self.dataset.schema().fields);
+        let mut column_fields = Vec::with_capacity(self.options.columns.len());
+        for column in &self.options.columns {
+            let field = self
+                .dataset
+                .schema()
+                .field(column.as_str())
+                .ok_or_else(|| Error::invalid_input(format!("column `{column}` not found")))?;
+            column_fields.push(field.id);
+        }
+        let (mapped, unmapped) = IndexMetadata::dependency_owners(&owners, &column_fields, &[]);
+        if let Some(field_id) = unmapped.first() {
+            return Err(Error::invalid_input(format!(
+                "index column field {field_id} is not a schema field and cannot be covered by \
+                 column group {group_id}"
+            )));
+        }
+        if let Some((field_id, top_level)) = mapped
+            .iter()
+            .copied()
+            .find(|(_, top_level)| !definition.field_ids.contains(top_level))
+        {
+            return Err(Error::invalid_input(format!(
+                "index column field {field_id} (top-level field {top_level}) is not a member of \
+                 column group {group_id} (members {:?}); an index explicitly owned by a group \
+                 may only depend on that group's fields",
+                definition.field_ids
+            )));
+        }
+        Ok(())
+    }
+
     /// Build an index without committing it. A successful result transfers its
     /// files to the caller. On a returned build error, Lance makes a best-effort
     /// attempt to remove directories whose UUIDs it generated for this call.
@@ -964,10 +1296,21 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
         self.options.check_build_resources()?;
+        if self.dataset.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "create_index_uncommitted is not supported on the column-group layout: an \
+                 uncommitted build bypasses the server-generated UUID, absent-target-directory \
+                 and content-digest guarantees new segments must satisfy. Commit the index \
+                 directly, or keep the table in the legacy layout.",
+            ));
+        }
+        self.validate_owner_request_before_build()?;
+        let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let can_record_build = self.options.can_record_build();
         let result = async {
-            let (index, observed) = self.execute_uncommitted_impl(&mut artifacts).await?;
+            let (mut index, observed) = self.execute_uncommitted_impl(&mut artifacts).await?;
+            index.base_id = self.index_base;
             if can_record_build {
                 super::provenance::record_built_coverage(self.dataset, &index).await?;
             }
@@ -975,12 +1318,10 @@ impl<'a> CreateIndexBuilder<'a> {
         }
         .await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.storage,
-                    &self.dataset.table_state.base,
-                )
-                .await;
+            reclaim_index_build_artifacts(self.dataset, artifacts).await;
+        }
+        if let Some(previous) = previous_target {
+            self.dataset.index_write_target = previous;
         }
         let (index_metadata, observed) = result?;
         observed.finish();
@@ -1074,7 +1415,26 @@ impl<'a> CreateIndexBuilder<'a> {
                 Some(target),
             )
             .await?;
-            let index_metadata = segment.into_metadata(&index_name);
+            let mut index_metadata = segment.into_metadata(&index_name);
+            index_metadata.base_id = self.index_base;
+            if self.dataset.manifest.has_column_groups()
+                && let Some(files) = index_metadata.files.as_deref()
+            {
+                // The files were digested while the segment was built; pin the
+                // segment's content identity before it is published.
+                index_metadata.content_digest = Some(content_digest_of(files)?);
+            }
+            // Ownership is explicit and independent of placement: an explicit
+            // owner request is checked against the complete dependency set, an
+            // unowned base-pinned build belongs to the single group covering
+            // it, and a root build stays `None` (root/global) even when its
+            // columns belong to a group.
+            index_metadata.column_group_id = resolve_index_owner(
+                &*self.dataset,
+                &index_metadata,
+                self.owner_request,
+                self.index_base,
+            )?;
             // A generic scalar request only resolves to an implementation here.
             ensure_index_allowed_with_frag_reuse(
                 &self.dataset.manifest,
@@ -1090,15 +1450,15 @@ impl<'a> CreateIndexBuilder<'a> {
     async fn execute(mut self) -> Result<IndexMetadata> {
         self.options.check_build_resources()?;
         self.dataset.ensure_published()?;
+        self.validate_owner_request_before_build()?;
+        let previous_target = self.install_base_write_target().await?;
         let mut artifacts = CommitArtifacts::new();
         let result = self.execute_impl(&mut artifacts).await;
         if result.is_err() {
-            artifacts
-                .reclaim(
-                    &self.dataset.table_state.storage,
-                    &self.dataset.table_state.base,
-                )
-                .await;
+            reclaim_index_build_artifacts(self.dataset, artifacts).await;
+        }
+        if let Some(previous) = previous_target {
+            self.dataset.index_write_target = previous;
         }
         result
     }
@@ -1288,9 +1648,13 @@ impl<'a> CreateIndexBuilder<'a> {
 
         let all_fragment_ids: Vec<u32> = self.dataset.fragment_bitmap().as_ref().iter().collect();
         if !train || all_fragment_ids.is_empty() {
-            let segment_uuid = Uuid::new_v4();
-            artifacts
-                .push_minted_index_dir(self.dataset.indices_dir().join(segment_uuid.to_string()));
+            let column_group_layout = self.dataset.manifest.has_column_groups();
+            let segment_uuid = if column_group_layout {
+                mint_fresh_index_uuid(self.dataset).await?
+            } else {
+                Uuid::new_v4()
+            };
+            record_minted_index_dir(self.dataset, artifacts, segment_uuid);
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1312,19 +1676,33 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
-                base_id: None,
+                base_id: self.index_base,
                 files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: None,
             };
             metadata.minor_version = written_minor_version(&metadata);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &metadata)?;
             let segments = vec![metadata.into_index_segment()?];
-            let new_indices =
+            // `build_index_metadata_from_segments` lists each segment from its
+            // recorded base and, on the column-group layout, pins the file
+            // list, per-file digests and `content_digest` from storage.
+            let mut new_indices =
                 build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                     .await?;
+            for index in &mut new_indices {
+                index.base_id = self.index_base;
+                index.column_group_id = resolve_index_owner(
+                    &*self.dataset,
+                    index,
+                    self.owner_request,
+                    self.index_base,
+                )?;
+            }
 
             // Collect all same-name indices for removal when replace is set
             let removed_indices = if self.replace {
@@ -1360,11 +1738,15 @@ impl<'a> CreateIndexBuilder<'a> {
         let mut segment_metadatas = Vec::with_capacity(num_segments);
         let observed = self.options.observe_build(true)?;
         let progress = observed.progress();
+        let column_group_layout = self.dataset.manifest.has_column_groups();
         for chunk in all_fragment_ids.chunks(chunk_size) {
             let fragment_ids = chunk.to_vec();
-            let segment_uuid = Uuid::new_v4();
-            artifacts
-                .push_minted_index_dir(self.dataset.indices_dir().join(segment_uuid.to_string()));
+            let segment_uuid = if column_group_layout {
+                mint_fresh_index_uuid(self.dataset).await?
+            } else {
+                Uuid::new_v4()
+            };
+            record_minted_index_dir(self.dataset, artifacts, segment_uuid);
             let created_index = build_scalar_index(
                 self.dataset,
                 &column,
@@ -1376,7 +1758,6 @@ impl<'a> CreateIndexBuilder<'a> {
                 progress.clone(),
             )
             .await?;
-
             let mut segment = IndexMetadata {
                 uuid: segment_uuid,
                 name: index_name.clone(),
@@ -1387,12 +1768,14 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_details: Some(Arc::new(created_index.index_details)),
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
-                base_id: None,
+                base_id: self.index_base,
                 files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
                 local_fragment_aliases: Default::default(),
                 minor_version: 0,
+                column_group_id: None,
+                content_digest: None,
             };
             segment.minor_version = written_minor_version(&segment);
             ensure_index_allowed_with_frag_reuse(&self.dataset.manifest, &indices, &segment)?;
@@ -1404,9 +1787,17 @@ impl<'a> CreateIndexBuilder<'a> {
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
             .collect::<Result<Vec<_>>>()?;
-        let new_indices =
+        // `build_index_metadata_from_segments` lists each segment from its
+        // recorded base and, on the column-group layout, pins the file list,
+        // per-file digests and `content_digest` from storage.
+        let mut new_indices =
             build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                 .await?;
+        for index in &mut new_indices {
+            index.base_id = self.index_base;
+            index.column_group_id =
+                resolve_index_owner(&*self.dataset, index, self.owner_request, self.index_base)?;
+        }
         let built_indices = new_indices.clone();
 
         let removed_indices = if self.replace {
@@ -1620,14 +2011,700 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
     }
 }
 
+/// Describe an index placement base for diagnostics.
+fn describe_index_base(base_id: Option<u32>) -> String {
+    match base_id {
+        None => "the dataset root".to_string(),
+        Some(base_id) => format!("base {base_id}"),
+    }
+}
+
+/// Require the column-group layout before an operation names a group owner.
+fn ensure_column_group_layout(dataset: &Dataset, operation: &str) -> Result<()> {
+    if !dataset.manifest.has_column_groups() {
+        return Err(Error::invalid_input(format!(
+            "{operation} requires the column-group layout, but this dataset has no column \
+             groups; keep the table in the legacy layout or create column groups first"
+        )));
+    }
+    Ok(())
+}
+
+/// Look up the column-group definition that owns an explicitly requested index.
+fn group_definition_for_index(dataset: &Dataset, group_id: u32) -> Result<ColumnGroupDefinition> {
+    ensure_column_group_layout(dataset, "creating a group-owned index")?;
+    dataset.manifest.group_by_id(group_id)?.ok_or_else(|| {
+        Error::invalid_input(format!(
+            "column group {group_id} does not exist on this dataset; cannot create an index \
+             owned by it"
+        ))
+    })
+}
+
+/// Whether `base_id` is a legal placement for an index owned by `definition`.
+///
+/// Ownership and placement are independent: a group-owned index may sit on any
+/// registered `is_dataset_root=false` base (its group's data base, or an
+/// explicit fast base), which the target-base checks have already validated. A
+/// root group may also keep the index at the dataset root. A non-root group has
+/// no root placement: its index must name a false base explicitly.
+fn base_conforms_to_group(definition: &ColumnGroupDefinition, base_id: Option<u32>) -> bool {
+    definition.base_id.is_none() || base_id.is_some()
+}
+
+/// Resolve the owning column group of a freshly built index segment and
+/// validate it against the complete dependency set and placement rules.
+///
+/// The dependency set is `fields` ∪ `covering_fields`, with nested fields
+/// mapped to their top-level ancestor and plugin dependencies persisted in
+/// `fields` by the builders.
+///
+/// * `Global` forces root/global ownership.
+/// * `Group(g)` requires group `g` to exist, its members to cover the complete
+///   dependency set, and the placement to be legal.
+/// * `Auto` is the base-pinned inference: a build pinned to a base is owned by
+///   the single group whose members cover its complete dependency set
+///   (including a root group); a set spanning groups, containing an ungrouped
+///   or unresolved dependency, or a root build stays root/global.
+fn resolve_index_owner(
+    dataset: &Dataset,
+    metadata: &IndexMetadata,
+    request: IndexOwnerRequest,
+    base_id: Option<u32>,
+) -> Result<Option<u32>> {
+    if is_system_index(metadata) {
+        if let IndexOwnerRequest::Group(group_id) = request {
+            return Err(Error::invalid_input(format!(
+                "system index '{}' cannot be owned by column group {group_id}; system indices \
+                 stay root/global",
+                metadata.name
+            )));
+        }
+        return Ok(None);
+    }
+    if !dataset.manifest.has_column_groups() {
+        return match request {
+            IndexOwnerRequest::Group(group_id) => Err(Error::invalid_input(format!(
+                "cannot create an index owned by column group {group_id}: this dataset has no \
+                 column groups (legacy layout)"
+            ))),
+            IndexOwnerRequest::Auto | IndexOwnerRequest::Global => Ok(None),
+        };
+    }
+
+    let definitions = dataset.manifest.effective_column_groups()?;
+    let owners = top_level_owner_map(&dataset.schema().fields);
+    let (mapped, unmapped) =
+        IndexMetadata::dependency_owners(&owners, &metadata.fields, &metadata.covering_fields);
+
+    match request {
+        IndexOwnerRequest::Global => Ok(None),
+        IndexOwnerRequest::Group(group_id) => {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.group_id == group_id)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "column group {group_id} does not exist on this dataset; cannot create \
+                         an index owned by it"
+                    ))
+                })?;
+            if let Some(field_id) = unmapped.first() {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' depends on field {field_id}, which is not a schema field (for \
+                     example a reserved hidden column); column group {group_id} cannot own an \
+                     index with an unresolved dependency",
+                    metadata.name
+                )));
+            }
+            if mapped.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' declares no field dependencies; column group {group_id} cannot \
+                     own an index that covers no field",
+                    metadata.name
+                )));
+            }
+            if let Some((field_id, top_level)) = mapped
+                .iter()
+                .copied()
+                .find(|(_, top_level)| !definition.field_ids.contains(top_level))
+            {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' depends on field {field_id} (top-level field {top_level}), which \
+                     is not a member of column group {group_id} (members {:?}); an index \
+                     explicitly owned by a group may only depend on that group's fields",
+                    metadata.name, definition.field_ids
+                )));
+            }
+            if !base_conforms_to_group(definition, base_id) {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' cannot be owned by column group {group_id} at {}: the group's \
+                     data base is {}, and a non-root group's index must stay on a registered \
+                     is_dataset_root=false base (its group's base or an explicit fast base)",
+                    metadata.name,
+                    describe_index_base(base_id),
+                    describe_index_base(definition.base_id)
+                )));
+            }
+            Ok(Some(group_id))
+        }
+        IndexOwnerRequest::Auto => {
+            // A root build is root/global by default even when its fields
+            // belong to a root group; only a base-pinned build infers a group.
+            if base_id.is_none() || mapped.is_empty() || !unmapped.is_empty() {
+                return Ok(None);
+            }
+            let mut top_levels: Vec<i32> = Vec::with_capacity(mapped.len());
+            for (_, top_level) in mapped {
+                if !top_levels.contains(&top_level) {
+                    top_levels.push(top_level);
+                }
+            }
+            let mut matched = definitions.iter().filter(|definition| {
+                top_levels
+                    .iter()
+                    .all(|top_level| definition.field_ids.contains(top_level))
+            });
+            let Some(definition) = matched.next() else {
+                return Ok(None);
+            };
+            if matched.next().is_some() || !base_conforms_to_group(definition, base_id) {
+                return Ok(None);
+            }
+            Ok(Some(definition.group_id))
+        }
+    }
+}
+
+/// Validate a base that index files are relocated onto: it must be registered
+/// in the read version and be a data-only (or dataset-root) base that does not
+/// point at another dataset's root. A same-operation `AddBase` is not accepted
+/// because relocation updates the committed index metadata in place.
+fn ensure_target_index_base(dataset: &Dataset, target_base: u32) -> Result<()> {
+    if !dataset.manifest.base_paths.contains_key(&target_base) {
+        return Err(Error::invalid_input(format!(
+            "index base id {target_base} is not registered on this dataset"
+        )));
+    }
+    dataset.ensure_writable_group_base(target_base)
+}
+
+/// The object key of `location` relative to the index directory `dir`.
+fn relative_object_path(dir: &Path, location: &Path) -> Option<String> {
+    let dir = dir.as_ref().trim_end_matches('/');
+    let rest = location.as_ref().strip_prefix(dir)?.trim_start_matches('/');
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Move one committed segment's files to `target_dir`, using the column-group
+/// layout's same-UUID/same-content relocation protocol.
+///
+/// A relocation only changes where the bytes live: the source must carry a
+/// digest for every file and a matching `content_digest`, and the target may
+/// already exist only as a partial copy of those exact files. Matching files
+/// are reused, missing files are copied, and any extra or different object in
+/// the target directory fails closed (nothing is overwritten or deleted).
+async fn relocate_index_files(
+    index: &IndexMetadata,
+    source_store: &Storage,
+    source_dir: &Path,
+    target_store: &Storage,
+    target_dir: &Path,
+) -> Result<Vec<IndexFile>> {
+    index.validate_new_segment_digests().map_err(|error| {
+        Error::invalid_input(format!(
+            "cannot relocate index '{}' (segment {}): {error}; digest-less legacy/imported \
+             segments are read-only and must be rebuilt under a new UUID with digests instead",
+            index.name, index.uuid
+        ))
+    })?;
+    let files = index.files.clone().unwrap_or_default();
+    let expected: BTreeMap<&str, &IndexFile> = files
+        .iter()
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+
+    // A relocation target may already hold part or all of the same content
+    // from an earlier attempt; anything else there means the directory belongs
+    // to someone else and must not be touched.
+    let mut existing: HashSet<String> = HashSet::new();
+    let mut stream = target_store.list(Some(target_dir));
+    loop {
+        match stream.next().await {
+            None => break,
+            Some(Ok(meta)) => {
+                let relative =
+                    relative_object_path(target_dir, &meta.location).ok_or_else(|| {
+                        Error::internal(format!(
+                            "list of relocation target '{}' returned '{}' outside the directory",
+                            target_dir, meta.location
+                        ))
+                    })?;
+                if !expected.contains_key(relative.as_str()) {
+                    return Err(Error::invalid_input(format!(
+                        "relocation target directory '{}' for index '{}' (segment {}) already \
+                         contains unexpected object '{}'; a relocation may only resume a partial \
+                         copy of the same files and never deletes or overwrites other objects",
+                        target_dir, index.name, index.uuid, relative
+                    )));
+                }
+                existing.insert(relative);
+            }
+            Some(Err(error)) => match Error::from(error) {
+                Error::NotFound { .. } => break,
+                other => return Err(other),
+            },
+        }
+    }
+
+    for file in &files {
+        let source_path = join_relative_path(source_dir, file.path.as_str());
+        let target_path = join_relative_path(target_dir, file.path.as_str());
+        let requested_digest = file
+            .digest
+            .as_deref()
+            .expect("validate_new_segment_digests checked every file digest");
+        let source_digest = digest_index_file_stream(
+            source_store,
+            &source_path,
+            &file.path,
+            file.size_bytes,
+        )
+        .await
+        .map_err(|error| match error {
+            Error::InvalidInput { .. } => Error::invalid_input(format!(
+                "cannot relocate index '{}' (segment {}): source file '{}' does not match its \
+                 recorded size/content digest; refusing to copy corrupt content",
+                index.name, index.uuid, file.path
+            )),
+            other => Error::io(format!(
+                "cannot read source index file '{}' for relocation of index '{}' (segment {}): \
+                 {other}",
+                source_path, index.name, index.uuid
+            )),
+        })?;
+        if source_digest.as_slice() != requested_digest {
+            return Err(Error::invalid_input(format!(
+                "cannot relocate index '{}' (segment {}): source file '{}' does not match its \
+                 recorded size/content digest; refusing to copy corrupt content",
+                index.name, index.uuid, file.path
+            )));
+        }
+        if existing.contains(file.path.as_str()) {
+            let target_digest = digest_index_file_stream(
+                target_store,
+                &target_path,
+                &file.path,
+                file.size_bytes,
+            )
+            .await
+            .map_err(|error| match error {
+                Error::InvalidInput { .. } => Error::invalid_input(format!(
+                    "relocation target file '{}' for index '{}' (segment {}) already exists \
+                         with different content; refusing to overwrite. Inspect and clean the \
+                         partial target directory, or rebuild the index under a new UUID",
+                    target_path, index.name, index.uuid
+                )),
+                other => Error::io(format!(
+                    "cannot read existing relocation target file '{}' for index '{}' \
+                         (segment {}): {other}",
+                    target_path, index.name, index.uuid
+                )),
+            })?;
+            if target_digest.as_slice() != requested_digest {
+                return Err(Error::invalid_input(format!(
+                    "relocation target file '{}' for index '{}' (segment {}) already exists with \
+                     different content; refusing to overwrite. Inspect and clean the partial \
+                     target directory, or rebuild the index under a new UUID",
+                    target_path, index.name, index.uuid
+                )));
+            }
+        } else {
+            // Stream the copy through the object-store copy path so a large
+            // index segment never has to fit in memory as one byte buffer.
+            source_store
+                .copy_bulk(&source_path, target_store, &target_path)
+                .await
+                .map_err(|error| {
+                    Error::io(format!(
+                        "cannot copy source index file '{}' to '{}' for relocation of index '{}' \
+                         (segment {}): {error}",
+                        source_path, target_path, index.name, index.uuid
+                    ))
+                })?;
+        }
+    }
+
+    // Re-read the target once: the files must now contain exactly the expected
+    // bytes, even if a stale worker touched the directory while we copied.
+    for file in &files {
+        let target_path = join_relative_path(target_dir, file.path.as_str());
+        let target_digest = digest_index_file_stream(
+            target_store,
+            &target_path,
+            &file.path,
+            file.size_bytes,
+        )
+        .await
+        .map_err(|error| match error {
+            Error::InvalidInput { .. } => Error::invalid_input(format!(
+                "relocation target file '{}' for index '{}' (segment {}) does not match the \
+                     expected content after copy; the target directory may be concurrently \
+                     written. Retry the relocation",
+                target_path, index.name, index.uuid
+            )),
+            other => Error::io(format!(
+                "relocation target file '{}' for index '{}' (segment {}) is not readable \
+                     after the copy: {other}",
+                target_path, index.name, index.uuid
+            )),
+        })?;
+        let requested_digest = file
+            .digest
+            .as_deref()
+            .expect("validate_new_segment_digests checked every file digest");
+        if target_digest.as_slice() != requested_digest {
+            return Err(Error::invalid_input(format!(
+                "relocation target file '{}' for index '{}' (segment {}) does not match the \
+                 expected content after copy; the target directory may be concurrently written. \
+                 Retry the relocation",
+                target_path, index.name, index.uuid
+            )));
+        }
+    }
+    Ok(files)
+}
+
+impl Dataset {
+    /// Build an index directly on a registered base.
+    ///
+    /// All index formats route their writers to the target base. Ownership is
+    /// explicit and independent of placement: by default the complete
+    /// dependency set decides it — an index whose key, covering and plugin
+    /// dependencies all belong to one column group (including a root group) is
+    /// owned by that group, while a set spanning groups or containing an
+    /// ungrouped or unresolved dependency stays root/global. Use
+    /// [`Self::create_group_index`] or [`CreateIndexBuilder::column_group_id`]
+    /// to require an owner; a group-owned index may be placed on any registered
+    /// `is_dataset_root=false` base, not only its group's data base (an
+    /// explicit fast base).
+    ///
+    /// A `true` (`is_dataset_root=true`) base is rejected.
+    pub async fn create_index_on_base(
+        &mut self,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+        replace: bool,
+        target_base: u32,
+    ) -> Result<IndexMetadata> {
+        ensure_target_index_base(self, target_base)?;
+        let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
+        // Route all index writers through the target base. Scalar builds have
+        // used this path directly; vector builds use the same LanceIndexStore
+        // and no longer need a build-at-root-then-copy fallback.
+        let store = self.storage(Some(target_base)).await?;
+        let dir = self.index_dir_for_base(Some(target_base))?;
+        let previous = self.index_write_target.take();
+        self.index_write_target = Some((target_base, store, dir));
+        let result = CreateIndexBuilder::new(self, columns, index_type, params)
+            .name(index_name)
+            .replace(replace)
+            .base_id(Some(target_base))
+            .execute()
+            .await;
+        self.index_write_target = previous;
+        result
+    }
+
+    /// Create an index explicitly owned by one column group.
+    ///
+    /// `group_id` names the owning group. The complete dependency set of the
+    /// built index — key, covering and plugin dependencies, with nested fields
+    /// counted through their top-level ancestor — must belong to that group, or
+    /// the build is rejected. `base` selects the placement: `None` uses the
+    /// group's data base (the dataset root for a root group), while
+    /// `Some(base_id)` places the index on that registered
+    /// `is_dataset_root=false` base. A non-root group's index may sit on its
+    /// data base (co-located) or on another false base (an explicit fast base);
+    /// a root group's index may use the root or a false base. A `true`
+    /// (`is_dataset_root=true`) base is rejected.
+    // Index builders take each option as its own argument; folding the
+    // placement options into a struct would change the public API for a lint.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_group_index(
+        &mut self,
+        group_id: u32,
+        columns: &[&str],
+        index_type: IndexType,
+        name: Option<String>,
+        params: &dyn IndexParams,
+        replace: bool,
+        base: Option<u32>,
+    ) -> Result<IndexMetadata> {
+        let definition = group_definition_for_index(self, group_id)?;
+        let target_base = base.or(definition.base_id);
+        if let Some(target_base) = target_base {
+            ensure_target_index_base(self, target_base)?;
+        }
+        let index_name = name.clone().unwrap_or_else(|| default_index_name(columns));
+        CreateIndexBuilder::new(self, columns, index_type, params)
+            .name(index_name)
+            .replace(replace)
+            .base_id(target_base)
+            .column_group_id(Some(group_id))
+            .execute()
+            .await
+    }
+
+    /// Copy an existing index's files to a registered base and update
+    /// `IndexMetadata::base_id`. The old files stay for old versions and GC.
+    ///
+    /// Ownership is preserved: a root/global index stays root/global and a
+    /// group-owned index stays owned by its group. A group-owned index may move
+    /// between its group's data base and an explicit fast base, or between two
+    /// false bases; ownership never follows field membership. On the
+    /// column-group layout the move is a same-UUID, same-`content_digest`
+    /// relocation (digest-less legacy/imported segments fail closed). A `true`
+    /// (`is_dataset_root=true`) base is never a valid target.
+    pub async fn move_index_to_base(&mut self, name: &str, target_base: u32) -> Result<()> {
+        let names = [name.to_string()];
+        self.move_indices_to_base(&names, target_base).await
+    }
+
+    /// Copy an existing index's files to the dataset root and update
+    /// `IndexMetadata::base_id`.
+    ///
+    /// The root counterpart of [`Self::move_index_to_base`]: a root/global
+    /// index or a root group's co-located index may return to the root, while a
+    /// non-root group's index cannot live there and the move is rejected.
+    /// Ownership, UUID and `content_digest` are preserved.
+    pub async fn move_index_to_root(&mut self, name: &str) -> Result<()> {
+        let names = [name.to_string()];
+        self.move_indices_to_target(&names, None).await
+    }
+
+    /// Copy the files of one or more logical indices to `target_base` and
+    /// replace their metadata in a single commit.
+    ///
+    /// This is the bulk form of [`Self::move_index_to_base`].
+    pub(crate) async fn move_indices_to_base(
+        &mut self,
+        names: &[String],
+        target_base: u32,
+    ) -> Result<()> {
+        self.move_indices_to_target(names, Some(target_base)).await
+    }
+
+    /// Relocate the files of one or more logical indices to `target_base`
+    /// (`None` is the dataset root), preserving ownership, UUID and digests.
+    async fn move_indices_to_target(
+        &mut self,
+        names: &[String],
+        target_base: Option<u32>,
+    ) -> Result<()> {
+        if let Some(target_base) = target_base {
+            ensure_target_index_base(self, target_base)?;
+        }
+        let mut indices = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            let found = self.load_indices_by_name(name).await?;
+            if found.is_empty() {
+                return Err(Error::invalid_input(format!(
+                    "index `{name}` does not exist"
+                )));
+            }
+            for index in found {
+                if seen.insert(index.uuid) {
+                    indices.push(index);
+                }
+            }
+        }
+        if indices.is_empty() {
+            return Ok(());
+        }
+        self.ensure_move_target_allowed(&indices, target_base)?;
+        self.relocate_indices_to_target(indices, target_base)
+            .await?;
+        Ok(())
+    }
+
+    /// Check that every segment that would move may legally live on
+    /// `target_base`.
+    ///
+    /// A registered false base accepts any owner: root/global and group-owned
+    /// indices alike (the latter as an explicit fast base). The dataset root
+    /// accepts root/global and root-group indices; a non-root group's index has
+    /// no root placement, so moving it there is rejected. Segments already at
+    /// the target are no-ops and skip the check.
+    fn ensure_move_target_allowed(
+        &self,
+        indices: &[IndexMetadata],
+        target_base: Option<u32>,
+    ) -> Result<()> {
+        if target_base.is_some() {
+            return Ok(());
+        }
+        for index in indices.iter().filter(|index| index.base_id.is_some()) {
+            let Some(group_id) = index.column_group_id else {
+                continue;
+            };
+            let Some(definition) = self.manifest.group_by_id(group_id)? else {
+                return Err(Error::invalid_input(format!(
+                    "index '{}' (segment {}) is owned by column group {group_id}, which has no \
+                     column-group definition; cannot move it to the dataset root",
+                    index.name, index.uuid
+                )));
+            };
+            if definition.base_id.is_some() {
+                return Err(Error::invalid_input(format!(
+                    "cannot move index '{}' (segment {}) to the dataset root: it is owned by \
+                     non-root column group {group_id}, whose data base is {}; a non-root group's \
+                     index must stay on a registered is_dataset_root=false base (its group's \
+                     base or an explicit fast base)",
+                    index.name,
+                    index.uuid,
+                    describe_index_base(definition.base_id)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Q4's second commit: relocate every index segment whose explicit owner is
+    /// `group_id` and whose files still live on `source_base` onto
+    /// `target_base`, as one legacy `CreateIndex` replacement commit.
+    ///
+    /// Only explicit ownership selects segments. Root/global indices
+    /// (`column_group_id == None`) are never moved, and a group-owned index on
+    /// an explicit fast base (`base_id != source_base`) is left where it is.
+    /// Segments already on the target base are a no-op, so retrying a move
+    /// after the data commit (or after both commits) converges instead of
+    /// allocating a new version. UUID, owner, file list and `content_digest`
+    /// are preserved; only `base_id` and the files' location change, which is
+    /// the column-group layout's same-UUID/same-digest relocation rule.
+    pub(crate) async fn relocate_colocated_group_indices(
+        &mut self,
+        group_id: u32,
+        source_base: Option<u32>,
+        target_base: u32,
+    ) -> Result<()> {
+        ensure_target_index_base(self, target_base)?;
+        if source_base == Some(target_base) {
+            return Ok(());
+        }
+        let indices = load_all_indices(self).await?;
+        let selected: Vec<IndexMetadata> = indices
+            .iter()
+            .filter(|index| {
+                index.column_group_id == Some(group_id)
+                    && index.base_id == source_base
+                    && index.base_id != Some(target_base)
+            })
+            .cloned()
+            .collect();
+        if selected.is_empty() {
+            return Ok(());
+        }
+        self.relocate_indices_to_target(selected, Some(target_base))
+            .await?;
+        Ok(())
+    }
+
+    /// Relocate committed index segments onto `target_base` (`None` is the
+    /// dataset root) in one legacy `CreateIndex` replacement commit.
+    ///
+    /// On the column-group layout this uses the same-UUID/same-digest
+    /// relocation protocol (digest-less legacy/imported segments fail closed);
+    /// the legacy layout keeps its plain file copy. Returns whether any segment
+    /// moved: a list already on the target base commits nothing.
+    async fn relocate_indices_to_target(
+        &mut self,
+        indices: Vec<IndexMetadata>,
+        target_base: Option<u32>,
+    ) -> Result<bool> {
+        if let Some(target_base) = target_base {
+            ensure_target_index_base(self, target_base)?;
+        }
+        if indices.is_empty() {
+            return Ok(false);
+        }
+        let column_group_layout = self.manifest.has_column_groups();
+        let target_root = self.index_dir_for_base(target_base)?;
+        let target_store = self.storage(target_base).await?;
+        let mut updated = Vec::with_capacity(indices.len());
+        let mut changed = false;
+        for index in &indices {
+            if index.base_id == target_base {
+                updated.push(index.clone());
+                continue;
+            }
+            let source_root = self.indice_files_dir(index)?;
+            let source_store = self.storage(index.base_id).await?;
+            let source_dir = source_root.join(index.uuid.to_string());
+            let target_dir = target_root.clone().join(index.uuid.to_string());
+            let files = if column_group_layout {
+                relocate_index_files(
+                    index,
+                    source_store.as_ref(),
+                    &source_dir,
+                    target_store.as_ref(),
+                    &target_dir,
+                )
+                .await?
+            } else {
+                let files = if let Some(files) = &index.files {
+                    files.clone()
+                } else {
+                    list_index_files_with_sizes(source_store.as_ref(), &source_dir).await?
+                };
+                for file in &files {
+                    let source_path = join_relative_path(&source_dir, file.path.as_str());
+                    let target_path = join_relative_path(&target_dir, file.path.as_str());
+                    source_store
+                        .copy_bulk(&source_path, target_store.as_ref(), &target_path)
+                        .await?;
+                }
+                files
+            };
+            let mut moved = index.clone();
+            moved.base_id = target_base;
+            moved.files = Some(files);
+            updated.push(moved);
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        let transaction = TransactionBuilder::new(
+            self.manifest.version,
+            Operation::CreateIndex {
+                new_indices: updated,
+                removed_indices: indices,
+            },
+        )
+        .build();
+        self.apply_commit(transaction, &Default::default(), &Default::default())
+            .await?;
+        Ok(true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    mod fm_b;
     mod staged_publication;
     mod staged_tagged;
     mod standalone_segment;
+    mod wp6_owner;
 
     use super::*;
-    use crate::dataset::{ColumnAlteration, WriteMode, WriteParams};
+    use crate::dataset::{
+        ColumnAlteration, ColumnGroupKey, ColumnGroupMode, ColumnGroupSpec, ColumnGroupWriteMode,
+        NewColumnTransform, WriteMode, WriteParams,
+    };
     use crate::index::{DatasetIndexExt, IndexScanStatisticsOptions, IndexSegment};
     use crate::utils::test::captured_warnings::CapturedWarnings;
     use crate::utils::test::covering;
@@ -1659,6 +2736,7 @@ mod tests {
     use lance_index::vector::kmeans::{KMeansParams, train_kmeans};
     use lance_io::storage::BackendWrapper;
     use lance_linalg::distance::{DistanceType, MetricType};
+    use lance_table::format::BasePath;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::{
@@ -6942,5 +8020,574 @@ mod tests {
                         && idx.fragment_bitmap.as_ref().unwrap().len() == 1)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wp6_index_dir_guard_detects_existing_directories() {
+        let (store, _) = Storage::from_uri("memory://").await.unwrap();
+        let dir = Path::from("_indices/existing");
+        assert!(!index_dir_has_objects(store.as_ref(), &dir).await.unwrap());
+        let file = dir.clone().join("index.idx");
+        store
+            .put(&file, &bytes::Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert!(index_dir_has_objects(store.as_ref(), &dir).await.unwrap());
+    }
+
+    /// Immediate UUID-named subdirectories of `dir`, i.e. one entry per
+    /// index directory stored directly under a data-only base or `_indices`.
+    fn uuid_dirs(dir: &std::path::Path) -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        (entry.path().is_dir() && Uuid::parse_str(&name).is_ok()).then_some(name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// A grouped (B layout) table whose `text`/`id`/`value` columns live in root
+    /// groups and whose `base_text` column is a copy of `text` owned by group 1
+    /// on the registered data-only base 1.
+    async fn grouped_dataset_with_base_text(uri: &str, base_uri: &str) -> (Dataset, u32) {
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [1, 2, 3, 4]),
+            ("text", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("value", Int32, [10, 20, 30, 40])
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone()), Ok(batch.clone())], batch.schema()),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                column_groups: ColumnGroupMode::Fixed(1),
+                skip_auto_cleanup: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let base = BasePath::new(0, format!("file://{base_uri}"), None, false);
+        let mut dataset = Arc::new(dataset).add_bases(vec![base], None).await.unwrap();
+        let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+        dataset
+            .add_columns_with_groups(
+                NewColumnTransform::SqlExpressions(vec![("base_text".into(), "text".into())]),
+                None,
+                None,
+                ColumnGroupSpec {
+                    key: ColumnGroupKey {
+                        name: "base_group".to_string(),
+                        version: "v1".to_string(),
+                    },
+                    mode: ColumnGroupWriteMode::NewGeneration,
+                    columns: vec!["base_text".to_string()],
+                    base_id: Some(base_id),
+                },
+            )
+            .await
+            .unwrap();
+        (dataset, base_id)
+    }
+
+    /// A failed base-local BTree build (`CreateIndexBuilder::base_id`, the same
+    /// route `create_index_on_base` pins) reclaims the directory it minted on
+    /// the base, leaves pre-existing base and root directories alone, and a
+    /// retry commits normally.
+    #[tokio::test]
+    async fn test_failed_base_local_builder_reclaims_only_its_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let (mut dataset, base_id) = grouped_dataset_with_base_text(uri, base.as_str()).await;
+        let base_group = dataset
+            .manifest
+            .column_groups
+            .iter()
+            .find(|definition| definition.base_id == Some(base_id))
+            .expect("fixture must own a group on the base")
+            .group_id;
+
+        // Pre-existing objects that a failed build must never touch: a sibling
+        // file on the base, an existing UUID directory on the base (another
+        // attempt), and an existing root index directory.
+        let base_sentinel = base_path.join("other-worker.keep");
+        std::fs::write(&base_sentinel, b"keep").unwrap();
+        let existing_base_uuid = Uuid::new_v4();
+        let existing_base_dir = base_path.join(existing_base_uuid.to_string());
+        std::fs::create_dir_all(&existing_base_dir).unwrap();
+        std::fs::write(existing_base_dir.join("index.idx"), b"keep").unwrap();
+        let existing_root_uuid = Uuid::new_v4();
+        let root_dir = std::path::Path::new(uri).join("_indices");
+        std::fs::create_dir_all(root_dir.join(existing_root_uuid.to_string())).unwrap();
+        std::fs::write(
+            root_dir
+                .join(existing_root_uuid.to_string())
+                .join("index.idx"),
+            b"keep",
+        )
+        .unwrap();
+        let base_before = uuid_dirs(base_path);
+        let root_before = index_dir_names(&dataset).await;
+
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let error = dataset
+            .create_index_builder(
+                &["base_text"],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
+            .base_id(Some(base_id))
+            .name("base_text_idx".into())
+            .progress(progress)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(
+            uuid_dirs(base_path),
+            base_before,
+            "the failed base-local build must reclaim its minted base directory"
+        );
+        assert_eq!(
+            index_dir_names(&dataset).await,
+            root_before,
+            "root index directories must be untouched by a base-local failure"
+        );
+        assert!(base_sentinel.exists());
+        assert!(existing_base_dir.join("index.idx").exists());
+        assert!(root_dir.join(existing_root_uuid.to_string()).exists());
+
+        // A retry lands the index on the group's base, owned by the group.
+        let index = dataset
+            .create_index_builder(
+                &["base_text"],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
+            .base_id(Some(base_id))
+            .name("base_text_idx".into())
+            .await
+            .unwrap();
+        assert_eq!(index.base_id, Some(base_id));
+        assert_eq!(index.column_group_id, Some(base_group));
+        let owned_dir = base_path.join(index.uuid.to_string());
+        assert!(
+            owned_dir.is_dir(),
+            "the committed index files live on the base"
+        );
+        assert!(uuid_dirs(base_path).contains(&index.uuid.to_string()));
+    }
+
+    /// A commit that fails before publication (here the zero-timeout early
+    /// exit) must still reclaim a base-minted index directory through its base
+    /// store rather than leaving it for per-base GC or touching the root store.
+    #[tokio::test]
+    async fn test_early_commit_failure_reclaims_base_minted_index_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let (dataset, base_id) = grouped_dataset_with_base_text(root.as_str(), base.as_str()).await;
+        let index_id = Uuid::new_v4();
+        let base_dir = dataset
+            .index_dir_for_base(Some(base_id))
+            .unwrap()
+            .join(index_id.to_string());
+        let base_store = dataset.storage(Some(base_id)).await.unwrap();
+        let index_file = base_dir.clone().join("index.idx");
+        base_store.put(&index_file, b"minted").await.unwrap();
+        // A same-key decoy on the root store must never be touched.
+        let root_store = dataset.table_state.storage.clone();
+        let root_decoy = dataset
+            .index_dir_for_base(None)
+            .unwrap()
+            .join(index_id.to_string())
+            .join("index.idx");
+        root_store.put(&root_decoy, b"root decoy").await.unwrap();
+
+        let artifacts =
+            CommitArtifacts::new().with_base_minted_index_dirs(vec![BaseArtifactPath::on_base(
+                base_id,
+                base_dir.clone(),
+            )]);
+        let transaction = TransactionBuilder::new(
+            dataset.manifest.version,
+            Operation::CreateIndex {
+                new_indices: Vec::new(),
+                removed_indices: Vec::new(),
+            },
+        )
+        .build();
+        let error = CommitBuilder::new(Arc::new(dataset.clone()))
+            .with_timeout(Some(std::time::Duration::ZERO))
+            .with_artifacts(artifacts)
+            .execute(transaction)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("timeout must be non-zero"),
+            "{error}"
+        );
+        assert!(
+            !base_store.exists(&index_file).await.unwrap(),
+            "base-minted index directory must be reclaimed through the base store"
+        );
+        assert!(
+            root_store.exists(&root_decoy).await.unwrap(),
+            "the root store's same-key decoy must survive a base-scoped reclaim"
+        );
+    }
+
+    /// A failed `execute_uncommitted` build pinned to a base reclaims its
+    /// minted base directory and never touches the root store.
+    #[tokio::test]
+    async fn test_failed_base_local_execute_uncommitted_reclaims_base_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap();
+        let base_registration = BasePath::new(0, format!("file://{}", base.as_str()), None, false);
+        let mut dataset = Arc::new(dataset)
+            .add_bases(vec![base_registration], None)
+            .await
+            .unwrap();
+        let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+        let base_sentinel = base_path.join("other-worker.keep");
+        std::fs::write(&base_sentinel, b"keep").unwrap();
+        let root_before = index_dir_names(&dataset).await;
+
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let params = ScalarIndexParams::default();
+        let mut builder = dataset
+            .create_index_builder(&["id"], IndexType::BTree, &params)
+            .base_id(Some(base_id))
+            .name("id_idx".into())
+            .progress(progress);
+        let error = builder.execute_uncommitted().await.unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert!(
+            uuid_dirs(base_path).is_empty(),
+            "the failed uncommitted base-local build must reclaim its minted base directory"
+        );
+        assert!(base_sentinel.exists());
+        assert_eq!(index_dir_names(&dataset).await, root_before);
+        assert!(dataset.load_indices().await.unwrap().is_empty());
+    }
+
+    /// `IndexSegmentBuilder` pinned to a base (as a remap/merge caller would
+    /// set it up) reclaims its minted directory on the base when the build
+    /// fails after writing files.
+    #[tokio::test]
+    async fn test_failed_base_local_index_segment_builder_reclaims_base_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let dataset = Dataset::write(
+            gen_batch()
+                .col("id", lance_datagen::array::step::<Int32Type>())
+                .into_reader_rows(4.into(), 1.into()),
+            uri,
+            Some(WriteParams::default()),
+        )
+        .await
+        .unwrap();
+        let base_registration = BasePath::new(0, format!("file://{}", base.as_str()), None, false);
+        let mut dataset = Arc::new(dataset)
+            .add_bases(vec![base_registration], None)
+            .await
+            .unwrap();
+        let base_id = dataset.manifest.base_paths.keys().next().copied().unwrap();
+        let store = dataset.storage(Some(base_id)).await.unwrap();
+        let dir = dataset.index_dir_for_base(Some(base_id)).unwrap();
+        dataset.index_write_target = Some((base_id, store, dir));
+        let base_sentinel = base_path.join("other-worker.keep");
+        std::fs::write(&base_sentinel, b"keep").unwrap();
+        let root_before = index_dir_names(&dataset).await;
+
+        let progress = Arc::new(FailAfterStage {
+            stage: "write_btree_index",
+            skip: 0,
+            completed: AtomicUsize::new(0),
+        });
+        let error = IndexSegmentBuilder::new(
+            &dataset,
+            &["id"],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name_hint("id_idx".into())
+        .progress(progress)
+        .execute()
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert!(
+            uuid_dirs(base_path).is_empty(),
+            "the failed base-local segment build must reclaim its minted base directory"
+        );
+        assert!(base_sentinel.exists());
+        assert_eq!(index_dir_names(&dataset).await, root_before);
+    }
+
+    /// A multi-segment FM build on a base reclaims every segment directory it
+    /// minted before the failing segment, leaves the base's existing
+    /// directories alone, and a retry commits the column-group layout index
+    /// with per-segment file lists, digests, ownership and base placement.
+    #[tokio::test]
+    async fn test_failed_base_local_multi_segment_fmindex_reclaims_segment_directories() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let (mut dataset, base_id) = grouped_dataset_with_base_text(uri, base.as_str()).await;
+        let existing_base_uuid = Uuid::new_v4();
+        let existing_base_dir = base_path.join(existing_base_uuid.to_string());
+        std::fs::create_dir_all(&existing_base_dir).unwrap();
+        std::fs::write(existing_base_dir.join("index.idx"), b"keep").unwrap();
+        let base_before = uuid_dirs(base_path);
+        let root_before = index_dir_names(&dataset).await;
+
+        let params = ScalarIndexParams::new("fm".into())
+            .with_params(&serde_json::json!({"num_segments": 2}));
+        let progress = Arc::new(FailAfterStage {
+            stage: "build_fmindex_partitions",
+            skip: 1,
+            completed: AtomicUsize::new(0),
+        });
+        let error = dataset
+            .create_index_builder(&["base_text"], IndexType::Fm, &params)
+            .base_id(Some(base_id))
+            .name("base_text_fm".into())
+            .progress(progress.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("injected failure after index write"),
+            "{error}"
+        );
+        assert_eq!(
+            progress.completed.load(Ordering::SeqCst),
+            2,
+            "the first segment dir must have been written before the second failed"
+        );
+        assert_eq!(
+            uuid_dirs(base_path),
+            base_before,
+            "the failed multi-segment build must reclaim every segment directory it minted"
+        );
+        assert_eq!(index_dir_names(&dataset).await, root_before);
+        assert!(existing_base_dir.join("index.idx").exists());
+        assert!(
+            dataset.load_indices().await.unwrap().is_empty(),
+            "the failed build must not commit any index"
+        );
+
+        // A retry commits on the column-group layout: each segment lists the
+        // files written on the base and pins its owner, base and content digest.
+        let base_group = dataset
+            .manifest
+            .column_groups
+            .iter()
+            .find(|definition| definition.base_id == Some(base_id))
+            .expect("fixture must own a group on the base")
+            .group_id;
+        let created = dataset
+            .create_index_builder(&["base_text"], IndexType::Fm, &params)
+            .base_id(Some(base_id))
+            .name("base_text_fm".into())
+            .await
+            .unwrap();
+        assert_eq!(created.base_id, Some(base_id));
+        assert_eq!(created.column_group_id, Some(base_group));
+        assert!(created.content_digest.is_some());
+        let segments = dataset.load_indices_by_name("base_text_fm").await.unwrap();
+        assert_eq!(
+            segments.len(),
+            2,
+            "multi-segment FM must commit two segments"
+        );
+        for segment in &segments {
+            assert_eq!(segment.base_id, Some(base_id));
+            assert_eq!(segment.column_group_id, Some(base_group));
+            let files = segment
+                .files
+                .as_deref()
+                .expect("a column-group layout segment persists its files");
+            assert!(!files.is_empty());
+            for file in files {
+                assert_eq!(
+                    file.digest.as_ref().map(Vec::len),
+                    Some(32),
+                    "every new segment file must record a BLAKE3-256 digest"
+                );
+                assert!(
+                    base_path
+                        .join(segment.uuid.to_string())
+                        .join(&file.path)
+                        .is_file(),
+                    "segment files must live on the base"
+                );
+            }
+            let recorded = segment
+                .content_digest
+                .as_deref()
+                .expect("a column-group layout segment records content_digest");
+            assert_eq!(
+                recorded,
+                content_digest_of(files).unwrap().as_slice(),
+                "content_digest must match the recorded file list"
+            );
+            assert!(
+                !std::path::Path::new(uri)
+                    .join("_indices")
+                    .join(segment.uuid.to_string())
+                    .exists(),
+                "base-local segment files must not also be written at the root"
+            );
+        }
+        // The committed FM index answers queries from its base-local files.
+        let mut scan = dataset.scan();
+        scan.filter("contains(base_text, 'alpha')").unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("Fm"),
+            "expected the FM index in the query plan, got:\n{plan}"
+        );
+        let result = scan.try_into_batch().await.unwrap();
+        let mut ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 1]);
+    }
+
+    /// A base-local CreateIndex that loses a concurrent commit race reclaims
+    /// the base directory it minted, while the winner's directory on the same
+    /// base survives.
+    #[tokio::test]
+    async fn test_concurrent_base_local_create_index_reclaims_loser_directory() {
+        let root = TempStrDir::default();
+        let base = TempStrDir::default();
+        let uri = root.as_str();
+        let base_path = std::path::Path::new(base.as_str());
+        let (dataset, base_id) = grouped_dataset_with_base_text(uri, base.as_str()).await;
+        let read_version = dataset.manifest.version;
+        let mut winner = dataset.checkout_version(read_version).await.unwrap();
+        let mut loser = dataset.checkout_version(read_version).await.unwrap();
+
+        let params = ScalarIndexParams::default();
+        let first = winner
+            .create_index_on_base(
+                &["base_text"],
+                IndexType::BTree,
+                Some("base_text_idx".into()),
+                &params,
+                false,
+                base_id,
+            )
+            .await
+            .unwrap();
+        let dirs_before = uuid_dirs(base_path);
+        assert_eq!(dirs_before.len(), 1);
+        assert!(dirs_before.contains(&first.uuid.to_string()));
+
+        let second = loser
+            .create_index_on_base(
+                &["base_text"],
+                IndexType::BTree,
+                Some("base_text_idx".into()),
+                &params,
+                false,
+                base_id,
+            )
+            .await;
+        assert!(
+            matches!(second, Err(Error::RetryableCommitConflict { .. })),
+            "second concurrent base-local create_index should be retryable, got {second:?}"
+        );
+        assert_eq!(
+            uuid_dirs(base_path),
+            dirs_before,
+            "the rejected base-local CreateIndex must reclaim its minted directory and keep the winner's"
+        );
+        let committed = winner.load_indices_by_name("base_text_idx").await.unwrap();
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].uuid, first.uuid);
+        assert_eq!(committed[0].base_id, Some(base_id));
+    }
+
+    #[tokio::test]
+    async fn wp6_minted_uuid_never_reuses_an_existing_index_directory() {
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(8))
+            .await
+            .unwrap();
+        let existing = dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let minted = mint_fresh_index_uuid(&dataset).await.unwrap();
+        assert_ne!(minted, existing.uuid);
+        let (store, minted_dir) = dataset.new_index_location(minted);
+        assert!(
+            !index_dir_has_objects(store.as_ref(), &minted_dir)
+                .await
+                .unwrap()
+        );
+        let (store, existing_dir) = dataset.new_index_location(existing.uuid);
+        assert!(
+            index_dir_has_objects(store.as_ref(), &existing_dir)
+                .await
+                .unwrap()
+        );
     }
 }

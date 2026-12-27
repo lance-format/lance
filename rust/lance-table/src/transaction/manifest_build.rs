@@ -38,14 +38,17 @@ pub(super) fn record_clustering_visits(visits: usize) {
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
     DataFile, DataStorageFormat, DeletionFile, Fragment, IndexMetadata, Manifest,
-    ManifestBuildConfig, RowIdMeta,
+    ManifestBuildConfig, RowIdMeta, ensure_unique_index_uuids,
 };
 use crate::format::{
     apply_complete_clustering_definitions, refuse_key_fields_that_changed_identity,
 };
 use crate::io::{
     commit::CommitHandler,
-    manifest::{read_manifest, read_manifest_indexes},
+    manifest::{
+        GroupManifestResolver, merge_group_index_listing, read_manifest_indexes,
+        read_manifest_with_groups_on_bases,
+    },
 };
 use crate::rowids::{read_row_ids, write_row_ids};
 use crate::system_index::frag_reuse::metadata::{is_tagged, validate_flags};
@@ -416,6 +419,35 @@ impl<'a> ParentFragmentLookup<'a> {
     }
 }
 
+/// Append group-owned index metadata to a root index listing, skipping entries
+/// the root section already carries.
+///
+/// On the column-group layout the root listing and every group manifest form
+/// one segment namespace, so a duplicate UUID is corruption and fails closed
+/// instead of being silently deduplicated. The legacy layout keeps its
+/// upstream skip behavior.
+fn merge_group_indices(
+    indices: &mut Vec<IndexMetadata>,
+    group_indices: Vec<IndexMetadata>,
+    column_group_layout: bool,
+) -> Result<()> {
+    if column_group_layout {
+        ensure_unique_index_uuids(indices, "the root index section")?;
+        // The full merge is one segment namespace: a same-identity root+group
+        // mirror collapses to one entry and any other UUID reuse fails closed
+        // with the UUID and both listings.
+        let root_len = indices.len();
+        merge_group_index_listing(indices, root_len, &group_indices)?;
+    } else {
+        for index in group_indices {
+            if !indices.iter().any(|existing| existing.uuid == index.uuid) {
+                indices.push(index);
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Transaction {
     fn set_fragment_id(fragment: &mut Fragment, new_id: u64) -> Result<()> {
         if new_id != fragment.id
@@ -474,6 +506,7 @@ impl Transaction {
     /// A restore rolls back the base table and the MemWAL index but not shard
     /// state (SSTables, WAL entries, MemTables), so the result matches no
     /// point in time. Returns [`Error::NotSupported`].
+    #[allow(clippy::too_many_arguments)]
     async fn refuse_mem_wal_restore(
         storage: &Storage,
         commit_handler: &dyn CommitHandler,
@@ -481,17 +514,41 @@ impl Transaction {
         version: u64,
         target_indices: &[IndexMetadata],
         current_manifest: &Manifest,
+        resolver: Option<&dyn GroupManifestResolver>,
     ) -> Result<()> {
         let has_mem_wal =
             |indices: &[IndexMetadata]| indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME);
         let holder = if has_mem_wal(target_indices) {
             Some("target")
-        } else if current_manifest.index_section.is_some() {
+        } else if current_manifest.index_section.is_some()
+            || !current_manifest.column_manifests.is_empty()
+        {
             let location = commit_handler
                 .resolve_version_location(base_path, current_manifest.version, storage)
                 .await?;
-            let current_indices =
-                read_manifest_indexes(storage, &location, current_manifest).await?;
+            let current_indices = if let Some(resolver) = resolver {
+                let read = read_manifest_with_groups_on_bases(
+                    storage,
+                    &location.path,
+                    base_path,
+                    location.size,
+                    resolver,
+                )
+                .await?;
+                let mut current_indices =
+                    read_manifest_indexes(storage, &location, &read.manifest).await?;
+                merge_group_indices(
+                    &mut current_indices,
+                    read.group_indices,
+                    read.manifest.has_column_groups() || current_manifest.has_column_groups(),
+                )?;
+                current_indices
+            } else {
+                // Compatibility path without base bindings: the root section
+                // alone, as before. `restore_old_manifest` supplies a resolver
+                // so the committed path sees group-owned entries as well.
+                read_manifest_indexes(storage, &location, current_manifest).await?
+            };
             has_mem_wal(&current_indices).then_some("current")
         } else {
             None
@@ -506,6 +563,7 @@ impl Transaction {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn restore_old_manifest(
         storage: &Storage,
         commit_handler: &dyn CommitHandler,
@@ -514,15 +572,36 @@ impl Transaction {
         config: &ManifestBuildConfig,
         tx_path: &str,
         current_manifest: &Manifest,
+        resolver: &dyn GroupManifestResolver,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
         let location = commit_handler
             .resolve_version_location(base_path, version, storage)
             .await?;
-        let manifest = read_manifest(storage, &location.path, location.size).await?;
+        // Read the target snapshot through base-aware group resolution: a group
+        // restored on a registered base must be loaded from that base, not from
+        // the dataset root.
+        let read = read_manifest_with_groups_on_bases(
+            storage,
+            &location.path,
+            base_path,
+            location.size,
+            resolver,
+        )
+        .await?;
+        let manifest = read.manifest;
+        let group_indices = read.group_indices;
         ensure_can_read_manifest(&manifest)?;
         ensure_can_write_manifest(&manifest)?;
-        let indices = read_manifest_indexes(storage, &location, &manifest).await?;
-        Self::restore_loaded_manifest(
+        let mut indices = read_manifest_indexes(storage, &location, &manifest).await?;
+        // Group-owned indices are not in the root index section. Restore
+        // reinstates the snapshot's complete index list, so include them; the
+        // publish carry-forward then sees the same live index set.
+        merge_group_indices(
+            &mut indices,
+            group_indices,
+            manifest.has_column_groups() || current_manifest.has_column_groups(),
+        )?;
+        Self::restore_loaded_manifest_with_resolver(
             storage,
             commit_handler,
             base_path,
@@ -530,14 +609,45 @@ impl Transaction {
             config,
             tx_path,
             current_manifest,
+            Some(resolver),
         )
         .await
     }
 
     /// Restore a manifest and its indices read together by the commit runtime.
     /// Consume that snapshot directly so a second lookup cannot change the source.
+    ///
+    /// The snapshot's index list is used as supplied; callers that read a
+    /// column-group snapshot must include its group-owned entries. The
+    /// committed restore path (`restore_old_manifest`) additionally resolves
+    /// the current manifest's groups through an authorized resolver.
     #[doc(hidden)]
     pub async fn restore_loaded_manifest(
+        storage: &Storage,
+        commit_handler: &dyn CommitHandler,
+        base_path: &Path,
+        snapshot: (Manifest, Vec<IndexMetadata>),
+        config: &ManifestBuildConfig,
+        tx_path: &str,
+        current_manifest: &Manifest,
+    ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        Self::restore_loaded_manifest_with_resolver(
+            storage,
+            commit_handler,
+            base_path,
+            snapshot,
+            config,
+            tx_path,
+            current_manifest,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::restore_loaded_manifest`] with an authorized base resolver for
+    /// the current manifest's group-owned MemWAL check.
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_loaded_manifest_with_resolver(
         storage: &Storage,
         commit_handler: &dyn CommitHandler,
         base_path: &Path,
@@ -545,6 +655,7 @@ impl Transaction {
         config: &ManifestBuildConfig,
         tx_path: &str,
         current_manifest: &Manifest,
+        resolver: Option<&dyn GroupManifestResolver>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
         let version = manifest.version;
         // Restore dispatches separately from the prepared build path, and it
@@ -578,6 +689,7 @@ impl Transaction {
             version,
             &indices,
             current_manifest,
+            resolver,
         )
         .await?;
         manifest.max_fragment_id = manifest
@@ -608,6 +720,15 @@ impl Transaction {
         manifest.max_clustering_id = manifest
             .max_clustering_id
             .max(current_manifest.max_clustering_id);
+        // Group ids are a high-water mark like clustering ids: restoring an
+        // older grouped version (or a pre-group snapshot) brings back that
+        // version's definitions, but the mark must still cover every id this
+        // lineage has handed out so a later group cannot reuse one. A restore
+        // onto a pre-group target keeps the mark with the sticky layout flags
+        // and therefore publishes an empty B layout.
+        manifest.max_column_group_id = manifest
+            .column_group_high_water()
+            .max(current_manifest.column_group_high_water());
         // A restore republishes objects that already existed, so their labels
         // are not new writes: an old label may outlive its definition and must
         // not make the restore fail.
@@ -622,6 +743,11 @@ impl Transaction {
         }
         manifest.table_uuid = current_manifest.table_uuid;
         inherit_sticky_feature_flags(&mut manifest, current_manifest)?;
+        // A restore onto a pre-group snapshot of a B table publishes an empty
+        // B layout whose table_metadata comes from the target. If that target
+        // still carries the #12148 placement policy, the restored manifest would
+        // combine B state with the policy (two placement authorities); refuse it.
+        crate::format::column_manifest::validate_column_group_placement_policy(&manifest)?;
         Ok((manifest, indices))
     }
 
@@ -948,6 +1074,11 @@ impl Transaction {
             &frag_reuse,
             config.migration_next_row_id(),
         )?;
+        // The column-group write gate runs after the tagged-table one: it
+        // refuses the legacy operations that cannot express group state on a
+        // B-layout table and admits the group-aware and data/index operations.
+        // It is pure, so the build chokepoint runs it again.
+        crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
         let mut prepared = current_indices.clone();
         if let Some(manifest) = current_manifest {
             let rewrites = Self::rewritten_physical_columns(
@@ -1134,6 +1265,44 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
+        // A delta merge is only a compact encoding of a full merge. Expand it
+        // against the manifest this attempt builds on, then reuse the ordinary
+        // merge path for id assignment, row ids, indices and validation.
+        if let Operation::MergeDelta {
+            fragments,
+            schema,
+            preserves_nullability,
+        } = &self.operation
+        {
+            let current = current_manifest.ok_or_else(|| {
+                Error::invalid_input("a delta merge requires an existing manifest")
+            })?;
+            let expanded = crate::transaction::merge_delta::apply_merge_delta(current, fragments)?;
+            let normalized = Self {
+                read_version: self.read_version,
+                uuid: self.uuid.clone(),
+                operation: Operation::Merge {
+                    fragments: expanded,
+                    schema: schema.clone(),
+                    preserves_nullability: *preserves_nullability,
+                },
+                tag: self.tag.clone(),
+                transaction_properties: self.transaction_properties.clone(),
+            };
+            return normalized.build_manifest_prepared_or_apply_error(
+                current_manifest,
+                prepared,
+                transaction_file_path,
+                config,
+                read_version_state,
+            );
+        }
+
+        // The column-group write gate (pure), run again at this chokepoint so
+        // a build cannot skip it whatever prepared the index list. It must run
+        // before the logical-preparation fast path below.
+        crate::transaction::column_group_gate::classify(&self.operation, current_manifest)?;
+
         // Append, DataOverlay, DataReplacement, Delete, Rewrite, and Update
         // against an existing manifest run pure logical preparation once
         // (preconditions, write gate, claim checks, fragment normalization /
@@ -1176,7 +1345,7 @@ impl Transaction {
                      it cannot create one",
                 )
             })?;
-            return Ok(self.build_manifest_from_actions(
+            let built = self.build_manifest_from_actions(
                 composite_operation,
                 current_manifest,
                 original_indices,
@@ -1184,7 +1353,19 @@ impl Transaction {
                 config,
                 read_version_state,
                 &frag_reuse,
-            ));
+            );
+            return match built {
+                Ok((manifest, indices)) => {
+                    // A ConfigUpdate action in the same set may have written the
+                    // #12148 placement policy into table_metadata; a B-layout
+                    // table may not publish with two placement authorities.
+                    crate::format::column_manifest::validate_column_group_placement_policy(
+                        &manifest,
+                    )?;
+                    Ok(Ok((manifest, indices)))
+                }
+                Err(error) => Ok(Err(error)),
+            };
         }
 
         let mut next_row_id = resolve_row_id_and_migration(
@@ -1237,6 +1418,7 @@ impl Transaction {
         let mut schema = match self.operation {
             Operation::Overwrite { ref schema, .. } => schema.clone(),
             Operation::Merge { ref schema, .. } => schema.clone(),
+            Operation::MergeDelta { ref schema, .. } => schema.clone(),
             Operation::Project { ref schema, .. } => schema.clone(),
             _ => {
                 if let Some(current_manifest) = current_manifest {
@@ -1298,6 +1480,11 @@ impl Transaction {
                      and cannot be committed by this version",
                     self.uuid
                 )));
+            }
+            Operation::MergeDelta { .. } => {
+                return Err(Error::internal(
+                    "a delta merge must be normalized before building a manifest",
+                ));
             }
             Operation::Append { .. }
             | Operation::DataOverlay { .. }
@@ -1689,6 +1876,7 @@ impl Transaction {
                     &existing_source_ids,
                     &existing_claimed_ids,
                     config,
+                    Some(current_manifest),
                 )?
             }
             Operation::Update {
@@ -2227,6 +2415,11 @@ impl Transaction {
         }
 
         validate_non_reusable_field_id_flags(&manifest)?;
+        // The B layout keeps the definitions as its single placement authority.
+        // A legacy UpdateConfig that sets the #12148 placement policy on a B
+        // table, or leaves an already-present one in place, is refused here;
+        // removing the key is allowed, and an L0 table keeps #12148's semantics.
+        crate::format::column_manifest::validate_column_group_placement_policy(&manifest)?;
         Ok((manifest, final_indices))
     }
 
@@ -2622,5 +2815,7 @@ impl Transaction {
     }
 }
 
+#[cfg(test)]
+mod column_group_tests;
 #[cfg(test)]
 mod tests;

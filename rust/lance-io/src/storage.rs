@@ -670,6 +670,19 @@ impl Default for StorageParams {
     }
 }
 
+/// Append a slash-separated relative object path to a base key.
+///
+/// [`object_store::path::Path::join`] treats its argument as a single path
+/// segment and percent-encodes `/`; using it for a multi-segment relative path
+/// (such as a nested index or data file path) reads or writes the wrong key.
+/// Parse the relative path into its segments first, matching the layout used
+/// for the objects themselves.
+pub fn join_relative_path(base: &Path, relative: &str) -> Path {
+    let mut path = base.clone();
+    path.extend(Path::from(relative).parts());
+    path
+}
+
 impl StorageParams {
     fn resolved_io_parallelism(&self, default: usize) -> LanceResult<Arc<IoParallelism>> {
         if let Some(value) = self.io_parallelism {

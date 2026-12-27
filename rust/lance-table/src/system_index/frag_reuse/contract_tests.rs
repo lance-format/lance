@@ -102,6 +102,8 @@ fn segment(name: &str, dataset_version: u64, fragments: &[u32]) -> IndexMetadata
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 

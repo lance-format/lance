@@ -19,6 +19,7 @@ import pyarrow as pa
 
 from .. import _Fragment
 from ..bitmap import Bitmap
+from ..._dataset.index import IndexFile as IndexFile
 
 class ScalarIndexEvaluation:
     @property
@@ -117,6 +118,9 @@ class IndexSegmentDescription:
     size_bytes: Optional[int]
     base_id: Optional[int]
     covering_fields: list[int]
+    column_group_id: Optional[int]
+    content_digest: Optional[bytes]
+    files: Optional[list[IndexFile]]
 
     def __repr__(self) -> str: ...
 
@@ -130,6 +134,8 @@ class IndexDescription:
     segments: list[IndexSegmentDescription]
     details: dict
     total_size_bytes: Optional[int]
+    column_group_id: Optional[int]
+    content_digest: Optional[bytes]
 
     def __repr__(self) -> str: ...
 

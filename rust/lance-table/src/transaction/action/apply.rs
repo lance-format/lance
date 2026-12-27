@@ -37,8 +37,8 @@ use crate::format::clustering::{
 };
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{
-    BasePath, ClusteringDefinition, DataFile, Fragment, IndexMetadata, Manifest,
-    ManifestBuildConfig, RowIdMeta,
+    BasePath, ClusteringDefinition, ColumnGroupDefinition, DataFile, Fragment, IndexMetadata,
+    Manifest, ManifestBuildConfig, RowIdMeta,
 };
 use crate::rowids::read_row_ids;
 use crate::rowids::version::{LoadedRowLineage, SpilledRowLineage, build_version_meta};
@@ -54,6 +54,7 @@ use crate::transaction::manifest_build::{apply_range_segments, check_blob_nestin
 use crate::transaction::row_version::advance_row_id_counter;
 use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragments_valid};
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
+use column_group::describe_base;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, Result, is_system_column};
 use roaring::{RoaringBitmap, RoaringTreemap};
@@ -63,6 +64,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 use working_fragments::{WorkingFragments, fresh_row_id_count};
 
+pub(super) mod column_group;
 mod error;
 mod frag_reuse_history;
 mod working_fragments;
@@ -178,6 +180,16 @@ struct ReadMarks {
     field: i32,
     base: u32,
     clustering: u32,
+    /// The read version's column-group high-water mark. `None` means no group
+    /// id had been handed out at the read version, so a `Committed` group ref
+    /// (including id 0) cannot name a group the writer saw.
+    group: Option<u32>,
+    /// The group ids the read version's definitions carried. A `Committed`
+    /// group ref must name one of these as well as still being live at apply:
+    /// the read mark alone cannot tell whether an id below it named a live
+    /// group at the read version (for example after a concurrent restore
+    /// brought an older group id back).
+    group_ids: Arc<HashSet<u32>>,
     /// The read version's row id watermark; `None` when it has no stable row
     /// ids, so no row id could have been reserved.
     next_row_id: Option<u64>,
@@ -190,6 +202,14 @@ impl ReadMarks {
             field: manifest.max_field_id(),
             base: max_base_id(manifest),
             clustering: manifest.max_clustering_id,
+            group: manifest.max_column_group_id,
+            group_ids: Arc::new(
+                manifest
+                    .column_groups
+                    .iter()
+                    .map(|definition| definition.group_id)
+                    .collect(),
+            ),
             next_row_id: manifest
                 .uses_stable_row_ids()
                 .then_some(manifest.next_row_id),
@@ -366,6 +386,20 @@ pub struct WorkingManifest {
     /// actions edit this list; the assembly then prunes whatever the data
     /// actions invalidated.
     indices: Arc<Vec<IndexMetadata>>,
+    /// The live column-group definitions, as the V2 group actions have left
+    /// them so far. The group objects themselves are written at publish; apply
+    /// only owns the authoritative definitions and the id high-water mark.
+    column_groups: Arc<Vec<ColumnGroupDefinition>>,
+    /// The group-id high-water mark covering the landing manifest and every id
+    /// this operation minted; `None` until any group id has been handed out.
+    /// Preserved by `ResetTable`.
+    group_high_water: Option<u32>,
+    /// Local token -> the group id minted for it, for this operation only.
+    group_tokens: Arc<HashMap<u32, u32>>,
+    /// Group ids minted by this operation.
+    new_group_ids: Arc<HashSet<u32>>,
+    /// Group ids this operation dropped.
+    removed_group_ids: Arc<HashSet<u32>>,
     /// Definitions minted by this operation, appended to the inherited list
     /// when assembling the manifest. ResetTable preserves them.
     new_clustering: Arc<Vec<ClusteringDefinition>>,
@@ -428,6 +462,11 @@ pub struct WorkingManifest {
     added_index_segments: Arc<HashSet<Uuid>>,
     /// Keep each adjustment's own sources until all fragment actions have run.
     adjusted_index_coverage: Arc<HashMap<Uuid, Vec<CoverageSwap>>>,
+    /// Segments this operation removed (or cleared) from the working list,
+    /// kept so re-adding the same UUID later in the operation is still checked
+    /// against the committed segment it replaces: only a relocation (same
+    /// content digest and owner, base/files moved) may reuse a committed UUID.
+    removed_index_segments: Arc<HashMap<Uuid, IndexMetadata>>,
 
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
@@ -584,6 +623,11 @@ impl WorkingManifest {
             added_row_ids_without_counter: false,
             unvalidated: UnvalidatedScope::default(),
             indices: Arc::new(indices),
+            column_groups: Arc::new(manifest.column_groups.clone()),
+            group_high_water: manifest.max_column_group_id,
+            group_tokens: Default::default(),
+            new_group_ids: Default::default(),
+            removed_group_ids: Default::default(),
             new_clustering: Default::default(),
             existing_clustering_ids: Arc::new(
                 manifest
@@ -615,6 +659,7 @@ impl WorkingManifest {
             touched_index_names: Default::default(),
             added_index_segments: Default::default(),
             adjusted_index_coverage: Default::default(),
+            removed_index_segments: Default::default(),
             tombstoned_fields: Default::default(),
             updates_field_metadata: false,
             value_changed_fragments: Default::default(),
@@ -639,6 +684,21 @@ impl WorkingManifest {
             action.apply(self)?;
         }
         Ok(())
+    }
+
+    /// Whether the landing manifest's column-group objects were loaded into its
+    /// fragments.
+    ///
+    /// The commit entry sets the build config's flag when the manifest it
+    /// builds on carries column-group state. It is `false` for a direct
+    /// `build_manifest` call, a staged/uncommitted working manifest, and a
+    /// root-only snapshot, so actions that must see group data stay
+    /// conservative unless the caller certified the manifest is complete.
+    /// [`DropColumnGroup`](super::DropColumnGroup) uses it to allow dropping an
+    /// empty committed group on a false base only when no group data file was
+    /// hidden from the view.
+    pub(in crate::transaction::action) fn group_manifests_loaded(&self) -> bool {
+        self.build_config.column_groups_loaded()
     }
 
     /// Merge spilled row lineage loaded for fragments a later step touches.
@@ -847,10 +907,13 @@ impl WorkingManifest {
         self.take_fragment_id_reservation()?;
         let mut changed_fragment_ids = self.fragments.changed_fragment_ids();
         let mut fragments = self.build_fragments()?;
+        let inherited_group_high_water = current_manifest.column_group_high_water();
+        let next_group_high_water = self.finished_group_high_water(inherited_group_high_water);
 
         let Self {
             mut schema,
             indices,
+            column_groups,
             touched_index_names,
             new_bases,
             new_clustering,
@@ -1026,6 +1089,17 @@ impl WorkingManifest {
             manifest.base_paths.insert(base.id, base);
         }
 
+        // The group definitions this operation leaves behind, written to the
+        // manifest and paired with placeholder refs where publish will fill in
+        // object paths. This also enforces the group invariants (members,
+        // keys, high water never-decrease, false bases) on the finished state.
+        column_group::finalize_manifest_column_groups(
+            &mut manifest,
+            Arc::unwrap_or_clone(column_groups),
+            next_group_high_water,
+            inherited_group_high_water,
+        )?;
+
         manifest.table_metadata = Arc::unwrap_or_clone(table_metadata);
         // Only a change is validated: settings inherited as they were, even
         // invalid ones, must not block an unrelated commit.
@@ -1121,20 +1195,49 @@ impl WorkingManifest {
         self.current_manifest.version + 1
     }
 
-    /// Add an index segment. A segment's uuid identifies it, so re-adding one
-    /// that is already there is a mistake rather than a replacement -- swapping
-    /// a segment out is a [`RemoveIndexSegment`](super::RemoveIndexSegment)
-    /// followed by an add.
+    /// Add an index segment, or relocate one that is already there.
+    ///
+    /// A segment's uuid identifies it, so re-adding one with different content
+    /// is a mistake rather than a replacement. The one reuse a committed UUID
+    /// allows is a relocation: same content digest and owner, only the base and
+    /// file materialization move. A segment removed earlier in the operation is
+    /// checked against the metadata it was removed with, so
+    /// `RemoveIndexSegment` + `AddIndexSegment` cannot smuggle in new content
+    /// under an old UUID either.
     pub(super) fn add_index_segment(&mut self, segment: IndexMetadata) -> ApplyResult<()> {
-        if self.indices.iter().any(|index| index.uuid == segment.uuid) {
-            return Err(ApplyError::rejected(format!(
-                "index segment {} is already part of the dataset; a segment is added once",
-                segment.uuid
-            )));
+        let name = segment.name.clone();
+        let uuid = segment.uuid;
+        let existing = match self
+            .indices
+            .iter()
+            .position(|index| index.uuid == segment.uuid)
+        {
+            Some(position) => Some((Some(position), self.indices[position].clone())),
+            None => self
+                .removed_index_segments
+                .get(&segment.uuid)
+                .cloned()
+                .map(|removed| (None, removed)),
+        };
+        if let Some((position, previous)) = existing {
+            if let Some(reason) = segment.relocation_mismatch(&previous) {
+                return Err(ApplyError::rejected(format!(
+                    "index segment {} is already part of the dataset and cannot be replaced: \
+                     {reason}. A committed segment UUID may only be reused for a relocation \
+                     (same content_digest and owner, changing only base_id/files); rebuild with \
+                     a new UUID instead",
+                    segment.uuid
+                )));
+            }
+            match position {
+                Some(position) => Arc::make_mut(&mut self.indices)[position] = segment,
+                None => Arc::make_mut(&mut self.indices).push(segment),
+            }
+        } else {
+            Arc::make_mut(&mut self.indices).push(segment);
         }
-        Arc::make_mut(&mut self.touched_index_names).insert(segment.name.clone());
-        Arc::make_mut(&mut self.added_index_segments).insert(segment.uuid);
-        Arc::make_mut(&mut self.indices).push(segment);
+        Arc::make_mut(&mut self.touched_index_names).insert(name);
+        Arc::make_mut(&mut self.added_index_segments).insert(uuid);
         Ok(())
     }
 
@@ -1148,6 +1251,7 @@ impl WorkingManifest {
             )));
         };
         let removed = Arc::make_mut(&mut self.indices).remove(position);
+        Arc::make_mut(&mut self.removed_index_segments).insert(removed.uuid, removed.clone());
         if name == MEM_WAL_INDEX_NAME
             && !self.added_index_segments.contains(&uuid)
             && self.removed_mem_wal.is_none()
@@ -1160,11 +1264,22 @@ impl WorkingManifest {
     /// Remove every segment of the index `name`.
     pub(super) fn drop_index(&mut self, name: &str) -> ApplyResult<()> {
         let before = self.indices.len();
-        Arc::make_mut(&mut self.indices).retain(|index| index.name != name);
+        let mut removed = Vec::new();
+        Arc::make_mut(&mut self.indices).retain(|index| {
+            if index.name == name {
+                removed.push(index.clone());
+                false
+            } else {
+                true
+            }
+        });
         if self.indices.len() == before {
             return Err(ApplyError::rejected(format!(
                 "DropIndex names index '{name}', which has no segment in the dataset"
             )));
+        }
+        for index in removed {
+            Arc::make_mut(&mut self.removed_index_segments).insert(index.uuid, index);
         }
         Ok(())
     }
@@ -1560,9 +1675,21 @@ impl WorkingManifest {
         Arc::make_mut(&mut self.promoted_blob_fields).clear();
         self.fragments.clear();
         self.added_fragment_order = Arc::new(burned);
+        // Reset drops every index; remember what it dropped so re-adding one of
+        // those UUIDs in this operation is still held to the relocation rule.
+        for index in self.indices.iter() {
+            Arc::make_mut(&mut self.removed_index_segments).insert(index.uuid, index.clone());
+        }
         Arc::make_mut(&mut self.indices).clear();
         Arc::make_mut(&mut self.added_index_segments).clear();
         Arc::make_mut(&mut self.adjusted_index_coverage).clear();
+        // Column-group definitions and local tokens are discarded with the
+        // schema they described; the high-water mark stays so a later
+        // allocation never reuses a dropped group's id.
+        Arc::make_mut(&mut self.column_groups).clear();
+        Arc::make_mut(&mut self.group_tokens).clear();
+        Arc::make_mut(&mut self.new_group_ids).clear();
+        Arc::make_mut(&mut self.removed_group_ids).clear();
         self.frag_reuse = Default::default();
         Arc::make_mut(&mut self.rebound_fields).clear();
         Arc::make_mut(&mut self.new_fragments).clear();
@@ -2456,6 +2583,27 @@ fn validate_index_segment_sets(
         };
         let mut covered = first.fragment_bitmap.clone().unwrap_or_default();
         for segment in segments {
+            if segment.column_group_id != first.column_group_id {
+                return Err(ApplyError::rejected(format!(
+                    "index '{name}' has segment {} owned by column group {:?} beside segment {} \
+                     owned by column group {:?}; the segments of one index must have the same \
+                     owner",
+                    segment.uuid, segment.column_group_id, first.uuid, first.column_group_id,
+                )));
+            }
+            // Group-owned segments all live on the owner's base. Root/global
+            // segments (`column_group_id == None`) may sit on different bases,
+            // matching upstream imported and global index placement.
+            if first.column_group_id.is_some() && segment.base_id != first.base_id {
+                return Err(ApplyError::rejected(format!(
+                    "index '{name}' has group-owned segment {} on {} beside segment {} on {}; \
+                     group-owned segments of one index must share one base",
+                    segment.uuid,
+                    describe_base(segment.base_id),
+                    first.uuid,
+                    describe_base(first.base_id),
+                )));
+            }
             if segment.fields != first.fields || segment.covering_fields != first.covering_fields {
                 return Err(ApplyError::rejected(format!(
                     "index '{name}' has segment {} over fields {:?} (carried {:?}) beside segment {} \
@@ -2739,6 +2887,7 @@ mod tests {
                     covered_fragments: Some(vec![Ref::Committed(0)]),
                     files: Vec::new(),
                     base: None,
+                    column_group: None,
                     created_at: None,
                     dataset_version: None,
                     clustering_id: Some(Ref::Committed(u64::from(clustering_id))),
@@ -2979,6 +3128,7 @@ mod tests {
                     covered_fragments: Some(vec![Ref::Committed(0)]),
                     files: Vec::new(),
                     base: None,
+                    column_group: None,
                     created_at: None,
                     dataset_version: None,
                     clustering_id: None,
@@ -4119,6 +4269,7 @@ mod tests {
             covered_fragments: Some(Vec::new()),
             files: Vec::new(),
             base: None,
+            column_group: None,
             created_at: None,
             dataset_version: None,
             clustering_id: None,
@@ -4474,6 +4625,7 @@ mod tests {
                         covered_fragments: None,
                         files: Vec::new(),
                         base: None,
+                        column_group: None,
                         created_at: None,
                         dataset_version: None,
                         clustering_id: None,
@@ -4530,6 +4682,7 @@ mod tests {
                             covered_fragments: None,
                             files: Vec::new(),
                             base: None,
+                            column_group: None,
                             created_at: None,
                             dataset_version: None,
                             clustering_id: None,
@@ -5048,6 +5201,7 @@ mod tests {
                             covered_fragments: Some(vec![Ref::Committed(0)]),
                             files: Vec::new(),
                             base: None,
+                            column_group: None,
                             created_at: None,
                             dataset_version: None,
                             clustering_id: None,
@@ -5296,6 +5450,7 @@ mod tests {
                 covered_fragments: None,
                 files: Vec::new(),
                 base: None,
+                column_group: None,
                 created_at: None,
                 dataset_version: None,
                 clustering_id: None,
@@ -5985,6 +6140,7 @@ mod tests {
                         covered_fragments: Some(vec![Ref::Local(0)]),
                         files: Vec::new(),
                         base: None,
+                        column_group: None,
                         created_at: None,
                         dataset_version: None,
                         clustering_id: None,
@@ -6309,6 +6465,7 @@ mod tests {
                 covered_fragments: Some(fragments.into_iter().map(Ref::Committed).collect()),
                 files: Vec::new(),
                 base: None,
+                column_group: None,
                 created_at: None,
                 dataset_version: None,
                 clustering_id: None,

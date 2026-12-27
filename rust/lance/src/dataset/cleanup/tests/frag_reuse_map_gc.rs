@@ -520,6 +520,8 @@ async fn reference_resolution_reads_external_entries() {
         local_fragment_aliases: Default::default(),
         metadata: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     let task = CleanupTask::new(

@@ -214,6 +214,19 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // nullable merge over-conflicts, which only retries.
                 preserves_nullability,
             },
+            Some(pb::transaction::Operation::MergeDelta(pb::transaction::MergeDelta {
+                fragments,
+                schema,
+                schema_metadata: _schema_metadata,
+                preserves_nullability,
+            })) => Operation::MergeDelta {
+                fragments: fragments
+                    .into_iter()
+                    .map(Fragment::try_from)
+                    .collect::<Result<Vec<_>>>()?,
+                schema: Schema::try_from(&Fields(schema))?,
+                preserves_nullability,
+            },
             Some(pb::transaction::Operation::Restore(pb::transaction::Restore { version })) => {
                 Operation::Restore { version }
             }
@@ -482,6 +495,7 @@ impl TryFrom<&pb::transaction::rewrite::RewrittenIndex> for RewrittenIndex {
                             path: f.path.clone(),
                             size_bytes: f.size_bytes,
                             file_metadata_size_bytes: NonZero::new(f.file_metadata_size_bytes),
+                            digest: f.digest.clone(),
                         })
                         .collect(),
                 )
@@ -634,6 +648,16 @@ impl TryFrom<&Transaction> for pb::Transaction {
                 fragments: pb_fragments(fragments)?,
                 schema: Fields::from(schema).0,
                 schema_metadata: Default::default(), // TODO: handle metadata
+                preserves_nullability: *preserves_nullability,
+            }),
+            Operation::MergeDelta {
+                fragments,
+                schema,
+                preserves_nullability,
+            } => pb::transaction::Operation::MergeDelta(pb::transaction::MergeDelta {
+                fragments: fragments.iter().map(pb::DataFragment::from).collect(),
+                schema: Fields::from(schema).0,
+                schema_metadata: Default::default(),
                 preserves_nullability: *preserves_nullability,
             }),
             Operation::Restore { version } => {
@@ -808,6 +832,7 @@ impl From<&RewrittenIndex> for pb::transaction::rewrite::RewrittenIndex {
                             file_metadata_size_bytes: f
                                 .file_metadata_size_bytes
                                 .map_or(0, NonZero::get),
+                            digest: f.digest.clone(),
                         })
                         .collect()
                 })
@@ -890,6 +915,42 @@ mod tests {
     use lance_file::version::ConcreteFileVersion;
     use prost::Message;
     use rstest::rstest;
+
+    #[test]
+    fn merge_delta_roundtrips_through_pb() {
+        let mut fragment = Fragment::new(0);
+        fragment.files.push(DataFile::new(
+            "a.lance".to_string(),
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_1,
+            None,
+            None,
+        ));
+        let transaction = Transaction::new(
+            1,
+            Operation::MergeDelta {
+                fragments: vec![fragment],
+                schema: Schema::default(),
+                preserves_nullability: true,
+            },
+            None,
+        );
+        let encoded = pb::Transaction::try_from(&transaction).unwrap();
+        let decoded = Transaction::try_from(encoded).unwrap();
+        match decoded.operation {
+            Operation::MergeDelta {
+                fragments,
+                preserves_nullability,
+                ..
+            } => {
+                assert_eq!(fragments.len(), 1);
+                assert_eq!(fragments[0].files[0].path, "a.lance");
+                assert!(preserves_nullability);
+            }
+            other => panic!("expected MergeDelta, got {other:?}"),
+        }
+    }
 
     #[rstest::rstest]
     #[case::suffix(CoveringContract::Suffix, vec![7, 11], vec![11], vec![7])]
@@ -1191,17 +1252,24 @@ mod tests {
                     path: "index.idx".to_string(),
                     size_bytes: 4_096,
                     file_metadata_size_bytes: NonZero::new(256),
+                    digest: Some(vec![0x5A; crate::format::CONTENT_DIGEST_LEN]),
                 },
                 IndexFile {
                     path: "auxiliary.idx".to_string(),
                     size_bytes: 1_024,
                     file_metadata_size_bytes: None,
+                    digest: None,
                 },
             ]),
             new_minor_version: Some(2),
         };
 
         let message = pb::transaction::rewrite::RewrittenIndex::from(&rewritten_index);
+        assert_eq!(
+            message.new_index_files[0].digest,
+            Some(vec![0x5A; crate::format::CONTENT_DIGEST_LEN])
+        );
+        assert_eq!(message.new_index_files[1].digest, None);
         assert_eq!(RewrittenIndex::try_from(&message).unwrap(), rewritten_index);
     }
 

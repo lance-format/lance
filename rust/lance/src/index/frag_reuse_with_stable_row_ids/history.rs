@@ -2585,6 +2585,9 @@ pub mod tests {
             ),
             files: segment.files.clone().unwrap(),
             base: None,
+            column_group: segment
+                .column_group_id
+                .map(|id| Ref::Committed(u64::from(id))),
             created_at: None,
             dataset_version: None,
             clustering_id: None,

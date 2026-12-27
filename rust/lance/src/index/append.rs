@@ -29,7 +29,7 @@ use lance_index::{
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, content_digest_of};
 use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -84,6 +84,19 @@ impl IndexMergeResults<'_> {
     /// The new segment as manifest metadata, named and keyed like `template`
     /// (the segment it replaces or extends).
     pub fn into_metadata(self, template: &IndexMetadata) -> IndexMetadata {
+        // A segment written by the column-group layout keeps its placement and
+        // owner: the merged files were written back to the same base, so the
+        // new metadata must keep pointing there. Legacy clone/merge semantics
+        // keep clearing the base.
+        let preserve_placement =
+            template.column_group_id.is_some() || template.content_digest.is_some();
+        let files = self.files;
+        let content_digest = if preserve_placement && files.iter().all(|file| file.digest.is_some())
+        {
+            content_digest_of(&files).ok()
+        } else {
+            None
+        };
         let mut metadata = IndexMetadata {
             uuid: self.new_uuid,
             name: template.name.clone(),
@@ -94,12 +107,14 @@ impl IndexMergeResults<'_> {
             index_details: Some(Arc::new(self.new_index_details)),
             index_version: self.new_index_version,
             created_at: Some(chrono::Utc::now()),
-            base_id: None,
-            files: Some(self.files),
+            base_id: preserve_placement.then_some(template.base_id).flatten(),
+            files: Some(files),
             clustering_id: None,
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: template.column_group_id,
+            content_digest,
         };
         let generation = self
             .copied_minor_version
@@ -2776,6 +2791,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         let frag_reuse_index = CompactFragReuseIndex::from_row_id_maps(
             Uuid::new_v4(),

@@ -38,7 +38,8 @@ use lance_index::{
 };
 use lance_table::format::overlay::staleness::overlay_affects_index;
 use lance_table::format::{
-    IndexDetailsType, IndexMetadata, is_detached_version, list_index_files_with_sizes,
+    IndexDetailsType, IndexMetadata, content_digest_of, digest_index_files, is_detached_version,
+    list_index_files_with_sizes,
 };
 use lance_table::io::commit::CommitConfig;
 use lance_table::system_index::frag_reuse::metadata::uses_tagged_fri;
@@ -107,6 +108,7 @@ pub(super) async fn build_index_metadata_from_segments(
             "CreateIndex: at least one index segment is required".to_string(),
         ));
     }
+    let column_group_layout = dataset.manifest.has_column_groups();
 
     let mut seen_segment_ids = HashSet::with_capacity(segments.len());
     let mut covered_fragments = RoaringBitmap::new();
@@ -200,6 +202,8 @@ pub(super) async fn build_index_metadata_from_segments(
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
         .validate_covering_fields()?;
         if !segment.declares_same_fields(expected) {
@@ -244,6 +248,7 @@ pub(super) async fn build_index_metadata_from_segments(
         let minor_version = segment.minor_version();
         let metadata = segment.metadata().clone();
         let file_metadata_sizes = segment.file_metadata_sizes().clone();
+        let base_id = segment.base_id();
         let (
             uuid,
             fragment_bitmap,
@@ -254,9 +259,23 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let mut files =
-            list_index_files_with_sizes(&dataset.table_state.storage, &index_dir).await?;
+        // List the files where the segment was actually written: a base-local
+        // segment lives in `<base>/<uuid>` on its base's store, while a
+        // root/global segment lives in `_indices/<uuid>` on the root store.
+        let (store, indices_root) = match base_id {
+            Some(base_id) => {
+                if column_group_layout {
+                    dataset.ensure_writable_group_base(base_id)?;
+                }
+                (
+                    dataset.storage(Some(base_id)).await?,
+                    dataset.index_dir_for_base(Some(base_id))?,
+                )
+            }
+            None => (dataset.table_state.storage.clone(), dataset.indices_dir()),
+        };
+        let index_dir = indices_root.join(uuid.to_string());
+        let mut files = list_index_files_with_sizes(store.as_ref(), &index_dir).await?;
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if file.file_metadata_size_bytes.is_none()
@@ -272,6 +291,15 @@ pub(super) async fn build_index_metadata_from_segments(
                 files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
             }
         }
+        let content_digest = if column_group_layout {
+            // Every new segment on the column-group layout -- root/global and
+            // group-owned alike -- pins the bytes it wrote: read each file back
+            // and record its digest plus the canonical content digest.
+            digest_index_files(store.as_ref(), &index_dir, &mut files).await?;
+            Some(content_digest_of(&files)?)
+        } else {
+            None
+        };
         Ok::<_, Error>(IndexMetadata {
             uuid,
             name: index_name.to_string(),
@@ -282,12 +310,14 @@ pub(super) async fn build_index_metadata_from_segments(
             index_details: Some(index_details),
             index_version,
             created_at: Some(chrono::Utc::now()),
-            base_id: None,
+            base_id,
             files: Some(files),
             clustering_id,
             metadata,
             local_fragment_aliases: Default::default(),
             minor_version,
+            column_group_id: None,
+            content_digest,
         })
     }))
     .buffered(dataset.table_state.storage.io_parallelism())
@@ -2531,6 +2561,15 @@ impl DatasetIndexExt for Dataset {
         &self,
         source_segments: Vec<IndexMetadata>,
     ) -> Result<IndexMetadata> {
+        if self.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "merge_existing_index_segments is not supported on the column-group layout: \
+                 merging caller-supplied uncommitted segments would bypass the server-generated \
+                 UUID, absent-target-directory and content-digest guarantees for new segments. \
+                 Use optimize_indices / merge_index_segments on committed segments, or keep the \
+                 table in the legacy layout.",
+            ));
+        }
         self.merge_existing_index_segments_with_fts_progress(
             source_segments,
             lance_index::progress::noop_progress(),
@@ -2564,6 +2603,15 @@ impl DatasetIndexExt for Dataset {
         segments: Vec<impl IntoIndexSegment + Send>,
         transaction_properties: Option<HashMap<String, String>>,
     ) -> Result<()> {
+        if self.manifest.has_column_groups() {
+            return Err(Error::not_supported(
+                "commit_existing_index_segments is not supported on the column-group layout: \
+                 committing caller-supplied segments would bypass the server-generated UUID, \
+                 absent-target-directory and content-digest guarantees for new segments. Build \
+                 the index through create_index / create_index_on_base, or keep the table in \
+                 the legacy layout.",
+            ));
+        }
         let segments = segments
             .into_iter()
             .map(IntoIndexSegment::into_index_segment)
@@ -2924,6 +2972,8 @@ mod tests {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

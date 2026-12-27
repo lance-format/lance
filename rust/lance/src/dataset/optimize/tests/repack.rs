@@ -658,7 +658,13 @@ async fn compaction_plans_no_repack_by_default() {
 
 /// A repack-only run that could plan nothing is refused instead.
 #[rstest]
-#[case::without_a_limit(repack_options(None), "max_data_files_per_fragment is not set")]
+#[case::without_a_limit(
+    CompactionOptions {
+        max_data_files_per_column_group: None,
+        ..repack_options(None)
+    },
+    "neither max_data_files_per_fragment nor max_data_files_per_column_group"
+)]
 #[case::under_force_binary_copy(
     CompactionOptions {
         compaction_mode: Some(CompactionMode::ForceBinaryCopy),

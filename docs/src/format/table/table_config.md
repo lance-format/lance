@@ -34,6 +34,8 @@ full set of metadata maps.
 | `lance.auto_cleanup.retain_versions`             | Non-negative integer                                                     | Minimum number of most-recent versions to retain, regardless of age, when automatic cleanup runs.                                                                                                                                                                                        |
 | `lance.auto_cleanup.referenced_branch`          | Boolean (`true`/`false`)                                                 | Whether automatic cleanup also removes eligible old versions that are only reachable through a [branch or tag](branch_tag.md) reference. Defaults to `false`.                                                                                                                            |
 | `lance.auto_cleanup.delete_rate_limit`          | Non-negative integer                                                     | Maximum number of delete operations per second automatic cleanup is allowed to issue against the underlying object store.                                                                                                                                                                |
+| `lance.column_groups.pack_size`                  | Positive integer                                                         | Writer configuration for tables using the [column-group layout](column_group_manifest.md): the width used to build an initial group layout. It records the chosen width and never creates, splits, or merges persisted group definitions, which are authoritative. See [Storage Split Rules](column_group_manifest.md#storage-split-rules). |
+| `lance.column_groups.shard_schema`               | Boolean (`true`/`false`)                                                 | If `true`, a writer stores only an ordered top-level field directory in the root manifest and keeps field definitions in the group objects. Requires every top-level field to belong to a group; dictionary-encoded schemas keep the full root schema. See [Storage Split Rules](column_group_manifest.md#storage-split-rules). |
 | `lance.compaction.target_rows_per_fragment`      | Non-negative integer                                                     | Target number of rows per file used to decide which fragments are candidates for [compaction](../../guide/read_and_write.md#compact-data-files). Fragments with fewer rows than this are compacted. Defaults to 1,048,576 (1 Mi).                                                              |
 | `lance.compaction.max_rows_per_group`            | Non-negative integer                                                     | Max number of rows per row group when fragments selected for compaction are rewritten. Defaults to 1024.                                                                                                                                                                                  |
 | `lance.compaction.max_bytes_per_file`            | Non-negative integer                                                     | Max number of bytes per data file when fragments selected for compaction are rewritten.                                                                                                                                                                                                   |
@@ -57,6 +59,12 @@ full set of metadata maps.
 </div>
 
 Unrecognized `lance.compaction.*` keys are ignored with a warning; unrecognized keys under other `lance.*` prefixes should likewise be ignored by conforming readers rather than treated as errors.
+
+The `lance.column_groups.*` configuration keys only choose how a writer lays
+out a table that uses the [column-group layout](column_group_manifest.md); they
+never change persisted group definitions, which are authoritative. The
+column-group placement policy (`lance.column_groups.placement`) is stored in
+table metadata, not in `config`.
 
 Zone write seeds are optional metadata. An implementation that does not write
 seeds must preserve every `lance.zone_write_seeds.*` key. `enabled`,

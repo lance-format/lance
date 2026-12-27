@@ -9,7 +9,7 @@ use crate::commit::conflict_resolver::message::{
     named_conflict_message, replay_conflict_message, window_conflict_message,
 };
 use lance_table::transaction::action::{
-    CompositeOperation, ConfigMap, Conflict, ConflictCause, Part, UserStep,
+    Collision, CompositeOperation, ConfigMap, Conflict, ConflictCause, Part, UserStep,
 };
 
 fn read_schema() -> lance_core::datatypes::Schema {
@@ -72,6 +72,43 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field(
         format!(
             "Commit conflict with a concurrent Delete (version 7) in step \"add column 'embedding'\": \
          {reason}. Retry the operation."
+        )
+    );
+}
+
+#[rstest::rstest]
+#[case::index_over_group_fields(
+    Collision::IndexOverGroupFields,
+    "an index was written over fields a column group is re-homing"
+)]
+#[case::group_fields_changed(
+    Collision::GroupFieldsChanged,
+    "a column group added, removed, or re-homed fields the index covers"
+)]
+fn test_a_window_conflict_names_a_group_shared_field_collision(
+    #[case] collision: Collision,
+    #[case] reason: &str,
+) {
+    let conflict = Conflict {
+        steps: vec![0],
+        other_steps: 0,
+        cause: ConflictCause::Collision(collision),
+        committed: Some(0),
+    };
+    let committed = action_set("index a");
+
+    let message = window_conflict_message(
+        &conflict,
+        &Operation::CompositeOperation(steps(&["update group"])),
+        &read_schema(),
+        &[(6, &committed)],
+    );
+
+    assert_eq!(
+        message,
+        format!(
+            "Commit conflict with a concurrent step \"index a\" (version 6) in step \"update \
+             group\": {reason}. Retry the operation."
         )
     );
 }
@@ -264,5 +301,45 @@ fn test_a_replay_conflict_without_a_step_names_the_operation() {
         message,
         "Commit conflict with concurrent commits (version 6 Delete) in this operation: the \
          primary key no longer holds. Retry the operation."
+    );
+}
+
+/// A column-group conflict says which part of the group state changed, without
+/// naming actions or footprint parts to the user.
+#[rstest::rstest]
+#[case::group_set(Part::ColumnGroupSet, "the column groups changed")]
+#[case::group_name(Part::ColumnGroupName, "a column-group name or version changed")]
+#[case::group_definition(Part::ColumnGroupDefinition(0), "column group 0 changed")]
+#[case::group_data(
+    Part::ColumnGroupData(0),
+    "the data or index state of column group 0 changed"
+)]
+#[case::group_field_data(
+    Part::ColumnGroupFieldData(1),
+    "the data of field 'b' that is joining a column group changed"
+)]
+fn test_a_window_conflict_names_the_column_group_state_that_changed(
+    #[case] part: Part,
+    #[case] reason: &str,
+) {
+    let conflict = Conflict {
+        steps: vec![0],
+        other_steps: 0,
+        cause: ConflictCause::Changed(part),
+        committed: Some(0),
+    };
+    let theirs = action_set("define column group");
+    let message = window_conflict_message(
+        &conflict,
+        &Operation::CompositeOperation(steps(&["add column group"])),
+        &read_schema(),
+        &[(7, &theirs)],
+    );
+    assert_eq!(
+        message,
+        format!(
+            "Commit conflict with a concurrent step \"define column group\" (version 7) in step \
+             \"add column group\": {reason}. Retry the operation."
+        )
     );
 }

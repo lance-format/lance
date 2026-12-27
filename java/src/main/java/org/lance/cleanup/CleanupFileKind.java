@@ -16,6 +16,8 @@ package org.lance.cleanup;
 /** Kind of file identified by cleanup. */
 public enum CleanupFileKind {
   MANIFEST,
+  /** Immutable column-group manifest object under `_column_manifests/`. */
+  COLUMN_MANIFEST,
   DATA,
   TRANSACTION,
   INDEX,
@@ -26,6 +28,8 @@ public enum CleanupFileKind {
     switch (value) {
       case "manifest":
         return MANIFEST;
+      case "column_manifest":
+        return COLUMN_MANIFEST;
       case "data":
         return DATA;
       case "transaction":

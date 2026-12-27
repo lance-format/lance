@@ -42,6 +42,52 @@ impl TryFrom<&str> for WriteMode {
     }
 }
 
+/// How a newly created dataset lays out its column-group manifests.
+///
+/// The chosen width is persisted as `lance.column_groups.pack_size` in the
+/// table config. Existing datasets keep their layout; this only applies to
+/// `WriteMode::Create`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnGroupMode {
+    /// Do not enable column groups (the default).
+    #[default]
+    Disabled,
+    /// Derive a width from the schema at creation time. Wide tables get
+    /// wider groups; nested schemas are narrowed so a group does not expand
+    /// into too many physical columns.
+    Auto,
+    /// Use this many top-level columns per group.
+    Fixed(usize),
+}
+
+/// One explicit column group of a grouped write.
+///
+/// Specs are used by a grouped `WriteMode::Create` and by a `WriteMode::Overwrite`
+/// of an existing column-group dataset; they describe the whole group layout
+/// (every groupable top-level column belongs to exactly one group). A group is
+/// anonymous when `name` and `version` are both absent; a named group requires
+/// both. An absent `base_id` places the group at the dataset root; a present
+/// one must name a data-only (`is_dataset_root = false`) base, either one of
+/// [`WriteParams::initial_bases`] (create only) or a base already registered on
+/// the dataset (overwrite).
+///
+/// The group ids themselves are assigned by the commit's id allocator, not by
+/// the caller; an overwrite keeps the group-id high-water mark, so its groups
+/// never reuse an old group id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateColumnGroupSpec {
+    /// Business key of the group; `None` for an anonymous group.
+    pub name: Option<String>,
+    /// Business key version of the group; `None` for an anonymous group.
+    pub version: Option<String>,
+    /// Top-level column names owned by this group, in membership order.
+    /// Nested columns follow their top-level parent and are not named here.
+    pub columns: Vec<String>,
+    /// Caller id (from [`WriteParams::initial_bases`]) of the data-only base
+    /// that stores this group's data files; `None` = dataset root.
+    pub base_id: Option<u32>,
+}
+
 /// The strategy for handling external blob URIs on write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ExternalBlobMode {
@@ -204,6 +250,46 @@ pub struct WriteParams<S> {
     /// just try and log a failure anyway. Default is false.
     pub skip_auto_cleanup: bool,
 
+    /// Legacy automatic-regrouping flag. Ignored on plain (un-grouped)
+    /// datasets; automatic regrouping no longer exists for column-group
+    /// datasets.
+    ///
+    /// The grouped writer already emits one file per group, so no post-commit
+    /// rewrite is needed. Creating a column-group dataset or appending to a
+    /// column-group dataset with this flag set is refused with `NotSupported`;
+    /// a grouped overwrite refuses it in favour of
+    /// [`Self::column_group_specs`]. Changing a grouped layout is an explicit
+    /// operation (`Dataset::regroup_column_groups`), never a side effect of a
+    /// write. Default is false.
+    pub regroup_column_groups: bool,
+
+    /// Column-group layout for a newly created dataset.
+    ///
+    /// Ignored when appending to or overwriting an existing dataset. `Auto`
+    /// derives the default pack size from the schema and persists it as the
+    /// table's `lance.column_groups.pack_size`; the create writes one group
+    /// per chunk of `Auto`/`Fixed(N)` top-level columns. When
+    /// [`Self::column_group_specs`] is non-empty the specs decide the layout
+    /// instead. `Disabled` with no specs creates a plain (un-grouped) table.
+    /// A grouped overwrite never consults this mode: its layout comes from
+    /// [`Self::column_group_specs`] alone.
+    pub column_groups: ColumnGroupMode,
+
+    /// Explicit column groups for a create or a grouped overwrite.
+    ///
+    /// On `WriteMode::Create`, a non-empty list defines the initial layout:
+    /// every groupable top-level column must be listed in exactly one spec, and
+    /// `column_groups` only decides whether a pack size is persisted for later
+    /// `add_columns` routing. On `WriteMode::Overwrite` of a dataset that
+    /// carries column-group state (including an empty layout), the list is
+    /// required and is the complete new layout: the commit resets the table,
+    /// clears the old groups and indices, and rebuilds the definitions and
+    /// per-group data files from the specs. A plain (un-grouped) table
+    /// overwrites without groups and rejects specs. Groups are created as part
+    /// of the same atomic commit as the dataset's fields and data files.
+    /// Default is empty.
+    pub column_group_specs: Vec<CreateColumnGroupSpec>,
+
     /// If true, this write's commit stores its transaction only inline in the
     /// manifest and skips the separate file under `_transactions/`, saving one
     /// object write per commit. The transaction is inlined regardless of its
@@ -310,6 +396,9 @@ impl<S> Default for WriteParams<S> {
             session: None,
             auto_cleanup: None,
             skip_auto_cleanup: false,
+            regroup_column_groups: false,
+            column_groups: ColumnGroupMode::Disabled,
+            column_group_specs: Vec::new(),
             disable_transaction_file: false,
             overlap_data_manifest_write: false,
             transaction_properties: None,
@@ -347,6 +436,9 @@ impl<S> WriteParams<S> {
             session,
             auto_cleanup: self.auto_cleanup,
             skip_auto_cleanup: self.skip_auto_cleanup,
+            regroup_column_groups: self.regroup_column_groups,
+            column_groups: self.column_groups,
+            column_group_specs: self.column_group_specs,
             disable_transaction_file: self.disable_transaction_file,
             overlap_data_manifest_write: self.overlap_data_manifest_write,
             transaction_properties: self.transaction_properties,
@@ -420,6 +512,17 @@ impl<S> WriteParams<S> {
     pub fn with_initial_bases(self, bases: Vec<BasePath>) -> Self {
         Self {
             initial_bases: Some(bases),
+            ..self
+        }
+    }
+
+    /// Set the explicit column groups for a newly created dataset.
+    ///
+    /// Valid in `WriteMode::Create` and when overwriting a column-group
+    /// dataset; see [`CreateColumnGroupSpec`].
+    pub fn with_column_group_specs(self, specs: Vec<CreateColumnGroupSpec>) -> Self {
+        Self {
+            column_group_specs: specs,
             ..self
         }
     }

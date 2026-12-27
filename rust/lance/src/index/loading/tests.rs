@@ -2427,6 +2427,7 @@ async fn test_opt_c_legacy_v0_11_v0_16_with_files_and_block_size_16_open_cleanly
                     path: name.to_string(),
                     size_bytes: stat.size,
                     file_metadata_size_bytes: None,
+                    digest: None,
                 });
             }
         }

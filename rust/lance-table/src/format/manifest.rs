@@ -20,10 +20,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use super::encoded_fragments::{EncodedFragmentCache, carry_encoded_fragments};
-use super::{ClusteringDefinition, Fragment, InlineRowIds, RowIdMeta};
-use crate::feature_flags::{COVERING_FLAGS, STICKY_READER_FLAGS, STICKY_WRITER_FLAGS};
+use super::{
+    ClusteringDefinition, ColumnGroupDefinition, ColumnManifestRef, Fragment, InlineRowIds,
+    RowIdMeta,
+};
 use crate::feature_flags::{
-    FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS, has_deprecated_v2_feature_flag,
+    COVERING_FLAGS, FLAG_COLUMN_GROUP_LAYOUT, FLAG_FRAGMENT_TREE, FLAG_STABLE_ROW_IDS,
+    STICKY_READER_FLAGS, STICKY_WRITER_FLAGS, has_deprecated_v2_feature_flag,
 };
 use crate::format::fragment::DataFileFieldInterner;
 use crate::format::pb;
@@ -127,6 +130,31 @@ pub struct Manifest {
     /// first. Allocation takes `max_clustering_id + 1` and the value never
     /// decreases, including after definition removal or restore.
     pub max_clustering_id: u32,
+
+    /// Authoritative column-group definitions. Each definition carries the
+    /// group's stable id, optional name/version, member field ids and data
+    /// base; `column_manifests` only points at the group's storage object.
+    /// Empty for datasets that do not use column groups (and for an empty B
+    /// layout, where the layout flag is still paired and sticky).
+    pub column_groups: Vec<ColumnGroupDefinition>,
+
+    /// Highest column-group id ever allocated in this lineage. `None` means no
+    /// group id has been allocated yet; `Some(0)` is a valid allocated mark.
+    /// The mark never decreases and is retained even when the definitions are
+    /// empty (all-spanning fallback, restore onto a pre-group snapshot).
+    pub max_column_group_id: Option<u32>,
+
+    /// References to immutable column-group manifests. The root manifest keeps
+    /// the row dimension; data files whose fields all belong to one group are
+    /// stored in the referenced group manifests instead. Empty for datasets
+    /// that do not use column groups.
+    pub column_manifests: Vec<ColumnManifestRef>,
+
+    /// Ordered top-level `(name, field id)` pairs when the persisted root
+    /// omits `fields` (schema sharding); the field definitions live in the
+    /// referenced group manifests. Empty for the legacy layout, where the root
+    /// carries the full schema.
+    pub schema_directory: Vec<(String, i32)>,
 
     /// Encoded bytes of `fragments`, reused when this manifest, or one derived
     /// from it, is written. Ignored by equality.
@@ -270,6 +298,10 @@ impl Manifest {
             base_paths,
             clustering: Vec::new(),
             max_clustering_id: 0,
+            column_groups: Vec::new(),
+            max_column_group_id: None,
+            column_manifests: Vec::new(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -311,6 +343,13 @@ impl Manifest {
             base_paths: previous.base_paths.clone(),
             clustering: previous.clustering.clone(),
             max_clustering_id: previous.max_clustering_id,
+            // Definitions and the group-id high-water mark are inherited like
+            // the clustering definitions above: a derived manifest must not
+            // lose group identity or hand out an id that was already used.
+            column_groups: previous.column_groups.clone(),
+            max_column_group_id: previous.max_column_group_id,
+            column_manifests: previous.column_manifests.clone(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -396,6 +435,16 @@ impl Manifest {
             // the definitions they reference and the allocation high-water mark.
             clustering: self.clustering.clone(),
             max_clustering_id: self.max_clustering_id,
+            // The clone keeps the source group objects and their identity; the
+            // group-id high-water mark goes with them.
+            column_groups: self.column_groups.clone(),
+            max_column_group_id: self.max_column_group_id,
+            // A clone keeps the source group objects; preserving the refs lets
+            // the clone's writer reuse unchanged groups. Paths are resolved
+            // against the clone's own base, so clone/branch of a grouped
+            // dataset is refused by the higher layers until that is modeled.
+            column_manifests: self.column_manifests.clone(),
+            schema_directory: Vec::new(),
             encoded_fragments: EncodedFragmentCache::default(),
         }
     }
@@ -732,8 +781,36 @@ impl Manifest {
         self.reader_feature_flags & FLAG_STABLE_ROW_IDS != 0
     }
 
-    /// Creates a serialized copy of the manifest, suitable for IPC or temp storage
-    /// and can be used to create a dataset
+    /// Whether this manifest carries any column-group state: definitions, the
+    /// group-id high-water mark, group references, the (paired, sticky) B
+    /// layout flag, or a sharded schema directory.
+    pub fn has_column_groups(&self) -> bool {
+        !self.column_groups.is_empty()
+            || self.max_column_group_id.is_some()
+            || !self.column_manifests.is_empty()
+            || !self.schema_directory.is_empty()
+            || (self.reader_feature_flags | self.writer_feature_flags) & FLAG_COLUMN_GROUP_LAYOUT
+                != 0
+    }
+
+    /// Return a copy with column-group state removed, for transports that cannot
+    /// resolve group objects (column-group design v3.4 §9.6).
+    ///
+    /// Dropping the group refs from a grouped table would lose the group
+    /// definitions, group-owned indices, schema directory and high-water state,
+    /// and could turn a grouped root into an unreadable or dangling manifest.
+    /// A grouped manifest is therefore refused instead of silently degraded; an
+    /// ungrouped (L0) manifest is returned unchanged.
+    pub fn without_column_groups(&self) -> Result<Self> {
+        if self.has_column_groups() {
+            return Err(Error::not_supported(
+                "cannot drop column groups from a grouped table: this would lose column-group \
+                 state. Serialize the table with a group-aware path or write a new table instead.",
+            ));
+        }
+        Ok(self.clone())
+    }
+
     pub fn serialized(&self) -> Vec<u8> {
         let pb_manifest: pb::Manifest = self.into();
         pb_manifest.encode_to_vec()
@@ -1006,6 +1083,16 @@ pub struct ManifestBuildConfig {
     spilled_row_lineage: Arc<crate::rowids::version::SpilledRowLineage>,
     /// Physical counts from the replacement files, in transaction order.
     pub(crate) replacement_rows: Option<Arc<[u64]>>,
+    /// Whether the manifest this build starts from has its column-group
+    /// objects loaded into its fragments.
+    ///
+    /// A commit entry sets this when the landing manifest carries column-group
+    /// state. Apply uses it to tell an empty committed group from a root-only
+    /// snapshot whose group object was never read (for example a lazy or
+    /// projected open): dropping a committed group on a false base is only
+    /// safe when its data files were visible to the check. A build-time input,
+    /// never serialized and never part of a transaction.
+    column_groups_loaded: bool,
 }
 
 impl Default for ManifestBuildConfig {
@@ -1021,6 +1108,7 @@ impl Default for ManifestBuildConfig {
             replacement_rows: None,
             verified_clustering_schema: None,
             spilled_row_lineage: Default::default(),
+            column_groups_loaded: false,
         }
     }
 }
@@ -1036,6 +1124,24 @@ impl ManifestBuildConfig {
     /// Create a new [`ManifestBuildConfig`] with default settings.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record that the manifest this build starts from has its column-group
+    /// objects loaded into its fragments (a complete, reassembled manifest).
+    ///
+    /// Default is `false`: a build that does not say so is treated as a
+    /// root-only snapshot, which keeps the conservative group-placement checks.
+    #[doc(hidden)]
+    pub fn with_column_groups_loaded(mut self, loaded: bool) -> Self {
+        self.column_groups_loaded = loaded;
+        self
+    }
+
+    /// Whether the manifest this build starts from has its column-group
+    /// objects loaded into its fragments.
+    #[doc(hidden)]
+    pub fn column_groups_loaded(&self) -> bool {
+        self.column_groups_loaded
     }
 
     /// Recompute the manifest's feature flags from the fragments and settings.
@@ -1438,6 +1544,11 @@ impl TryFrom<pb::Manifest> for Manifest {
                 .collect::<Result<Vec<_>>>()?,
         );
         let fragment_offsets = compute_fragment_offsets(fragments.as_slice());
+        // A sharded root omits `fields` and carries only the ordered top-level
+        // directory; the group manifests supply the definitions. The wire
+        // directory itself is the signal, so a sharded manifest no longer needs
+        // a separate feature bit.
+        let shard_schema = p.fields.is_empty() && !p.schema_directory.is_empty();
         let fields_with_meta = FieldsWithMeta {
             fields: Fields(p.fields),
             metadata: p.schema_metadata,
@@ -1467,6 +1578,33 @@ impl TryFrom<pb::Manifest> for Manifest {
         };
 
         let schema = Schema::try_from(fields_with_meta)?;
+        // The definitions are the authoritative group state; each definition
+        // validates itself in its `TryFrom`. Cross-definition rules, the
+        // pointer one-to-one match with the refs and the high-water mark are
+        // checked here once the full message is available. A sharded root has
+        // no schema yet, so its member ids are checked after reassembly.
+        let column_groups = p
+            .column_groups
+            .into_iter()
+            .map(ColumnGroupDefinition::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        let column_manifests = p
+            .column_manifests
+            .into_iter()
+            .map(ColumnManifestRef::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        super::column_group::validate_definitions_and_refs(&column_groups, &column_manifests)?;
+        super::column_group::validate_column_group_high_water(
+            p.max_column_group_id,
+            &column_groups,
+            &column_manifests,
+        )?;
+        // A sharded root carries no field definitions; the group manifests
+        // supply them. Refs and definition members are validated again after
+        // assembly.
+        if !shard_schema {
+            super::column_group::validate_definitions_against_schema(&schema, &column_groups)?;
+        }
 
         Ok(Self {
             schema,
@@ -1490,6 +1628,14 @@ impl TryFrom<pb::Manifest> for Manifest {
             max_fragment_id: p.max_fragment_id,
             max_allocated_field_id: p.max_allocated_field_id,
             fragments,
+            column_groups,
+            max_column_group_id: p.max_column_group_id,
+            column_manifests,
+            schema_directory: p
+                .schema_directory
+                .into_iter()
+                .map(|entry| (entry.name, entry.id))
+                .collect(),
             transaction_file: if p.transaction_file.is_empty() {
                 None
             } else {
@@ -1542,9 +1688,41 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             nanos: nanos as i32,
         })
     };
+    // The root omits field definitions when the B layout is active and either
+    // the table is configured to shard its schema, or this manifest was read
+    // from a sharded root (empty fields plus a directory) and is being written
+    // back without reassembly.
+    let shard_schema = m.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT != 0
+        && (m.column_groups_shard_schema() && !m.column_manifests.is_empty()
+            || m.schema.fields.is_empty() && !m.schema_directory.is_empty());
     let fields_with_meta: FieldsWithMeta = (&m.schema).into();
+    // A sharded root stores an ordered top-level directory instead of the field
+    // definitions; each group manifest carries the definitions it owns.
+    let (fields, schema_directory) = if shard_schema {
+        let directory = if !m.schema.fields.is_empty() {
+            m.schema
+                .fields
+                .iter()
+                .map(|field| pb::SchemaFieldDirectory {
+                    name: field.name.clone(),
+                    id: field.id,
+                })
+                .collect()
+        } else {
+            m.schema_directory
+                .iter()
+                .map(|(name, id)| pb::SchemaFieldDirectory {
+                    name: name.clone(),
+                    id: *id,
+                })
+                .collect()
+        };
+        (Vec::new(), directory)
+    } else {
+        (fields_with_meta.fields.0, Vec::new())
+    };
     pb::Manifest {
-        fields: fields_with_meta.fields.0,
+        fields,
         schema_metadata: m
             .schema
             .metadata
@@ -1567,6 +1745,12 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             }),
         fragments: vec![],
         fragment_tree: None,
+        // Empty definitions and an absent high-water mark emit no protobuf
+        // fields, so L0 manifests are byte-for-byte unchanged.
+        column_groups: m.column_groups.iter().map(Into::into).collect(),
+        max_column_group_id: m.max_column_group_id,
+        column_manifests: m.column_manifests.iter().map(Into::into).collect(),
+        schema_directory,
         table_metadata: m.table_metadata.clone(),
         version_aux_data: m.version_aux_data as u64,
         index_section: m.index_section.map(|i| i as u64),
@@ -2779,5 +2963,115 @@ mod tests {
             assert_eq!(next.max_fragment_id, expected);
             assert_eq!(next.max_fragment_id(), expected.map(u64::from));
         }
+    }
+
+    #[test]
+    fn without_column_groups_rejects_grouped_manifest() {
+        let mut manifest = Manifest::new(
+            Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "col_0",
+                DataType::Int32,
+                true,
+            )]))
+            .unwrap(),
+            Arc::new(Vec::new()),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        manifest.column_groups = vec![crate::format::ColumnGroupDefinition::anonymous(0, vec![0])];
+        manifest.column_manifests = vec![crate::format::ColumnManifestRef {
+            group_id: 0,
+            manifest_path: "_column_manifests/00/a.manifest".to_string(),
+            manifest_size: None,
+            has_indices: None,
+        }];
+        manifest.max_column_group_id = Some(0);
+        manifest.reader_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags |= FLAG_COLUMN_GROUP_LAYOUT;
+
+        let error = manifest.without_column_groups().unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+
+        // The layout flag is sticky and paired: even an empty B layout (no
+        // refs, no directory) must not be downgraded to L0.
+        let mut empty_layout = manifest.clone();
+        empty_layout.column_manifests.clear();
+        empty_layout.column_groups.clear();
+        empty_layout.max_column_group_id = None;
+        assert!(empty_layout.without_column_groups().is_err());
+
+        // A half-set layout word is still group state and is refused too.
+        let mut reader_only_layout = manifest.clone();
+        reader_only_layout.column_manifests.clear();
+        reader_only_layout.column_groups.clear();
+        reader_only_layout.max_column_group_id = None;
+        reader_only_layout.writer_feature_flags = 0;
+        assert!(reader_only_layout.without_column_groups().is_err());
+
+        let mut only_directory = manifest;
+        only_directory.column_manifests.clear();
+        only_directory.column_groups.clear();
+        only_directory.max_column_group_id = None;
+        only_directory.reader_feature_flags = 0;
+        only_directory.writer_feature_flags = 0;
+        only_directory.schema_directory = vec![("col_0".to_string(), 0)];
+        assert!(only_directory.without_column_groups().is_err());
+    }
+
+    #[test]
+    fn without_column_groups_preserves_ungrouped_manifest() {
+        let manifest = Manifest::new(
+            Schema::try_from(&ArrowSchema::new(vec![ArrowField::new(
+                "col_0",
+                DataType::Int32,
+                true,
+            )]))
+            .unwrap(),
+            Arc::new(Vec::new()),
+            DataStorageFormat::default(),
+            HashMap::new(),
+        );
+        let kept = manifest.without_column_groups().unwrap();
+        assert_eq!(kept, manifest);
+    }
+
+    #[test]
+    fn sharded_schema_roundtrips_from_config_without_a_schema_flag() {
+        let mut manifest = manifest_with_fragments(vec![]);
+        manifest.config.insert(
+            crate::format::column_manifest::COLUMN_GROUPS_SHARD_SCHEMA_KEY.to_string(),
+            "true".to_string(),
+        );
+        manifest.column_groups = vec![crate::format::ColumnGroupDefinition::anonymous(0, vec![0])];
+        manifest.column_manifests = vec![crate::format::ColumnManifestRef {
+            group_id: 0,
+            manifest_path: "_column_manifests/00/a.manifest".to_string(),
+            manifest_size: Some(1),
+            has_indices: Some(false),
+        }];
+        manifest.max_column_group_id = Some(0);
+        manifest.reader_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+        manifest.writer_feature_flags = FLAG_COLUMN_GROUP_LAYOUT;
+
+        let encoded = pb::Manifest::from(&manifest);
+        assert!(
+            encoded.fields.is_empty(),
+            "a sharded root omits field definitions"
+        );
+        assert_eq!(encoded.schema_directory.len(), 1);
+        assert_eq!(encoded.schema_directory[0].name, "id");
+        // Only the layout bit is emitted; the retired per-aspect schema flag
+        // (bit 28, now a reserved gap) is absent.
+        assert_eq!(
+            encoded.writer_feature_flags & FLAG_COLUMN_GROUP_LAYOUT,
+            FLAG_COLUMN_GROUP_LAYOUT
+        );
+        assert_eq!(encoded.writer_feature_flags & (1 << 27 | 1 << 28), 0);
+
+        let decoded = Manifest::try_from(encoded).unwrap();
+        assert!(decoded.schema.fields.is_empty());
+        assert_eq!(decoded.schema_directory, vec![("id".to_string(), 0)]);
+        assert_eq!(decoded.column_manifests.len(), 1);
+        crate::feature_flags::ensure_can_read_manifest(&decoded).unwrap();
     }
 }

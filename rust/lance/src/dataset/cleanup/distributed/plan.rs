@@ -198,6 +198,10 @@ impl CleanupOperation<'_> {
         inventory: Option<InventoryLayout>,
     ) -> Result<DistributedCleanupPlan> {
         wire::validate_layout(partitions, inventory)?;
+        // Base-scoped column-group and index references are not part of the
+        // scan/reduce protocol. Refuse grouped or data-only-base tables before
+        // any work is planned so the finalizer can never sweep them blindly.
+        ensure_distributed_cleanup_supported(self.dataset)?;
         if self.inventory.is_some() {
             return Err(Error::invalid_input(
                 "Use InventoryLayout and supply inventory shards to scan_partition",
@@ -266,6 +270,7 @@ impl CleanupOperation<'_> {
                     continue;
                 }
                 let dataset = branches::checkout(self.dataset, name).await?;
+                ensure_distributed_cleanup_supported(&dataset)?;
                 let child_snapshot = snapshot(&dataset.table_state.base)?;
                 let Some(op) = policy::build_cleanup_operation_at(
                     &dataset,
@@ -332,6 +337,7 @@ impl DistributedCleanupPlan {
             })
         };
         let dataset = task.dataset;
+        ensure_distributed_cleanup_supported(dataset)?;
         crate::dataset::version_retention::verify_cleanup_snapshot(
             dataset,
             locations(&dataset.table_state.base)?,
@@ -471,23 +477,34 @@ impl DistributedCleanupPlan {
             let store = &dataset.table_state.storage;
             let base = &dataset.table_state.base;
             let budget = task.manifest_budget.as_ref();
+            let table_storage = dataset.table_state.to_storage();
             // Own the locations, as in the branch fan-out above.
             let candidates: Vec<ManifestLocation> = non_ignored
                 .iter()
                 .filter(|location| location.version < task.read_version)
                 .cloned()
                 .collect();
-            let mut classified = stream::iter(candidates.into_iter().map(|location| async move {
-                let (_, result) =
-                    read_listed_manifest(store, location.clone(), base, false, Some(budget)).await;
-                let (manifest, _, permit) = result?;
-                let version = manifest.version;
-                let timestamp = manifest.timestamp();
-                // Drop `manifest` and `permit` immediately so `ManifestBudget`
-                // is released before yielding into `.buffered(cap)`.
-                drop(manifest);
-                drop(permit);
-                Ok::<_, Error>((location, version, timestamp))
+            let mut classified = stream::iter(candidates.into_iter().map(|location| {
+                let table_storage = &table_storage;
+                async move {
+                    let (_, result) = read_listed_manifest(
+                        store,
+                        location.clone(),
+                        base,
+                        false,
+                        Some(table_storage),
+                        Some(budget),
+                    )
+                    .await;
+                    let (manifest, _, permit) = result?;
+                    let version = manifest.version;
+                    let timestamp = manifest.timestamp();
+                    // Drop `manifest` and `permit` immediately so `ManifestBudget`
+                    // is released before yielding into `.buffered(cap)`.
+                    drop(manifest);
+                    drop(permit);
+                    Ok::<_, Error>((location, version, timestamp))
+                }
             }))
             .buffered(cap);
             while let Some((location, version, timestamp)) = classified.try_next().await? {
@@ -530,6 +547,7 @@ impl DistributedCleanupPlan {
             dataset.versions_dir(),
             dataset.transactions_dir(),
             dataset.indices_dir(),
+            base.clone().join("_column_manifests"),
             dataset.deletions_dir(),
             base.clone().join("_fri"),
         ] {

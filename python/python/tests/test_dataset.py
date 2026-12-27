@@ -3793,6 +3793,39 @@ def test_pickle(tmp_path: Path):
     assert dataset.to_table() == unpickled.to_table()
 
 
+def test_pickle_grouped_column_manifest(tmp_path: Path):
+    if os.environ.get("LANCE_ENABLE_UNSTABLE_COLUMN_GROUP_MANIFEST") != "1":
+        pytest.skip("column-group manifests are an unstable feature")
+
+    table = pa.Table.from_pydict({"a": range(100), "b": range(100)})
+    uri = str(tmp_path / "grouped.lance")
+    # Grouped layouts must be requested explicitly at write time: a plain table
+    # no longer derives groups from a pack_size config or from add_columns, and
+    # an explicit-spec overwrite requires an already column-grouped dataset.
+    # Width 1 gives each column its own group so the manifest is grouped.
+    dataset = lance.write_dataset(table, uri, column_groups=1)
+    groups = dataset.list_column_groups()
+    assert len(groups) == 2
+    assert sorted(name for group in groups for name in group["field_names"]) == [
+        "a",
+        "b",
+    ]
+
+    # A grouped manifest cannot be stripped to a group-free serialized form
+    # without losing group identity/schema sharding/group-owned indices, so
+    # serialization for pickle/IPC fails explicitly instead of producing bytes
+    # that unpickle into an incomplete manifest.
+    with pytest.raises(NotImplementedError, match="column groups"):
+        pickle.dumps(dataset)
+    with pytest.raises(NotImplementedError, match="column groups"):
+        dataset._ds.serialized_manifest()
+
+    # A dataset without column groups still round-trips through pickle.
+    plain = lance.write_dataset(table, str(tmp_path / "plain.lance"))
+    unpickled = pickle.loads(pickle.dumps(plain))
+    assert plain.to_table() == unpickled.to_table()
+
+
 def test_nested_projection(tmp_path: Path):
     table = pa.Table.from_pydict(
         {

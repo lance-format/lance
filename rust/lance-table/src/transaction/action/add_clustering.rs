@@ -578,6 +578,7 @@ mod tests {
                         covered_fragments: Some(vec![]),
                         files: vec![],
                         base: None,
+                        column_group: None,
                         created_at: None,
                         dataset_version: None,
                         clustering_id: Some(Ref::Local(0)),

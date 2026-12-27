@@ -14,6 +14,7 @@ use lance_index::{IndexType, scalar::registry::ScalarIndexPlugin};
 
 mod api;
 pub(crate) mod append;
+pub mod artifacts;
 mod create;
 pub(crate) mod field_dependencies;
 pub mod frag_reuse;
@@ -45,6 +46,15 @@ pub(crate) mod visibility;
 
 pub use crate::index::api::{
     DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+};
+pub use crate::index::artifacts::{
+    AddedArtifact, ArtifactWarning, ArtifactWarningCode, BaseArtifact, ChangeKind, ChangedArtifact,
+    CoverageArtifact, DatasetArtifact, DatasetCacheIdentity, FileArtifact, FileCacheKey,
+    GroupArtifact, GroupChangeArtifact, GroupChangeKind, IndexArtifactDiff, IndexArtifacts,
+    LayoutArtifact, LogicalIndexArtifact, ManifestFlagsArtifact, OwnerArtifact, PlacementBlock,
+    PrewarmAction, PrewarmPlan, RebuiltArtifact, RemovedArtifact, SegmentArtifact,
+    SegmentCoverageArtifact, SystemIndexArtifact, UnchangedArtifact, diff_index_artifacts,
+    normalize_root_uri,
 };
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};

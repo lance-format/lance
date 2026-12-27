@@ -22,6 +22,7 @@ public class RemovalStats {
   private final long transactionFilesRemoved;
   private final long indexFilesRemoved;
   private final long deletionFilesRemoved;
+  private final long columnManifestsRemoved;
   private final long failedDeletes;
 
   public RemovalStats(long bytesRemoved, long oldVersions) {
@@ -61,6 +62,7 @@ public class RemovalStats {
         transactionFilesRemoved,
         indexFilesRemoved,
         deletionFilesRemoved,
+        0L,
         failedDeletes);
   }
 
@@ -77,6 +79,33 @@ public class RemovalStats {
       long indexFilesRemoved,
       long deletionFilesRemoved,
       long failedDeletes) {
+    this(
+        bytesRemoved,
+        bytesRemovedIsEstimate,
+        oldVersions,
+        dataFilesRemoved,
+        transactionFilesRemoved,
+        indexFilesRemoved,
+        deletionFilesRemoved,
+        0L,
+        failedDeletes);
+  }
+
+  /**
+   * @param bytesRemovedIsEstimate true when {@code bytesRemoved} may be a lower bound, because the
+   *     fast path derives some sizes without an object listing.
+   * @param columnManifestsRemoved immutable column-group manifest objects removed
+   */
+  public RemovalStats(
+      long bytesRemoved,
+      boolean bytesRemovedIsEstimate,
+      long oldVersions,
+      long dataFilesRemoved,
+      long transactionFilesRemoved,
+      long indexFilesRemoved,
+      long deletionFilesRemoved,
+      long columnManifestsRemoved,
+      long failedDeletes) {
     this.bytesRemoved = bytesRemoved;
     this.bytesRemovedIsEstimate = bytesRemovedIsEstimate;
     this.oldVersions = oldVersions;
@@ -84,6 +113,7 @@ public class RemovalStats {
     this.transactionFilesRemoved = transactionFilesRemoved;
     this.indexFilesRemoved = indexFilesRemoved;
     this.deletionFilesRemoved = deletionFilesRemoved;
+    this.columnManifestsRemoved = columnManifestsRemoved;
     this.failedDeletes = failedDeletes;
   }
 
@@ -114,6 +144,11 @@ public class RemovalStats {
 
   public long getDeletionFilesRemoved() {
     return deletionFilesRemoved;
+  }
+
+  /** Number of immutable column-group manifest objects removed. */
+  public long getColumnManifestsRemoved() {
+    return columnManifestsRemoved;
   }
 
   /**

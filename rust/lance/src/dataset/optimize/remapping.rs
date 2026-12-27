@@ -31,7 +31,7 @@ use lance_index::scalar::{
 #[cfg(test)]
 use lance_table::format::Fragment;
 use lance_table::format::overlay::staleness::remove_overlay_stale_frags;
-use lance_table::format::{IndexDetailsType, IndexMetadata};
+use lance_table::format::{IndexDetailsType, IndexFile, IndexMetadata, content_digest_of};
 #[cfg(test)]
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
@@ -46,6 +46,26 @@ pub use lance_table_runtime::optimize::remapping::{
     IgnoreRemap, IndexRemapper, RemapResult, RemappedIndex, transpose_row_addrs,
     transpose_row_ids_from_digest,
 };
+
+/// Pin the content identity of a remapped segment on the column-group layout.
+///
+/// A remap writes fresh files, so the layout requires the replacement segment to
+/// record a `content_digest`. The remap writer already filled each file's
+/// BLAKE3-256 digest, so the segment digest is a pure function of the recorded
+/// file list; the legacy layout keeps `None`. A remapped segment without file
+/// digests fails closed rather than publishing untrusted content identity.
+fn content_digest_for_remap(
+    dataset: &Dataset,
+    files: Option<&[IndexFile]>,
+) -> Result<Option<Vec<u8>>> {
+    if !dataset.manifest.has_column_groups() {
+        return Ok(None);
+    }
+    match files {
+        Some(files) => Ok(Some(content_digest_of(files)?)),
+        None => Ok(None),
+    }
+}
 
 /// Options for creating an [IndexRemapper]
 ///
@@ -234,6 +254,17 @@ async fn remap_index_v0_with_snapshot(
         dataset.manifest.version
     };
 
+    // Freshly remapped files on a true dataset-root base (branch or shallow
+    // clone source) live in this dataset's own index directory, so the new
+    // segment drops the inherited base stamp. Writable data-only bases keep
+    // their placement (and any group ownership).
+    let preserved_base_id = curr_index_meta.base_id.filter(|base_id| {
+        dataset
+            .manifest
+            .base_paths
+            .get(base_id)
+            .is_some_and(|base| !base.is_dataset_root)
+    });
     let new_index_meta = match remap_result {
         RemapResult::Drop => {
             let can_rebuild = dataset.manifest.uses_stable_row_ids()
@@ -247,6 +278,17 @@ async fn remap_index_v0_with_snapshot(
             let Some(bitmap) = bitmap_after_remap.filter(|_| can_rebuild) else {
                 return Ok(());
             };
+            // The rebuild below goes through the uncommitted builder, which the
+            // column-group layout rejects, and it could not carry the segment's
+            // owner, base or content digest. Refuse explicitly instead of
+            // writing a root/global replacement; the caller must rebuild the
+            // index through the supported create API.
+            if dataset.manifest.has_column_groups() {
+                return Err(Error::not_supported(
+                    "remapping a dropped index (zone map / bloom filter) is not supported on \
+                     the column-group layout; rebuild the index explicitly",
+                ));
+            }
             // Zones cannot be remapped in place. Leaving the segment untouched
             // would pin the history even after an explicit remap-and-cleanup
             // pass. Rebuild only its live coverage, preserving its settings.
@@ -266,6 +308,7 @@ async fn remap_index_v0_with_snapshot(
             IndexMetadata {
                 created_at: curr_index_meta.created_at,
                 clustering_id: curr_index_meta.clustering_id,
+                column_group_id: curr_index_meta.column_group_id,
                 metadata: curr_index_meta.metadata.clone(),
                 ..rebuilt
             }
@@ -286,24 +329,38 @@ async fn remap_index_v0_with_snapshot(
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
             minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
+            // A remap rewrites the segment under a new UUID and inherits its
+            // column-group owner; the new content digest is computed by the
+            // write path.
+            column_group_id: curr_index_meta.column_group_id,
+            content_digest: curr_index_meta.content_digest.clone(),
         },
-        RemapResult::Remapped(remapped_index) => IndexMetadata {
-            uuid: remapped_index.new_id,
-            name: curr_index_meta.name.clone(),
-            fields: curr_index_meta.fields.clone(),
-            covering_fields: curr_index_meta.covering_fields.clone(),
-            dataset_version: new_dataset_version,
-            fragment_bitmap: bitmap_after_remap,
-            index_details: Some(Arc::new(remapped_index.index_details)),
-            index_version: remapped_index.index_version as i32,
-            created_at: curr_index_meta.created_at,
-            base_id: None,
-            files: remapped_index.files,
-            clustering_id: curr_index_meta.clustering_id,
-            metadata: curr_index_meta.metadata.clone(),
-            local_fragment_aliases: Default::default(),
-            minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
-        },
+        RemapResult::Remapped(remapped_index) => {
+            let content_digest =
+                content_digest_for_remap(dataset, remapped_index.files.as_deref())?;
+            IndexMetadata {
+                uuid: remapped_index.new_id,
+                name: curr_index_meta.name.clone(),
+                fields: curr_index_meta.fields.clone(),
+                covering_fields: curr_index_meta.covering_fields.clone(),
+                dataset_version: new_dataset_version,
+                fragment_bitmap: bitmap_after_remap,
+                index_details: Some(Arc::new(remapped_index.index_details)),
+                index_version: remapped_index.index_version as i32,
+                created_at: curr_index_meta.created_at,
+                // The remap wrote the new segment onto the same writable base as
+                // the segment it replaces, so placement (and group ownership) is
+                // preserved; a true-base inherited segment moves to the root.
+                base_id: preserved_base_id,
+                files: remapped_index.files,
+                clustering_id: curr_index_meta.clustering_id,
+                metadata: curr_index_meta.metadata.clone(),
+                local_fragment_aliases: Default::default(),
+                minor_version: crate::index::segment::merged_minor_version([&curr_index_meta]),
+                column_group_id: curr_index_meta.column_group_id,
+                content_digest,
+            }
+        }
     };
 
     commit_remapped_segment(dataset, new_index_meta, curr_index_meta).await
@@ -989,6 +1046,16 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
         }
     };
 
+    // See the v0 path: a fresh segment keeps a writable data-only base, but
+    // drops a true dataset-root base so its files live in this dataset's own
+    // index directory.
+    let preserved_base_id = curr_index_meta.base_id.filter(|base_id| {
+        dataset
+            .manifest
+            .base_paths
+            .get(base_id)
+            .is_some_and(|base| !base.is_dataset_root)
+    });
     let mut new_index_meta = match remap_result {
         // The index type cannot be remapped (or the segment is otherwise
         // withdrawn by `remap_index`). On a tagged table that is not a drop:
@@ -1016,33 +1083,40 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
             created_at: curr_index_meta.created_at,
             // The files are reused as-is; for a segment inherited through a
             // shallow clone they live in the source base, so the storage
-            // base is carried along with them. (The Remapped arm below
-            // correctly resets to None: its files are freshly written into
-            // this dataset's own index directory.)
+            // base is carried along with them. The Remapped arm below keeps
+            // writable data-only bases and drops true-base stamps.
             base_id: curr_index_meta.base_id,
             files: curr_index_meta.files.clone(),
             clustering_id: curr_index_meta.clustering_id,
             metadata: curr_index_meta.metadata.clone(),
             local_fragment_aliases: curr_index_meta.local_fragment_aliases.clone(),
             minor_version: 0,
+            column_group_id: curr_index_meta.column_group_id,
+            content_digest: curr_index_meta.content_digest.clone(),
         },
-        RemapResult::Remapped(remapped_index) => IndexMetadata {
-            uuid: remapped_index.new_id,
-            name: curr_index_meta.name.clone(),
-            fields: curr_index_meta.fields.clone(),
-            covering_fields: curr_index_meta.covering_fields.clone(),
-            dataset_version: dataset.manifest.version,
-            fragment_bitmap: Some(coverage),
-            index_details: Some(Arc::new(remapped_index.index_details)),
-            index_version: remapped_index.index_version as i32,
-            created_at: curr_index_meta.created_at,
-            base_id: None,
-            files: remapped_index.files,
-            clustering_id: curr_index_meta.clustering_id,
-            metadata: curr_index_meta.metadata.clone(),
-            local_fragment_aliases: Default::default(),
-            minor_version: 0,
-        },
+        RemapResult::Remapped(remapped_index) => {
+            let content_digest =
+                content_digest_for_remap(dataset, remapped_index.files.as_deref())?;
+            IndexMetadata {
+                uuid: remapped_index.new_id,
+                name: curr_index_meta.name.clone(),
+                fields: curr_index_meta.fields.clone(),
+                covering_fields: curr_index_meta.covering_fields.clone(),
+                dataset_version: dataset.manifest.version,
+                fragment_bitmap: Some(coverage),
+                index_details: Some(Arc::new(remapped_index.index_details)),
+                index_version: remapped_index.index_version as i32,
+                created_at: curr_index_meta.created_at,
+                base_id: preserved_base_id,
+                files: remapped_index.files,
+                clustering_id: curr_index_meta.clustering_id,
+                metadata: curr_index_meta.metadata.clone(),
+                local_fragment_aliases: Default::default(),
+                minor_version: 0,
+                column_group_id: curr_index_meta.column_group_id,
+                content_digest,
+            }
+        }
     };
     new_index_meta.minor_version = crate::index::segment::merged_minor_version([&curr_index_meta]);
 

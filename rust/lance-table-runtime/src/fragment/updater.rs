@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     num::NonZeroU32,
     sync::Arc,
 };
@@ -19,6 +19,7 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
+use lance_io::storage::{Path, Storage};
 use lance_table::format::{DataFile, Fragment};
 use lance_table::utils::stream::ReadBatchTaskStream;
 
@@ -220,6 +221,12 @@ pub struct Updater {
     writer: Option<Box<dyn GenericWriter>>,
     /// Write seeds for the columns of the data file being written.
     seeds: SeedCollector,
+    /// When a backfill's new columns span several column groups, one writer per
+    /// group so every output file lands in exactly one group.
+    group_writers: Option<Vec<ColumnGroupWriter>>,
+    /// Explicit business-group placement for a multi-group backfill. Each
+    /// target owns one output file and may select its own base.
+    column_group_targets: Option<Vec<ColumnGroupWriteTarget>>,
     seed_hook: Option<Arc<dyn WriteSeedHook>>,
 
     /// The final schema of the fragment after the update.
@@ -256,6 +263,49 @@ pub struct Updater {
     /// could not be read back with the stored ones. Later calls fail too, rather
     /// than return the fragment without the file.
     discarded: bool,
+}
+
+/// One output file of a multi-group column backfill.
+struct ColumnGroupWriter {
+    /// Positions of this group's columns in the new-column batch.
+    indices: Vec<usize>,
+    schema: Schema,
+    /// Base selected for this output file.
+    base_id: Option<u32>,
+    writer: Option<Box<dyn GenericWriter>>,
+    seeds: SeedCollector,
+}
+
+/// One explicitly requested business group in a multi-group backfill.
+#[derive(Debug, Clone)]
+pub struct ColumnGroupWriteTarget {
+    pub columns: HashSet<String>,
+    pub base_id: Option<u32>,
+}
+
+/// One output file's schema, column positions, and target base.
+struct ColumnGroupPart {
+    schema: Schema,
+    indices: Vec<usize>,
+    base_id: Option<u32>,
+}
+
+/// Resolve a registered base id to the writer target it describes.
+async fn resolve_target_base(table: &Table, base_id: u32) -> Result<TargetBaseInfo> {
+    let base = table.manifest().base_paths.get(&base_id).ok_or_else(|| {
+        Error::invalid_input(format!("column group base id {base_id} is not registered"))
+    })?;
+    Ok(TargetBaseInfo {
+        base_id,
+        storage: table.storage(Some(base_id)).await?,
+        base_dir: base.extract_path(table.session().store_registry())?,
+        is_dataset_root: base.is_dataset_root,
+    })
+}
+
+/// Whether `field` or one of its descendants is a blob column.
+fn field_contains_blob(field: &LanceField) -> bool {
+    field.is_blob() || field.children.iter().any(field_contains_blob)
 }
 
 impl Updater {
@@ -392,6 +442,8 @@ impl Updater {
             prefetched_input: None,
             writer: None,
             seeds: SeedCollector::disabled(),
+            group_writers: None,
+            column_group_targets: None,
             seed_hook: None,
             write_schema,
             final_schema,
@@ -423,6 +475,12 @@ impl Updater {
     pub(crate) fn with_target_base(mut self, target_base: TargetBaseInfo) -> Self {
         self.target_base = Some(target_base);
         self
+    }
+
+    /// Place the data file this updater writes on a registered base, or back on
+    /// the primary store when `target_base` is `None`.
+    pub fn set_target_base(&mut self, target_base: Option<TargetBaseInfo>) {
+        self.target_base = target_base;
     }
 
     /// The fragment being rewritten.
@@ -523,7 +581,151 @@ impl Updater {
         self.allow_external_blob_outside_bases = true;
     }
 
+    /// Use the explicit business-group placement for a multi-group backfill.
+    ///
+    /// Each target owns one output file on its own base. This is the only way a
+    /// backfill splits into per-group files; there is no implicit grouping
+    /// derived from the persisted layout or the pack width.
+    pub fn set_column_group_targets(&mut self, targets: Vec<ColumnGroupWriteTarget>) {
+        self.column_group_targets = Some(targets);
+    }
+
+    /// Split the new-column schema into one output file per column group.
+    ///
+    /// Returns `None` when the caller supplied no explicit group targets or the
+    /// write schema is empty; a backfill never derives group placement from the
+    /// table's persisted layout. A blob column is refused when targets are set
+    /// (blob files stay in the root, so they cannot share a group file).
+    fn column_group_parts(&self, write_schema: &Schema) -> Result<Option<Vec<ColumnGroupPart>>> {
+        // Only an explicit per-group placement splits a backfill: the persisted
+        // layout never auto-packs new columns into one file per existing group.
+        let Some(targets) = &self.column_group_targets else {
+            return Ok(None);
+        };
+        if write_schema.fields.is_empty() {
+            return Ok(None);
+        }
+        if write_schema.fields.iter().any(field_contains_blob) {
+            return Err(Error::not_supported(
+                "a multi-group add-columns batch cannot include a blob column; \
+                 split the batch so blob columns are added separately"
+                    .to_string(),
+            ));
+        }
+
+        // A business call can name several groups in one batch. The caller has
+        // already validated that every new top-level field belongs to exactly
+        // one target; use that placement verbatim so each target gets its own
+        // file and base, including when width packing would differ.
+        let mut assigned = HashSet::with_capacity(write_schema.fields.len());
+        let mut parts = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut indices = Vec::with_capacity(target.columns.len());
+            for (position, field) in write_schema.fields.iter().enumerate() {
+                if target.columns.contains(&field.name) {
+                    indices.push(position);
+                }
+            }
+            if indices.is_empty() {
+                return Err(Error::invalid_input(
+                    "a multi-group add-columns target matched no new fields".to_string(),
+                ));
+            }
+            for position in &indices {
+                if !assigned.insert(*position) {
+                    return Err(Error::invalid_input(
+                        "a new column was assigned to more than one column group".to_string(),
+                    ));
+                }
+            }
+            let ids: Vec<i32> = indices
+                .iter()
+                .map(|position| write_schema.fields[*position].id)
+                .collect();
+            parts.push(ColumnGroupPart {
+                schema: write_schema.project_by_ids(&ids, true),
+                indices,
+                base_id: target.base_id,
+            });
+        }
+        if assigned.len() != write_schema.fields.len() {
+            return Err(Error::invalid_input(
+                "every new column must be assigned to exactly one column group".to_string(),
+            ));
+        }
+        Ok(Some(parts))
+    }
+
     async fn write_batches(&mut self, batches: &[RecordBatch]) -> Result<()> {
+        // The data file writer and the seed collector must see the same
+        // representation: a Utf8View or BinaryView input is stored as its
+        // classic offset type, and the writer's own conversion never reaches
+        // the caller's batch, so normalize once here for both.
+        let batches = batches
+            .iter()
+            .map(|batch| SchemaAdapter::new(batch.schema()).to_physical_batch(batch.clone()))
+            .collect::<Result<Vec<_>>>()?;
+
+        if self.group_writers.is_some() {
+            let table = self.fragment.table();
+            let write_version = self.write_version;
+            let allow_external_blob_outside_bases = self.allow_external_blob_outside_bases;
+            let file_writer_options = self.file_writer_options.clone();
+            let seed_hook = self.seed_hook.clone();
+            let group_writers = self
+                .group_writers
+                .as_mut()
+                .ok_or_else(|| Error::internal("Fragment Updater: missing group writers"))?;
+            for group in group_writers.iter_mut() {
+                if group.writer.is_none() {
+                    group.seeds = SeedCollector::for_write(
+                        write_version,
+                        Some(table),
+                        &group.schema,
+                        seed_hook.as_deref(),
+                    )
+                    .await?;
+                    let target_base = match group.base_id {
+                        Some(base_id) => Some(resolve_target_base(table, base_id).await?),
+                        None => None,
+                    };
+                    group.writer = Some(
+                        open_update_writer_in_base_with_options(
+                            write_version,
+                            table,
+                            &group.schema,
+                            allow_external_blob_outside_bases,
+                            file_writer_options.clone(),
+                            target_base.as_ref(),
+                        )
+                        .await?,
+                    );
+                }
+            }
+            for group in group_writers.iter_mut() {
+                let projected = batches
+                    .iter()
+                    .map(|batch| {
+                        batch.project(&group.indices).map_err(|error| {
+                            Error::internal(format!(
+                                "Fragment Updater: cannot project a column group: {error}"
+                            ))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                group
+                    .writer
+                    .as_mut()
+                    .ok_or_else(|| Error::internal("Fragment Updater: missing group writer"))?
+                    .write(&projected)
+                    .await?;
+                projected
+                    .iter()
+                    .try_for_each(|batch| group.seeds.observe(batch))?;
+            }
+            return Ok(());
+        }
+
         if self.writer.is_none() {
             let write_schema = self
                 .write_schema
@@ -540,14 +742,6 @@ impl Updater {
             self.writer = Some(self.new_writer(write_schema).await?);
         }
 
-        // The data file writer and the seed collector must see the same
-        // representation: a Utf8View or BinaryView input is stored as its
-        // classic offset type, and the writer's own conversion never reaches
-        // the caller's batch, so normalize once here for both.
-        let batches = batches
-            .iter()
-            .map(|batch| SchemaAdapter::new(batch.schema()).to_physical_batch(batch.clone()))
-            .collect::<Result<Vec<_>>>()?;
         self.writer
             .as_mut()
             .ok_or_else(|| Error::internal("Fragment Updater: missing writer"))?
@@ -1001,6 +1195,25 @@ impl Updater {
             }
         }
 
+        // A backfill that adds columns from several groups writes one file per
+        // group, so no file spans groups and the storage split can place every
+        // file in its group instead of leaving it in the root.
+        if self.writer.is_none() && self.group_writers.is_none() {
+            let parts = self.column_group_parts(&write_schema)?;
+            self.group_writers = parts.map(|parts| {
+                parts
+                    .into_iter()
+                    .map(|part| ColumnGroupWriter {
+                        indices: part.indices,
+                        schema: part.schema,
+                        base_id: part.base_id,
+                        writer: None,
+                        seeds: SeedCollector::default(),
+                    })
+                    .collect()
+            });
+        }
+
         let batches = if concatenates {
             vec![arrow_select::concat::concat_batches(
                 &output_schema,
@@ -1188,7 +1401,56 @@ impl Updater {
         // of stream while blanks were still owed.
         self.finished = true;
 
-        if let Some(writer) = self.writer.as_mut() {
+        if let Some(mut group_writers) = self.group_writers.take() {
+            let storage = self.fragment.table().state.storage.clone();
+            let base = self.fragment.table().state.base.clone();
+            let fragment_id = self.fragment.id() as u64;
+            let mut base_ids = Vec::new();
+            let mut seen_bases = HashSet::new();
+            for group in group_writers.iter() {
+                if let Some(base_id) = group.base_id
+                    && seen_bases.insert(base_id)
+                {
+                    base_ids.push(base_id);
+                }
+            }
+            let mut cleanup_targets = Vec::new();
+            for base_id in base_ids {
+                cleanup_targets.push(resolve_target_base(self.fragment.table(), base_id).await?);
+            }
+            let mut finished: Vec<DataFile> = Vec::with_capacity(group_writers.len());
+            for group in group_writers.iter_mut() {
+                let Some(mut writer) = group.writer.take() else {
+                    continue;
+                };
+                if let Err(error) = group.seeds.flush(writer.as_mut()).await {
+                    Self::cleanup_written_files(
+                        storage.clone(),
+                        base.clone(),
+                        &cleanup_targets,
+                        fragment_id,
+                        std::mem::take(&mut finished),
+                    )
+                    .await;
+                    return Err(error);
+                }
+                match writer.finish().await {
+                    Ok((_, data_file)) => finished.push(data_file),
+                    Err(error) => {
+                        Self::cleanup_written_files(
+                            storage.clone(),
+                            base.clone(),
+                            &cleanup_targets,
+                            fragment_id,
+                            std::mem::take(&mut finished),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
+            }
+            self.fragment.metadata_mut().files.extend(finished);
+        } else if let Some(writer) = self.writer.as_mut() {
             self.seeds.flush(writer.as_mut()).await?;
             let (_, data_file) = writer.finish().await?;
             if let Err(error) = Box::pin(self.check_new_children(&data_file)).await {
@@ -1388,8 +1650,76 @@ impl Updater {
         .await;
     }
 
+    /// Remove data files a multi-group finish wrote before it failed.
+    async fn cleanup_written_files(
+        storage: Arc<Storage>,
+        base: Path,
+        target_bases: &[TargetBaseInfo],
+        fragment_id: u64,
+        files: Vec<DataFile>,
+    ) {
+        if files.is_empty() {
+            return;
+        }
+        let mut fragment = Fragment::new(fragment_id);
+        fragment.files = files;
+        cleanup_data_fragments(
+            &storage,
+            &base,
+            (!target_bases.is_empty()).then_some(target_bases),
+            &[fragment],
+        )
+        .await;
+    }
+
     /// Clean up any data file and blob sidecars created by the current unfinished writer.
     pub async fn cleanup_unfinished_writer(&mut self) {
+        if let Some(group_writers) = self.group_writers.take() {
+            let mut base_ids = Vec::new();
+            let mut seen_bases = HashSet::new();
+            for group in group_writers.iter() {
+                if let Some(base_id) = group.base_id
+                    && seen_bases.insert(base_id)
+                {
+                    base_ids.push(base_id);
+                }
+            }
+            let mut cleanup_targets = Vec::new();
+            for base_id in base_ids {
+                if let Ok(target) = resolve_target_base(self.fragment.table(), base_id).await {
+                    cleanup_targets.push(target);
+                }
+            }
+            let mut fragment = Fragment::new(self.fragment.id() as u64);
+            for group in group_writers {
+                let Some(writer) = group.writer else {
+                    continue;
+                };
+                let (path, base_id) = writer.data_file_path();
+                let path = path.to_string();
+                drop(writer);
+                if !path.is_empty() {
+                    fragment.files.push(DataFile::new(
+                        path,
+                        vec![],
+                        vec![],
+                        self.write_version,
+                        None,
+                        base_id,
+                    ));
+                }
+            }
+            if !fragment.files.is_empty() {
+                cleanup_data_fragments(
+                    &self.fragment.table().state.storage,
+                    &self.fragment.table().state.base,
+                    (!cleanup_targets.is_empty()).then_some(cleanup_targets.as_slice()),
+                    &[fragment],
+                )
+                .await;
+            }
+            return;
+        }
         let Some(writer) = self.writer.take() else {
             return;
         };

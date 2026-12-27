@@ -48,9 +48,9 @@ pub use delete::{DeleteBuilder, DeleteResult, UncommittedDelete};
 pub use insert::InsertBuilder;
 pub use lance_table::feature_flags::ZONE_WRITE_SEEDS_VERSION_KEY;
 pub use lance_table_runtime::write::{
-    AutoCleanupParams, DeletionArtifacts, DeletionWriteOptions, ExternalBlobMode, FragmentDeletion,
-    GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, UpdatedDeletionFile, WriteMode,
-    WrittenFragments,
+    AutoCleanupParams, ColumnGroupMode, CreateColumnGroupSpec, DeletionArtifacts,
+    DeletionWriteOptions, ExternalBlobMode, FragmentDeletion, GenericWriter, PRIMARY_BASE_ID,
+    TargetBaseInfo, UpdatedDeletionFile, WriteMode, WrittenFragments,
 };
 pub(crate) use lance_table_runtime::write::{
     cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
@@ -467,6 +467,7 @@ pub(in crate::dataset) async fn write_fragments_internal_impl(
             sidecar_rewrite,
             seed_hook: hook.as_ref().map(|hook| hook as &dyn WriteSeedHook),
             pending_single_puts,
+            initial_base_targets: None,
         },
     ))
     .await

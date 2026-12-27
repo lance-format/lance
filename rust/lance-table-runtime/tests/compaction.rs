@@ -448,6 +448,8 @@ async fn eager_compaction_without_bindings_preserves_opaque_index(#[case] stable
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
     let mut table = commit(
         &table,

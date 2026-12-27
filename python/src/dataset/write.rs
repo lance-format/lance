@@ -13,9 +13,9 @@ use arrow_schema::Schema as ArrowSchema;
 use async_trait::async_trait;
 use chrono::TimeDelta;
 use lance::dataset::{
-    AutoCleanupParams, BatchInfo, BatchUDF, Dataset as LanceDataset, ExternalBlobMode,
-    InsertBuilder, NewColumnTransform, UDFCheckpointStore, WriteDestination, WriteMode,
-    WriteParams, progress::WriteFragmentProgress,
+    AutoCleanupParams, BatchInfo, BatchUDF, ColumnGroupMode, CreateColumnGroupSpec,
+    Dataset as LanceDataset, ExternalBlobMode, InsertBuilder, NewColumnTransform,
+    UDFCheckpointStore, WriteDestination, WriteMode, WriteParams, progress::WriteFragmentProgress,
 };
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
 use lance_file::writer::FileWriterOptions;
@@ -168,6 +168,65 @@ fn parse_write_mode(mode: &str) -> PyResult<WriteMode> {
         "overwrite" => Ok(WriteMode::Overwrite),
         _ => Err(PyValueError::new_err(format!("Invalid mode {mode}"))),
     }
+}
+
+fn parse_column_group_mode(mode: &str) -> PyResult<ColumnGroupMode> {
+    match mode {
+        "disabled" => Ok(ColumnGroupMode::Disabled),
+        "auto" => Ok(ColumnGroupMode::Auto),
+        _ => mode
+            .strip_prefix("fixed:")
+            .and_then(|width| width.parse::<usize>().ok())
+            .filter(|width| *width > 0)
+            .map(ColumnGroupMode::Fixed)
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "column_groups must be 'auto', 'disabled', or 'fixed:<positive width>'",
+                )
+            }),
+    }
+}
+
+/// Parse explicit column-group layout specs for a create or grouped overwrite.
+///
+/// Each spec is a mapping with `columns`, optional `name`/`version` (both or
+/// neither: anonymous when absent) and optional `base_id`. The Python wrapper
+/// normalizes `CreateColumnGroupSpec` objects to mappings before calling in.
+fn column_group_specs_from_python(
+    specs: &Bound<'_, PyAny>,
+) -> PyResult<Vec<CreateColumnGroupSpec>> {
+    let mut result = Vec::new();
+    for item in specs.try_iter()? {
+        let item = item?;
+        let dict = item.cast::<PyDict>().map_err(|_| {
+            PyTypeError::new_err(
+                "column_group_specs entries must be mappings; the Python wrapper normalizes \
+                 CreateColumnGroupSpec objects to mappings",
+            )
+        })?;
+        for (key, _) in dict.iter() {
+            let key: String = key.extract()?;
+            if !["name", "version", "columns", "base_id"].contains(&key.as_str()) {
+                return Err(PyValueError::new_err(format!(
+                    "column_group_specs entry has unknown field `{key}`; expected name, version, \
+                     columns, base_id"
+                )));
+            }
+        }
+        let columns = get_dict_opt::<Vec<String>>(dict, "columns")?.ok_or_else(|| {
+            PyValueError::new_err("each column_group_specs entry must include `columns`")
+        })?;
+        let name = get_dict_opt::<String>(dict, "name")?;
+        let version = get_dict_opt::<String>(dict, "version")?;
+        let base_id = get_dict_opt::<u32>(dict, "base_id")?;
+        result.push(CreateColumnGroupSpec {
+            name,
+            version,
+            columns,
+            base_id,
+        });
+    }
+    Ok(result)
 }
 
 pub fn get_commit_handler(options: &Bound<'_, PyDict>) -> PyResult<Option<Arc<dyn CommitHandler>>> {
@@ -363,6 +422,19 @@ pub fn get_write_params(
             if !new_bases.is_empty() {
                 p = p.with_initial_bases(new_bases);
             }
+        }
+
+        if let Some(column_groups) = get_dict_opt::<String>(options, "column_groups")? {
+            p.column_groups = parse_column_group_mode(&column_groups)?;
+        }
+        if let Some(regroup_column_groups) = get_dict_opt::<bool>(options, "regroup_column_groups")?
+        {
+            p.regroup_column_groups = regroup_column_groups;
+        }
+        if let Some(specs_obj) = options.get_item("column_group_specs")?
+            && !specs_obj.is_none()
+        {
+            p.column_group_specs = column_group_specs_from_python(&specs_obj)?;
         }
 
         // Handle target_bases parameter (list of strings - base names or paths)

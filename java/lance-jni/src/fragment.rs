@@ -360,6 +360,9 @@ fn create_fragment<'a>(
         &allow_external_blob_outside_bases,
         &blob_pack_file_size_threshold,
         &file_write_options,
+        None,
+        None,
+        None,
     )?;
 
     write_params.session = session_from_handle(session_handle);

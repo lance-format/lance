@@ -36,12 +36,14 @@
 pub mod action;
 mod append;
 mod builder;
+pub mod column_group_gate;
 mod conflicts;
 mod delete;
 mod index_maintenance;
 pub(crate) mod logical;
 mod manifest_build;
 mod manifest_seal;
+pub mod merge_delta;
 mod operation;
 mod prepare;
 mod proto;

@@ -288,6 +288,8 @@ impl GenerationWrite<'_> {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         };
         metadata.minor_version = crate::index::segment::written_minor_version(&metadata);
         metadata

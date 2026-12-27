@@ -81,6 +81,13 @@ from .mem_wal import (
 )
 from .progress import IndexProgress
 from .schema import json_to_schema, schema_to_json
+from .types import (
+    AUTO_COLUMN_GROUP_OWNER,
+    ColumnGroupSpec,
+    CreateColumnGroupSpec,
+    RegroupColumnGroupsRequest,
+    RegroupGroup,
+)
 from .util import sanitize_ts as sanitize_ts
 
 if TYPE_CHECKING:
@@ -113,6 +120,11 @@ __all__ = [
     "CleanupExplanation",
     "CleanupReferencedBranch",
     "CleanupStats",
+    "ColumnGroupSpec",
+    "CreateColumnGroupSpec",
+    "RegroupColumnGroupsRequest",
+    "RegroupGroup",
+    "AUTO_COLUMN_GROUP_OWNER",
     "CleanupPolicy",
     "CleanupRule",
     "AutoCleanupConfig",

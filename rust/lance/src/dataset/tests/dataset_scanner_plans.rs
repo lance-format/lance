@@ -3874,6 +3874,7 @@ fn test_fts_stats_byte_budget_planner_handles_large_and_legacy_segments() {
         path: path.to_string(),
         size_bytes,
         file_metadata_size_bytes: None,
+        digest: None,
     };
     let make_meta = |files: Option<Vec<IndexFile>>| IndexMetadata {
         uuid: Uuid::new_v4(),
@@ -3891,6 +3892,8 @@ fn test_fts_stats_byte_budget_planner_handles_large_and_legacy_segments() {
         metadata: HashMap::new(),
         local_fragment_aliases: std::collections::BTreeMap::new(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     };
 
     // Legacy segment without manifest file list falls back to conservative 4 MiB.

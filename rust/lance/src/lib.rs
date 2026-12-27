@@ -127,7 +127,7 @@ pub use blob::{
     BlobFieldOptions, BlobRange, DedicatedBlobWriter, ManagedBlobWriter, PackedBlobWriter,
     blob_field, blob_field_with_options,
 };
-pub use dataset::Dataset;
+pub use dataset::{Dataset, LazyDataset, ProjectedDataset};
 use lance_index::vector::DIST_COL;
 
 /// Creates and loads a [`Dataset`] from the given path.

@@ -4552,6 +4552,8 @@ mod mem_wal_index_coverage {
             metadata: Default::default(),
             local_fragment_aliases: Default::default(),
             minor_version: 0,
+            column_group_id: None,
+            content_digest: None,
         }
     }
 

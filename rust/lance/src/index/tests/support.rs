@@ -42,11 +42,14 @@ pub async fn write_vector_segment_metadata(
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: payload.len() as u64,
             file_metadata_size_bytes: None,
+            digest: None,
         }]),
         clustering_id: None,
         metadata: Default::default(),
         local_fragment_aliases: Default::default(),
         minor_version: 0,
+        column_group_id: None,
+        content_digest: None,
     }
 }
 

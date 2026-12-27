@@ -225,12 +225,13 @@ impl CommitIndexHook for LanceCommitHook {
     ) -> Result<()> {
         let dataset = self.dataset(table);
         if let Operation::CreateIndex { new_indices, .. } = operation {
+            let previous_indices = table.load_index_metadata().await?;
             let registered = if has_frag_reuse_with_stable_row_ids(candidate, indices)
                 && new_indices
                     .iter()
                     .any(|index| !lance_table::system_index::is_system_index(index))
             {
-                Some(table.load_index_metadata().await?)
+                Some(previous_indices.clone())
             } else {
                 None
             };
@@ -302,6 +303,15 @@ impl CommitIndexHook for LanceCommitHook {
                         }
                     }
                     return Err(error);
+                }
+                if previous_indices
+                    .iter()
+                    .any(|previous| index.is_relocated_from(previous))
+                {
+                    // Copying an existing index to another base changes only its
+                    // location; its coverage was already proven in the current
+                    // manifest, and the files are byte-for-byte copies.
+                    continue;
                 }
                 let unverified = unverified_coverage_at_commit(
                     &dataset,

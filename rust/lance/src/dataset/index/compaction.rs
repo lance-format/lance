@@ -973,6 +973,7 @@ mod tests {
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: legacy_short_bytes.len() as u64,
             file_metadata_size_bytes: None,
+            digest: None,
         }]);
         assert!(
             inspect_compaction_vector_segment(
@@ -991,6 +992,7 @@ mod tests {
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: legacy_v02_bytes.len() as u64,
             file_metadata_size_bytes: None,
+            digest: None,
         }]);
         assert!(
             inspect_compaction_vector_segment(
@@ -1009,6 +1011,7 @@ mod tests {
             path: INDEX_FILE_NAME.to_string(),
             size_bytes: corrupt_bytes.len() as u64,
             file_metadata_size_bytes: None,
+            digest: None,
         }]);
         assert!(
             inspect_compaction_vector_segment(

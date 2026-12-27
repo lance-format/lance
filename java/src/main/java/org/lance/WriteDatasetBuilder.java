@@ -86,6 +86,9 @@ public class WriteDatasetBuilder {
   private Optional<List<String>> targetBases = Optional.empty();
   private Optional<Boolean> allowExternalBlobOutsideBases = Optional.empty();
   private Optional<Long> blobPackFileSizeThreshold = Optional.empty();
+  private Optional<ColumnGroupMode> columnGroups = Optional.empty();
+  private Optional<List<CreateColumnGroupSpec>> columnGroupSpecs = Optional.empty();
+  private Optional<Boolean> regroupColumnGroups = Optional.empty();
   private Session session;
 
   /** Creates a new builder instance. Package-private, use Dataset.write() instead. */
@@ -377,6 +380,55 @@ public class WriteDatasetBuilder {
   }
 
   /**
+   * Sets the column-group layout for a CREATE write.
+   *
+   * <p>For example, {@code columnGroups(ColumnGroupMode.fixed(8))} creates a grouped dataset whose
+   * initial write is split into groups of eight top-level columns. The mode applies to CREATE only;
+   * a grouped overwrite takes its complete layout from {@link #columnGroupSpecs(List)}.
+   *
+   * @param columnGroups column-group mode
+   * @return this builder instance
+   */
+  public WriteDatasetBuilder columnGroups(ColumnGroupMode columnGroups) {
+    this.columnGroups =
+        Optional.of(Preconditions.checkNotNull(columnGroups, "columnGroups must not be null"));
+    return this;
+  }
+
+  /**
+   * Sets the explicit column-group layout for a grouped create or grouped overwrite.
+   *
+   * <p>A grouped overwrite requires this list: the overwrite resets the table, clears the old
+   * groups and indices, and rebuilds definitions and per-group data files from the specs. A plain
+   * (un-grouped) table overwrites without groups and rejects specs. On a create a non-empty list
+   * defines the initial layout.
+   *
+   * @param columnGroupSpecs complete column-group layout
+   * @return this builder instance
+   */
+  public WriteDatasetBuilder columnGroupSpecs(List<CreateColumnGroupSpec> columnGroupSpecs) {
+    this.columnGroupSpecs =
+        Optional.of(
+            Preconditions.checkNotNull(columnGroupSpecs, "columnGroupSpecs must not be null"));
+    return this;
+  }
+
+  /**
+   * Legacy automatic-regroup flag.
+   *
+   * <p>Automatic regrouping was removed. On a grouped table the flag is rejected for appends and
+   * overwrites (use an explicit {@link RegroupColumnGroupsRequest} or {@link
+   * #columnGroupSpecs(List)}); on a plain table it is ignored.
+   *
+   * @param regroupColumnGroups legacy flag value
+   * @return this builder instance
+   */
+  public WriteDatasetBuilder regroupColumnGroups(boolean regroupColumnGroups) {
+    this.regroupColumnGroups = Optional.of(regroupColumnGroups);
+    return this;
+  }
+
+  /**
    * Sets the session to share caches with other datasets.
    *
    * <p>Note: For write operations, the session is currently not used during the write itself, but
@@ -538,6 +590,9 @@ public class WriteDatasetBuilder {
     targetBases.ifPresent(paramsBuilder::withTargetBases);
     allowExternalBlobOutsideBases.ifPresent(paramsBuilder::withAllowExternalBlobOutsideBases);
     blobPackFileSizeThreshold.ifPresent(paramsBuilder::withBlobPackFileSizeThreshold);
+    columnGroups.ifPresent(paramsBuilder::withColumnGroups);
+    columnGroupSpecs.ifPresent(paramsBuilder::withColumnGroupSpecs);
+    regroupColumnGroups.ifPresent(paramsBuilder::withRegroupColumnGroups);
 
     WriteParams params = paramsBuilder.build();
 
@@ -582,6 +637,9 @@ public class WriteDatasetBuilder {
     targetBases.ifPresent(paramsBuilder::withTargetBases);
     allowExternalBlobOutsideBases.ifPresent(paramsBuilder::withAllowExternalBlobOutsideBases);
     blobPackFileSizeThreshold.ifPresent(paramsBuilder::withBlobPackFileSizeThreshold);
+    columnGroups.ifPresent(paramsBuilder::withColumnGroups);
+    columnGroupSpecs.ifPresent(paramsBuilder::withColumnGroupSpecs);
+    regroupColumnGroups.ifPresent(paramsBuilder::withRegroupColumnGroups);
 
     WriteParams params = paramsBuilder.build();
 

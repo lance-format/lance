@@ -275,16 +275,22 @@ fn is_ordered_subsequence(sub: &[FragReuseVersion], sup: &[FragReuseVersion]) ->
 }
 
 /// Whether two segments describe the same logical index: the same keyed and
-/// covering fields and the same index type.
+/// covering fields, the same column-group owner and base, and the same index
+/// type.
+///
+/// A group-owned logical index keeps every segment under one owner and on one
+/// base; root/global segments (`column_group_id == None`) may live on
+/// different bases.
 fn same_logical_index(a: &IndexMetadata, b: &IndexMetadata) -> bool {
-    a.declares_same_fields(b) && a.declares_same_type(b)
+    a.same_owner_and_base(b) && a.declares_same_fields(b) && a.declares_same_type(b)
 }
 
 /// Whether `operation` may make a nullability-affecting schema change: a
-/// projection or merge that does not assert `preserves_nullability`. A
-/// tightening projection scanned for nulls at its read version, and a merge
-/// may introduce a field that data staged against an earlier schema cannot
-/// safely omit; either is falsified by a concurrent value-write.
+/// projection, merge, or merge delta that does not assert
+/// `preserves_nullability`. A tightening projection scanned for nulls at its
+/// read version, and a merge (delta) may introduce a field that data staged
+/// against an earlier schema cannot safely omit; either is falsified by a
+/// concurrent value-write.
 fn may_alter_nullability(operation: &Operation) -> bool {
     matches!(
         operation,
@@ -292,6 +298,9 @@ fn may_alter_nullability(operation: &Operation) -> bool {
             preserves_nullability: false,
             ..
         } | Operation::Merge {
+            preserves_nullability: false,
+            ..
+        } | Operation::MergeDelta {
             preserves_nullability: false,
             ..
         }
@@ -485,7 +494,9 @@ pub(crate) fn refuse_field_identity_change(
 ) -> Result<()> {
     let may_change_identity = match &other_transaction.operation {
         Operation::Overwrite { .. } | Operation::Project { .. } | Operation::Restore { .. } => true,
-        Operation::Merge { schema, .. } => !keeps_every_field_identity(read_schema, schema),
+        Operation::Merge { schema, .. } | Operation::MergeDelta { schema, .. } => {
+            !keeps_every_field_identity(read_schema, schema)
+        }
         _ => false,
     };
     if may_change_identity {

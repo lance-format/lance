@@ -92,6 +92,13 @@ impl RemoveIndexSegment {
     /// rebuilds what this segment covered leaves the index no worse off.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_segment(self.uuid);
+        // The action names no owner: resolve it from the read version's index
+        // listing. A group-owned segment depends on its group's definition and
+        // data/index state; an unknown segment claims every read group
+        // conservatively.
+        let owner = footprint.resolve_index_segment(self.uuid);
+        footprint.touch_index_ownership(&owner);
+        footprint.remove_index_segment_write(self.name.clone(), &owner);
     }
 }
 
@@ -206,6 +213,7 @@ mod tests {
                         covered_fragments: Some(vec![Ref::Committed(0)]),
                         files: Vec::new(),
                         base: None,
+                        column_group: None,
                         created_at: None,
                         dataset_version: None,
                         clustering_id: None,

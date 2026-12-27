@@ -1467,12 +1467,36 @@ impl UpdateJob {
             });
         };
 
+        // A grouped table keeps its layout through the rewrite: the grouped
+        // writer emits one file per group on each group's definition base, so
+        // the repair pass below is normally a no-op. It also covers an empty B
+        // layout (`has_column_groups()` is true with no definitions), where the
+        // repair pass returns without committing anything.
+        let had_column_groups = dataset.manifest.has_column_groups();
+
         let new_dataset = CommitBuilder::new(dataset)
             .with_affected_rows(affected_rows)
             .with_inserted_row_count(0)
             .with_artifacts(artifacts)
             .execute(transaction)
             .await?;
+
+        // The grouped writer already writes one file per group on each group's
+        // definition base, so a normal grouped update publishes exactly one
+        // version and the repair pass below is a no-op. It stays as the
+        // fallback for layouts that could not be written per group (old or
+        // imported cross-group files): it rewrites only the fragments that
+        // still span groups or sit on the wrong base, and fails closed when a
+        // fragment cannot be repaired instead of leaving the layout broken.
+        // Repairing keeps grouping from silently degrading for later versions.
+        let mut new_dataset = new_dataset;
+        if had_column_groups {
+            Box::pin(crate::dataset::optimize::regroup_columns_preserving_groups(
+                &mut new_dataset,
+                &crate::dataset::optimize::CompactionOptions::default(),
+            ))
+            .await?;
+        }
 
         Ok(UpdateResult {
             new_dataset: Arc::new(new_dataset),

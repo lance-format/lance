@@ -17,7 +17,7 @@ use lance_io::storage::Path;
 use lance_io::storage::Storage;
 use lance_table::format::Manifest;
 use lance_table::io::commit::{ManifestLocation, VersionTags, read_version_hint};
-use lance_table::io::manifest::read_manifest;
+use lance_table::io::manifest::read_manifest_root;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
@@ -108,12 +108,17 @@ pub(super) async fn check_cleanup_snapshot(
         Ok(())
     };
     // Reuse the local scan. Expiry and planning bypass path/version caches.
+    // This check compares only root-manifest identity fields (version, branch,
+    // table UUID, transaction file/section, timestamp), so reading the root is
+    // sufficient and also works for column-group manifests, whose grouped
+    // files are not needed to establish that the held snapshot is the stored
+    // version.
     match decoded {
         Some(manifest) => verify(manifest)?,
-        None => verify(&read_manifest(&state.storage, &location.path, location.size).await?)?,
+        None => verify(&read_manifest_root(&state.storage, &location.path, location.size).await?)?,
     }
     if record.path != location.path {
-        verify(&read_manifest(&state.storage, &record.path, record.size).await?)?;
+        verify(&read_manifest_root(&state.storage, &record.path, record.size).await?)?;
     }
     Ok(true)
 }

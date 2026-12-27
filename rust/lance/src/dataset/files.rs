@@ -194,53 +194,107 @@ fn manifest_file_batches<'a>(
     )
 }
 
+/// The storage root URI an index lives under: its registered base, or the
+/// dataset root for `None`.
+fn index_base_uri(dataset: &Dataset, base_id: Option<u32>) -> Result<String> {
+    match base_id {
+        Some(base_id) => dataset
+            .manifest
+            .base_paths
+            .get(&base_id)
+            .map(|base| base.path.clone())
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "index references base id {base_id} which is not registered on this dataset"
+                ))
+            }),
+        None => Ok(dataset.uri().to_string()),
+    }
+}
+
 async fn get_index_files(
     uuids: impl IntoIterator<Item = Uuid>,
-    base: &Path,
-    storage: &lance_io::storage::Storage,
-    cache: &mut HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>>,
+    dataset: &Dataset,
+    base_id: Option<u32>,
+    cache: &mut HashMap<(Option<u32>, Uuid), Vec<Path>>,
 ) -> Result<Vec<Path>> {
     let uuids: Vec<Uuid> = uuids.into_iter().collect();
+
+    // Index files live in the index directory of the base recorded in the
+    // index metadata: the dataset root for `None`, a base's `_indices` for a
+    // dataset-root base, or the base root for a data-only base. Paths are
+    // emitted relative to that base's URI.
+    let (storage, index_dir, is_dataset_root) = match base_id {
+        Some(base_id) => {
+            let base_path = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "index references base id {base_id} which is not registered on this dataset"
+                ))
+            })?;
+            (
+                dataset.storage(Some(base_id)).await?,
+                dataset.index_dir_for_base(Some(base_id))?,
+                base_path.is_dataset_root,
+            )
+        }
+        None => (
+            dataset.table_state.storage.clone(),
+            dataset.indices_dir(),
+            true,
+        ),
+    };
 
     // Phase 1: list uncached UUID directories concurrently.
     let uncached: Vec<Uuid> = uuids
         .iter()
-        .filter(|uuid| !cache.contains_key(*uuid))
+        .filter(|uuid| !cache.contains_key(&(base_id, **uuid)))
         .copied()
         .collect();
     if !uncached.is_empty() {
         let parallelism = storage.io_parallelism();
         // Clone for use in async move closures (Storage is Arc-backed).
-        let base_owned = base.clone();
+        let index_dir_owned = index_dir.clone();
         let os = storage.clone();
-        let new_entries: Vec<(Uuid, Vec<lance_io::storage::ObjectMeta>)> =
-            futures::stream::iter(uncached)
-                .map(|uuid| {
-                    let base = base_owned.clone();
-                    let os = os.clone();
-                    async move {
-                        let prefix = base.join(INDICES_DIR).join(uuid.to_string());
-                        let files: Vec<lance_io::storage::ObjectMeta> =
-                            os.list(Some(&prefix)).try_collect().await?;
-                        lance_core::Result::Ok((uuid, files))
-                    }
-                })
-                .buffer_unordered(parallelism)
-                .try_collect()
-                .await?;
+        let new_entries: Vec<(Uuid, Vec<Path>)> = futures::stream::iter(uncached)
+            .map(|uuid| {
+                let index_dir = index_dir_owned.clone();
+                let os = os.clone();
+                async move {
+                    let prefix = index_dir.clone().join(uuid.to_string());
+                    let files: Vec<lance_io::storage::ObjectMeta> =
+                        os.list(Some(&prefix)).try_collect().await?;
+                    let paths = files
+                        .iter()
+                        .map(|meta| {
+                            let relative = remove_prefix(&meta.location, &index_dir);
+                            if is_dataset_root {
+                                let mut path = Path::from(INDICES_DIR);
+                                path.extend(relative.parts());
+                                path
+                            } else {
+                                relative
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    lance_core::Result::Ok((uuid, paths))
+                }
+            })
+            .buffer_unordered(parallelism)
+            .try_collect()
+            .await?;
 
         // Phase 2: insert results into cache (serial, no contention).
-        cache.extend(new_entries);
+        cache.extend(
+            new_entries
+                .into_iter()
+                .map(|(uuid, paths)| ((base_id, uuid), paths)),
+        );
     }
 
     // Phase 3: collect paths for the requested UUIDs in order.
     let mut paths = Vec::new();
     for uuid in &uuids {
-        paths.extend(
-            cache[uuid]
-                .iter()
-                .map(|meta| remove_prefix(&meta.location, base)),
-        );
+        paths.extend(cache[&(base_id, *uuid)].iter().cloned());
     }
     Ok(paths)
 }
@@ -653,7 +707,6 @@ impl Dataset {
 
         let uri = self.uri().to_string();
         let storage = self.table_state.storage.clone();
-        let base = self.table_state.base.clone();
         let table_storage = Arc::new(self.table_state.to_storage());
 
         // Pipeline architecture:
@@ -736,38 +789,59 @@ impl Dataset {
         });
 
         // --- IndexLister task ---
-        // Lists index directories and emits index file batches.
+        // Lists index directories and emits index file batches. Index files may
+        // live on different bases (root, a root-global index moved to a base,
+        // or a group-owned index on its group's base), so each batch is grouped
+        // by the base recorded in the index metadata and carries that base URI.
         let tx_idx = tx.clone();
-        let uri_idx = uri.clone();
-        let os_idx = storage.clone();
-        let base_idx = base;
+        let ds_idx = self.clone();
         lance_core::utils::tokio::spawn(async move {
-            let mut uuid_cache: HashMap<Uuid, Vec<lance_io::storage::ObjectMeta>> = HashMap::new();
+            let mut uuid_cache: HashMap<(Option<u32>, Uuid), Vec<Path>> = HashMap::new();
             while let Some((version, indexes)) = rx_indexes.recv().await {
-                let uuids: Vec<Uuid> = indexes.iter().map(|idx| idx.uuid).collect();
-                match get_index_files(uuids, &base_idx, &os_idx, &mut uuid_cache).await {
-                    Ok(index_paths) if !index_paths.is_empty() => {
-                        match index_file_batch(version, &uri_idx, &index_paths).await {
-                            Ok(batch) => {
-                                if tx_idx.send(Ok(batch)).await.is_err() {
+                let mut by_base: Vec<(Option<u32>, Vec<Uuid>)> = Vec::new();
+                for index in &indexes {
+                    match by_base
+                        .iter_mut()
+                        .find(|(base_id, _)| *base_id == index.base_id)
+                    {
+                        Some((_, uuids)) => uuids.push(index.uuid),
+                        None => by_base.push((index.base_id, vec![index.uuid])),
+                    }
+                }
+                for (base_id, uuids) in by_base {
+                    let base_uri = match index_base_uri(&ds_idx, base_id) {
+                        Ok(base_uri) => base_uri,
+                        Err(e) => {
+                            let _ = tx_idx
+                                .send(Err(datafusion::error::DataFusionError::from(e)))
+                                .await;
+                            return;
+                        }
+                    };
+                    match get_index_files(uuids, &ds_idx, base_id, &mut uuid_cache).await {
+                        Ok(index_paths) if !index_paths.is_empty() => {
+                            match index_file_batch(version, &base_uri, &index_paths).await {
+                                Ok(batch) => {
+                                    if tx_idx.send(Ok(batch)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx_idx
+                                        .send(Err(datafusion::error::DataFusionError::from(e)))
+                                        .await;
                                     return;
                                 }
                             }
-                            Err(e) => {
-                                let _ = tx_idx
-                                    .send(Err(datafusion::error::DataFusionError::from(e)))
-                                    .await;
-                                return;
-                            }
                         }
+                        Err(e) => {
+                            let _ = tx_idx
+                                .send(Err(datafusion::error::DataFusionError::from(e)))
+                                .await;
+                            return;
+                        }
+                        _ => {}
                     }
-                    Err(e) => {
-                        let _ = tx_idx
-                            .send(Err(datafusion::error::DataFusionError::from(e)))
-                            .await;
-                        return;
-                    }
-                    _ => {}
                 }
             }
         });

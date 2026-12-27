@@ -81,6 +81,9 @@ macro_rules! for_each_action {
             AddField,
             AddBase,
             AddClustering,
+            AddColumnGroup,
+            UpdateColumnGroup,
+            DropColumnGroup,
             TombstoneFieldData,
             RemoveFragment,
             SetDeletionFile,
@@ -107,6 +110,7 @@ macro_rules! for_each_action {
 
 mod add_base;
 mod add_clustering;
+mod add_column_group;
 mod add_data_file;
 mod add_field;
 mod add_fragment;
@@ -119,6 +123,7 @@ mod apply;
 mod assert_cells_unchanged;
 mod assert_unique_keys;
 mod config_update;
+mod drop_column_group;
 mod drop_field;
 mod drop_index;
 mod footprint;
@@ -133,6 +138,7 @@ mod row_selection;
 mod set_deletion_file;
 mod tombstone_field_data;
 mod trim_frag_reuse;
+mod update_column_group;
 mod update_compacted_sstables;
 
 #[cfg(test)]
@@ -140,6 +146,7 @@ mod test_support;
 
 pub use add_base::AddBase;
 pub use add_clustering::AddClustering;
+pub use add_column_group::AddColumnGroup;
 pub use add_data_file::AddDataFile;
 pub use add_field::AddField;
 pub use add_fragment::{AddFragment, AddFragmentParts};
@@ -155,10 +162,12 @@ pub(crate) use assert_cells_unchanged::is_assertable_field;
 pub use assert_unique_keys::AssertUniqueKeys;
 pub(super) use config_update::refresh_reserved_key_positions;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
+pub use drop_column_group::DropColumnGroup;
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
 pub use footprint::{
-    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Rebase, Verdict, Window,
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, IndexOwners, Part, Rebase, Verdict,
+    Window,
 };
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
@@ -170,6 +179,7 @@ pub use row_selection::{RowSelection, SelectedRows};
 pub use set_deletion_file::SetDeletionFile;
 pub use tombstone_field_data::TombstoneFieldData;
 pub use trim_frag_reuse::TrimFragReuse;
+pub use update_column_group::UpdateColumnGroup;
 pub use update_compacted_sstables::UpdateCompactedSsTables;
 
 use apply::ApplyResult;
@@ -177,8 +187,8 @@ use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 use std::collections::HashSet;
 
-/// A reference to a counter-allocated fragment, base, or clustering id that may
-/// not have been assigned yet. Field ids use [`FieldRef`].
+/// A reference to a counter-allocated fragment, base, clustering, or column-group
+/// id that may not have been assigned yet. Field ids use [`FieldRef`].
 ///
 /// [`Ref::Committed`] is a concrete id that already exists in the manifest.
 /// [`Ref::Local`] is a placeholder token minted by an `Add*` action earlier in
@@ -194,8 +204,8 @@ use std::collections::HashSet;
 /// its local token.
 ///
 /// Local tokens are scoped to one [`CompositeOperation`] and must be distinct within
-/// it. The id spaces (fragment, field, base, clustering) do not share a token namespace: a
-/// fragment token 0 and a field token 0 are unrelated.
+/// it. The id spaces (fragment, field, base, clustering, column group) do not share a
+/// token namespace: a fragment token 0 and a field token 0 are unrelated.
 ///
 /// ```
 /// # use lance_table::transaction::action::Ref;
@@ -513,6 +523,7 @@ mod tests {
                     covered_fragments: Some(vec![Ref::Committed(0)]),
                     files: Vec::new(),
                     base: None,
+                    column_group: None,
                     created_at: None,
                     dataset_version: None,
                     clustering_id: None,
