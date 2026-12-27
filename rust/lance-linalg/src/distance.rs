@@ -216,6 +216,8 @@ impl DistanceType {
     ///
     /// Each query sub-vector contributes its minimum distance to any stored
     /// sub-vector in the row. Null or empty stored rows produce `NaN`.
+    /// Stored sub-vectors whose distance is `NaN` are skipped; if all of them are,
+    /// the row produces `NaN`.
     /// Null elements in stored sub-vectors count as zero.
     /// Float16/Float32/Float64 support L2, cosine and dot; UInt8 supports Hamming.
     /// Int8 multivectors remain unsupported. Query and stored element types must
@@ -1226,6 +1228,32 @@ mod tests {
         assert_eq!(got[0], 0.0);
         assert!(got[1].is_nan());
         assert!(got[2].is_nan());
+    }
+
+    /// A NaN document token must not be picked as a query token's nearest
+    /// token, whichever sign its NaN carries, or the row's distance becomes NaN
+    /// and the document drops out of search results.
+    #[rstest::rstest]
+    fn test_multivec_nan_doc_token_does_not_make_row_nan(
+        #[values(DistanceType::L2, DistanceType::Cosine, DistanceType::Dot)] metric: DistanceType,
+        #[values(f32::NAN, -f32::NAN)] nan: f32,
+    ) {
+        let (match_token, nan_token) = ([1.0, 0.0], [nan, nan]);
+        let rows = multivecs_of::<Float32Type>(
+            vec![
+                [match_token, nan_token].concat(),
+                [nan_token, match_token].concat(),
+                nan_token.to_vec(),
+            ],
+            2,
+        );
+        let query = Float32Array::from(match_token.to_vec());
+
+        let got = metric.multivec(&query, &rows).unwrap();
+
+        assert_eq!(got[..2], [0.0, 0.0], "{metric} with {nan:?} token");
+        // A row with only NaN tokens has no defined distance.
+        assert!(got[2].is_nan(), "{metric}: got {}", got[2]);
     }
 
     #[cfg(target_arch = "x86_64")]

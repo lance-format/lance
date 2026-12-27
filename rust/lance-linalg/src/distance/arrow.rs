@@ -14,8 +14,8 @@ use num_traits::AsPrimitive;
 
 use super::{
     Cosine, DistanceType, Dot, L2, Normalize, cosine_distance_batch_into,
-    cosine_multivec::MultivecCosine, dot_distance_batch_into, hamming, int8,
-    l2_distance_batch_into, norm_l2,
+    cosine_multivec::{MultivecCosine, nearest_token_distance},
+    dot_distance_batch_into, hamming, int8, l2_distance_batch_into, norm_l2,
 };
 use crate::Result;
 
@@ -308,11 +308,11 @@ where
                 .chunks_exact(dim)
                 .enumerate()
                 .map(|(query_index, q)| {
-                    values
-                        .chunks_exact(dim)
-                        .map(|v| distance(query_index, q, v))
-                        .min_by(f32::total_cmp)
-                        .unwrap_or(f32::NAN)
+                    nearest_token_distance(
+                        values
+                            .chunks_exact(dim)
+                            .map(|v| distance(query_index, q, v)),
+                    )
                 })
                 .sum()
         })
