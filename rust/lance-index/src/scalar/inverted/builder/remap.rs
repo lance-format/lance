@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 use crate::scalar::inverted::remap_budget;
 use crate::scalar::lance_format::{
@@ -11,6 +13,95 @@ use crate::scalar::lance_format::{
 // saturates S3 Standard GET throughput in a single coalesced request for normal
 // partitions without over-reserving 256 MiB of read-window permits per partition.
 pub(super) const REMAP_DEFAULT_READ_CHUNK_TARGET_BYTES: usize = 16 << 20;
+const REMAP_PREOPEN_BYTES_PER_PARTITION: usize = 64 << 10;
+const REMAP_PERMIT_BYTES: usize = 1 << 20;
+
+struct UnchangedCopyPlan {
+    sizes: [u64; 3],
+    permits: u32,
+    previous_permits: usize,
+    peak_bytes: usize,
+}
+
+impl UnchangedCopyPlan {
+    fn try_new(
+        sizes: [Option<u64>; 3],
+        peak_bytes: usize,
+        pool_bytes: usize,
+        pool_permits: usize,
+        previous_permits: usize,
+    ) -> Option<Self> {
+        let [Some(posting), Some(token), Some(doc)] = sizes else {
+            return None;
+        };
+        let permits = peak_bytes.div_ceil(REMAP_PERMIT_BYTES);
+        if peak_bytes > pool_bytes || permits > pool_permits {
+            return None;
+        }
+        Some(Self {
+            sizes: [posting, token, doc],
+            permits: u32::try_from(permits).ok()?,
+            previous_permits,
+            peak_bytes,
+        })
+    }
+
+    async fn copy(
+        self,
+        part_id: u64,
+        source: &dyn IndexStore,
+        destination: &dyn IndexStore,
+        budget: &tokio::sync::Semaphore,
+        cancel_siblings: &AtomicBool,
+        pool_bytes: usize,
+    ) -> Result<Vec<IndexFile>> {
+        tracing::debug!(
+            partition_id = part_id,
+            copy_permits = self.permits,
+            "reacquiring unchanged FTS partition copy budget"
+        );
+        let start = std::time::Instant::now();
+        let _permit = budget
+            .acquire_many(self.permits)
+            .await
+            .map_err(|_| Error::internal("FTS remap budget semaphore closed".to_owned()))?;
+        if cancel_siblings.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::internal(
+                "FTS remap cancelled after sibling partition error".to_owned(),
+            ));
+        }
+
+        tracing::debug!(
+            partition_id = part_id,
+            parallel_copy_peak = self.peak_bytes,
+            copy_phase = true,
+            previous_permits = self.previous_permits,
+            copy_permits = self.permits,
+            pool_bytes,
+            wait_us = start.elapsed().as_micros() as u64,
+            exclusive_mode = false,
+            "admitted parallel unchanged FTS partition copy"
+        );
+        let [posting_size, token_size, doc_size] = self.sizes;
+        let posting_path = posting_file_path(part_id);
+        let token_path = token_file_path(part_id);
+        let doc_path = doc_file_path(part_id);
+        let (posting_file, token_file, doc_file) = tokio::try_join!(
+            copy_index_file_for_remap(source, &posting_path, destination, true, Some(posting_size)),
+            copy_index_file_for_remap(source, &token_path, destination, true, Some(token_size)),
+            copy_index_file_for_remap(source, &doc_path, destination, true, Some(doc_size)),
+        )?;
+        tracing::debug!(
+            partition_id = part_id,
+            row_ids_changed = false,
+            "completed fast-path-1 unchanged FTS partition remap"
+        );
+        Ok(vec![posting_file, token_file, doc_file])
+    }
+}
+
+#[cfg(test)]
+mod copy_phase_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RemapConcurrencyPlan {
@@ -66,7 +157,7 @@ pub(super) fn plan_remap_concurrency_and_admission(
         }
     };
 
-    let pre_open_overhead_bytes = max_concurrency.saturating_mul(64 * 1024);
+    let pre_open_overhead_bytes = max_concurrency.saturating_mul(REMAP_PREOPEN_BYTES_PER_PARTITION);
     let parallel_available_budget_bytes =
         concurrent_budget_after_tokens.saturating_sub(pre_open_overhead_bytes);
     let initial_exclusive = max_concurrency <= 1 || !can_copy;
@@ -606,6 +697,7 @@ impl InvertedIndexBuilder {
         enum PartitionRemapResult {
             Done(Vec<IndexFile>),
             NeedsExclusiveRetry,
+            CopyAfterAdmission(UnchangedCopyPlan),
         }
 
         let run_partition = |part_id: u64, exclusive_mode: bool| {
@@ -1096,8 +1188,8 @@ impl InvertedIndexBuilder {
                     needed_bytes
                 };
 
-                // Tier 1: Acquire budget_semaphore ONCE before DocSet load;
-                // never acquire additional permits while holding permits.
+                // Reserve before loading the DocSet. Unchanged copies can
+                // release this reservation before requesting a copy permit.
                 let _budget_permit = if exclusive_mode {
                     None
                 } else {
@@ -1222,6 +1314,26 @@ impl InvertedIndexBuilder {
                                         reserve_bytes
                                     };
                                     if parallel_copy_peak > allowed_parallel_bytes {
+                                        if !exclusive_mode
+                                            && copy_bounds.iter().any(|&bound| bound != 0)
+                                            && src_store.as_any().is::<LanceIndexStore>()
+                                            && dest_store.as_any().is::<LanceIndexStore>()
+                                            && let Some(copy) = UnchangedCopyPlan::try_new(
+                                                [p_sz, t_sz, d_sz],
+                                                parallel_copy_peak,
+                                                partition_pool_bytes,
+                                                total_permits,
+                                                reserve_bytes
+                                                    .div_ceil(REMAP_PERMIT_BYTES)
+                                                    .clamp(1, total_permits),
+                                            )
+                                        {
+                                            // Returning releases the old guard, readers and
+                                            // metadata before the worker requests a new permit.
+                                            return Ok(PartitionRemapResult::CopyAfterAdmission(
+                                                copy,
+                                            ));
+                                        }
                                         let sequential_copy_peak = copy_bounds
                                             .into_iter()
                                             .max()
@@ -3486,27 +3598,56 @@ impl InvertedIndexBuilder {
                 futures::stream::iter(self.partitions.iter().copied().enumerate().map(
                     |(idx, part_id)| {
                         let fut = run_partition(part_id, initial_exclusive);
-                        async move {
-                            let result = match fut.await {
+                        let copy_source = src_store.as_ref();
+                        let copy_budget = budget_semaphore.as_ref();
+                        let copy_cancelled = cancel_siblings.as_ref();
+                        let worker = async move {
+                            // Await by value so the boxed partition future is
+                            // freed before a queued copy begins waiting.
+                            let planned = fut.await;
+                            let files = match planned {
+                                Ok(PartitionRemapResult::Done(files)) => Ok(Some(files)),
+                                Ok(PartitionRemapResult::NeedsExclusiveRetry) => Ok(None),
+                                Ok(PartitionRemapResult::CopyAfterAdmission(copy)) => copy
+                                    .copy(
+                                        part_id,
+                                        copy_source,
+                                        dest_store,
+                                        copy_budget,
+                                        copy_cancelled,
+                                        partition_pool_bytes,
+                                    )
+                                    .await
+                                    .map(Some),
+                                Err(err) => Err(err),
+                            };
+                            let files = match files {
                                 Err(err)
                                     if !initial_exclusive && remap_budget::is_refusal(&err) =>
                                 {
-                                    PartitionRemapResult::NeedsExclusiveRetry
+                                    None
                                 }
                                 other => other?,
                             };
-                            Result::Ok((idx, part_id, result))
-                        }
+                            Result::Ok((idx, part_id, files))
+                        };
+                        // Leave room in the allowance for the buffered
+                        // stream's task node as well as its inline future.
+                        debug_assert!(
+                            std::mem::size_of_val(&worker) <= REMAP_PREOPEN_BYTES_PER_PARTITION / 2,
+                            "copy admission worker must fit the pre-open allowance"
+                        );
+                        worker
                     },
                 ))
                 .buffer_unordered(max_concurrency);
 
             while let Some(res) = stream.next().await {
                 match res {
-                    Ok((idx, _, PartitionRemapResult::Done(part_files))) => {
+                    Ok((idx, _, Some(part_files))) => {
                         completed[idx] = Some(part_files);
                     }
-                    Ok((idx, part_id, PartitionRemapResult::NeedsExclusiveRetry)) => {
+                    Ok((idx, part_id, None)) => {
                         deferred_exclusive.push((idx, part_id));
                     }
                     Err(err) => {
@@ -3535,7 +3676,8 @@ impl InvertedIndexBuilder {
                 PartitionRemapResult::Done(part_files) => {
                     completed[idx] = Some(part_files);
                 }
-                PartitionRemapResult::NeedsExclusiveRetry => {
+                PartitionRemapResult::NeedsExclusiveRetry
+                | PartitionRemapResult::CopyAfterAdmission(_) => {
                     return Err(Error::internal(format!(
                         "exclusive FTS remap retry for partition {part_id} requested another retry"
                     )));
