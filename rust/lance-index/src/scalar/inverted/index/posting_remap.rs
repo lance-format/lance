@@ -134,6 +134,28 @@ fn removed_before(removed: &[u32], doc_id: u32) -> usize {
     start + removed[start..end.min(removed.len())].partition_point(|&r| r < doc_id)
 }
 
+/// Advance to the first removal at or after the posting. Dense postings usually
+/// skip at most one removal; sparse postings can skip a long run.
+#[inline]
+fn advance_removed_cursor(removed: &[u32], mut cursor: usize, doc_id: u32) -> usize {
+    const MAX_LINEAR_ADVANCE: usize = 8;
+
+    if removed.get(cursor).is_none_or(|&id| id >= doc_id) {
+        return cursor;
+    }
+
+    let probe = cursor + MAX_LINEAR_ADVANCE;
+    if removed.get(probe).is_some_and(|&id| id < doc_id) {
+        return probe + removed_before(&removed[probe..], doc_id);
+    }
+
+    cursor += 1;
+    while cursor < removed.len() && removed[cursor] < doc_id {
+        cursor += 1;
+    }
+    cursor
+}
+
 /// Constant-memory (512 B stack buffer) streaming cursor over an in-memory
 /// encoded position block.
 pub(super) struct SlicePositionDeltaCursor<'a> {
@@ -974,9 +996,7 @@ pub(super) fn remap_token_into_builder(
             };
 
             for (&doc_id, &freq) in scratch.block_doc_ids.iter().zip(scratch.block_freqs.iter()) {
-                while cursor < removed.len() && removed[cursor] < doc_id {
-                    cursor += 1;
-                }
+                cursor = advance_removed_cursor(removed, cursor, doc_id);
                 if cursor < removed.len() && removed[cursor] == doc_id {
                     cursor += 1;
                     if let Some(pc) = pos_cursor.as_mut() {
@@ -1390,9 +1410,7 @@ async fn remap_oversized_token_singleton(
             };
 
             for (&doc_id, &freq) in block_doc_ids.iter().zip(block_freqs.iter()) {
-                while cursor < removed.len() && removed[cursor] < doc_id {
-                    cursor += 1;
-                }
+                cursor = advance_removed_cursor(removed, cursor, doc_id);
                 if cursor < removed.len() && removed[cursor] == doc_id {
                     cursor += 1;
                     match &mut pos_cursor {
@@ -2910,6 +2928,7 @@ mod tests {
     fn build_boundary_postings(
         format_version: InvertedListFormatVersion,
         block_size: usize,
+        doc_stride: usize,
     ) -> Vec<PostingListBuilder> {
         let lengths = [
             block_size - 1,
@@ -2928,7 +2947,7 @@ mod tests {
             );
             let start_doc = if t_idx == 5 { block_size + 5 } else { 0 };
             for i in 0..len {
-                let doc_id = (start_doc + i) as u32;
+                let doc_id = ((start_doc + i) * doc_stride) as u32;
                 // Vary frequencies across 1..200 so PackedDelta exercises
                 // aligned 128-delta group skips AND partial tail varints.
                 let freq = if i % 7 == 0 { 135 } else { (i % 5 + 1) as u32 };
@@ -3137,38 +3156,79 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_adaptive_removed_cursor_matches_linear_search() {
+        let mut removed = (10..=18).chain(1_000..=4_000).collect::<Vec<u32>>();
+        removed.extend([8_000, 8_002, 8_004]);
+        for values in [&[][..], removed.as_slice()] {
+            for cursor in 0..=values.len() {
+                for doc_id in [0, 11, 18, 19, 1_000, 3_000, 4_000, 4_001, 8_001, u32::MAX] {
+                    let expected = cursor
+                        + values[cursor..]
+                            .iter()
+                            .take_while(|&&id| id < doc_id)
+                            .count();
+                    assert_eq!(advance_removed_cursor(values, cursor, doc_id), expected);
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::dense(false, false)]
+    #[case::wide_gaps_normal(true, false)]
+    #[case::wide_gaps_oversized(true, true)]
     #[tokio::test]
-    async fn test_posting_remap_block_boundaries_v2_and_v3() {
+    async fn test_posting_remap_block_boundaries_v2_and_v3(
+        #[case] wide_gaps: bool,
+        #[case] oversized: bool,
+    ) {
         for (format_version, block_size) in [
             (InvertedListFormatVersion::V2, 128usize),
             (InvertedListFormatVersion::V3, 256usize),
         ] {
-            let num_docs = block_size * 3 + 37;
+            let doc_stride = if wide_gaps { 32 } else { 1 };
+            let num_docs = (block_size * 3 + 37) * doc_stride;
             let orig_docs = make_doc_set(num_docs);
 
             let (_src_store, posting_reader) = build_single_partition_posting_store(
                 &orig_docs,
-                build_boundary_postings(format_version, block_size),
+                build_boundary_postings(format_version, block_size, doc_stride),
                 format_version,
                 block_size,
                 true,
             )
             .await;
 
-            // Delete at index 0, B-1, B, scattered, and near the end.
-            let delete_cases: Vec<Vec<u32>> = vec![
-                vec![0],
-                vec![(block_size - 1) as u32],
-                vec![block_size as u32],
+            let delete_cases: Vec<Vec<u32>> = if wide_gaps {
+                let before_boundary = ((block_size - 2) * doc_stride) as u32;
+                let boundary = ((block_size - 1) * doc_stride) as u32;
+                // Eight skipped removals before posting 32 and nine before 64.
+                // The next long gap hits posting 96 exactly. Another hits the
+                // final posting of the block, leaving a different-frequency
+                // successor in the next block after the removals are exhausted.
                 vec![
-                    0,
-                    5,
-                    (block_size - 1) as u32,
-                    block_size as u32,
-                    (block_size * 2) as u32,
-                ],
-                (0..num_docs as u32).step_by(3).collect(),
-            ];
+                    (1..=8)
+                        .chain(33..=41)
+                        .chain(65..=96)
+                        .chain(before_boundary + 1..=boundary)
+                        .collect(),
+                ]
+            } else {
+                vec![
+                    vec![0],
+                    vec![(block_size - 1) as u32],
+                    vec![block_size as u32],
+                    vec![
+                        0,
+                        5,
+                        (block_size - 1) as u32,
+                        block_size as u32,
+                        (block_size * 2) as u32,
+                    ],
+                    (0..num_docs as u32).step_by(3).collect(),
+                ]
+            };
 
             for removed in delete_cases {
                 let mut remapped_docs = orig_docs.clone();
@@ -3183,7 +3243,7 @@ mod tests {
 
                 let config = StreamRemapConfig {
                     format_version,
-                    posting_batch_bytes: 8 * 1024 * 1024,
+                    posting_batch_bytes: if oversized { 2 } else { 8 * 1024 * 1024 },
                     posting_batch_rows: 1024,
                     write_queue_size: 2,
                     target_chunk_bytes: 16 * 1024 * 1024,
@@ -3212,6 +3272,14 @@ mod tests {
                     panic!("expected Completed");
                 };
 
+                if oversized {
+                    assert_eq!(
+                        stats.oversized_tokens, 6,
+                        "every token must take the singleton path"
+                    );
+                } else {
+                    assert_eq!(stats.oversized_tokens, 0);
+                }
                 // Build reference via PostingListBuilder::remap and compare exact
                 // decoded (doc_id, freq, positions), max_score, and lengths.
                 let out_reader = dst_store
@@ -3230,9 +3298,10 @@ mod tests {
                 let out_pos_offsets = out_batch[POSITION_BLOCK_OFFSET_COL].as_list::<i32>();
 
                 let mut out_row = 0usize;
-                for (tok_id, mut ref_pb) in build_boundary_postings(format_version, block_size)
-                    .into_iter()
-                    .enumerate()
+                for (tok_id, mut ref_pb) in
+                    build_boundary_postings(format_version, block_size, doc_stride)
+                        .into_iter()
+                        .enumerate()
                 {
                     ref_pb.remap(&removed);
                     if ref_pb.is_empty() {
