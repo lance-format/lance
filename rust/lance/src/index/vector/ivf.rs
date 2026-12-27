@@ -2775,6 +2775,8 @@ pub(crate) async fn merge_segments(
         let segment = segments.into_iter().next().unwrap();
         return pack_row_major_rq_shard(dataset, segment, coverage_withdrawn).await;
     }
+    // This merge reads the stored shard identities without applying FRI.
+    // Use the shard's domain and its original ownership bitmap.
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
     for segment in &segments {
@@ -2789,7 +2791,7 @@ pub(crate) async fn merge_segments(
                 dataset,
                 owned_fragments,
                 &no_deleted_fragments,
-                false,
+                segment.results_are_row_addrs(),
             )
             .await?
             .ok_or_else(|| {

@@ -1732,6 +1732,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             search_after,
+            false,
             &[],
             None,
             None,
@@ -1765,6 +1766,7 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            false,
             &[],
             None,
             None,
@@ -1784,6 +1786,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
         tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
@@ -1800,6 +1803,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                monotonic_local_rank_key,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1816,6 +1820,7 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                monotonic_local_rank_key,
                 tiebreak_coordinates,
                 memory,
                 candidates,
@@ -1836,6 +1841,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        monotonic_local_rank_key: bool,
         tiebreak_coordinates: &[arrow_array::UInt32Array],
         memory: Option<&FtsSearchMemory>,
         candidates: Option<&MemoryReservation>,
@@ -1851,7 +1857,7 @@ impl InvertedPartition {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
             if let Some(search_after) = search_after {
-                wand = wand.with_search_after(search_after);
+                wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
             wand.with_tiebreak_coordinates(tiebreak_coordinates)
                 .with_memory(memory, candidates)?
@@ -1861,7 +1867,7 @@ impl InvertedPartition {
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
             if let Some(search_after) = search_after {
-                wand = wand.with_search_after(search_after);
+                wand = wand.with_search_after_monotonic(search_after, monotonic_local_rank_key);
             }
             wand.with_tiebreak_coordinates(tiebreak_coordinates)
                 .with_memory(memory, candidates)?
