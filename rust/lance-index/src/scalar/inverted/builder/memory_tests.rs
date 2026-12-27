@@ -5799,9 +5799,11 @@ async fn test_remap_v22_420k_docs_exclusive_runtime_upload_cap_strict_16mib() ->
         .await
         .expect_err("incompressible 420k docs (> 5 MiB) must live-abort under strict 16 MiB cap");
     assert!(
-        is_upload_cap_backpressure(&incomp_err),
-        "expected live BoundedCloudUploadWriter backpressure, got {incomp_err:?}"
+        matches!(&incomp_err, Error::Index { message, .. }
+            if message.starts_with("index file upload memory cap exceeded: ")),
+        "expected a terminal remap error from the live upload cap, got {incomp_err:?}"
     );
+    assert!(!incomp_err.is_backpressure());
     let incomp_dest_files = incomp_dest.list_files_with_sizes().await?;
     assert!(
         !incomp_dest_files.iter().any(|f| f.path == doc_file_path(0)),
