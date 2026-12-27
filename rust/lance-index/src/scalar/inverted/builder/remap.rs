@@ -643,7 +643,9 @@ impl InvertedIndexBuilder {
                     .sum::<u64>()
             });
 
-            async move {
+            // Keep partition state behind one pointer in both the buffered
+            // first pass and the exclusive retry.
+            Box::pin(async move {
                 if cancel_siblings.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(Error::internal(
                         "FTS remap cancelled after sibling partition error".to_owned(),
@@ -3473,7 +3475,7 @@ impl InvertedIndexBuilder {
                     Err(err) => return Err(err),
                 };
                 Result::Ok(PartitionRemapResult::Done(files))
-            }
+            })
         };
 
         let mut completed: Vec<Option<Vec<IndexFile>>> = vec![None; self.partitions.len()];
