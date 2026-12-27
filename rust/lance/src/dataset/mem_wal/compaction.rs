@@ -38,11 +38,11 @@
 //!            ▼                             ▼                             ▼
 //!  task 0: read and resolve      task 1: ...                    task N-1: ...
 //!  the batch's keys; join its base split; write the split's deletion vectors
-//!  and those of the SSTables it owns; copy their index segments; hash its
+//!  and those of the SSTables it owns; stage their index segments; hash its
 //!  share of the keys  ──►  {fragments, deletion files, segments, key hashes}
 //!            └─────────────────────────────┼─────────────────────────────┘
 //!                                          ▼
-//! commit_compaction_by_reference ── Update (manifest only) ── CreateIndex (aliased segments)
+//! commit_compaction_by_reference ── Update (manifest only) ── CreateIndex (referenced segments)
 //! ```
 //!
 //! With [`ByReferenceCommitWork::Tasks`], the default, the commit only
@@ -109,7 +109,6 @@ pub use lance_table::system_index::mem_wal::{
 };
 use lance_table_runtime::write::{AppliedDeletions, apply_deletions};
 use log::{info, warn};
-use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
 use rustc_hash::{FxHashMap, FxHasher};
@@ -189,6 +188,15 @@ pub struct CompactByReferenceStats {
     /// SSTable index segments adopted into base indexes. The segments a pass
     /// adopts for one index are merged, so each index gains one segment.
     pub adopted_index_segments: usize,
+    /// Committed index segments the table references where an SSTable wrote
+    /// them, with no copy.
+    pub referenced_index_segments: usize,
+    /// Referenced index segments that read the SSTable's fragment id as the
+    /// adopted one through local fragment aliases.
+    pub aliased_index_segments: usize,
+    /// Committed index segments written for the table: remapped or merged by
+    /// the committer.
+    pub written_index_segments: usize,
     /// What became of each index the pass had segments for.
     pub index_adoption: IndexAdoptionOutcomes,
     /// Base paths removed by the pass's commit: those of earlier adopted
@@ -246,6 +254,38 @@ pub struct IndexAdoptionOutcomes {
     pub merged_segments: usize,
     /// Milliseconds spent merging them.
     pub merge_ms: u64,
+}
+
+/// What one adoption of index segments committed.
+struct AdoptedSegments {
+    /// SSTable segments adopted.
+    count: usize,
+    /// Committed segments the table references where the SSTable wrote them.
+    referenced: usize,
+    /// Referenced segments read through local fragment aliases.
+    aliased: usize,
+    /// Committed segments written for the table.
+    written: usize,
+    version: u64,
+}
+
+impl AdoptedSegments {
+    fn new(count: usize, committed: &[IndexMetadata], version: u64) -> Self {
+        // Only a segment referenced where the SSTable wrote it names a base.
+        let referenced = committed.iter().filter(|segment| segment.base_id.is_some());
+        let aliased = referenced
+            .clone()
+            .filter(|segment| !segment.local_fragment_aliases.is_empty())
+            .count();
+        let referenced = referenced.count();
+        Self {
+            count,
+            referenced,
+            aliased,
+            written: committed.len() - referenced,
+            version,
+        }
+    }
 }
 
 /// Milliseconds a pass spent in each step. Steps that repeat on a commit
@@ -308,10 +348,11 @@ pub enum ByReferenceJoinStrategy {
 pub enum ByReferenceCommitWork {
     /// The join tasks do it. Every task resolves the batch newest-first from
     /// the keys it reads anyway, writes the deletion vectors of the base
-    /// fragments and SSTables it owns, copies those SSTables' index segments,
+    /// fragments and SSTables it owns, stages those SSTables' index segments,
     /// and hashes its share of the commit's key set. The plan reads no key,
-    /// and the commit writes only the manifest: it adopts the copied segments
-    /// through local fragment aliases instead of rewriting them.
+    /// and the commit writes only the manifest. It references the SSTables'
+    /// index segments where they are, reading each SSTable's fragment id as
+    /// the adopted one through local fragment aliases.
     #[default]
     Tasks,
     /// The plan resolves the batch and reads its keys; the committer reads
@@ -370,10 +411,11 @@ pub struct ByReferenceTaskStats {
     pub owned_sstables: usize,
     /// Writing the deletion vectors of the SSTables the task owns.
     pub sstable_deletions_ms: u64,
-    /// Copying the owned SSTables' compatible index segments.
+    /// Staging the owned SSTables' compatible index segments.
     pub index_copy_ms: u64,
-    /// Index segments the task copied.
-    pub index_segments_copied: usize,
+    /// Index segments the task staged, to be referenced where the SSTable
+    /// wrote them.
+    pub index_segments_referenced: usize,
     /// Keys the task hashed for the commit's key set.
     pub hashed_keys: u64,
 }
@@ -562,9 +604,24 @@ struct PlannedSsTable {
     /// Index of the SSTable's shard among the plan's shards.
     #[serde(default)]
     shard: usize,
+    /// Whether the SSTable's manifest lists index segments.
+    #[serde(default)]
+    indexed: bool,
 }
 
 impl PlannedSsTable {
+    /// Whether the SSTable's base must bind its root rather than its `data/`:
+    /// for its Managed blobs.
+    fn requires_root(&self) -> bool {
+        self.managed
+    }
+
+    /// Whether a new base binds the SSTable's root, so the table can reference
+    /// its index segments.
+    fn prefers_root(&self, references_segments: bool) -> bool {
+        self.indexed && references_segments
+    }
+
     fn visible_rows(&self) -> u64 {
         self.physical_rows - self.masked.len()
     }
@@ -782,8 +839,8 @@ impl ByReferenceCompactionPlan {
         Ok(())
     }
 
-    /// Name, root and Managed-blob flag of the base each SSTable with a row to
-    /// adopt needs.
+    /// Name, root and binding of the base each SSTable with a row to adopt
+    /// needs.
     fn wanted_bases(&self) -> Vec<Option<WantedBase>> {
         self.sstables
             .iter()
@@ -795,10 +852,17 @@ impl ByReferenceCompactionPlan {
                         &sstable.sstable.path,
                     ),
                     root: sstable.uri.trim_end_matches('/').to_string(),
-                    managed: sstable.managed,
+                    requires_root: sstable.requires_root(),
+                    prefers_root: sstable.prefers_root(self.references_segments()),
                 })
             })
             .collect()
+    }
+
+    /// Whether the commit adopts index segments the tasks staged, which it
+    /// references through generation bases that bind their roots.
+    fn references_segments(&self) -> bool {
+        self.adopt_indexes && self.commit_work == ByReferenceCommitWork::Tasks
     }
 
     fn sstable_uris(&self) -> Vec<String> {
@@ -853,7 +917,12 @@ impl ByReferenceCompactionPlan {
 struct WantedBase {
     name: String,
     root: String,
-    managed: bool,
+    /// Whether the base must bind the SSTable's root as a dataset root, for
+    /// its Managed blobs.
+    requires_root: bool,
+    /// Whether a new base binds the root, so the generation's index segments
+    /// resolve under it. One already bound to `data/` is still used.
+    prefers_root: bool,
 }
 
 /// One join task: a contiguous range of the base's fragments, balanced by
@@ -930,8 +999,9 @@ struct OwnedResult {
     segments: Vec<StagedSegment>,
 }
 
-/// An SSTable index segment copied under the table's `_indices/`, whose files
-/// still store the SSTable's fragment id.
+/// An SSTable index segment to adopt, left where the SSTable wrote it for the
+/// commit to reference through the generation's base. Its files store the
+/// SSTable's fragment id.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct StagedSegment {
     stored_fragment_id: u32,
@@ -1175,6 +1245,7 @@ impl ByReferenceCompactionTask {
             };
             if visible_rows > 0 {
                 let step = Instant::now();
+                let sstable = &resolved.sstables[owned.index];
                 prepared.deletion_file = adopted_deletion_file(dataset, &masked).await?;
                 result.stats.sstable_deletions_ms += elapsed_ms(step);
                 if self.adopt_indexes {
@@ -1185,15 +1256,10 @@ impl ByReferenceCompactionTask {
                             owned.fragment_id
                         ))
                     })?;
-                    prepared.segments = copy_index_segments(
-                        dataset,
-                        &base_indices,
-                        &resolved.sstables[owned.index],
-                        stored,
-                    )
-                    .await?;
+                    prepared.segments =
+                        stage_index_segments(dataset, &base_indices, sstable, stored).await?;
                     result.stats.index_copy_ms += elapsed_ms(step);
-                    result.stats.index_segments_copied += prepared.segments.len();
+                    result.stats.index_segments_referenced += prepared.segments.len();
                 }
             }
             sstables.push(prepared);
@@ -1219,18 +1285,15 @@ impl ByReferenceCompactionTask {
     }
 }
 
-/// Copy each index segment of `sstable` that is compatible with a segment of
-/// the same name in `base_indices` -- same fields, type, details and version
-/// -- under the table's own `_indices/`, unchanged. The files keep the
-/// SSTable's fragment id; the commit maps it to the adopted fragment's id
-/// through the segment's local fragment aliases, so nothing is rewritten.
+/// Stage each index segment of `sstable` that is compatible with a segment of
+/// the same name in `base_indices` -- same fields, type, details and version.
 ///
-/// Written with no base_id, so no index segment references a generation's
-/// base: its data file stays the base's only reference. Vector segments are
-/// never compatible: an SSTable holds a one-partition IVF model, not the base
-/// index's trained centroids. Neither is a segment of a type that cannot read
-/// through aliases, nor one storing row ids on a table with stable row ids.
-async fn copy_index_segments(
+/// A segment is staged as it is, for the commit to reference where the
+/// SSTable wrote it, through the generation's base. Nothing is copied or
+/// rewritten: its files keep the SSTable's fragment id, which the commit maps
+/// to the adopted fragment's through the segment's local fragment aliases
+/// when the two differ.
+async fn stage_index_segments(
     dataset: &Dataset,
     base_indices: &[IndexMetadata],
     sstable: &Dataset,
@@ -1239,75 +1302,46 @@ async fn copy_index_segments(
     let stable_row_ids = dataset.manifest().uses_stable_row_ids();
     let mut staged = Vec::new();
     for segment in sstable.load_indices().await?.iter() {
-        let aliasable = segment.index_details.as_ref().is_some_and(|details| {
-            let details = IndexDetails(details.clone());
-            !details.is_vector()
-                && details
-                    .get_plugin()
-                    .is_ok_and(|plugin| plugin.supports_batch_row_id_remapping())
-        }) && (!stable_row_ids || segment.results_are_row_addrs());
-        if !aliasable
-            || !base_indices.iter().any(|base| {
-                base.name == segment.name
-                    && base.fields == segment.fields
-                    && base.index_version == segment.index_version
-                    && base.index_details == segment.index_details
-            })
+        if !is_adoptable(segment, stable_row_ids)
+            || !base_indices.iter().any(|base| is_compatible(base, segment))
         {
             continue;
         }
-        let source = sstable
-            .indice_files_dir(segment)?
-            .join(segment.uuid.to_string());
-        let files = match &segment.files {
-            Some(files) => files.iter().map(|file| file.path.clone()).collect(),
-            None => {
-                sstable
-                    .table_state
-                    .object_store
-                    .read_dir(source.clone())
-                    .await?
-            }
-        };
-        let uuid = Uuid::new_v4();
-        let target = dataset.indices_dir().join(uuid.to_string());
-        let source_store = sstable.table_state.object_store.clone();
-        let target_store = dataset.table_state.object_store.clone();
-        futures::stream::iter(files)
-            .map(|file| {
-                let (from, to) = (child_path(&source, &file), child_path(&target, &file));
-                let (source_store, target_store) = (source_store.clone(), target_store.clone());
-                async move {
-                    source_store
-                        .copy_via_stream(&from, target_store.as_ref(), &to)
-                        .await
-                }
-            })
-            .buffer_unordered(target_store.io_parallelism())
-            .try_collect::<Vec<_>>()
-            .await?;
-        let copied = IndexMetadata {
-            uuid,
+        let referenced = IndexMetadata {
             dataset_version: dataset.manifest().version,
             fragment_bitmap: None,
-            created_at: Some(Utc::now()),
             base_id: None,
             local_fragment_aliases: Default::default(),
             ..segment.clone()
         };
         staged.push(StagedSegment {
             stored_fragment_id,
-            metadata: pb::IndexMetadata::from(&copied).encode_to_vec(),
+            metadata: pb::IndexMetadata::from(&referenced).encode_to_vec(),
         });
     }
     Ok(staged)
 }
 
-/// `dir` joined with the relative path `file`, which may hold `/`.
-fn child_path(dir: &Path, file: &str) -> Path {
-    file.split('/')
-        .filter(|part| !part.is_empty())
-        .fold(dir.clone(), |path, part| path.join(part))
+/// Whether an SSTable index segment can join a table index: neither a vector
+/// segment -- an SSTable holds a one-partition IVF model, not the base
+/// index's trained centroids -- nor one of a type that cannot remap or read
+/// through aliases, nor one storing row ids on a table with stable row ids.
+fn is_adoptable(segment: &IndexMetadata, stable_row_ids: bool) -> bool {
+    segment.index_details.as_ref().is_some_and(|details| {
+        let details = IndexDetails(details.clone());
+        !details.is_vector()
+            && details
+                .get_plugin()
+                .is_ok_and(|plugin| plugin.supports_batch_row_id_remapping())
+    }) && (!stable_row_ids || segment.results_are_row_addrs())
+}
+
+/// Whether `segment` belongs to table index segment `base`.
+fn is_compatible(base: &IndexMetadata, segment: &IndexMetadata) -> bool {
+    base.name == segment.name
+        && base.fields == segment.fields
+        && base.index_version == segment.index_version
+        && base.index_details == segment.index_details
 }
 
 /// A plan, or the watermark that already covers every requested generation.
@@ -1609,6 +1643,7 @@ impl CompactSsTablesByReference {
                     base_id,
                     managed: sstable.dataset.manifest().has_managed_blobs(),
                     shard: 0,
+                    indexed: sstable.dataset.manifest().index_section.is_some(),
                 }
             })
             .collect();
@@ -1720,7 +1755,8 @@ impl CompactSsTablesByReference {
                 (!sstable.visible().is_empty()).then(|| WantedBase {
                     name: mem_wal_base_name(&self.dir_id, &self.shard_id, &sstable.sstable.path),
                     root: sstable.dataset.uri().trim_end_matches('/').to_string(),
-                    managed: sstable.dataset.manifest().has_managed_blobs(),
+                    requires_root: sstable.dataset.manifest().has_managed_blobs(),
+                    prefers_root: false,
                 })
             })
             .collect()
@@ -1841,7 +1877,7 @@ impl CompactSsTablesByReference {
 
     /// The plan of batches the tasks resolve, one per shard: base splits for
     /// the join, made once for every shard, and each SSTable assigned to one
-    /// task, which writes its deletion vector and copies its index segments.
+    /// task, which writes its deletion vector and stages its index segments.
     /// No key is read and nothing is committed.
     fn tasks_plan(
         &self,
@@ -1876,6 +1912,7 @@ impl CompactSsTablesByReference {
                     base_id: None,
                     managed: sstable.dataset.manifest().has_managed_blobs(),
                     shard,
+                    indexed: sstable.dataset.manifest().index_section.is_some(),
                 }
             }));
         }
@@ -2197,9 +2234,10 @@ fn check_consecutive(sstables: &[SsTable], watermark: Option<u64>) -> Result<()>
 /// elsewhere is an error rather than a place to adopt into.
 /// Register a base path for every `wanted` base, unless an earlier attempt or
 /// a concurrent compactor already did: an SSTable's `data/` directory, or its
-/// root as a dataset root when it stores Managed blobs, so their descriptors
-/// resolve under its own `_blobs/`. Returns the base id of each entry, `None`
-/// for an SSTable with no row to adopt.
+/// root as a dataset root -- when it stores Managed blobs, so their
+/// descriptors resolve under its own `_blobs/`, and when the table references
+/// its index segments. Returns the base id of each entry,
+/// `None` for an SSTable with no row to adopt.
 async fn ensure_bases(
     dataset: &mut Dataset,
     wanted: &[Option<WantedBase>],
@@ -2208,8 +2246,9 @@ async fn ensure_bases(
     let missing = |dataset: &Dataset| -> Result<Vec<BasePath>> {
         let mut missing = Vec::new();
         for base in wanted.iter().flatten() {
-            if find_base(dataset, &base.name, &base.root, base.managed)?.is_none() {
-                let bound = if base.managed {
+            if find_base(dataset, &base.name, &base.root, base.requires_root)?.is_none() {
+                let binds_root = base.requires_root || base.prefers_root;
+                let bound = if binds_root {
                     base.root.clone()
                 } else {
                     format!("{}/{DATA_DIR}", base.root)
@@ -2219,7 +2258,7 @@ async fn ensure_bases(
                 // rows. A rewrite that keeps Managed descriptors naming it
                 // lists it in `managed_base_ids`.
                 missing.push(
-                    BasePath::new(0, bound, Some(base.name.clone()), base.managed)
+                    BasePath::new(0, bound, Some(base.name.clone()), binds_root)
                         .removed_when_unreferenced(),
                 );
             }
@@ -2253,7 +2292,7 @@ async fn ensure_bases(
     wanted
         .iter()
         .map(|wanted| match wanted {
-            Some(base) => find_base(dataset, &base.name, &base.root, base.managed)?
+            Some(base) => find_base(dataset, &base.name, &base.root, base.requires_root)?
                 .map(Some)
                 .ok_or_else(|| {
                     Error::internal(format!("base path {:?} was not registered", base.name))
@@ -2263,7 +2302,12 @@ async fn ensure_bases(
         .collect()
 }
 
-fn find_base(dataset: &Dataset, name: &str, root: &str, managed: bool) -> Result<Option<u32>> {
+fn find_base(
+    dataset: &Dataset,
+    name: &str,
+    root: &str,
+    requires_root: bool,
+) -> Result<Option<u32>> {
     let Some(base) = dataset
         .manifest()
         .base_paths
@@ -2276,7 +2320,7 @@ fn find_base(dataset: &Dataset, name: &str, root: &str, managed: bool) -> Result
     let binds = |path: &str| bound == path || bound.ends_with(path.trim_start_matches('/'));
     let data_dir = format!("{root}/{DATA_DIR}");
     if (base.is_dataset_root && binds(root))
-        || (!managed && !base.is_dataset_root && binds(&data_dir))
+        || (!requires_root && !base.is_dataset_root && binds(&data_dir))
     {
         return Ok(Some(base.id));
     }
@@ -2452,7 +2496,7 @@ async fn commit_plan(
         latest.checkout_latest().await?;
         let wanted = prepared.wanted_bases(&plan);
         for base in wanted.iter().flatten() {
-            if find_base(&latest, &base.name, &base.root, base.managed)?.is_none() {
+            if find_base(&latest, &base.name, &base.root, base.requires_root)?.is_none() {
                 bases_registered_in_commit = true;
             }
         }
@@ -2561,6 +2605,9 @@ async fn commit_plan(
                     join_tasks: plan.tasks.len(),
                     scanned_base_rows,
                     adopted_index_segments: 0,
+                    referenced_index_segments: 0,
+                    aliased_index_segments: 0,
+                    written_index_segments: 0,
                     index_adoption: IndexAdoptionOutcomes::default(),
                     removed_bases,
                     attempts,
@@ -2612,9 +2659,12 @@ async fn commit_plan(
                         }
                     };
                     match adoption {
-                        Ok(Some((count, version))) => {
-                            stats.adopted_index_segments = count;
-                            stats.index_version = Some(version);
+                        Ok(Some(adopted)) => {
+                            stats.adopted_index_segments = adopted.count;
+                            stats.referenced_index_segments = adopted.referenced;
+                            stats.aliased_index_segments = adopted.aliased;
+                            stats.written_index_segments = adopted.written;
+                            stats.index_version = Some(adopted.version);
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -2981,7 +3031,8 @@ impl PreparedTaskWork {
                         &sstable.sstable.path,
                     ),
                     root: sstable.uri.trim_end_matches('/').to_string(),
-                    managed: sstable.managed,
+                    requires_root: sstable.requires_root(),
+                    prefers_root: sstable.prefers_root(plan.references_segments()),
                 })
             })
             .collect()
@@ -3888,9 +3939,8 @@ const ADOPTED_SEGMENT_TARGET_ROWS: u64 = 100_000_000;
 /// Adopt each SSTable index segment that is compatible with a base index
 /// segment of the same name -- same type, details, and version -- by remapping
 /// its row addresses to the adopted fragment. `adopted` indexes the SSTables
-/// the pass committed as of `dataset`. Returns the number of SSTable segments
-/// committed and the version that committed them; `outcomes` records what
-/// became of each index.
+/// the pass committed as of `dataset`. `outcomes` records what became of each
+/// index.
 ///
 /// Vector segments are never compatible: an SSTable holds a one-partition
 /// IVF model, not the base index's trained centroids.
@@ -3900,7 +3950,7 @@ async fn adopt_index_segments(
     adopted: &[usize],
     retry_timeout: Duration,
     outcomes: &mut IndexAdoptionOutcomes,
-) -> Result<Option<(usize, u64)>> {
+) -> Result<Option<AdoptedSegments>> {
     let started = Instant::now();
     let base_indices = dataset.load_indices().await?;
     let params = sstable_store_params(&dataset).await?;
@@ -3916,12 +3966,10 @@ async fn adopt_index_segments(
         let visible = sstable.visible();
         let sstable_dataset = open_sstable(&dataset, params.as_ref(), &sstable.uri).await?;
         for segment in sstable_dataset.load_indices().await?.iter() {
-            let Some(base_segment) = base_indices.iter().find(|base| {
-                base.name == segment.name
-                    && base.fields == segment.fields
-                    && base.index_version == segment.index_version
-                    && base.index_details == segment.index_details
-            }) else {
+            let Some(base_segment) = base_indices
+                .iter()
+                .find(|base| is_compatible(base, segment))
+            else {
                 continue;
             };
             let field_path = sstable_dataset.schema().field_path(segment.fields[0])?;
@@ -3942,9 +3990,7 @@ async fn adopt_index_segments(
                 })
                 .collect();
             // Written under the base table's own `_indices/` with no base_id,
-            // like the segment merged from these below, so no index segment
-            // ever references a generation's base: its data file is the base's
-            // only reference.
+            // like the segment merged from these below.
             let uuid = Uuid::new_v4();
             let store = LanceIndexStore::from_dataset_for_new(&dataset, &uuid)?;
             let created = index
@@ -4042,6 +4088,7 @@ async fn adopt_index_segments(
                 None => new_indices.extend(segments.iter().cloned()),
             }
         }
+        let committing = new_indices.clone();
         let transaction = Transaction::new(
             dataset.manifest().version,
             Operation::CreateIndex {
@@ -4058,8 +4105,11 @@ async fn adopt_index_segments(
         match committed {
             Ok(committed) => {
                 outcomes.adopted += pending.len();
-                let count = pending.values().map(|(count, _)| count).sum();
-                return Ok(Some((count, committed.manifest().version)));
+                return Ok(Some(AdoptedSegments::new(
+                    pending.values().map(|(count, _)| count).sum(),
+                    &committing,
+                    committed.manifest().version,
+                )));
             }
             Err(error) if is_conflict(&error) && outcomes.retries < MAX_INDEX_ADOPTION_RETRIES => {
                 if outcomes.retries == 0 {
@@ -4125,11 +4175,12 @@ fn keep_adoptable(
     true
 }
 
-/// Commit the index segments the tasks copied, unchanged: each covers its
-/// adopted fragment and reads the SSTable's fragment id as the adopted one
-/// through its local fragment aliases. Nothing is merged, so an index gains
-/// one segment per SSTable until index maintenance consolidates them. Returns
-/// the number of segments committed and the version that committed them.
+/// Commit the index segments the tasks staged, unchanged: each covers its
+/// adopted fragment and is read where the SSTable wrote it, through the
+/// generation's base, reading the SSTable's fragment id as the adopted one
+/// through its local fragment aliases when the two differ. Nothing is merged,
+/// so an index gains one segment per SSTable until index maintenance
+/// consolidates them.
 async fn adopt_staged_segments(
     mut dataset: Dataset,
     sstables: &[PlannedSsTable],
@@ -4137,15 +4188,23 @@ async fn adopt_staged_segments(
     adopted: &[usize],
     retry_timeout: Duration,
     outcomes: &mut IndexAdoptionOutcomes,
-) -> Result<Option<(usize, u64)>> {
+) -> Result<Option<AdoptedSegments>> {
     let started = Instant::now();
     let mut pending: BTreeMap<String, Vec<IndexMetadata>> = BTreeMap::new();
     for index in adopted {
         let sstable = &sstables[*index];
-        let Some(fragment_id) = sstable
-            .base_id
-            .and_then(|base_id| adopted_fragment_id(&dataset, &sstable.data_file, base_id))
-        else {
+        // A base an earlier attempt bound to `data/` cannot resolve the
+        // generation's `_indices/`: its indexes catch up through maintenance.
+        let Some(base_id) = sstable.base_id.filter(|base_id| {
+            dataset
+                .manifest()
+                .base_paths
+                .get(base_id)
+                .is_some_and(|base| base.is_dataset_root)
+        }) else {
+            continue;
+        };
+        let Some(fragment_id) = adopted_fragment_id(&dataset, &sstable.data_file, base_id) else {
             continue;
         };
         for staged in &owned[*index].segments {
@@ -4155,6 +4214,7 @@ async fn adopt_staged_segments(
             let mut segment = IndexMetadata::try_from(proto)?;
             segment.dataset_version = dataset.manifest().version;
             segment.fragment_bitmap = Some(RoaringBitmap::from_iter([fragment_id]));
+            segment.base_id = Some(base_id);
             if staged.stored_fragment_id != fragment_id {
                 segment.local_fragment_aliases =
                     BTreeMap::from([(staged.stored_fragment_id, fragment_id)]);
@@ -4190,8 +4250,12 @@ async fn adopt_staged_segments(
         match committed {
             Ok(committed) => {
                 outcomes.adopted += pending.len();
-                let count = pending.values().map(Vec::len).sum();
-                return Ok(Some((count, committed.manifest().version)));
+                let segments: Vec<_> = pending.into_values().flatten().collect();
+                return Ok(Some(AdoptedSegments::new(
+                    segments.len(),
+                    &segments,
+                    committed.manifest().version,
+                )));
             }
             Err(error) if is_conflict(&error) && outcomes.retries < MAX_INDEX_ADOPTION_RETRIES => {
                 outcomes.retries += 1;

@@ -6,21 +6,24 @@
 //! A MemWAL flushes each generation of a shard as a one-fragment dataset at
 //! `<mem_wal_dir>/<shard>/<random>_gen_<g>/`. Compaction by reference adopts
 //! its data file in place, through a base bound to the generation's `data/`
-//! directory, or to the generation itself as a dataset root when it stores
-//! Managed blobs.
+//! directory, or to the generation itself as a dataset root. Through a root
+//! binding the table may also reference the generation's index segments.
 //!
 //! Once the shard's compaction watermark and the catch-up watermark of every
 //! user index cover a generation, its `data/` subtree (data files and their
-//! blob sidecar directories) and its `_blobs/` subtree (Managed payloads) are
-//! owned by base-table cleanup: those files are removed when no retained
-//! manifest references them, under the same age rule as other unverified
-//! files. A generation of a MemWAL directory that is no
-//! longer the current one is always covered. Everything else in a generation
-//! directory, and the shard WAL and manifests, stays with the MemWAL garbage
-//! collector.
+//! blob sidecar directories), its `_blobs/` subtree (Managed payloads) and its
+//! `_indices/` subtree are owned by base-table cleanup: those files are
+//! removed when no retained manifest references them, under the same age rule
+//! as other unverified files. A generation of a MemWAL directory that is no
+//! longer the current one is always covered.
+//! Everything else in a generation directory, and the shard WAL and
+//! manifests, stays with the MemWAL garbage collector.
 
 use super::locations::{DataFileSink, is_local_scheme, remove_prefix};
-use super::{BaseDataReferences, CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask};
+use super::{
+    BaseDataReferences, CleanupFile, CleanupFileKind, CleanupInspection, CleanupTask,
+    ReferencedFiles,
+};
 use crate::dataset::mem_wal::compaction::is_mem_wal_base;
 use crate::index::loading::load_all_indices;
 use chrono::{DateTime, Utc};
@@ -46,6 +49,8 @@ use uuid::Uuid;
 const GENERATION_DATA_DIR: &str = "data";
 /// Directory of a MemWAL generation that holds its Managed payloads.
 const GENERATION_BLOBS_DIR: &str = "_blobs";
+/// Directory of a MemWAL generation that holds its index segments.
+const GENERATION_INDICES_DIR: &str = "_indices";
 
 /// How a registered base relates to the MemWAL directories of the table.
 #[derive(Debug, PartialEq, Eq)]
@@ -94,6 +99,15 @@ pub(super) fn classify_mem_wal_base(
 }
 
 impl BaseDataReferences {
+    /// The root of the MemWAL generation whose files base `base_id` binds,
+    /// relative to the table root.
+    pub(super) fn mem_wal_generation_root(&self, base_id: Option<u32>) -> Option<Path> {
+        let data_dir = self.mem_wal_dirs.get(&base_id?)?;
+        (data_dir.filename() == Some(GENERATION_DATA_DIR))
+            .then(|| data_dir.parent())
+            .flatten()
+    }
+
     /// Record `file` if its base is a MemWAL data directory of this table.
     /// Returns whether it was recorded.
     pub(super) fn record_mem_wal_data_file(
@@ -447,7 +461,8 @@ impl<'a> CleanupTask<'a> {
             .boxed()
     }
 
-    /// Unreferenced, old-enough data files under `generation_data_dirs`.
+    /// Unreferenced, old-enough data files under `generation_data_dirs`, and
+    /// index segments of the generations owning them.
     /// Their sidecars go through the payload join (`mem_wal_payloads`).
     pub(super) fn mem_wal_candidates<'s>(
         &'s self,
@@ -457,7 +472,13 @@ impl<'a> CleanupTask<'a> {
     ) -> BoxStream<'s, Result<CleanupFile>> {
         let store = &self.dataset.table_state.object_store;
         let unmodified_since = (!self.policy.delete_unverified).then_some(verification_threshold);
-        stream::iter(generation_data_dirs)
+        let dirs = generation_data_dirs
+            .iter()
+            .filter_map(|dir| dir.parent())
+            .map(|generation| generation.join(GENERATION_INDICES_DIR))
+            .chain(generation_data_dirs.iter().cloned())
+            .collect::<Vec<_>>();
+        stream::iter(dirs)
             .map(move |dir| {
                 store
                     .read_dir_all(&dir, unmodified_since)
@@ -508,6 +529,29 @@ impl<'a> CleanupTask<'a> {
         inspection: &CleanupInspection,
         verification_threshold: DateTime<Utc>,
     ) -> Option<CleanupFile> {
+        let relative = remove_prefix(&meta.location, &self.dataset.table_state.base);
+        let parts = relative.parts().collect::<Vec<_>>();
+        if let [_, _, _, subtree, rest @ ..] = parts.as_slice()
+            && subtree.as_ref() == GENERATION_INDICES_DIR
+        {
+            // An index segment is referenced by its directory's uuid.
+            let referenced = |files: &ReferencedFiles| {
+                rest.first()
+                    .is_some_and(|uuid| files.index_uuids.contains(uuid.as_ref()))
+            };
+            if referenced(&inspection.referenced_files)
+                || (!self.policy.delete_unverified && meta.last_modified >= verification_threshold)
+            {
+                return None;
+            }
+            let unverified = !referenced(&inspection.verified_files);
+            return Some(CleanupFile {
+                path: meta.location,
+                kind: CleanupFileKind::Index,
+                unverified,
+                size_bytes: meta.size,
+            });
+        }
         // Sidecars go through the payload join (`mem_wal_payloads`): a Managed
         // descriptor can still name one after its data file is gone.
         if meta.location.extension() == Some("blob") {

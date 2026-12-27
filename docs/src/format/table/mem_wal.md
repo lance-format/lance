@@ -323,7 +323,8 @@ Before adopting an SSTable, the table registers a base path for its `data/` dire
 - `is_dataset_root` is false.
 - `remove_when_unreferenced` is true.
 
-When the SSTable's manifest enables Managed blobs, the base binds the generation directory itself, so that a later rewrite can name the SSTable's payloads by Kind 5 references relative to it:
+When the SSTable's manifest enables Managed blobs, the base binds the generation directory itself, so that a later rewrite can name the SSTable's payloads by Kind 5 references relative to it.
+The base also binds the generation directory when the table references the generation's index segments where the SSTable wrote them, so that its `_indices/` resolves under it:
 
 - `path` is `{mem_wal_dir}/{shard_id}/{random8}_gen_{i}`.
 - `is_dataset_root` is true, so the data file resolves under its `data/`.
@@ -334,12 +335,13 @@ Registering such a base sets the writer feature flag `FLAG_MEM_WAL_GENERATION_RO
 Each generation gets the binding its own SSTable needs, so a table whose Managed blob setting changed between flushes can hold both.
 `is_dataset_root` tells them apart: a generation base with it set binds the generation directory, and one without binds its `data/` directory.
 A compactor that finds a registered base of the expected name adopts into it only if it binds the expected location in one of these two ways, and only with the root binding when the SSTable's manifest enables Managed blobs.
+A base bound to `data/` references none of the generation's index segments.
 
 A data file path names a single object in its base's data directory, so each adopted generation has its own base, and `base_paths` gains one entry per adopted generation.
 Its binding never changes while any version references it.
 The commit that drops the base's last reference removes it from `base_paths` (see [Base Removal and ID Allocation](layout.md#base-removal-and-id-allocation)).
-That can be a later compaction whose keys supersede every live row of the adopted fragment, a rewrite such as compaction of small fragments, or a delete.
-The adopted data file is the base's only reference: the deletion file lives under the base table's `_deletions/`, and adopted index segments are written under the base table's `_indices/` with no `base_id`.
+That can be a later compaction whose keys supersede every live row of the adopted fragment, a rewrite such as compaction of small fragments, or a delete, once no index segment references the base either: index maintenance that merges or rebuilds a referenced segment writes its replacement under the base table's `_indices/`.
+Besides the adopted data file, the base is referenced by the index segments the table adopts from the generation; the deletion file lives under the base table's `_deletions/`.
 
 Each adopted SSTable becomes one new base fragment:
 
@@ -374,7 +376,13 @@ The adopted files stay in the storage location of the MemWAL directory.
 For example, when the MemWAL root is in a single-zone storage class, the adopted base data stays there until a rewrite moves it (see [MemWAL Directory](#memwal-directory)).
 
 Index segments inside an adopted SSTable may be added to the base index of the same name when they have the same index type, details, and version.
-Their row addresses are rewritten from fragment 0 of the SSTable to the adopted fragment, and the rewritten segment is written under the base table's `_indices/` with no `base_id`.
+The table references such a segment where the SSTable wrote it, unchanged:
+
+- `base_id` is the generation's base, which binds the generation directory, so the segment's files stay in the SSTable's `_indices/{index_uuid}/`.
+- `fragment_bitmap` holds the adopted fragment's id.
+- `local_fragment_aliases` maps the SSTable's fragment id to the adopted fragment's (see [Local fragment aliases](../index/index.md#local-fragment-aliases)).
+
+A compactor may instead rewrite a segment's row addresses from fragment 0 of the SSTable to the adopted fragment and write it under the base table's `_indices/` with no `base_id`.
 The segments one compaction adopts for an index may be merged into a single segment, written the same way.
 No fragment may be covered by two segments of one index.
 Index maintenance may index the adopted fragments between the `Update` and the `CreateIndex`, and a same-name `CreateIndex` committed in between conflicts with the adoption.
@@ -646,10 +654,11 @@ The garbage collector may remove obsolete SSTables after:
 2. Every index a query may rely on has caught up to cover the SSTable's generation, or the SSTable is no longer needed for indexed reads. An index absent from `index_catchup` has *not* caught up, so this condition is not met for it.
 3. No retained base-table version needs the SSTable for time travel or consistency.
 
-When SSTables may be compacted by reference, the garbage collector of SSTables must not delete a generation's `data/` subtree, which holds the data file and its blob sidecars, or its `_blobs/` subtree, which holds its Managed payloads.
+When SSTables may be compacted by reference, the garbage collector of SSTables must not delete a generation's `data/` subtree, which holds the data file and its blob sidecars, its `_blobs/` subtree, which holds its Managed payloads, or its `_indices/` subtree.
 Compaction by reference may have made those files base-table files.
-Once the generation is covered by `compacted_sstables` and by `index_catchup` for every index, base-table cleanup owns both subtrees.
-It deletes the data file when no retained base-table version references it, and each sidecar or Managed payload when, in addition, no retained base-table version's Managed descriptor names it (see [Garbage Collection](blob.md#garbage-collection)).
+Once the generation is covered by `compacted_sstables` and by `index_catchup` for every index, base-table cleanup owns these three subtrees.
+It deletes the data file or an index segment when no retained base-table version references it, and each sidecar or Managed payload when, in addition, no retained base-table version's Managed descriptor names it (see [Garbage Collection](blob.md#garbage-collection)).
+Like other unreferenced files, they are deleted only once older than the cleanup's age threshold, so the files of a generation that was never adopted, such as one a takeover superseded, are removed the same way.
 This holds after the generation's base has been removed from the current manifest: cleanup still finds the generation through the retained or expiring versions that registered its base.
 The rest of the generation directory stays with the SSTable garbage collector.
 These rules hold wherever the MemWAL directory lives, under the table root or under the base that `base_id` names.

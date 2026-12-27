@@ -198,8 +198,9 @@ is the [MemWAL root](mem_wal.md#memwal-directory). Its Packed and Dedicated
 payloads live in sidecars beside the data file, under the generation's `data/`,
 also when the table enables Managed blobs. [Compaction by reference](mem_wal.md) adopts the
 generation's data file in place. When the generation's manifest enables Managed
-blobs, the committer registers the generation directory as a base with
-`is_dataset_root = true`, named with the `__mem_wal` prefix, and sets the
+blobs, or the table references the generation's index segments where the
+SSTable wrote them, the committer registers the generation directory as a base
+with `is_dataset_root = true`, named with the `__mem_wal` prefix, and sets the
 adopted `DataFile.base_id` to it. The sidecar descriptors still resolve beside
 the data file, and Kind 4 descriptors would resolve under the generation's
 `_blobs/`. A later rewrite in a table with Managed blobs turns sidecar

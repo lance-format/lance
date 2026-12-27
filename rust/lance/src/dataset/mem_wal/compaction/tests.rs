@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1661,12 +1661,13 @@ async fn test_superseding_a_generation_removes_its_base() {
     )
     .await
     .unwrap();
-    // The writer builds the generation's segment when it flushes.
+    // The writer builds the generation's segment when it flushes; with its
+    // sizes recorded, the tasks stage it for the commit to reference.
     base.update_mem_wal_maintained_indexes(Some(vec!["name_idx".to_string()]))
         .await
         .unwrap();
     let gen1 = fixture
-        .sstable(1, &[(2, Some("gen1_2")), (3, Some("gen1_3"))])
+        .recorded_sstable(1, &[(2, Some("gen1_2")), (3, Some("gen1_3"))])
         .await;
     let CompactByReferenceOutcome::Committed(stats) =
         fixture.compact(vec![gen1.clone()]).await.unwrap()
@@ -1677,15 +1678,22 @@ async fn test_superseding_a_generation_removes_its_base() {
     let base = fixture.base().await;
     let gen1_base = generation_base(&fixture, &base, &gen1).unwrap();
     assert!(base.manifest().base_paths[&gen1_base].remove_when_unreferenced);
-    // Adopted and merged segments live under the table's own `_indices/`, so
-    // the data file is the generation base's only reference.
-    for segment in base.load_indices_by_name("name_idx").await.unwrap() {
-        assert_eq!(segment.base_id, None);
-    }
+    // The adopted segment stays where the SSTable wrote it, under the
+    // generation base.
+    let referencing: Vec<Option<u32>> = base
+        .load_indices_by_name("name_idx")
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|segment| segment.base_id)
+        .map(Some)
+        .collect();
+    assert_eq!(referencing, vec![Some(gen1_base)]);
     let adopted_version = base.manifest().version;
 
     // Generation 2 replaces key 2 and deletes key 3, superseding every row
-    // generation 1 contributed, so its fragment and base go.
+    // generation 1 contributed, so its fragment goes, with the segment that
+    // covers only that fragment, and then its base.
     let gen2 = fixture.sstable(2, &[(2, Some("gen2_2")), (3, None)]).await;
     let CompactByReferenceOutcome::Committed(stats) =
         fixture.compact(vec![gen2.clone()]).await.unwrap()
@@ -1714,6 +1722,95 @@ async fn test_superseding_a_generation_removes_its_base() {
     let base = fixture.base().await;
     let gen3_base = generation_base(&fixture, &base, &gen3).unwrap();
     assert!(gen3_base > gen1_base.max(gen2_base), "{gen3_base}");
+}
+
+/// The table references an adopted segment where the SSTable wrote it, and
+/// cleanup keeps its files while a retained version names them. Once index
+/// maintenance merges the segment, cleanup reclaims them, and keeps the
+/// generation's data, which the adopted fragment still names.
+#[tokio::test]
+async fn test_cleanup_reclaims_replaced_generation_files() {
+    let fixture = Fixture::new(&[1]).await;
+    fixture.index_names().await;
+    // The flush hides the first row of key 2 with the SSTable's own deletion
+    // vector.
+    let gen1 = flush_recorded(
+        &*fixture.base().await,
+        fixture.shard_id,
+        1,
+        vec![
+            Op::Put(base_batch(&[2, 3, 4], "gen1")),
+            Op::Put(base_batch(&[2], "gen1b")),
+        ],
+    )
+    .await;
+    let tasks = ByReferenceCommitWork::Tasks;
+    let stats = compact_with(&fixture, fixture.shard_id, vec![gen1.clone()], tasks).await;
+    assert_eq!(stats.referenced_index_segments, 1);
+    let base = fixture.base().await;
+    let gen1_base = generation_base(&fixture, &base, &gen1).unwrap();
+    let adopted = |base: &Dataset| {
+        base.manifest()
+            .fragments
+            .iter()
+            .find(|fragment| fragment.files[0].base_id == Some(gen1_base))
+            .unwrap()
+            .clone()
+    };
+    let deletion = adopted(&base).deletion_file.unwrap();
+    assert_eq!(deletion.base_id, None);
+    let expected = named(&[(1, "base_1"), (2, "gen1b_2"), (3, "gen1_3"), (4, "gen1_4")]);
+    assert_eq!(fixture.rows().await, expected);
+    assert!(filtered_ids(&base, "name = 'gen1_2'").await.is_empty());
+    assert_eq!(filtered_ids(&base, "name = 'gen1b_2'").await, vec![2]);
+    let gen1_dir = std::path::PathBuf::from(fixture.sstable_uri(&gen1.path));
+    let index_files = files_under(&gen1_dir.join("_indices"));
+    let data_files = files_under(&gen1_dir.join("data"));
+    assert!(!index_files.is_empty());
+    assert_eq!(files_under(&gen1_dir.join("_deletions")).len(), 1);
+
+    // Generation 2 supersedes one more row of generation 1.
+    let gen2 = fixture.recorded_sstable(2, &[(3, Some("gen2_3"))]).await;
+    let stats = compact_with(&fixture, fixture.shard_id, vec![gen2], tasks).await;
+    assert_eq!(stats.removed_bases, 0);
+    let base = fixture.base().await;
+    assert_eq!(adopted(&base).deletion_file.unwrap().base_id, None);
+    let expected = named(&[(1, "base_1"), (2, "gen1b_2"), (3, "gen2_3"), (4, "gen1_4")]);
+    assert_eq!(fixture.rows().await, expected);
+    assert!(filtered_ids(&base, "name = 'gen1_3'").await.is_empty());
+    let before_merge = base.version().version;
+
+    fixture.clean().await;
+    assert_eq!(files_under(&gen1_dir.join("_indices")), index_files);
+    // The SSTable's own deletion vector stays with the MemWAL.
+    assert_eq!(files_under(&gen1_dir.join("_deletions")).len(), 1);
+    assert_eq!(files_under(&gen1_dir.join("data")), data_files);
+
+    let mut base = (*fixture.base().await).clone();
+    base.optimize_indices(&OptimizeOptions::merge(8))
+        .await
+        .unwrap();
+    let base = fixture.base().await;
+    assert!(
+        base.load_indices_by_name("name_idx")
+            .await
+            .unwrap()
+            .iter()
+            .all(|segment| segment.base_id.is_none())
+    );
+    assert_eq!(generation_base(&fixture, &base, &gen1), Some(gen1_base));
+    // A retained version from before the merge still reads through the
+    // generation's segment.
+    let retained = base.checkout_version(before_merge).await.unwrap();
+    assert_eq!(filtered_ids(&retained, "name = 'gen1_4'").await, vec![4]);
+
+    fixture.clean().await;
+    assert!(files_under(&gen1_dir.join("_indices")).is_empty());
+    assert_eq!(files_under(&gen1_dir.join("data")), data_files);
+    assert_eq!(fixture.rows().await, expected);
+    let base = fixture.base().await;
+    assert_eq!(filtered_ids(&base, "name = 'gen1_4'").await, vec![4]);
+    assert_eq!(filtered_ids(&base, "name = 'gen2_3'").await, vec![3]);
 }
 
 #[tokio::test]
@@ -3028,6 +3125,46 @@ async fn equivalence_case(batch: Batch) -> (Fixture, Vec<Vec<(i32, Option<&'stat
     (fixture, generations)
 }
 
+/// `before` with each generation's puts and deletes applied in order.
+fn expected_rows(
+    before: &[(i32, Option<String>)],
+    generations: &[Vec<(i32, Option<&str>)>],
+) -> Vec<(i32, Option<String>)> {
+    let mut rows: BTreeMap<i32, Option<String>> = before.iter().cloned().collect();
+    for (id, name) in generations.iter().flatten() {
+        match name {
+            Some(name) => rows.insert(*id, Some(name.to_string())),
+            None => rows.remove(id),
+        };
+    }
+    rows.into_iter().collect()
+}
+
+/// Every adopted segment that names a base is the SSTable's own: its files
+/// lie under the generation it names, none under the table's `_indices/`.
+async fn assert_referenced_where_written(base: &Dataset) -> usize {
+    let mut referenced = 0;
+    for segment in base.load_indices().await.unwrap().iter() {
+        let Some(base_id) = segment.base_id else {
+            continue;
+        };
+        let generation = &base.manifest().base_paths[&base_id];
+        assert!(is_mem_wal_base(generation), "{generation:?}");
+        assert!(generation.is_dataset_root, "{generation:?}");
+        let uuid = segment.uuid.to_string();
+        let own = std::path::Path::new(&generation.path)
+            .join("_indices")
+            .join(&uuid);
+        assert!(own.is_dir(), "{own:?}");
+        let copied = std::path::Path::new(base.uri())
+            .join("_indices")
+            .join(&uuid);
+        assert!(!copied.exists(), "{copied:?}");
+        referenced += 1;
+    }
+    referenced
+}
+
 /// The tasks' pass adopts, deletes and indexes exactly what the committer's
 /// pass does.
 #[rstest::rstest]
@@ -3058,6 +3195,14 @@ async fn test_tasks_match_the_committer(#[case] batch: Batch) {
         assert_eq!(stats.attempts, 1);
         let base = fixture.base().await;
         let rows = fixture.rows().await;
+        assert_eq!(rows, expected_rows(&before, &generations), "{batch:?}");
+        let adopted = base
+            .manifest()
+            .fragments
+            .iter()
+            .filter(|fragment| fragment.files[0].base_id.is_some())
+            .count();
+        assert_eq!(adopted, stats.adopted_fragments);
         let mut names: Vec<String> = before
             .iter()
             .chain(&rows)
@@ -3083,13 +3228,19 @@ async fn test_tasks_match_the_committer(#[case] batch: Batch) {
             );
         }
         if commit_work == ByReferenceCommitWork::Tasks && stats.adopted_index_segments > 0 {
-            // Adopted unchanged, reading the SSTable's fragment id as the
-            // adopted fragment's.
-            let segments = base.load_indices().await.unwrap();
-            assert!(
-                segments
-                    .iter()
-                    .any(|segment| !segment.local_fragment_aliases.is_empty()),
+            // Referenced unchanged where the SSTable wrote them, reading the
+            // SSTable's fragment id as the adopted fragment's through aliases.
+            assert_eq!(
+                assert_referenced_where_written(&base).await,
+                stats.adopted_index_segments
+            );
+            assert_eq!(
+                stats.referenced_index_segments,
+                stats.adopted_index_segments
+            );
+            assert_eq!(stats.written_index_segments, 0);
+            assert_eq!(
+                stats.aliased_index_segments, stats.adopted_index_segments,
                 "{batch:?}"
             );
         }
@@ -3391,7 +3542,8 @@ fn files_under(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
 }
 
 /// A pass another compactor overtook is skipped, and cleanup removes the
-/// deletion vectors and index files its tasks wrote.
+/// deletion vectors its tasks wrote. The tasks stage the SSTable's segments
+/// without writing any index file.
 #[tokio::test]
 async fn test_cleanup_removes_the_files_of_an_overtaken_pass() {
     let fixture = Fixture::new(&[1, 2, 3]).await;
@@ -3408,8 +3560,9 @@ async fn test_cleanup_removes_the_files_of_an_overtaken_pass() {
     assert_eq!(work.updated_fragments.len(), 1);
     assert_eq!(work.sstables[0].segments.len(), 1);
     let written: Vec<String> = files_under(&root).difference(&before).cloned().collect();
+    assert!(!written.is_empty());
     assert!(
-        written.iter().any(|path| path.contains("_indices")),
+        written.iter().all(|path| path.contains("/_deletions/")),
         "{written:?}"
     );
 
@@ -3487,16 +3640,17 @@ async fn test_task_work_that_disagrees_is_refused() {
     );
 }
 
-/// The tasks adopt each SSTable's segment unchanged, reading the SSTable's
-/// fragment id as the adopted fragment's; lookups skip the rows the adopted
+/// The tasks adopt each SSTable's segment unchanged where the SSTable wrote
+/// it, reading the SSTable's fragment id as the adopted fragment's; lookups
+/// skip the rows the adopted
 /// fragments' deletion vectors hide, and index maintenance consolidates the
-/// segments, through `optimize_indices` or by merging the segments directly
-/// (an off-path consolidator).
+/// segments under the table's `_indices/`, through `optimize_indices` or by
+/// merging the segments directly (an off-path consolidator).
 #[rstest::rstest]
 #[case::optimize(false)]
 #[case::merge_segments(true)]
 #[tokio::test]
-async fn test_aliased_segments_answer_lookups_and_consolidate(#[case] merge_segments: bool) {
+async fn test_referenced_segments_answer_lookups_and_consolidate(#[case] merge_segments: bool) {
     let fixture = Fixture::new(&[1, 2]).await;
     fixture.index_names().await;
     let gen1 = fixture
@@ -3518,12 +3672,8 @@ async fn test_aliased_segments_answer_lookups_and_consolidate(#[case] merge_segm
     let base = fixture.base().await;
     let segments = base.load_indices_by_name("name_idx").await.unwrap();
     assert_eq!(segments.len(), 3);
-    let aliased: Vec<_> = segments
-        .iter()
-        .filter(|segment| !segment.local_fragment_aliases.is_empty())
-        .collect();
-    assert_eq!(aliased.len(), 2);
-    for segment in aliased {
+    assert_eq!(assert_referenced_where_written(&base).await, 2);
+    for segment in segments.iter().filter(|segment| segment.base_id.is_some()) {
         let bitmap = segment.fragment_bitmap.clone().unwrap();
         let committed: Vec<u32> = segment.local_fragment_aliases.values().copied().collect();
         assert_eq!(committed, bitmap.iter().collect::<Vec<_>>());
@@ -3564,6 +3714,7 @@ async fn test_aliased_segments_answer_lookups_and_consolidate(#[case] merge_segm
     let segments = base.load_indices_by_name("name_idx").await.unwrap();
     assert_eq!(segments.len(), 1, "{segments:?}");
     assert!(segments[0].local_fragment_aliases.is_empty());
+    assert_eq!(segments[0].base_id, None);
     assert_indexed_once(&base, &expected).await;
 }
 
@@ -3809,6 +3960,10 @@ async fn test_a_round_matches_sequential_passes() {
             assert_eq!(stats.scanned_base_rows, 100);
             assert_eq!(stats.adopted_index_segments, 8);
             assert_eq!(stats.index_adoption.adopted, 1);
+            // Every segment stays where its SSTable wrote it, read through
+            // aliases.
+            assert_eq!(stats.referenced_index_segments, 8);
+            assert_eq!(stats.aliased_index_segments, 8);
             // Bases, the update, and the adoption.
             assert_eq!(stats.index_version, Some(before + 3));
         } else {
@@ -3851,6 +4006,7 @@ async fn test_a_round_matches_sequential_passes() {
             let segments = merged.load_indices_by_name("name_idx").await.unwrap();
             assert_eq!(segments.len(), 1);
             assert!(segments[0].local_fragment_aliases.is_empty());
+            assert_eq!(segments[0].base_id, None);
             assert_lookups(&merged, &rows, &ids, &names).await;
         }
         outcomes.push((

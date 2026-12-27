@@ -417,7 +417,11 @@ impl<'a> CleanupTask<'a> {
             }
         }
         for entry in indexes {
-            if parent_base_ids.contains(&entry.summary.base_id) {
+            if parent_base_ids.contains(&entry.summary.base_id)
+                || base_data
+                    .mem_wal_generation_root(entry.summary.base_id)
+                    .is_some()
+            {
                 let uuid_str = entry.summary.uuid.to_string();
                 inspection.referenced_files.index_uuids.insert(uuid_str);
                 is_referenced = true;
