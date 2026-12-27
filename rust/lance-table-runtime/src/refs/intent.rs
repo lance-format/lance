@@ -3,7 +3,10 @@
 
 use lance_table::transaction::{Operation as TransactionOperation, Transaction};
 
-use super::{BranchReservation, Branches, Error, Path, REFS_DIR, Refs, Result, Storage, Uuid};
+use super::{
+    BranchIdentifier, BranchReservation, Branches, Error, Path, REFS_DIR, Refs, Result, Storage,
+    Uuid,
+};
 use crate::Table;
 use crate::commit::{CommitBuilder, CommitLifecycleHook, ManifestPublication};
 
@@ -25,17 +28,21 @@ pub(super) struct BranchIntent<'a> {
 }
 
 impl<'a> BranchIntent<'a> {
+    fn new(refs: &'a Refs) -> Result<Self> {
+        Ok(Self {
+            store: &refs.storage,
+            directory: refs.root()?.path.join(REFS_DIR).join("intents"),
+            paths: Vec::new(),
+            uncertain: false,
+        })
+    }
+
     pub(super) async fn acquire(
         refs: &'a Refs,
         branch: &str,
         operation: Operation,
     ) -> Result<Self> {
-        let mut intent = Self {
-            store: &refs.storage,
-            directory: refs.root()?.path.join(REFS_DIR).join("intents"),
-            paths: Vec::new(),
-            uncertain: false,
-        };
+        let mut intent = Self::new(refs)?;
         if let Err(error) = intent.register(branch, operation).await {
             return intent.finish(Err(error)).await;
         }
@@ -107,6 +114,50 @@ impl<'a> BranchIntent<'a> {
             }
         }
         result
+    }
+}
+
+/// Holds publish intents that stop named branches from being replaced during cleanup.
+#[doc(hidden)]
+pub struct BranchGuard<'a> {
+    refs: &'a Refs,
+    intent: BranchIntent<'a>,
+}
+
+impl<'a> BranchGuard<'a> {
+    #[doc(hidden)]
+    pub fn new(refs: &'a Refs) -> Result<Self> {
+        Ok(Self {
+            refs,
+            intent: BranchIntent::new(refs)?,
+        })
+    }
+
+    /// Register protection, then confirm that the branch still has the expected generation.
+    #[doc(hidden)]
+    pub async fn protect(
+        &mut self,
+        branch: Option<&str>,
+        expected: &BranchIdentifier,
+    ) -> Result<()> {
+        let Some(branch) = branch else {
+            return Ok(());
+        };
+        self.intent.register(branch, Operation::Publish).await?;
+        let current = self.refs.branches().get(branch).await?;
+        if &current.identifier != expected {
+            return Err(Error::RefNotFound {
+                message: format!("branch {branch} no longer matches the cleaned-up generation"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Release protection only after a definite result with no failed deletes.
+    #[doc(hidden)]
+    pub async fn finish<T>(mut self, result: Result<T>, uncertain: bool) -> Result<T> {
+        self.intent.uncertain = uncertain;
+        self.intent.finish(result).await
     }
 }
 

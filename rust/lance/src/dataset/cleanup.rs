@@ -93,10 +93,11 @@ use lance_table::{
     format::{IndexMetadata, Manifest, is_detached_version},
     io::commit::{ManifestLocation, ManifestNamingScheme},
 };
+use lance_table_runtime::refs::BranchGuard;
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::sync::{OnceCell, Semaphore};
@@ -388,6 +389,7 @@ struct DeleteExecution {
     concurrency: usize,
     permits: tokio::sync::Semaphore,
     limiter: Option<tokio::sync::Mutex<tokio::time::Interval>>,
+    submitted: AtomicBool,
 }
 
 // Each child sees exactly the prefix planned before its own preview. Sharing
@@ -838,11 +840,30 @@ impl<'a> CleanupOperation<'a> {
     pub async fn execute_with_report(&self) -> Result<CleanupReport> {
         info!(target: TRACE_DATASET_EVENTS, event=DATASET_CLEANING_EVENT, uri=&self.dataset.table_state.uri);
         let cleanup = CleanupTask::new(self, CleanupAction::Execute)?;
-        let result = cleanup.run().await?;
-        Ok(CleanupReport {
-            warnings: result.warnings(),
-            stats: result.stats,
-        })
+        let execution = cleanup
+            .delete_execution
+            .clone()
+            .expect("execute requires a deletion context");
+        let mut guard = BranchGuard::new(&self.dataset.refs)?;
+        let result = async {
+            guard
+                .protect(
+                    self.dataset.manifest.branch.as_deref(),
+                    &self.dataset.table_state.branch_identifier,
+                )
+                .await?;
+            let result = cleanup.run_guarded(&mut guard).await?;
+            Ok(CleanupReport {
+                warnings: result.warnings(),
+                stats: result.stats,
+            })
+        }
+        .await;
+        let uncertain = match &result {
+            Ok(report) => report.stats.failed_deletes > 0,
+            Err(_) => execution.has_submitted(),
+        };
+        guard.finish(result, uncertain).await
     }
 }
 
@@ -913,6 +934,7 @@ impl<'a> CleanupTask<'a> {
                         .delete_rate_limit
                         .or(operation.policy.delete_rate_limit),
                 ),
+                submitted: AtomicBool::new(false),
             }));
         }
         let managed_scan_permits = managed_scan_permits.unwrap_or_else(|| {
@@ -960,10 +982,21 @@ impl<'a> CleanupTask<'a> {
         // Read all tag authorities before a cascade can delete a descendant's files.
         let tags = RetentionTags::resolve(self.dataset).await?;
         let tags = Arc::new(tags);
-        self.run_with_tags(tags).boxed().await
+        self.run_with_tags(tags, None).boxed().await
     }
 
-    async fn run_with_tags(mut self, tags: Arc<RetentionTags>) -> Result<CleanupRunResult> {
+    async fn run_guarded(self, guard: &mut BranchGuard<'_>) -> Result<CleanupRunResult> {
+        // Read all tag authorities before a cascade can delete a descendant's files.
+        let tags = RetentionTags::resolve(self.dataset).await?;
+        let tags = Arc::new(tags);
+        self.run_with_tags(tags, Some(guard)).boxed().await
+    }
+
+    async fn run_with_tags(
+        mut self,
+        tags: Arc<RetentionTags>,
+        mut guard: Option<&mut BranchGuard<'_>>,
+    ) -> Result<CleanupRunResult> {
         #[cfg(feature = "metrics")]
         telemetry::describe_metrics();
         let _total = telemetry::PhaseTimer::start("total");
@@ -1048,6 +1081,16 @@ impl<'a> CleanupTask<'a> {
                             verification_threshold,
                         )
                         .await?;
+                    for child in &children {
+                        if let Some(guard) = guard.as_deref_mut() {
+                            guard
+                                .protect(
+                                    child.dataset.manifest.branch.as_deref(),
+                                    &child.dataset.table_state.branch_identifier,
+                                )
+                                .await?;
+                        }
+                    }
                     let barrier = Arc::new(tokio::sync::Barrier::new(children.len() + 1));
                     self.phase_barrier = Some(barrier.clone());
                     // A failed participant cancels all waiters, including the parent.

@@ -752,8 +752,12 @@ pub(super) fn count_deletes(fixture: &MockDatasetFixture) -> Arc<AtomicUsize> {
     let observed = deletes.clone();
     fixture.mock_store.policy.lock().unwrap().set_before_policy(
         "count_deletes",
-        Arc::new(move |op, _| {
-            if op.contains("delete") {
+        Arc::new(move |op, path| {
+            let components = path.as_ref().split('/').collect::<Vec<_>>();
+            let is_intent = components
+                .windows(2)
+                .any(|parts| parts == ["_refs", "intents"]);
+            if op.contains("delete") && !is_intent {
                 observed.fetch_add(1, Ordering::Relaxed);
             }
             Ok(())

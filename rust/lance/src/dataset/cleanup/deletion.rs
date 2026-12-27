@@ -25,7 +25,7 @@ use lance_table::system_index::mem_wal::is_mem_wal_dir_name;
 use std::collections::{HashMap, HashSet};
 use std::future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::time::{MissedTickBehavior, interval};
@@ -132,6 +132,14 @@ impl DeleteExecution {
             fence.check().await?;
         }
         Ok(())
+    }
+
+    fn mark_submitted(&self) {
+        self.submitted.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn has_submitted(&self) -> bool {
+        self.submitted.load(Ordering::Relaxed)
     }
 }
 
@@ -910,6 +918,7 @@ impl<'a> CleanupTask<'a> {
                     let mut dirs = std::mem::take(&mut *data_dirs_to_remove.lock().unwrap());
                     dirs.retain(|dir| !retained_data_dirs.contains(dir));
                     execution.check().await?;
+                    execution.mark_submitted();
                     if let Err(error) = store.prune_empty_children(data_dir.clone(), dirs).await {
                         warn!(target: "lance::dataset::cleanup", %error, "Failed to prune empty sidecar directories");
                     }
@@ -945,6 +954,7 @@ impl<'a> CleanupTask<'a> {
             for (version, identity) in &inspection.retired_records {
                 if !undeleted.contains(version) {
                     execution.check().await?;
+                    execution.mark_submitted();
                     self.dataset
                         .table_state
                         .commit_handler
@@ -991,12 +1001,14 @@ impl<'a> CleanupTask<'a> {
                     let mut dirs = verified_dirs;
                     dirs.retain(|dir| !retained_dirs.contains(dir));
                     execution.check().await?;
+                    execution.mark_submitted();
                     if let Err(error) = store.prune_empty_children(root, dirs).await {
                         warn!(target: "lance::dataset::cleanup", %error, "Failed to prune empty sidecar directories");
                     }
                     continue;
                 }
                 execution.check().await?;
+                execution.mark_submitted();
                 if let Err(error) = self
                     .dataset
                     .table_state
@@ -1177,6 +1189,7 @@ impl<'a> CleanupTask<'a> {
         }
         execution.check().await?;
         telemetry::record_delete_request(1);
+        execution.mark_submitted();
         let outcome = match store.delete(&file.path).await {
             Ok(()) => Ok(()),
             // Cleanup lists first and deletes after, so a concurrent writer or a
@@ -1260,6 +1273,7 @@ impl<'a> CleanupTask<'a> {
             })
             .boxed();
 
+        execution.mark_submitted();
         let mut results = store.delete_stream(locations);
         let mut errors_without_path = 0u64;
         let mut isolated_failures = 0u64;

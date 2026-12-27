@@ -31,6 +31,8 @@ use uuid::Uuid;
 mod intent;
 mod tag_listing;
 mod target;
+#[doc(hidden)]
+pub use intent::BranchGuard;
 use intent::{BranchIntent, Operation};
 
 pub const MAIN_BRANCH: &str = "main";

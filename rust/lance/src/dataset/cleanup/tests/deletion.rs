@@ -688,6 +688,39 @@ async fn late_cascade_failure_cancels_barrier_waiters() {
 }
 
 #[tokio::test]
+async fn dropping_cleanup_retains_branch_protection() -> Result<()> {
+    let observations = Arc::new(BulkDeleteObservations::new());
+    let mut main = deletion_fixture(observations.clone(), None).await?;
+    let branch = main.create_branch("fork", 1, None).await?;
+    for index in 0..BULK_DELETE_MIN_FILES {
+        let path = branch
+            .data_dir()
+            .join("orphan")
+            .join(format!("{index}.blob"));
+        branch.table_state.storage.put(&path, b"x").await?;
+    }
+    let (gate, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    *observations.gate.lock().unwrap() = Some(gate);
+    let operation = branch.cleanup(expire_below(1, true));
+    let mut cleanup = Box::pin(operation.execute());
+    let (paths, release) = tokio::select! {
+        result = &mut cleanup => panic!("cleanup finished before the delete gate: {result:?}"),
+        request = requests.recv() => request.unwrap(),
+    };
+    assert_eq!(paths.len(), BULK_DELETE_MIN_FILES);
+    drop(release);
+    drop(cleanup);
+    *observations.gate.lock().unwrap() = None;
+
+    let delete_result = main.delete_branch("fork").await;
+    assert!(
+        matches!(delete_result, Err(Error::RefConflict { .. })),
+        "branch deletion after cancelled cleanup returned {delete_result:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn deletion_waits_for_completion_before_advancing() -> Result<()> {
     use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
     let records = Arc::new(IdentifiedStore::default());
