@@ -1221,13 +1221,12 @@ impl Scanner {
         self.nprobes(n)
     }
 
-    /// Configures the minimum number of partitions to search in the vector index.
+    /// Sets the lower bound on the initial IVF search per index segment (default 1).
     ///
-    /// If we have found k matching results after searching this many partitions then
-    /// the search will stop.  Increasing this number can increase recall but will increase
-    /// latency on all queries.
-    ///
-    /// The default value is 1.
+    /// Adaptive probing can start with more partitions to improve recall, even
+    /// without a filter and even if the first partition contains `k` candidates.
+    /// Use [`Self::maximum_nprobes`] to cap both the initial search and any
+    /// later expansion, or [`Self::nprobes`] alone for a fixed budget.
     pub fn minimum_nprobes(&mut self, n: usize) -> &mut Self {
         if let Some(q) = self.nearest.as_mut() {
             self.probe_params.minimum_nprobes = Some(n);
