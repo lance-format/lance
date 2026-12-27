@@ -2312,7 +2312,7 @@ async fn test_merge_insert_subcols_in_place_all_rows_rejected() {
         .collect::<Vec<_>>();
 
     // `value` is a monotonic step starting at 0, so nothing exceeds
-    // this bound and every matched row becomes `Action::Nothing`.
+    // this bound and every matched row becomes `Action::Keep`.
     let job = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
         .unwrap()
         .when_matched(WhenMatched::update_if(&ds, "target.value > 999999").unwrap())

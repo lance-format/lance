@@ -949,12 +949,13 @@ async fn test_fast_path_conditional_update() {
     assert_plan_node_equals(
         plan,
         "MergeInsert: on=[key], when_matched=UpdateIf(source.value > 20), when_not_matched=DoNothing, when_not_matched_by_source=Keep
-  ProjectionExec: expr=[value@0 as value, key@1 as key, __merge_source_sentinel@2 as __merge_source_sentinel, _rowid@3 as _rowid, _rowaddr@4 as _rowaddr, CASE WHEN _rowaddr@4 IS NOT NULL AND value@0 > 20 THEN 1 ELSE 0 END as __action]
-    HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@1, key@0)], projection=[value@0, key@1, __merge_source_sentinel@2, _rowid@4, _rowaddr@5]
-      ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
-        StreamingTableExec: partition_sizes=1, projection=[value, key]
-      CooperativeExec
-        LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
+  ProjectionExec: expr=[value@1 as value, key@2 as key, __merge_source_sentinel@3 as __merge_source_sentinel, _rowid@4 as _rowid, _rowaddr@5 as _rowaddr, CASE WHEN __common_expr_1@0 AND value@1 > 20 THEN 1 WHEN __common_expr_1@0 THEN 5 ELSE 0 END as __action]
+    ProjectionExec: expr=[_rowaddr@0 IS NOT NULL as __common_expr_1, value@1 as value, key@2 as key, __merge_source_sentinel@3 as __merge_source_sentinel, _rowid@4 as _rowid, _rowaddr@0 as _rowaddr]
+      HashJoinExec: mode=CollectLeft, join_type=Inner, on=[(key@1, key@0)], projection=[_rowaddr@5, value@0, key@1, __merge_source_sentinel@2, _rowid@4]
+        ProjectionExec: expr=[value@0 as value, key@1 as key, true as __merge_source_sentinel]
+          StreamingTableExec: partition_sizes=1, projection=[value, key]
+        CooperativeExec
+          LanceRead: uri=..., projection=[key], num_fragments=1, range_before=None, range_after=None, row_id=true, row_addr=true, full_filter=--, refine_filter=--"
     ).await.unwrap();
 }
 

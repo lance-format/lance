@@ -33,6 +33,8 @@ pub enum Action {
     Delete = 3,
     /// Fail the operation if a match is found
     Fail = 4,
+    /// Keep a matched target row, while still checking source duplicates.
+    Keep = 5,
 }
 
 impl TryFrom<u8> for Action {
@@ -45,6 +47,7 @@ impl TryFrom<u8> for Action {
             2 => Ok(Self::Insert),
             3 => Ok(Self::Delete),
             4 => Ok(Self::Fail),
+            5 => Ok(Self::Keep),
             _ => Err(crate::Error::invalid_input(format!(
                 "Invalid action code: {}",
                 value
@@ -385,11 +388,15 @@ pub fn merge_insert_action(
             cases.push((matched, Action::UpdateAll.as_literal_expr()));
         }
         WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {
-            let when = match update_condition {
-                Some(condition) => matched.and(condition),
-                None => matched,
-            };
-            cases.push((when, Action::UpdateAll.as_literal_expr()));
+            if let Some(condition) = update_condition {
+                cases.push((
+                    matched.clone().and(condition),
+                    Action::UpdateAll.as_literal_expr(),
+                ));
+                cases.push((matched, Action::Keep.as_literal_expr()));
+            } else {
+                cases.push((matched, Action::UpdateAll.as_literal_expr()));
+            }
         }
         WhenMatched::DoNothing => {}
         WhenMatched::Fail => {

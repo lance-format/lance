@@ -42,8 +42,9 @@ use crate::dataset::write::merge_insert::{
 ///
 /// The join marks every matched row `Action::UpdateAll` and every target-only
 /// row `Action::Delete`; this node takes the conditions' target columns by row
-/// address for those rows alone and demotes the rejected ones to
-/// `Action::Nothing`, so the target scan never reads them.
+/// address for those rows alone. Rejected updates become `Action::Keep` so
+/// duplicate detection still consumes the match; rejected target-only deletes
+/// become `Action::Nothing`.
 #[derive(Debug)]
 pub struct MergeConditionExec {
     input: Arc<dyn ExecutionPlan>,
@@ -346,26 +347,29 @@ impl Evaluator {
         )?;
 
         let mut new_actions = actions.values().to_vec();
-        let mut reject_failing =
-            |condition: &Arc<dyn PhysicalExpr>, offset: usize, rows: &[u32]| -> DFResult<()> {
-                let eval_batch = eval_batch.slice(offset, rows.len());
-                let verdict = condition
-                    .evaluate(&eval_batch)?
-                    .into_array(eval_batch.num_rows())?;
-                let verdict = verdict.as_boolean();
-                for (verdict_row, &row) in rows.iter().enumerate() {
-                    // A null verdict rejects the row, as a WHERE clause would.
-                    if !verdict.is_valid(verdict_row) || !verdict.value(verdict_row) {
-                        new_actions[row as usize] = Action::Nothing as u8;
-                    }
+        let mut reject_failing = |condition: &Arc<dyn PhysicalExpr>,
+                                  offset: usize,
+                                  rows: &[u32],
+                                  rejected_action: Action|
+         -> DFResult<()> {
+            let eval_batch = eval_batch.slice(offset, rows.len());
+            let verdict = condition
+                .evaluate(&eval_batch)?
+                .into_array(eval_batch.num_rows())?;
+            let verdict = verdict.as_boolean();
+            for (verdict_row, &row) in rows.iter().enumerate() {
+                // A null verdict rejects the row, as a WHERE clause would.
+                if !verdict.is_valid(verdict_row) || !verdict.value(verdict_row) {
+                    new_actions[row as usize] = rejected_action as u8;
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
         if let Some(condition) = &self.update_if {
-            reject_failing(condition, 0, &update_rows)?;
+            reject_failing(condition, 0, &update_rows, Action::Keep)?;
         }
         if let Some(condition) = &self.delete_if {
-            reject_failing(condition, update_rows.len(), &delete_rows)?;
+            reject_failing(condition, update_rows.len(), &delete_rows, Action::Nothing)?;
         }
         let mut columns = batch.columns().to_vec();
         columns[self.action_idx] = Arc::new(UInt8Array::from(new_actions));

@@ -458,6 +458,41 @@ impl Merger {
             WhenMatched::UpdateAll | WhenMatched::UpdateIf(_) | WhenMatched::UpdateIfExpr(_) => {
                 let mut matched = arrow::compute::filter_record_batch(&batch, &in_both)?;
 
+                // Consume every match before evaluating the condition: a rejected
+                // update still participates in duplicate detection.
+                let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
+
+                let mut processed_row_ids = self.processed_row_ids.lock().unwrap();
+                let mut keep_indices: Vec<u32> = Vec::with_capacity(matched.num_rows());
+                for (row_idx, &row_id) in row_ids.values().iter().enumerate() {
+                    if processed_row_ids.insert(row_id) {
+                        keep_indices.push(row_idx as u32);
+                    } else {
+                        match self.params.source_dedupe_behavior {
+                            SourceDedupeBehavior::Fail => {
+                                return Err(create_duplicate_row_error(
+                                    &matched,
+                                    row_idx,
+                                    &self.params.on,
+                                ));
+                            }
+                            SourceDedupeBehavior::FirstSeen => {
+                                // Skip this duplicate row (don't add to keep_indices)
+                            }
+                        }
+                    }
+                }
+                drop(processed_row_ids);
+
+                // Filter out duplicate rows if any were skipped
+                let num_skipped = matched.num_rows() - keep_indices.len();
+                if num_skipped > 0 {
+                    merge_statistics.num_skipped_duplicates += num_skipped as u64;
+
+                    let indices = UInt32Array::from(keep_indices);
+                    matched = take_record_batch(&matched, &indices)?;
+                }
+
                 if let Some(match_filter) = match_filter {
                     let unzipped = unzip_batch(&matched, &match_filter.schema)?;
                     let filtered = match_filter.expr.evaluate(&unzipped)?;
@@ -480,91 +515,51 @@ impl Merger {
 
                 merge_statistics.num_updated_rows += matched.num_rows() as u64;
 
-                // If the filter eliminated all rows then its important we don't try and write
-                // the batch at all.  Writing an empty batch currently panics
+                // The writer cannot accept an empty batch.
                 if matched.num_rows() > 0 {
-                    let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
-
-                    let mut processed_row_ids = self.processed_row_ids.lock().unwrap();
-                    let mut keep_indices: Vec<u32> = Vec::with_capacity(matched.num_rows());
-                    for (row_idx, &row_id) in row_ids.values().iter().enumerate() {
-                        if processed_row_ids.insert(row_id) {
-                            keep_indices.push(row_idx as u32);
-                        } else {
-                            match self.params.source_dedupe_behavior {
-                                SourceDedupeBehavior::Fail => {
-                                    return Err(create_duplicate_row_error(
-                                        &matched,
-                                        row_idx,
-                                        &self.params.on,
-                                    ));
-                                }
-                                SourceDedupeBehavior::FirstSeen => {
-                                    // Skip this duplicate row (don't add to keep_indices)
-                                }
-                            }
+                    Self::check_target_structs(&self.target_struct_checks, &matched)?;
+                    // Record physical addresses for deletion and stable IDs for carried lineage.
+                    let row_addrs = matched.column(deleted_row_col).as_primitive::<UInt64Type>();
+                    deleted_row_addrs.extend(row_addrs.values());
+                    if self.enable_stable_row_ids {
+                        let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
+                        let preserved: Vec<u64> = match self.preserve_row_lineage_below {
+                            Some(limit) => row_ids
+                                .values()
+                                .iter()
+                                .copied()
+                                .filter(|&id| id < limit)
+                                .collect(),
+                            None => row_ids.values().to_vec(),
+                        };
+                        if !preserved.is_empty() {
+                            self.updating_row_ids.lock().unwrap().capture(&preserved)?;
                         }
                     }
-                    drop(processed_row_ids);
 
-                    // Filter out duplicate rows if any were skipped
-                    let num_skipped = matched.num_rows() - keep_indices.len();
-                    if num_skipped > 0 {
-                        merge_statistics.num_skipped_duplicates += num_skipped as u64;
-                        merge_statistics.num_updated_rows -= num_skipped as u64;
-
-                        let indices = UInt32Array::from(keep_indices);
-                        matched = take_record_batch(&matched, &indices)?;
+                    let mut matched_columns =
+                        Vec::from_iter(matched.project(&output_cols)?.columns().iter().cloned());
+                    if self.with_row_id
+                        && let Some(limit) = self.preserve_row_lineage_below
+                        && let Some(row_id_arr) = matched_columns
+                            .last()
+                            .and_then(|c| c.as_primitive_opt::<UInt64Type>())
+                        && row_id_arr.values().iter().any(|&id| id >= limit)
+                    {
+                        let masked = UInt64Array::from_iter((0..row_id_arr.len()).map(|i| {
+                            (!row_id_arr.is_null(i) && row_id_arr.value(i) < limit)
+                                .then(|| row_id_arr.value(i))
+                        }));
+                        *matched_columns.last_mut().unwrap() = Arc::new(masked);
                     }
-
-                    // Only process and write if there are remaining rows after filtering duplicates
-                    if matched.num_rows() > 0 {
-                        Self::check_target_structs(&self.target_struct_checks, &matched)?;
-                        // Record physical addresses for deletion and stable IDs for carried lineage.
-                        let row_addrs =
-                            matched.column(deleted_row_col).as_primitive::<UInt64Type>();
-                        deleted_row_addrs.extend(row_addrs.values());
-                        if self.enable_stable_row_ids {
-                            let row_ids = matched.column(row_id_col).as_primitive::<UInt64Type>();
-                            let preserved: Vec<u64> = match self.preserve_row_lineage_below {
-                                Some(limit) => row_ids
-                                    .values()
-                                    .iter()
-                                    .copied()
-                                    .filter(|&id| id < limit)
-                                    .collect(),
-                                None => row_ids.values().to_vec(),
-                            };
-                            if !preserved.is_empty() {
-                                self.updating_row_ids.lock().unwrap().capture(&preserved)?;
-                            }
-                        }
-
-                        let mut matched_columns = Vec::from_iter(
-                            matched.project(&output_cols)?.columns().iter().cloned(),
-                        );
-                        if self.with_row_id
-                            && let Some(limit) = self.preserve_row_lineage_below
-                            && let Some(row_id_arr) = matched_columns
-                                .last()
-                                .and_then(|c| c.as_primitive_opt::<UInt64Type>())
-                            && row_id_arr.values().iter().any(|&id| id >= limit)
-                        {
-                            let masked = UInt64Array::from_iter((0..row_id_arr.len()).map(|i| {
-                                (!row_id_arr.is_null(i) && row_id_arr.value(i) < limit)
-                                    .then(|| row_id_arr.value(i))
-                            }));
-                            *matched_columns.last_mut().unwrap() = Arc::new(masked);
-                        }
-                        // The payload columns of an outer join are always nullable.  We need to restore
-                        // non-nullable to columns that were originally non-nullable.  This should be safe
-                        // since the not_matched rows should all be valid on the right_cols
-                        //
-                        // Sadly we can't use with_schema because it doesn't let you toggle nullability
-                        let matched =
-                            RecordBatch::try_new(self.output_schema.clone(), matched_columns)?;
-                        batches.push(Ok(matched));
-                    }
+                    // The payload columns of an outer join are always nullable.  We need to restore
+                    // non-nullable to columns that were originally non-nullable.  This should be safe
+                    // since the not_matched rows should all be valid on the right_cols
+                    //
+                    // Sadly we can't use with_schema because it doesn't let you toggle nullability
+                    let matched =
+                        RecordBatch::try_new(self.output_schema.clone(), matched_columns)?;
+                    batches.push(Ok(matched));
                 }
             }
         }

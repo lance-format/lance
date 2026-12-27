@@ -4,6 +4,145 @@
 use super::*;
 use lance_arrow::RecordBatchExt;
 
+/// Duplicate policy applies to matches, including those the update condition
+/// rejects. FirstSeen must keep the first source row even if a later one would
+/// pass the condition.
+#[rstest::rstest]
+#[case::plan_full(false, false, MergeInsertWriteMode::RewriteRows)]
+#[case::indexed_full(true, false, MergeInsertWriteMode::RewriteRows)]
+#[case::plan_partial_rows(false, true, MergeInsertWriteMode::RewriteRows)]
+#[case::indexed_partial_rows(true, true, MergeInsertWriteMode::RewriteRows)]
+#[case::plan_partial_columns(false, true, MergeInsertWriteMode::RewriteColumns)]
+#[case::indexed_partial_columns(true, true, MergeInsertWriteMode::RewriteColumns)]
+#[tokio::test]
+async fn test_conditional_update_source_duplicates(
+    #[case] with_index: bool,
+    #[case] is_partial: bool,
+    #[case] write_mode: MergeInsertWriteMode,
+    #[values(false, true)] use_expr: bool,
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+    #[values((Some(9), 9), (Some(9), 11), (None, 9), (None, 11), (Some(11), 9), (Some(11), 11))]
+    source_versions: (Option<i32>, i32),
+    #[values(false, true)] reads_target: bool,
+) {
+    let (first_version, second_version) = source_versions;
+    let initial = record_batch!(
+        ("key", Int32, [1, 2]),
+        ("version", Int32, [Some(10), Some(20)]),
+        ("other", Int32, [100, 200])
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(initial.clone())], initial.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    if with_index {
+        ds.create_index(
+            &["key"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    let source = record_batch!(
+        ("key", Int32, [1, 1]),
+        ("version", Int32, [first_version, Some(second_version)]),
+        ("other", Int32, [101, 102])
+    )
+    .unwrap();
+    let source = if is_partial {
+        source.project(&[0, 1]).unwrap()
+    } else {
+        source
+    };
+    let when_matched = if use_expr {
+        let threshold = if reads_target {
+            datafusion_expr::col("target.version")
+        } else {
+            datafusion_expr::lit(10)
+        };
+        WhenMatched::UpdateIfExpr(datafusion_expr::col("source.version").gt(threshold))
+    } else {
+        WhenMatched::UpdateIf(if reads_target {
+            "source.version > target.version".into()
+        } else {
+            "source.version > 10".into()
+        })
+    };
+    let ds = Arc::new(ds);
+    let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".into()])
+        .unwrap()
+        .when_matched(when_matched)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .source_dedupe_behavior(behavior)
+        .use_index(with_index)
+        .write_mode(write_mode)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            [Ok(source.slice(0, 1)), Ok(source.slice(1, 1))],
+            source.schema(),
+        )))
+        .await;
+
+    if behavior == SourceDedupeBehavior::Fail {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("Ambiguous merge inserts")
+                && error.to_string().contains("key = 1"),
+            "{error}"
+        );
+        assert_eq!(
+            ds.latest_version_id().await.unwrap(),
+            ds.version().version,
+            "a duplicate error must not commit a new dataset version"
+        );
+        return;
+    }
+
+    let (updated, stats) = result.unwrap();
+    let is_updated = first_version.is_some_and(|version| version > 10);
+    assert_eq!(stats.num_updated_rows, u64::from(is_updated));
+    assert_eq!(stats.num_skipped_duplicates, 1);
+    assert_eq!(stats.num_inserted_rows, 0);
+    assert_eq!(stats.num_deleted_rows, 0);
+    let actual = updated
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first("key".into())]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let expected = record_batch!(
+        ("key", Int32, [1, 2]),
+        (
+            "version",
+            Int32,
+            [Some(if is_updated { 11 } else { 10 }), Some(20)]
+        ),
+        (
+            "other",
+            Int32,
+            [if is_updated && !is_partial { 101 } else { 100 }, 200]
+        )
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+}
+
 #[tokio::test]
 async fn test_explain_plan() {
     // Set up test data using lance_datagen
