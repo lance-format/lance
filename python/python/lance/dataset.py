@@ -3440,6 +3440,9 @@ class LanceDataset(pa.dataset.Dataset):
         ordinary scans ignore saved ``limit``, ``offset``, and ``order_by``. A
         count without a filter covers every live row of the dataset.
 
+        To count the saved scan selection without a filter, use
+        ``ds.scanner().count_rows()``.
+
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
@@ -3458,6 +3461,25 @@ class LanceDataset(pa.dataset.Dataset):
         -------
         count : int
             The number of matching rows.
+
+        Examples
+        --------
+        Count every live row or only the rows in a saved fragment selection:
+
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as path:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"id": range(6)}), path, max_rows_per_file=3
+        ...     )
+        ...     _ = ds.delete("id = 2")
+        ...     scoped = lance.dataset(
+        ...         path, default_scan_options={"fragments": ds.get_fragments()[1:]}
+        ...     )
+        ...     assert scoped.count_rows() == 5
+        ...     assert scoped.count_rows(scalar_index_policy="auto") == 5
+        ...     assert scoped.scanner().count_rows() == 3
 
         """
         if kwargs.get("fragments") is not None:
