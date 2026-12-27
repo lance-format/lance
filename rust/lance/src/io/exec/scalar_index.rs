@@ -23,14 +23,15 @@ use crate::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
 use arrow_schema::{DataType, Schema, SchemaRef};
+use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
-    execution::memory_pool::{MemoryConsumer, MemoryReservation},
+    execution::memory_pool::{MemoryConsumer, MemoryLimit, MemoryReservation},
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
         execution_plan::{Boundedness, EmissionType},
-        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet},
+        metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet},
         stream::RecordBatchStreamAdapter,
     },
     scalar::ScalarValue,
@@ -38,6 +39,10 @@ use datafusion::{
 use datafusion_physical_expr::EquivalenceProperties;
 use futures::{
     FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::BoxFuture, stream::BoxStream,
+};
+use lance_arrow::memory::RetainedBatchMemory;
+use lance_core::utils::tokio::{
+    capture_compute_concurrency, get_num_compute_intensive_cpus, limit_compute_concurrency,
 };
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result,
@@ -2371,6 +2376,7 @@ pub struct MapIndexExec {
     overlay_block: Option<RowAddrMask>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
+    probe_concurrency: usize,
 }
 
 impl DisplayAs for MapIndexExec {
@@ -2445,7 +2451,20 @@ impl MapIndexExec {
             overlay_block: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            probe_concurrency: limit_compute_concurrency(get_num_compute_intensive_cpus()).min(8),
         }
+    }
+
+    /// Override probe concurrency for same-process performance comparisons.
+    #[cfg(any(test, feature = "update-join-bench"))]
+    pub fn with_probe_concurrency(mut self, concurrency: usize) -> Result<Self> {
+        if concurrency == 0 {
+            return Err(Error::invalid_input(
+                "probe_concurrency must be greater than zero",
+            ));
+        }
+        self.probe_concurrency = concurrency;
+        Ok(self)
     }
 
     /// Emit physical `_rowaddr` values directly instead of translating to
@@ -2478,6 +2497,11 @@ impl MapIndexExec {
         index_metrics: Arc<IndexMetrics>,
         metrics_set: ExecutionPlanMetricsSet,
         candidate_reservation: MemoryReservation,
+        probe_reservation: Arc<MemoryReservation>,
+        result_reservation: Arc<tokio::sync::Mutex<MemoryReservation>>,
+        extra_result_bytes: usize,
+        probe_concurrency: usize,
+        input_budget_bytes: usize,
     ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream> {
         // A row can be found by the composite probe only if it lives in a
         // fragment covered by *every* index in `lookups`; restrict the
@@ -2535,33 +2559,184 @@ impl MapIndexExec {
         let elapsed_compute = baseline.elapsed_compute().clone();
         let map_output_schema = output_schema.clone();
         let flush_guard = OwnedFlushIoGuard(index_metrics.clone());
-        let stream = input.then(move |batch_result| {
-            let lookups = lookups.clone();
-            let dataset = dataset.clone();
-            let filter_state = filter_state.clone();
-            let output_schema = map_output_schema.clone();
-            let metrics = index_metrics.clone();
-            let elapsed_compute = elapsed_compute.clone();
-            async move {
-                let batch = batch_result?;
-                // Timer spans `map_batch`'s `.await` on purpose: that await is
-                // the per-batch sargable index evaluation, which is the work
-                // we want attributed here.
-                let _t = elapsed_compute.timer();
-                let res = Self::map_batch(
-                    lookups,
-                    dataset,
-                    output_domain,
-                    filter_state,
-                    output_schema,
-                    batch,
-                    metrics.clone(),
-                )
-                .await;
-                metrics.flush_io();
-                res
-            }
-        });
+        let pending = futures::stream::FuturesOrdered::<
+            BoxFuture<'static, datafusion::error::Result<(RecordBatch, usize)>>,
+        >::new();
+        let stream = futures::stream::try_unfold(
+            (input, pending, None, false, 0usize),
+            move |(mut input, mut pending, mut deferred, mut exhausted, mut retained_bytes)| {
+                let lookups = lookups.clone();
+                let dataset = dataset.clone();
+                let filter_state = filter_state.clone();
+                let output_schema = map_output_schema.clone();
+                let metrics = index_metrics.clone();
+                let elapsed_compute = elapsed_compute.clone();
+                let probe_reservation = Arc::clone(&probe_reservation);
+                let result_reservation = Arc::clone(&result_reservation);
+                async move {
+                    let mut concurrency = probe_concurrency;
+                    if pending.is_empty() && !exhausted {
+                        // A previous window released its unused result slots before
+                        // deduplication. Reacquire them only if the pool still permits
+                        // another parallel window; otherwise run the next probe alone.
+                        let reservation = result_reservation.lock().await;
+                        if reservation
+                            .try_resize(extra_result_bytes.saturating_mul(concurrency - 1))
+                            .is_err()
+                        {
+                            reservation.free();
+                            concurrency = 1;
+                        }
+                    }
+                    let mut has_unbudgeted_probe = false;
+                    let result = loop {
+                        while pending.len() < concurrency && !exhausted && !has_unbudgeted_probe {
+                            let batch = if let Some(batch) = deferred.take() {
+                                batch
+                            } else {
+                                // A delayed upstream batch must not prevent already
+                                // queued probes from making progress.
+                                let next = if pending.is_empty() {
+                                    input.next().await
+                                } else if let Some(next) = input.next().now_or_never() {
+                                    next
+                                } else {
+                                    break;
+                                };
+                                if let Some(batch) = next {
+                                    match batch {
+                                        Ok(batch) => batch,
+                                        Err(error) => {
+                                            // Preserve the input position of an error behind
+                                            // all probes that were admitted before it.
+                                            pending.push_back(
+                                                futures::future::ready(Err(error)).boxed(),
+                                            );
+                                            exhausted = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    exhausted = true;
+                                    break;
+                                }
+                            };
+                            // Source buffers and key-building workspace can be much larger
+                            // than the target's result set. Count full backing allocations,
+                            // including a small slice that retains a large source batch.
+                            let bytes = Self::probe_input_bytes(&batch);
+                            let input_reservation = probe_reservation.new_empty();
+                            let admitted = concurrency > 1
+                                && bytes <= input_budget_bytes.saturating_sub(retained_bytes)
+                                && input_reservation.try_grow(bytes).is_ok();
+                            if !admitted && !pending.is_empty() {
+                                // Hold at most one uncharged input, as the serial path does.
+                                // Drain earlier probes before running this batch alone.
+                                deferred = Some(batch);
+                                break;
+                            }
+                            if !admitted {
+                                result_reservation.lock().await.free();
+                            }
+                            let charged_bytes = if admitted { bytes } else { 0 };
+                            retained_bytes += charged_bytes;
+                            let (lookups, dataset, filter_state, output_schema, metrics) = (
+                                lookups.clone(),
+                                dataset.clone(),
+                                filter_state.clone(),
+                                output_schema.clone(),
+                                metrics.clone(),
+                            );
+                            let reservation = probe_reservation.clone();
+                            let result_reservation = result_reservation.clone();
+                            let timer = elapsed_compute.clone();
+                            pending.push_back(
+                                async move {
+                                    // Preserve the existing per-probe timing boundary.
+                                    let _t = timer.timer();
+                                    let work = async move {
+                                        let _reservation = reservation;
+                                        let _result_reservation = result_reservation;
+                                        let _input_reservation = input_reservation;
+                                        let result = Self::map_batch(
+                                            lookups,
+                                            dataset,
+                                            output_domain,
+                                            filter_state,
+                                            output_schema,
+                                            batch,
+                                            metrics.clone(),
+                                        )
+                                        .await;
+                                        metrics.flush_io();
+                                        result
+                                    };
+                                    let output = if admitted {
+                                        SpawnedTask::spawn(capture_compute_concurrency(work))
+                                            .await
+                                            .map_err(|error| {
+                                                datafusion::error::DataFusionError::Execution(
+                                                    format!("Index probe task failed: {error}"),
+                                                )
+                                            })??
+                                    } else {
+                                        work.await?
+                                    };
+                                    Ok((output, charged_bytes))
+                                }
+                                .boxed(),
+                            );
+                            if !admitted {
+                                has_unbudgeted_probe = true;
+                                break;
+                            }
+                        }
+                        if pending.len() < concurrency
+                            && !exhausted
+                            && deferred.is_none()
+                            && !has_unbudgeted_probe
+                        {
+                            // Refill when upstream wakes while an earlier probe is still
+                            // running, without delaying results when upstream is idle.
+                            match futures::future::select(input.next(), pending.try_next()).await {
+                                futures::future::Either::Left((Some(Ok(batch)), _)) => {
+                                    deferred = Some(batch);
+                                    continue;
+                                }
+                                futures::future::Either::Left((Some(Err(error)), _)) => {
+                                    pending.push_back(futures::future::ready(Err(error)).boxed());
+                                    exhausted = true;
+                                    continue;
+                                }
+                                futures::future::Either::Left((None, _)) => {
+                                    exhausted = true;
+                                    continue;
+                                }
+                                futures::future::Either::Right((result, _)) => break result?,
+                            }
+                        }
+                        break pending.try_next().await?;
+                    };
+                    let Some(result) = result else {
+                        return Ok(None);
+                    };
+                    retained_bytes -= result.1;
+                    if exhausted || pending.is_empty() {
+                        // The emitted batch uses the serial result allowance. Only
+                        // probes still queued behind it need additional result slots.
+                        // Release the rest before the candidate map grows below.
+                        result_reservation
+                            .lock()
+                            .await
+                            .resize(extra_result_bytes.saturating_mul(pending.len()));
+                    }
+                    Ok(Some((
+                        result.0,
+                        (input, pending, deferred, exhausted, retained_bytes),
+                    )))
+                }
+            },
+        );
         let mut distinct_row_addrs = DistinctRowAddrs::new(candidate_reservation);
         let dedup_schema = output_schema.clone();
         let stream = stream.and_then(move |batch| {
@@ -2588,6 +2763,21 @@ impl MapIndexExec {
             output_schema,
             stream,
         )))
+    }
+
+    fn probe_input_bytes(batch: &RecordBatch) -> usize {
+        // Primitive ScalarValues are inline. Allow space for two float-zero
+        // encodings, hash table capacity, scalar vectors, and take indices.
+        let workspace_per_value = std::mem::size_of::<ScalarValue>()
+            .saturating_mul(4)
+            .saturating_add(2 * std::mem::size_of::<u64>());
+        let workspace = batch
+            .num_rows()
+            .saturating_mul(batch.num_columns())
+            .saturating_mul(workspace_per_value);
+        let mut retained = RetainedBatchMemory::default();
+        retained.record_batch(batch);
+        retained.total().saturating_add(workspace)
     }
 
     /// The values of one input column, deduped when `dedupe` is set.
@@ -2844,6 +3034,7 @@ impl ExecutionPlan for MapIndexExec {
                 self.lookups.clone(),
                 children.into_iter().next().unwrap(),
             );
+            exec.probe_concurrency = self.probe_concurrency;
             if self.output_domain == MaskDomain::RowAddress {
                 exec = exec.with_row_addr_output();
             }
@@ -2863,6 +3054,64 @@ impl ExecutionPlan for MapIndexExec {
         // stream ends, so this state is not covered by per-batch reservations.
         let candidate_reservation = MemoryConsumer::new(MAP_INDEX_CANDIDATES_MEMORY_CONSUMER)
             .register(context.memory_pool());
+        let probe_reservation =
+            MemoryConsumer::new("MapIndexExecProbes").register(context.memory_pool());
+        // Each result is a set of target addresses, so its maximum size is the
+        // physical row count. Budget the extra result arrays and bitmap workspace,
+        // including results buffered behind an earlier batch, before spawning.
+        // Unknown row counts or insufficient memory retain the serial path.
+        let rows = self
+            .dataset
+            .fragments()
+            .iter()
+            .try_fold(0usize, |rows, fragment| {
+                rows.checked_add(fragment.physical_rows?)
+            });
+        let pool = context.memory_pool();
+        let available = match pool.memory_limit() {
+            MemoryLimit::Finite(limit) => limit.saturating_sub(pool.reserved()),
+            MemoryLimit::Infinite => 512 * 1024 * 1024,
+            _ => 0,
+        };
+        let extra_result_bytes = rows
+            .and_then(|rows| rows.checked_mul(32))
+            .unwrap_or(usize::MAX)
+            .max(1);
+        // Keep source-admission headroom instead of consuming the entire probe
+        // budget with output reservations and accidentally disabling all workers.
+        let input_budget_floor = (available / 64).min(1024 * 1024);
+        // Variable-width keys can retain large source buffers while results wait
+        // behind an earlier probe. Keep their original one-batch-at-a-time path.
+        let requested = if self
+            .dataset
+            .manifest
+            .data_storage_format
+            .lance_file_format()
+            != lance_file::version::ConcreteFileVersion::V1
+            && self
+                .input
+                .schema()
+                .fields()
+                .iter()
+                .all(|field| field.data_type().is_primitive())
+        {
+            limit_compute_concurrency(self.probe_concurrency)
+                .min((available / 4).saturating_sub(input_budget_floor) / extra_result_bytes + 1)
+        } else {
+            1
+        };
+        let probe_concurrency = if requested > 1
+            && probe_reservation
+                .try_grow(extra_result_bytes.saturating_mul(requested - 1))
+                .is_ok()
+        {
+            requested
+        } else {
+            1
+        };
+        MetricBuilder::new(&self.metrics)
+            .gauge("probe_concurrency", partition)
+            .set(probe_concurrency);
         let mut metrics = IndexMetrics::new(&self.metrics, partition)
             .with_read_budget(&self.dataset.session, &context);
         if let Some(scope) = context
@@ -2873,6 +3122,8 @@ impl ExecutionPlan for MapIndexExec {
         }
         let input = self.input.execute(partition, context)?;
         let output_schema = Self::output_schema(self.output_domain);
+        let input_reservation = Arc::new(probe_reservation.new_empty());
+        let result_reservation = Arc::new(tokio::sync::Mutex::new(probe_reservation));
         let stream_fut = Self::build_stream(
             input,
             partition,
@@ -2883,6 +3134,12 @@ impl ExecutionPlan for MapIndexExec {
             Arc::new(metrics),
             self.metrics.clone(),
             candidate_reservation,
+            input_reservation,
+            result_reservation,
+            extra_result_bytes,
+            probe_concurrency,
+            (available / 4)
+                .saturating_sub(extra_result_bytes.saturating_mul(probe_concurrency - 1)),
         );
         let stream = futures::stream::once(stream_fut).try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -3281,7 +3538,7 @@ mod tests {
         prelude::SessionConfig,
         scalar::ScalarValue,
     };
-    use futures::TryStreamExt;
+    use futures::{StreamExt, TryStreamExt};
     use lance_core::{
         ROW_ID,
         deepsize::DeepSizeOf,
@@ -4156,11 +4413,14 @@ mod tests {
 
     /// Every batch of the stream applies the shared deletion mask: deleted
     /// keys in any batch produce no candidates.
+    #[rstest::rstest]
+    #[case::serial(1)]
+    #[case::parallel(4)]
     #[tokio::test]
-    async fn test_map_index_exec_drops_deleted_rows_in_every_batch() {
+    async fn test_map_index_exec_drops_deleted_rows_in_every_batch(#[case] concurrency: usize) {
         let mut dataset = gen_batch()
             .col("key", lance_datagen::array::step::<UInt64Type>())
-            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(100))
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(50))
             .await
             .unwrap();
         dataset
@@ -4175,8 +4435,25 @@ mod tests {
             .unwrap();
         dataset.delete("key % 2 = 0").await.unwrap();
 
-        let batches = [vec![0_u64, 1, 2, 3], vec![10, 11, 12, 13]]
-            .map(|keys| Ok(record_batch!(("key", UInt64, keys)).unwrap()));
+        let expected = dataset
+            .scan()
+            .filter("key IN (1, 3, 51, 53)")
+            .unwrap()
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut expected = expected[ROW_ID]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .to_vec();
+        expected.sort_unstable();
+        let batches = [
+            vec![0_u64, 1, 2, 3],
+            vec![50, 51, 52, 53],
+            vec![1, 3, 51, 53],
+        ]
+        .map(|keys| Ok(record_batch!(("key", UInt64, keys)).unwrap()));
         let schema = batches[0].as_ref().unwrap().schema();
         let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
             schema,
@@ -4187,7 +4464,9 @@ mod tests {
             "key".to_string(),
             "key_idx".to_string(),
             input,
-        );
+        )
+        .with_probe_concurrency(concurrency)
+        .unwrap();
         let batches = plan
             .execute(0, Arc::new(TaskContext::default()))
             .unwrap()
@@ -4199,15 +4478,259 @@ mod tests {
             .flat_map(|batch| batch[ROW_ID].as_primitive::<UInt64Type>().values().to_vec())
             .collect::<Vec<_>>();
         row_ids.sort_unstable();
-        assert_eq!(row_ids, vec![1, 3, 11, 13]);
+        assert_eq!(row_ids, expected);
         let metrics = plan.metrics().unwrap();
         assert_eq!(
             metrics
                 .find_count(SCALAR_INDEX_EVALUATIONS_METRIC)
                 .unwrap()
                 .value(),
-            2
+            3
         );
+        assert_eq!(
+            metrics
+                .sum_by_name("probe_concurrency")
+                .map(|value| value.as_usize()),
+            Some(concurrency)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::serial_tight_pool(1, 30_000)]
+    #[case::parallel_tight_pool(4, 30_000)]
+    #[case::serial_larger_pool(1, 40_000)]
+    #[case::parallel_larger_pool(4, 40_000)]
+    #[tokio::test]
+    async fn test_map_index_single_batch_releases_unused_result_slots(
+        #[case] concurrency: usize,
+        #[case] bytes: usize,
+    ) {
+        let mut dataset = gen_batch()
+            .col("key", lance_datagen::array::fill::<UInt64Type>(1))
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(100))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BTree,
+                Some("key_idx".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let batch = record_batch!(("key", UInt64, [1_u64])).unwrap();
+        let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ))));
+        let plan = MapIndexExec::new(Arc::new(dataset), "key".into(), "key_idx".into(), input)
+            .with_probe_concurrency(concurrency)
+            .unwrap();
+        let pool = Arc::new(GreedyMemoryPool::new(bytes));
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build()
+            .unwrap();
+        let context = datafusion::execution::context::SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            Arc::new(runtime),
+        );
+        let mut output = plan.execute(0, context.task_ctx()).unwrap();
+        let batch = output.try_next().await.unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 100);
+        assert_eq!(
+            batch[ROW_ID].as_primitive::<UInt64Type>().values(),
+            &(0_u64..100).collect::<Vec<_>>()
+        );
+        // Check before dropping or exhausting the output stream: the candidate
+        // map remains live, but no future probe needs the unused result slots.
+        let retained_candidates = RowAddrTreeMap::from_iter(0_u64..100).deep_size_of();
+        assert_eq!(pool.reserved(), retained_candidates);
+        assert!(output.try_next().await.unwrap().is_none());
+        drop(output);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::parallel(4 * 1024 * 1024, 4)]
+    #[case::tight_pool(1024, 1)]
+    #[tokio::test]
+    async fn test_map_index_probe_budget_released_on_drop(
+        #[case] bytes: usize,
+        #[case] expected: usize,
+    ) {
+        let dataset = gen_batch()
+            .col("key", lance_datagen::array::step::<UInt64Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(100))
+            .await
+            .unwrap();
+        let batch = record_batch!(("key", UInt64, [1_u64])).unwrap();
+        let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ))));
+        let plan = MapIndexExec::new(Arc::new(dataset), "key".into(), "key_idx".into(), input)
+            .with_probe_concurrency(4)
+            .unwrap();
+        let pool = Arc::new(GreedyMemoryPool::new(bytes));
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build()
+            .unwrap();
+        let context = datafusion::execution::context::SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            Arc::new(runtime),
+        );
+        let output = plan.execute(0, context.task_ctx()).unwrap();
+        assert_eq!(
+            plan.metrics()
+                .unwrap()
+                .sum_by_name("probe_concurrency")
+                .unwrap()
+                .as_usize(),
+            expected
+        );
+        assert!(pool.reserved() <= bytes / 4);
+        drop(output);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::compact(0, false, false, 4)]
+    #[case::retained_large_buffer(4, false, false, 1)]
+    #[case::oversized_then_compact(1, false, false, 1)]
+    #[case::delayed_input(0, true, false, 1)]
+    #[case::upstream_error(0, false, true, 1)]
+    #[tokio::test]
+    async fn test_map_index_bounds_input_read_ahead(
+        #[case] retained_large_batches: usize,
+        #[case] delay_input: bool,
+        #[case] fail_input: bool,
+        #[case] expected_read_ahead: usize,
+    ) {
+        let mut dataset = gen_batch()
+            .col("key", lance_datagen::array::step::<UInt64Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(100))
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["key"],
+                IndexType::BTree,
+                Some("key_idx".into()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        let source = record_batch!(("key", UInt64, (0_u64..16_384).collect::<Vec<_>>())).unwrap();
+        let batches = (0..4)
+            .map(|key| {
+                if key < retained_large_batches {
+                    source.slice(key, 1)
+                } else {
+                    record_batch!(("key", UInt64, [key as u64])).unwrap()
+                }
+            })
+            .collect::<Vec<_>>();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = reads.clone();
+        let batches = futures::stream::iter(batches).map(move |batch| {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(batch)
+        });
+        let batches = if delay_input {
+            batches.take(1).chain(futures::stream::pending()).boxed()
+        } else if fail_input {
+            batches
+                .take(1)
+                .chain(futures::stream::iter([Err(
+                    datafusion::error::DataFusionError::Execution("injected input error".into()),
+                )]))
+                .boxed()
+        } else {
+            batches.boxed()
+        };
+        let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            source.schema(),
+            batches,
+        ))));
+        let plan = MapIndexExec::new(Arc::new(dataset), "key".into(), "key_idx".into(), input)
+            .with_probe_concurrency(4)
+            .unwrap();
+        let pool = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let runtime = datafusion::execution::runtime_env::RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build()
+            .unwrap();
+        let context = datafusion::execution::context::SessionContext::new_with_config_rt(
+            SessionConfig::new(),
+            Arc::new(runtime),
+        );
+        let mut output = plan.execute(0, context.task_ctx()).unwrap();
+        let first = tokio::time::timeout(std::time::Duration::from_millis(500), output.try_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::SeqCst),
+            expected_read_ahead
+        );
+        let mut ids = first[ROW_ID].as_primitive::<UInt64Type>().values().to_vec();
+        if delay_input {
+            assert_eq!(ids, [0]);
+        } else if fail_input {
+            assert_eq!(ids, [0]);
+            let error = output.try_next().await.unwrap_err();
+            assert!(matches!(
+                error,
+                datafusion::error::DataFusionError::Execution(_)
+            ));
+            assert!(error.to_string().contains("injected input error"));
+        } else {
+            while let Some(batch) = output.try_next().await.unwrap() {
+                ids.extend_from_slice(batch[ROW_ID].as_primitive::<UInt64Type>().values());
+            }
+            assert_eq!(ids, [0, 1, 2, 3]);
+        }
+        drop(output);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_map_index_applies_execution_compute_limit() {
+        let dataset = gen_batch()
+            .col("key", lance_datagen::array::step::<UInt64Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(100))
+            .await
+            .unwrap();
+        let batch = record_batch!(("key", UInt64, [1_u64])).unwrap();
+        let input = Arc::new(OneShotExec::new(Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ))));
+        let plan = MapIndexExec::new(Arc::new(dataset), "key".into(), "key_idx".into(), input)
+            .with_probe_concurrency(4)
+            .unwrap();
+        lance_core::utils::tokio::with_compute_concurrency(
+            std::num::NonZeroUsize::new(1).unwrap(),
+            async {
+                let output = plan.execute(0, Arc::new(TaskContext::default())).unwrap();
+                assert_eq!(
+                    plan.metrics()
+                        .unwrap()
+                        .sum_by_name("probe_concurrency")
+                        .unwrap()
+                        .as_usize(),
+                    1
+                );
+                drop(output);
+            },
+        )
+        .await;
     }
 
     #[test]
