@@ -3170,7 +3170,7 @@ async fn test_remap_doc_rewrite_large_covering_upload_strict_budget() -> Result<
         .expect_err(
             "filtered rewrite appending >= 5 MiB destination covering must fail under 4 MiB",
         );
-    assert!(matches!(err, Error::Index { .. }), "got {err:?}");
+    assert!(matches!(err, Error::Backpressure { .. }), "got {err:?}");
     assert!(
         filter_dest_store.list_files_with_sizes().await?.is_empty(),
         "rejected filtered rewrite must not have written any destination file"

@@ -23,34 +23,47 @@ pub(super) async fn dictionary_work() -> Option<OwnedRwLockReadGuard<()>> {
     Some(work.read_owned().await)
 }
 
+pub(super) async fn with_dictionary_work<T>(work: impl Future<Output = T>) -> T {
+    DICTIONARY_WORK.scope(Arc::new(RwLock::new(())), work).await
+}
+
+pub(super) async fn drain_dictionary_work() {
+    if let Ok(work) = DICTIONARY_WORK.try_with(Arc::clone) {
+        drop(work.write().await);
+    }
+}
+
 pub(super) async fn open<T, F, Fut>(mut open: F, serial: bool) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
 {
-    let work = Arc::new(RwLock::new(()));
-    let result = DICTIONARY_WORK
-        .scope(work.clone(), ACTIVE.scope(serial, open()))
-        .await;
-    match result {
-        Err(err) if !serial && is_refusal(&err) => {
+    with_dictionary_work(async {
+        let result = ACTIVE.scope(serial, open()).await;
+        if let Err(err) = &result
+            && is_refusal(err)
+        {
             // Dropped partition futures let started dictionary reads finish in
-            // the background. They still own reservations from this attempt.
-            // Drain them before giving a new attempt a fresh budget.
-            drop(work.write().await);
-            DICTIONARY_WORK
-                .scope(work, ACTIVE.scope(true, open()))
-                .await
-                .map_err(terminal)
+            // the background. Drain them before allocating another open budget.
+            drain_dictionary_work().await;
+            if !serial && can_retry_serial_open(err) {
+                let result = ACTIVE.scope(true, open()).await;
+                if result.as_ref().is_err_and(is_refusal) {
+                    drain_dictionary_work().await;
+                }
+                return result.map_err(terminal);
+            }
         }
-        result => result.map_err(terminal),
-    }
+        result.map_err(terminal)
+    })
+    .await
 }
 
 #[derive(Debug)]
 struct Refusal {
     message: String,
     upload: bool,
+    serial_open_retry: bool,
 }
 
 impl std::fmt::Display for Refusal {
@@ -81,16 +94,25 @@ pub(super) fn is_upload_refusal(err: &Error) -> bool {
     cause(err).is_some_and(|refusal| refusal.upload)
 }
 
-pub(crate) fn refusal(message: impl Into<String>) -> Error {
-    scoped_refusal(message, active())
+pub(super) fn can_retry_serial_open(err: &Error) -> bool {
+    cause(err).is_some_and(|refusal| refusal.serial_open_retry)
 }
 
-pub(super) fn scoped_refusal(message: impl Into<String>, remap: bool) -> Error {
+pub(crate) fn refusal(message: impl Into<String>) -> Error {
+    scoped_refusal(message, active(), false)
+}
+
+pub(super) fn scoped_refusal(
+    message: impl Into<String>,
+    remap: bool,
+    serial_open_retry: bool,
+) -> Error {
     let message = message.into();
     if remap {
         Error::external(Box::new(Refusal {
             message,
             upload: false,
+            serial_open_retry,
         }))
     } else {
         Error::backpressure(message)
@@ -109,6 +131,7 @@ pub(crate) fn upload_refusal(message: String) -> Error {
     Error::external(Box::new(Refusal {
         message,
         upload: true,
+        serial_open_retry: false,
     }))
 }
 
@@ -143,7 +166,11 @@ mod tests {
                             let _guard = guard;
                             wait.await.unwrap();
                         });
-                        Err(refusal("an overlapping decode exhausted its budget"))
+                        Err(scoped_refusal(
+                            "an overlapping decode exhausted its budget",
+                            true,
+                            true,
+                        ))
                     } else {
                         assert!(serial_open());
                         Ok(())

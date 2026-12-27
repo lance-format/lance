@@ -474,20 +474,19 @@ impl InvertedIndexBuilder {
         existing_partition_overhead_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
-        remap_budget::ACTIVE
-            .scope(
-                false,
-                self.remap_admitted(
-                    mapping,
-                    src_store,
-                    dest_store,
-                    covered,
-                    existing_tokens,
-                    existing_partition_overhead_bytes,
-                ),
-            )
-            .await
-            .map_err(remap_budget::terminal)
+        remap_budget::with_dictionary_work(remap_budget::ACTIVE.scope(
+            false,
+            self.remap_admitted(
+                mapping,
+                src_store,
+                dest_store,
+                covered,
+                existing_tokens,
+                existing_partition_overhead_bytes,
+            ),
+        ))
+        .await
+        .map_err(remap_budget::terminal)
     }
 
     async fn remap_admitted(
@@ -2860,7 +2859,7 @@ impl InvertedIndexBuilder {
                             actual_token_upload_bound,
                             exclusive_available_budget_bytes.saturating_sub(token_non_upload_peak),
                         ) else {
-                            return Err(remap_budget::refusal(format!(
+                            return Err(remap_budget::terminal_refusal(format!(
                                 "FTS remap partition {part_id} rebuilt token write requires \
                                  {actual_write_peak} bytes (batch={actual_batch_bytes}, \
                                  upload={actual_token_upload_bound}), exceeding strict memory \
@@ -3492,6 +3491,7 @@ impl InvertedIndexBuilder {
                         cancel_siblings.store(true, std::sync::atomic::Ordering::Release);
                         budget_semaphore.close();
                         drop(stream);
+                        remap_budget::drain_dictionary_work().await;
                         return Err(err);
                     }
                 }
@@ -3501,8 +3501,15 @@ impl InvertedIndexBuilder {
         // Second pass: run any deferred oversized partitions sequentially with
         // 0 concurrent peers so 100% of available_budget_bytes is available
         // without nested semaphore acquisition or deadlock.
+        if !deferred_exclusive.is_empty() {
+            remap_budget::drain_dictionary_work().await;
+        }
         for (idx, part_id) in deferred_exclusive {
-            match run_partition(part_id, true).await? {
+            let result = run_partition(part_id, true).await;
+            if result.is_err() {
+                remap_budget::drain_dictionary_work().await;
+            }
+            match result? {
                 PartitionRemapResult::Done(part_files) => {
                     completed[idx] = Some(part_files);
                 }

@@ -178,6 +178,14 @@ impl ListOptions {
     }
 }
 
+/// Metadata and capabilities from the source HEAD. Keep its stream payload
+/// out of the copy future: the payload is Send, but borrowing it is not.
+#[derive(Debug)]
+struct AdmittedCopySource {
+    meta: ObjectMeta,
+    conditions: Option<ConditionalGetSupport>,
+}
+
 /// State observed for one bulk copy. Streamed byte counts advance after the
 /// destination writer accepts a chunk, which may still be buffered locally.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2886,18 +2894,24 @@ impl Storage {
                 .await;
         }
 
-        let source = diagnostics
-            .run(
-                CopyOperation::SourceMetadata,
-                self.inner.get_opts(
-                    source_path,
-                    GetOptions {
-                        head: true,
-                        ..Default::default()
-                    },
-                ),
-            )
-            .await?;
+        let source = {
+            let head = diagnostics
+                .run(
+                    CopyOperation::SourceMetadata,
+                    self.inner.get_opts(
+                        source_path,
+                        GetOptions {
+                            head: true,
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await?;
+            AdmittedCopySource {
+                meta: head.meta,
+                conditions: head.extensions.get::<ConditionalGetSupport>().copied(),
+            }
+        };
         let meta = &source.meta;
         if expected_size != Some(meta.size) {
             return Err(copy_error(format!(
@@ -3150,7 +3164,7 @@ impl Storage {
         destination_path: &Path,
         observer: Option<&dyn CopyObserver>,
         diagnostics: &CopyDiagnostics,
-        admitted_source: Option<&GetResult>,
+        admitted_source: Option<&AdmittedCopySource>,
     ) -> Result<WriteResult> {
         let started_at = Instant::now();
         let report = |size: usize, event| {
@@ -3242,7 +3256,7 @@ impl Storage {
 
         let (reader, source_size) = if let Some(source) = admitted_source {
             let meta = &source.meta;
-            let support = source.extensions.get::<ConditionalGetSupport>();
+            let support = source.conditions;
             let reader: Box<dyn Reader> = if self.has_direct_local_paths() {
                 self.open_admitted_range_reader(source_path, Some(meta.size))
                     .await?

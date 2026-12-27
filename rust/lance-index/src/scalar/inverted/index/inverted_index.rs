@@ -1452,6 +1452,9 @@ impl InvertedIndex {
                     }
                     None => store.io_parallelism(),
                 };
+                if let Some((budget, _)) = &dict_budget {
+                    budget.set_parallel_open(load_concurrency);
+                }
                 let budget_arc = dict_budget.as_ref().map(|(b, _)| b.clone());
 
                 let format = token_set_format;
@@ -1627,6 +1630,9 @@ impl InvertedIndex {
                     }
                     None => store.io_parallelism(),
                 };
+                if let Some((budget, _)) = &dict_budget {
+                    budget.set_parallel_open(load_concurrency);
+                }
                 let budget_arc = dict_budget.as_ref().map(|(b, _)| b.clone());
 
                 let format = token_set_format;
