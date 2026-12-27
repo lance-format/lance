@@ -6495,14 +6495,7 @@ mod tests {
                 body,
                 PumpBody::UnsupportedCondition | PumpBody::UnsupportedInterrupted
             );
-            result.meta.e_tag = Some(
-                if versioned {
-                    "W/\"source\""
-                } else {
-                    "\"source\""
-                }
-                .into(),
-            );
+            result.meta.e_tag = (!versioned).then(|| "\"source\"".into());
             result.meta.version = versioned.then(|| "v1".into());
             if unsupported {
                 result.extensions.insert(ConditionalGetSupport {
@@ -7188,6 +7181,15 @@ mod tests {
         });
         let part = crate::object_writer::initial_upload_size();
         let size = part + 64;
+        let source = Path::from("source.bin");
+        let destination = Path::from("destination.bin");
+        let contents = Bytes::from(vec![42; size]);
+        let inner = memory_backend();
+        inner
+            .put_opts(&source, contents.clone().into(), PutOptions::default())
+            .await
+            .unwrap();
+
         let mut store = Storage::memory();
         store.scheme = "test-cloud".into();
         store.is_remote = true;
@@ -7196,16 +7198,11 @@ mod tests {
         store.download_retry_count =
             usize::from(expected_gets > 1 || body == PumpBody::UnsupportedInterrupted);
         store.inner = Arc::new(ObservedMultipartStore {
-            inner: memory_backend(),
+            inner,
             observations: observations.clone(),
             fail_parts,
             destination_size_adjustment,
         });
-        let source = Path::from("source.bin");
-        let destination = Path::from("destination.bin");
-        let contents = vec![42; size];
-        store.put(&source, &contents).await.unwrap();
-
         let plan = |store: &Storage, size, enabled, admitted| {
             store.bulk_copy_read_plan(Some(store), size, Some(enabled), admitted)
         };
@@ -7222,6 +7219,12 @@ mod tests {
         );
         assert!(plan(&store, size as u64, false, true).unwrap().1.is_some());
         assert!(plan(&store, size as u64, true, false).unwrap().1.is_some());
+        let mut small_copy_store = store.clone();
+        small_copy_store.max_single_copy_size = Some(part as u64 - 2);
+        assert_eq!(
+            plan(&small_copy_store, part as u64 - 1, true, true),
+            Some((2 * (part as u64 - 1), Some(size as u64)))
+        );
         let mut other_client = store.clone();
         other_client.inner = memory_backend();
         assert!(
@@ -7264,6 +7267,10 @@ mod tests {
                     assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
                 }
             }
+            if matches!(body, PumpBody::WrongRange | PumpBody::ChangedSize) {
+                assert_eq!(observations.part_count.load(Ordering::SeqCst), 0);
+                assert_eq!(observations.abort_count.load(Ordering::SeqCst), 0);
+            }
         } else {
             assert_eq!(result.unwrap().size, size);
             assert_eq!(
@@ -7272,7 +7279,7 @@ mod tests {
             );
             assert_eq!(
                 store.read_one_all(&destination).await.unwrap().as_ref(),
-                contents.as_slice()
+                contents.as_ref()
             );
         }
     }
@@ -7284,21 +7291,26 @@ mod tests {
             pause_first_part: Some(Default::default()),
             ..Default::default()
         });
+        let size = crate::object_writer::initial_upload_size() + 64;
+        let source = Path::from("source.bin");
+        let destination = Path::from("destination.bin");
+        let inner = memory_backend();
+        inner
+            .put_opts(&source, vec![42; size].into(), PutOptions::default())
+            .await
+            .unwrap();
+
         let mut store = Storage::memory();
         store.scheme = "test-cloud".into();
         store.is_remote = true;
-        let size = crate::object_writer::initial_upload_size() + 64;
         store.max_single_copy_size = Some(size as u64 - 1);
         store.max_iop_size = size as u64;
         store.inner = Arc::new(ObservedMultipartStore {
-            inner: memory_backend(),
+            inner,
             observations: observations.clone(),
             fail_parts: false,
             destination_size_adjustment: 0,
         });
-        let source = Path::from("source.bin");
-        let destination = Path::from("destination.bin");
-        store.put(&source, &vec![42; size]).await.unwrap();
         let (diagnostics, _) = CopyDiagnostics::recording();
         let events = CopyEvents(Default::default(), diagnostics.0);
         {
