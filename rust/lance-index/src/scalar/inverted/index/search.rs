@@ -1868,6 +1868,8 @@ impl InvertedIndex {
                     let load_metrics = metrics.clone();
                     let load_memory_pool = memory_pool.clone();
                     let load_memory = memory.clone();
+                    let stored_ids_resolver =
+                        matches!(stable_resolver, Some(FtsStableRowIdResolver::StoredIds));
                     let load_stable_resolver = stable_resolver;
                     let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
                         let tokens = load_tokens.clone();
@@ -2085,7 +2087,9 @@ impl InvertedIndex {
                                         None => Ok(Some(stored)),
                                     }
                                 };
-                                let monotonic_local_rank_key = after.is_none()
+                                let monotonic_local_rank_key = exact_wand_score
+                                    && stored_ids_resolver
+                                    && after.is_none()
                                     && scoped_rank_key.is_none()
                                     && resolve_rank_key.is_none()
                                     && boost == 1.0
