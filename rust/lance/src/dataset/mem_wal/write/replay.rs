@@ -264,6 +264,15 @@ pub(super) async fn replay_memtable_from_wal(
                     // Re-label to the current storage schema; entries written
                     // before deletes existed also need `_tombstone = false`.
                     let storage_schema = active.schema().clone();
+                    if entry
+                        .batches
+                        .iter()
+                        .any(|batch| batch.schema().fields() != storage_schema.fields())
+                    {
+                        // Reconciliation of older schemas can materialize
+                        // wide null arrays. Give it the frontier to itself.
+                        reader.shed_followers_for_frontier();
+                    }
                     let batches = entry
                         .batches
                         .into_iter()

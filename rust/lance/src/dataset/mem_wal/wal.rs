@@ -2120,6 +2120,15 @@ impl WalTailer {
         &self,
         entry_position: u64,
     ) -> Result<Option<(WalReadEntry, u64)>> {
+        let Some(bytes) = self.read_entry_bytes(entry_position).await? else {
+            return Ok(None);
+        };
+        let len = bytes.len() as u64;
+        self.decode_entry(entry_position, Cursor::new(bytes))
+            .map(|entry| Some((entry, len)))
+    }
+
+    async fn read_entry_bytes(&self, entry_position: u64) -> Result<Option<Bytes>> {
         let path = self
             .wal_dir
             .clone()
@@ -2140,9 +2149,7 @@ impl WalTailer {
                 path, self.shard_id, e
             ))
         })?;
-        let len = bytes.len() as u64;
-        self.decode_entry(entry_position, Cursor::new(bytes))
-            .map(|entry| Some((entry, len)))
+        Ok(Some(bytes))
     }
 
     fn decode_entry(

@@ -12,6 +12,54 @@ async fn rejects_short_and_oversized_bodies() {
     }
 }
 
+#[test]
+fn classifies_ordinary_compressed_dictionary_and_malformed_ipc() {
+    use arrow_array::builder::StringDictionaryBuilder;
+    use arrow_array::{ArrayRef, Int32Array, RecordBatch, types::Int8Type};
+    use arrow_ipc::{
+        CompressionType,
+        writer::{IpcWriteOptions, StreamWriter},
+    };
+
+    let encode = |batch: &RecordBatch, compression| {
+        let options = IpcWriteOptions::default()
+            .try_with_compression(compression)
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut writer =
+            StreamWriter::try_new_with_options(&mut bytes, batch.schema_ref(), options).unwrap();
+        writer.write(batch).unwrap();
+        writer.finish().unwrap();
+        drop(writer);
+        bytes
+    };
+    let classify = |bytes: &[u8]| classify_ipc(Cursor::new(bytes), bytes.len(), usize::MAX);
+    let batch = RecordBatch::try_from_iter([(
+        "value",
+        Arc::new(Int32Array::from(vec![7; 64])) as ArrayRef,
+    )])
+    .unwrap();
+    let plain = encode(&batch, None);
+    assert_eq!(classify(&plain), Some(IpcMemory::Bounded));
+    assert_eq!(
+        classify_ipc(Cursor::new(&plain), plain.len(), 1),
+        Some(IpcMemory::Compatibility)
+    );
+    let compressed = encode(&batch, Some(CompressionType::ZSTD));
+    assert_eq!(classify(&compressed), Some(IpcMemory::Compatibility));
+    // Corruption after a compressed message is still an error.
+    assert_eq!(classify(&compressed[..compressed.len() - 3]), None);
+    let mut dictionary = StringDictionaryBuilder::<Int8Type>::new();
+    dictionary.append("wal").unwrap();
+    let batch =
+        RecordBatch::try_from_iter([("value", Arc::new(dictionary.finish()) as ArrayRef)]).unwrap();
+    assert_eq!(
+        classify(&encode(&batch, None)),
+        Some(IpcMemory::Compatibility)
+    );
+    assert_eq!(classify(&i32::MAX.to_le_bytes()), None);
+}
+
 #[cfg(feature = "aws")]
 mod s3 {
     use std::collections::HashMap;
@@ -735,6 +783,37 @@ mod s3 {
         assert_eq!(wal.head_requests().await, 0);
     }
 
+    #[rstest]
+    #[case::ranged(false)]
+    #[case::point_fallback(true)]
+    #[tokio::test]
+    #[serial(wal_prefetch)]
+    async fn verified_replay_rejects_invalid_ipc_before_decode(#[case] fallback: bool) {
+        let wal = MockWal::new().await;
+        let bytes = i32::MAX.to_le_bytes().to_vec();
+        if !fallback {
+            wal.get_range_prefix(1, bytes.clone(), MIN_BUDGETED_PREFIX_BYTES, Duration::ZERO)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(wal.key(1)))
+            .and(|request: &Request| !request.headers.contains_key("range"))
+            .respond_with(metadata(200, ETAG).set_body_bytes(bytes))
+            .mount(&wal.server)
+            .await;
+        let used = AtomicBool::new(false);
+        let verified = VerifiedReplayPrefetch::new(
+            &wal.tailer.storage,
+            16 * MIN_BUDGETED_PREFIX_BYTES as usize,
+        );
+        let mut reader =
+            WalReplayReader::with_verified_prefetch(&wal.tailer, 1, Some(5), &used, Some(verified));
+        let error = reader.read_entry(1).await.unwrap_err();
+        assert!(error.to_string().contains("invalid IPC framing"));
+        assert_eq!(wal.full_get_requests_for(1).await, usize::from(fallback));
+        assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
+    }
+
     #[tokio::test]
     #[serial(wal_prefetch)]
     async fn overlaps_real_keys_with_zero_heads_and_default_16mib_range() {
@@ -797,6 +876,11 @@ mod s3 {
         let slot = reader.read_entry(2).await.unwrap();
         assert_eq!(slot.as_ref().map(id), present.then_some(2));
         assert!(reader.window.is_none());
+        assert_eq!(
+            PREFETCH_SLOTS.available_permits(),
+            if present { 0 } else { PREFETCH_WIDTH }
+        );
+        drop(reader);
         assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
         assert!(used.load(Ordering::Relaxed));
     }
@@ -842,6 +926,9 @@ mod s3 {
         assert_eq!(id(&reader.read_entry(1).await.unwrap().unwrap()), 1);
         assert!(reader.window.is_none());
         assert_eq!(wal.full_get_requests_for(1).await, 1);
+        let competing_reader = WalReplayReader::new(&wal.tailer, 1, Some(5), &used);
+        assert!(competing_reader.window.is_none());
+        drop(reader);
         assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
     }
 
@@ -1072,6 +1159,15 @@ mod s3 {
         assert_eq!(result.as_ref().map(id), replacement_present.then_some(101));
         assert!(reader.window.is_none());
         assert!(used.load(Ordering::Relaxed));
+        assert_eq!(
+            PREFETCH_SLOTS.available_permits(),
+            if replacement_present {
+                0
+            } else {
+                PREFETCH_WIDTH
+            }
+        );
+        drop(reader);
         assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
     }
 
@@ -1220,6 +1316,10 @@ mod s3 {
             "process admission must stay held while fetching a giant tail"
         );
         assert!(reader.window.is_none());
+        // The returned giant is still held by the consumer until its
+        // generation flush and insertion complete.
+        let competing_reader = WalReplayReader::new(&wal.tailer, 1, Some(8), &used);
+        assert!(competing_reader.window.is_none());
 
         // Position 2 is read serially via whole-object GET and satisfies cooldown (1/1).
         assert_eq!(id(&reader.read_entry(2).await.unwrap().unwrap()), 2);
@@ -1248,6 +1348,39 @@ mod s3 {
             );
             assert_eq!(wal.full_get_requests_for(pos).await, 0);
         }
+        assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
+    }
+
+    #[tokio::test]
+    #[serial(wal_prefetch)]
+    async fn giant_entry_keeps_admission_while_consumption_is_pending() {
+        let wal = MockWal::new().await;
+        let allowance = 16 * MIN_BUDGETED_PREFIX_BYTES as usize;
+        let bytes = entry_with_payload(1, 4 * MIN_BUDGETED_PREFIX_BYTES as usize);
+        wal.mount_object(1, bytes, MIN_BUDGETED_PREFIX_BYTES, Duration::ZERO)
+            .await;
+        let used = AtomicBool::new(false);
+        let config = VerifiedReplayPrefetch::new(&wal.tailer.storage, allowance);
+        let mut reader =
+            WalReplayReader::with_verified_prefetch(&wal.tailer, 1, Some(5), &used, Some(config));
+        let consumer_stalled = tokio::sync::Notify::new();
+        let stalled = &consumer_stalled;
+        let mut consumption = Box::pin(async move {
+            let entry = reader.read_entry(1).await.unwrap().unwrap();
+            stalled.notify_one();
+            // Model a generation flush retaining this decoded entry before
+            // insertion, then cancel the recovery future.
+            std::future::pending::<()>().await;
+            drop(entry);
+        });
+        tokio::select! {
+            _ = &mut consumption => panic!("consumer completed while stalled"),
+            _ = consumer_stalled.notified() => {}
+        }
+        assert_eq!(wal.full_get_requests_for(1).await, 1);
+        let competing_reader = WalReplayReader::new(&wal.tailer, 1, Some(5), &used);
+        assert!(competing_reader.window.is_none());
+        drop(consumption);
         assert_eq!(PREFETCH_SLOTS.available_permits(), PREFETCH_WIDTH);
     }
 
