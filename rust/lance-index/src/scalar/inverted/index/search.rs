@@ -1868,6 +1868,8 @@ impl InvertedIndex {
                     let load_metrics = metrics.clone();
                     let load_memory_pool = memory_pool.clone();
                     let load_memory = memory.clone();
+                    let stored_ids_resolver =
+                        matches!(stable_resolver, Some(FtsStableRowIdResolver::StoredIds));
                     let load_stable_resolver = stable_resolver;
                     let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
                         let tokens = load_tokens.clone();
@@ -1981,17 +1983,14 @@ impl InvertedIndex {
                                 return Result::Ok(None);
                             };
                             let lengths_memory = lengths.pin_for_search(memory.as_deref())?;
-                            let scoped_rank_key = if let Some(resolver) = stable_resolver {
-                                let fragments = if resolver.needs_fragment_scope() {
-                                    address_projection
+                            let scoped_rank_key = match stable_resolver {
+                                Some(resolver @ FtsStableRowIdResolver::RowAddresses(_)) => {
+                                    let fragments = address_projection
                                         .candidate_fragment_scope(&visibility)
-                                        .await?
-                                } else {
-                                    RoaringBitmap::new()
-                                };
-                                Some(resolver.prepare(fragments).await?)
-                            } else {
-                                None
+                                        .await?;
+                                    Some(resolver.prepare(fragments).await?)
+                                }
+                                Some(FtsStableRowIdResolver::StoredIds) | None => None,
                             };
                             Result::Ok(Some((
                                 part,
@@ -2088,6 +2087,15 @@ impl InvertedIndex {
                                         None => Ok(Some(stored)),
                                     }
                                 };
+                                let monotonic_local_rank_key = exact_wand_score
+                                    && stored_ids_resolver
+                                    && after.is_none()
+                                    && scoped_rank_key.is_none()
+                                    && resolve_rank_key.is_none()
+                                    && boost == 1.0
+                                    && params.wand_factor == 1.0
+                                    && coordinates.is_empty()
+                                    && address_projection.is_strictly_ordered_row_addresses();
                                 let candidates = if exact_wand_score {
                                     part.bm25_search_modern_with_search_after(
                                         lengths.as_ref(),
@@ -2104,6 +2112,7 @@ impl InvertedIndex {
                                             resolve_row_addr: &resolver,
                                             boost,
                                         }),
+                                        monotonic_local_rank_key,
                                         &coordinates,
                                         memory.as_deref(),
                                         candidate_memory.as_ref(),
@@ -2121,6 +2130,7 @@ impl InvertedIndex {
                                         metrics.as_ref(),
                                         threshold,
                                         None,
+                                        false,
                                         &[],
                                         memory.as_deref(),
                                         candidate_memory.as_ref(),
@@ -2845,6 +2855,7 @@ impl InvertedIndex {
                                     metrics.as_ref(),
                                     threshold,
                                     None,
+                                    false,
                                     &[],
                                     memory.as_deref(),
                                     candidate_memory.as_ref(),
