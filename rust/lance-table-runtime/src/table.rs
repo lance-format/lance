@@ -767,7 +767,7 @@ impl<'a> TableView<'a> {
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
         self.ensure_branch_exists().await?;
-        let location = self
+        let mut location = self
             .state
             .commit_handler
             .resolve_latest_location(&self.state.base, &self.state.storage)
@@ -778,11 +778,13 @@ impl<'a> TableView<'a> {
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
-        let manifest = Table::get_manifest(
+        let (manifest, _) = Table::get_manifest_with_tail(
             &self.state.storage,
-            &location,
+            &mut location,
             &self.state.uri,
             &self.state.session,
+            None,
+            || {},
         )
         .await?;
         self.ensure_branch_exists().await?;
