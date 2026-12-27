@@ -790,7 +790,16 @@ impl TableBuilder {
                 Table::load_tagged_manifest(&storage, &mut location, &base.uri, &session).await?
             } else {
                 (
-                    Table::get_manifest(&storage, &location, &base.uri, &session).await?,
+                    Table::get_manifest_with_tail(
+                        &storage,
+                        &mut location,
+                        &base.uri,
+                        &session,
+                        None,
+                        || {},
+                    )
+                    .await?
+                    .0,
                     None,
                 )
             };

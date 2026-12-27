@@ -101,11 +101,11 @@ impl Dataset {
                 "The filter {expr} does not return a boolean"
             )));
         }
-        let all_fragments = self.fragment_bitmap().as_ref();
+        let all_fragments = self.table_view().current_fragment_bitmap();
         if all_fragments.is_empty()
             || self.manifest.data_storage_format.lance_file_format() == ConcreteFileVersion::V1
         {
-            return Ok((all_fragments.clone(), None));
+            return Ok((all_fragments.into_owned(), None));
         }
 
         let expr = Planner::new(schema).optimize_expr(expr)?;
@@ -115,7 +115,11 @@ impl Dataset {
             loaded: OnceCell::new(),
         };
         let candidates = self
-            .evaluate_fragment_filter(&expr, use_scalar_index.then_some(&indices))
+            .evaluate_fragment_filter(
+                &expr,
+                use_scalar_index.then_some(&indices),
+                all_fragments.as_ref(),
+            )
             .await?;
         Ok((candidates, indices.loaded.into_inner().map(|i| i.listing)))
     }
@@ -158,8 +162,8 @@ impl Dataset {
         &self,
         expr: &Expr,
         indices: Option<&LazyPruningIndices<'_>>,
+        all_fragments: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
-        let all_fragments = self.fragment_bitmap().as_ref();
         let columns = expr.column_refs();
         if columns.iter().any(|column| column.name == ROW_ADDR) {
             // Keep address and scalar predicates in the same boolean tree so a
@@ -167,23 +171,27 @@ impl Dataset {
             if let Expr::BinaryExpr(binary) = expr {
                 match binary.op {
                     Operator::And => {
-                        let left = self.evaluate_fragment_filter(&binary.left, indices).await?;
+                        let left = self
+                            .evaluate_fragment_filter(&binary.left, indices, all_fragments)
+                            .await?;
                         if left.is_empty() {
                             return Ok(left);
                         }
                         return Ok(left
                             & self
-                                .evaluate_fragment_filter(&binary.right, indices)
+                                .evaluate_fragment_filter(&binary.right, indices, all_fragments)
                                 .await?);
                     }
                     Operator::Or => {
-                        let left = self.evaluate_fragment_filter(&binary.left, indices).await?;
+                        let left = self
+                            .evaluate_fragment_filter(&binary.left, indices, all_fragments)
+                            .await?;
                         if &left == all_fragments {
                             return Ok(left);
                         }
                         return Ok(left
                             | self
-                                .evaluate_fragment_filter(&binary.right, indices)
+                                .evaluate_fragment_filter(&binary.right, indices, all_fragments)
                                 .await?);
                     }
                     _ => {}
@@ -213,7 +221,8 @@ impl Dataset {
         let Some(query) = create_filter_plan(expr.clone(), &indices.info, true)?.index_query else {
             return Ok(all_fragments.clone());
         };
-        self.evaluate_fragment_query(&query, indices).await
+        self.evaluate_fragment_query(&query, indices, all_fragments)
+            .await
     }
 
     #[async_recursion]
@@ -221,27 +230,37 @@ impl Dataset {
         &self,
         query: &ScalarIndexExpr,
         indices: &PruningIndices,
+        all_fragments: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
         Ok(match query {
             ScalarIndexExpr::Query(search) => {
-                self.fragment_candidates_for_search(search, indices).await?
+                self.fragment_candidates_for_search(search, indices, all_fragments)
+                    .await?
             }
             ScalarIndexExpr::And(left, right) => {
-                let left = self.evaluate_fragment_query(left, indices).await?;
+                let left = self
+                    .evaluate_fragment_query(left, indices, all_fragments)
+                    .await?;
                 if left.is_empty() {
                     return Ok(left);
                 }
-                left & self.evaluate_fragment_query(right, indices).await?
+                left & self
+                    .evaluate_fragment_query(right, indices, all_fragments)
+                    .await?
             }
             ScalarIndexExpr::Or(left, right) => {
-                let left = self.evaluate_fragment_query(left, indices).await?;
-                if &left == self.fragment_bitmap().as_ref() {
+                let left = self
+                    .evaluate_fragment_query(left, indices, all_fragments)
+                    .await?;
+                if &left == all_fragments {
                     return Ok(left);
                 }
-                left | self.evaluate_fragment_query(right, indices).await?
+                left | self
+                    .evaluate_fragment_query(right, indices, all_fragments)
+                    .await?
             }
             // A fragment may contain both matching and nonmatching rows.
-            ScalarIndexExpr::Not(_) => self.fragment_bitmap().as_ref().clone(),
+            ScalarIndexExpr::Not(_) => all_fragments.clone(),
         })
     }
 
@@ -249,6 +268,7 @@ impl Dataset {
         &self,
         search: &ScalarIndexSearch,
         indices: &PruningIndices,
+        all_fragments: &RoaringBitmap,
     ) -> Result<RoaringBitmap> {
         // Four in-flight segments overlap index I/O while bounding per-predicate work.
         const MAX_CONCURRENT_SEGMENT_READS: usize = 4;
@@ -258,7 +278,6 @@ impl Dataset {
             .iter()
             .filter(|index| index.name == search.index_name)
             .collect();
-        let all_fragments = self.fragment_bitmap().as_ref();
         let overlaid = overlaid_fragments(self.fragments());
         let mut unknown = RoaringBitmap::new();
         // Segment remapping must reuse this listing because a manifest without
@@ -1764,5 +1783,79 @@ mod tests {
         assert_candidates(&dataset, "price = 0", &[current_id]).await;
         assert_candidates(&dataset, "price > 100", &[current_id]).await;
         assert_candidates(&snapshot, "price = 0", &[0]).await;
+    }
+
+    #[tokio::test]
+    async fn test_split_planning_and_pruning_after_manifest_replacement() {
+        let mut old_ds = write_dataset(false).await;
+        build_segments(
+            &mut old_ds,
+            "price",
+            BuiltinIndexType::ZoneMap,
+            &[&[0, 1, 2]],
+        )
+        .await;
+
+        async fn plan_and_collect_rows(ds: &Dataset) -> (Vec<u32>, Vec<(i32, i32)>) {
+            let mut scan = ds.scan();
+            scan.project(&["price", "user_id"])
+                .unwrap()
+                .filter("price = 20")
+                .unwrap();
+            let splits = scan.plan_splits(&SplitOptions::default()).await.unwrap();
+            let split_frags: Vec<u32> = splits
+                .iter()
+                .flatten()
+                .map(|slice| slice.fragment_id)
+                .collect();
+            let mut rows = Vec::new();
+            for split in &splits {
+                let mut worker = scan.clone();
+                worker.with_fragment_slices(split).await.unwrap();
+                let batch = worker.try_into_batch().await.unwrap();
+                let prices = batch["price"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                let users = batch["user_id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap();
+                for i in 0..batch.num_rows() {
+                    rows.push((prices.value(i), users.value(i)));
+                }
+            }
+            rows.sort_unstable();
+            (split_frags, rows)
+        }
+
+        // Before replacement: only fragment 2 matches via ZoneMap.
+        assert_candidates(&old_ds, "price = 20", &[2]).await;
+        let (before_frags, before_rows) = plan_and_collect_rows(&old_ds).await;
+        assert_eq!(before_frags, vec![2]);
+        assert_eq!(before_rows, vec![(20, 2)]);
+
+        let mut new_ds = old_ds.clone();
+        let extra = record_batch!(
+            ("price", Int32, [Some(20), Some(30)]),
+            ("user_id", Int32, [3, 3])
+        )
+        .unwrap();
+        new_ds
+            .append(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(new_ds.fragments().len(), 4);
+
+        // Direct same-table manifest replacement leaves table_state.fragment_bitmap stale,
+        // yet pruning and split planning must include unindexed fragment 3 and its row.
+        old_ds.manifest = new_ds.manifest.clone();
+        assert_candidates(&old_ds, "price = 20", &[2, 3]).await;
+        let (after_frags, after_rows) = plan_and_collect_rows(&old_ds).await;
+        assert_eq!(after_frags, vec![2, 3]);
+        assert_eq!(after_rows, vec![(20, 2), (20, 3)]);
     }
 }

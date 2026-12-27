@@ -25,6 +25,8 @@ use crate::dataset::mem_wal::memtable::{CacheConfig, MemTable, pk_bloom_filter_b
 use crate::dataset::mem_wal::wal::WriterCursors;
 use crate::dataset::write::dictionary_budget::DictionaryValueBudget;
 
+mod views;
+
 /// Whether two maintained sets describe the same indexes.
 pub(super) fn same_index_set(current: &[MemIndexSpec], next: &[MemIndexSpec]) -> bool {
     if current.len() != next.len() {
@@ -52,17 +54,26 @@ fn pk_index_columns(pk_columns: &[String], pk_field_ids: &[i32]) -> Vec<(String,
         .collect()
 }
 
-/// Encode Arrow JSON and check column names, types and nullability before writing.
+/// Validate and encode JSON, reporting whether any views still need materializing.
 ///
-/// This is the only nullability check: nothing later rejects a bad null. It
-/// must run before the WAL append, or a bad batch would fail every replay.
+/// Check nullability here before appending, or a bad batch would fail every replay.
 pub(super) fn prepare_logical_batches(
     logical_schema: &Arc<ArrowSchema>,
     v2_0_schema: Option<&Schema>,
     batches: &mut [RecordBatch],
-) -> Result<()> {
+) -> Result<bool> {
+    let mut pending = false;
     for (i, batch) in batches.iter_mut().enumerate() {
-        prepare_logical_batch(logical_schema, v2_0_schema, i, batch)?;
+        let (_, has_views) = prepare_logical_batch(logical_schema, v2_0_schema, i, batch)?;
+        pending |= has_views;
+    }
+    Ok(pending)
+}
+
+/// Expand the validated view columns only after admission.
+pub(super) fn materialize_views(batches: &mut [RecordBatch], target: &ArrowSchema) -> Result<()> {
+    for (i, batch) in batches.iter_mut().enumerate() {
+        views::materialize(batch, target, i, false)?;
     }
     Ok(())
 }
@@ -94,7 +105,8 @@ fn prepare_logical_batch(
     v2_0_schema: Option<&Schema>,
     i: usize,
     batch: &mut RecordBatch,
-) -> Result<RecordBatch> {
+) -> Result<(RecordBatch, bool)> {
+    let mut view_fields = None;
     let schema = batch.schema();
     let mut json_columns = Vec::new();
     // Later steps match columns by position, so check names here too.
@@ -112,6 +124,30 @@ fn prepare_logical_batch(
                 expected.name()
             )));
         }
+        let expected = if expected.data_type() != actual.data_type()
+            && super::writer::contains_views(actual.data_type())
+        {
+            let input = views::input_field(expected, actual.data_type());
+            if input == *expected {
+                expected
+            } else {
+                // Arrow can skip checking nested names and metadata. Rebuilding
+                // this column would silently replace a conflicting declaration.
+                let array_type = batch.column(col).data_type();
+                if actual.data_type() != array_type {
+                    return Err(Error::invalid_input(format!(
+                        "batch {i} column '{}' declares {} but its array has type {array_type}",
+                        actual.name(),
+                        actual.data_type()
+                    )));
+                }
+                let fields = view_fields.get_or_insert_with(|| logical_schema.fields().to_vec());
+                fields[col] = input;
+                &fields[col]
+            }
+        } else {
+            expected
+        };
         // The table stores JSON as JSONB and a caller sends Arrow JSON text.
         // Encode a column only when that gives the type the table declares.
         // Every other column is left for the check below, so a string column
@@ -125,6 +161,14 @@ fn prepare_logical_batch(
             }
         }
     }
+    let pending = view_fields.is_some();
+    let logical_schema = match view_fields {
+        Some(fields) => Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            logical_schema.metadata().clone(),
+        )),
+        None => logical_schema.clone(),
+    };
     // Keep the encoded columns so the memtable and WAL store the same values
     // we validate here.
     if !json_columns.is_empty() && schema.fields().len() == logical_schema.fields().len() {
@@ -145,12 +189,11 @@ fn prepare_logical_batch(
         *batch = RecordBatch::try_new(Arc::new(schema), columns)
             .map_err(|e| Error::invalid_input(format!("batch {i}: {e}")))?;
     }
-    let logical =
-        RecordBatch::try_new(logical_schema.clone(), batch.columns().to_vec()).map_err(|e| {
-            Error::invalid_input(format!(
-                "batch {i} does not match the base table schema: {e}"
-            ))
-        })?;
+    let logical = RecordBatch::try_new(logical_schema, batch.columns().to_vec()).map_err(|e| {
+        Error::invalid_input(format!(
+            "batch {i} does not match the base table schema: {e}"
+        ))
+    })?;
     if let Some(lance_schema) = v2_0_schema {
         // File version 2.0 cannot store a null struct, so the flush would fail.
         let strategy = ArrayFieldEncodingStrategy::new();
@@ -158,7 +201,7 @@ fn prepare_logical_batch(
             strategy.validate_array(column.as_ref(), field)?;
         }
     }
-    Ok(logical)
+    Ok((logical, pending))
 }
 
 /// `field` with each JSON field in it reduced to its name and nullability.
@@ -353,7 +396,10 @@ impl WriterSchema {
 
     /// Derive the writer's schemas from the caller's, which should carry field
     /// ids under `lance:field_id`.
-    pub(super) fn try_new(schema: &ArrowSchema, index_specs: Vec<MemIndexSpec>) -> Result<Self> {
+    pub(in crate::dataset::mem_wal) fn try_new(
+        schema: &ArrowSchema,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
         // lance owns `_tombstone` and appends it here — idempotent across reopens.
         let tombstoned = schema_with_tombstone(schema);
         let pk_fields = Schema::try_from(tombstoned.as_ref())?;
@@ -463,12 +509,58 @@ impl WriterSchema {
         }
         Ok(indexes)
     }
+
+    /// Construct a read-only `MemTable` shell for WAL recovery before attaching
+    /// its recovery `IndexStore` under the shared index gate.
+    pub(super) fn new_read_only_memtable_shell(
+        &self,
+        generation: u64,
+        global_offset: usize,
+        max_memtable_batches: usize,
+    ) -> Result<MemTable> {
+        MemTable::with_capacity_at(
+            self.prepared.clone(),
+            generation,
+            self.pk_field_ids.clone(),
+            CacheConfig::default(),
+            max_memtable_batches,
+            global_offset,
+        )
+    }
+
+    /// Construct a read-only `IndexStore` (with `durability = None`, so
+    /// `visible_count() == indexed_count()`) for WAL recovery, invoking
+    /// `before_each` and `after_each` around each plugin construction.
+    pub(super) fn new_read_only_index_store<FBefore, FAfter>(
+        &self,
+        max_rows: usize,
+        max_batches: usize,
+        before_each: FBefore,
+        after_each: FAfter,
+    ) -> Result<IndexStore>
+    where
+        FBefore: FnMut(&str) -> Result<()>,
+        FAfter: FnMut(&IndexStore, &str) -> Result<()>,
+    {
+        let mut indexes = IndexStore::from_specs_for_recovery(
+            &self.index_specs,
+            &self.lance_schema,
+            max_rows,
+            max_batches,
+            before_each,
+            after_each,
+        )?;
+        if !self.pk_columns.is_empty() {
+            indexes.enable_pk_index(&pk_index_columns(&self.pk_columns, &self.pk_field_ids));
+        }
+        Ok(indexes)
+    }
 }
 
 /// A memtable-mode write, before it is shaped to its memtable's schema.
 ///
-/// Shaped under the writer lock, so a write checked against one schema cannot
-/// land in a memtable with another.
+/// The writer checks the schema under its lock before using the shaped rows.
+#[derive(Clone)]
 pub(super) enum Incoming {
     /// Rows in the logical schema.
     Rows(Vec<RecordBatch>),
@@ -507,19 +599,22 @@ impl Incoming {
     }
 
     /// Validate a write before a pressure-driven freeze. The schema can change
-    /// during admission, so the eventual insert still shapes under the lock.
+    /// during admission, so the eventual insert still checks the current schema.
     pub(super) fn validate_before_freeze(&mut self, schema: &WriterSchema) -> Result<()> {
         match self {
             Self::Rows(batches) => {
                 let has_blobs = schema.has_blob_v2();
                 for (i, batch) in batches.iter_mut().enumerate() {
                     // The caller may omit the field metadata identifying a Blob.
-                    let logical = prepare_logical_batch(
+                    let (mut logical, pending) = prepare_logical_batch(
                         &schema.logical,
                         schema.v2_0_schema.as_ref(),
                         i,
                         batch,
                     )?;
+                    if pending {
+                        views::materialize(&mut logical, &schema.logical, i, true)?;
+                    }
                     if has_blobs {
                         BlobPreprocessor::validate_mem_wal_batch(&logical)?;
                     }
@@ -550,11 +645,13 @@ impl Incoming {
     pub(super) fn shape(self, schema: &WriterSchema) -> Result<Vec<RecordBatch>> {
         match self {
             Self::Rows(mut batches) => {
-                prepare_logical_batches(
+                if prepare_logical_batches(
                     &schema.logical,
                     schema.v2_0_schema.as_ref(),
                     &mut batches,
-                )?;
+                )? {
+                    materialize_views(&mut batches, &schema.logical)?;
+                }
                 // Callers pass logical-shaped batches and never name
                 // `_tombstone`.
                 batches

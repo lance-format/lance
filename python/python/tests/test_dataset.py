@@ -973,6 +973,27 @@ def test_write_conflict_after_overwrite(tmp_path: Path, operation):
     assert exc_info.value.retryable is False
 
 
+@pytest.mark.parametrize("operation", ["delete", "update"])
+def test_write_contention_raises_commit_conflict(tmp_path: Path, operation):
+    data = pa.table({"id": range(8), "v": range(8)})
+    ds = lance.write_dataset(data, tmp_path)
+    stale = lance.dataset(tmp_path)
+    ds.update({"v": "v + 100"}, where="id < 4")
+
+    def write(dataset, retries):
+        if operation == "delete":
+            dataset.delete("id < 4", conflict_retries=retries)
+        else:
+            dataset.update({"v": "v + 1"}, where="id < 4", conflict_retries=retries)
+
+    with pytest.raises(CommitConflictError) as exc_info:
+        write(stale, 0)
+    assert exc_info.value.retryable is True
+
+    write(stale, 10)
+    assert stale.version == ds.version + 1
+
+
 def test_write_dataset_conflict_after_overwrite(tmp_path: Path):
     data = pa.table({"id": range(8)})
     ds = lance.write_dataset(data, tmp_path, max_rows_per_file=4)

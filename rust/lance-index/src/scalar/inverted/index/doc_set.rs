@@ -216,6 +216,16 @@ impl NumTokens {
             Self::Shared(values) => values.inner().capacity(),
         }
     }
+
+    fn as_mut_vec(&mut self) -> &mut Vec<u32> {
+        if let Self::Shared(values) = self {
+            *self = Self::Owned(values.to_vec());
+        }
+        match self {
+            Self::Owned(values) => values,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
 }
 
 // DocSet is a mapping from row ids to the number of tokens in the document
@@ -460,6 +470,83 @@ impl DocSet {
         block_max_scores
     }
 
+    pub(crate) fn clear_reverse_lookup(&mut self) {
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.row_ids.shrink_to_fit();
+        self.num_tokens.as_mut_vec().shrink_to_fit();
+        for col in &mut self.doc_indices {
+            col.shrink_to_fit();
+        }
+        self.inv.shrink_to_fit();
+    }
+
+    pub(crate) fn batch_schema_for(
+        identity_column: &str,
+        coord_rank: usize,
+    ) -> Arc<arrow_schema::Schema> {
+        let mut fields = vec![
+            arrow_schema::Field::new(identity_column, DataType::UInt64, false),
+            arrow_schema::Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+        ];
+        for rank in 0..coord_rank {
+            fields.push(arrow_schema::Field::new(
+                doc_index_storage_column(rank),
+                DataType::UInt32,
+                false,
+            ));
+        }
+        Arc::new(arrow_schema::Schema::new(fields))
+    }
+
+    pub(crate) fn coord_rank(&self) -> usize {
+        self.doc_indices.len()
+    }
+
+    pub(crate) fn batch_schema(&self, identity_column: &str) -> Arc<arrow_schema::Schema> {
+        Self::batch_schema_for(identity_column, self.doc_indices.len())
+    }
+
+    pub(crate) fn to_batch_range(
+        &self,
+        identity_column: &str,
+        range: std::ops::Range<usize>,
+    ) -> Result<RecordBatch> {
+        let schema = self.batch_schema(identity_column);
+        if range.start > range.end
+            || range.end > self.row_ids.len()
+            || range.end > self.num_tokens.len()
+            || self.doc_indices.iter().any(|c| range.end > c.len())
+        {
+            return Err(Error::invalid_input(format!(
+                "DocSet::to_batch_range({}..{}) out of bounds for row_ids={}, num_tokens={}, doc_indices={:?}",
+                range.start,
+                range.end,
+                self.row_ids.len(),
+                self.num_tokens.len(),
+                self.doc_indices.iter().map(Vec::len).collect::<Vec<_>>(),
+            )));
+        }
+        let row_id_col = UInt64Array::from_iter_values(self.row_ids[range.clone()].iter().copied());
+        let num_tokens_col =
+            UInt32Array::from_iter_values(self.num_tokens[range.clone()].iter().copied());
+
+        let mut columns = Vec::with_capacity(2 + self.doc_indices.len());
+        columns.push(Arc::new(row_id_col) as ArrayRef);
+        columns.push(Arc::new(num_tokens_col) as ArrayRef);
+        for coordinates in &self.doc_indices {
+            columns.push(Arc::new(UInt32Array::from_iter_values(
+                coordinates[range.clone()].iter().copied(),
+            )) as ArrayRef);
+        }
+
+        let batch = RecordBatch::try_new(schema, columns)?;
+        Ok(batch)
+    }
+
     /// `identity_column` names the column the documents' identities are
     /// written under: [`ROW_ADDR`](lance_core::ROW_ADDR) from
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](crate::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION)
@@ -468,31 +555,7 @@ impl DocSet {
     /// The name has to match the version the segment will be labelled with --
     /// see `docs_identity_column_of`.
     pub fn to_batch(&self, identity_column: &str) -> Result<RecordBatch> {
-        let row_id_col = UInt64Array::from_iter_values(self.row_ids.iter().copied());
-        let num_tokens_col = UInt32Array::from_iter_values(self.num_tokens.iter().copied());
-
-        let mut fields = vec![
-            arrow_schema::Field::new(identity_column, DataType::UInt64, false),
-            arrow_schema::Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
-        ];
-        let mut columns = vec![
-            Arc::new(row_id_col) as ArrayRef,
-            Arc::new(num_tokens_col) as ArrayRef,
-        ];
-        for (rank, coordinates) in self.doc_indices.iter().enumerate() {
-            fields.push(arrow_schema::Field::new(
-                doc_index_storage_column(rank),
-                DataType::UInt32,
-                false,
-            ));
-            columns.push(
-                Arc::new(UInt32Array::from_iter_values(coordinates.iter().copied())) as ArrayRef,
-            );
-        }
-        let schema = arrow_schema::Schema::new(fields);
-
-        let batch = RecordBatch::try_new(Arc::new(schema), columns)?;
-        Ok(batch)
+        self.to_batch_range(identity_column, 0..self.len())
     }
 
     // Compaction and legacy queries can need the entire scoring DocSet.
@@ -538,6 +601,78 @@ impl DocSet {
         )?;
         docs.identity_column = identity;
         Ok(docs)
+    }
+
+    /// Load scoring columns for remap in bounded 65,536-row windows without
+    /// building or sorting the reverse `inv` lookup table (16 B/doc + sort
+    /// scratch), which remap never reads, and without holding the entire Arrow
+    /// input batch simultaneously with the output vectors.
+    pub(crate) async fn load_for_remap(reader: Arc<dyn IndexReader>) -> Result<Self> {
+        const DOC_LOAD_WINDOW_ROWS: usize = 65_536;
+
+        let identity = docs_identity_column_of(reader.as_ref())?;
+        let coord_fields = super::super::stored_document_coordinates(reader.schema());
+        let coord_names: Vec<&str> = coord_fields.iter().map(|f| f.name.as_str()).collect();
+        let mut columns = Vec::with_capacity(2 + coord_names.len());
+        columns.push(identity);
+        columns.push(NUM_TOKEN_COL);
+        columns.extend(coord_names.iter().copied());
+
+        let total_rows = reader.num_rows();
+        let mut row_ids = Vec::with_capacity(total_rows);
+        let mut num_tokens = Vec::with_capacity(total_rows);
+        let mut doc_indices: Vec<Vec<u32>> = (0..coord_names.len())
+            .map(|_| Vec::with_capacity(total_rows))
+            .collect();
+        let mut total_tokens = 0u64;
+
+        for win_start in (0..total_rows).step_by(DOC_LOAD_WINDOW_ROWS) {
+            let win_end = (win_start + DOC_LOAD_WINDOW_ROWS).min(total_rows);
+            let batch = reader
+                .read_range(win_start..win_end, Some(&columns))
+                .await?;
+            let row_id_col = batch[identity].as_primitive::<datatypes::UInt64Type>();
+            let num_tokens_col = batch[NUM_TOKEN_COL].as_primitive::<datatypes::UInt32Type>();
+            let batch_rows = row_id_col.len();
+            if num_tokens_col.len() != batch_rows {
+                return Err(Error::index(format!(
+                    "FTS doc_set length mismatch: {} row ids vs {} num_tokens",
+                    batch_rows,
+                    num_tokens_col.len()
+                )));
+            }
+            row_ids.extend_from_slice(row_id_col.values());
+            let tokens_slice = num_tokens_col.values();
+            num_tokens.extend_from_slice(tokens_slice);
+            for &t in tokens_slice.iter() {
+                total_tokens = total_tokens.saturating_add(t as u64);
+            }
+            for (rank, col_name) in coord_names.iter().enumerate() {
+                let column = batch.column_by_name(col_name).ok_or_else(|| {
+                    Error::index(format!("FTS doc_set missing coordinate column {col_name}"))
+                })?;
+                let values = column.as_primitive::<datatypes::UInt32Type>();
+                if values.len() != batch_rows {
+                    return Err(Error::index(format!(
+                        "FTS doc_set coordinate column {col_name} length mismatch: expected {batch_rows}, got {}",
+                        values.len()
+                    )));
+                }
+                doc_indices[rank].extend_from_slice(values.values());
+            }
+        }
+
+        Ok(Self {
+            row_ids,
+            num_tokens: NumTokens::Owned(num_tokens),
+            doc_indices,
+            inv: Vec::new(),
+            total_tokens,
+            scoring_quantized: false,
+            norms: Arc::new(std::sync::OnceLock::new()),
+            row_ids_ascending: Arc::new(std::sync::OnceLock::new()),
+            identity_column: identity,
+        })
     }
 
     /// Additive sibling of [`Self::load`] for mappings that require
@@ -800,6 +935,235 @@ impl DocSet {
         removed
     }
 
+    /// Remap row identities in place without allocating duplicate `DocSet`
+    /// arrays or a whole-partition translation `HashMap`.
+    ///
+    /// Returns `(removed_doc_ids, row_ids_changed)` where `row_ids_changed` is
+    /// true when any surviving document's identity changed or any document was
+    /// removed.
+    pub(crate) async fn remap_streaming_with_changed(
+        &mut self,
+        mapping: crate::scalar::RowAddrTranslatorRef<'_>,
+    ) -> Result<(Vec<u32>, bool)> {
+        const TRANSLATION_CHUNK_ROWS: usize = 65_536;
+
+        let len = self.row_ids.len();
+        let mut removed = Vec::new();
+        let mut row_ids_changed = false;
+        let mut write_idx = 0usize;
+        let mut total_tokens = 0u64;
+
+        // Grow `removed` in amortized O(1) steps while clamping capacity to
+        // `<= len` (never geometrically overshooting the `len * 4` byte budget
+        // and allocating 0 bytes when no documents are removed).
+        let push_removed = |vec: &mut Vec<u32>, doc_id: u32| {
+            if vec.len() == vec.capacity() {
+                let remaining = len.saturating_sub(vec.len()).max(1);
+                let grow = vec.capacity().max(1024).min(remaining);
+                vec.reserve_exact(grow);
+            }
+            vec.push(doc_id);
+        };
+
+        self.invalidate_norms();
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+
+        let num_tokens = self.num_tokens.as_mut_vec();
+        match mapping {
+            crate::scalar::RowAddrTranslatorRef::Sync(remap) => {
+                for read_idx in 0..len {
+                    let row_id = self.row_ids[read_idx];
+                    match remap.get(row_id) {
+                        Some(None) => {
+                            push_removed(&mut removed, read_idx as u32);
+                            row_ids_changed = true;
+                        }
+                        Some(Some(new_row_id)) => {
+                            if new_row_id != row_id {
+                                row_ids_changed = true;
+                            }
+                            self.row_ids[write_idx] = new_row_id;
+                            let nt = num_tokens[read_idx];
+                            num_tokens[write_idx] = nt;
+                            for coords in &mut self.doc_indices {
+                                coords[write_idx] = coords[read_idx];
+                            }
+                            total_tokens += nt as u64;
+                            write_idx += 1;
+                        }
+                        None => {
+                            if write_idx != read_idx {
+                                self.row_ids[write_idx] = row_id;
+                                let nt = num_tokens[read_idx];
+                                num_tokens[write_idx] = nt;
+                                for coords in &mut self.doc_indices {
+                                    coords[write_idx] = coords[read_idx];
+                                }
+                                total_tokens += nt as u64;
+                            } else {
+                                total_tokens += num_tokens[read_idx] as u64;
+                            }
+                            write_idx += 1;
+                        }
+                    }
+                }
+            }
+            other => {
+                for chunk_start in (0..len).step_by(TRANSLATION_CHUNK_ROWS) {
+                    let chunk_end = (chunk_start + TRANSLATION_CHUNK_ROWS).min(len);
+                    let translated = other
+                        .remap_row_addrs(&self.row_ids[chunk_start..chunk_end])
+                        .await?;
+                    if translated.len() != chunk_end - chunk_start {
+                        return Err(Error::internal(format!(
+                            "row-ID remapper returned {} results for {} inputs",
+                            translated.len(),
+                            chunk_end - chunk_start
+                        )));
+                    }
+                    for (offset, target) in translated.into_iter().enumerate() {
+                        let read_idx = chunk_start + offset;
+                        let old_row_id = self.row_ids[read_idx];
+                        match target {
+                            None => {
+                                push_removed(&mut removed, read_idx as u32);
+                                row_ids_changed = true;
+                            }
+                            Some(new_row_id) => {
+                                if new_row_id != old_row_id {
+                                    row_ids_changed = true;
+                                }
+                                if write_idx != read_idx || new_row_id != old_row_id {
+                                    self.row_ids[write_idx] = new_row_id;
+                                }
+                                let nt = num_tokens[read_idx];
+                                if write_idx != read_idx {
+                                    num_tokens[write_idx] = nt;
+                                    for coords in &mut self.doc_indices {
+                                        coords[write_idx] = coords[read_idx];
+                                    }
+                                }
+                                total_tokens += nt as u64;
+                                write_idx += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.row_ids.truncate(write_idx);
+        num_tokens.truncate(write_idx);
+        for coords in &mut self.doc_indices {
+            coords.truncate(write_idx);
+        }
+        self.total_tokens = total_tokens;
+        Ok((removed, row_ids_changed))
+    }
+
+    /// Filter surviving documents in place without allocating an auxiliary
+    /// deletion `HashMap` or reverse lookup (`inv`), returning sorted removed
+    /// original `doc_id`s with capacity strictly bounded to `<= orig_len`.
+    pub(crate) fn retain_in_place(&mut self, mut keep: impl FnMut(u64) -> bool) -> Vec<u32> {
+        let len = self.row_ids.len();
+        let mut removed = Vec::new();
+        let mut write_idx = 0usize;
+        let mut total_tokens = 0u64;
+
+        let push_removed = |vec: &mut Vec<u32>, doc_id: u32| {
+            if vec.len() == vec.capacity() {
+                let remaining = len.saturating_sub(vec.len()).max(1);
+                let grow = vec.capacity().max(1024).min(remaining);
+                vec.reserve_exact(grow);
+            }
+            vec.push(doc_id);
+        };
+
+        self.invalidate_norms();
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+
+        let num_tokens = self.num_tokens.as_mut_vec();
+        for read_idx in 0..len {
+            let row_id = self.row_ids[read_idx];
+            if !keep(row_id) {
+                push_removed(&mut removed, read_idx as u32);
+                continue;
+            }
+            let nt = num_tokens[read_idx];
+            if write_idx != read_idx {
+                self.row_ids[write_idx] = row_id;
+                num_tokens[write_idx] = nt;
+                for coords in &mut self.doc_indices {
+                    coords[write_idx] = coords[read_idx];
+                }
+            }
+            total_tokens += nt as u64;
+            write_idx += 1;
+        }
+
+        self.row_ids.truncate(write_idx);
+        num_tokens.truncate(write_idx);
+        for coords in &mut self.doc_indices {
+            coords.truncate(write_idx);
+        }
+        self.total_tokens = total_tokens;
+        removed
+    }
+
+    /// Translate `row_ids` in place via a synchronous remapper while keeping
+    /// `doc_id` positions aligned (tombstoning deleted entries as
+    /// `RowAddress::TOMBSTONE_ROW` and leaving `inv` empty).
+    pub(crate) fn remap_row_ids_in_place_tombstoning(&mut self, remapper: &dyn RowIdRemapper) {
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+        for row_id in &mut self.row_ids {
+            *row_id = remapper
+                .remap_row_id(*row_id)
+                .unwrap_or(RowAddress::TOMBSTONE_ROW);
+        }
+    }
+
+    /// Translate `row_ids` in place in bounded 65,536-row chunks via an
+    /// asynchronous batch remapper while keeping `doc_id` positions aligned
+    /// (tombstoning deleted entries as `RowAddress::TOMBSTONE_ROW` and leaving
+    /// `inv` empty).
+    pub(crate) async fn remap_row_ids_batch_in_place_tombstoning(
+        &mut self,
+        remapper: &dyn BatchRowIdRemapper,
+    ) -> Result<()> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        self.invalidate_row_ids_ascending();
+        self.inv.clear();
+        self.inv.shrink_to_fit();
+        const DOC_LOAD_WINDOW_ROWS: usize = 65_536;
+        let len = self.row_ids.len();
+        for chunk_start in (0..len).step_by(DOC_LOAD_WINDOW_ROWS) {
+            let chunk_end = (chunk_start + DOC_LOAD_WINDOW_ROWS).min(len);
+            let remapped = remapper
+                .remap_row_ids(&self.row_ids[chunk_start..chunk_end])
+                .await?;
+            if remapped.len() != chunk_end - chunk_start {
+                return Err(Error::internal(format!(
+                    "batch row-ID remapper returned {} results for {} inputs",
+                    remapped.len(),
+                    chunk_end - chunk_start
+                )));
+            }
+            for (slot, target) in self.row_ids[chunk_start..chunk_end]
+                .iter_mut()
+                .zip(remapped)
+            {
+                *slot = target.unwrap_or(RowAddress::TOMBSTONE_ROW);
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn num_tokens(&self, doc_id: u32) -> u32 {
         self.num_tokens[doc_id as usize]
@@ -946,5 +1310,26 @@ impl DocSet {
                 .map(|coordinates| coordinates.capacity() * std::mem::size_of::<u32>())
                 .sum::<usize>()
             + self.inv.capacity() * std::mem::size_of::<(u64, u32)>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lance_core::ROW_ADDR;
+
+    #[test]
+    fn test_from_num_tokens_only_to_batch_returns_error() {
+        let docs = DocSet::from_num_tokens_only(&UInt32Array::from(vec![3u32, 5]));
+        let err = docs
+            .to_batch(ROW_ADDR)
+            .expect_err("DocSet without row identities must return an error from to_batch");
+        assert!(matches!(err, Error::InvalidInput { .. }), "got {err:?}");
+
+        let empty = DocSet::from_num_tokens_only(&UInt32Array::from(Vec::<u32>::new()));
+        let batch = empty
+            .to_batch(ROW_ADDR)
+            .expect("empty DocSet should convert");
+        assert_eq!(batch.num_rows(), 0);
     }
 }
