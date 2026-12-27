@@ -8,7 +8,7 @@ mod update;
 
 use super::*;
 use crate::feature_flags::{FLAG_OBJECT_METADATA, FLAG_STABLE_ROW_IDS, FLAG_ZONE_WRITE_SEEDS};
-use crate::format::overlay::{OverlayCoverage, TOMBSTONE_FIELD_ID};
+use crate::format::overlay::{DataOverlayFile, OverlayCoverage, TOMBSTONE_FIELD_ID};
 use crate::format::pb;
 use crate::format::{
     DeletionFile, DeletionFileType, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -23,7 +23,7 @@ use crate::transaction::test_support::{
     tagged_entry,
 };
 use crate::transaction::{
-    DataOverlayGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
+    DataOverlayGroup, DataReplacementGroup, UpdateMode, UpdatedFragmentOffsets, validate_operation,
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::datatypes::Schema as LanceSchema;
