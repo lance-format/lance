@@ -510,65 +510,6 @@ async fn read_replay_boundary_epoch(
     }
 }
 
-#[cfg(test)]
-mod startup_read_tests {
-    use super::*;
-    use crate::dataset::mem_wal::util::{shard_wal_path, wal_entry_filename};
-    use bytes::Bytes;
-    use rstest::rstest;
-
-    enum AuxiliaryRead {
-        Lookahead,
-        Boundary,
-        SurvivingAnchor,
-    }
-
-    #[rstest]
-    #[case::lookahead(AuxiliaryRead::Lookahead)]
-    #[case::boundary(AuxiliaryRead::Boundary)]
-    #[case::surviving_anchor(AuxiliaryRead::SurvivingAnchor)]
-    #[tokio::test]
-    async fn verified_startup_rejects_malformed_auxiliary_ipc(#[case] read: AuxiliaryRead) {
-        let storage = Arc::new(Storage::memory());
-        let path = Path::from("dataset");
-        let shard_id = Uuid::new_v4();
-        let malformed_position = 2;
-        let malformed = Bytes::copy_from_slice(&i32::MAX.to_le_bytes());
-        storage
-            .put_payload(
-                &shard_wal_path(&path, "", &shard_id).join(wal_entry_filename(malformed_position)),
-                malformed.into(),
-            )
-            .await
-            .unwrap();
-        let verified = VerifiedReplayPrefetch::new(&storage, 16 * 1024 * 1024);
-        let tailer = WalTailer::new(storage, path, "", shard_id);
-        let used = AtomicBool::new(false);
-        let mut reader =
-            WalReplayReader::with_verified_prefetch(&tailer, 1, Some(8), &used, Some(verified));
-        let error = match read {
-            AuxiliaryRead::Lookahead => {
-                find_next_generation_position(&mut reader, 1, Some(8), 0, None, 2, shard_id)
-                    .await
-                    .unwrap_err()
-            }
-            AuxiliaryRead::Boundary => {
-                read_replay_boundary_epoch(&mut reader, 2, Some(8), 4, 2, shard_id)
-                    .await
-                    .unwrap_err()
-            }
-            AuxiliaryRead::SurvivingAnchor => {
-                read_replay_boundary_epoch(&mut reader, 3, Some(8), 4, 2, shard_id)
-                    .await
-                    .unwrap_err()
-            }
-        };
-        assert!(error.to_string().contains(&format!(
-            "WAL entry at position {malformed_position} for shard {shard_id} has invalid IPC framing"
-        )));
-    }
-}
-
 /// Index the batches a replayed memtable holds.
 ///
 /// Replay inserts without indexing, and the flush builds the primary-key
@@ -1676,4 +1617,63 @@ async fn recover_shard_attempt(
         },
         lease,
     )))))
+}
+
+#[cfg(test)]
+mod startup_read_tests {
+    use super::*;
+    use crate::dataset::mem_wal::util::{shard_wal_path, wal_entry_filename};
+    use bytes::Bytes;
+    use rstest::rstest;
+
+    enum AuxiliaryRead {
+        Lookahead,
+        Boundary,
+        SurvivingAnchor,
+    }
+
+    #[rstest]
+    #[case::lookahead(AuxiliaryRead::Lookahead)]
+    #[case::boundary(AuxiliaryRead::Boundary)]
+    #[case::surviving_anchor(AuxiliaryRead::SurvivingAnchor)]
+    #[tokio::test]
+    async fn verified_startup_rejects_malformed_auxiliary_ipc(#[case] read: AuxiliaryRead) {
+        let storage = Arc::new(Storage::memory());
+        let path = Path::from("dataset");
+        let shard_id = Uuid::new_v4();
+        let malformed_position = 2;
+        let malformed = Bytes::copy_from_slice(&i32::MAX.to_le_bytes());
+        storage
+            .put_payload(
+                &shard_wal_path(&path, "", &shard_id).join(wal_entry_filename(malformed_position)),
+                malformed.into(),
+            )
+            .await
+            .unwrap();
+        let verified = VerifiedReplayPrefetch::new(&storage, 16 * 1024 * 1024);
+        let tailer = WalTailer::new(storage, path, "", shard_id);
+        let used = AtomicBool::new(false);
+        let mut reader =
+            WalReplayReader::with_verified_prefetch(&tailer, 1, Some(8), &used, Some(verified));
+        let error = match read {
+            AuxiliaryRead::Lookahead => {
+                find_next_generation_position(&mut reader, 1, Some(8), 0, None, 2, shard_id)
+                    .await
+                    .unwrap_err()
+            }
+            AuxiliaryRead::Boundary => {
+                read_replay_boundary_epoch(&mut reader, 2, Some(8), 4, 2, shard_id)
+                    .await
+                    .unwrap_err()
+            }
+            AuxiliaryRead::SurvivingAnchor => {
+                read_replay_boundary_epoch(&mut reader, 3, Some(8), 4, 2, shard_id)
+                    .await
+                    .unwrap_err()
+            }
+        };
+        assert!(error.to_string().contains(&format!(
+            "WAL entry at position {malformed_position} for shard {shard_id} has invalid IPC framing"
+        )));
+    }
 }
