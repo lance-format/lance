@@ -4409,24 +4409,39 @@ async fn test_bm25_search_prepared_after_cold_sync_remapping_with_deletions_memo
     use crate::scalar::RowIdRemapper;
     use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
+    #[derive(Debug, Clone, Copy)]
+    enum DeletePattern {
+        InteriorMod3,
+        FirstAndMod3,
+        AllDead,
+        AlternatingAfter3Live,
+        SecondContainerAlternatingAfter3Live,
+    }
+
+    impl DeletePattern {
+        fn is_deleted(self, row_id: u64) -> bool {
+            match self {
+                Self::InteriorMod3 => row_id % 3 == 1,
+                Self::FirstAndMod3 => row_id == 0 || row_id % 3 == 1,
+                Self::AllDead => true,
+                Self::AlternatingAfter3Live => row_id >= 3 && (row_id & 1) == 1,
+                Self::SecondContainerAlternatingAfter3Live => row_id >= 65_539 && (row_id & 1) == 1,
+            }
+        }
+    }
+
     #[derive(Debug)]
     struct DeletingOffsetRemapper {
-        delete_first: bool,
-        delete_all: bool,
+        pattern: DeletePattern,
     }
 
     impl RowIdRemapper for DeletingOffsetRemapper {
         fn remap_row_id(&self, row_id: u64) -> Option<u64> {
-            if self.delete_all {
-                return None;
+            if self.pattern.is_deleted(row_id) {
+                None
+            } else {
+                Some(row_id + 100_000)
             }
-            if self.delete_first && row_id == 0 {
-                return None;
-            }
-            if row_id % 3 == 1 {
-                return None;
-            }
-            Some(row_id + 100_000)
         }
 
         fn remap_row_addrs_tree_map(
@@ -4452,18 +4467,27 @@ async fn test_bm25_search_prepared_after_cold_sync_remapping_with_deletions_memo
         }
     }
 
-    const N: usize = 16_384;
-    let containers = N.div_ceil(65_536);
-    let live_docs_upper = (N * std::mem::size_of::<u16>())
-        .min(containers * 8 * 1024)
-        .saturating_add(containers * 64);
-    let expected_budget = 2 * N * std::mem::size_of::<u64>() + live_docs_upper;
-
-    for (label, delete_first, delete_all) in [
-        ("interior_dead", false, false),
-        ("first_dead", true, false),
-        ("all_dead", false, true),
+    for (label, num_docs, pattern) in [
+        ("interior_dead", 16_384usize, DeletePattern::InteriorMod3),
+        ("first_dead", 16_384, DeletePattern::FirstAndMod3),
+        ("all_dead", 16_384, DeletePattern::AllDead),
+        (
+            "alternating_after_3_live",
+            65_536,
+            DeletePattern::AlternatingAfter3Live,
+        ),
+        (
+            "second_container_alternating_after_3_live",
+            65_536 + 16_384,
+            DeletePattern::SecondContainerAlternatingAfter3Live,
+        ),
     ] {
+        let containers = num_docs.div_ceil(65_536);
+        let live_docs_upper = (num_docs * std::mem::size_of::<u16>())
+            .min(containers * 8 * 1024)
+            .saturating_add(containers * 64);
+        let expected_budget = 2 * num_docs * std::mem::size_of::<u64>() + live_docs_upper;
+
         let storage = Arc::new(Storage::memory());
         let directory = lance_io::storage::Path::from(format!("cold_sync_remap_{label}"));
         let store = Arc::new(LanceIndexStore::new(
@@ -4471,14 +4495,12 @@ async fn test_bm25_search_prepared_after_cold_sync_remapping_with_deletions_memo
             directory,
             Arc::new(LanceCache::no_cache()),
         ));
-        let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+        let rows: Vec<(&str, &str, u64)> =
+            (0..num_docs as u64).map(|r| ("alpha", "beta", r)).collect();
         write_pair_partition(&store, 0, &rows).await;
         write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
 
-        let remapper: Arc<dyn RowIdRemapper> = Arc::new(DeletingOffsetRemapper {
-            delete_first,
-            delete_all,
-        });
+        let remapper: Arc<dyn RowIdRemapper> = Arc::new(DeletingOffsetRemapper { pattern });
         let index = InvertedIndex::load(store, Some(remapper), &LanceCache::no_cache())
             .await
             .unwrap();
@@ -4541,16 +4563,16 @@ async fn test_bm25_search_prepared_after_cold_sync_remapping_with_deletions_memo
             )
             .await
             .unwrap();
-        if delete_all {
+        if matches!(pattern, DeletePattern::AllDead) {
             assert!(hits.is_empty(), "all-dead remap must return 0 hits");
         } else {
             assert_eq!(hits.len(), 8, "live remap ({label}) must return 8 hits");
             for (addr, _) in &hits {
                 let orig = addr.checked_sub(100_000).expect("remapped offset");
-                assert_ne!(orig % 3, 1, "deleted interior row leaked ({label})");
-                if delete_first {
-                    assert_ne!(orig, 0, "deleted first row leaked ({label})");
-                }
+                assert!(
+                    !pattern.is_deleted(orig),
+                    "deleted row {orig} leaked ({label})"
+                );
             }
         }
         assert_eq!(
@@ -4562,13 +4584,20 @@ async fn test_bm25_search_prepared_after_cold_sync_remapping_with_deletions_memo
         let proj = docs
             .resident_address_projection()
             .expect("sync remapped projection must stay resident");
-        let expected_live = (0..N as u64)
-            .filter(|&r| !delete_all && !(delete_first && r == 0) && r % 3 != 1)
+        let expected_live = (0..num_docs as u64)
+            .filter(|&r| !pattern.is_deleted(r))
             .count();
         assert_eq!(
             proj.live_len(),
             expected_live,
             "live_docs cardinality mismatch ({label})"
+        );
+        let live_bytes = proj
+            .live_docs_serialized_size()
+            .expect("sync remapped projection must own live_docs bitmap");
+        assert!(
+            live_bytes <= live_docs_upper,
+            "live_docs representation size {live_bytes} exceeded reserved upper bound {live_docs_upper} ({label})"
         );
     }
 }

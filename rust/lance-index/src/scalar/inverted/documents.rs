@@ -1192,8 +1192,19 @@ impl VersionAddressProjection {
                 None => {
                     if all_live {
                         all_live = false;
-                        if doc_id > 0 {
-                            live_docs.insert_range(0..=(doc_id - 1) as u32);
+                        // Completed 65,536-doc prefix chunks will never receive
+                        // later `try_push` calls, so a 1-interval run container
+                        // stays 4 bytes. Populate the current partial chunk via
+                        // `try_push` so `roaring` builds a bounded array/bitmap
+                        // container (<= 8 KiB) instead of a run container that
+                        // never auto-converts on subsequent pushes.
+                        let full_chunks_end = doc_id & !0xFFFF;
+                        if full_chunks_end > 0 {
+                            live_docs.insert_range(0..(full_chunks_end as u32));
+                        }
+                        for prev in full_chunks_end..doc_id {
+                            let pushed = live_docs.try_push(prev as u32);
+                            debug_assert!(pushed.is_ok(), "doc_id indices are strictly ascending");
                         }
                     }
                     // The value in a dead slot is intentionally meaningless;
@@ -1310,6 +1321,14 @@ impl ResidentAddressProjection {
             .live_docs
             .as_ref()
             .map_or(self.len(), |live_docs| live_docs.len() as usize)
+    }
+
+    #[cfg(test)]
+    pub(super) fn live_docs_serialized_size(&self) -> Option<usize> {
+        self.projection
+            .live_docs
+            .as_ref()
+            .map(|live_docs| live_docs.serialized_size())
     }
 
     /// Inclusive minimum and maximum row addresses among live documents.
