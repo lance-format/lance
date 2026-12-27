@@ -4069,6 +4069,8 @@ def test_count_rows_with_saved_row_scope(tmp_path, scope, expected_ids):
     assert scoped.count_rows(filter=pc.field("id") >= 1) == expected
     assert scoped.count_rows(filter=sql, scalar_index_policy="auto") == expected
     assert scoped.count_rows(filter=sql) == expected
+    assert scoped.count_rows() == 6
+    assert scoped.count_rows(scalar_index_policy="auto") == 6
 
 
 @pytest.mark.parametrize("include_deleted", [None, False, True])
@@ -4084,6 +4086,7 @@ def test_count_rows_with_saved_include_deleted_rows(tmp_path, include_deleted):
     assert reopened.count_rows(filter=pc.field("id") >= 1) == len(expected_ids)
     assert reopened.count_rows(filter=sql) == len(expected_ids)
     assert reopened.count_rows() == 3
+    assert reopened.count_rows(scalar_index_policy="auto") == 3
 
 
 @pytest.mark.parametrize(
@@ -4114,6 +4117,16 @@ def test_count_rows_with_saved_search(tmp_path, options, expected):
     assert reopened.count_rows(filter=pc.field("id") >= 1) == expected
     assert reopened.count_rows(filter=sql) == expected
     assert reopened.count_rows() == 8
+    assert reopened.count_rows(scalar_index_policy="auto") == 8
+
+
+def test_unfiltered_count_rows_validates_index_policy(tmp_path):
+    dataset = lance.write_dataset(pa.table({"id": range(3)}), tmp_path)
+
+    with pytest.raises(ValueError, match="unknown scalar_index_policy"):
+        dataset.count_rows(scalar_index_policy="always")
+    with pytest.raises(ValueError, match="require_full"):
+        dataset.count_rows(scalar_index_policy="require_full")
 
 
 @pytest.mark.parametrize(
