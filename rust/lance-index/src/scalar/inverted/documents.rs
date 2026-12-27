@@ -1263,6 +1263,23 @@ impl ResidentAddressProjection {
         OrderedRowAddressProjection::try_new(self)
     }
 
+    /// Return whether live documents in this projection have strictly increasing
+    /// resolved row addresses with ascending `doc_id`.
+    ///
+    /// Both positive (`Ordered`) and negative (`Duplicate` / `OutOfOrder`) cache
+    /// verdicts return in O(1) without rescanning.
+    pub(super) fn is_strictly_ordered_row_addresses(&self) -> bool {
+        match self.cached_row_address_order() {
+            CachedRowAddressOrder::Ordered => true,
+            CachedRowAddressOrder::Duplicate | CachedRowAddressOrder::OutOfOrder => false,
+            CachedRowAddressOrder::Unknown => {
+                let validation = self.compute_ordered_validation();
+                self.publish_ordered_validation(&validation);
+                validation.is_ok()
+            }
+        }
+    }
+
     fn stored_address(&self, index: usize) -> u64 {
         match &self.addresses {
             ResidentAddressValues::Shared { values, .. } => values.value(index),
@@ -4276,6 +4293,46 @@ mod tests {
             expected
         );
         assert_eq!(projection.ordered_validation_visited_docs(), 6);
+    }
+
+    #[test]
+    fn is_strictly_ordered_row_addresses_caches_positive_and_negative_verdicts() {
+        // Strictly ordered: scans once, cached O(1) true thereafter.
+        let ordered = resident_row_address_projection_for_test(vec![10, 20, 30, 40]);
+        assert_eq!(ordered.ordered_validation_visited_docs(), 0);
+        assert!(ordered.is_strictly_ordered_row_addresses());
+        assert_eq!(ordered.ordered_validation_visited_docs(), 4);
+        assert!(ordered.is_strictly_ordered_row_addresses());
+        assert!(ordered.is_strictly_ordered_row_addresses());
+        assert_eq!(ordered.ordered_validation_visited_docs(), 4);
+
+        // Out-of-order: scans once up to failure, cached O(1) false thereafter.
+        let out_of_order = resident_row_address_projection_for_test(vec![10, 30, 20, 40]);
+        assert_eq!(out_of_order.ordered_validation_visited_docs(), 0);
+        assert!(!out_of_order.is_strictly_ordered_row_addresses());
+        assert_eq!(
+            out_of_order.cached_row_address_order(),
+            CachedRowAddressOrder::OutOfOrder
+        );
+        let visited_ooo = out_of_order.ordered_validation_visited_docs();
+        assert_eq!(visited_ooo, 3);
+        assert!(!out_of_order.is_strictly_ordered_row_addresses());
+        assert!(!out_of_order.is_strictly_ordered_row_addresses());
+        assert_eq!(out_of_order.ordered_validation_visited_docs(), visited_ooo);
+
+        // Duplicate: scans once up to failure, cached O(1) false thereafter.
+        let duplicate = resident_row_address_projection_for_test(vec![10, 20, 20, 30]);
+        assert_eq!(duplicate.ordered_validation_visited_docs(), 0);
+        assert!(!duplicate.is_strictly_ordered_row_addresses());
+        assert_eq!(
+            duplicate.cached_row_address_order(),
+            CachedRowAddressOrder::Duplicate
+        );
+        let visited_dup = duplicate.ordered_validation_visited_docs();
+        assert_eq!(visited_dup, 3);
+        assert!(!duplicate.is_strictly_ordered_row_addresses());
+        assert!(!duplicate.is_strictly_ordered_row_addresses());
+        assert_eq!(duplicate.ordered_validation_visited_docs(), visited_dup);
     }
 
     #[tokio::test]
