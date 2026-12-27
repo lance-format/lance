@@ -13,12 +13,14 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
 use chrono::Utc;
 use futures::TryStreamExt;
+use lance_arrow::json::{JsonArray, json_field};
 use lance_core::datatypes::BlobKind;
 use lance_core::{Error, ROW_ID};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::mem_wal::{CompactedSsTable, SsTable};
 use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
 use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
 use lance_table::feature_flags::{FLAG_MEM_WAL_GENERATION_ROOT_BASES, MANAGED_BLOBS_META_KEY};
 use serde_json::{Value, json};
@@ -4317,4 +4319,163 @@ async fn test_adopted_fts_segments_merge_with_each_other_and_the_base() {
         vec![json!("text")]
     );
     assert_text_indexed_once(&merged, &[1, 2, 3, 4]).await;
+}
+
+fn json_doc_schema() -> Arc<ArrowSchema> {
+    let id = Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
+        "lance-schema:unenforced-primary-key".to_string(),
+        "true".to_string(),
+    )]));
+    Arc::new(ArrowSchema::new(vec![id, json_field("doc", true)]))
+}
+
+fn json_doc_batch(rows: &[(i32, &str)]) -> RecordBatch {
+    RecordBatch::try_new(
+        json_doc_schema(),
+        vec![
+            Arc::new(Int32Array::from(
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            )),
+            Arc::new(
+                JsonArray::try_from_iter(rows.iter().map(|(_, doc)| Some(*doc)))
+                    .unwrap()
+                    .into_inner(),
+            ),
+        ],
+    )
+    .unwrap()
+}
+
+/// The ids of `batch`, sorted.
+fn sorted_ids(batch: &RecordBatch) -> Vec<i32> {
+    let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort();
+    ids
+}
+
+/// A JSON column is tokenized as JSON in the MemTable, in the segment its
+/// SSTable flushes and in the base, so a JSON-path query finds the same row at
+/// every stage of the row's life, and the adopted segment merges with the
+/// base's. Tokenized as text, the MemTable would also match row 3, whose
+/// `cherry` sits under another path.
+#[tokio::test]
+async fn test_json_fts_tokenizes_alike_from_memtable_to_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let base_uri = format!("{}/base", dir.path().to_str().unwrap());
+    let mut base = write(
+        &base_uri,
+        json_doc_batch(&[(1, r#"{"title": "apple tart"}"#)]),
+        None,
+    )
+    .await;
+    base.create_index(
+        &["doc"],
+        IndexType::Inverted,
+        Some("doc_fts".to_string()),
+        &InvertedIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    base.initialize_mem_wal()
+        .maintained_indexes(["doc_fts"])
+        .execute()
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted_document_tokenizers(&base, "doc_fts").await,
+        vec![json!("json")]
+    );
+    let dir_id = base.mem_wal_index_details().await.unwrap().unwrap().dir_id;
+    let shard_id = Uuid::new_v4();
+    let query = || {
+        FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("title,str,cherry".to_string()).with_column(Some("doc".to_string())),
+        ))
+    };
+
+    let config =
+        ShardWriterConfig::new(shard_id).with_max_wal_flush_interval(Duration::from_millis(5));
+    let base = Dataset::open(&base_uri).await.unwrap();
+    let writer = base.mem_wal_writer(shard_id, config).await.unwrap();
+    writer
+        .put(vec![json_doc_batch(&[
+            (2, r#"{"title": "cherry pie"}"#),
+            (3, r#"{"other": "cherry"}"#),
+        ])])
+        .await
+        .unwrap();
+    let mut memtable = writer.scan().await.unwrap();
+    memtable.full_text_search(query()).unwrap();
+    assert_eq!(
+        sorted_ids(&memtable.try_into_batch().await.unwrap()),
+        vec![2]
+    );
+
+    let fence = writer.force_freeze_active().await.unwrap();
+    assert_eq!(fence.frozen_generation(), Some(1));
+    fence.wait().await.unwrap();
+    let manifest = writer.manifest().await.unwrap().unwrap();
+    writer.close().await.unwrap();
+    let sstable = manifest
+        .sstables
+        .iter()
+        .find(|sstable| sstable.generation == 1)
+        .unwrap()
+        .clone();
+    let flushed = Dataset::open(&sstable_uri(&base_uri, &dir_id, &shard_id, &sstable.path))
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted_document_tokenizers(&flushed, "doc_fts").await,
+        vec![json!("json")]
+    );
+    let batch = flushed
+        .scan()
+        .full_text_search(query())
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(sorted_ids(&batch), vec![2]);
+
+    let base = Arc::new(Dataset::open(&base_uri).await.unwrap());
+    let outcome = CompactSsTablesByReference::new(
+        base,
+        &dir_id,
+        shard_id,
+        vec![SsTable::unmeasured(1, sstable.path)],
+    )
+    .execute()
+    .await
+    .unwrap();
+    let CompactByReferenceOutcome::Committed(stats) = outcome else {
+        panic!("expected a commit, got {outcome:?}");
+    };
+    assert_eq!(stats.adopted_index_segments, 1);
+    let mut base = Dataset::open(&base_uri).await.unwrap();
+    let batch = base
+        .scan()
+        .full_text_search(query())
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(sorted_ids(&batch), vec![2]);
+
+    base.optimize_indices(&OptimizeOptions::merge(2).index_names(vec!["doc_fts".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted_document_tokenizers(&base, "doc_fts").await,
+        vec![json!("json")]
+    );
+    let batch = base
+        .scan()
+        .full_text_search(query())
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(sorted_ids(&batch), vec![2]);
 }

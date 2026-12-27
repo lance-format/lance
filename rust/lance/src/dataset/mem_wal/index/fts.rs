@@ -67,6 +67,7 @@ use arrow_schema::Field as ArrowField;
 use crossbeam_skiplist::SkipMap;
 use fst::automaton::{Automaton, Levenshtein, Str};
 use fst::{IntoStreamer, Map, Streamer};
+use lance_arrow::json::{convert_lance_json_to_arrow, has_json_fields};
 use lance_bitpacking::{BitPacker, BitPacker4x};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::Schema as LanceSchema;
@@ -108,6 +109,21 @@ pub struct FtsEntry {
     pub doc_index: Option<Vec<u32>>,
     /// BM25 score for this document.
     pub score: f32,
+}
+
+/// The documents of `batch` for the index's field. A put batch carries a JSON
+/// column as stored JSONB, while the traversal reads JSON text: decode only the
+/// indexed column, as the base index build's scan does. A batch whose indexed
+/// column holds no JSON is read as is.
+fn extract_documents(resolved: &ResolvedFtsField, batch: &RecordBatch) -> Result<Vec<FtsDocument>> {
+    let schema = batch.schema_ref();
+    match schema.column_with_name(&resolved.root_column) {
+        Some((index, field)) if has_json_fields(field) => {
+            let decoded = convert_lance_json_to_arrow(&batch.project(&[index])?)?;
+            resolved.documents_from_batch(&decoded)
+        }
+        _ => resolved.documents_from_batch(batch),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -2175,7 +2191,7 @@ impl FtsMemIndex {
         let tail = self.state.load().tail.clone();
         let document_position_start = tail.doc_count();
         let resolved = self.resolve_field(batch)?;
-        let extracted_documents = resolved.documents_from_batch(batch)?;
+        let extracted_documents = extract_documents(resolved, batch)?;
 
         let mut tok_guard = self
             .writer_tokenizer
@@ -2338,11 +2354,11 @@ impl FtsMemIndex {
         };
         let resolved = self.resolve_field(first)?;
         let extracted: Vec<Result<Vec<FtsDocument>>> = if batches.len() == 1 {
-            vec![resolved.documents_from_batch(first)]
+            vec![extract_documents(resolved, first)]
         } else {
             batches
                 .par_iter()
-                .map(|(batch, _)| resolved.documents_from_batch(batch))
+                .map(|(batch, _)| extract_documents(resolved, batch))
                 .collect()
         };
         // The serial loop never reaches the batches after one that fails to
