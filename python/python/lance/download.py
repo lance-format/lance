@@ -58,6 +58,7 @@ def download_jieba():
         resp = requests.get(
             "https://github.com/messense/jieba-rs/raw/refs/heads/main/jieba/src/data/dict.txt"
         )
+        resp.raise_for_status()
         content = resp.content
         with open(os.path.join(dirname, "dict.txt"), "wb") as out:
             out.write(content)
