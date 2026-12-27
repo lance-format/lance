@@ -1490,18 +1490,58 @@ async fn test_r1_unsupported_if_match_with_suffix_and_v1_dictionary_stays_consis
     let (store2, _) = lance_io::storage::Storage::from_uri(uri2).await.unwrap();
     let gen2_bytes = store2.read_one_all(&manifest_path2).await.unwrap().to_vec();
 
+    let (store1, _) = lance_io::storage::Storage::from_uri(uri1).await.unwrap();
+    let gen1_etag = store1
+        .stat(&manifest_path1)
+        .await
+        .unwrap()
+        .e_tag
+        .expect("gen1 manifest ETag");
+
     let counters = Arc::new(RequestCounters::default());
     // Suffix GET enabled (`reject_suffix = false`), `If-Match` unsupported.
     counters.reject_if_match.store(true, Ordering::SeqCst);
     *counters.replace_after_manifest_get.lock().unwrap() =
         Some((manifest_path1.clone(), gen2_bytes));
 
+    // Use latest-version resolution (no `.with_version()`) so the open path uses
+    // `Ordinary(Storage)` with the listed ETag and enters `read_conditional_manifest_tail`
+    // -> `StorageError::NotSupported` -> partial `read_manifest_suffix` -> consistent
+    // full-object reread (rather than suffix-fused `PrefetchedTail`).
     let table = builder_with_counter(uri1, &counters, private_session(0, 0), Some(256))
-        .with_version(1)
         .load()
         .await
         .unwrap();
-    assert_eq!(counters.suffix_gets(), 1);
+    let gen2_etag = store1
+        .stat(&manifest_path1)
+        .await
+        .unwrap()
+        .e_tag
+        .expect("gen2 manifest ETag");
+    assert_ne!(
+        gen2_etag, gen1_etag,
+        "same-size replacement must advance the storage ETag"
+    );
+    assert_eq!(
+        counters.if_matches(),
+        1,
+        "latest-version open must attempt conditional read_conditional_manifest_tail before hitting NotSupported"
+    );
+    assert_eq!(
+        counters.suffix_gets(),
+        1,
+        "NotSupported fallback must attempt the partial suffix read before promoting to a full-object snapshot"
+    );
+    assert_eq!(
+        counters.manifest_gets(),
+        2,
+        "expected 1 partial suffix GET + 1 complete full-object reread, with zero extra body GETs"
+    );
+    assert_eq!(
+        table.state.manifest_location.e_tag.as_deref(),
+        Some(gen2_etag.as_str()),
+        "table state must carry generation B's ETag, never generation A's ETag paired with generation B's manifest"
+    );
     counters.reset();
     let loaded = table.load_index_metadata().await.unwrap();
     assert_eq!(
@@ -1553,6 +1593,14 @@ async fn test_r1_unsupported_if_match_with_suffix_and_v1_dictionary_stays_consis
     let (d_store2, _) = lance_io::storage::Storage::from_uri(d_uri2).await.unwrap();
     let d_gen2_bytes = d_store2.read_one_all(&d_path2).await.unwrap().to_vec();
 
+    let (d_store1, _) = lance_io::storage::Storage::from_uri(d_uri1).await.unwrap();
+    let d_gen1_etag = d_store1
+        .stat(&d_path1)
+        .await
+        .unwrap()
+        .e_tag
+        .expect("gen1 v1-dict manifest ETag");
+
     let d_counters = Arc::new(RequestCounters::default());
     d_counters.reject_suffix.store(true, Ordering::SeqCst);
     d_counters.reject_if_match.store(true, Ordering::SeqCst);
@@ -1560,10 +1608,19 @@ async fn test_r1_unsupported_if_match_with_suffix_and_v1_dictionary_stays_consis
     *d_counters.replace_after_manifest_get.lock().unwrap() = Some((d_path1, d_gen2_bytes));
 
     let d_table = builder_with_counter(d_uri1, &d_counters, private_session(0, 0), Some(256))
-        .with_version(1)
         .load()
         .await
         .unwrap();
+    assert_eq!(
+        d_counters.if_matches(),
+        1,
+        "V1 dictionary open must enter read_conditional_manifest_tail before hitting NotSupported"
+    );
+    assert_eq!(
+        d_table.state.manifest_location.e_tag.as_deref(),
+        Some(d_gen1_etag.as_str()),
+        "complete single-GET snapshot must preserve generation-1 ETag"
+    );
     assert_eq!(
         d_table.manifest().config.get("gen").map(String::as_str),
         Some("a".repeat(1024).as_str()),
