@@ -102,7 +102,7 @@ pub mod storage_options;
 pub(crate) mod test_utils;
 pub mod throttle;
 mod tracing;
-use crate::object_reader::{ConditionalGetSupport, SmallReader};
+use crate::object_reader::{ConditionalGetSupport, SmallReader, read_exact_range_stream};
 use crate::object_writer::{LocalWriter, WriteResult};
 use crate::scheduler::{SCHEDULER_ERROR_MODE_STORAGE_OPTION, SchedulerErrorMode};
 use crate::traits::{Writer, copy_reader_with_progress};
@@ -183,6 +183,42 @@ impl ListOptions {
 struct AdmittedCopySource {
     meta: ObjectMeta,
     conditions: Option<ConditionalGetSupport>,
+    route: BulkCopyRoute,
+}
+
+enum BulkCopyRoute {
+    Native,
+    SingleRangeStream,
+    BufferedRanges,
+}
+
+enum StreamCopyReader<'a> {
+    Buffered(Box<dyn Reader>),
+    SingleRange(&'a AdmittedCopySource),
+}
+
+impl AdmittedCopySource {
+    fn read_options(&self) -> GetOptions {
+        let mut options = GetOptions {
+            range: Some(0..self.meta.size),
+            ..Default::default()
+        };
+        // Keep body retries at the reader boundary even when the backend
+        // cannot supply a usable condition.
+        options.extensions.insert(SnapshotGet);
+        options.if_match =
+            self.meta.e_tag.clone().filter(|etag| {
+                strong_etag(etag) && self.conditions.is_none_or(|cap| cap.has_if_match)
+            });
+        if options.if_match.is_none() {
+            options.version = self.meta.version.clone().filter(|version| {
+                !version.is_empty()
+                    && version != "null"
+                    && self.conditions.is_none_or(|cap| cap.has_version)
+            });
+        }
+        options
+    }
 }
 
 /// State observed for one bulk copy. Streamed byte counts advance after the
@@ -2826,17 +2862,59 @@ impl Storage {
             && self.can_server_side_copy_to(destination_store)
     }
 
-    /// Whether an admitted bulk copy can use the provider's single-request copy.
+    /// Streaming read memory and optional single-write chunk limit for bulk copy.
+    /// Native provider copies have no streaming plan.
     #[doc(hidden)]
-    pub fn bulk_copy_uses_native_copy(
+    pub fn bulk_copy_read_plan(
         &self,
-        destination_store: &Self,
+        destination_store: Option<&Self>,
         source_size: u64,
         enabled: Option<bool>,
-    ) -> bool {
-        enabled.unwrap_or_else(|| parse_env_as_bool(SERVER_SIDE_COPY_ENABLED_ENV, false))
-            && self.can_server_side_copy_to(destination_store)
-            && Self::fits_native_copy(source_size, destination_store.max_single_copy_size)
+        admitted: bool,
+    ) -> Option<(u64, Option<u64>)> {
+        let enabled =
+            enabled.unwrap_or_else(|| parse_env_as_bool(SERVER_SIDE_COPY_ENABLED_ENV, false));
+        let chunk = self.max_iop_size().max(1);
+        match self.bulk_copy_route(destination_store, source_size, enabled, admitted) {
+            BulkCopyRoute::Native => None,
+            BulkCopyRoute::SingleRangeStream => Some((source_size, None)),
+            BulkCopyRoute::BufferedRanges => {
+                let peak = if admitted && !self.has_direct_local_paths() {
+                    // While writing the current range, the next read can hold
+                    // its assembly buffer and the incoming body chunk.
+                    source_size
+                        .min(chunk)
+                        .saturating_add(source_size.saturating_sub(chunk).min(chunk))
+                        .saturating_add(source_size.min(chunk))
+                } else {
+                    source_size.min(chunk.saturating_mul(2))
+                };
+                Some((peak, Some(chunk)))
+            }
+        }
+    }
+
+    fn bulk_copy_route(
+        &self,
+        destination_store: Option<&Self>,
+        source_size: u64,
+        enabled: bool,
+        admitted: bool,
+    ) -> BulkCopyRoute {
+        if let Some(destination_store) =
+            destination_store.filter(|dest| enabled && self.can_server_side_copy_to(dest))
+        {
+            if Self::fits_native_copy(source_size, destination_store.max_single_copy_size) {
+                return BulkCopyRoute::Native;
+            }
+            if admitted
+                && source_size >= crate::object_writer::initial_upload_size() as u64
+                && source_size <= self.max_iop_size().max(1)
+            {
+                return BulkCopyRoute::SingleRangeStream;
+            }
+        }
+        BulkCopyRoute::BufferedRanges
     }
 
     fn fits_native_copy(source_size: u64, limit: Option<u64>) -> bool {
@@ -2894,6 +2972,7 @@ impl Storage {
         }
 
         let source = {
+            ::tracing::debug!("requesting admitted copy source metadata");
             let head = diagnostics
                 .run(
                     CopyOperation::SourceMetadata,
@@ -2907,6 +2986,12 @@ impl Storage {
                 )
                 .await?;
             AdmittedCopySource {
+                route: self.bulk_copy_route(
+                    Some(destination_store),
+                    head.meta.size,
+                    native_copy_enabled,
+                    true,
+                ),
                 meta: head.meta,
                 conditions: head.extensions.get::<ConditionalGetSupport>().copied(),
             }
@@ -2918,8 +3003,7 @@ impl Storage {
                 meta.size
             )));
         }
-        if !self.bulk_copy_uses_native_copy(destination_store, meta.size, Some(native_copy_enabled))
-        {
+        if !matches!(source.route, BulkCopyRoute::Native) {
             return self
                 .copy_via_stream_inner(
                     source_path,
@@ -3255,38 +3339,36 @@ impl Storage {
 
         let (reader, source_size) = if let Some(source) = admitted_source {
             let meta = &source.meta;
-            let support = source.conditions;
-            let reader: Box<dyn Reader> = if self.has_direct_local_paths() {
-                self.open_admitted_range_reader(source_path, Some(meta.size))
-                    .await?
+            let source_size = crate::traits::checked_usize(meta.size)?;
+            if matches!(source.route, BulkCopyRoute::SingleRangeStream) {
+                (StreamCopyReader::SingleRange(source), source_size)
             } else {
-                let reader = CloudObjectReader::new_with_size_u64(
-                    self.inner.clone(),
-                    source_path.clone(),
-                    self.block_size,
-                    Some(meta.size),
-                    self.download_retry_count,
-                )?
-                .with_transport_stats(self.is_cloud())
-                .with_range_body_limit(true)
-                .with_io_parallelism(self.io_parallelism());
-                let reader =
-                    if let Some(etag) = meta.e_tag.as_deref().filter(|etag| {
-                        strong_etag(etag) && support.is_none_or(|cap| cap.has_if_match)
-                    }) {
+                let reader: Box<dyn Reader> = if self.has_direct_local_paths() {
+                    self.open_admitted_range_reader(source_path, Some(meta.size))
+                        .await?
+                } else {
+                    let reader = CloudObjectReader::new_with_size_u64(
+                        self.inner.clone(),
+                        source_path.clone(),
+                        self.block_size,
+                        Some(meta.size),
+                        self.download_retry_count,
+                    )?
+                    .with_transport_stats(self.is_cloud())
+                    .with_range_body_limit(true)
+                    .with_io_parallelism(self.io_parallelism());
+                    let options = source.read_options();
+                    let reader = if let Some(etag) = options.if_match.as_deref() {
                         reader.with_expected_generation(etag, meta.size)
-                    } else if let Some(version) = meta.version.as_deref().filter(|version| {
-                        !version.is_empty()
-                            && *version != "null"
-                            && support.is_none_or(|cap| cap.has_version)
-                    }) {
+                    } else if let Some(version) = options.version.as_deref() {
                         reader.with_expected_version(version, meta.size)
                     } else {
                         reader
                     };
-                Box::new(reader)
-            };
-            (reader, crate::traits::checked_usize(meta.size)?)
+                    Box::new(reader)
+                };
+                (StreamCopyReader::Buffered(reader), source_size)
+            }
         } else {
             let reader = self.open(source_path).await.map_err(|source| {
                 stream_copy_error("source open", source_path, destination_path, source)
@@ -3299,7 +3381,7 @@ impl Storage {
                 .map_err(|source| {
                     stream_copy_error("source metadata", source_path, destination_path, source)
                 })?;
-            (reader, source_size)
+            (StreamCopyReader::Buffered(reader), source_size)
         };
         Span::current().record("source_size", source_size as u64);
 
@@ -3321,8 +3403,77 @@ impl Storage {
         Span::current().record("read_chunk_size", read_chunk_size as u64);
         let uses_object_writer = destination_store.local_io != LocalIo::Direct
             || !destination_store.has_direct_local_paths();
+        let write_chunk = async |writer: &mut dyn Writer, offset: usize, bytes: &[u8]| {
+            diagnostics
+                .run(CopyOperation::Write { offset }, async {
+                    writer.write_all(bytes).await?;
+                    // Drive multipart creation while reads proceed. Already
+                    // submitted parts can continue in the background.
+                    if uses_object_writer && offset + bytes.len() < source_size {
+                        writer.flush().await?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                })
+                .await
+                .map_err(|source| {
+                    stream_copy_error(
+                        "destination write",
+                        source_path,
+                        destination_path,
+                        if uses_object_writer {
+                            Error::External {
+                                source: Box::new(source),
+                            }
+                        } else {
+                            local_error(source)
+                        },
+                    )
+                })?;
+            report(
+                source_size,
+                CopyEvent::Transferring((offset + bytes.len()) as u64),
+            );
+            Ok::<_, Error>(())
+        };
         let mut bytes_transferred = 0usize;
-        if source_size > 0 {
+        if let StreamCopyReader::SingleRange(source) = reader {
+            ::tracing::debug!(source_size, "streaming one admitted copy range");
+            diagnostics
+                .run(
+                    CopyOperation::ReadRange {
+                        start: 0,
+                        end: source_size,
+                    },
+                    async {
+                        let read_error = |source| {
+                            stream_copy_error("source read", source_path, destination_path, source)
+                        };
+                        let mut body = read_exact_range_stream(
+                            self.inner.clone(),
+                            source_path,
+                            source.read_options(),
+                            source.meta.size,
+                            self.download_retry_count,
+                        )
+                        .await
+                        .map_err(read_error)?;
+                        // Check EOF even after all expected bytes arrived. The stream
+                        // rejects excess chunks, and is dropped before shutdown.
+                        while let Some(bytes) = body.try_next().await.map_err(read_error)? {
+                            write_chunk(writer.as_mut(), bytes_transferred, &bytes).await?;
+                            bytes_transferred += bytes.len();
+                        }
+                        ::tracing::debug!(
+                            body_bytes = bytes_transferred,
+                            "read admitted copy range body"
+                        );
+                        Ok::<_, Error>(())
+                    },
+                )
+                .await?;
+        } else if let StreamCopyReader::Buffered(reader) = reader
+            && source_size > 0
+        {
             let first_range = 0..read_chunk_size.min(source_size);
             let mut current_range = first_range.clone();
             let read_range = |range: Range<usize>| {
@@ -3358,45 +3509,9 @@ impl Storage {
                         ))
                     })?;
 
-                let write_chunk = async {
-                    diagnostics
-                        .run(
-                            CopyOperation::Write {
-                                offset: current_range.start,
-                            },
-                            async {
-                                writer.write_all(&current_bytes).await?;
-                                // Keep polling multipart creation while the next read is in flight.
-                                // ObjectWriter::flush lets already spawned parts continue in parallel.
-                                if bytes_transferred < source_size && uses_object_writer {
-                                    writer.flush().await?;
-                                }
-                                Ok::<_, std::io::Error>(())
-                            },
-                        )
-                        .await
-                        .map_err(|source| {
-                            stream_copy_error(
-                                "destination write",
-                                source_path,
-                                destination_path,
-                                if uses_object_writer {
-                                    Error::External {
-                                        source: Box::new(source),
-                                    }
-                                } else {
-                                    local_error(source)
-                                },
-                            )
-                        })?;
-                    report(
-                        source_size,
-                        CopyEvent::Transferring(bytes_transferred as u64),
-                    );
-                    Ok::<_, Error>(())
-                };
+                let write = write_chunk(writer.as_mut(), current_range.start, &current_bytes);
                 if bytes_transferred == source_size {
-                    write_chunk.await?;
+                    write.await?;
                     break;
                 }
 
@@ -3406,7 +3521,7 @@ impl Storage {
                     .min(source_size);
                 let next_range = bytes_transferred..range_end;
                 let next_read = read_range(next_range.clone());
-                let (write_result, next_bytes) = tokio::join!(write_chunk, next_read);
+                let (write_result, next_bytes) = tokio::join!(write, next_read);
                 write_result?;
                 current_bytes = next_bytes.map_err(|source| {
                     stream_copy_error("source read", source_path, destination_path, source)
@@ -6140,11 +6255,30 @@ mod tests {
         pause_completion: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
         part_count: AtomicUsize,
         abort_count: AtomicUsize,
+        aborted: tokio::sync::Notify,
         native_copy_count: AtomicUsize,
+        pump_body: Option<PumpBody>,
+        pump_gets: AtomicUsize,
         delete_stream_count: AtomicUsize,
         delete_in_flight: AtomicUsize,
         /// High-water mark of concurrent deletions; 1 means serial.
         delete_max_in_flight: AtomicUsize,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum PumpBody {
+        Valid,
+        Short,
+        Oversized,
+        WrongRange,
+        ChangedSize,
+        Resume,
+        ChangedEtag,
+        ChangedVersion,
+        UnsupportedCondition,
+        UnsupportedInterrupted,
+        UnsupportedOnResume,
+        Pending,
     }
 
     /// Decrements the in-flight count when its stream is dropped.
@@ -6203,7 +6337,9 @@ mod tests {
 
         async fn abort(&mut self) -> StorageResult<()> {
             self.observations.abort_count.fetch_add(1, Ordering::SeqCst);
-            self.inner.abort().await
+            let result = self.inner.abort().await;
+            self.observations.aborted.notify_one();
+            result
         }
     }
 
@@ -6248,6 +6384,11 @@ mod tests {
         }
 
         async fn get_opts(&self, location: &Path, options: GetOptions) -> StorageResult<GetResult> {
+            if let Some(body) = self.observations.pump_body
+                && location.filename() == Some("source.bin")
+            {
+                return self.pump_get(location, options, body).await;
+            }
             let is_head = options.head;
             let mut result = self.inner.get_opts(location, options).await?;
             if is_head && location.filename() == Some("destination.bin") {
@@ -6334,6 +6475,103 @@ mod tests {
             opts: RenameOptions,
         ) -> StorageResult<()> {
             self.inner.rename_opts(from, to, opts).await
+        }
+    }
+
+    impl ObservedMultipartStore {
+        async fn pump_get(
+            &self,
+            location: &Path,
+            mut options: GetOptions,
+            body: PumpBody,
+        ) -> StorageResult<GetResult> {
+            let is_head = options.head;
+            let if_match = options.if_match.take();
+            let version = options.version.take();
+            let range = options.range.clone();
+            let mut result = self.inner.get_opts(location, options).await?;
+            let versioned = body == PumpBody::ChangedVersion;
+            let unsupported = matches!(
+                body,
+                PumpBody::UnsupportedCondition | PumpBody::UnsupportedInterrupted
+            );
+            result.meta.e_tag = Some(
+                if versioned {
+                    "W/\"source\""
+                } else {
+                    "\"source\""
+                }
+                .into(),
+            );
+            result.meta.version = versioned.then(|| "v1".into());
+            if unsupported {
+                result.extensions.insert(ConditionalGetSupport {
+                    has_if_match: false,
+                    has_version: false,
+                });
+            }
+            if is_head {
+                return Ok(result);
+            }
+            if unsupported {
+                assert!(if_match.is_none() && version.is_none());
+            } else if versioned {
+                assert_eq!(version.as_deref(), Some("v1"));
+            } else {
+                assert_eq!(if_match.as_deref(), Some("\"source\""));
+            }
+
+            let part_size = crate::object_writer::initial_upload_size();
+            if self.observations.pump_gets.fetch_add(1, Ordering::SeqCst) > 0 {
+                assert_eq!(range, Some(part_size as u64..result.meta.size));
+                match body {
+                    PumpBody::ChangedEtag => result.meta.e_tag = Some("\"changed\"".into()),
+                    PumpBody::ChangedVersion => result.meta.version = Some("v2".into()),
+                    PumpBody::UnsupportedOnResume => {
+                        result.extensions.insert(ConditionalGetSupport {
+                            has_if_match: false,
+                            has_version: false,
+                        });
+                    }
+                    _ => {}
+                }
+                return Ok(result);
+            }
+            assert_eq!(range, Some(0..result.meta.size));
+            if body == PumpBody::WrongRange {
+                result.range.start += 1;
+            }
+            if body == PumpBody::ChangedSize {
+                result.meta.size += 1;
+            }
+            let tail = result.meta.size as usize - part_size;
+            let first = futures::stream::iter([Ok(Bytes::from(vec![42; part_size]))]);
+            let rest = match body {
+                PumpBody::Short => futures::stream::empty().boxed(),
+                PumpBody::Oversized => {
+                    // Report excess after the expected bytes have arrived.
+                    futures::stream::iter([
+                        Ok(Bytes::from(vec![42; tail])),
+                        Ok(Bytes::from_static(b"x")),
+                    ])
+                    .boxed()
+                }
+                PumpBody::Resume
+                | PumpBody::ChangedEtag
+                | PumpBody::ChangedVersion
+                | PumpBody::UnsupportedInterrupted
+                | PumpBody::UnsupportedOnResume => {
+                    futures::stream::iter([Err(StorageError::Generic {
+                        store: "ObservedMultipartStore",
+                        source: "injected interrupted response".into(),
+                    })])
+                    .boxed()
+                }
+                PumpBody::Pending => futures::stream::pending().boxed(),
+                _ => futures::stream::iter([Ok(Bytes::from(vec![42; tail]))]).boxed(),
+            };
+            result.payload = crate::storage::GetResultPayload::Stream(first.chain(rest).boxed());
+            Ok(result)
         }
     }
 
@@ -6883,6 +7121,214 @@ mod tests {
         assert_eq!(
             store.read_one_all(&destination).await.unwrap().as_ref(),
             contents.as_slice()
+        );
+    }
+
+    #[rstest]
+    #[case::valid(PumpBody::Valid, false, 0, None, 1)]
+    #[case::short(PumpBody::Short, false, 0, Some("ended before"), 1)]
+    #[case::oversized(PumpBody::Oversized, false, 0, Some("exceeds remaining range"), 1)]
+    #[case::range(
+        PumpBody::WrongRange,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        1
+    )]
+    #[case::size(
+        PumpBody::ChangedSize,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        1
+    )]
+    #[case::resume(PumpBody::Resume, false, 0, None, 2)]
+    #[case::etag(
+        PumpBody::ChangedEtag,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        2
+    )]
+    #[case::version(
+        PumpBody::ChangedVersion,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        2
+    )]
+    #[case::unsupported_condition(PumpBody::UnsupportedCondition, false, 0, None, 1)]
+    #[case::unsupported_interrupted(
+        PumpBody::UnsupportedInterrupted,
+        false,
+        0,
+        Some("injected interrupted response"),
+        1
+    )]
+    #[case::unsupported_resume(
+        PumpBody::UnsupportedOnResume,
+        false,
+        0,
+        Some("admitted size, range or generation"),
+        2
+    )]
+    #[case::write_failure(PumpBody::Valid, true, 0, Some("injected multipart part failure"), 1)]
+    #[case::destination_size(PumpBody::Valid, false, 1, Some("destination size mismatch"), 1)]
+    #[tokio::test]
+    async fn test_admitted_single_range_copy(
+        #[case] body: PumpBody,
+        #[case] fail_parts: bool,
+        #[case] destination_size_adjustment: u64,
+        #[case] error_message: Option<&str>,
+        #[case] expected_gets: usize,
+    ) {
+        let observations = Arc::new(MultipartObservations {
+            pump_body: Some(body),
+            ..Default::default()
+        });
+        let part = crate::object_writer::initial_upload_size();
+        let size = part + 64;
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".into();
+        store.is_remote = true;
+        store.max_single_copy_size = Some(size as u64 - 1);
+        store.max_iop_size = size as u64;
+        store.download_retry_count =
+            usize::from(expected_gets > 1 || body == PumpBody::UnsupportedInterrupted);
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner: memory_backend(),
+            observations: observations.clone(),
+            fail_parts,
+            destination_size_adjustment,
+        });
+        let source = Path::from("source.bin");
+        let destination = Path::from("destination.bin");
+        let contents = vec![42; size];
+        store.put(&source, &contents).await.unwrap();
+
+        let plan = |store: &Storage, size, enabled, admitted| {
+            store.bulk_copy_read_plan(Some(store), size, Some(enabled), admitted)
+        };
+        assert_eq!(plan(&store, size as u64 - 1, true, true), None);
+        assert_eq!(
+            plan(&store, size as u64, true, true),
+            Some((size as u64, None))
+        );
+        assert!(
+            plan(&store, size as u64 + 1, true, true)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        assert!(plan(&store, size as u64, false, true).unwrap().1.is_some());
+        assert!(plan(&store, size as u64, true, false).unwrap().1.is_some());
+        let mut other_client = store.clone();
+        other_client.inner = memory_backend();
+        assert!(
+            store
+                .bulk_copy_read_plan(Some(&other_client), size as u64, Some(true), true)
+                .unwrap()
+                .1
+                .is_some()
+        );
+
+        let events = CopyEvents::default();
+        let result = store
+            .copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some(size as u64),
+                true,
+                Some(&events),
+            )
+            .await;
+        assert_eq!(observations.pump_gets.load(Ordering::SeqCst), expected_gets);
+        if let Some(message) = error_message {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+            assert!(
+                !events
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event.2 == CopyEvent::Complete)
+            );
+            if destination_size_adjustment == 0 {
+                assert!(!store.exists(&destination).await.unwrap());
+                if observations.part_count.load(Ordering::SeqCst) > 0 {
+                    tokio::time::timeout(Duration::from_secs(5), observations.aborted.notified())
+                        .await
+                        .unwrap();
+                    assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
+                }
+            }
+        } else {
+            assert_eq!(result.unwrap().size, size);
+            assert_eq!(
+                events.0.lock().unwrap().last().unwrap().2,
+                CopyEvent::Complete
+            );
+            assert_eq!(
+                store.read_one_all(&destination).await.unwrap().as_ref(),
+                contents.as_slice()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_admitted_single_range_cancellation_aborts_in_progress_upload() {
+        let observations = Arc::new(MultipartObservations {
+            pump_body: Some(PumpBody::Pending),
+            pause_first_part: Some(Default::default()),
+            ..Default::default()
+        });
+        let mut store = Storage::memory();
+        store.scheme = "test-cloud".into();
+        store.is_remote = true;
+        let size = crate::object_writer::initial_upload_size() + 64;
+        store.max_single_copy_size = Some(size as u64 - 1);
+        store.max_iop_size = size as u64;
+        store.inner = Arc::new(ObservedMultipartStore {
+            inner: memory_backend(),
+            observations: observations.clone(),
+            fail_parts: false,
+            destination_size_adjustment: 0,
+        });
+        let source = Path::from("source.bin");
+        let destination = Path::from("destination.bin");
+        store.put(&source, &vec![42; size]).await.unwrap();
+        let (diagnostics, _) = CopyDiagnostics::recording();
+        let events = CopyEvents(Default::default(), diagnostics.0);
+        {
+            let copy = store.copy_admitted_index_file_inner(
+                &source,
+                &store,
+                &destination,
+                Some(size as u64),
+                true,
+                Some(&events),
+            );
+            tokio::pin!(copy);
+            let (part_started, _) = observations.pause_first_part.as_ref().unwrap();
+            tokio::select! {
+                result = &mut copy => panic!("copy finished before cancellation: {result:?}"),
+                started = tokio::time::timeout(Duration::from_secs(5), part_started.notified()) => started.unwrap(),
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(5), observations.aborted.notified())
+            .await
+            .unwrap();
+        assert_eq!(observations.abort_count.load(Ordering::SeqCst), 1);
+        assert!(!store.exists(&destination).await.unwrap());
+        assert!(
+            !events
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|event| event.2 == CopyEvent::Complete)
         );
     }
 

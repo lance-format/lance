@@ -1472,24 +1472,20 @@ fn index_file_copy_bound(
         .as_any()
         .downcast_ref::<LanceIndexStore>()
         .map(|s| s.storage.as_ref());
-    if let (Some(source), Some(destination)) = (src_obj, dest_obj)
-        && source.bulk_copy_uses_native_copy(destination, file_size, server_side_copy_enabled)
-    {
-        return 0;
-    }
-    let read_chunk = src_obj
-        .map(|obj| obj.max_iop_size())
-        .unwrap_or(*lance_io::storage::DEFAULT_MAX_IOP_SIZE)
-        .max(1);
-    let read_peak = if admitted && src_obj.is_some_and(|source| !source.has_direct_local_paths()) {
-        // While writing the current range the reader may own both the next
-        // range's assembly buffer and its incoming body chunk.
-        file_size
-            .min(read_chunk)
-            .saturating_add(file_size.saturating_sub(read_chunk).min(read_chunk))
-            .saturating_add(file_size.min(read_chunk))
-    } else {
-        file_size.min(read_chunk.saturating_mul(2))
+    let (read_peak, write_chunk) = match src_obj {
+        Some(source) => match source.bulk_copy_read_plan(
+            dest_obj,
+            file_size,
+            server_side_copy_enabled,
+            admitted,
+        ) {
+            Some(plan) => plan,
+            None => return 0,
+        },
+        None => {
+            let chunk = (*lance_io::storage::DEFAULT_MAX_IOP_SIZE).max(1);
+            (file_size.min(chunk.saturating_mul(2)), Some(chunk))
+        }
     };
     if dest_obj.is_some_and(storage_uses_local_writer) {
         return usize::try_from(
@@ -1500,7 +1496,7 @@ fn index_file_copy_bound(
     let (write_peak, complete_peak) = object_writer_upload_peaks(
         dest_obj,
         file_size,
-        Some(read_chunk),
+        write_chunk,
         effective_upload_parallelism,
     );
     let total_peak = read_peak.saturating_add(write_peak).max(complete_peak);

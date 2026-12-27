@@ -1234,11 +1234,25 @@ impl InvertedIndexBuilder {
                                             )));
                                         }
                                         if !exclusive_mode && sequential_copy_peak > reserve_bytes {
+                                            tracing::debug!(
+                                                partition_id = part_id,
+                                                sequential_copy_peak,
+                                                reserve_bytes,
+                                                "deferred unchanged FTS partition copy for exclusive admission"
+                                            );
                                             drop(_budget_permit);
                                             return Result::Ok(
                                                 PartitionRemapResult::NeedsExclusiveRetry,
                                             );
                                         }
+                                        tracing::debug!(
+                                            partition_id = part_id,
+                                            parallel_copy_peak,
+                                            sequential_copy_peak,
+                                            allowed_parallel_bytes,
+                                            exclusive_mode,
+                                            "admitted sequential unchanged FTS partition copy"
+                                        );
                                         let posting_file = copy_file(&posting_src, p_sz).await?;
                                         let token_file = copy_file(&token_src, t_sz).await?;
                                         let doc_file = copy_file(&doc_src, d_sz).await?;
@@ -1253,6 +1267,13 @@ impl InvertedIndexBuilder {
                                             doc_file,
                                         ]));
                                     }
+                                    tracing::debug!(
+                                        partition_id = part_id,
+                                        parallel_copy_peak,
+                                        allowed_parallel_bytes,
+                                        exclusive_mode,
+                                        "admitted parallel unchanged FTS partition copy"
+                                    );
                                 }
                                 let (posting_file, token_file, doc_file) = tokio::try_join!(
                                     copy_file(&posting_src, p_sz),
