@@ -1179,20 +1179,22 @@ impl VersionAddressProjection {
 
         let mut addresses = Vec::with_capacity(raw.len());
         let mut all_live = true;
-        let mut live_doc_ids = Vec::new();
+        let mut live_docs = RoaringBitmap::new();
         for (doc_id, &address) in raw.values().iter().enumerate() {
             match remapper.remap_row_id(address) {
                 Some(current) => {
                     addresses.push(current);
                     if !all_live {
-                        live_doc_ids.push(doc_id as u32);
+                        let pushed = live_docs.try_push(doc_id as u32);
+                        debug_assert!(pushed.is_ok(), "doc_id indices are strictly ascending");
                     }
                 }
                 None => {
                     if all_live {
                         all_live = false;
-                        live_doc_ids.reserve(raw.len().saturating_sub(1));
-                        live_doc_ids.extend(0..(doc_id as u32));
+                        if doc_id > 0 {
+                            live_docs.insert_range(0..=(doc_id - 1) as u32);
+                        }
                     }
                     // The value in a dead slot is intentionally meaningless;
                     // callers must consult `live_docs` before reading it.
@@ -1200,14 +1202,8 @@ impl VersionAddressProjection {
                 }
             }
         }
-        let mut live_docs = RoaringBitmap::new();
-        if all_live {
-            if !raw.is_empty() {
-                live_docs.insert_range(0..=(raw.len() - 1) as u32);
-            }
-        } else {
-            live_docs = RoaringBitmap::from_sorted_iter(live_doc_ids)
-                .expect("doc_id indices are strictly ascending");
+        if all_live && !raw.is_empty() {
+            live_docs.insert_range(0..=(raw.len() - 1) as u32);
         }
         Ok(Self {
             addresses: AddressValues::Owned(Arc::new(addresses)),
@@ -1227,19 +1223,23 @@ impl VersionAddressProjection {
         remapper: Option<Arc<dyn RowIdRemapper>>,
         path: String,
         ordered_validation: Arc<AtomicU8>,
+        guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     ) -> Result<Self> {
         const CPU_OFFLOAD_MIN_DOCS: usize = 16_384;
         if remapper.is_some() && raw.len() >= CPU_OFFLOAD_MIN_DOCS {
-            spawn_cpu(move || {
-                Self::try_new(
+            let (projection, _guard) = spawn_cpu(move || {
+                let res = Self::try_new(
                     raw.as_ref(),
                     expected_num_docs,
                     remapper.as_deref(),
                     &path,
                     ordered_validation,
-                )
+                );
+                drop(raw);
+                res.map(|projection| (projection, guard))
             })
-            .await
+            .await?;
+            Ok(projection)
         } else {
             Self::try_new(
                 raw.as_ref(),
@@ -3481,6 +3481,7 @@ impl PartitionDocuments {
                     cached
                 } else {
                     let ordered_validation = Arc::clone(&self.ordered_validation);
+                    let remap_guard = chosen_reservation.clone();
                     let cached = index_cache
                         .get_or_insert_with_key(key, || async {
                             if let Some(remapping) = &self.batch_remapper {
@@ -3499,6 +3500,7 @@ impl PartitionDocuments {
                                     self.remapper.clone(),
                                     self.path.clone(),
                                     ordered_validation,
+                                    remap_guard,
                                 )
                                 .await
                             }
@@ -3512,6 +3514,7 @@ impl PartitionDocuments {
             existing.clone()
         } else {
             let ordered_validation = Arc::clone(&self.ordered_validation);
+            let remap_guard = chosen_reservation.clone();
             self.projection
                 .get_or_try_init(|| async {
                     if let Some(remapping) = &self.batch_remapper {
@@ -3533,6 +3536,7 @@ impl PartitionDocuments {
                             self.remapper.clone(),
                             self.path.clone(),
                             ordered_validation,
+                            remap_guard,
                         )
                         .await
                         .map(Arc::new)
@@ -4237,6 +4241,7 @@ impl PartitionDocuments {
                             self.remapper.clone(),
                             self.path.clone(),
                             Arc::clone(&self.ordered_validation),
+                            None,
                         )
                         .await?
                     };
