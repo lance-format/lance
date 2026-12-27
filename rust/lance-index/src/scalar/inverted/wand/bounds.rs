@@ -140,8 +140,13 @@ pub(super) fn exclusive_partial_score_limit(
     }
     // The walk did not converge (pathological inputs); fall back to an exact
     // binary search over the ordered f32 bit patterns.
-    let mut lo = f32::MIN;
-    let mut hi = f32::MAX;
+    // Raw IEEE bits are monotone only within one sign. Bisect either
+    // side of zero separately so a midpoint cannot cross the NaN range.
+    let (mut lo, mut hi) = if rejects(0.0) {
+        (0.0_f32, f32::MAX)
+    } else {
+        (f32::MIN, -0.0_f32)
+    };
     if !rejects(lo) {
         return None;
     }
