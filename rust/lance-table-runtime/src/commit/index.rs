@@ -779,7 +779,7 @@ async fn verify_coverage_history(
     Ok(())
 }
 
-pub(crate) fn data_file_identity(file: &DataFile) -> (&str, &[i32], &[i32], Option<u32>, u32, u32) {
+pub fn data_file_identity(file: &DataFile) -> (&str, &[i32], &[i32], Option<u32>, u32, u32) {
     // Readers can populate the cached size without changing the file.
     (
         &file.path,
