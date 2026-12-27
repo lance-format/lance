@@ -2424,6 +2424,34 @@ def test_use_index(dataset, tmp_path):
     assert np.all(expected == actual)
 
 
+@pytest.mark.parametrize("indexed", [False, True], ids=["flat", "ivf"])
+def test_nearest_page_without_k(tmp_path, indexed):
+    vectors = pa.array([[i, 0] for i in range(12)], pa.list_(pa.float32(), 2))
+    ds = lance.write_dataset(
+        pa.table({"id": range(12), "vector": vectors}), tmp_path, max_rows_per_file=4
+    )
+    nearest = {"column": "vector", "q": [0.0, 0.0]}
+    if indexed:
+        ds = ds.create_index("vector", "IVF_FLAT", num_partitions=1)
+        assert "ANN" in ds.scanner(nearest=nearest, limit=4, offset=4).explain_plan()
+
+    for offset in (0, 2, 4, 10, 12):
+        page = ds.to_table(
+            columns=["id", "_distance"], nearest=nearest, limit=4, offset=offset
+        )
+        expected = list(range(offset, min(offset + 4, 12)))
+        assert page["id"].to_pylist() == expected
+        assert page["_distance"].to_pylist() == [i * i for i in expected]
+
+    # An explicit k still bounds the search before the scan skips rows.
+    capped = ds.to_table(nearest={**nearest, "k": 4}, limit=4, offset=2)
+    assert capped["id"].to_pylist() == [2, 3]
+    assert ds.to_table(nearest=nearest, offset=2).num_rows == 8
+    assert ds.to_table(nearest=nearest, limit=0).num_rows == 0
+    with pytest.raises(ValueError, match="limit 1 plus offset .* is out of range"):
+        ds.scanner(nearest=nearest, limit=1, offset=2**63 - 1)
+
+
 def test_nearest_errors(dataset, tmp_path):
     import pandas as pd
 

@@ -903,7 +903,8 @@ fn vector_query_rq_graph_scoring_from_dict(dict: &Bound<'_, PyDict>) -> PyResult
 
 pub(crate) fn vector_query_params_from_dict(
     dict: &Bound<'_, PyDict>,
-    default_k: usize,
+    limit: Option<i64>,
+    offset: Option<i64>,
 ) -> PyResult<VectorQueryParams> {
     let column = dict
         .get_item("column")?
@@ -916,15 +917,23 @@ pub(crate) fn vector_query_params_from_dict(
     let data = ArrayData::from_pyarrow_bound(&qval)?;
     let key = make_array(data);
 
-    let k: usize = if let Some(k) = dict.get_item("k")? {
-        if k.is_none() {
-            // Use limit if k is not specified, default to 10.
-            default_k
-        } else {
-            k.extract()?
+    let k = match (dict.get_item("k")?, limit) {
+        (Some(k), _) if !k.is_none() => k.extract()?,
+        (_, None) => 10,
+        // A zero limit produces an empty page, but nearest requires a positive k.
+        (_, Some(0)) => 1,
+        // The scanner skips the offset after selecting the nearest neighbors.
+        (_, Some(limit)) => {
+            let offset = offset.unwrap_or_default();
+            limit
+                .checked_add(offset)
+                .and_then(|k| usize::try_from(k).ok())
+                .ok_or_else(|| {
+                    PyValueError::new_err(format!(
+                        "Nearest search limit {limit} plus offset {offset} is out of range"
+                    ))
+                })?
         }
-    } else {
-        default_k
     };
 
     let search_effort = dict
@@ -1075,7 +1084,6 @@ impl PySearchFilter {
     #[staticmethod]
     #[pyo3(signature = (query))]
     fn from_vector_search_query(query: &Bound<'_, PyDict>) -> PyResult<Self> {
-        let default_k = 10;
         let (
             column,
             key,
@@ -1091,7 +1099,7 @@ impl PySearchFilter {
             approx_mode,
             search_effort,
             rq_graph_scoring,
-        ) = vector_query_params_from_dict(query, default_k)?;
+        ) = vector_query_params_from_dict(query, None, None)?;
 
         if quantized_refine_factor.is_some() {
             return Err(PyValueError::new_err(

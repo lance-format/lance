@@ -1870,7 +1870,6 @@ impl Dataset {
         }
 
         if let Some(nearest) = nearest {
-            let default_k: usize = limit.unwrap_or(10) as usize;
             let (
                 column,
                 q,
@@ -1886,7 +1885,7 @@ impl Dataset {
                 approx_mode,
                 search_effort,
                 rq_graph_scoring,
-            ) = vector_query_params_from_dict(nearest, default_k)?;
+            ) = vector_query_params_from_dict(nearest, limit, offset)?;
 
             let (_, element_type) = get_vector_type(self_.ds.schema(), &column)
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
