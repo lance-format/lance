@@ -474,19 +474,18 @@ impl InvertedIndexBuilder {
         existing_partition_overhead_bytes: usize,
     ) -> Result<Vec<IndexFile>> {
         crate::resources::admission::check_unscoped_index_build("FTS remap")?;
-        remap_budget::with_dictionary_work(remap_budget::ACTIVE.scope(
-            false,
-            self.remap_admitted(
-                mapping,
-                src_store,
-                dest_store,
-                covered,
-                existing_tokens,
-                existing_partition_overhead_bytes,
-            ),
-        ))
-        .await
-        .map_err(remap_budget::terminal)
+        // Keep the partition remap state out of every caller's future.
+        let remap = Box::pin(self.remap_admitted(
+            mapping,
+            src_store,
+            dest_store,
+            covered,
+            existing_tokens,
+            existing_partition_overhead_bytes,
+        ));
+        remap_budget::with_dictionary_work(remap_budget::ACTIVE.scope(false, remap))
+            .await
+            .map_err(remap_budget::terminal)
     }
 
     async fn remap_admitted(

@@ -74,7 +74,7 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-pub(crate) fn active() -> bool {
+pub fn active() -> bool {
     ACTIVE.try_with(|_| ()).is_ok()
 }
 
@@ -98,7 +98,7 @@ pub(super) fn can_retry_serial_open(err: &Error) -> bool {
     cause(err).is_some_and(|refusal| refusal.serial_open_retry)
 }
 
-pub(crate) fn refusal(message: impl Into<String>) -> Error {
+pub fn refusal(message: impl Into<String>) -> Error {
     scoped_refusal(message, active(), false)
 }
 
@@ -127,7 +127,7 @@ pub(super) fn terminal_refusal(message: impl Into<String>) -> Error {
     }
 }
 
-pub(crate) fn upload_refusal(message: String) -> Error {
+pub fn upload_refusal(message: String) -> Error {
     Error::external(Box::new(Refusal {
         message,
         upload: true,
