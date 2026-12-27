@@ -1264,6 +1264,131 @@ impl PerValueCompressor for CompressedBufferEncoder {
     }
 }
 
+/// Number of evenly-spaced values sampled on pages with more than this many
+/// values to decide whether a full exact pre-size pass is worthwhile.
+const PRESIZE_SAMPLE_COUNT: usize = 8;
+/// Minimum trimmed mean decompressed size (bytes) required before running a full
+/// exact pre-size pass; short values decode fast enough that a second pass over
+/// all offsets outweighs avoiding small reallocations.
+const PRESIZE_SAMPLE_MIN_AVG_BYTES: u64 = 4096;
+
+fn value_size<T: ArrowNativeType>(
+    data: &[u8],
+    start: T,
+    end: T,
+    size_of: impl FnOnce(&[u8]) -> Option<u64>,
+) -> Option<u64> {
+    let value_bytes = data.get(start.to_usize()?..end.to_usize()?)?;
+    if value_bytes.is_empty() {
+        return Some(0);
+    }
+    size_of(value_bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn sum_exact_sizes_typed<T: ArrowNativeType>(
+    compressor: &dyn BufferCompressor,
+    data: &[u8],
+    offsets: &[T],
+) -> Option<u64> {
+    let mut total = 0u64;
+    for pair in offsets.windows(2) {
+        let value_size = value_size(data, pair[0], pair[1], |v| {
+            compressor.exact_decompressed_size_of_value(v)
+        })?;
+        total = total.checked_add(value_size)?;
+    }
+    Some(total)
+}
+
+fn planned_exact_decompressed_len<T: ArrowNativeType>(
+    compressor: &dyn BufferCompressor,
+    data: &[u8],
+    offsets: &[T],
+    fallback_cap: usize,
+) -> Option<u64> {
+    if offsets.first()?.to_usize()? != 0 {
+        return None;
+    }
+    let num_values = offsets.len().saturating_sub(1);
+    if num_values <= PRESIZE_SAMPLE_COUNT {
+        return sum_exact_sizes_typed(compressor, data, offsets);
+    }
+
+    // Sample evenly-spaced values in O(1) time to skip the full pre-scan on
+    // short-value pages, pages that already fit in the 2x fallback, legacy raw Zstd
+    // streams, or corrupt offsets (which per-value decode validates and rejects).
+    // Sampling uses `decompressed_size_of_value` as a cheap heuristic (avoiding
+    // per-sample LZ4 bound FFI checks); `sum_exact_sizes_typed` below validates
+    // every value with `exact_decompressed_size_of_value` before reserving.
+    // Dropping the single largest sample keeps a lone outlier (e.g. at index 0)
+    // from pulling the sample mean above the threshold.
+    let step = num_values / PRESIZE_SAMPLE_COUNT;
+    let mut sample_decompressed = 0u64;
+    let mut max_sample = 0u64;
+    for i in 0..PRESIZE_SAMPLE_COUNT {
+        let idx = i * step;
+        let value_size = value_size(data, offsets[idx], offsets[idx + 1], |v| {
+            compressor.decompressed_size_of_value(v)
+        })?;
+        sample_decompressed = sample_decompressed.checked_add(value_size)?;
+        max_sample = max_sample.max(value_size);
+    }
+    let trimmed_count = (PRESIZE_SAMPLE_COUNT - 1) as u64;
+    let trimmed_sum = sample_decompressed - max_sample;
+    let trimmed_avg = trimmed_sum / trimmed_count;
+    let est_decompressed =
+        (u128::from(trimmed_sum) * num_values as u128) / u128::from(trimmed_count);
+    if trimmed_avg < PRESIZE_SAMPLE_MIN_AVG_BYTES || est_decompressed <= fallback_cap as u128 {
+        return None;
+    }
+
+    sum_exact_sizes_typed(compressor, data, offsets)
+}
+
+// Keep pre-sizing out of `CompressedBufferEncoder::decompress` so LLVM does not
+// bloat the function and spill `per_value_decompress` loop registers to the stack.
+#[inline(never)]
+fn reserve_decompressed_buffer<T: ArrowNativeType>(
+    compressor: &dyn BufferCompressor,
+    data_bytes: &[u8],
+    offsets: &[T],
+    bits_per_offset: u8,
+) -> Result<Vec<u8>> {
+    let fallback_cap = data_bytes.len().saturating_mul(2);
+    let capacity =
+        match planned_exact_decompressed_len(compressor, data_bytes, offsets, fallback_cap) {
+            Some(exact_len) => {
+                if bits_per_offset == 32 && exact_len > u32::MAX as u64 {
+                    return Err(Error::corrupt_file_named(
+                        "compressed_variable_width",
+                        format!(
+                            "Decompressed buffer length {exact_len} does not fit in a 32-bit offset"
+                        ),
+                    ));
+                }
+                usize::try_from(exact_len).map_err(|_| {
+                    Error::invalid_input(format!(
+                        "Decompressed buffer length {exact_len} exceeds usize"
+                    ))
+                })?
+            }
+            // Dense short-value pages, values without a bounded declared size
+            // (e.g. legacy raw Zstd frames), or overflowing prefix sums fall back
+            // to a heuristic; per-value decode validates and grows as needed.
+            None => fallback_cap,
+        };
+    // Sizes come from the file, so fail to reserve rather than abort on corrupt input.
+    let mut decompressed = Vec::new();
+    decompressed.try_reserve_exact(capacity).map_err(|err| {
+        Error::invalid_input(format!(
+            "Cannot reserve {capacity} decompressed bytes: {err}"
+        ))
+    })?;
+    Ok(decompressed)
+}
+
 impl VariablePerValueDecompressor for CompressedBufferEncoder {
     fn allocates_output(&self) -> bool {
         true
@@ -1271,19 +1396,30 @@ impl VariablePerValueDecompressor for CompressedBufferEncoder {
 
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let data_bytes = &data.data;
-        let mut decompressed = Vec::with_capacity(data_bytes.len() * 2);
+        let mut decompressed;
 
         let new_offsets = match data.bits_per_offset {
-            32 => self.per_value_decompress(
-                data_bytes,
-                offsets_view::<u32>(&data.offsets)?.as_ref(),
-                &mut decompressed,
-            )?,
-            64 => self.per_value_decompress(
-                data_bytes,
-                offsets_view::<u64>(&data.offsets)?.as_ref(),
-                &mut decompressed,
-            )?,
+            32 => {
+                // Validate offset buffer byte length before reserving memory from untrusted input.
+                let offsets = offsets_view::<u32>(&data.offsets)?;
+                decompressed = reserve_decompressed_buffer(
+                    self.compressor.as_ref(),
+                    data_bytes,
+                    offsets.as_ref(),
+                    32,
+                )?;
+                self.per_value_decompress(data_bytes, offsets.as_ref(), &mut decompressed)?
+            }
+            64 => {
+                let offsets = offsets_view::<u64>(&data.offsets)?;
+                decompressed = reserve_decompressed_buffer(
+                    self.compressor.as_ref(),
+                    data_bytes,
+                    offsets.as_ref(),
+                    64,
+                )?;
+                self.per_value_decompress(data_bytes, offsets.as_ref(), &mut decompressed)?
+            }
             bits => {
                 return Err(Error::corrupt_file_named(
                     "compressed_variable_width",
@@ -1724,6 +1860,236 @@ mod tests {
             encoder.appended_size(b"abcdefgh", &nonzero_start_offsets, 32),
             None
         );
+    }
+
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
+    fn plan_exact_len(
+        encoder: &CompressedBufferEncoder,
+        block: &VariableWidthBlock,
+    ) -> Option<u64> {
+        let fallback_cap = block.data.len() * 2;
+        match block.bits_per_offset {
+            32 => planned_exact_decompressed_len(
+                encoder.compressor.as_ref(),
+                &block.data,
+                offsets_view::<u32>(&block.offsets).unwrap().as_ref(),
+                fallback_cap,
+            ),
+            64 => planned_exact_decompressed_len(
+                encoder.compressor.as_ref(),
+                &block.data,
+                offsets_view::<u64>(&block.offsets).unwrap().as_ref(),
+                fallback_cap,
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
+    fn compress_test_block<T: ArrowNativeType>(
+        encoder: &CompressedBufferEncoder,
+        rows: usize,
+        width: usize,
+        outlier: Option<(usize, usize)>,
+        bits_per_offset: u8,
+    ) -> (Vec<u8>, VariableWidthBlock) {
+        let extra = outlier.map_or(0, |(_, len)| len);
+        let input: Vec<u8> = (0..rows * width + extra).map(|i| (i % 251) as u8).collect();
+        let mut cursor = 0usize;
+        let mut offs = Vec::with_capacity(rows + 1);
+        offs.push(T::from_usize(0).unwrap());
+        for i in 0..rows {
+            cursor += width + usize::from(outlier.map(|(idx, _)| idx) == Some(i)) * extra;
+            offs.push(T::from_usize(cursor).unwrap());
+        }
+        let mut compressed = Vec::new();
+        let offsets = encoder
+            .per_value_compress(&input, &offs, &mut compressed)
+            .unwrap();
+        let block = VariableWidthBlock {
+            bits_per_offset,
+            data: LanceBuffer::from(compressed),
+            offsets,
+            num_values: rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        (input, block)
+    }
+
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
+    #[rstest::rstest]
+    #[case::small_count_u32(4, 16 * 1024, None, 32, true)]
+    #[case::small_count_u64(4, 16 * 1024, None, 64, true)]
+    #[case::large_64x8k_u32(64, 8 * 1024, None, 32, true)]
+    #[case::large_64x8k_u64(64, 8 * 1024, None, 64, true)]
+    #[case::large_512x16k_u32(512, 16 * 1024, None, 32, true)]
+    #[case::short_256x128(256, 128, None, 32, false)]
+    #[case::short_4096x128(4096, 128, None, 32, false)]
+    #[case::outlier_at_zero(4096, 128, Some((0, 64 * 1024)), 32, false)]
+    fn test_single_page_decompress_presize_policy(
+        #[case] rows: usize,
+        #[case] width: usize,
+        #[case] outlier: Option<(usize, usize)>,
+        #[case] bits_per_offset: u8,
+        #[case] expect_exact: bool,
+    ) {
+        let schemes: &[CompressionScheme] = &[
+            #[cfg(feature = "lz4")]
+            CompressionScheme::Lz4,
+            #[cfg(feature = "zstd")]
+            CompressionScheme::Zstd,
+        ];
+        for &scheme in schemes {
+            let encoder =
+                CompressedBufferEncoder::try_new(CompressionConfig::new(scheme, Some(0))).unwrap();
+            let (input, block) = match bits_per_offset {
+                32 => compress_test_block::<u32>(&encoder, rows, width, outlier, 32),
+                64 => compress_test_block::<u64>(&encoder, rows, width, outlier, 64),
+                _ => unreachable!(),
+            };
+            let planned = plan_exact_len(&encoder, &block);
+            if expect_exact {
+                assert!(block.data.len() * 2 < input.len());
+                assert_eq!(planned, Some(input.len() as u64));
+            } else {
+                assert_eq!(planned, None);
+            }
+
+            let decoded = VariablePerValueDecompressor::decompress(&encoder, block)
+                .unwrap()
+                .as_variable_width()
+                .unwrap();
+            assert_eq!(decoded.data.as_ref(), input.as_slice());
+            if expect_exact {
+                assert_eq!(decoded.data.into_buffer().capacity(), input.len());
+            }
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[rstest::rstest]
+    #[case::small_count(4, 8 * 1024)]
+    #[case::dense(16, 8 * 1024)]
+    fn test_single_page_decompress_raw_zstd_stream_fallback(
+        #[case] rows: usize,
+        #[case] width: usize,
+    ) {
+        let encoder = CompressedBufferEncoder::try_new(CompressionConfig::new(
+            CompressionScheme::Zstd,
+            Some(0),
+        ))
+        .unwrap();
+        let mut expected = Vec::with_capacity(rows * width);
+        let mut compressed = Vec::new();
+        let mut offsets = vec![0u32];
+        for i in 0..rows {
+            let value: Vec<u8> = (0..width).map(|j| ((i * 17 + j) % 251) as u8).collect();
+            expected.extend_from_slice(&value);
+            // Mix a raw bulk frame (known content size) with streaming raw frames (unknown size).
+            let frame = if i == 0 {
+                let frame = ::zstd::bulk::compress(&value, 0).unwrap();
+                assert_eq!(
+                    ::zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+                    Some(width as u64)
+                );
+                frame
+            } else {
+                let mut stream_enc = ::zstd::stream::Encoder::new(Vec::new(), 0).unwrap();
+                stream_enc.include_contentsize(false).unwrap();
+                std::io::Write::write_all(&mut stream_enc, &value).unwrap();
+                let frame = stream_enc.finish().unwrap();
+                assert_eq!(
+                    ::zstd::zstd_safe::get_frame_content_size(&frame).unwrap(),
+                    None
+                );
+                frame
+            };
+            compressed.extend_from_slice(&frame);
+            offsets.push(compressed.len() as u32);
+        }
+
+        let block = VariableWidthBlock {
+            bits_per_offset: 32,
+            data: LanceBuffer::from(compressed),
+            offsets: LanceBuffer::reinterpret_vec(offsets),
+            num_values: rows as u64,
+            block_info: BlockInfo::new(),
+        };
+        assert_eq!(plan_exact_len(&encoder, &block), None);
+        let decoded = VariablePerValueDecompressor::decompress(&encoder, block)
+            .unwrap()
+            .as_variable_width()
+            .unwrap();
+        assert_eq!(decoded.data.as_ref(), expected.as_slice());
+    }
+
+    #[test]
+    fn test_single_page_decompress_rejects_corrupt_offset_metadata() {
+        let encoder =
+            CompressedBufferEncoder::try_new(CompressionConfig::new(CompressionScheme::None, None))
+                .unwrap();
+
+        for (bits_per_offset, offset_bytes, expected_msg) in [
+            (16, vec![0_u8; 4], "Unsupported bits_per_offset: 16"),
+            (32, vec![0_u8; 5], "32-bit offsets buffer length 5"),
+            (64, vec![0_u8; 10], "64-bit offsets buffer length 10"),
+        ] {
+            let block = VariableWidthBlock {
+                bits_per_offset,
+                data: LanceBuffer::from(b"abc".to_vec()),
+                offsets: LanceBuffer::from(offset_bytes),
+                num_values: 1,
+                block_info: BlockInfo::new(),
+            };
+            let err = VariablePerValueDecompressor::decompress(&encoder, block).unwrap_err();
+            assert!(
+                matches!(err, Error::CorruptFile { .. }),
+                "unexpected: {err}"
+            );
+            assert!(err.to_string().contains(expected_msg), "unexpected: {err}");
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn test_single_page_decompress_rejects_corrupt_declared_lengths() {
+        let encoder = CompressedBufferEncoder::try_new(CompressionConfig::new(
+            CompressionScheme::Zstd,
+            Some(0),
+        ))
+        .unwrap();
+
+        // 32-bit page whose exact decompressed sum exceeds u32::MAX fails before reserving.
+        let mut u32_overflow_data = (u32::MAX as u64).to_le_bytes().to_vec();
+        u32_overflow_data.extend_from_slice(&1_u64.to_le_bytes());
+        let u32_block = VariableWidthBlock {
+            bits_per_offset: 32,
+            data: LanceBuffer::from(u32_overflow_data),
+            offsets: LanceBuffer::reinterpret_vec(vec![0_u32, 8, 16]),
+            num_values: 2,
+            block_info: BlockInfo::new(),
+        };
+        let err = VariablePerValueDecompressor::decompress(&encoder, u32_block).unwrap_err();
+        assert!(
+            matches!(err, Error::CorruptFile { .. }),
+            "unexpected: {err}"
+        );
+        assert!(err.to_string().contains("does not fit in a 32-bit offset"));
+
+        // 64-bit page with an unallocatable Zstd length prefix fails via try_reserve_exact.
+        let u64_block = VariableWidthBlock {
+            bits_per_offset: 64,
+            data: LanceBuffer::from((isize::MAX as u64).to_le_bytes().to_vec()),
+            offsets: LanceBuffer::reinterpret_vec(vec![0_u64, 8]),
+            num_values: 1,
+            block_info: BlockInfo::new(),
+        };
+        let err = VariablePerValueDecompressor::decompress(&encoder, u64_block).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "unexpected: {err}"
+        );
+        assert!(err.to_string().contains("Cannot reserve"));
     }
 
     #[cfg(feature = "zstd")]
