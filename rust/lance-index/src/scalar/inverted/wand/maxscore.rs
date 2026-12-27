@@ -1044,21 +1044,46 @@ fn bulk_bm25_tf(
     query_weight: f32,
     hits: &[(u64, u32)],
     quantized: Option<(&[u8], &[f32; 256])>,
-    fallback: impl Fn(u64, u32) -> f32,
+    doc_length: impl Fn(u64) -> u32,
+    doc_weight: impl Fn(u32, u32) -> f32,
     out: &mut Vec<f32>,
 ) {
+    // Gather lengths separately so LLVM can vectorize the independent score
+    // calculations without changing the evaluation order within a document.
+    #[inline]
+    fn append_scores<T: Copy>(
+        hits: &[(u64, u32)],
+        lookup: impl Fn(u64) -> T,
+        score: impl Fn(u32, T) -> f32,
+        out: &mut Vec<f32>,
+    ) {
+        let (chunks, tail) = hits.as_chunks::<8>();
+        for chunk in chunks {
+            let lengths: [T; 8] = std::array::from_fn(|i| lookup(chunk[i].0));
+            let scores: [f32; 8] = std::array::from_fn(|i| score(chunk[i].1, lengths[i]));
+            out.extend_from_slice(&scores);
+        }
+        for &(doc, freq) in tail {
+            out.push(score(freq, lookup(doc)));
+        }
+    }
+
     out.clear();
     out.reserve(hits.len());
     if let Some((norms, cache)) = quantized {
-        for &(doc, freq) in hits {
-            out.push(
-                query_weight * bm25_doc_weight_with_norm(freq, cache[norms[doc as usize] as usize]),
-            );
-        }
-        return;
-    }
-    for &(doc, freq) in hits {
-        out.push(fallback(doc, freq));
+        append_scores(
+            hits,
+            |doc| cache[norms[doc as usize] as usize],
+            |freq, norm| query_weight * bm25_doc_weight_with_norm(freq, norm),
+            out,
+        );
+    } else {
+        append_scores(
+            hits,
+            doc_length,
+            |freq, len| query_weight * doc_weight(freq, len),
+            out,
+        );
     }
 }
 
@@ -1493,12 +1518,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             essential_weight,
             hits,
             norm_k_ref,
-            |doc, freq| {
-                essential_weight
-                    * self
-                        .scorer
-                        .doc_weight(freq, self.documents.scoring_num_tokens(doc as u32))
-            },
+            |doc| self.documents.scoring_num_tokens(doc as u32),
+            |freq, len| self.scorer.doc_weight(freq, len),
             &mut scratch.raw_scores,
         );
         for (hit, &score) in hits.iter().zip(scratch.raw_scores.iter()) {
@@ -1928,6 +1949,67 @@ mod tests {
             }
             assert_eq!(pool.reserved(), 0);
         }
+    }
+
+    #[test]
+    fn test_bulk_bm25_tf_matches_scalar_bits_and_preserves_order() {
+        let norms: Vec<u8> = (0..=255).rev().collect();
+        let cache = std::array::from_fn(|code| 0.3 + 0.9 * code as f32 / 71.5);
+        let freqs = [1, 2, 7, 63, 64, 16_777_217, 1 << 31, u32::MAX];
+        let hits: Vec<_> = (0..256)
+            .map(|i| (i as u64, freqs[i % freqs.len()]))
+            .collect();
+        let mut out = vec![f32::NAN];
+        for weight in [0.0, f32::from_bits(1), 0.6371, 10.0] {
+            for n in (0..=17).chain([31, 127, 128, 129, 255, 256, 1, 0]) {
+                let batch = &hits[..n];
+                bulk_bm25_tf(
+                    weight,
+                    batch,
+                    Some((&norms, &cache)),
+                    |_| panic!("cached norms must bypass length lookup"),
+                    |_, _| panic!("cached norms must bypass the scorer"),
+                    &mut out,
+                );
+                let expected = batch.iter().map(|&(doc, freq)| {
+                    let norm = cache[norms[doc as usize] as usize];
+                    (weight * bm25_doc_weight_with_norm(freq, norm)).to_bits()
+                });
+                assert!(out.iter().map(|s| s.to_bits()).eq(expected), "len={n}");
+            }
+        }
+
+        // A custom scorer may have no BM25 factorization. It must receive
+        // the original doc IDs and frequencies exactly once, in order.
+        let hits: Vec<_> = hits.iter().map(|&(d, f)| (d + (1 << 32), f)).collect();
+        let loads = std::cell::Cell::new(0);
+        let calls = std::cell::Cell::new(0);
+        let batch = &hits[..19];
+        bulk_bm25_tf(
+            0.25,
+            batch,
+            None,
+            |doc| {
+                let i = loads.get();
+                assert_eq!(doc, batch[i].0);
+                loads.set(i + 1);
+                i as u32
+            },
+            |freq, len| {
+                let i = calls.get();
+                assert_eq!((freq, len), (batch[i].1, i as u32));
+                calls.set(i + 1);
+                -(i as f32)
+            },
+            &mut out,
+        );
+        assert_eq!(loads.get(), batch.len());
+        assert_eq!(calls.get(), batch.len());
+        assert!(
+            out.iter()
+                .copied()
+                .eq((0..batch.len()).map(|i| -0.25 * i as f32))
+        );
     }
 
     #[test]
