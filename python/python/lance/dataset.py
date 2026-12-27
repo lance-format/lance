@@ -3448,7 +3448,8 @@ class LanceDataset(pa.dataset.Dataset):
             Override the saved policy for this filtered count. For example,
             ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
             requires full index coverage. See ``ScannerBuilder.scalar_index_policy``.
-            This has no effect without a filter.
+            Explicit policies are validated even without a filter;
+            ``require_full`` requires a filter.
         **kwargs : dict, optional
             PyArrow scan tuning arguments are accepted for compatibility.
             To count rows in a selected fragment, use :meth:`LanceFragment.count_rows`.
@@ -3464,9 +3465,19 @@ class LanceDataset(pa.dataset.Dataset):
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
+        if filter is None:
+            if scalar_index_policy is None:
+                return self._ds.count_rows(None)
+            # Preserve native policy validation without applying saved scan options.
+            return self._ds.scanner(
+                columns=[],
+                with_row_id=True,
+                scalar_index_policy=scalar_index_policy,
+            ).count_rows()
+
         # The native count path cannot carry a saved option that chooses rows.
         defaults = self._default_scan_options or {}
-        if filter is not None and (
+        if (
             isinstance(filter, pa.compute.Expression)
             or scalar_index_policy is not None
             or any(
