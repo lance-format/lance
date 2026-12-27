@@ -6214,12 +6214,13 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         ConcreteFileVersion::V2_2,
     ));
 
-    // 48-term constant positional V2.2 fixture: every term starts with 512 docs
-    // sharing identical positions (compressing to ~140 KiB via ConstantLayout),
-    // staggered over doc ranges `t..t+512`. Deleting docs `0..48` leaves 48
-    // distinct per-term lengths (`464..511`), genuinely expanding the rewritten
-    // posting file to ~1.7+ MiB even when streaming dictionary/constant encoding
-    // is active.
+    // 20-term constant positional V2.2 fixture: every term starts with 512 docs
+    // staggered over `t..t+512` sharing the exact same per-slot high-entropy
+    // position lists (compressing to ~160 KiB via ConstantLayout). Deleting
+    // docs `0..20` leaves 20 distinct per-term lengths (`492..511`) with
+    // incompressible packed-delta position streams, genuinely expanding the
+    // rewritten posting file to ~2.7 MiB (within the 5 MiB single-PUT tier)
+    // even when streaming dictionary and per-value Zstd encoding are active.
     let mut inner = InnerBuilder::new_with_format_version_and_block_size(
         0,
         true,
@@ -6227,7 +6228,7 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
         InvertedListFormatVersion::V2,
         128,
     );
-    let num_terms = 48u32;
+    let num_terms = 20u32;
     let docs_per_term = 512u32;
     let num_docs = docs_per_term + num_terms;
     for d in 0..num_docs {
@@ -6235,7 +6236,24 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
             .docs
             .append(u64::from(RowAddress::new_from_parts(0, d)), 128);
     }
-    let shared_positions: Vec<u32> = (0..128u32).map(|p| p * 80_000 + (p * 37) % 1_009).collect();
+    let slot_positions: Vec<Vec<u32>> = (0..docs_per_term)
+        .map(|slot| {
+            let mut state = (u64::from(slot).wrapping_mul(128).wrapping_add(1))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pos = 0u32;
+            (0..128u32)
+                .map(|_| {
+                    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = state;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    pos = pos.wrapping_add(1 + (z as u32 & 0x1_FFFF));
+                    pos
+                })
+                .collect()
+        })
+        .collect();
     for t in 0..num_terms {
         inner.tokens.get_or_add(&format!("term{t:03}"));
         let mut pb = PostingListBuilder::new_with_posting_tail_codec_and_block_size(
@@ -6243,10 +6261,10 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
             InvertedListFormatVersion::V2.posting_tail_codec(),
             128,
         );
-        for d in t..(t + docs_per_term) {
+        for slot in 0..docs_per_term {
             pb.add(
-                d,
-                PositionRecorder::Position(shared_positions.clone().into()),
+                t + slot,
+                PositionRecorder::Position(slot_positions[slot as usize].clone().into()),
             );
         }
         inner.posting_lists.push(pb);
@@ -6319,7 +6337,7 @@ async fn test_growing_part_cloud_stage1_upload_escalation_replans_buffers_under_
     );
 
     // R53 regression subcase: `stream_filter_rewrite_to_with_budget` on the
-    // same 48-term V2.2 ConstantLayout positional fixture with growing-part
+    // same 20-term V2.2 ConstantLayout positional fixture with growing-part
     // cloud destination, 17 MiB strict budget, 2.125 MiB writer buffer, 2 MiB
     // posting batch / 4096 rows must also replan pipeline buffers when upload
     // cap escalates and succeed end-to-end.
