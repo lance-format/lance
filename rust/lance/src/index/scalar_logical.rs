@@ -565,19 +565,38 @@ pub async fn open_scalar_index_segments(
         }
         _ => {
             let fanout = SegmentFanout::resolve(dataset, indices.iter()).await?;
-            // The selected segments already have query-visible, verified coverage.
-            // Only the unfiltered listing can tell us whether this snapshot has
-            // a fragment reuse index. Check once, before opening the segments.
-            let stored = super::loading::load_all_indices(dataset).await?;
-            let has_fri = stored
+            // FTS needs the plan-aware opener to choose the physical payload
+            // cache scope. Other segments can share one remapping lookup.
+            let shared = if indices
                 .iter()
-                .any(|entry| entry.name == FRAG_REUSE_INDEX_NAME);
+                .any(super::segment::segment_has_inverted_details)
+            {
+                None
+            } else {
+                let stored = super::loading::load_all_indices(dataset).await?;
+                let has_fri = stored
+                    .iter()
+                    .any(|entry| entry.name == FRAG_REUSE_INDEX_NAME);
+                Some((stored, has_fri))
+            };
             let mut opened: Vec<_> = fanout
                 .run(|i| {
                     let index = &indices[i];
-                    let stored = &stored;
+                    let shared = shared.as_ref();
                     async move {
-                        let resolved = if has_fri {
+                        let Some((stored, has_fri)) = shared else {
+                            let opened = super::scalar::open_scalar_index_with_plan(
+                                dataset,
+                                column,
+                                index,
+                                None,
+                                super::frag_reuse::OpenPurpose::Query,
+                                metrics,
+                            )
+                            .await?;
+                            return Ok((i, opened));
+                        };
+                        let resolved = if *has_fri {
                             super::frag_reuse::open_row_id_remapping_from_metadata(
                                 dataset,
                                 index,
