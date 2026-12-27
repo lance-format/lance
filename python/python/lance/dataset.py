@@ -3445,9 +3445,10 @@ class LanceDataset(pa.dataset.Dataset):
         filter : str or pyarrow.compute.Expression, optional
             Count only rows matching this predicate.
         scalar_index_policy : str, optional
-            Override the saved policy for this count. For example,
+            Override the saved policy for this filtered count. For example,
             ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
             requires full index coverage. See ``ScannerBuilder.scalar_index_policy``.
+            This has no effect without a filter.
         **kwargs : dict, optional
             PyArrow scan tuning arguments are accepted for compatibility.
             To count rows in a selected fragment, use :meth:`LanceFragment.count_rows`.
@@ -3465,17 +3466,14 @@ class LanceDataset(pa.dataset.Dataset):
             )
         # The native count path cannot carry a saved option that chooses rows.
         defaults = self._default_scan_options or {}
-        if (
+        if filter is not None and (
             isinstance(filter, pa.compute.Expression)
             or scalar_index_policy is not None
-            or (
-                filter is not None
-                and any(
-                    value is not None
-                    and value is not False
-                    and option not in _ROW_NEUTRAL_SCAN_OPTIONS
-                    for option, value in defaults.items()
-                )
+            or any(
+                value is not None
+                and value is not False
+                and option not in _ROW_NEUTRAL_SCAN_OPTIONS
+                for option, value in defaults.items()
             )
         ):
             scanner = self.scanner(
