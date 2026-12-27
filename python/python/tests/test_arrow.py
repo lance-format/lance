@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-import array
 import io
 import math
 import os
 import pickle
 import re
 import sys
+from array import array as buffer_array
 from pathlib import Path
 
 import lance
@@ -200,18 +200,20 @@ def test_bf16_pandas_dataframe_ops(provide_pandas):
 
 
 @pytest.mark.parametrize(
-    "indexer",
+    "make_indexer",
     [
-        pa.array([0, 2**64 - 1], type=pa.uint64()),
-        pa.chunked_array([[0], [2**64 - 1]], type=pa.uint64()),
-        array.array("Q", [0, 2**64 - 1]),
-        memoryview(array.array("Q", [0, 2**64 - 1])),
+        lambda pos: pa.array([0, pos], type=pa.uint64()),
+        lambda pos: pa.chunked_array([[0], [pos]], type=pa.uint64()),
+        lambda pos: buffer_array("Q", [0, pos]),
+        lambda pos: memoryview(buffer_array("Q", [0, pos])),
     ],
     ids=["arrow", "chunked", "buffer", "memoryview"],
 )
+@pytest.mark.parametrize("position", [2, 2**63, 2**64 - 2, 2**64 - 1])
 @pytest.mark.parametrize("operation", ["getitem", "take", "fill"])
-def test_bf16_pandas_unsigned_index_overflow(indexer, operation):
+def test_bf16_pandas_unsigned_index_overflow(make_indexer, position, operation):
     values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    indexer = make_indexer(position)
     with pytest.raises(IndexError):
         if operation == "getitem":
             values[indexer]
@@ -219,28 +221,53 @@ def test_bf16_pandas_unsigned_index_overflow(indexer, operation):
             values.take(indexer, allow_fill=operation == "fill")
 
 
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("dtype", [pa.int8(), pa.int64(), pa.uint64()])
+@pytest.mark.parametrize("positions", [[0, None], [None, None]])
+@pytest.mark.parametrize("operation", ["getitem", "take", "fill"])
+def test_bf16_pandas_missing_arrow_indices(chunked, dtype, positions, operation):
+    values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    if chunked:
+        # Include a null in a later chunk, after an empty chunk.
+        indexer = pa.chunked_array([positions[:1], [], positions[1:]], type=dtype)
+    else:
+        indexer = pa.array(positions, type=dtype)
+
+    # A null position is invalid even when -1 is a valid fill sentinel.
+    with pytest.raises(ValueError, match="missing values"):
+        if operation == "getitem":
+            values[indexer]
+        else:
+            values.take(indexer, allow_fill=operation == "fill")
+
+
 @pytest.mark.parametrize(
-    "indexer",
+    ("indexer", "expected", "filled"),
     [
-        pa.array([None, 1], type=pa.uint64()),
-        pa.chunked_array([[1], [None]], type=pa.uint64()),
+        (pa.array([-1, 0], type=pa.int64()), [2.0, 1.0], [None, 1.0]),
+        (pa.chunked_array([[-1], [0]], type=pa.int64()), [2.0, 1.0], [None, 1.0]),
+        (buffer_array("q", [-1, 0]), [2.0, 1.0], [None, 1.0]),
+        (memoryview(buffer_array("q", [-1, 0])), [2.0, 1.0], [None, 1.0]),
+        (pa.array([1, 0], type=pa.uint64()), [2.0, 1.0], [2.0, 1.0]),
+        (pa.chunked_array([[1], [0]], type=pa.uint64()), [2.0, 1.0], [2.0, 1.0]),
+        (buffer_array("Q", [1, 0]), [2.0, 1.0], [2.0, 1.0]),
+        (memoryview(buffer_array("Q", [1, 0])), [2.0, 1.0], [2.0, 1.0]),
+        (pa.array([], type=pa.uint64()), [], []),
+        (pa.chunked_array([], type=pa.uint64()), [], []),
+        # A null outside the slice does not invalidate the selected positions.
+        (pa.array([None, 0, 1, None]).slice(1, 2), [1.0, 2.0], [1.0, 2.0]),
     ],
 )
-def test_bf16_pandas_null_unsigned_indices(indexer):
-    values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
-    with pytest.raises(IndexError):
-        values[indexer]
-    with pytest.raises(IndexError):
-        values.take(indexer)
-    with pytest.raises(IndexError):
-        values.take(indexer, allow_fill=True)
-
-
-def test_bf16_pandas_signed_fill_indices():
-    values = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
-    indices = array.array("q", [-1, 0])
-    assert values.take(indices).tolist() == bfloat16_array([2.0, 1.0]).to_pylist()
-    assert values.take(indices, allow_fill=True).tolist() == [None, BFloat16(1.0)]
+def test_bf16_pandas_valid_integer_indices(indexer, expected, filled):
+    values = PandasBFloat16Array(
+        pa.chunked_array([bfloat16_array([1.0]), bfloat16_array([2.0])])
+    )
+    assert values[indexer].tolist() == bfloat16_array(expected).to_pylist()
+    assert values.take(indexer).tolist() == bfloat16_array(expected).to_pylist()
+    assert (
+        values.take(indexer, allow_fill=True).tolist()
+        == bfloat16_array(filled).to_pylist()
+    )
 
 
 @pytest.mark.parametrize(
@@ -248,11 +275,6 @@ def test_bf16_pandas_signed_fill_indices():
     [
         pytest.param([3, 1, -4, 3], [4.0, None, 1.0, 4.0], id="integer-list"),
         pytest.param(np.array([2, 0]), [2.5, 1.0], id="integer-array"),
-        pytest.param(pa.array([2, 0], type=pa.uint64()), [2.5, 1.0], id="arrow"),
-        pytest.param(
-            pa.chunked_array([[2], [0]], type=pa.uint64()), [2.5, 1.0], id="chunked"
-        ),
-        pytest.param(array.array("Q", [2, 0]), [2.5, 1.0], id="buffer"),
         pytest.param([], [], id="empty-indexer"),
         pytest.param([True, False, True, False], [1.0, 2.5], id="boolean-list"),
         pytest.param(
@@ -270,6 +292,23 @@ def test_bf16_pandas_array_indexers(indexer, expected):
 
     assert isinstance(actual, PandasBFloat16Array)
     assert actual.tolist() == bfloat16_array(expected).to_pylist()
+
+
+@pytest.mark.parametrize("dtype", [np.uint64, "UInt64"])
+def test_bf16_pandas_unsigned_indices(dtype):
+    array = PandasBFloat16Array(bfloat16_array([1.0, 2.0]))
+    make_indices = pd.array if dtype == "UInt64" else np.array
+    valid = make_indices([1, 0], dtype=dtype)
+    assert array[valid].tolist() == bfloat16_array([2.0, 1.0]).to_pylist()
+
+    # Casting this index to np.intp first turns it into the -1 fill sentinel.
+    invalid = make_indices([np.iinfo(np.uint64).max], dtype=dtype)
+    with pytest.raises(IndexError):
+        array[invalid]
+    with pytest.raises(IndexError):
+        array.take(invalid)
+    with pytest.raises(IndexError):
+        array.take(invalid, allow_fill=True)
 
 
 def test_bf16_pandas_to_numpy_from_table(provide_pandas):

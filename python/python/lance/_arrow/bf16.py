@@ -141,7 +141,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer, is_iterator
+    from pandas.api.types import is_integer, is_iterator, is_unsigned_integer_dtype
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -193,22 +193,24 @@ if _PANDAS_AVAILABLE:
                 )
             return PandasBFloat16Array(data)
 
-        def _normalize_buffer_indices(self, indices):
-            # Arrow and Python buffers have no NumPy dtype attribute. Preserve
-            # their unsigned values until bounds have been checked, since
-            # converting to np.intp can turn an invalid position into -1.
+        def _normalize_indices(self, indices):
             if isinstance(indices, (pa.Array, pa.ChunkedArray)):
-                if not pa.types.is_unsigned_integer(indices.type):
+                if not pa.types.is_integer(indices.type):
                     return indices
+                # Casting through NumPy can discard Arrow's validity bitmap.
+                # Only an explicit -1 can request a fill value.
                 if indices.null_count:
-                    raise IndexError("unsigned indices cannot contain nulls")
-            elif not isinstance(indices, (array.array, memoryview)):
-                return indices
+                    raise ValueError("integer indices cannot contain missing values")
+                indices = np.asarray(indices)
+            elif isinstance(indices, (array.array, memoryview)):
+                indices = np.asarray(indices)
 
-            positions = np.asarray(indices)
-            if positions.dtype.kind == "u" and (positions >= len(self)).any():
-                raise IndexError("indices are out-of-bounds")
-            return positions
+            # Both pandas and take narrow to np.intp, where an unsigned
+            # position can wrap to a valid negative index or the fill sentinel.
+            if is_unsigned_integer_dtype(getattr(indices, "dtype", None)):
+                if (indices >= len(self)).any():
+                    raise IndexError("indices are out-of-bounds")
+            return indices
 
         def __getitem__(self, item):
             if isinstance(item, int) or is_integer(item):
@@ -216,7 +218,7 @@ if _PANDAS_AVAILABLE:
             if isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
 
-            item = check_array_indexer(self, self._normalize_buffer_indices(item))
+            item = check_array_indexer(self, self._normalize_indices(item))
             if not isinstance(item, np.ndarray):
                 raise NotImplementedError()
             if np.issubdtype(item.dtype, np.bool_):
@@ -231,7 +233,7 @@ if _PANDAS_AVAILABLE:
             return self.data.nbytes
 
         def take(self, indices, *, allow_fill=False, fill_value=None):
-            indices = np.asarray(self._normalize_buffer_indices(indices), dtype=np.intp)
+            indices = np.asarray(self._normalize_indices(indices), dtype=np.intp)
             n = len(self)
             if allow_fill:
                 if not isna(fill_value):
