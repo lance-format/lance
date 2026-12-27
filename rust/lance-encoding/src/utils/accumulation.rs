@@ -328,6 +328,10 @@ impl AccumulationQueue {
         &self.buffered_arrays
     }
 
+    pub(crate) fn buffered_arrays_capacity(&self) -> usize {
+        self.buffered_arrays.capacity()
+    }
+
     pub(crate) fn buffered_row_number(&self) -> u64 {
         self.row_number
     }
@@ -337,10 +341,63 @@ impl AccumulationQueue {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.buffered_arrays.clear();
+        self.buffered_arrays = Vec::new();
         self.current_bytes = 0;
         self.row_number = u64::MAX;
         self.num_rows = 0;
+    }
+
+    /// Predicts whether inserting `array` would push buffered raw bytes past
+    /// half of `cache_bytes`, leaving at least half of the column cache as
+    /// headroom for bounded streaming dictionary activation.
+    pub(crate) fn would_exceed_half_cache(
+        &self,
+        array: &ArrayRef,
+        coalesce_extra_bytes: u64,
+        standalone_extra_bytes: u64,
+    ) -> bool {
+        let half_cache = self.cache_bytes / 2;
+        let extra_bytes = if self.buffered_arrays.is_empty() {
+            standalone_extra_bytes
+        } else {
+            coalesce_extra_bytes
+        };
+        let array_bytes = if self.keep_original_array {
+            array.get_array_memory_size() as u64
+        } else {
+            flat_copy_sizes(array.as_ref())
+                .map(|(_, compacted_bytes)| compacted_bytes as u64)
+                .unwrap_or_else(|| array.get_array_memory_size() as u64)
+        };
+        self.current_bytes
+            .saturating_add(array_bytes)
+            .saturating_add(extra_bytes)
+            > half_cache
+    }
+
+    /// Predicts whether inserting `array` would flush the currently buffered
+    /// arrays as a separate page before processing `array`.
+    pub(crate) fn would_flush_buffered_before_insert(
+        &self,
+        array: &ArrayRef,
+        coalesce_extra_bytes: u64,
+        page_boundary: bool,
+    ) -> bool {
+        if self.buffered_arrays.is_empty() {
+            return false;
+        }
+        if !page_boundary && self.keep_original_array && coalesce_extra_bytes == 0 {
+            return false;
+        }
+        let required_bytes = flat_copy_sizes(array.as_ref())
+            .map(|(_, compacted_bytes)| compacted_bytes as u64)
+            .unwrap_or_else(|| array.get_array_memory_size() as u64)
+            .saturating_add(coalesce_extra_bytes);
+        if page_boundary {
+            self.current_bytes.saturating_add(required_bytes) > self.cache_bytes
+        } else {
+            required_bytes > self.remaining_bytes()
+        }
     }
 
     /// Predicts whether inserting `array` via `insert_with_pages_and_extra_bytes`

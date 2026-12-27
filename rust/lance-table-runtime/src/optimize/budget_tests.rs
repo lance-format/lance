@@ -2104,6 +2104,9 @@ fn make_dict_var_batch(
 #[case::large_binary_384m(DataType::LargeBinary, 384 << 20)]
 #[case::binary_384m(DataType::Binary, 384 << 20)]
 #[case::utf8_1024m(DataType::Utf8, 1024 << 20)]
+#[case::large_binary_1536m(DataType::LargeBinary, 1536 << 20)]
+#[case::binary_1536m(DataType::Binary, 1536 << 20)]
+#[case::utf8_1536m(DataType::Utf8, 1536 << 20)]
 #[case::large_utf8_1536m(DataType::LargeUtf8, 1536 << 20)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_constrained_v22_compaction_preserves_wide_dictionary_storage(

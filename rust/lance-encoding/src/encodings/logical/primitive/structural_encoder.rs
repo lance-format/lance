@@ -242,6 +242,7 @@ pub struct PrimitiveStructuralEncoder {
     accumulation_queue: AccumulationQueue,
     allows_dictionary: bool,
     streaming_dict: Option<StreamingDictAccumulator>,
+    streaming_dict_half_cache_probed: bool,
 
     max_page_bytes: u64,
     keep_original_array: bool,
@@ -696,6 +697,7 @@ impl PrimitiveStructuralEncoder {
             ),
             allows_dictionary,
             streaming_dict: None,
+            streaming_dict_half_cache_probed: false,
             max_page_bytes: options.max_page_bytes,
             keep_original_array: options.keep_original_array,
             buffer_alignment: options.buffer_alignment,
@@ -4293,6 +4295,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         {
             let flushed_repdefs = std::mem::take(&mut self.accumulated_repdefs);
             self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+            self.streaming_dict_half_cache_probed = false;
             tasks.extend(self.do_flush(
                 arrays,
                 flushed_repdefs,
@@ -4314,23 +4317,32 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         };
         let chunk_summary = repdef.summary(logical_leaf_bytes);
         let standalone_extra_bytes = chunk_summary.estimated_serialization_bytes();
-        let combined_summary = self.accumulated_repdef_summary.merge(chunk_summary);
-        let coalesce_extra_bytes = combined_summary
+        let mut combined_summary = self.accumulated_repdef_summary.merge(chunk_summary);
+        let mut coalesce_extra_bytes = combined_summary
             .estimated_serialization_bytes()
             .saturating_sub(
                 self.accumulated_repdef_summary
                     .estimated_serialization_bytes(),
             );
 
-        // When raw accumulation would flush prematurely on a wide variable-width
-        // column, attempt bounded streaming dictionary accumulation instead.
-        if self.allows_dictionary
-            && repdef.has_only_validity()
-            && self.accumulation_queue.would_flush(
+        // Attempt bounded streaming dictionary accumulation once buffered + incoming
+        // raw bytes pass half of `cache_bytes_per_column` (so >= 50% headroom remains
+        // while buffered arrays coexist with activation) or when raw accumulation
+        // would flush.
+        let would_flush = self.accumulation_queue.would_flush(
+            &array,
+            coalesce_extra_bytes,
+            standalone_extra_bytes,
+        );
+        let half_cache_trigger = !self.streaming_dict_half_cache_probed
+            && self.accumulation_queue.would_exceed_half_cache(
                 &array,
                 coalesce_extra_bytes,
                 standalone_extra_bytes,
-            )
+            );
+        if self.allows_dictionary
+            && repdef.has_only_validity()
+            && (would_flush || half_cache_trigger)
             && let Some(config) = self.resolve_streaming_dict_config()
         {
             let start_row_number = if self.accumulation_queue.buffered_arrays().is_empty() {
@@ -4342,18 +4354,21 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 .accumulation_queue
                 .buffered_num_rows()
                 .saturating_add(num_rows);
-            if let Some(acc) = StreamingDictAccumulator::try_from_chunks(
-                config,
+            if let Some(acc) = StreamingDictAccumulator::try_from_chunks_with_queue_capacity(
+                config.clone(),
                 self.accumulation_queue.buffered_arrays(),
+                self.accumulation_queue.buffered_arrays_capacity(),
                 &self.accumulated_repdefs,
+                self.accumulated_repdefs.capacity(),
                 &array,
                 &repdef,
                 start_row_number,
                 total_rows,
             )? {
                 self.accumulation_queue.clear();
-                self.accumulated_repdefs.clear();
+                self.accumulated_repdefs = Vec::new();
                 self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+                self.streaming_dict_half_cache_probed = false;
                 if self.flush_next {
                     self.flush_next = false;
                     tasks.extend(self.do_flush_streaming_dict(acc)?);
@@ -4361,6 +4376,70 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                     self.streaming_dict = Some(acc);
                 }
                 return Ok(tasks);
+            }
+            if half_cache_trigger {
+                self.streaming_dict_half_cache_probed = true;
+            }
+
+            // If combined activation failed and raw insertion would flush the
+            // buffered page before inserting `array`, flush the buffered page
+            // first so `array` can attempt standalone activation with full
+            // headroom instead of trapping >50% of the cache in raw arrays.
+            if self.accumulation_queue.would_flush_buffered_before_insert(
+                &array,
+                coalesce_extra_bytes,
+                self.flush_next,
+            ) && let Some((arrays, flushed_row_number, flushed_num_rows)) =
+                self.accumulation_queue.flush()
+            {
+                let flushed_repdefs = std::mem::take(&mut self.accumulated_repdefs);
+                self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+                self.streaming_dict_half_cache_probed = false;
+                combined_summary = chunk_summary;
+                coalesce_extra_bytes = standalone_extra_bytes;
+                tasks.extend(self.do_flush(
+                    arrays,
+                    flushed_repdefs,
+                    flushed_row_number,
+                    flushed_num_rows,
+                )?);
+
+                let standalone_would_flush = self.accumulation_queue.would_flush(
+                    &array,
+                    standalone_extra_bytes,
+                    standalone_extra_bytes,
+                );
+                let standalone_half_cache = self.accumulation_queue.would_exceed_half_cache(
+                    &array,
+                    standalone_extra_bytes,
+                    standalone_extra_bytes,
+                );
+                if standalone_would_flush || standalone_half_cache {
+                    if let Some(acc) =
+                        StreamingDictAccumulator::try_from_chunks_with_queue_capacity(
+                            config,
+                            &[],
+                            0,
+                            &[],
+                            0,
+                            &array,
+                            &repdef,
+                            row_number,
+                            num_rows,
+                        )?
+                    {
+                        if self.flush_next {
+                            self.flush_next = false;
+                            tasks.extend(self.do_flush_streaming_dict(acc)?);
+                        } else {
+                            self.streaming_dict = Some(acc);
+                        }
+                        return Ok(tasks);
+                    }
+                    if standalone_half_cache {
+                        self.streaming_dict_half_cache_probed = true;
+                    }
+                }
             }
         }
 
@@ -4394,6 +4473,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
             [page] if page.includes_inserted_array => {
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
                 self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+                self.streaming_dict_half_cache_probed = false;
                 tasks.extend(self.do_flush(
                     page.arrays.clone(),
                     repdefs,
@@ -4405,6 +4485,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                 let current_repdef = self.accumulated_repdefs.pop();
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
                 self.accumulated_repdef_summary = chunk_summary;
+                self.streaming_dict_half_cache_probed = false;
                 tasks.extend(self.do_flush(
                     page.arrays.clone(),
                     repdefs,
@@ -4422,6 +4503,7 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
                     .ok_or_else(|| Error::internal("missing current repdef"))?;
                 let repdefs = std::mem::take(&mut self.accumulated_repdefs);
                 self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+                self.streaming_dict_half_cache_probed = false;
                 tasks.extend(self.do_flush(
                     previous.arrays.clone(),
                     repdefs,
@@ -4459,8 +4541,10 @@ impl FieldEncoder for PrimitiveStructuralEncoder {
         if let Some((arrays, row_number, num_rows)) = self.accumulation_queue.flush() {
             let accumulated_repdefs = std::mem::take(&mut self.accumulated_repdefs);
             self.accumulated_repdef_summary = crate::repdef::RepDefSummary::default();
+            self.streaming_dict_half_cache_probed = false;
             Ok(self.do_flush(arrays, accumulated_repdefs, row_number, num_rows)?)
         } else {
+            self.streaming_dict_half_cache_probed = false;
             Ok(vec![])
         }
     }

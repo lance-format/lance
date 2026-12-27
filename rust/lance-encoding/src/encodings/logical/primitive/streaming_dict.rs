@@ -830,11 +830,12 @@ impl StreamingDictAccumulator {
     }
 
     /// Attempts to initialize a `StreamingDictAccumulator` from the currently
-    /// buffered chunks plus the overflowing incoming chunk.
+    /// buffered chunks plus the incoming chunk.
     ///
     /// Returns `Ok(None)` if the candidate fails wide-value eligibility,
     /// explicit `LANCE_ENCODING_DICT_TOO_SMALL`, the zero-false-negative
     /// fingerprint pre-filter, or any dictionary/memory budget.
+    #[cfg(test)]
     pub(super) fn try_from_chunks(
         config: StreamingDictConfig,
         buffered_arrays: &[ArrayRef],
@@ -844,14 +845,44 @@ impl StreamingDictAccumulator {
         row_number: u64,
         total_num_rows: u64,
     ) -> Result<Option<Self>> {
+        Self::try_from_chunks_with_queue_capacity(
+            config,
+            buffered_arrays,
+            buffered_arrays.len(),
+            buffered_repdefs,
+            buffered_repdefs.len(),
+            incoming_array,
+            incoming_repdef,
+            row_number,
+            total_num_rows,
+        )
+    }
+
+    /// Attempts to initialize a `StreamingDictAccumulator` from the currently
+    /// buffered chunks plus the incoming chunk, charging exact backing
+    /// capacities (`buffered_arrays_capacity`, `buffered_repdefs_capacity`) of
+    /// the caller's queue vectors while they coexist with activation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_from_chunks_with_queue_capacity(
+        config: StreamingDictConfig,
+        buffered_arrays: &[ArrayRef],
+        buffered_arrays_capacity: usize,
+        buffered_repdefs: &[RepDefBuilder],
+        buffered_repdefs_capacity: usize,
+        incoming_array: &ArrayRef,
+        incoming_repdef: &RepDefBuilder,
+        row_number: u64,
+        total_num_rows: u64,
+    ) -> Result<Option<Self>> {
         if config.cache_bytes_per_column < MIN_STREAMING_DICT_CACHE_BYTES {
             return Ok(None);
         }
 
-        // `AccumulationQueue` retains `buffered_arrays` (plus its `Vec<ArrayRef>`
-        // slots) and `buffered_repdefs` (including retained validity backing
-        // buffers and spare `RawRepDef` capacity) until `try_from_chunks` returns
-        // `Ok(Some(_))`, so all of those bytes coexist with activation allocations.
+        // `AccumulationQueue` retains `buffered_arrays` (plus its full `Vec<ArrayRef>`
+        // backing capacity) and `buffered_repdefs` (full `Vec<RepDefBuilder>` backing
+        // capacity, retained validity backing buffers, and spare `RawRepDef` capacity)
+        // until activation returns `Ok(Some(_))`, so all of those bytes coexist with
+        // activation allocations.
         let chunk_count = buffered_arrays.len().saturating_add(1);
         let temp_views_bytes = (chunk_count.saturating_mul(
             std::mem::size_of::<ByteArrayView<'_>>() + std::mem::size_of::<&RepDefBuilder>(),
@@ -861,23 +892,24 @@ impl StreamingDictAccumulator {
             .map(|a| a.get_array_memory_size() as u64)
             .fold(0u64, u64::saturating_add)
             .saturating_add(
-                (buffered_arrays
-                    .len()
+                (buffered_arrays_capacity
+                    .max(buffered_arrays.len())
                     .saturating_mul(std::mem::size_of::<ArrayRef>())) as u64,
             );
-        let buffered_repdefs_struct_bytes = (buffered_repdefs
-            .len()
+        let buffered_repdefs_struct_bytes = (buffered_repdefs_capacity
+            .max(buffered_repdefs.len())
             .saturating_mul(std::mem::size_of::<RepDefBuilder>()))
             as u64;
         let buffered_repdefs_retained_bytes: u64 = buffered_repdefs
             .iter()
             .map(RepDefBuilder::retained_heap_bytes)
             .fold(0u64, u64::saturating_add);
-        // `take_repdefs` clones each buffered `RepDefBuilder` (sharing Arc-backed
-        // validity bitmaps, while allocating a new `Vec<RawRepDef>` per builder
-        // and a temporary `Vec<RepDefBuilder>`).
-        let cloned_buffered_layer_vec_bytes: u64 = buffered_repdefs
+        // `take_repdefs` clones each buffered and incoming `RepDefBuilder` (sharing
+        // Arc-backed validity bitmaps, while allocating a new `Vec<RawRepDef>` per
+        // builder and a temporary `Vec<RepDefBuilder>`).
+        let cloned_layer_vec_bytes: u64 = buffered_repdefs
             .iter()
+            .chain(std::iter::once(incoming_repdef))
             .map(|rd| {
                 (rd.layer_count()
                     .saturating_mul(RepDefBuilder::raw_layer_size())) as u64
@@ -973,7 +1005,7 @@ impl StreamingDictAccumulator {
         // and temporary allocations without double-counting shared validity Arcs.
         let activation_external_bytes = buffered_arrays_bytes
             .saturating_add(buffered_repdefs_struct_bytes)
-            .saturating_add(cloned_buffered_layer_vec_bytes)
+            .saturating_add(cloned_layer_vec_bytes)
             .saturating_add(temp_views_bytes)
             .saturating_add(temp_owned_repdefs_bytes);
         if activation_external_bytes.saturating_add(add_repdef_retained)
@@ -2132,7 +2164,7 @@ mod tests {
         let min_cfg = test_config(DataType::LargeBinary, min_budget);
         assert!(
             StreamingDictAccumulator::try_from_chunks(
-                min_cfg,
+                min_cfg.clone(),
                 std::slice::from_ref(&buf60k),
                 std::slice::from_ref(&buf60k_rd),
                 &inc4k,
@@ -2143,6 +2175,29 @@ mod tests {
             .unwrap()
             .is_none(),
             "60 KiB buffered + 4,096 indices exceeds 64 KiB cache"
+        );
+
+        // Spare Vec capacity on buffered_arrays / buffered_repdefs must be charged too:
+        // a tiny buffered array with 4,096 spare ArrayRef slots (64 KiB) exceeds a 64 KiB cache.
+        let tiny_buf = exact_large_binary_array((0..4).map(|_| b256.as_slice()));
+        let tiny_buf_rd = repdef_from_array(&tiny_buf);
+        let tiny_inc = exact_large_binary_array((0..4).map(|_| b256.as_slice()));
+        let tiny_inc_rd = repdef_from_array(&tiny_inc);
+        assert!(
+            StreamingDictAccumulator::try_from_chunks_with_queue_capacity(
+                min_cfg,
+                std::slice::from_ref(&tiny_buf),
+                4096,
+                std::slice::from_ref(&tiny_buf_rd),
+                1,
+                &tiny_inc,
+                &tiny_inc_rd,
+                0,
+                8,
+            )
+            .unwrap()
+            .is_none(),
+            "spare buffered_arrays Vec capacity alone fills 64 KiB budget and must reject"
         );
     }
 }

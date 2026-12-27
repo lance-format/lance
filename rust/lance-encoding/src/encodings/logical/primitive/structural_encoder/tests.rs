@@ -4527,3 +4527,164 @@ fn test_streaming_dict_malformed_dict_max_size_panics_for_parity() {
     let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
     let _ = encoder.maybe_encode(chunk, &mut ext, RepDefBuilder::default(), 0, 16);
 }
+
+#[tokio::test]
+async fn test_streaming_dict_activates_at_half_cache_and_after_high_card_flush() {
+    let b0 = pseudo_random_bytes(91, 256 * 1024);
+    let b1 = pseudo_random_bytes(92, 256 * 1024);
+    let make_low_chunk = |rows: usize| -> ArrayRef {
+        Arc::new(LargeBinaryArray::from_iter_values((0..rows).map(|i| {
+            if i % 2 == 0 {
+                b0.as_slice()
+            } else {
+                b1.as_slice()
+            }
+        })))
+    };
+
+    let strategy = test_compression_strategy(TestEncoding::StructuralU32, Default::default());
+    let arrow_field = ArrowField::new("payload", DataType::LargeBinary, false);
+    let field = Field::try_from(&arrow_field).unwrap();
+
+    // Case A: Mirrors 1536 MiB ConstrainedCompactionPolicy (`cache = 16 MiB`,
+    // `63 x 256 KiB = 15.75 MiB` batches). Early half-cache activation engages
+    // on batch 0 with zero buffered bytes instead of trapping 15.75 MiB in the queue.
+    {
+        let options = EncodingOptions {
+            cache_bytes_per_column: 16 << 20,
+            max_page_bytes: 32 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut enc = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy.clone())]),
+            0,
+            field.clone(),
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut tasks = Vec::new();
+        let mut row_num = 0u64;
+        for _ in 0..4 {
+            let chunk = make_low_chunk(63);
+            tasks.extend(
+                enc.maybe_encode(chunk, &mut ext, RepDefBuilder::default(), row_num, 63)
+                    .unwrap(),
+            );
+            row_num += 63;
+        }
+        tasks.extend(enc.flush(&mut ext).unwrap());
+        assert_eq!(
+            tasks.len(),
+            1,
+            "15.75 MiB batches under 16 MiB cache must coalesce into 1 dictionary page"
+        );
+        let page = tasks.pop().unwrap().await.unwrap();
+        assert_eq!(page.num_rows, 252);
+        let total_encoded_bytes: usize = page.data.iter().map(|b| b.len()).sum();
+        assert!(
+            total_encoded_bytes < 2 << 20,
+            "expected compact ~512 KiB dictionary page, got {total_encoded_bytes} bytes"
+        );
+    }
+
+    // Case B: Many small 512 KiB batches under a 4 MiB cache activate once
+    // buffered + incoming crosses 2 MiB (leaving >= 2 MiB headroom).
+    {
+        let options = EncodingOptions {
+            cache_bytes_per_column: 4 << 20,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut enc = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy.clone())]),
+            0,
+            field.clone(),
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut tasks = Vec::new();
+        let mut row_num = 0u64;
+        for _ in 0..16 {
+            let chunk = make_low_chunk(2);
+            tasks.extend(
+                enc.maybe_encode(chunk, &mut ext, RepDefBuilder::default(), row_num, 2)
+                    .unwrap(),
+            );
+            row_num += 2;
+        }
+        tasks.extend(enc.flush(&mut ext).unwrap());
+        assert_eq!(
+            tasks.len(),
+            1,
+            "small batches crossing half-cache must coalesce into 1 dictionary page"
+        );
+        let page = tasks.pop().unwrap().await.unwrap();
+        assert_eq!(page.num_rows, 32);
+    }
+
+    // Case C: High-cardinality buffered page (> half-cache) followed by repeated
+    // low-cardinality > half-cache batches must flush the high-card page and
+    // activate streaming dict on the low-card batches (2 pages total, not 5).
+    {
+        let options = EncodingOptions {
+            cache_bytes_per_column: 2 << 20,
+            max_page_bytes: 16 << 20,
+            keep_original_array: false,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut enc = PrimitiveStructuralEncoder::try_new(
+            &options,
+            Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+            0,
+            field,
+            Arc::new(HashMap::new()),
+        )
+        .unwrap();
+        let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut tasks = Vec::new();
+        let unique: Vec<Vec<u8>> = (0..6)
+            .map(|i| pseudo_random_bytes(800 + i as u64, 256 * 1024))
+            .collect();
+        let high_card: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+            unique.iter().map(Vec::as_slice),
+        ));
+        tasks.extend(
+            enc.maybe_encode(high_card, &mut ext, RepDefBuilder::default(), 0, 6)
+                .unwrap(),
+        );
+        let mut row_num = 6u64;
+        for _ in 0..4 {
+            let chunk = make_low_chunk(7);
+            tasks.extend(
+                enc.maybe_encode(chunk, &mut ext, RepDefBuilder::default(), row_num, 7)
+                    .unwrap(),
+            );
+            row_num += 7;
+        }
+        tasks.extend(enc.flush(&mut ext).unwrap());
+        assert_eq!(
+            tasks.len(),
+            2,
+            "expected 1 raw high-card page + 1 coalesced low-card dictionary page"
+        );
+        let mut row_counts = Vec::new();
+        let mut page_sizes = Vec::new();
+        for task in tasks {
+            let page = task.await.unwrap();
+            row_counts.push(page.num_rows);
+            page_sizes.push(page.data.iter().map(|b| b.len()).sum::<usize>());
+        }
+        assert_eq!(row_counts, vec![6, 28]);
+        assert!(
+            page_sizes[1] < 1 << 20,
+            "expected compact ~512 KiB dictionary page for 28 low-card rows, got {} bytes",
+            page_sizes[1]
+        );
+    }
+}
