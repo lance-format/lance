@@ -29,6 +29,15 @@
 //!   directly. This is what a caller of the commit path in
 //!   `io::commit::hooks` actually pays, for both the case where nothing is
 //!   eligible and the case where the previous version always is.
+//! - `retention_expire_history`: `expire_versions` on a long history with a
+//!   version-only cutoff, reporting manifest reads and asserting the run does
+//!   not read a manifest per version or read any object twice.
+//! - `retention_branch_cleanup`: cleanup that cascades into `B` child branches,
+//!   one owner each, reporting the IO per owner and asserting the per-owner
+//!   history does not multiply the manifest reads.
+//! - `retention_staging_cleanup`: cleanup on a table that carries stale staging
+//!   manifests (`_versions/<version>.manifest-<id>`), asserting they are all
+//!   removed and reporting the read cost.
 //!
 //! The benchmark also counts calls made through the wrapped object store. This
 //! lets a one-request-per-file implementation be compared with a bulk-delete
@@ -62,6 +71,14 @@
 //!   expired manifest scenario.
 //! - `CLEANUP_BENCH_EXPIRED_VERSIONS`: dataset versions for that scenario.
 //!   Accepts one value (minimum: 2); when unset the scenario runs 64 and 256.
+//! - `CLEANUP_BENCH_SKIP_RETENTION`: set to 1/true/yes to skip the three
+//!   `retention_*` scenarios.
+//! - `CLEANUP_BENCH_RETENTION_VERSIONS`: versions per owner for expiry
+//!   (default: 128) and per branch for branch cleanup (default: 32).
+//! - `CLEANUP_BENCH_RETENTION_BRANCHES`: child branches for
+//!   `retention_branch_cleanup` (default: 4, minimum: 1).
+//! - `CLEANUP_BENCH_STAGING_COPIES`: stale staging manifests for
+//!   `retention_staging_cleanup` (default: 256, minimum: 1).
 //!
 //! Malformed or out-of-range values are rejected instead of silently falling
 //! back to a default or resizing the requested workload. Skip flags also accept
@@ -75,18 +92,21 @@
 
 #![allow(clippy::print_stderr)]
 
+use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::{Int32Array, Int64Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::{ArrowError, DataType, Field, Schema as ArrowSchema};
 use bytes::Bytes;
 use chrono::TimeDelta;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::{BoxStream, StreamExt, TryStreamExt};
 use lance::dataset::cleanup::{CleanupPolicy, RemovalStats};
-use lance::dataset::{AutoCleanupParams, Dataset, WriteMode, WriteParams};
+use lance::dataset::expire::{ExpireVersionsPolicy, expire_versions};
+use lance::dataset::transaction::{Operation, TransactionBuilder, UpdateMap, UpdateMapEntry};
+use lance::dataset::{AutoCleanupParams, CommitBuilder, Dataset, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_derive::async_trait;
 use lance_index::IndexType;
@@ -100,31 +120,73 @@ use lance_io::storage::{
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
-/// Delete work observed at the wrapped object-store layer.
+/// Work observed at the wrapped object-store layer.
 #[derive(Debug, Default)]
-struct DeleteCounters {
+struct StoreCounters {
     delete_requests: AtomicU64,
     delete_paths: AtomicU64,
+    head_requests: AtomicU64,
+    /// Reads (GET, range GET or HEAD) per object, to detect an object read
+    /// more than once in one run.
+    reads_by_path: Mutex<HashMap<String, u64>>,
 }
 
-impl DeleteCounters {
+impl StoreCounters {
     fn reset(&self) {
         self.delete_requests.store(0, Ordering::Relaxed);
         self.delete_paths.store(0, Ordering::Relaxed);
+        self.head_requests.store(0, Ordering::Relaxed);
+        self.reads_by_path.lock().unwrap().clear();
     }
 
-    fn snapshot(&self) -> DeleteCountSnapshot {
-        DeleteCountSnapshot {
+    fn record_read(&self, path: &Path) {
+        *self
+            .reads_by_path
+            .lock()
+            .unwrap()
+            .entry(path.to_string())
+            .or_default() += 1;
+    }
+
+    fn snapshot(&self) -> StoreCountSnapshot {
+        StoreCountSnapshot {
             delete_requests: self.delete_requests.load(Ordering::Relaxed),
             delete_paths: self.delete_paths.load(Ordering::Relaxed),
+            head_requests: self.head_requests.load(Ordering::Relaxed),
+            reads_by_path: self.reads_by_path.lock().unwrap().clone(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DeleteCountSnapshot {
+#[derive(Debug, Clone)]
+struct StoreCountSnapshot {
     delete_requests: u64,
     delete_paths: u64,
+    head_requests: u64,
+    reads_by_path: HashMap<String, u64>,
+}
+
+impl StoreCountSnapshot {
+    fn read_objects(&self) -> u64 {
+        self.reads_by_path.len() as u64
+    }
+
+    /// Most reads any single object saw in the run. A value above 1 means the
+    /// run read that object again instead of reusing the first result.
+    fn max_reads_per_object(&self) -> u64 {
+        self.reads_by_path.values().copied().max().unwrap_or(0)
+    }
+
+    fn repeated_reads(&self) -> Vec<(String, u64)> {
+        let mut repeated: Vec<_> = self
+            .reads_by_path
+            .iter()
+            .filter(|(_, reads)| **reads > 1)
+            .map(|(path, reads)| (path.clone(), *reads))
+            .collect();
+        repeated.sort();
+        repeated
+    }
 }
 
 /// A pass-through object store that counts how cleanup deletes files.
@@ -136,7 +198,7 @@ struct DeleteCountSnapshot {
 #[derive(Debug)]
 struct CountingStore {
     inner: Arc<dyn StorageBackend>,
-    counters: Arc<DeleteCounters>,
+    counters: Arc<StoreCounters>,
 }
 
 impl std::fmt::Display for CountingStore {
@@ -165,10 +227,16 @@ impl StorageBackend for CountingStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
+        // A HEAD is a metadata-only GET in this API, so count it separately.
+        if options.head {
+            self.counters.head_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        self.counters.record_read(location);
         self.inner.get_opts(location, options).await
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> OSResult<Vec<Bytes>> {
+        self.counters.record_read(location);
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -225,7 +293,7 @@ impl StorageBackend for CountingStore {
 
 #[derive(Debug, Clone)]
 struct CountingStoreWrapper {
-    counters: Arc<DeleteCounters>,
+    counters: Arc<StoreCounters>,
 }
 
 impl BackendWrapper for CountingStoreWrapper {
@@ -397,7 +465,7 @@ fn file_object_store_uri(path: &std::path::Path) -> String {
 /// manifest, leaving cleanup nothing to delete besides manifests. The
 /// `file-object-store://` scheme keeps writes on the object-store path so that
 /// the delete counter observes cleanup's requests.
-async fn write_dataset(dir: &TempDir, counters: Arc<DeleteCounters>, versions: usize) -> Dataset {
+async fn write_dataset(dir: &TempDir, counters: Arc<StoreCounters>, versions: usize) -> Dataset {
     let uri = file_object_store_uri(&dir.path().join("db"));
     let write_params = || WriteParams {
         mode: WriteMode::Overwrite,
@@ -422,16 +490,16 @@ async fn write_dataset(dir: &TempDir, counters: Arc<DeleteCounters>, versions: u
     dataset
 }
 
-async fn setup_versions(versions: usize) -> (TempDir, Dataset, Arc<DeleteCounters>) {
+async fn setup_versions(versions: usize) -> (TempDir, Dataset, Arc<StoreCounters>) {
     let dir = TempDir::new().unwrap();
-    let counters = Arc::new(DeleteCounters::default());
+    let counters = Arc::new(StoreCounters::default());
     let dataset = write_dataset(&dir, Arc::clone(&counters), versions).await;
     (dir, dataset, counters)
 }
 
-async fn setup_orphans(orphans: usize) -> (TempDir, Dataset, Arc<DeleteCounters>) {
+async fn setup_orphans(orphans: usize) -> (TempDir, Dataset, Arc<StoreCounters>) {
     let dir = TempDir::new().unwrap();
-    let counters = Arc::new(DeleteCounters::default());
+    let counters = Arc::new(StoreCounters::default());
     let dataset = write_dataset(&dir, Arc::clone(&counters), 1).await;
     let data_dir = dataset.data_dir();
     let store = dataset.storage(None).await.unwrap();
@@ -560,7 +628,7 @@ fn report_once(
     scenario: &str,
     size: usize,
     stats: &RemovalStats,
-    counts: DeleteCountSnapshot,
+    counts: &StoreCountSnapshot,
 ) {
     if !reported.swap(true, Ordering::Relaxed) {
         assert_eq!(
@@ -629,7 +697,7 @@ fn bench_cleanup(c: &mut Criterion) {
                         .block_on(dataset.cleanup(orphans_policy()).execute())
                         .unwrap();
                     let counts = counters.snapshot();
-                    report_once(&reported, "orphans", orphans, &stats, counts);
+                    report_once(&reported, "orphans", orphans, &stats, &counts);
                     // Return the fixture so Criterion drops it after the timed
                     // region; otherwise recursive temp-dir removal is charged
                     // to cleanup.
@@ -652,7 +720,7 @@ fn bench_cleanup(c: &mut Criterion) {
                         .block_on(dataset.cleanup(versions_policy(&dataset)).execute())
                         .unwrap();
                     let counts = counters.snapshot();
-                    report_once(&reported, "versions", versions, &stats, counts);
+                    report_once(&reported, "versions", versions, &stats, &counts);
                     (dir, dataset, stats, counts)
                 },
                 BatchSize::PerIteration,
@@ -997,9 +1065,362 @@ fn bench_commit_path_latency(c: &mut Criterion) {
     group.finish();
 }
 
+/// Expiry of a long history, and the IO it spends on manifests.
+///
+/// `ExpireVersionsPolicy::before_version` decides from version numbers alone, so
+/// no manifest body is needed to choose what to delete. Retention still proves
+/// the held read-version snapshot (see #13687), which reads its anchor manifest
+/// once. This scenario pins three properties:
+///
+/// - the run reads about two objects regardless of history length, so adding
+///   versions does not add a manifest read per version;
+/// - no object is read more than once, so the anchor is not fetched again after
+///   the snapshot check;
+/// - the anchor is resolved from the listing, so expiry sends no HEAD. A store
+///   whose listing does not identify the object would need one; the local
+///   `file-object-store` listing does, which is what this bench measures.
+fn bench_retention_expire(c: &mut Criterion) {
+    if env_flag("CLEANUP_BENCH_SKIP_RETENTION") {
+        return;
+    }
+    let runtime = Runtime::new().unwrap();
+    let versions = env_usize("CLEANUP_BENCH_RETENTION_VERSIONS", 128, 2);
+    let policy = || ExpireVersionsPolicy {
+        before_version: Some(versions as u64),
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+
+    // Each run removes the manifests the next one needs, so the reported IO
+    // comes from one fresh fixture and the timed loop rebuilds per iteration.
+    let (dir, dataset, counters) = runtime.block_on(setup_versions(versions));
+    counters.reset();
+    let stats = runtime
+        .block_on(expire_versions(&dataset, policy()))
+        .unwrap();
+    let counts = counters.snapshot();
+    assert_eq!(
+        stats.versions_removed,
+        versions as u64 - 1,
+        "expiry must remove every version before the cutoff"
+    );
+    assert_eq!(
+        stats.failed_deletes, 0,
+        "retention expiry reported failed deletes"
+    );
+    assert!(
+        counts.read_objects() < versions as u64,
+        "expiry read {} objects for {versions} versions, so it reads manifests per version",
+        counts.read_objects(),
+    );
+    assert_eq!(
+        counts.max_reads_per_object(),
+        1,
+        "expiry read one object more than once: {:?}",
+        counts.repeated_reads()
+    );
+    assert_eq!(
+        counts.head_requests, 0,
+        "expiry sent a HEAD even though the listing identified the anchor"
+    );
+    drop((dir, dataset));
+
+    let mut group = c.benchmark_group("retention_expire_history");
+    group.sample_size(env_usize("CLEANUP_BENCH_SAMPLE_SIZE", 10, 10));
+    group.bench_function(BenchmarkId::new("versions", versions), |b| {
+        b.iter_batched(
+            || runtime.block_on(setup_versions(versions)),
+            |(dir, dataset, counters)| {
+                counters.reset();
+                let stats = runtime
+                    .block_on(expire_versions(&dataset, policy()))
+                    .unwrap();
+                (dir, stats)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
+/// Commits a config update on a child branch without running automatic cleanup.
+///
+/// The child policy that makes the parent cascade also makes every fixture
+/// commit eligible, which would prune the history before the benchmark starts.
+async fn commit_config_without_cleanup(
+    dataset: Dataset,
+    updates: impl IntoIterator<Item = (String, String)>,
+) -> Dataset {
+    let operation = Operation::UpdateConfig {
+        config_updates: Some(UpdateMap {
+            update_entries: updates.into_iter().map(UpdateMapEntry::from).collect(),
+            replace: false,
+        }),
+        table_metadata_updates: None,
+        schema_metadata_updates: None,
+        field_metadata_updates: HashMap::new(),
+    };
+    let transaction = TransactionBuilder::new(dataset.manifest().version, operation).build();
+    CommitBuilder::new(Arc::new(dataset))
+        .with_skip_auto_cleanup(true)
+        .execute(transaction)
+        .await
+        .unwrap()
+}
+
+/// Builds a table whose child branches each carry `versions + 1` versions.
+///
+/// One version comes from the commit that enables the child's automatic
+/// cleanup, the rest from metadata-only commits. The cost under test is the
+/// per-child snapshot verification and manifest deletes, not data decoding.
+async fn setup_branch_history(
+    versions: usize,
+    branches: usize,
+) -> (TempDir, Dataset, Arc<StoreCounters>) {
+    let (dir, mut dataset, counters) = setup_versions(versions).await;
+    for branch in 0..branches {
+        let name = format!("bench-branch-{branch:02}");
+        let branch_dataset = dataset.create_branch(&name, 1_u64, None).await.unwrap();
+        // The parent only cascades into a child whose own manifest enables
+        // automatic cleanup. Commit with cleanup skipped so the fixture keeps
+        // the history these versions are meant to represent.
+        let mut branch_dataset = commit_config_without_cleanup(
+            branch_dataset,
+            [
+                ("lance.auto_cleanup.interval".to_string(), "1".to_string()),
+                (
+                    "lance.auto_cleanup.older_than".to_string(),
+                    "0ms".to_string(),
+                ),
+            ],
+        )
+        .await;
+        for version in 1..versions {
+            branch_dataset = commit_config_without_cleanup(
+                branch_dataset,
+                [("bench_branch_version".to_string(), version.to_string())],
+            )
+            .await;
+        }
+    }
+    (dir, dataset, counters)
+}
+
+/// Cleanup that cascades into child branches, one owner per branch.
+///
+/// A version-only policy needs no manifest body to pick the versions it
+/// expires on the main table. Retention still proves each owner's held snapshot
+/// (#13687), and a child only runs when its own manifest enables automatic
+/// cleanup, so each child is given `interval = 1` and `older_than = 0ms`. The
+/// scenario therefore measures per-child snapshot verification and manifest
+/// deletes, not just lineage inspection.
+///
+/// A branch rooted at version 1 protects that version from expiry, so the main
+/// table keeps its root and its latest version and expires `versions - 2`. Each
+/// child expires its own history down to its latest version.
+///
+/// Today each `_refs/branches/<name>.json` is read 13 times per run and the main
+/// anchor manifest four times, independently of the history length; a child's
+/// manifests are read up to five times. Those reads are reported in the PR, not
+/// asserted, so a scenario that changes them does not fail on the count alone.
+fn bench_retention_branches(c: &mut Criterion) {
+    if env_flag("CLEANUP_BENCH_SKIP_RETENTION") {
+        return;
+    }
+    let runtime = Runtime::new().unwrap();
+    let versions = env_usize("CLEANUP_BENCH_RETENTION_VERSIONS", 32, 2);
+    let branches = env_usize("CLEANUP_BENCH_RETENTION_BRANCHES", 4, 1);
+    let policy = || CleanupPolicy {
+        before_version: Some(versions as u64),
+        delete_unverified: true,
+        clean_referenced_branches: true,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    };
+
+    let (dir, dataset, counters) = runtime.block_on(setup_branch_history(versions, branches));
+    let mut history_before = Vec::with_capacity(branches);
+    for branch in 0..branches {
+        let name = format!("bench-branch-{branch:02}");
+        let child = runtime.block_on(dataset.checkout_branch(&name)).unwrap();
+        history_before.push(runtime.block_on(child.versions()).unwrap().len());
+    }
+    assert!(
+        history_before.iter().all(|&count| count == versions + 1),
+        "fixture must build {} versions per child before cleanup, got {history_before:?}",
+        versions + 1,
+    );
+
+    counters.reset();
+    let stats = runtime
+        .block_on(dataset.cleanup(policy()).execute())
+        .unwrap();
+    let counts = counters.snapshot();
+    let main_versions = runtime.block_on(dataset.versions()).unwrap().len();
+    let mut history_after = Vec::with_capacity(branches);
+    for branch in 0..branches {
+        let name = format!("bench-branch-{branch:02}");
+        let child = runtime.block_on(dataset.checkout_branch(&name)).unwrap();
+        history_after.push(runtime.block_on(child.versions()).unwrap().len());
+    }
+    assert_eq!(
+        stats.failed_deletes, 0,
+        "branch cleanup reported failed deletes"
+    );
+    assert!(
+        stats.old_versions >= versions as u64 - 2,
+        "the main table expires every version but its branch root and latest, so cleanup must \
+         report at least {} removed versions, got {}",
+        versions as u64 - 2,
+        stats.old_versions,
+    );
+    assert_eq!(
+        stats.data_files_removed,
+        versions as u64 - 2,
+        "cleanup must remove one data file per expired main version"
+    );
+    assert_eq!(
+        main_versions, 2,
+        "the main table must keep the branch root and the latest version"
+    );
+    assert!(
+        history_after.iter().all(|&count| count == 1),
+        "each child must expire its own history down to its latest version, got {history_after:?}"
+    );
+    assert!(
+        counts
+            .reads_by_path
+            .keys()
+            .any(|path| path.contains("/tree/")),
+        "cascaded cleanup must visit each child branch, not just the main table"
+    );
+    drop((dir, dataset));
+
+    let mut group = c.benchmark_group("retention_branch_cleanup");
+    group.sample_size(env_usize("CLEANUP_BENCH_SAMPLE_SIZE", 10, 10));
+    group.bench_function(
+        BenchmarkId::new("branches", format!("{branches}x{versions}")),
+        |b| {
+            b.iter_batched(
+                || runtime.block_on(setup_branch_history(versions, branches)),
+                |(dir, dataset, counters)| {
+                    counters.reset();
+                    let stats = runtime
+                        .block_on(dataset.cleanup(policy()).execute())
+                        .unwrap();
+                    (dir, stats)
+                },
+                BatchSize::PerIteration,
+            );
+        },
+    );
+    group.finish();
+}
+
+/// Builds a table plus `copies` staging manifests that no version references.
+///
+/// A detached commit leaves its manifest under `_versions/<version>.manifest-<id>`.
+/// These files stand in for those copies. Cleanup must collect them without
+/// letting the count change what it does to a normal table.
+async fn setup_staging_copies(copies: usize) -> (TempDir, Dataset, Arc<StoreCounters>) {
+    let (dir, dataset, counters) = setup_versions(1).await;
+    let versions_dir = dataset.versions_dir();
+    let store = dataset.storage(None).await.unwrap();
+    let detached = lance_table::format::DETACHED_VERSION_MASK;
+    let writes = futures::stream::iter(0..copies).map(|_| {
+        let store = Arc::clone(&store);
+        let path = versions_dir
+            .clone()
+            .join(format!("d{detached}.manifest-{}", uuid::Uuid::new_v4()));
+        async move {
+            store.put(&path, &[0_u8; 32]).await.unwrap();
+        }
+    });
+    writes.buffer_unordered(64).collect::<Vec<_>>().await;
+    (dir, dataset, counters)
+}
+
+fn staging_policy() -> CleanupPolicy {
+    CleanupPolicy {
+        delete_unverified: true,
+        error_if_tagged_old_versions: false,
+        ..Default::default()
+    }
+}
+
+/// Cleanup on a table that carries many stale staging manifests.
+///
+/// Every copy is classified from the listing and then removed, so the bytes
+/// removed account for all of them. Resolving whether a detached version record
+/// exists costs one HEAD of the canonical `_versions/<version>.manifest` per
+/// copy today; capping that read at one per copy pins the cost and lets a later
+/// change that caches it show up as time rather than as extra requests.
+fn bench_retention_staging(c: &mut Criterion) {
+    if env_flag("CLEANUP_BENCH_SKIP_RETENTION") {
+        return;
+    }
+    let runtime = Runtime::new().unwrap();
+    let copies = env_usize("CLEANUP_BENCH_STAGING_COPIES", 256, 1);
+
+    let (dir, dataset, counters) = runtime.block_on(setup_staging_copies(copies));
+    counters.reset();
+    let stats = runtime
+        .block_on(dataset.cleanup(staging_policy()).execute())
+        .unwrap();
+    let counts = counters.snapshot();
+    let store = runtime.block_on(dataset.storage(None)).unwrap();
+    let versions_dir = dataset.versions_dir();
+    let remaining = runtime.block_on(async {
+        let mut stream = store.list(Some(&versions_dir));
+        let mut remaining = 0_u64;
+        while let Some(meta) = stream.try_next().await.unwrap() {
+            if meta.location.to_string().contains(".manifest-") {
+                remaining += 1;
+            }
+        }
+        remaining
+    });
+    assert_eq!(
+        stats.failed_deletes, 0,
+        "staging cleanup reported failed deletes"
+    );
+    assert_eq!(
+        stats.bytes_removed,
+        copies as u64 * 32,
+        "staging cleanup must account for every copy"
+    );
+    assert_eq!(
+        remaining, 0,
+        "cleanup left {remaining} of {copies} staging manifests behind"
+    );
+    assert!(
+        counts.max_reads_per_object() <= copies as u64,
+        "cleanup read one object {} times, more than one request per staging copy",
+        counts.max_reads_per_object(),
+    );
+    drop((dir, dataset));
+
+    let mut group = c.benchmark_group("retention_staging_cleanup");
+    group.sample_size(env_usize("CLEANUP_BENCH_SAMPLE_SIZE", 10, 10));
+    group.bench_function(BenchmarkId::new("copies", copies), |b| {
+        b.iter_batched(
+            || runtime.block_on(setup_staging_copies(copies)),
+            |(dir, dataset, counters)| {
+                counters.reset();
+                let stats = runtime
+                    .block_on(dataset.cleanup(staging_policy()).execute())
+                    .unwrap();
+                (dir, stats)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default();
-    targets = bench_cleanup, bench_listing_latency, bench_index_decode, bench_expired_manifests, bench_commit_path_latency
+    targets = bench_cleanup, bench_listing_latency, bench_index_decode, bench_expired_manifests, bench_commit_path_latency, bench_retention_expire, bench_retention_branches, bench_retention_staging
 }
 criterion_main!(benches);
