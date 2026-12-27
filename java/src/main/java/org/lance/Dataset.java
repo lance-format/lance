@@ -2641,6 +2641,10 @@ public class Dataset implements Closeable {
   /**
    * Optimize index metadata and segments for this dataset.
    *
+   * <p>Scalar index segments that are not merged are not opened, so this call does not report one
+   * of them as missing or unreadable. Queries that need the segment still fail. To check every
+   * segment of an index, call {@link #prewarmIndex(String)}.
+   *
    * @param options options controlling index optimization behavior
    */
   public void optimizeIndices(OptimizeOptions options) {

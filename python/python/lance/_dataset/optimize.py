@@ -479,6 +479,11 @@ class DatasetOptimizer:
         may have less accuracy (especially if the new data exhibits new patterns,
         concepts, or trends)
 
+        Scalar index segments that are not merged are not opened, so this call
+        does not report one of them as missing or unreadable. Queries that
+        need the segment still raise. To check every segment of an index, call
+        :meth:`LanceDataset.prewarm_index`.
+
         Parameters
         ----------
         num_indices_to_merge: optional, int, default None
