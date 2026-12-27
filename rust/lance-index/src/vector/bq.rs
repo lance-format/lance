@@ -153,6 +153,15 @@ pub fn validate_supported_rq_num_bits(num_bits: u8) -> Result<()> {
     validate_rq_num_bits(num_bits)
 }
 
+pub fn validate_rq_dimension(dim: usize) -> Result<()> {
+    if !dim.is_multiple_of(u8::BITS as usize) {
+        return Err(Error::invalid_input(
+            "vector dimension must be divisible by 8 for IVF_RQ",
+        ));
+    }
+    Ok(())
+}
+
 pub fn rabit_ex_bits(num_bits: u8) -> Result<u8> {
     validate_rq_num_bits(num_bits)?;
     Ok(num_bits - RABIT_BINARY_NUM_BITS)
@@ -187,6 +196,13 @@ impl RQBuildParams {
             rotation_type,
             rotation: None,
         }
+    }
+
+    /// Validate RQ build parameters against the target vector column dimension.
+    pub fn validate_for_index(&self, dim: usize) -> Result<()> {
+        validate_supported_rq_num_bits(self.num_bits)?;
+        validate_rq_dimension(dim)?;
+        Ok(())
     }
 }
 

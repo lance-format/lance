@@ -1073,7 +1073,7 @@ async fn test_create_vector_index_on_empty_table() {
         .await
         .unwrap();
 
-    let params = VectorIndexParams::ivf_pq(1, 8, 96, DistanceType::L2, 1);
+    let params = VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::L2, 1);
     dataset
         .create_index(&["vector"], IndexType::Vector, None, &params, false)
         .await

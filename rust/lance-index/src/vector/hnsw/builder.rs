@@ -249,7 +249,7 @@ impl HnswBuildParams {
         self
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.max_level == 0 {
             return Err(Error::invalid_input(format!(
                 "HnswBuildParams::max_level must be greater than 0, got {}",

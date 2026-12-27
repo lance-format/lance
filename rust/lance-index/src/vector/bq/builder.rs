@@ -1626,14 +1626,8 @@ impl Quantization for RabitQuantizer {
         _: lance_linalg::distance::DistanceType,
         params: &Self::BuildParams,
     ) -> Result<Self> {
-        validate_rq_num_bits(params.num_bits)?;
-
         let dim = data.as_fixed_size_list().value_length() as usize;
-        if !dim.is_multiple_of(u8::BITS as usize) {
-            return Err(Error::invalid_input(
-                "vector dimension must be divisible by 8 for IVF_RQ",
-            ));
-        }
+        params.validate_for_index(dim)?;
         if let Some(q) = Self::from_supplied_rotation(params, dim)? {
             return Ok(q);
         }

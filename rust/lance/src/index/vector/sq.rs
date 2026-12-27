@@ -65,11 +65,7 @@ pub async fn build_sq_model(
             params.num_bits
         )));
     }
-    if params.sample_rate == 0 {
-        return Err(Error::invalid_input(
-            "SQ sample_rate must be greater than zero",
-        ));
-    }
+    params.validate_training_params()?;
     let data = maybe_sample_training_data(dataset, column, params.try_sample_size()?, None).await?;
     let data = prepare_quantizer_training_data(data, distance_type)?;
     if data.is_empty() {
