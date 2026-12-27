@@ -62,8 +62,10 @@ use roaring::RoaringBitmap;
 use tracing::instrument;
 
 mod filter_depth;
+mod index_choice;
 
 use filter_depth::{MAX_FILTER_DEPTH, normalize_filter};
+use index_choice::choose_query;
 
 /// Most index searches that `a = b` / `a != b` between two predicates may
 /// expand to; see [`visit_predicate_equality`].
@@ -336,81 +338,6 @@ pub trait ScalarIndexPlanner: std::fmt::Debug + Send + Sync {
     fn plan<'a>(&self, conjuncts: &'a [Expr]) -> Option<ScalarIndexPlan<'a>>;
 }
 
-/// The search a parser answered with, unless its answer combines several.
-fn single_search(answer: &IndexedExpression) -> Option<&ScalarIndexSearch> {
-    match &answer.scalar_query {
-        Some(ScalarIndexExpr::Query(search)) => Some(search),
-        _ => None,
-    }
-}
-
-// Chooses one answer for a predicate from `queries`, the answers of the index
-// segments on a column in registration order.
-//
-// The first answer wins, unless it needs a recheck and a later index answers
-// the whole predicate exactly and covers at least the same fragments. Both
-// coverages must be known, so the first answer always wins on a column that
-// has coverage for fewer than two indices.
-//
-// Execution combines all segments with the chosen name, so an index is exact
-// only if every one of its segments is. A ZoneMap without a null bitmap makes
-// the whole IS NULL lookup inexact, even when a segment with exact null
-// positions was registered first. `is_null_lookup` applies that to the first
-// answer. Other lookups keep the first answer's own flag, so an exact first
-// answer does not visit the later parsers.
-fn choose_query(
-    fragment_bitmaps: &HashMap<String, Arc<RoaringBitmap>>,
-    mut queries: impl Iterator<Item = IndexedExpression>,
-    is_null_lookup: bool,
-) -> Option<IndexedExpression> {
-    let mut first = queries.next()?;
-    let Some(ScalarIndexExpr::Query(search)) = &mut first.scalar_query else {
-        return Some(first);
-    };
-    let has_choice = fragment_bitmaps.len() > 1;
-    let needs_later_answers = if search.needs_recheck {
-        has_choice
-    } else {
-        is_null_lookup
-    };
-    if !needs_later_answers {
-        return Some(first);
-    }
-    let later = queries.collect::<Vec<_>>();
-    if !search.needs_recheck {
-        search.needs_recheck = later
-            .iter()
-            .filter_map(single_search)
-            .any(|segment| segment.index_name == search.index_name && segment.needs_recheck);
-    }
-    if !search.needs_recheck || !has_choice {
-        return Some(first);
-    }
-    let Some(covered) = fragment_bitmaps.get(&search.index_name) else {
-        return Some(first);
-    };
-    // An answer with a refine expression covers only part of the predicate,
-    // so it is not known to beat the first answer.
-    let exact = later.iter().position(|answer| {
-        single_search(answer).is_some_and(|candidate| {
-            candidate.index_name != search.index_name
-                && fragment_bitmaps
-                    .get(&candidate.index_name)
-                    .is_some_and(|fragments| fragments.is_superset(covered))
-                && later.iter().all(|other| {
-                    single_search(other).is_none_or(|segment| {
-                        segment.index_name != candidate.index_name
-                            || (!segment.needs_recheck && other.refine_expr.is_none())
-                    })
-                })
-        })
-    });
-    match exact {
-        Some(position) => later.into_iter().nth(position),
-        None => Some(first),
-    }
-}
-
 /// A generic parser that wraps multiple scalar query parsers
 ///
 /// It asks each parser in order and returns the first non-None result, unless
@@ -440,11 +367,11 @@ impl MultiQueryParser {
 
     /// Record the fragments that the index named `index_name` covers.
     ///
-    /// The first parser that answers a predicate wins, unless its answer needs
-    /// a recheck and a later index answers the whole predicate exactly and
-    /// covers at least the same fragments. An index is exact only if every one
-    /// of its segments is. Without coverage for both indices the first answer
-    /// wins, so a caller that never sets coverage keeps registration order.
+    /// A later index can replace an answer that needs a recheck if every
+    /// segment answers the whole predicate exactly and the index covers at
+    /// least the same fragments. Among exact answers to the same sargable
+    /// query, an index of the same type wins if it covers a strict superset
+    /// of the fragments. Ties and unknown coverage keep registration order.
     ///
     /// ```
     /// use std::sync::Arc;

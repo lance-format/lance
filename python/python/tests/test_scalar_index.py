@@ -7144,6 +7144,34 @@ def test_exact_index_preferred_over_earlier_inexact_index(tmp_path: Path):
         assert len(row_ids(filter, True)) == (392 if "!=" in filter else 8)
 
 
+@pytest.mark.parametrize("index_type", ["BTREE", "BITMAP"])
+@pytest.mark.parametrize(
+    "predicate, expected", [("x = 1", [0, 2, 4]), ("x IS NULL", [1, 5])]
+)
+def test_exact_index_prefers_more_complete_coverage(
+    tmp_path: Path, index_type: str, predicate: str, expected: list[int]
+):
+    data = pa.table({"x": [1, None, 1, 3, 1, None], "id": range(6)})
+    dataset = lance.write_dataset(data.slice(0, 2), tmp_path)
+    dataset.create_scalar_index("x", index_type, name="early")
+    dataset = lance.write_dataset(data.slice(2), tmp_path, mode="append")
+    dataset.create_scalar_index("x", index_type, name="complete")
+
+    # Only the second index covers the append.
+    assert "@complete(" in dataset.scanner(filter=predicate).explain_plan()
+    strict = dataset.to_table(filter=predicate, scalar_index_policy="require_full")
+    fast = dataset.to_table(filter=predicate, fast_search=True)
+    assert sorted(strict["id"].to_pylist()) == expected
+    assert sorted(fast["id"].to_pylist()) == expected
+
+    with pytest.raises(ValueError, match="require_full.*1 of 2 fragments"):
+        dataset.to_table(
+            filter=predicate,
+            scalar_index_policy="require_full",
+            ignored_scalar_indices=["complete"],
+        )
+
+
 def test_zonemap_fsl_column(tmp_path: Path):
     """Zone map can be created on a FixedSizeList column and accelerates IS NULL."""
     dim = 8
